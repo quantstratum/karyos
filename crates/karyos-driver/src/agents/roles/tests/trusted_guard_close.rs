@@ -23,7 +23,6 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use karyos_io::backend::InstanceId;
-use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::endpoint::SocketsEndpoint;
 use karyos_io::sockets::ops::SendResult;
 use karyos_io::sockets::scripted::ScriptedSocket;
@@ -39,6 +38,7 @@ use super::super::super::{AgentCommand, AgentConfig, AgentEvent, EndpointId, Hal
 use super::{
     Halves, alias, encoded, event_ring, identity, intake, loopback, publication, sm_status,
 };
+use crate::agents::test_backend::Os;
 use crate::sessions::register::{AddressRange, RegistrationAllowlist, RegistrationPolicy};
 
 const ENDPOINT: EndpointId = EndpointId(1);
@@ -135,7 +135,7 @@ impl GuardedHarness {
         let cell = Arc::new(AppliedEpoch::new());
 
         let (replies, _keep) =
-            super::super::ring::ring::<AgentEvent<OsSocket>>(NonZeroUsize::new(8).unwrap());
+            super::super::ring::ring::<AgentEvent<Os>>(NonZeroUsize::new(8).unwrap());
         let (mut path, log) = super::super::super::data::testing::outbound(
             ENDPOINT,
             alias(),
@@ -147,7 +147,7 @@ impl GuardedHarness {
         if dynamic {
             path.set_registration(1, lan_policy()).unwrap();
         }
-        let added = sender.command(AgentCommand::<OsSocket>::AddPublication {
+        let added = sender.command(AgentCommand::<Os>::AddPublication {
             reply: replies.reserve().unwrap(),
             publication: publication(ENDPOINT),
             outbound: path,
@@ -169,7 +169,7 @@ impl GuardedHarness {
             added,
             Some((_, AgentEvent::PublicationAdded { .. }))
         ));
-        let published = receiver.command(AgentCommand::<OsSocket>::AddPublishedAlias {
+        let published = receiver.command(AgentCommand::<Os>::AddPublishedAlias {
             reply: replies.reserve().unwrap(),
             endpoint: ENDPOINT,
             alias: alias(),
@@ -202,7 +202,7 @@ impl GuardedHarness {
         let instance = InstanceId::new(std::num::NonZeroU32::new(1).unwrap());
         let endpoint = SocketsEndpoint::open(&loopback(), instance, socket).unwrap();
         let (tx, rx) = endpoint.split().unwrap();
-        let halves = vec![(ENDPOINT, Half::Tx(Box::new(tx)))];
+        let halves = vec![(ENDPOINT, Half::tx(tx))];
 
         Self {
             config,
@@ -257,7 +257,7 @@ impl GuardedHarness {
             "endpoint reset must advance BackendEpoch ({old_epoch:?} -> {new_epoch:?})"
         );
 
-        self.halves.push((endpoint_id, Half::Tx(Box::new(new_tx))));
+        self.halves.push((endpoint_id, Half::tx(new_tx)));
         self.rx = Some(new_rx);
         (old_epoch, new_epoch)
     }
@@ -931,7 +931,7 @@ fn a_closed_guarded_publication_does_not_silence_a_sibling_alias_on_the_same_rou
     let sibling_cell = Arc::new(AppliedEpoch::new());
 
     let (replies, _keep) =
-        super::super::ring::ring::<AgentEvent<OsSocket>>(NonZeroUsize::new(8).unwrap());
+        super::super::ring::ring::<AgentEvent<Os>>(NonZeroUsize::new(8).unwrap());
     let (sibling_path, _sibling_log) = super::super::super::data::testing::outbound(
         ENDPOINT,
         sibling_alias,
@@ -940,33 +940,31 @@ fn a_closed_guarded_publication_does_not_silence_a_sibling_alias_on_the_same_rou
         1,
         true,
     );
-    let added = harness
-        .sender
-        .command(AgentCommand::<OsSocket>::AddPublication {
-            reply: replies.reserve().unwrap(),
-            publication: sibling_pub,
-            outbound: sibling_path,
-            guard: Some(super::super::super::data::GuardSpec {
-                lease: None,
-                handoff_bound: 0,
-                word: Arc::clone(&sibling_word) as Arc<dyn karyos_client::SharedWords>,
-                cell: Arc::clone(&sibling_cell),
-                epoch: 2,
-                empty_since: None,
-                rate: None,
-                reserve: None,
-                policy: None,
-                frontier: Default::default(),
-            }),
-            roles: None,
-        });
+    let added = harness.sender.command(AgentCommand::<Os>::AddPublication {
+        reply: replies.reserve().unwrap(),
+        publication: sibling_pub,
+        outbound: sibling_path,
+        guard: Some(super::super::super::data::GuardSpec {
+            lease: None,
+            handoff_bound: 0,
+            word: Arc::clone(&sibling_word) as Arc<dyn karyos_client::SharedWords>,
+            cell: Arc::clone(&sibling_cell),
+            epoch: 2,
+            empty_since: None,
+            rate: None,
+            reserve: None,
+            policy: None,
+            frontier: Default::default(),
+        }),
+        roles: None,
+    });
     assert!(matches!(
         added,
         Some((_, AgentEvent::PublicationAdded { .. }))
     ));
     let published = harness
         .receiver
-        .command(AgentCommand::<OsSocket>::AddPublishedAlias {
+        .command(AgentCommand::<Os>::AddPublishedAlias {
             reply: replies.reserve().unwrap(),
             endpoint: ENDPOINT,
             alias: sibling_alias,
@@ -1167,10 +1165,10 @@ fn a_reopened_incarnation_on_the_same_route_and_alias_resumes_controls() {
     // Remove the closed incarnation, reopen the guard to epoch 4, and add a
     // fresh incarnation on the same endpoint, destination, and alias.
     let (replies, _keep) =
-        super::super::ring::ring::<AgentEvent<OsSocket>>(NonZeroUsize::new(8).unwrap());
+        super::super::ring::ring::<AgentEvent<Os>>(NonZeroUsize::new(8).unwrap());
     let removed = harness
         .sender
-        .command(AgentCommand::<OsSocket>::RemoveSenderSession {
+        .command(AgentCommand::<Os>::RemoveSenderSession {
             reply: replies.reserve().unwrap(),
             endpoint: ENDPOINT,
             alias: alias(),
@@ -1196,26 +1194,24 @@ fn a_reopened_incarnation_on_the_same_route_and_alias_resumes_controls() {
         1,
         true,
     );
-    let added = harness
-        .sender
-        .command(AgentCommand::<OsSocket>::AddPublication {
-            reply: replies.reserve().unwrap(),
-            publication: reopened_pub,
-            outbound: reopened_path,
-            guard: Some(super::super::super::data::GuardSpec {
-                lease: None,
-                handoff_bound: 0,
-                word: Arc::clone(&harness.word) as Arc<dyn karyos_client::SharedWords>,
-                cell: Arc::clone(&reopened_cell),
-                epoch: 4,
-                empty_since: None,
-                rate: None,
-                reserve: None,
-                policy: None,
-                frontier: Default::default(),
-            }),
-            roles: None,
-        });
+    let added = harness.sender.command(AgentCommand::<Os>::AddPublication {
+        reply: replies.reserve().unwrap(),
+        publication: reopened_pub,
+        outbound: reopened_path,
+        guard: Some(super::super::super::data::GuardSpec {
+            lease: None,
+            handoff_bound: 0,
+            word: Arc::clone(&harness.word) as Arc<dyn karyos_client::SharedWords>,
+            cell: Arc::clone(&reopened_cell),
+            epoch: 4,
+            empty_since: None,
+            rate: None,
+            reserve: None,
+            policy: None,
+            frontier: Default::default(),
+        }),
+        roles: None,
+    });
     assert!(matches!(
         added,
         Some((_, AgentEvent::PublicationAdded { .. }))
@@ -2030,8 +2026,8 @@ fn a_closed_routed_trusted_guarded_publication_emits_no_path_heartbeats() {
             false,
         );
         let (replies, _keep) =
-            super::super::ring::ring::<AgentEvent<OsSocket>>(NonZeroUsize::new(8).unwrap());
-        let added = sender.command(AgentCommand::<OsSocket>::AddPublication {
+            super::super::ring::ring::<AgentEvent<Os>>(NonZeroUsize::new(8).unwrap());
+        let added = sender.command(AgentCommand::<Os>::AddPublication {
             reply: replies.reserve().unwrap(),
             publication: publication(EndpointId(1)),
             outbound: path,
@@ -2053,7 +2049,7 @@ fn a_closed_routed_trusted_guarded_publication_emits_no_path_heartbeats() {
             added,
             Some((_, AgentEvent::PublicationAdded { .. }))
         ));
-        let published = receiver.command(AgentCommand::<OsSocket>::AddPublishedAlias {
+        let published = receiver.command(AgentCommand::<Os>::AddPublishedAlias {
             reply: replies.reserve().unwrap(),
             endpoint: EndpointId(1),
             alias: alias(),
@@ -2089,7 +2085,7 @@ fn a_closed_routed_trusted_guarded_publication_emits_no_path_heartbeats() {
             let instance = InstanceId::new(NonZeroU32::new(id).unwrap());
             let endpoint = SocketsEndpoint::open(&loopback(), instance, socket).unwrap();
             let (tx, _rx) = endpoint.split().unwrap();
-            halves.push((ep, Half::Tx(Box::new(tx))));
+            halves.push((ep, Half::tx(tx)));
         }
 
         // Establish on EndpointId(1) via CHALLENGE + SM.
@@ -2241,7 +2237,7 @@ fn an_intervening_guard_close_purges_waiting_announces_on_send_with_send_raw_and
         );
         let sibling_cell = Arc::new(AppliedEpoch::new());
         let (replies, _keep) =
-            super::super::ring::ring::<AgentEvent<OsSocket>>(NonZeroUsize::new(8).unwrap());
+            super::super::ring::ring::<AgentEvent<Os>>(NonZeroUsize::new(8).unwrap());
         let (sibling_outbound, _sibling_log) = super::super::super::data::testing::outbound(
             ENDPOINT,
             sibling_alias,
@@ -2250,26 +2246,24 @@ fn an_intervening_guard_close_purges_waiting_announces_on_send_with_send_raw_and
             1,
             true,
         );
-        let added = harness
-            .sender
-            .command(AgentCommand::<OsSocket>::AddPublication {
-                reply: replies.reserve().unwrap(),
-                publication: sibling_pub,
-                outbound: sibling_outbound,
-                guard: Some(super::super::super::data::GuardSpec {
-                    lease: None,
-                    handoff_bound: 0,
-                    word: Arc::clone(&sibling_word) as Arc<dyn karyos_client::SharedWords>,
-                    cell: Arc::clone(&sibling_cell),
-                    epoch: 2,
-                    empty_since: None,
-                    rate: None,
-                    reserve: None,
-                    policy: None,
-                    frontier: Default::default(),
-                }),
-                roles: None,
-            });
+        let added = harness.sender.command(AgentCommand::<Os>::AddPublication {
+            reply: replies.reserve().unwrap(),
+            publication: sibling_pub,
+            outbound: sibling_outbound,
+            guard: Some(super::super::super::data::GuardSpec {
+                lease: None,
+                handoff_bound: 0,
+                word: Arc::clone(&sibling_word) as Arc<dyn karyos_client::SharedWords>,
+                cell: Arc::clone(&sibling_cell),
+                epoch: 2,
+                empty_since: None,
+                rate: None,
+                reserve: None,
+                policy: None,
+                frontier: Default::default(),
+            }),
+            roles: None,
+        });
         assert!(matches!(
             added,
             Some((_, AgentEvent::PublicationAdded { .. }))
@@ -2545,10 +2539,10 @@ fn a_receiver_originated_outgoing_control_sends_while_purging_a_closed_publicati
         };
         let remote_sender: SocketAddr = "10.0.0.55:5000".parse().unwrap();
         let (replies, _keep) =
-            super::super::ring::ring::<AgentEvent<OsSocket>>(NonZeroUsize::new(8).unwrap());
+            super::super::ring::ring::<AgentEvent<Os>>(NonZeroUsize::new(8).unwrap());
         let subscribed = harness
             .receiver
-            .command(AgentCommand::<OsSocket>::AddSubscription {
+            .command(AgentCommand::<Os>::AddSubscription {
                 reply: replies.reserve().unwrap(),
                 endpoint: ENDPOINT,
                 stream_id: remote_alias.stream_id,
@@ -2909,10 +2903,10 @@ fn a_closed_trusted_guarded_publication_emits_no_eos_or_controls_during_remove_p
         let interval = harness.config.path_heartbeat_interval;
         let linger = interval * 3;
         let (replies, _keep) =
-            super::super::ring::ring::<AgentEvent<OsSocket>>(NonZeroUsize::new(8).unwrap());
+            super::super::ring::ring::<AgentEvent<Os>>(NonZeroUsize::new(8).unwrap());
         let removing = harness
             .sender
-            .command(AgentCommand::<OsSocket>::RemovePublication {
+            .command(AgentCommand::<Os>::RemovePublication {
                 reply: replies.reserve().unwrap(),
                 endpoint: ENDPOINT,
                 alias: alias(),
@@ -2981,7 +2975,7 @@ fn a_closed_trusted_guarded_publication_emits_no_eos_or_controls_during_remove_p
         }
 
         let mut drained_events = Vec::new();
-        harness.sender.report_drained::<OsSocket>(|event| {
+        harness.sender.report_drained::<Os>(|event| {
             drained_events.push(event);
             true
         });
@@ -3237,7 +3231,7 @@ impl MultiPubHarness {
         let peer = destination();
         let ring_cap = pub_count.saturating_mul(2).max(16).next_power_of_two();
         let (replies, _keep) =
-            super::super::ring::ring::<AgentEvent<OsSocket>>(NonZeroUsize::new(ring_cap).unwrap());
+            super::super::ring::ring::<AgentEvent<Os>>(NonZeroUsize::new(ring_cap).unwrap());
 
         let mut aliases = Vec::with_capacity(pub_count);
         let mut identities = Vec::with_capacity(pub_count);
@@ -3272,7 +3266,7 @@ impl MultiPubHarness {
                 1,
                 true,
             );
-            let added = sender.command(AgentCommand::<OsSocket>::AddPublication {
+            let added = sender.command(AgentCommand::<Os>::AddPublication {
                 reply: replies.reserve().unwrap(),
                 publication: pub_spec,
                 outbound: path,
@@ -3294,7 +3288,7 @@ impl MultiPubHarness {
                 added,
                 Some((_, AgentEvent::PublicationAdded { .. }))
             ));
-            let published = receiver.command(AgentCommand::<OsSocket>::AddPublishedAlias {
+            let published = receiver.command(AgentCommand::<Os>::AddPublishedAlias {
                 reply: replies.reserve().unwrap(),
                 endpoint: ENDPOINT,
                 alias: pub_alias,
@@ -3334,7 +3328,7 @@ impl MultiPubHarness {
         let instance = InstanceId::new(std::num::NonZeroU32::new(1).unwrap());
         let endpoint = SocketsEndpoint::open(&loopback(), instance, socket).unwrap();
         let (tx, _rx) = endpoint.split().unwrap();
-        let halves: Halves = vec![(ENDPOINT, Half::Tx(Box::new(tx)))];
+        let halves: Halves = vec![(ENDPOINT, Half::tx(tx))];
 
         Self {
             sender,

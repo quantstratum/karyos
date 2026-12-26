@@ -66,9 +66,9 @@ use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use karyos_io::backend::driver::{Backend, RxHalf, TxHalf};
 use karyos_io::backend::{Budget, RxBackend, RxDatagram, RxDrop, RxHandler};
 use karyos_io::lanes::routes::MAX_ROUTES;
-use karyos_io::sockets::ops::SocketOps;
 use karyos_protocol::frame::{FRAME_ALIGNMENT, Lane};
 use karyos_protocol::network::{
     Alias, Control, Datagram, Identity, LaneStatus, Lanes, MAX_WINDOW, Nak, NakReply,
@@ -686,6 +686,10 @@ pub struct SenderCounters {
     /// SMs from a bound receiver whose lane count or receiver id does not
     /// match, ignored.
     pub sm_mismatch: u64,
+    /// SMs of a required receiver refused for another boot id than the one
+    /// that joined: it restarted, and only a new incarnation takes it
+    /// (owner decision M4; karyos#1605).
+    pub sm_boot_changed: u64,
     /// Answered receivers not recorded: the binding table was full of
     /// confirmed bindings.
     pub bindings_full: u64,
@@ -2746,10 +2750,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
 
     /// The receiver's commands: `AddSubscription` and `AddPublishedAlias`;
     /// the sender's are refused.
-    pub(super) fn command<O: SocketOps>(
+    pub(super) fn command<B: Backend>(
         &mut self,
-        command: AgentCommand<O, T>,
-    ) -> Option<(Reservation, AgentEvent<O, T>)> {
+        command: AgentCommand<B, T>,
+    ) -> Option<(Reservation, AgentEvent<B, T>)> {
         let max = self.max_entries;
         let configured = |accepted| AgentEvent::Configured {
             agent: AgentKind::Receiver,
@@ -2951,10 +2955,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// The network trace commands (P2.12 step 3, PR 2; trace-network.md
     /// §4, §5): the hook, and one journal per lane of an installed image,
     /// whose start is the lane's next commit position when it arrives.
-    fn trace_command<O: SocketOps>(
+    fn trace_command<B: Backend>(
         &mut self,
-        command: AgentCommand<O, T>,
-    ) -> Option<(Reservation, AgentEvent<O, T>)> {
+        command: AgentCommand<B, T>,
+    ) -> Option<(Reservation, AgentEvent<B, T>)> {
         let agent = AgentKind::Receiver;
         match command {
             AgentCommand::SetNetworkTrace { reply, hook } => {
@@ -3095,9 +3099,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// unknown here) and its per-lane delivered prefix and unresolved
     /// range, the values its ACK carries (design, Session abort,
     /// receiver). One the ring refused is posted again next cycle.
-    pub(super) fn report_aborts<O: SocketOps>(
+    pub(super) fn report_aborts<B: Backend>(
         &mut self,
-        mut post: impl FnMut(AgentEvent<O, T>) -> bool,
+        mut post: impl FnMut(AgentEvent<B, T>) -> bool,
     ) {
         while let Some(report) = self.abort_reports.first().copied() {
             let event = AgentEvent::ReceiverAbortApplied {
@@ -3117,9 +3121,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
 
     /// Posts, through `post`, the closes of journals their image's
     /// retirement closed; a full ring keeps the rest for the next cycle.
-    pub(super) fn post_retired_journals<O: SocketOps>(
+    pub(super) fn post_retired_journals<B: Backend>(
         &mut self,
-        mut post: impl FnMut(AgentEvent<O, T>) -> Option<AgentEvent<O, T>>,
+        mut post: impl FnMut(AgentEvent<B, T>) -> Option<AgentEvent<B, T>>,
     ) {
         self.trace.post_retired(|lane, facts| {
             let (publication, number) = (facts.publication, facts.number);
@@ -5262,9 +5266,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// # Errors
     ///
     /// [`AgentError::CountOverflow`].
-    pub(super) fn duty<O: SocketOps>(
+    pub(super) fn duty<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         sessions: &SessionEnd<T>,
         now: u64,
     ) -> Result<u32, AgentError> {
@@ -5335,6 +5339,11 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 work = work.checked_add(served).ok_or(overflow.clone())?;
                 read = read.saturating_add(served);
                 self.enc_collect(sessions, now);
+                // An error of the shared socket that a shard took stops the
+                // half, which the agent reports (karyos#1572).
+                if let Some(errno) = self.enc_shards_failure(*endpoint) {
+                    rx.shared_recv_failed(errno);
+                }
                 continue;
             }
             let budget = self.budget;
@@ -5575,9 +5584,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// # Errors
     ///
     /// [`AgentError::CountOverflow`].
-    fn poll_control_groups<O: SocketOps>(
+    fn poll_control_groups<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         now: u64,
     ) -> Result<u32, AgentError> {
         let overflow = AgentError::CountOverflow(AgentKind::Receiver);
@@ -8112,7 +8121,10 @@ impl<T: StreamTerms> SenderRole<T> {
         let Some(received) = received else {
             return Some((control, establishing));
         };
-        let mut halves: [(EndpointId, Half<karyos_io::sockets::OsSocket>); 0] = [];
+        let mut halves: [(
+            EndpointId,
+            Half<karyos_io::sockets::backend::Sockets<karyos_io::sockets::OsSocket>>,
+        ); 0] = [];
         let accepted = self.receiver_control(&mut halves, (endpoint, source), &control, now, now);
         self.settle_enc(received, accepted)
             .then_some((control, establishing))
@@ -8315,9 +8327,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// Sends `control` as the publication's sender control would be sent
     /// (tests).
     #[cfg(test)]
-    pub(super) fn send_sender_control_for<O: SocketOps>(
+    pub(super) fn send_sender_control_for<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         control: &Control,
@@ -8405,10 +8417,10 @@ impl<T: StreamTerms> SenderRole<T> {
 
     /// The sender's commands: `AddPublication`; the receiver's are
     /// answered `Unsupported`.
-    pub(super) fn command<O: SocketOps>(
+    pub(super) fn command<B: Backend>(
         &mut self,
-        command: AgentCommand<O, T>,
-    ) -> Option<(Reservation, AgentEvent<O, T>)> {
+        command: AgentCommand<B, T>,
+    ) -> Option<(Reservation, AgentEvent<B, T>)> {
         let (reply, publication, outbound, guard, roles) = match command {
             AgentCommand::AddPublication {
                 reply,
@@ -8640,13 +8652,13 @@ impl<T: StreamTerms> SenderRole<T> {
     /// new receiver ([`SenderRole::route_of`]), while its incarnation,
     /// bindings, membership and repair stay for the drain and the
     /// `linger`. A repeated command keeps the first linger.
-    fn begin_remove<O: SocketOps>(
+    fn begin_remove<B: Backend>(
         &mut self,
         endpoint: EndpointId,
         alias: Alias,
         registration: u64,
         linger: u64,
-    ) -> AgentEvent<O, T> {
+    ) -> AgentEvent<B, T> {
         let interval = self.path_heartbeat_interval;
         let outbound = self
             .publications
@@ -8675,9 +8687,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// Posts, through `post` (which says whether it was posted), the
     /// `SenderSessionDrained` of each publication whose linger is over,
     /// once; one the ring refused is posted again next cycle.
-    pub(super) fn report_drained<O: SocketOps>(
+    pub(super) fn report_drained<B: Backend>(
         &mut self,
-        mut post: impl FnMut(AgentEvent<O, T>) -> bool,
+        mut post: impl FnMut(AgentEvent<B, T>) -> bool,
     ) {
         for outbound in &mut self.publications {
             let Some(registration) = outbound.drained_unreported() else {
@@ -8712,9 +8724,9 @@ impl<T: StreamTerms> SenderRole<T> {
 
     /// Posts each publication's endpoint limit change through `post`
     /// (karyos#859); one `post` refuses leaves the rest for the next cycle.
-    pub(super) fn report_limits<O: SocketOps>(
+    pub(super) fn report_limits<B: Backend>(
         &mut self,
-        mut post: impl FnMut(AgentEvent<O, T>) -> bool,
+        mut post: impl FnMut(AgentEvent<B, T>) -> bool,
     ) {
         for outbound in &mut self.publications {
             let Some(limit) = outbound.limit_unreported() else {
@@ -8737,9 +8749,9 @@ impl<T: StreamTerms> SenderRole<T> {
         }
     }
 
-    pub(super) fn report_removals<O: SocketOps>(
+    pub(super) fn report_removals<B: Backend>(
         &mut self,
-        mut post: impl FnMut(AgentEvent<O, T>) -> bool,
+        mut post: impl FnMut(AgentEvent<B, T>) -> bool,
     ) {
         let now = (self.clock)();
         let mut unrecorded = 0u64;
@@ -8790,9 +8802,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// `ScheduleViolated` of each timed lane whose publisher breached its
     /// ring's protocol, once per lane; one the ring refused is posted again
     /// next cycle. A publication with no session identity reports nothing.
-    pub(super) fn report_violations<O: SocketOps>(
+    pub(super) fn report_violations<B: Backend>(
         &mut self,
-        mut post: impl FnMut(AgentEvent<O, T>) -> bool,
+        mut post: impl FnMut(AgentEvent<B, T>) -> bool,
     ) {
         for outbound in &mut self.publications {
             while let Some(lane) = outbound.violation_unreported() {
@@ -8822,9 +8834,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// drop report of a publication on the `etf` route (ADR-0109 point 7);
     /// one the ring refused is posted again next cycle. A publication with
     /// no session identity reports nothing yet.
-    pub(super) fn report_etf_late<O: SocketOps>(
+    pub(super) fn report_etf_late<B: Backend>(
         &mut self,
-        mut post: impl FnMut(AgentEvent<O, T>) -> bool,
+        mut post: impl FnMut(AgentEvent<B, T>) -> bool,
     ) {
         for outbound in &mut self.publications {
             let (endpoint, alias) = (outbound.endpoint(), outbound.alias());
@@ -8853,9 +8865,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// `DeadlineMissed` of each timed lane that missed its deadline under
     /// cancel-on-deadline, once per lane (ADR-0109 point 8); one the ring
     /// refused is posted again next cycle.
-    pub(super) fn report_deadlines<O: SocketOps>(
+    pub(super) fn report_deadlines<B: Backend>(
         &mut self,
-        mut post: impl FnMut(AgentEvent<O, T>) -> bool,
+        mut post: impl FnMut(AgentEvent<B, T>) -> bool,
     ) {
         for outbound in &mut self.publications {
             while let Some(lane) = outbound.deadline_unreported() {
@@ -8883,12 +8895,12 @@ impl<T: StreamTerms> SenderRole<T> {
 
     /// Stops the publication `alias` on `endpoint`: its SETUP side, its
     /// bindings and its data path, which goes back to the conductor.
-    fn remove<O: SocketOps>(
+    fn remove<B: Backend>(
         &mut self,
         endpoint: EndpointId,
         alias: Alias,
         registration: u64,
-    ) -> AgentEvent<O, T> {
+    ) -> AgentEvent<B, T> {
         let mut outbound = self
             .publications
             .iter()
@@ -8977,7 +8989,7 @@ impl<T: StreamTerms> SenderRole<T> {
     /// [`SenderRole::remove`]), on each endpoint whose TX half it holds in
     /// the same epoch. An endpoint whose half it does not hold, or now in
     /// another epoch, dropped them already (a reset or a retirement).
-    fn close_removed<O: SocketOps>(&mut self, halves: &mut [(EndpointId, Half<O>)], now: u64) {
+    fn close_removed<B: Backend>(&mut self, halves: &mut [(EndpointId, Half<B>)], now: u64) {
         // An endpoint whose half is gone (in a reset, or retired) or back
         // in another epoch starts afresh.
         self.close_failures.retain(|record| {
@@ -9146,9 +9158,9 @@ impl<T: StreamTerms> SenderRole<T> {
     }
 
     /// Closes `opened` whole, clearing each queue that closed from it.
-    fn close_entry<O: SocketOps>(
+    fn close_entry<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         opened: &mut super::data::Opened,
     ) -> EntryClosed {
         #[cfg(test)]
@@ -9239,7 +9251,7 @@ impl<T: StreamTerms> SenderRole<T> {
     /// bind the new source through the ANNOUNCE's challenge, as a new path
     /// of their image, instead of waiting for the old binding to lapse
     /// (sealed DATA from an unbound source asks for nothing).
-    fn note_moves<O: SocketOps>(&mut self, halves: &[(EndpointId, Half<O>)]) {
+    fn note_moves<B: Backend>(&mut self, halves: &[(EndpointId, Half<B>)]) {
         for (endpoint, half) in halves {
             let Half::Tx(tx) = half else {
                 continue;
@@ -9272,7 +9284,7 @@ impl<T: StreamTerms> SenderRole<T> {
         }
     }
 
-    fn prune<O: SocketOps>(&mut self, halves: &[(EndpointId, Half<O>)]) {
+    fn prune<B: Backend>(&mut self, halves: &[(EndpointId, Half<B>)]) {
         for slot in &mut self.routes {
             if let Some(endpoint) = slot.endpoint
                 && !halves
@@ -9288,9 +9300,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// Sends `control` on `endpoint` to `destination`.
     /// Sends a PATH_HB on each idle path of every established publication,
     /// on one path or routed (karyos#859); returns the count submitted.
-    fn path_heartbeats<O: SocketOps>(
+    fn path_heartbeats<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         now: u64,
     ) -> u32 {
         let interval = self.path_heartbeat_interval;
@@ -9336,9 +9348,9 @@ impl<T: StreamTerms> SenderRole<T> {
         submitted
     }
 
-    fn send<O: SocketOps>(
+    fn send<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         control: &Control,
@@ -9584,9 +9596,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// request, until the first send, and then G3's horizon, `abort_expiry`
     /// from the first send (H8 ABT-11). An attempt that submits nothing
     /// backs off like a resend. Returns the attempts made.
-    fn send_aborts<O: SocketOps>(
+    fn send_aborts<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         now: u64,
         allowance: u32,
     ) -> u32 {
@@ -9743,9 +9755,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// alias (network-sessions-sender.md 3.4). An ended abort moves to its
     /// publication's own retirement record first, which needs no room; one
     /// the ring refused is posted again next cycle (H8 RNG-6, ABT-12).
-    pub(super) fn report_aborts<O: SocketOps>(
+    pub(super) fn report_aborts<B: Backend>(
         &mut self,
-        mut post: impl FnMut(AgentEvent<O, T>) -> bool,
+        mut post: impl FnMut(AgentEvent<B, T>) -> bool,
     ) {
         let mut at = 0;
         while let Some(pending) = self.aborts.get(at) {
@@ -9890,9 +9902,9 @@ impl<T: StreamTerms> SenderRole<T> {
 
     /// Sends prepared datagram bytes (a sealed or signed control) on
     /// `endpoint` to `destination`, now or not at all.
-    fn send_raw<O: SocketOps>(
+    fn send_raw<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         bytes: &[u8],
@@ -10220,9 +10232,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// sealed now (domain 5) or not at all, since the waiting room would
     /// send it bare (it is announced again); an encrypted one's sealed in
     /// its own domain 5; a trusted one's now or through the waiting room.
-    fn announce_to<O: SocketOps>(
+    fn announce_to<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         announce: SetupAnnounce,
@@ -10259,9 +10271,9 @@ impl<T: StreamTerms> SenderRole<T> {
 
     /// Sends a SETUP ANNOUNCE or ANSWER of the authenticated publication at
     /// `index`, sealed under its SETUP proof (domain 5), now or not at all.
-    fn send_setup<O: SocketOps>(
+    fn send_setup<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         control: &Control,
@@ -10330,9 +10342,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// Sends a sender control of a publication (PATH_HB, ERR, RTTM REPLY):
     /// for an authenticated one sealed in domain 1 by its session sealer,
     /// or not at all while it has none; bare otherwise.
-    fn send_sender_control<O: SocketOps>(
+    fn send_sender_control<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         control: &Control,
@@ -10385,9 +10397,9 @@ impl<T: StreamTerms> SenderRole<T> {
 
     /// [`SenderRole::send`] of a receiver's control: sealed under `seal`
     /// for an authenticated image, never bare; bare on a trusted channel.
-    fn send_item<O: SocketOps>(
+    fn send_item<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         control: &Control,
@@ -10408,9 +10420,9 @@ impl<T: StreamTerms> SenderRole<T> {
 
     /// [`SenderRole::send`] of a reply to a REGISTER or a registrant's
     /// first SM, on a transient control route (karyos#977).
-    fn send_reply<O: SocketOps>(
+    fn send_reply<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         control: &Control,
@@ -10421,9 +10433,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// [`SenderRole::send`] of a control that must reach its destination
     /// (an ANNOUNCE): refused while every cached route of the endpoint is
     /// closing, it waits in order and goes at the next send or duty (#838).
-    fn send_or_wait<O: SocketOps>(
+    fn send_or_wait<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         control: &Control,
@@ -10431,9 +10443,9 @@ impl<T: StreamTerms> SenderRole<T> {
         self.send_with(halves, endpoint, destination, control, Mode::Wait, None)
     }
 
-    fn send_with<O: SocketOps>(
+    fn send_with<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         control: &Control,
@@ -10572,9 +10584,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// # Errors
     ///
     /// [`AgentError::CountOverflow`].
-    pub(super) fn duty<O: SocketOps>(
+    pub(super) fn duty<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         now: u64,
     ) -> Result<u32, AgentError> {
         self.on_generation_change(now);
@@ -11017,9 +11029,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// The EOS frames and linger of every removing publication at `now`;
     /// returns the EOS frames submitted. One with no established receiver
     /// drains nothing and ends at once.
-    fn serve_removals<O: SocketOps>(
+    fn serve_removals<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         now: u64,
     ) -> u32 {
         let mut sent = 0u32;
@@ -11051,7 +11063,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 // Without its TX half (an endpoint being reset) the drain bound
                 // still runs: nothing waits for the half to come back.
                 let tx = halves.iter_mut().find_map(|(held, half)| match half {
-                    Half::Tx(tx) if *held == endpoint => Some(&mut **tx),
+                    Half::Tx(tx) if *held == endpoint => Some(tx),
                     _ => None,
                 });
                 let Some(outbound) = self.publications.get_mut(index) else {
@@ -11659,9 +11671,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// encrypted one is committed only then (ADR-0114 sections 8 and 9):
     /// the handler's own refusals are the only ones, with no copy run
     /// before its sequence is marked.
-    fn receiver_control<O: SocketOps>(
+    fn receiver_control<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         (endpoint, source): (EndpointId, SocketAddr),
         control: &Control,
         seen: u64,
@@ -11762,9 +11774,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// ([`Self::reply_nak`]), so one for such a binding is not sent and
     /// counts `nak_replies_unbound`.
     #[cfg(test)]
-    fn nak<O: SocketOps>(
+    fn nak<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         source: SocketAddr,
         nak: &Nak,
@@ -11778,9 +11790,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// (an aborting incarnation, no binding, a spent cycle budget, a drop
     /// by admission or the job table) is `false`; an encrypted one is then
     /// not committed (ADR-0114 sections 8 and 9).
-    fn nak_decided<O: SocketOps>(
+    fn nak_decided<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         source: SocketAddr,
         nak: &Nak,
@@ -11898,9 +11910,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// # Errors
     ///
     /// [`AgentError::CountOverflow`].
-    fn serve_repairs<O: SocketOps>(
+    fn serve_repairs<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         now: u64,
     ) -> Result<u32, AgentError> {
         let count = self.publications.len();
@@ -11999,9 +12011,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// the binding of its alias, incarnation, boot id and receiver id as
     /// they are now, which may have expired or moved to another receiver
     /// id since the NAK's admission (then `nak_replies_unbound`).
-    fn reply_nak<O: SocketOps>(
+    fn reply_nak<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         reply: &NakReply,
     ) {
@@ -12194,6 +12206,9 @@ impl<T: StreamTerms> SenderRole<T> {
             && let Err(reason) = membership.would_accept(&key, status, now)
         {
             membership.count_rejected(reason);
+            if reason == crate::membership::StatusRejected::BootChanged {
+                self.count(|c| &mut c.sm_boot_changed);
+            }
             return (None, false);
         }
         let index = match found {
@@ -12541,9 +12556,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// REGISTER gets the one SETUP ANNOUNCE, sealed in domain 5, and only a
     /// verified one an ERR REGISTRATION, bare. A refused one occupies no
     /// entry and gets no reply.
-    fn register_sealed<O: SocketOps>(
+    fn register_sealed<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         source: SocketAddr,
         bytes: &[u8],

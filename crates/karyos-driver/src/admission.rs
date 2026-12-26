@@ -78,6 +78,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use karyos_client::link::ClientLink;
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::admission::{
     Capability, MAX_MESSAGE_LENGTH, Message, Record, RegionKind as WireKind, VERSION,
     hello_version, probe_hello_version, refusal, tool_hello_version,
@@ -482,7 +483,12 @@ fn proven(socket: &OwnedFd, pidfd: &PidFd) -> bool {
 
 /// Refuses a hello, recording why in the error log (keyed by the refusal
 /// code, so a flood of refused hellos updates one record).
-fn reject<T: StreamTerms>(driver: &mut EmbeddedDriver<T>, socket: &OwnedFd, code: u64, why: &str) {
+fn reject<T: StreamTerms, B: Backend>(
+    driver: &mut EmbeddedDriver<T, B>,
+    socket: &OwnedFd,
+    code: u64,
+    why: &str,
+) {
     driver.diagnostics.error(
         &mut driver.counters,
         crate::diagnostics::ErrorCode::HelloRejected,
@@ -678,7 +684,10 @@ impl<T: StreamTerms> Admission<T> {
     /// One admission step: accepts, reads `Hello`s and client messages,
     /// drains the outbound queues and checks exit proofs. Returns work
     /// done.
-    fn serve(&mut self, driver: &mut EmbeddedDriver<T>) -> (u32, Option<DriverError>) {
+    fn serve<B: Backend>(
+        &mut self,
+        driver: &mut EmbeddedDriver<T, B>,
+    ) -> (u32, Option<DriverError>) {
         let mut work = Work::default();
         self.probes = 0;
         // Accept up to the pending bound.
@@ -927,9 +936,9 @@ impl<T: StreamTerms> Admission<T> {
 
     /// Handles the first datagram of a connection: admits the client or
     /// refuses it and closes the connection.
-    fn hello(
+    fn hello<B: Backend>(
         &mut self,
-        driver: &mut EmbeddedDriver<T>,
+        driver: &mut EmbeddedDriver<T, B>,
         socket: OwnedFd,
         bytes: &[u8],
         fd: Option<OwnedFd>,
@@ -955,9 +964,9 @@ impl<T: StreamTerms> Admission<T> {
     /// and one that passes is held, or refused once the held ones and the
     /// clients fill the driver. Only a `Hello` that passed is held, so each
     /// held one is a client the driver's state alone can still refuse.
-    fn hold(
+    fn hold<B: Backend>(
         &mut self,
-        driver: &mut EmbeddedDriver<T>,
+        driver: &mut EmbeddedDriver<T, B>,
         socket: OwnedFd,
         bytes: &[u8],
         version: u64,
@@ -980,7 +989,13 @@ impl<T: StreamTerms> Admission<T> {
 
     /// Admits the client of a `Hello` that passed its own checks
     /// ([`checked_hello`]), or refuses it for the driver's state.
-    fn admit(&mut self, driver: &mut EmbeddedDriver<T>, socket: OwnedFd, pidfd: PidFd, now: u64) {
+    fn admit<B: Backend>(
+        &mut self,
+        driver: &mut EmbeddedDriver<T, B>,
+        socket: OwnedFd,
+        pidfd: PidFd,
+        now: u64,
+    ) {
         if !driver.admitting {
             return reject(driver, &socket, refusal::SHUTTING_DOWN, "not admitting");
         }
@@ -1005,9 +1020,9 @@ impl<T: StreamTerms> Admission<T> {
 
     /// Creates the client's ring, registers the client and builds its
     /// bootstrap messages.
-    fn bootstrap(
+    fn bootstrap<B: Backend>(
         &mut self,
-        driver: &mut EmbeddedDriver<T>,
+        driver: &mut EmbeddedDriver<T, B>,
     ) -> Option<(u64, Arc<ClientLink<T>>, VecDeque<Outgoing>)> {
         let mut next_region = self.next_region;
         let mut next_export = driver.next_export;
@@ -1062,9 +1077,9 @@ impl<T: StreamTerms> Admission<T> {
     /// Handles a `ToolHello` of `version`: admits the tool or refuses it and
     /// closes the connection. Refusals reach the error log as a client
     /// hello's do.
-    fn tool_hello(
+    fn tool_hello<B: Backend>(
         &mut self,
-        driver: &mut EmbeddedDriver<T>,
+        driver: &mut EmbeddedDriver<T, B>,
         socket: OwnedFd,
         bytes: &[u8],
         fd: Option<OwnedFd>,
@@ -1112,9 +1127,9 @@ impl<T: StreamTerms> Admission<T> {
     /// (R-CORE-35). An answer whose send failed for a reason that passes
     /// is owed: its connection is kept and the answer sent again at the
     /// next steps ([`Owed`]; karyos#1388).
-    fn probe(
+    fn probe<B: Backend>(
         &mut self,
-        driver: &mut EmbeddedDriver<T>,
+        driver: &mut EmbeddedDriver<T, B>,
         socket: OwnedFd,
         bytes: &[u8],
         fd: Option<OwnedFd>,
@@ -1223,7 +1238,10 @@ impl<T: StreamTerms> Admission<T> {
     /// records, then one `Region` per record with a read-only descriptor
     /// (A1). Export ids come from the driver's checked counter, so no id is
     /// ever given twice, although no ledger charges a tool's grants.
-    fn tool_bootstrap(&self, driver: &mut EmbeddedDriver<T>) -> Option<VecDeque<Outgoing>> {
+    fn tool_bootstrap<B: Backend>(
+        &self,
+        driver: &mut EmbeddedDriver<T, B>,
+    ) -> Option<VecDeque<Outgoing>> {
         let regions = [
             driver.counters.region()?,
             driver.client_counters.region()?,
@@ -1266,9 +1284,9 @@ impl<T: StreamTerms> Admission<T> {
     /// closes the connection; then its bootstrap is drained, and a
     /// bootstrap not drained within `fetch_deadline` closes it too. Returns
     /// work done.
-    fn serve_tools(
+    fn serve_tools<B: Backend>(
         &mut self,
-        driver: &mut EmbeddedDriver<T>,
+        driver: &mut EmbeddedDriver<T, B>,
         now: &mut Option<u64>,
         work: &mut Work,
     ) {
@@ -1317,7 +1335,11 @@ impl<T: StreamTerms> Admission<T> {
     }
 
     /// Reads at most one datagram of an admitted client.
-    fn receive(remote: &mut Remote<T>, driver: &mut EmbeddedDriver<T>, config: &IpcConfig) -> Step {
+    fn receive<B: Backend>(
+        remote: &mut Remote<T>,
+        driver: &mut EmbeddedDriver<T, B>,
+        config: &IpcConfig,
+    ) -> Step {
         let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
         match ipc::recv(remote.socket.as_fd(), &mut buffer) {
             Ok(Recv::WouldBlock) => Step::Keep,
@@ -1380,12 +1402,12 @@ impl<T: StreamTerms> Admission<T> {
     /// like a `Leave`; a closed socket retires it as closed, its slot
     /// charged until the exit proof and counted faulty if none comes within
     /// `CLOSED_EXIT_PROOF_NS`.
-    fn release_at(
+    fn release_at<B: Backend>(
         &mut self,
         index: usize,
         proven: bool,
         now: u64,
-        driver: &mut EmbeddedDriver<T>,
+        driver: &mut EmbeddedDriver<T, B>,
         work: &mut Work,
     ) {
         let mut remote = self.remotes.swap_remove(index);
@@ -1431,7 +1453,10 @@ impl<T: StreamTerms> Admission<T> {
     /// It reads at most [`EXIT_DRAIN_DATAGRAMS`] datagrams and stops exactly
     /// there; a message still queued then is counted once as dropped, and
     /// the exit discards the rest with the socket.
-    fn drain_exited(remote: &mut Remote<T>, driver: &mut EmbeddedDriver<T>) -> usize {
+    fn drain_exited<B: Backend>(
+        remote: &mut Remote<T>,
+        driver: &mut EmbeddedDriver<T, B>,
+    ) -> usize {
         let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
         let mut served = 0;
         // Datagrams taken, which the bound counts: a skipped `ECONNRESET`
@@ -1527,9 +1552,9 @@ impl<T: StreamTerms> Admission<T> {
     /// 2): only for a `Held` grant of this client, moved to `Exporting`
     /// before anything is queued, so a second fetch of the key is refused.
     /// Queues one `Manifest` and one `Region` per record.
-    fn fetch(
+    fn fetch<B: Backend>(
         remote: &mut Remote<T>,
-        driver: &mut EmbeddedDriver<T>,
+        driver: &mut EmbeddedDriver<T, B>,
         config: &IpcConfig,
         fetch: u64,
         key: u64,
@@ -1655,9 +1680,9 @@ impl<T: StreamTerms> Admission<T> {
     /// descriptor, then those of a guarded publication's binding, in
     /// manifest order. `base` is the stream position where a log buffer
     /// grant's mapping starts; zero for any other region.
-    fn queue_fetch(
+    fn queue_fetch<B: Backend>(
         remote: &mut Remote<T>,
-        driver: &mut EmbeddedDriver<T>,
+        driver: &mut EmbeddedDriver<T, B>,
         config: &IpcConfig,
         fetch: u64,
         key: u64,
@@ -1778,7 +1803,11 @@ impl<T: StreamTerms> Admission<T> {
     /// `Exported` or `Failed` grant; the client unmapped it first, which is
     /// the proof that ends its registration. Anything else is a protocol
     /// error.
-    fn detach(remote: &Remote<T>, driver: &mut EmbeddedDriver<T>, export: u64) -> Step {
+    fn detach<B: Backend>(
+        remote: &Remote<T>,
+        driver: &mut EmbeddedDriver<T, B>,
+        export: u64,
+    ) -> Step {
         let Some(grant) = driver
             .ledger_mut(remote.client)
             .and_then(|ledger| ledger.detach(export))
@@ -1792,7 +1821,7 @@ impl<T: StreamTerms> Admission<T> {
 
     /// Applies what the sent messages mean for their grants: a sent
     /// descriptor charges the grant, a fetch's last message exports it.
-    fn account(driver: &mut EmbeddedDriver<T>, client: u64, sent: &[Mark]) {
+    fn account<B: Backend>(driver: &mut EmbeddedDriver<T, B>, client: u64, sent: &[Mark]) {
         if sent.is_empty() {
             return;
         }
@@ -1814,7 +1843,7 @@ impl<T: StreamTerms> Admission<T> {
 
     /// Marks `Failed` every grant whose fetch still had messages queued
     /// when the client left or was retired.
-    fn fail_open(driver: &mut EmbeddedDriver<T>, remote: &Remote<T>) {
+    fn fail_open<B: Backend>(driver: &mut EmbeddedDriver<T, B>, remote: &Remote<T>) {
         let Some(ledger) = driver.ledger_mut(remote.client) else {
             return;
         };
@@ -1882,8 +1911,8 @@ impl<T: StreamTerms> Admission<T> {
 /// `grant`, beside the log buffer record `buffer` of its publication: the
 /// ring and the guard words read-only, the consumed cell writable for its
 /// client alone. `None` when its region is gone.
-fn binding_part<T: StreamTerms>(
-    driver: &EmbeddedDriver<T>,
+fn binding_part<T: StreamTerms, B: Backend>(
+    driver: &EmbeddedDriver<T, B>,
     grant: &Grant,
     buffer: Record,
 ) -> Option<(Grant, Record, Option<OwnedFd>)> {
@@ -1999,7 +2028,7 @@ fn grant_record(
     })
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// The admission step of a duty cycle: the count of the work that fit
     /// in `u32`, and [`DriverError::WorkCountOverflow`] if some did not
     /// (the step ran to its end); 0 without IPC.

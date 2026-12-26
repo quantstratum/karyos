@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use karyos_client::OfferOutcome;
 use karyos_client::aggregate::{AggregateSubscription, LaneEnd};
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::channel::{Destination, Interface, Security, UdpConfig};
 use karyos_protocol::lanes::drr::Budget;
 use karyos_sys::frame::Lane;
@@ -24,6 +25,7 @@ use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
 use karyos_sys::term::TermId;
 use karyos_sys::term_bytes::HeapTerms;
 
+use crate::agents::test_backend::Os;
 use crate::agents::{AgentConfig, ThreadingMode};
 use crate::embedded::{
     AggregateConfig, AggregateHandle, DriverConfig, EmbeddedDriver, StreamConfig, StreamTerms,
@@ -126,7 +128,7 @@ const ANY_PORT: SocketAddr = SocketAddr::new(LOOPBACK, 0);
 
 /// The address `driver`'s network subscription of `stream_id` is bound
 /// to.
-fn bound<T: StreamTerms>(driver: &EmbeddedDriver<T>, stream_id: i32) -> SocketAddr {
+fn bound<T: StreamTerms, B: Backend>(driver: &EmbeddedDriver<T, B>, stream_id: i32) -> SocketAddr {
     driver.network_subscription_address(stream_id).unwrap()
 }
 
@@ -194,9 +196,9 @@ fn wait_paths_bound(drivers: &mut [&mut EmbeddedDriver]) {
 /// Runs every driver until `done`, at most 30 seconds: bounded by time,
 /// not by duties, which a loaded host did not always fit the work in
 /// (karyos#1067).
-fn pump<T: StreamTerms>(
-    drivers: &mut [&mut EmbeddedDriver<T>],
-    mut done: impl FnMut(&mut [&mut EmbeddedDriver<T>]) -> bool,
+fn pump<T: StreamTerms, B: Backend>(
+    drivers: &mut [&mut EmbeddedDriver<T, B>],
+    mut done: impl FnMut(&mut [&mut EmbeddedDriver<T, B>]) -> bool,
 ) {
     // A deadline far above any load seen: a loaded host only slows the
     // drivers' duty cycles, so a shorter one fails tests that are right.
@@ -230,9 +232,9 @@ const BUDGET: Budget = Budget {
 };
 
 /// A publication on `a` and B's subscription of it, with B's image found.
-fn connected<T: StreamTerms>(
-    a: &mut EmbeddedDriver<T>,
-    b: &mut EmbeddedDriver<T>,
+fn connected<T: StreamTerms, B: Backend>(
+    a: &mut EmbeddedDriver<T, B>,
+    b: &mut EmbeddedDriver<T, B>,
     reliable: bool,
     stream_id: i32,
 ) -> (AggregateHandle, AggregateHandle) {
@@ -291,9 +293,9 @@ fn connected_required<T: StreamTerms>(
 
 /// Offers `count` numbered messages on lane 0 of `publication` while
 /// reading `reader` on `b`, until every one arrived in order.
-fn exchange<T: StreamTerms>(
-    a: &mut EmbeddedDriver<T>,
-    b: &mut EmbeddedDriver<T>,
+fn exchange<T: StreamTerms, B: Backend>(
+    a: &mut EmbeddedDriver<T, B>,
+    b: &mut EmbeddedDriver<T, B>,
     publication: &AggregateHandle,
     reader: &mut AggregateSubscription<T>,
     count: u32,
@@ -305,9 +307,9 @@ fn exchange<T: StreamTerms>(
 }
 
 /// [`exchange`] of the messages numbered `range` on `lane`.
-fn exchange_on<T: StreamTerms>(
-    a: &mut EmbeddedDriver<T>,
-    b: &mut EmbeddedDriver<T>,
+fn exchange_on<T: StreamTerms, B: Backend>(
+    a: &mut EmbeddedDriver<T, B>,
+    b: &mut EmbeddedDriver<T, B>,
     lane: &mut karyos_client::ClientPublication<T>,
     reader: &mut AggregateSubscription<T>,
     range: core::ops::Range<u32>,
@@ -317,9 +319,9 @@ fn exchange_on<T: StreamTerms>(
 
 /// [`exchange_on`] whose messages from `range.start` up to `sent` were
 /// already offered.
-fn exchange_from<T: StreamTerms>(
-    a: &mut EmbeddedDriver<T>,
-    b: &mut EmbeddedDriver<T>,
+fn exchange_from<T: StreamTerms, B: Backend>(
+    a: &mut EmbeddedDriver<T, B>,
+    b: &mut EmbeddedDriver<T, B>,
     lane: &mut karyos_client::ClientPublication<T>,
     reader: &mut AggregateSubscription<T>,
     sent: u32,
@@ -1703,9 +1705,7 @@ fn two_lanes_deliver_in_order_on_either_kind() {
 }
 
 /// The shared agents of `driver`.
-fn shared(
-    driver: &mut EmbeddedDriver,
-) -> &mut crate::agents::NetworkAgents<karyos_io::sockets::OsSocket> {
+fn shared(driver: &mut EmbeddedDriver) -> &mut crate::agents::NetworkAgents<Os> {
     match &mut driver.net.as_mut().unwrap().agents {
         super::Agents::Shared(agents) => agents,
         _ => panic!("not shared"),
@@ -1886,9 +1886,13 @@ mod linger;
 
 mod netem;
 
+mod any_backend;
+
 mod bind_time;
 
 mod failed_endpoint;
+
+mod failed_half;
 
 #[cfg(target_os = "linux")]
 mod idle_paths;
@@ -3520,7 +3524,10 @@ fn a_fixed_port_publisher_whose_port_is_taken_across_a_reset_fails() {
 }
 
 /// Posts an endpoint reset of `publication`'s route on A.
-fn force_reset<T: StreamTerms>(a: &EmbeddedDriver<T>, publication: &AggregateHandle) {
+fn force_reset<T: StreamTerms, B: Backend>(
+    a: &EmbeddedDriver<T, B>,
+    publication: &AggregateHandle,
+) {
     let (endpoint, alias) = a
         .net
         .as_ref()
@@ -5134,7 +5141,12 @@ fn the_endpoint_accounting_matches_its_use_through_adds_removals_and_a_reset() {
         )
     };
     let used = |a: &mut EmbeddedDriver, endpoint| {
-        let used = shared(a).sender.tx_commitment(endpoint).unwrap();
+        let used = a
+            .net
+            .as_ref()
+            .unwrap()
+            .shared_tx_commitment(endpoint)
+            .unwrap();
         (used.routes, used.queues, used.slots)
     };
     // Every endpoint's routes and queues open or close; then the two agree.

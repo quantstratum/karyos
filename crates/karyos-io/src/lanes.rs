@@ -168,9 +168,9 @@ pub struct SenderReport {
     pub drr: Report,
     /// Set when the call stopped on a failure.
     pub failure: Option<SenderFailure>,
-    /// The endpoint was resetting or retired (`Queue(NotActive)`): every
-    /// lane was ineligible for the rest of the call. Backpressure is the
-    /// DRR's own stop, `Stop::Backpressure`.
+    /// The endpoint was resetting or retired, or its backend waited for the
+    /// link (`Queue(NotActive)`): every lane was ineligible for the rest of
+    /// the call. Backpressure is the DRR's own stop, `Stop::Backpressure`.
     pub inactive: bool,
 }
 
@@ -420,8 +420,9 @@ impl<B: TxBackend, G: LaneGate> Source<'_, B, G> {
     fn without_entry(&mut self, lane: usize, stop: FlushStop) -> Service {
         match stop {
             FlushStop::Queue(QueueError::NotActive) => {
-                // The endpoint is resetting or retired: stop the call, as
-                // backpressure does, rather than an empty pass.
+                // The endpoint is resetting or retired, or waits for its
+                // link: stop the call, as backpressure does, rather than an
+                // empty pass.
                 self.inactive = true;
                 Service::Backpressure
             }

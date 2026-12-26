@@ -16,11 +16,15 @@ use std::sync::Mutex;
 use karyos_io::sockets::scripted::ScriptedSocket;
 
 use super::*;
+use crate::agents::test_backend::Scripted;
+
+pub(crate) mod any_backend;
+mod halves;
 
 type S = ScriptedSocket;
 
 /// A ping reply as a comparable pair.
-fn pong(event: &AgentEvent<S>) -> Option<(AgentKind, u64)> {
+fn pong(event: &AgentEvent<Scripted>) -> Option<(AgentKind, u64)> {
     match event {
         AgentEvent::Pong { agent, token } => Some((*agent, *token)),
         _ => None,
@@ -33,19 +37,23 @@ const MODES: [ThreadingMode; 3] = [
     ThreadingMode::Dedicated,
 ];
 
-fn new_agents(config: AgentConfig) -> (NetworkAgents<S>, AgentLinks<S>) {
+fn new_agents(config: AgentConfig) -> (NetworkAgents<Scripted>, AgentLinks<Scripted>) {
     network_agents(config).unwrap()
 }
 
-fn start(mode: ThreadingMode, agents: NetworkAgents<S>, config: AgentConfig) -> AgentRunner<S> {
+fn start(
+    mode: ThreadingMode,
+    agents: NetworkAgents<Scripted>,
+    config: AgentConfig,
+) -> AgentRunner<Scripted> {
     AgentRunner::start(mode, agents, config, YieldThenSleep::default).unwrap()
 }
 
 /// Collects `count` events from `link`, driving `agents` when they run on
 /// this thread, for 30 s at most.
 fn events(
-    link: &AgentLink<S>,
-    agents: &mut Option<NetworkAgents<S>>,
+    link: &AgentLink<Scripted>,
+    agents: &mut Option<(NetworkAgents<Scripted>, NetworkHalves<Scripted>)>,
     count: usize,
 ) -> Vec<(AgentKind, u64)> {
     let mut seen = Vec::new();
@@ -53,8 +61,8 @@ fn events(
     // before the agent threads were scheduled (karyos#1067).
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
-        if let Some(agents) = agents.as_mut() {
-            agents.do_work(0).unwrap();
+        if let Some((agents, halves)) = agents.as_mut() {
+            agents.do_work(halves, 0).unwrap();
         }
         while let Some(event) = link.take_event() {
             seen.extend(pong(&event));
@@ -68,7 +76,7 @@ fn events(
 }
 
 /// Waits until `runner` reports `kind` failed.
-fn wait_failed(runner: &AgentRunner<S>, kind: AgentKind) {
+fn wait_failed(runner: &AgentRunner<Scripted>, kind: AgentKind) {
     // A time limit, not 10 000 sleeps of 1 ms (karyos#1067).
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
@@ -276,12 +284,12 @@ fn the_configuration_is_checked() {
         },
     ] {
         assert!(matches!(
-            network_agents::<S>(config),
+            network_agents::<Scripted>(config),
             Err(AgentError::InvalidConfig(_))
         ));
     }
     assert!(
-        network_agents::<S>(AgentConfig {
+        network_agents::<Scripted>(AgentConfig {
             path_policy: crate::agents::data::PathPolicy {
                 backoff_max: crate::agents::data::MAX_PATH_BACKOFF,
                 ..crate::agents::data::PathPolicy::default()
@@ -302,13 +310,14 @@ fn a_command_needs_its_reply_slot() {
         ..AgentConfig::default()
     };
     let (mut agents, links) = new_agents(config);
+    let mut halves = NetworkHalves::for_agents(&agents);
     links.sender.ping(1).unwrap();
     links.sender.ping(2).unwrap();
     assert_eq!(
         links.sender.ping(3),
         Err(AgentError::Busy(AgentKind::Sender))
     );
-    agents.do_work(0).unwrap();
+    agents.do_work(&mut halves, 0).unwrap();
     assert_eq!(
         links.sender.take_event().as_ref().and_then(pong),
         Some((AgentKind::Sender, 1))
@@ -332,7 +341,8 @@ fn every_threading_mode_serves_stops_and_returns_the_agents() {
         };
         let (agents, links) = new_agents(config);
         let (mut local, runner) = if mode == ThreadingMode::Shared {
-            (Some(agents), None)
+            let halves = NetworkHalves::for_agents(&agents);
+            (Some((agents, halves)), None)
         } else {
             (None, Some(start(mode, agents, config)))
         };
@@ -343,22 +353,28 @@ fn every_threading_mode_serves_stops_and_returns_the_agents() {
         let received = events(&links.receiver, &mut local, 20);
         let sent = events(&links.sender, &mut local, 20);
         replies.push((received, sent));
-        let mut agents = match runner {
+        let (mut agents, mut halves) = match runner {
             Some(runner) => {
                 let stopped = runner.stop();
                 assert!(stopped.failures.is_empty() && stopped.late.is_empty());
-                stopped.into_agents().unwrap()
+                let agents = stopped.into_agents().unwrap();
+                let halves = NetworkHalves::for_agents(&agents);
+                (agents, halves)
             }
             None => {
                 links.receiver.request_stop();
                 links.sender.request_stop();
-                let mut agents = local.take().unwrap();
-                agents.do_work(0).unwrap();
-                agents
+                let (mut agents, mut halves) = local.take().unwrap();
+                agents.do_work(&mut halves, 0).unwrap();
+                (agents, halves)
             }
         };
         assert!(agents.is_stopped(), "{mode:?}");
-        assert_eq!(agents.do_work(0), Ok(0), "a stopped agent does nothing");
+        assert_eq!(
+            agents.do_work(&mut halves, 0),
+            Ok(0),
+            "a stopped agent does nothing"
+        );
     }
     assert!(replies.windows(2).all(|pair| pair[0] == pair[1]));
 }
@@ -482,14 +498,16 @@ fn an_agent_panic_is_reported_and_the_agent_returned() {
 fn agents_stop_when_the_conductor_is_gone() {
     let config = AgentConfig::default();
     let (mut agents, links) = new_agents(config);
+    let mut halves = NetworkHalves::for_agents(&agents);
     drop(links);
-    assert_eq!(agents.do_work(0), Ok(0));
+    assert_eq!(agents.do_work(&mut halves, 0), Ok(0));
     assert!(agents.is_stopped());
 
     let (mut agents, links) = new_agents(config);
+    let mut halves = NetworkHalves::for_agents(&agents);
     links.sender.ping(7).unwrap();
     drop(links);
-    assert!(agents.do_work(0).is_ok());
+    assert!(agents.do_work(&mut halves, 0).is_ok());
     assert!(agents.is_stopped());
 }
 
@@ -500,9 +518,10 @@ fn the_receiver_runs_before_the_sender() {
     let config = AgentConfig::default();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let (mut local, _links) = new_agents(config);
+    let mut halves = NetworkHalves::for_agents(&local);
     local.record_calls(&calls);
-    local.do_work(0).unwrap();
-    local.do_work(0).unwrap();
+    local.do_work(&mut halves, 0).unwrap();
+    local.do_work(&mut halves, 0).unwrap();
     assert_eq!(
         *calls.lock().unwrap(),
         [
@@ -641,6 +660,7 @@ fn every_agent_cell_carries_the_counter_its_label_names() {
         registration_replies_unsent: 32,
         bindings_reserved: 33,
         challenges_unbound: 34,
+        sm_boot_changed: 35,
         ..roles::SenderCounters::default()
     };
     let registrations = crate::sessions::register::RegistrationCounters {
@@ -702,6 +722,7 @@ fn every_agent_cell_carries_the_counter_its_label_names() {
         ("registration replies unsent", 32),
         ("receiver bindings reserved", 33),
         ("challenges unbound", 34),
+        ("status messages refused boot changed", 35),
         ("sender counters overflowed", 1),
     ];
     let values = sender_values(&sender, &registrations);

@@ -6,7 +6,9 @@
 //! karyos#1566), over the endpoint of [`endpoint`](super::endpoint).
 //!
 //! The halves of a sockets endpoint are `Send`, so each is its own seat and
-//! its own way back: opening and closing a seat does nothing. A reset and a
+//! its own way back: opening and closing a seat does nothing. Each is in a
+//! box, made on the conductor's thread when the endpoint opens or opens
+//! again, so the agent only moves a pointer. A reset and a
 //! retirement never wait, so they never answer [`Progress::NotYet`].
 
 #[cfg(test)]
@@ -28,8 +30,9 @@ use crate::backend::{BackendEpoch, InstanceId, OpenError, TxReport};
 ///
 /// An endpoint with a timed route ([`EndpointRequest::etf_route`]) sets
 /// `SO_REUSEPORT` before it binds. So [`Backend::open`] with such a route
-/// succeeds at an address that an older half with one still uses, where any
-/// other endpoint is refused.
+/// succeeds at an address that an older half with one still uses. On Linux the
+/// same holds for two multicast endpoints ([`EndpointRequest::multicast`]),
+/// which set `SO_REUSEADDR`. Any other endpoint is refused there.
 pub struct Sockets<O, F = fn() -> O>
 where
     F: FnMut() -> O,
@@ -102,8 +105,8 @@ where
     F: FnMut() -> O + 'static,
 {
     type Endpoint = SocketsHeld<O>;
-    type TxSeat = SocketsTx<O>;
-    type RxSeat = SocketsRx<O>;
+    type TxSeat = Box<SocketsTx<O>>;
+    type RxSeat = Box<SocketsRx<O>>;
 
     fn open(
         &mut self,
@@ -125,14 +128,14 @@ where
     fn join(
         &mut self,
         endpoint: &mut SocketsHeld<O>,
-        tx: SocketsTx<O>,
-        rx: SocketsRx<O>,
+        tx: Box<SocketsTx<O>>,
+        rx: Box<SocketsRx<O>>,
     ) -> Result<(), OpenError> {
         let named = (tx.capabilities().instance, tx.capabilities().epoch);
         if endpoint.joined.is_some() || named != (endpoint.instance, endpoint.epoch) {
             return Err(OpenError::HalvesNotJoined);
         }
-        let joined = SocketsEndpoint::join(tx, rx).map_err(|_| OpenError::HalvesNotJoined)?;
+        let joined = SocketsEndpoint::join(*tx, *rx).map_err(|_| OpenError::HalvesNotJoined)?;
         endpoint.joined = Some(joined);
         Ok(())
     }
@@ -188,8 +191,8 @@ where
     let capabilities = *endpoint.capabilities();
     match endpoint.split() {
         Ok((tx, rx)) => Ok(Seats {
-            tx,
-            rx,
+            tx: Box::new(tx),
+            rx: Box::new(rx),
             capabilities,
         }),
         Err(refused) => {
@@ -206,7 +209,7 @@ where
     }
 }
 
-impl<O: SocketOps + Send + 'static> Seat for SocketsTx<O> {
+impl<O: SocketOps + Send + 'static> Seat for Box<SocketsTx<O>> {
     type Half = Self;
     type Back = Self;
 
@@ -219,7 +222,7 @@ impl<O: SocketOps + Send + 'static> Seat for SocketsTx<O> {
     }
 }
 
-impl<O: SocketOps + Send + 'static> Seat for SocketsRx<O> {
+impl<O: SocketOps + Send + 'static> Seat for Box<SocketsRx<O>> {
     type Half = Self;
     type Back = Self;
 

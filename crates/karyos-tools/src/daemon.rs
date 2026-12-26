@@ -20,6 +20,11 @@
 //! [`Shutdown::Terminal`], logged as an error, whether or not a stop was
 //! requested, so that a supervisor sees the failure.
 //!
+//! The driver closes its network after [`Daemon::run`] has returned its result,
+//! when the daemon is dropped. That is not part of the shutdown linger: it
+//! waits for the network backend to finish its endpoints
+//! (`EmbeddedDriver::close_network`), which sockets do at once.
+//!
 //! The admission socket is served from the moment it exists (karyos#1356).
 //! The Archive's start waits for its agent, which makes its files durable,
 //! for as long as the disk takes; the thread that owns the driver runs duty

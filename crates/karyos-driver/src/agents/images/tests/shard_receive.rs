@@ -389,3 +389,117 @@ fn stopping_the_receiver_joins_its_shards_before_it_is_handed_back() {
     );
     drop(receiver);
 }
+
+/// karyos#1572: an error of the socket that a shard receives stops the
+/// endpoint's receiving half, which resets the endpoint; the shards of the
+/// new epoch receive its data.
+#[test]
+fn a_socket_error_on_a_shard_resets_the_endpoint_and_data_arrives_again() {
+    let (mut rig, b) = with_enc_shards(SHARDS, VERIFY, encrypted_rig);
+    let slot = established(&mut rig);
+    let (_conductor, mut subscriber) = image_subscriber(&rig, slot, 0, Role::Optional);
+    let messages = |from: u8| -> Vec<Vec<u8>> { (from..from + 8).map(|i| vec![i; 100]).collect() };
+    assert_eq!(
+        enc_deliver(&mut rig, &mut subscriber, &messages(0)),
+        messages(0)
+    );
+    let before = rig.agents.receiver.role.enc_shard_stats(b).unwrap();
+    assert!(before.received > 0);
+
+    rig.agents
+        .receiver
+        .role
+        .enc_shard_receive_error(b, karyos_io::sockets::ops::Errno::CONNABORTED);
+    for _ in 0..100 {
+        rig.round(true);
+    }
+    assert_eq!(rig.endpoints.counters().resets, 1);
+    assert!(rig.endpoints.is_active(b));
+    assert_eq!(
+        enc_deliver(&mut rig, &mut subscriber, &messages(8)),
+        messages(8)
+    );
+    let stats = rig.agents.receiver.role.enc_shard_stats(b).unwrap();
+    assert_eq!((stats.shards, stats.errors), (2, 0), "the shards are new");
+    assert!(stats.received > 0, "and receive: {stats:?}");
+}
+
+/// karyos#1573: a receiver gives its half back before it joins the shards of
+/// it, later in the same duty. A conductor that binds the port in between
+/// finds it held by the shards; it waits and binds it once they are gone.
+#[test]
+fn a_reset_waits_for_the_shards_that_still_hold_the_port() {
+    let (mut rig, b) = with_enc_shards(SHARDS, VERIFY, encrypted_rig);
+    let slot = established(&mut rig);
+    let (_conductor, mut subscriber) = image_subscriber(&rig, slot, 0, Role::Optional);
+    let messages = |from: u8| -> Vec<Vec<u8>> { (from..from + 8).map(|i| vec![i; 100]).collect() };
+    assert_eq!(
+        enc_deliver(&mut rig, &mut subscriber, &messages(0)),
+        messages(0)
+    );
+    let address = rig.endpoints.local_address(b);
+
+    rig.endpoints.reset(&rig.links, b).unwrap();
+    rig.agents
+        .sender
+        .do_work(&mut rig.halves.sender, rig.now)
+        .unwrap();
+    // The first part of the receiver's duty: the half goes back.
+    let receiver = &mut rig.agents.receiver;
+    let role = &mut receiver.role;
+    receiver
+        .core
+        .serve_commands(&mut rig.halves.receiver, &mut |command| {
+            role.command(command)
+        })
+        .unwrap();
+    assert!(role.enc_shard_stats(b).is_some(), "the shards still run");
+    rig.endpoints.poll(&rig.links, rig.now, |_| {}, |_| {});
+    assert_eq!(rig.endpoints.counters().reopens_waited, 1);
+    assert!(!rig.endpoints.is_active(b));
+
+    rig.until(true, |rig| rig.endpoints.is_active(b));
+    assert_eq!(rig.endpoints.local_address(b), address);
+    assert_eq!(rig.endpoints.counters().failed, 0);
+    assert_eq!(
+        enc_deliver(&mut rig, &mut subscriber, &messages(8)),
+        messages(8)
+    );
+}
+
+/// karyos#1566: a receiver that panics gives its half back while its shards
+/// still run, each with a handle on the same socket. The stop drops the agent,
+/// which joins the shards, and retires the endpoint: the port is free then.
+#[test]
+fn a_receiver_that_panicked_leaves_no_descriptor_of_its_shards() {
+    use crate::agents::{AgentCommand, AgentError, AgentKind, guarded};
+
+    let (mut rig, b) = with_enc_shards(SHARDS, VERIFY, encrypted_rig);
+    established(&mut rig);
+    let address = rig.endpoints.local_address(b).unwrap();
+    let open = rig.endpoints.len();
+
+    rig.links.receiver.post(|_| AgentCommand::Panic).unwrap();
+    let now = rig.now;
+    let (receiver, table) = (&mut rig.agents.receiver, &mut rig.halves.receiver);
+    assert_eq!(
+        guarded(AgentKind::Receiver, || receiver.do_work(table, now)),
+        Err(AgentError::Panicked(AgentKind::Receiver))
+    );
+    let halves = rig.halves.take_halves();
+    assert!(
+        rig.agents.receiver.role.enc_shard_stats(b).is_some(),
+        "the shards still run"
+    );
+    let retired = rig
+        .endpoints
+        .reclaim(&rig.links, rig.agents, halves, || now, |_| {});
+    assert_eq!(retired, open);
+    let bind = || std::net::UdpSocket::bind(address).map(drop);
+    // Another test's child process can hold a copy for a moment (karyos#1573).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Err(error) = bind() {
+        assert!(std::time::Instant::now() < deadline, "{error}");
+        std::thread::yield_now();
+    }
+}

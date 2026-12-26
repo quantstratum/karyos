@@ -81,9 +81,10 @@ struct Control {
 }
 
 impl Control {
-    /// The receiver's side: accepts the publisher's connection at `at`.
-    fn accept(at: SocketAddr) -> Self {
-        let listener = TcpListener::bind(at).unwrap();
+    /// The receiver's side: accepts the publisher's connection on
+    /// `listener`.
+    fn accept(listener: &TcpListener) -> Self {
+        let at = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + WAIT;
         loop {
@@ -472,12 +473,16 @@ fn publisher(split: Split, rate: u64, invalid_percent: u64) -> String {
         }
         let timed = phases.lap(1, timed);
         let sender = &mut rig.agents.sender;
-        let (result, allocations) = count_allocations(|| sender.do_work(now));
+        let tx_halves = &mut rig.halves.sender;
+        let (result, allocations) = count_allocations(|| sender.do_work(tx_halves, now));
         result.unwrap();
         sender_allocs += allocations;
         let timed = phases.lap(2, timed);
         // A's receiver duty: the SMs and NAKs of the image arrive here.
-        rig.agents.receiver.do_work(now).unwrap();
+        rig.agents
+            .receiver
+            .do_work(&mut rig.halves.receiver, now)
+            .unwrap();
         rig.endpoints.poll(&rig.links, now, |_| {}, |_| {});
         let _ = phases.lap(3, timed);
     }
@@ -583,7 +588,7 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
         (verify.verifiers > 0).then_some(usize::from(verify.verifiers)),
         "the pool runs"
     );
-    let mut control = Control::accept(split.control);
+    let mut control = Control::accept(&TcpListener::bind(split.control).unwrap());
     let deadline = Instant::now() + WAIT;
     while rig.events.is_empty() {
         assert!(Instant::now() < deadline, "no image installed");
@@ -650,6 +655,7 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
         let (done, intakes, busy, allocating) = (&done, &mut intakes, &mut busy, &mut allocating);
         let (receiver_allocs, iterations) = (&mut receiver_allocs, &mut iterations);
         let timeline = &mut timeline;
+        let rx_halves = &mut rig.halves.receiver;
         let receive = move || {
             while !done.load(Ordering::Acquire) {
                 let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap();
@@ -657,7 +663,7 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
                 let now = base + elapsed;
                 VIRTUAL_NOW.with(|cell| cell.set(now));
                 let timed = Instant::now();
-                let (work, allocations) = count_allocations(|| receiver.do_work(now));
+                let (work, allocations) = count_allocations(|| receiver.do_work(rx_halves, now));
                 let interval = u64::try_from(timed.elapsed().as_nanos()).unwrap();
                 *receiver_allocs += allocations;
                 if allocations > 0 && allocating.len() < allocating.capacity() {
@@ -695,7 +701,10 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
                 let now = rig.now;
                 VIRTUAL_NOW.with(|cell| cell.set(now));
                 let _ = image_conductor.duty_cycle().unwrap();
-                rig.agents.sender.do_work(now).unwrap();
+                rig.agents
+                    .sender
+                    .do_work(&mut rig.halves.sender, now)
+                    .unwrap();
                 rig.endpoints.poll(&rig.links, now, |_| {}, |_| {});
                 rig.images
                     .poll(&rig.links.sessions, &mut LaneSource::heap(), |_| {});
@@ -1011,9 +1020,8 @@ fn cpu_lists_name_their_cpus() {
 fn control_lines_carry_the_counts_of_both_sides() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
-    drop(listener);
     let receiving = std::thread::spawn(move || {
-        let mut control = Control::accept(at);
+        let mut control = Control::accept(&listener);
         let line = control.wait("end", std::thread::yield_now);
         control.send("done delivered=7 forged_received=3 samples=11");
         line

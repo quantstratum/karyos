@@ -1,0 +1,747 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The driver over a backend that is not the default one (ADR-0145 step 5,
+//! karyos#1566): the operating system's sockets behind seats and halves of its
+//! own, and the halves are not `Send`.
+//!
+//! Left for karyos#1588: a backend that finishes work without traffic.
+
+use super::*;
+use crate::agents::tests::any_backend::{Call, Device, Local};
+use crate::agents::{AgentCommand, AgentEvent, AgentKind, EndpointId};
+use crate::clock::SystemClock;
+use crate::diagnostics::ErrorCode;
+use crate::net::{DefaultBackend, EndpointPurpose, NetworkShutdown};
+use karyos_io::backend::OpenError;
+use karyos_io::sockets::OsSocket;
+use std::sync::Arc;
+
+type OsLocal = Local<OsSocket>;
+type LocalDriver = EmbeddedDriver<HeapTerms, OsLocal>;
+
+const MODES: [ThreadingMode; 3] = [
+    ThreadingMode::Shared,
+    ThreadingMode::Dedicated,
+    ThreadingMode::SharedNetwork,
+];
+
+fn config(threading: ThreadingMode) -> DriverConfig {
+    DriverConfig {
+        network: Some(NetworkConfig {
+            threading,
+            ..NetworkConfig::default()
+        }),
+        ..DriverConfig::default()
+    }
+}
+
+fn over(backend: OsLocal, config: DriverConfig) -> Result<LocalDriver, DriverError> {
+    EmbeddedDriver::with_backend(config, Box::new(SystemClock::new()), backend)
+}
+
+/// In every mode: open, send, receive, reset, send again, close. The backend
+/// and its endpoints stay on the thread of the driver, each half on that of
+/// its agent.
+#[test]
+fn a_driver_works_over_another_backend_in_every_mode() {
+    let conductor = std::thread::current().id();
+    for mode in MODES {
+        let (sender, receiver) = (OsLocal::os(), OsLocal::os());
+        let calls = [sender.calls.clone(), receiver.calls.clone()];
+        let mut a = over(sender, config(mode)).unwrap();
+        let mut b = over(receiver, config(mode)).unwrap();
+        let (publication, image) = connected(&mut a, &mut b, true, 10);
+        let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+        let mut lane = a
+            .publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap();
+        exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..64);
+        force_reset(&a, &publication);
+        pump(&mut [&mut a, &mut b], |drivers| {
+            drivers[0].net.as_ref().unwrap().reopened() == 1
+        });
+        exchange_on(&mut a, &mut b, &mut lane, &mut reader, 64..128);
+
+        drop((lane, reader));
+        for driver in [&mut a, &mut b] {
+            let shutdown = driver.close_network().unwrap();
+            assert!(shutdown.agents_stopped, "{mode:?}");
+            assert!(shutdown.failures.is_empty() && shutdown.late.is_empty());
+            assert!(shutdown.endpoints_retired >= 1, "{mode:?}");
+            assert_eq!(shutdown.endpoints_dropped, 0, "{mode:?}");
+        }
+        drop((a, b));
+        for call in [Call::Join, Call::Reset, Call::Reopen] {
+            assert_eq!(calls[0].threads(call), [conductor], "{mode:?} {call:?}");
+        }
+        for calls in &calls {
+            for call in [
+                Call::Open,
+                Call::Retire,
+                Call::DropEndpoint,
+                Call::DropBackend,
+            ] {
+                assert_eq!(calls.threads(call), [conductor], "{mode:?} {call:?}");
+            }
+            let agents = [AgentKind::Sender, AgentKind::Receiver].map(|agent| {
+                let used = calls.threads(Call::Use(agent));
+                assert_eq!(used.len(), 1, "{mode:?} {agent:?}");
+                assert_eq!(calls.threads(Call::OpenSeat(agent)), used);
+                assert_eq!(calls.threads(Call::Close(agent)), used);
+                used[0]
+            });
+            assert_eq!(agents[0] == conductor, mode == ThreadingMode::Shared);
+            assert_eq!(agents[0] != agents[1], mode == ThreadingMode::Dedicated);
+        }
+    }
+}
+
+/// A constructor that fails drops the backend before it returns, on the
+/// thread of its caller. Without a network it says so.
+#[test]
+fn a_failed_constructor_drops_the_backend() {
+    let me = std::thread::current().id();
+    let mut late = config(ThreadingMode::Dedicated);
+    late.network
+        .as_mut()
+        .unwrap()
+        .stream_defaults
+        .publication_linger = u64::MAX;
+    for (config, expected) in [
+        (DriverConfig::default(), DriverError::BackendWithoutNetwork),
+        (late, DriverError::InvalidConfig),
+    ] {
+        let backend = OsLocal::os();
+        let calls = backend.calls.clone();
+        assert_eq!(over(backend, config).unwrap_err(), expected);
+        assert_eq!(calls.threads(Call::DropBackend), [me], "{expected:?}");
+    }
+    let text = DriverError::BackendWithoutNetwork.to_string();
+    assert!(text.contains("a backend was given") && text.contains("the network is off"));
+}
+
+/// The same two failures, and a stream from end to end, of drivers whose
+/// streams live in shared regions.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ipc_driver_takes_a_backend() {
+    use karyos_sys::term_bytes::SharedTerms;
+
+    let over = |name: &str, backend, config, hellos| {
+        let dir = std::env::temp_dir().join(format!("karyos-ab-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&dir)
+            .unwrap();
+        let ipc = crate::admission::IpcConfig {
+            max_pending_hellos: hellos,
+            ..ipc_config(&dir)
+        };
+        let made = EmbeddedDriver::<SharedTerms, OsLocal>::with_ipc_backend(
+            config,
+            ipc,
+            Box::new(SystemClock::new()),
+            backend,
+        );
+        (made, dir)
+    };
+    let me = std::thread::current().id();
+    for (config, hellos, expected) in [
+        (
+            DriverConfig::default(),
+            2,
+            DriverError::BackendWithoutNetwork,
+        ),
+        (config(ThreadingMode::Shared), 0, DriverError::InvalidConfig),
+    ] {
+        let backend = OsLocal::os();
+        let calls = backend.calls.clone();
+        let (made, dir) = over("refused", backend, config, hellos);
+        assert_eq!(made.unwrap_err(), expected);
+        assert_eq!(calls.threads(Call::DropBackend), [me], "{expected:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    let (a, a_dir) = over("a", OsLocal::os(), config(ThreadingMode::Shared), 2);
+    let (b, b_dir) = over("b", OsLocal::os(), config(ThreadingMode::Shared), 2);
+    let (mut a, mut b) = (a.unwrap(), b.unwrap());
+    let (publication, image) = connected(&mut a, &mut b, true, 10);
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    exchange(&mut a, &mut b, &publication, &mut reader, 64);
+    drop((reader, a, b));
+    for dir in [a_dir, b_dir] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ipc_config(dir: &std::path::Path) -> crate::admission::IpcConfig {
+    let timeout = 5_000_000_000;
+    crate::admission::IpcConfig {
+        dir: dir.to_path_buf(),
+        max_pending_hellos: 2,
+        hello_timeout: timeout,
+        max_outbound_per_client: 8,
+        fetch_deadline: timeout,
+        max_exports_per_client: 16,
+        max_fetches_per_client: 4,
+        max_regions_per_fetch: 4,
+        max_fetch_bytes: 1 << 30,
+        max_tools: crate::admission::DEFAULT_MAX_TOOLS,
+        client_send_buffer: None,
+    }
+}
+
+/// A multicast channel whose two paths have addresses for documentation
+/// (RFC 5737), which no host has.
+fn unknown_paths() -> UdpConfig {
+    let path = |last| Interface::Address(IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)));
+    UdpConfig {
+        destination: Destination::Multicast {
+            group: SocketAddr::from(([239, 255, 0, 1], free_port())),
+            ttl: Some(0),
+        },
+        interface: None,
+        paths: vec![path(1), path(2)],
+        ..channel(ANY_PORT, true)
+    }
+}
+
+/// The backend says at the start whether it isolates paths.
+#[test]
+fn the_backend_says_whether_it_isolates_paths() {
+    for isolates in [false, true] {
+        let mut backend = OsLocal::os();
+        backend.isolates = isolates;
+        let mut driver = over(backend, config(ThreadingMode::Shared)).unwrap();
+        assert_eq!(driver.net.as_ref().unwrap().paths_isolated(), isolates);
+        if !isolates {
+            let refused = driver.add_network_subscription(10, &unknown_paths());
+            assert_eq!(refused.unwrap_err(), DriverError::UnsupportedChannel);
+        }
+    }
+}
+
+/// A refusal of the operating system's names the address it does not know,
+/// but over the default backend it stays as it was.
+#[test]
+fn a_refused_path_names_the_address_that_the_system_does_not_know() {
+    use crate::net::subscribe::path_refusal;
+
+    let refused = DriverError::UnsupportedChannel;
+    let unknown = DriverError::UnknownInterface {
+        interface: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+    };
+    let mut channel = unknown_paths();
+    assert_eq!(path_refusal::<OsLocal>(&channel, refused), unknown);
+    assert_eq!(path_refusal::<DefaultBackend>(&channel, refused), refused);
+    channel.paths = vec![
+        Interface::Address(LOOPBACK),
+        Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+    ];
+    assert_eq!(path_refusal::<OsLocal>(&channel, refused), refused);
+
+    // Only Linux looks the interfaces up.
+    #[cfg(target_os = "linux")]
+    {
+        let mut backend = OsLocal::os();
+        backend.isolates = true;
+        let mut driver = over(backend, config(ThreadingMode::Shared)).unwrap();
+        let answer = driver.add_network_subscription(10, &unknown_paths());
+        assert_eq!(answer.unwrap_err(), unknown);
+        let answer = driver.add_network_publication(aggregate(11, 3, 1), &unknown_paths());
+        assert_eq!(answer.unwrap_err(), unknown);
+    }
+}
+
+/// An add at the address of an endpoint that fails for good is refused as
+/// retryable while a half of it is out, and opens a new endpoint once the
+/// failed one has gone.
+#[test]
+fn an_add_waits_for_a_failing_endpoint_to_go() {
+    let mut backend = Local::new();
+    backend.refuse = Some(AgentKind::Sender);
+    let mut driver = EmbeddedDriver::with_backend(
+        config(ThreadingMode::Shared),
+        Box::new(SystemClock::new()),
+        backend,
+    )
+    .unwrap();
+    // Scripted sockets: nothing binds the port.
+    let there = channel(SocketAddr::new(LOOPBACK, 4001), true);
+    let first = driver.add_network_subscription(10, &there).unwrap();
+    let _ = driver.do_work().unwrap();
+    for stream in [10, 11] {
+        let refused = driver.add_network_subscription(stream, &there);
+        assert_eq!(refused.unwrap_err(), DriverError::NetworkBusy);
+    }
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints_failed() == 1
+    });
+    let next = driver.add_network_subscription(11, &there).unwrap();
+    assert_ne!(next.endpoint(), first.endpoint());
+}
+
+/// A multicast endpoint that fails, or is being reset, makes an add of its
+/// group wait on its own interface only (scripted interfaces). One that names
+/// no interface can mean either, so it waits too.
+#[test]
+fn an_add_on_another_interface_does_not_wait() {
+    let group = SocketAddr::from(([239, 255, 0, 1], 4001));
+    let on = |interface: [u8; 4], port| UdpConfig {
+        destination: Destination::Multicast {
+            group: SocketAddr::new(group.ip(), port),
+            ttl: None,
+        },
+        interface: Some(Interface::Address(IpAddr::from(interface))),
+        ..channel(group, true)
+    };
+    let (one, other) = ([10, 77, 0, 1], [10, 78, 0, 1]);
+    for resets in [false, true] {
+        let mut backend = Local::new();
+        backend.refuse = (!resets).then_some(AgentKind::Sender);
+        let mut driver = EmbeddedDriver::with_backend(
+            config(ThreadingMode::Shared),
+            Box::new(SystemClock::new()),
+            backend,
+        )
+        .unwrap();
+        let first = driver.add_network_subscription(10, &on(one, 4001)).unwrap();
+        let _ = driver.do_work().unwrap();
+        let net = driver.net.as_mut().unwrap();
+        if resets {
+            net.endpoints.reset(&net.links, first.endpoint()).unwrap();
+        } else {
+            assert!(net.endpoints.is_failing(first.endpoint()));
+            let same = driver.add_network_subscription(11, &on(one, 4001));
+            assert_eq!(same.unwrap_err(), DriverError::NetworkBusy);
+        }
+        let any = driver.add_network_subscription(11, &on([0; 4], 4001));
+        assert_eq!(any.unwrap_err(), DriverError::NetworkBusy, "{resets}");
+        let second = driver.add_network_subscription(11, &on(other, 4001));
+        assert_ne!(second.unwrap().endpoint(), first.endpoint(), "{resets}");
+    }
+}
+
+/// An etf add whose priority is held only by an endpoint that fails for good,
+/// or that nobody uses any more, is retryable. One in use still refuses it.
+#[test]
+fn an_etf_add_waits_for_a_failing_endpoint_to_go() {
+    let etf = karyos_io::backend::EtfQueue {
+        interface: 7,
+        priority: 3,
+        delta_ns: 100_000,
+    };
+    let shared = DriverError::TimedNetworkUnsupported {
+        reason: crate::error::TimedNetworkUnsupported::EtfPriorityShared,
+    };
+    let bind = SocketAddr::new(LOOPBACK, 0);
+    for fails in [false, true] {
+        let mut backend = Local::new();
+        backend.refuse = fails.then_some(AgentKind::Sender);
+        let mut driver = EmbeddedDriver::with_backend(
+            config(ThreadingMode::Shared),
+            Box::new(SystemClock::new()),
+            backend,
+        )
+        .unwrap();
+        let net = driver.net.as_mut().unwrap();
+        let first = net.hold_etf_endpoint(bind, etf).unwrap();
+        assert_eq!(net.hold_etf_endpoint(bind, etf), Err(shared), "in use");
+        if fails {
+            let _ = driver.do_work().unwrap();
+        } else {
+            net.release_send_endpoint(first);
+        }
+        let net = driver.net.as_mut().unwrap();
+        let busy = Err(DriverError::NetworkBusy);
+        assert_eq!(net.hold_etf_endpoint(bind, etf), busy, "{fails}");
+        pump(&mut [&mut driver], |drivers| {
+            drivers[0].net.as_ref().unwrap().endpoints.is_empty()
+        });
+        let net = driver.net.as_mut().unwrap();
+        assert_ne!(net.hold_etf_endpoint(bind, etf).unwrap(), first);
+    }
+}
+
+/// A driver over scripted sockets, so nothing binds a port, with a
+/// subscription, whose endpoint is attached.
+fn over_device(device: impl FnOnce(&mut Local)) -> (EmbeddedDriver<HeapTerms, Local>, EndpointId) {
+    let mut backend = Local::new();
+    device(&mut backend);
+    let mut driver = EmbeddedDriver::with_backend(
+        config(ThreadingMode::Shared),
+        Box::new(SystemClock::new()),
+        backend,
+    )
+    .unwrap();
+    let there = channel(SocketAddr::new(LOOPBACK, 4001), true);
+    let endpoint = driver
+        .add_network_subscription(10, &there)
+        .unwrap()
+        .endpoint();
+    pump(&mut [&mut driver], |drivers| {
+        let net = drivers[0].net.as_ref().unwrap();
+        net.endpoints.is_active(endpoint)
+    });
+    (driver, endpoint)
+}
+
+/// A reset that waits for the device is no work, so the conductor's idle
+/// strategy is reached, and each cycle asks once. It ends once the device
+/// is ready.
+#[test]
+fn a_reset_that_waits_for_the_device_is_no_work() {
+    let mut device = Arc::default();
+    let (mut driver, endpoint) = over_device(|backend| device = Arc::clone(&backend.device));
+    device.lock().unwrap().busy = Some((Call::Reset, Ok(())));
+    let net = driver.net.as_mut().unwrap();
+    net.endpoints.reset(&net.links, endpoint).unwrap();
+    pump(&mut [&mut driver], |_| Device::asked(&device) >= 1);
+    for _ in 0..10 {
+        let asked = Device::asked(&device);
+        assert_eq!(driver.do_work(), Ok(0));
+        assert_eq!(Device::asked(&device), asked + 1);
+    }
+    device.lock().unwrap().busy = None;
+    pump(&mut [&mut driver], |drivers| {
+        let net = drivers[0].net.as_ref().unwrap();
+        net.reopened() == 1 && net.endpoints.is_active(endpoint)
+    });
+}
+
+/// The records of `driver`'s error log.
+fn records<B: Backend>(driver: &EmbeddedDriver<HeapTerms, B>) -> Vec<(u32, [u64; 2], String)> {
+    let mut found = Vec::new();
+    let _ = driver.error_log().scan(&mut 0, |record| {
+        found.push((record.code, record.key, record.message.to_string()));
+    });
+    found
+}
+
+/// In Shared mode no reset runs into a bound of zero: the conductor starts it
+/// for an agent in the same call of the table that looks at the bounds.
+#[test]
+fn a_reset_in_shared_mode_keeps_a_bound_of_zero() {
+    let zero = |backend: &mut Local| backend.detach_bound = Some(std::time::Duration::ZERO);
+    let (mut driver, endpoint) = over_device(zero);
+    let links = driver.net.as_ref().unwrap().links();
+    assert!(links.sender.post_event(AgentEvent::ResetRequested {
+        endpoint,
+        standing: None,
+    }));
+    pump(&mut [&mut driver], |drivers| {
+        let net = drivers[0].net.as_ref().unwrap();
+        assert_eq!(net.endpoints_failed(), 0);
+        net.reopened() == 1 && net.endpoints.is_active(endpoint)
+    });
+}
+
+/// A backend that has nothing left to serve ends the driver (ADR-0145 rule
+/// 9), here without any endpoint, in every mode: one error, one record and the
+/// terminal state. It is polled on until the close, and its answer no longer
+/// counts.
+#[test]
+fn a_backend_with_nothing_left_ends_the_driver() {
+    let conductor = std::thread::current().id();
+    for mode in MODES {
+        let backend = OsLocal::os();
+        let (device, calls) = (Arc::clone(&backend.device), backend.calls.clone());
+        let mut driver = over(backend, config(mode)).unwrap();
+        for polls in 1..4 {
+            driver.do_work().unwrap();
+            assert_eq!(Device::polls(&device), polls, "once per cycle");
+        }
+        assert!(!driver.is_terminal());
+        device.lock().unwrap().ended = true;
+        assert_eq!(driver.do_work(), Err(DriverError::BackendEnded), "{mode:?}");
+        assert!(driver.is_terminal(), "{mode:?}");
+        for polls in 5..8 {
+            driver.do_work().unwrap();
+            assert_eq!(Device::polls(&device), polls, "{mode:?}");
+        }
+        let records = records(&driver);
+        let [(code, key, message)] = &records[..] else {
+            panic!("{mode:?}: {records:?}");
+        };
+        assert_eq!((*code, *key), (ErrorCode::BackendEnded as u32, [0, 0]));
+        assert!(message.contains("nothing left to serve") && message.contains("terminal"));
+        assert_eq!(calls.threads(Call::Poll), [conductor], "{mode:?}");
+        let _ = driver.close_network();
+        let polls = Device::polls(&device);
+        let _ = driver.do_work();
+        assert_eq!(Device::polls(&device), polls, "closed: {mode:?}");
+    }
+}
+
+/// The backend is polled on after an agent has failed. When its end comes in
+/// the cycle of that failure or later, it is the error of the cycle, and the
+/// error log has both, once each.
+#[test]
+fn a_backend_can_end_after_an_agent_failed() {
+    let agent = AgentKind::Receiver;
+    let failed = Err(DriverError::NetworkAgent { agent });
+    for cycles in [0, 1, 3] {
+        let mut device = Arc::default();
+        let (mut driver, _) = over_device(|backend| device = Arc::clone(&backend.device));
+        let links = driver.net.as_ref().unwrap().links();
+        links.receiver.post(|_reply| AgentCommand::Panic).unwrap();
+        for _ in 0..cycles {
+            let polls = Device::polls(&device);
+            assert_eq!(driver.do_work(), failed);
+            assert_eq!(Device::polls(&device), polls + 1);
+        }
+        assert!(!driver.is_terminal());
+        device.lock().unwrap().ended = true;
+        assert_eq!(driver.do_work(), Err(DriverError::BackendEnded), "{cycles}");
+        assert!(driver.is_terminal(), "{cycles}");
+        assert_eq!(driver.do_work(), failed, "{cycles}");
+        let codes: Vec<_> = records(&driver)
+            .iter()
+            .map(|(code, key, _)| (*code, *key))
+            .collect();
+        let expected = [
+            (ErrorCode::NetworkAgentFailed as u32, [2, 0]),
+            (ErrorCode::BackendEnded as u32, [0, 0]),
+        ];
+        assert_eq!(codes, expected, "{cycles}");
+    }
+}
+
+/// The end of the last port also ends the driver when it shows in a failed
+/// open, or in a reset or a retirement past the bound of the backend. The
+/// endpoint still fails with its own reason.
+#[test]
+fn a_backend_can_end_with_an_endpoint_that_fails() {
+    for call in [Call::Open, Call::Reset, Call::Retire] {
+        let mut device = Arc::default();
+        let (mut driver, endpoint) = over_device(|backend| device = Arc::clone(&backend.device));
+        *device.lock().unwrap() = Device {
+            busy: Some((call, Err(OpenError::BoundExpired))),
+            ended: true,
+            ..Device::default()
+        };
+        let net = driver.net.as_mut().unwrap();
+        match call {
+            Call::Open => {
+                let there = channel(SocketAddr::new(LOOPBACK, 4002), true);
+                let refused = driver.add_network_subscription(11, &there);
+                assert_eq!(refused.unwrap_err(), DriverError::NetworkEndpoint);
+            }
+            Call::Reset => net.endpoints.reset(&net.links, endpoint).unwrap(),
+            _ => net.release_send_endpoint(endpoint),
+        }
+        assert_eq!(driver.do_work(), Err(DriverError::BackendEnded), "{call:?}");
+        assert!(driver.is_terminal(), "{call:?}");
+        let failed = u64::from(call != Call::Open);
+        pump(&mut [&mut driver], |drivers| {
+            drivers[0].net.as_ref().unwrap().endpoints_failed() == failed
+        });
+        let records = records(&driver);
+        let of = |wanted: ErrorCode| {
+            let found = records.iter().filter(|(code, ..)| *code == wanted as u32);
+            u64::try_from(found.count()).unwrap()
+        };
+        assert_eq!(of(ErrorCode::BackendEnded), 1, "{call:?}");
+        assert_eq!(of(ErrorCode::EndpointFailed), failed, "{call:?}");
+    }
+}
+
+/// A close over a backend whose endpoints need time, which it learns only from
+/// `poll`: it waits for them in every mode, and one past its bound ends too.
+#[test]
+fn a_close_waits_for_the_backend() {
+    for mode in MODES {
+        for expires in [false, true] {
+            let backend = OsLocal::os();
+            let device = Arc::clone(&backend.device);
+            let mut driver = over(backend, config(mode)).unwrap();
+            for stream in [10, 11] {
+                driver
+                    .add_network_subscription(stream, &channel(ANY_PORT, true))
+                    .unwrap();
+            }
+            pump(&mut [&mut driver], |drivers| {
+                let net = drivers[0].net.as_ref().unwrap();
+                net.send_endpoints
+                    .iter()
+                    .all(|row| net.endpoints.is_active(row.endpoint))
+            });
+            let open = driver.net.as_ref().unwrap().endpoints.len();
+            *device.lock().unwrap() = Device {
+                takes: Some(20_000_000),
+                expires,
+                ..Device::default()
+            };
+            let began = std::time::Instant::now();
+            let shutdown = driver.close_network().unwrap();
+            assert!(began.elapsed() >= std::time::Duration::from_millis(20));
+            assert!(shutdown.agents_stopped, "{mode:?}");
+            let ended = (shutdown.endpoints_retired, shutdown.endpoints_dropped);
+            let expected = if expires { (0, open) } else { (open, 0) };
+            assert_eq!(ended, expected, "{mode:?}");
+            let of_failed = records(&driver)
+                .into_iter()
+                .filter(|(code, ..)| *code == ErrorCode::EndpointFailed as u32);
+            assert_eq!(of_failed.count(), if expires { open } else { 0 });
+        }
+    }
+}
+
+/// After an agent has failed a reset in progress stands still, while the
+/// backend is polled on. The close finishes it, and its endpoint is dropped.
+#[test]
+fn a_reset_stands_still_after_an_agent_failed() {
+    let (mut device, mut calls) = (Arc::default(), None);
+    let (mut driver, endpoint) = over_device(|backend| {
+        device = Arc::clone(&backend.device);
+        calls = Some(backend.calls.clone());
+    });
+    device.lock().unwrap().busy = Some((Call::Reset, Ok(())));
+    let net = driver.net.as_mut().unwrap();
+    net.endpoints.reset(&net.links, endpoint).unwrap();
+    pump(&mut [&mut driver], |_| Device::asked(&device) >= 1);
+    let links = driver.net.as_ref().unwrap().links();
+    links.sender.post(|_reply| AgentCommand::Panic).unwrap();
+    assert!(driver.do_work().is_err());
+    let seen = || {
+        let device = device.lock().unwrap();
+        (device.asked, device.polls)
+    };
+    let (asked, polls) = seen();
+    for _ in 0..5 {
+        assert!(driver.do_work().is_err());
+    }
+    assert_eq!(seen(), (asked, polls + 5));
+
+    device.lock().unwrap().busy = None;
+    let shutdown = driver.close_network().unwrap();
+    assert_eq!(shutdown.endpoints_retired, 0);
+    assert_eq!(shutdown.endpoints_dropped, 1);
+    let calls = calls.unwrap();
+    assert!(calls.threads(Call::Reopen).is_empty() && calls.threads(Call::Retire).is_empty());
+    assert_eq!(calls.threads(Call::DropEndpoint).len(), 1);
+}
+
+/// An add that cannot share an endpoint is refused as retryable from the
+/// start of its reset to the end: then the endpoint retires here, since nobody
+/// holds it, and the add opens a new one.
+#[test]
+fn an_add_waits_for_a_reset_at_its_address() {
+    let (mut driver, endpoint) = over_device(|_| {});
+    let there = SocketAddr::new(LOOPBACK, 4001);
+    let add = |driver: &mut EmbeddedDriver<HeapTerms, Local>, share| {
+        let net = driver.net.as_mut().unwrap();
+        net.hold_for(there, None, EndpointPurpose::Data, share)
+    };
+    let net = driver.net.as_mut().unwrap();
+    net.endpoints.reset(&net.links, endpoint).unwrap();
+    assert_eq!(
+        add(&mut driver, true),
+        Ok(endpoint),
+        "a shared one joins it"
+    );
+    let net = driver.net.as_mut().unwrap();
+    net.release_send_endpoint(endpoint);
+    net.release_send_endpoint(endpoint);
+    let mut refused = 0;
+    let next = loop {
+        match add(&mut driver, false) {
+            Err(DriverError::NetworkBusy) => refused += 1,
+            added => break added.unwrap(),
+        }
+        assert!(refused < 1000);
+        let _ = driver.do_work().unwrap();
+    };
+    assert_ne!(next, endpoint);
+    let net = driver.net.as_ref().unwrap();
+    assert_eq!(net.reopened(), 1);
+    assert_eq!(net.endpoints.len(), 1, "the reset one retired first");
+}
+
+/// `Debug` asks nothing of the backend, which has none here, and shows
+/// nothing of it.
+#[test]
+fn a_driver_is_debug_over_any_backend() {
+    fn debug<B: Backend>(
+        driver: &EmbeddedDriver<HeapTerms, B>,
+        shutdown: &NetworkShutdown<HeapTerms, B>,
+    ) -> String {
+        format!("{driver:?} {shutdown:?}")
+    }
+    let mut driver = over(OsLocal::os(), config(ThreadingMode::Dedicated)).unwrap();
+    let shutdown = driver.close_network().unwrap();
+    let text = debug(&driver, &shutdown);
+    assert!(text.contains("EmbeddedDriver {") && text.contains("NetworkShutdown {"));
+    assert!(
+        !text.contains("Local") && !text.contains("Sockets"),
+        "{text}"
+    );
+}
+
+/// The driver over halves that are not `Send` is not `Send` (ADR-0145 rule
+/// 4): with it, the last line would name two impls and not compile.
+#[test]
+fn a_driver_over_halves_that_are_not_send_is_not_send() {
+    trait Ambiguous<A> {
+        fn once() {}
+    }
+    struct IsSend;
+    impl<T> Ambiguous<()> for T {}
+    impl<T: Send> Ambiguous<IsSend> for T {}
+    <LocalDriver as Ambiguous<_>>::once();
+}
+
+/// The methods of the driver are there over any backend: one of each `impl`
+/// block that has one for this module. A block without `B` still compiles
+/// and is there for the default backend only, so the sources are read too.
+#[test]
+fn every_method_of_the_driver_is_there_over_any_backend() {
+    let _ = LocalDriver::set_network_trace_hook;
+    let _ = LocalDriver::deregister_guard_sender;
+    let _ = LocalDriver::recording_reader;
+    let _ = LocalDriver::generations;
+    let _ = LocalDriver::connect;
+    let _ = LocalDriver::fences_pending;
+    let _ = LocalDriver::finish_replay;
+    #[cfg(target_os = "linux")]
+    let _ = LocalDriver::held_hellos;
+    let _ = LocalDriver::ipc_stream;
+    let _ = LocalDriver::network_image;
+    let _ = LocalDriver::network_subscription_address;
+    let _ = LocalDriver::add_network_publication;
+    let _ = LocalDriver::wire_key_counters;
+    let _ = LocalDriver::add_image_aggregate;
+    let _ = LocalDriver::do_work;
+
+    // The constructors of the default backend, and nothing else.
+    let allowed = ["EmbeddedDriver<HeapTerms>", "EmbeddedDriver<SharedTerms>"];
+    let mut blocks = 0;
+    let mut dirs = vec![std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src"
+    ))];
+    let mut found = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for part in source.split("\nimpl").skip(1) {
+                let head = part.split('{').next().unwrap().trim();
+                let Some((_, driver)) = head.split_once("EmbeddedDriver") else {
+                    continue;
+                };
+                blocks += 1;
+                if !driver.ends_with(", B>") {
+                    found.push(format!("EmbeddedDriver{driver}"));
+                }
+            }
+        }
+    }
+    found.sort();
+    assert_eq!(found, allowed, "a block for the default backend only");
+    assert!(blocks >= 18, "{blocks}");
+}

@@ -14,17 +14,18 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use karyos_io::sockets::OsSocket;
+use karyos_io::backend::driver::EndpointRequest;
 use karyos_io::sockets::endpoint::SocketsConfig;
 use karyos_protocol::network::{Alias, Identity, Lanes, SetupAnnounce, TermParams};
 
 use super::super::endpoints::{EndpointEvent, Endpoints};
 use super::super::{AgentCommand, AgentConfig, AgentLinks, NetworkAgents, network_agents};
 use super::*;
+use crate::agents::test_backend::Os;
 use crate::sessions::send::Publication;
 
-type Agents = NetworkAgents<OsSocket>;
-type Links = AgentLinks<OsSocket>;
+type Agents = NetworkAgents<Os>;
+type Links = AgentLinks<Os>;
 
 const MS: u64 = 1_000_000;
 
@@ -202,12 +203,13 @@ struct Rig {
     /// A second publisher's log, with [`Rig::second_publisher`].
     second: Option<super::super::data::testing::TestLog>,
     agents: Agents,
+    halves: crate::agents::NetworkHalves<Os>,
     links: Links,
-    endpoints: Endpoints<OsSocket>,
+    endpoints: Endpoints<Os>,
     images: ImageTable,
     events: Vec<ImageEvent>,
     /// The network trace events the agents answered (P2.12 step 3).
-    trace_events: Vec<crate::agents::AgentEvent<OsSocket>>,
+    trace_events: Vec<crate::agents::AgentEvent<Os>>,
     now: u64,
     /// The sender agent no longer runs: its publisher is silent, no DATA
     /// and no heartbeat of any kind.
@@ -231,7 +233,7 @@ impl Rig {
         if let Some(tune) = setup.tune {
             tune(&mut config);
         }
-        let (mut agents, links) = network_agents::<OsSocket>(config).unwrap();
+        let (mut agents, links) = network_agents::<Os>(config).unwrap();
         VIRTUAL_NOW.with(|now| now.set(0));
         agents.sender.role.set_clock(virtual_now);
         agents.receiver.role.set_clock(virtual_now);
@@ -241,6 +243,7 @@ impl Rig {
         if let Some(delay) = setup.nak_delay {
             agents.receiver.role.fix_nak_delay(delay);
         }
+        let halves = crate::agents::NetworkHalves::for_agents(&agents);
         let mut rig = Self {
             publisher: EndpointId(u32::MAX),
             control: None,
@@ -248,8 +251,9 @@ impl Rig {
             log: None,
             second: None,
             agents,
+            halves,
             links,
-            endpoints: Endpoints::new(&config),
+            endpoints: Endpoints::new(&config, Os::default()),
             images: ImageTable::new(config.sessions.max_images, setup.template),
             events: Vec::new(),
             now: 0,
@@ -257,17 +261,13 @@ impl Rig {
             sender_stopped: false,
             events_full: false,
         };
-        let loopback = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
         // Split over two hosts, this process opens only its own side's
         // endpoint, bound to that side's address.
         let side = setup.two_host.map(|split| split.side);
         let mut open_at = |address: Option<SocketAddr>| {
             rig.endpoints
-                .open(
-                    &rig.links,
-                    address.map_or(loopback, SocketsConfig::new),
-                    OsSocket::new(),
-                )
+                .open(&rig.links, address.map_or(loopback, EndpointRequest::new))
                 .unwrap()
         };
         let a = if side == Some(HostSide::Receiver) {
@@ -280,22 +280,18 @@ impl Rig {
         } else {
             open_at(setup.two_host.map(|split| split.receiver))
         };
-        let control = setup.control_group.then(|| {
-            rig.endpoints
-                .open(&rig.links, loopback, OsSocket::new())
-                .unwrap()
-        });
-        let solicit = setup.solicit.then(|| {
-            rig.endpoints
-                .open(&rig.links, loopback, OsSocket::new())
-                .unwrap()
-        });
+        let control = setup
+            .control_group
+            .then(|| rig.endpoints.open(&rig.links, loopback).unwrap());
+        let solicit = setup
+            .solicit
+            .then(|| rig.endpoints.open(&rig.links, loopback).unwrap());
         let endpoints = if side.is_some() { 1 } else { 2 }
             + usize::from(control.is_some())
             + usize::from(solicit.is_some());
         let mut opened = 0;
         for _ in 0..100 {
-            rig.agents.do_work(0).unwrap();
+            rig.agents.do_work(&mut rig.halves, 0).unwrap();
             rig.endpoints.poll(
                 &rig.links,
                 rig.now,
@@ -422,13 +418,14 @@ impl Rig {
         if let Some(tune) = setup.tune {
             tune(&mut config);
         }
-        let (mut agents, links) = network_agents::<OsSocket>(config).unwrap();
+        let (mut agents, links) = network_agents::<Os>(config).unwrap();
         VIRTUAL_NOW.with(|now| now.set(0));
         agents.sender.role.set_clock(virtual_now);
         agents.receiver.role.set_clock(virtual_now);
         if !setup.repairs {
             agents.sender.role.ignore_naks();
         }
+        let halves = crate::agents::NetworkHalves::for_agents(&agents);
         let mut rig = Self {
             publisher: EndpointId(u32::MAX),
             control: None,
@@ -436,8 +433,9 @@ impl Rig {
             log: None,
             second: None,
             agents,
+            halves,
             links,
-            endpoints: Endpoints::new(&config),
+            endpoints: Endpoints::new(&config, Os::default()),
             images: ImageTable::new(config.sessions.max_images, setup.template),
             events: Vec::new(),
             now: 0,
@@ -445,16 +443,12 @@ impl Rig {
             sender_stopped: false,
             events_full: false,
         };
-        let loopback = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
-        let mut open = || {
-            rig.endpoints
-                .open(&rig.links, loopback, OsSocket::new())
-                .unwrap()
-        };
+        let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let mut open = || rig.endpoints.open(&rig.links, loopback).unwrap();
         let (a, a2, b, b2) = (open(), open(), open(), open());
         let mut opened = 0;
         for _ in 0..100 {
-            rig.agents.do_work(0).unwrap();
+            rig.agents.do_work(&mut rig.halves, 0).unwrap();
             rig.endpoints.poll(
                 &rig.links,
                 rig.now,
@@ -549,9 +543,12 @@ impl Rig {
             while self.links.sender.post_event(filler()) {}
         }
         if self.sender_stopped {
-            self.agents.receiver.do_work(self.now).unwrap();
+            self.agents
+                .receiver
+                .do_work(&mut self.halves.receiver, self.now)
+                .unwrap();
         } else {
-            self.agents.do_work(self.now).unwrap();
+            self.agents.do_work(&mut self.halves, self.now).unwrap();
         }
         if self.events_full {
             std::thread::sleep(Duration::from_micros(200));
@@ -601,14 +598,11 @@ impl Rig {
         identity: Identity,
         guard: Option<super::super::data::GuardSpec>,
     ) -> EndpointId {
-        let loopback = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
-        let a2 = self
-            .endpoints
-            .open(&self.links, loopback, OsSocket::new())
-            .unwrap();
+        let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let a2 = self.endpoints.open(&self.links, loopback).unwrap();
         let mut opened = false;
         for _ in 0..100 {
-            self.agents.do_work(self.now).unwrap();
+            self.agents.do_work(&mut self.halves, self.now).unwrap();
             self.endpoints.poll(
                 &self.links,
                 self.now,
@@ -663,14 +657,11 @@ impl Rig {
         announce: SetupAnnounce,
         joins: Option<Lanes<u64>>,
     ) -> EndpointId {
-        let loopback = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
-        let b2 = self
-            .endpoints
-            .open(&self.links, loopback, OsSocket::new())
-            .unwrap();
+        let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let b2 = self.endpoints.open(&self.links, loopback).unwrap();
         let mut opened = false;
         for _ in 0..100 {
-            self.agents.do_work(self.now).unwrap();
+            self.agents.do_work(&mut self.halves, self.now).unwrap();
             self.endpoints.poll(
                 &self.links,
                 self.now,
@@ -685,13 +676,10 @@ impl Rig {
         // Its own control group (karyos#1064), sending to itself as the
         // first path's does.
         let control_group = setup.control_group.then(|| {
-            let control = self
-                .endpoints
-                .open(&self.links, loopback, OsSocket::new())
-                .unwrap();
+            let control = self.endpoints.open(&self.links, loopback).unwrap();
             let mut opened = false;
             for _ in 0..100 {
-                self.agents.do_work(self.now).unwrap();
+                self.agents.do_work(&mut self.halves, self.now).unwrap();
                 self.endpoints.poll(
                     &self.links,
                     self.now,
@@ -1210,15 +1198,27 @@ fn a_busy_sm_slot_skips_the_period() {
     let skipped = rig.agents.receiver.counters().sm_skipped;
     for _ in 0..100 {
         rig.now += MS;
-        rig.agents.receiver.do_work(rig.now).unwrap();
+        rig.agents
+            .receiver
+            .do_work(&mut rig.halves.receiver, rig.now)
+            .unwrap();
     }
     assert!(rig.agents.receiver.counters().sm_skipped >= skipped + 5);
     // One sender cycle sends the one waiting SM; the receiver reads it on
     // its next cycle and the sender accepts it on the one after.
-    rig.agents.sender.do_work(rig.now).unwrap();
+    rig.agents
+        .sender
+        .do_work(&mut rig.halves.sender, rig.now)
+        .unwrap();
     std::thread::sleep(Duration::from_millis(5));
-    rig.agents.receiver.do_work(rig.now).unwrap();
-    rig.agents.sender.do_work(rig.now).unwrap();
+    rig.agents
+        .receiver
+        .do_work(&mut rig.halves.receiver, rig.now)
+        .unwrap();
+    rig.agents
+        .sender
+        .do_work(&mut rig.halves.sender, rig.now)
+        .unwrap();
     assert_eq!(rig.agents.sender.role.counters().sm_accepted, accepted + 1);
 }
 
@@ -1435,7 +1435,10 @@ fn a_stopped_receiver_back_pressures_a_reliable_publisher() {
             let _ = conductor.duty_cycle().unwrap();
         }
         rig.now += MS;
-        rig.agents.sender.do_work(rig.now).unwrap();
+        rig.agents
+            .sender
+            .do_work(&mut rig.halves.sender, rig.now)
+            .unwrap();
     }
     assert!(pressed, "never back pressured");
     // The receiver runs again: its SMs move the sender's position.
@@ -1537,7 +1540,10 @@ fn a_stalled_network_sender_holds_its_log_and_loses_nothing() {
             let _ = conductor.duty_cycle().unwrap();
         }
         rig.now += MS;
-        rig.agents.receiver.do_work(rig.now).unwrap();
+        rig.agents
+            .receiver
+            .do_work(&mut rig.halves.receiver, rig.now)
+            .unwrap();
         let conductor = &rig.log.as_ref().unwrap().conductors[0];
         assert_eq!(sender_position(rig), stalled_at, "a stalled sender moved");
         assert_eq!(conductor.limit(), limit, "the limit moved during the stall");
@@ -1660,7 +1666,10 @@ fn a_reliable_position_holds_when_its_receiver_goes() {
             let _ = conductor.duty_cycle().unwrap();
         }
         rig.now += MS;
-        rig.agents.sender.do_work(rig.now).unwrap();
+        rig.agents
+            .sender
+            .do_work(&mut rig.halves.sender, rig.now)
+            .unwrap();
     }
     assert!(rig.agents.sender.role.counters().bindings_expired >= 1);
     assert_eq!(
@@ -7579,7 +7588,7 @@ fn an_authenticated_images_rttm_request_leaves_the_duty_cycle_sealed() {
     };
     assert!(seal.is_some(), "it carries the image's sealer");
     let on = EndpointId(77);
-    let mut halves = vec![(on, super::super::Half::Tx(Box::new(tx)))];
+    let mut halves = vec![(on, super::super::Half::tx(tx))];
     auth.rig
         .agents
         .receiver
@@ -9205,7 +9214,7 @@ fn encrypted_rig_half(
         );
     }
     if side == Some(HostSide::Receiver) {
-        rig.agents.do_work(rig.now).unwrap();
+        rig.agents.do_work(&mut rig.halves, rig.now).unwrap();
         return (rig, b);
     }
     rig.agents.receiver.role.encrypt_published(a, alias());
@@ -9222,7 +9231,7 @@ fn encrypted_rig_half(
     );
     // The publication arrives with the first duty; it is made encrypted
     // before any DATA is staged.
-    rig.agents.do_work(rig.now).unwrap();
+    rig.agents.do_work(&mut rig.halves, rig.now).unwrap();
     rig.agents
         .sender
         .role
@@ -10815,7 +10824,7 @@ fn an_ack_is_checked_against_each_lanes_start_and_submitted_high() {
         "{sender:?}"
     );
     let mut posted = Vec::new();
-    role.report_aborts::<OsSocket>(|event| {
+    role.report_aborts::<Os>(|event| {
         posted.push(event);
         true
     });

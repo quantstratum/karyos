@@ -55,8 +55,8 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use karyos_io::sockets::endpoint::{SocketsRx, SocketsTx};
-use karyos_io::sockets::ops::SocketOps;
+use karyos_io::backend::driver::{Backend, RxBack, RxHalf, Seat, TxBack, TxHalf};
+use karyos_io::backend::{BackendFailure, OpenError};
 use ring::{PostError, Reservation, RingReceiver, RingSender};
 
 use crate::embedded::StreamTerms;
@@ -623,26 +623,100 @@ impl AgentConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EndpointId(pub u32);
 
-/// One half of a split endpoint (`quantstratum-docs:
-/// karyos/design/sockets-backend.md` 3.10): the sender agent holds TX
-/// halves, the receiver agent RX halves. Boxed on the control path (open
-/// and reset), so commands and events stay small; agents only move it.
-#[derive(Debug)]
-pub enum Half<O: SocketOps> {
-    /// The TX half.
-    Tx(Box<SocketsTx<O>>),
-    /// The RX half.
-    Rx(Box<SocketsRx<O>>),
+/// The TX half of the backend `B`.
+pub(crate) type TxOf<B> = <<B as Backend>::TxSeat as Seat>::Half;
+/// The RX half of the backend `B`.
+pub(crate) type RxOf<B> = <<B as Backend>::RxSeat as Seat>::Half;
+
+/// Unstable until R-CORE-26. The seat of one half on its way to the agent
+/// that will hold the half, which opens it on its own thread (ADR-0145
+/// rule 4).
+pub enum HalfSeat<B: Backend> {
+    /// The seat of the TX half.
+    Tx(B::TxSeat),
+    /// The seat of the RX half.
+    Rx(B::RxSeat),
 }
 
-impl<O: SocketOps> Half<O> {
-    /// The agent that holds this half.
+impl<B: Backend> HalfSeat<B> {
+    /// The agent that this seat is for.
     #[must_use]
     pub fn agent(&self) -> AgentKind {
         match self {
-            Half::Tx(_) => AgentKind::Sender,
-            Half::Rx(_) => AgentKind::Receiver,
+            Self::Tx(_) => AgentKind::Sender,
+            Self::Rx(_) => AgentKind::Receiver,
         }
+    }
+
+    /// Opens the half on the calling thread.
+    fn open(self) -> Result<Half<B>, OpenError> {
+        match self {
+            Self::Tx(seat) => seat.open().map(Half::Tx),
+            Self::Rx(seat) => seat.open().map(Half::Rx),
+        }
+    }
+}
+
+impl<B: Backend> std::fmt::Debug for HalfSeat<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HalfSeat({:?})", self.agent())
+    }
+}
+
+/// Unstable until R-CORE-26. What a closed half gives back, for the
+/// conductor to join with that of the other half.
+pub enum HalfBack<B: Backend> {
+    /// From the TX half.
+    Tx(TxBack<B>),
+    /// From the RX half.
+    Rx(RxBack<B>),
+}
+
+impl<B: Backend> std::fmt::Debug for HalfBack<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tx(_) => "HalfBack(Tx)",
+            Self::Rx(_) => "HalfBack(Rx)",
+        })
+    }
+}
+
+/// One half of an endpoint: the sender agent holds TX halves, the receiver
+/// agent RX halves. It opens and closes on the thread of its agent and never
+/// leaves it (ADR-0145 rule 4), so it need not be `Send`.
+pub enum Half<B: Backend> {
+    /// The TX half.
+    Tx(TxOf<B>),
+    /// The RX half.
+    Rx(RxOf<B>),
+}
+
+impl<B: Backend> std::fmt::Debug for Half<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Half::Tx(_) => "Half(Tx)",
+            Half::Rx(_) => "Half(Rx)",
+        })
+    }
+}
+
+impl<B: Backend> Half<B> {
+    /// Closes the half on the calling thread, which opened it.
+    fn close(self) -> HalfBack<B> {
+        match self {
+            Half::Tx(tx) => HalfBack::Tx(B::TxSeat::close(tx)),
+            Half::Rx(rx) => HalfBack::Rx(B::RxSeat::close(rx)),
+        }
+    }
+
+    /// The failure that stopped this half and the epoch it is in: only a
+    /// reset of the endpoint ends it.
+    fn failure(&self) -> Option<(karyos_io::backend::BackendEpoch, BackendFailure)> {
+        let (capabilities, failure) = match self {
+            Half::Tx(tx) => (tx.capabilities(), tx.failure()),
+            Half::Rx(rx) => (rx.capabilities(), rx.failure()),
+        };
+        failure.map(|failure| (capabilities.epoch, failure))
     }
 }
 
@@ -659,7 +733,7 @@ pub(crate) const BLOCK_RELEASED: u8 = 2;
 
 /// A conductor command. Each carries the reservation of its reply.
 #[derive(Debug)]
-pub enum AgentCommand<O: SocketOps, T: StreamTerms = HeapTerms> {
+pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
     /// Answer with [`AgentEvent::Pong`] carrying `token`.
     Ping {
         /// The reply's slot.
@@ -667,18 +741,20 @@ pub enum AgentCommand<O: SocketOps, T: StreamTerms = HeapTerms> {
         /// Echoed in the reply.
         token: u64,
     },
-    /// Hold `half` of `endpoint`: answer [`AgentEvent::Attached`], or
-    /// [`AgentEvent::Refused`] with the half (the wrong agent's half, a
-    /// full table or an endpoint already held).
+    /// Open `seat` and hold its half of `endpoint`: answer
+    /// [`AgentEvent::Attached`], or [`AgentEvent::Refused`] for the wrong
+    /// agent's seat, a full table, an endpoint already held or a seat that
+    /// does not open.
     Attach {
         /// The reply's slot.
         reply: Reservation,
         /// The endpoint.
         endpoint: EndpointId,
-        /// Its half for this agent.
-        half: Half<O>,
+        /// The seat of its half for this agent.
+        seat: HalfSeat<B>,
     },
-    /// Hand back the half of `endpoint`: answer [`AgentEvent::Detached`].
+    /// Close the half of `endpoint` and hand back what it gives: answer
+    /// [`AgentEvent::Detached`].
     Detach {
         /// The reply's slot.
         reply: Reservation,
@@ -802,7 +878,7 @@ pub enum AgentCommand<O: SocketOps, T: StreamTerms = HeapTerms> {
         /// The binding.
         binding: Box<roles::AuthBinding>,
         /// The add, answered as it would be alone.
-        add: Box<AgentCommand<O, T>>,
+        add: Box<AgentCommand<B, T>>,
     },
     /// An authenticated subscription's removal with the cleanup of its
     /// installation, as one command (karyos#648, H8 R3-5).
@@ -810,7 +886,7 @@ pub enum AgentCommand<O: SocketOps, T: StreamTerms = HeapTerms> {
         /// The cleanup, naming its installation.
         binding: Box<roles::AuthBinding>,
         /// The `RemoveSubscription`, answered as it would be alone.
-        remove: Box<AgentCommand<O, T>>,
+        remove: Box<AgentCommand<B, T>>,
     },
     /// Apply the driver's key view to every live key of the role, as one
     /// change (karyos#648; ADR-0086 section 7): posted to both agents in
@@ -970,6 +1046,15 @@ pub enum AgentCommand<O: SocketOps, T: StreamTerms = HeapTerms> {
     /// [`BLOCK_RELEASED`] (karyos#1067).
     #[cfg(test)]
     Block(Arc<AtomicU8>),
+    /// Test only, receiver: stop its half of `endpoint` with `errno`, as
+    /// that answer of a receive call does (karyos#1572).
+    #[cfg(test)]
+    FailReceive {
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The error.
+        errno: karyos_io::sockets::ops::Errno,
+    },
     /// Test only, sender: mark the publication `alias` on `endpoint` as
     /// needing an endpoint reset, as a send fault would (W4 E2).
     #[cfg(test)]
@@ -983,7 +1068,7 @@ pub enum AgentCommand<O: SocketOps, T: StreamTerms = HeapTerms> {
 
 /// An agent's event to the conductor.
 #[derive(Debug)]
-pub enum AgentEvent<O: SocketOps, T: StreamTerms = HeapTerms> {
+pub enum AgentEvent<B: Backend, T: StreamTerms = HeapTerms> {
     /// The reply to a ping.
     Pong {
         /// The agent.
@@ -1010,17 +1095,18 @@ pub enum AgentEvent<O: SocketOps, T: StreamTerms = HeapTerms> {
         agent: AgentKind,
         /// The endpoint.
         endpoint: EndpointId,
-        /// The refused half.
-        half: Half<O>,
+        /// Why its seat did not open; `None` when the agent could not hold
+        /// the half. The agent dropped the seat.
+        error: Option<OpenError>,
     },
-    /// The agent handed back the endpoint's half; `None` if it held none.
+    /// The agent closed the endpoint's half; `None` if it held none.
     Detached {
         /// The agent.
         agent: AgentKind,
         /// The endpoint.
         endpoint: EndpointId,
-        /// The half.
-        half: Option<Half<O>>,
+        /// What the half gave back.
+        half: Option<HalfBack<B>>,
     },
     /// The sender announces the publication.
     PublicationAdded {
@@ -1280,6 +1366,20 @@ pub enum AgentEvent<O: SocketOps, T: StreamTerms = HeapTerms> {
         /// The limit that refused it, or `None` once it opened.
         limit: Option<crate::error::EndpointLimit>,
     },
+    /// The half of `endpoint` that the agent holds stopped on a failure in
+    /// `epoch`, for example an error of its socket (karyos#1572). Posted
+    /// unsolicited into a free slot, once per epoch. The endpoint table
+    /// takes it as a standing reset request.
+    HalfFailed {
+        /// The agent.
+        agent: AgentKind,
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The epoch it failed in.
+        epoch: karyos_io::backend::BackendEpoch,
+        /// Why.
+        failure: BackendFailure,
+    },
     /// An agent asks for an endpoint reset: on the sender, a publication on
     /// `endpoint` needs one before it can send again
     /// (`Outbound::needs_reset`), or a route or queue it refused for its
@@ -1304,34 +1404,223 @@ pub enum AgentEvent<O: SocketOps, T: StreamTerms = HeapTerms> {
 }
 
 /// A role's answer to a command: the reply's slot and its event, if any.
-type RoleReply<O, T> = Option<(Reservation, AgentEvent<O, T>)>;
+type RoleReply<B, T> = Option<(Reservation, AgentEvent<B, T>)>;
+
+/// Test only: whether a half came into a table or left it.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HalfStep {
+    Opened,
+    Closed,
+}
+
+/// Test only: each half that came into an agent's table or left it, with the
+/// thread that did it.
+#[cfg(test)]
+type HalfRecord = Arc<std::sync::Mutex<Vec<(AgentKind, HalfStep, std::thread::ThreadId)>>>;
+
+/// Endpoint halves kept on one agent's thread (ADR-0145 rule 4).
+///
+/// Pre-allocated with `max_endpoints` capacity when the thread starts so
+/// attach and detach do not allocate on the hot path.
+#[derive(Debug)]
+pub struct AgentHalves<B: Backend> {
+    halves: Vec<(EndpointId, Half<B>)>,
+    /// The held halves whose failure was reported, each until it is handed
+    /// back; at most `max_endpoints` (allocated at creation).
+    failures_reported: Vec<EndpointId>,
+    max_endpoints: usize,
+    /// Test only: records the halves that come and go, as those of an agent.
+    #[cfg(test)]
+    record: Option<(AgentKind, HalfRecord)>,
+}
+
+impl<B: Backend> AgentHalves<B> {
+    /// Allocates storage for up to `max_endpoints` halves on this thread.
+    #[must_use]
+    pub fn new(max_endpoints: usize) -> Self {
+        Self {
+            halves: Vec::with_capacity(max_endpoints),
+            failures_reported: Vec::with_capacity(max_endpoints),
+            max_endpoints,
+            #[cfg(test)]
+            record: None,
+        }
+    }
+
+    /// Test only: records `step` of one half, on the calling thread.
+    #[cfg(test)]
+    fn note(&self, step: HalfStep) {
+        if let Some((kind, record)) = &self.record
+            && let Ok(mut record) = record.lock()
+        {
+            record.push((*kind, step, std::thread::current().id()));
+        }
+    }
+
+    /// Opens `seat`, on this thread, as the half of `agent` for `endpoint`.
+    ///
+    /// # Errors
+    ///
+    /// The error of a seat that did not open, or `None` for a seat of the
+    /// other agent, a full table or an endpoint already held; such a seat is
+    /// not opened. It is dropped in each case.
+    fn attach(
+        &mut self,
+        agent: AgentKind,
+        endpoint: EndpointId,
+        seat: HalfSeat<B>,
+    ) -> Result<(), Option<OpenError>> {
+        if seat.agent() != agent
+            || self.halves.len() >= self.max_endpoints
+            || self.halves.iter().any(|(held, _)| *held == endpoint)
+        {
+            return Err(None);
+        }
+        self.halves.push((endpoint, seat.open().map_err(Some)?));
+        #[cfg(test)]
+        self.note(HalfStep::Opened);
+        Ok(())
+    }
+
+    /// Closes the half of `endpoint`, if it is held.
+    fn detach(&mut self, endpoint: EndpointId) -> Option<HalfBack<B>> {
+        self.failures_reported.retain(|held| *held != endpoint);
+        let index = self.halves.iter().position(|(held, _)| *held == endpoint)?;
+        #[cfg(test)]
+        self.note(HalfStep::Closed);
+        Some(self.halves.swap_remove(index).1.close())
+    }
+
+    /// Closes every half held on this thread and hands back what each gives.
+    /// A half that the caller does not take from the iterator is dropped: it
+    /// closes too, but gives nothing back.
+    pub fn take_halves(&mut self) -> impl Iterator<Item = (EndpointId, HalfBack<B>)> + '_ {
+        self.failures_reported.clear();
+        #[cfg(test)]
+        for _ in &self.halves {
+            self.note(HalfStep::Closed);
+        }
+        self.halves
+            .drain(..)
+            .map(|(endpoint, half)| (endpoint, half.close()))
+    }
+
+    /// Returns whether no halves are currently held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.halves.is_empty()
+    }
+
+    /// Returns how many halves are currently held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.halves.len()
+    }
+
+    /// Reports each held half that stopped on a failure, once: whatever call
+    /// met it, the half does nothing more until its endpoint is reset
+    /// (karyos#1572). A full ring leaves it for the next cycle.
+    fn report_failures<T: StreamTerms>(
+        &mut self,
+        agent: AgentKind,
+        events: &RingSender<AgentEvent<B, T>>,
+    ) {
+        for (endpoint, half) in &self.halves {
+            let Some((epoch, failure)) = half.failure() else {
+                continue;
+            };
+            if self.failures_reported.contains(endpoint) {
+                continue;
+            }
+            let event = AgentEvent::HalfFailed {
+                agent,
+                endpoint: *endpoint,
+                epoch,
+                failure,
+            };
+            if events.try_post(event).is_ok() {
+                self.failures_reported.push(*endpoint);
+            }
+        }
+    }
+}
+
+/// Endpoint halves for both network agents when driven on one thread
+/// (`ThreadingMode::Shared` or `ThreadingMode::SharedNetwork`).
+#[derive(Debug)]
+pub struct NetworkHalves<B: Backend> {
+    /// Halves held for the sender agent.
+    pub sender: AgentHalves<B>,
+    /// Halves held for the receiver agent.
+    pub receiver: AgentHalves<B>,
+}
+
+impl<B: Backend> NetworkHalves<B> {
+    /// Pre-allocates thread-local half tables for `agents`.
+    #[must_use]
+    pub fn for_agents<T: StreamTerms>(agents: &NetworkAgents<B, T>) -> Self {
+        Self {
+            sender: agents.sender.core.new_halves(),
+            receiver: agents.receiver.core.new_halves(),
+        }
+    }
+
+    /// Closes every half held for both agents and hands back what each gives.
+    pub fn take_halves(&mut self) -> Vec<(EndpointId, HalfBack<B>)> {
+        #[allow(clippy::manual_saturating_arithmetic)]
+        // Checked arithmetic rule: avoid saturating_add.
+        let cap = self
+            .sender
+            .len()
+            .checked_add(self.receiver.len())
+            .unwrap_or(usize::MAX);
+        let mut out = Vec::with_capacity(cap);
+        out.extend(self.sender.take_halves());
+        out.extend(self.receiver.take_halves());
+        out
+    }
+}
 
 /// What an agent has from the conductor: its rings, its stop flag and its
 /// state.
 #[derive(Debug)]
-struct AgentCore<O: SocketOps, T: StreamTerms = HeapTerms> {
+struct AgentCore<B: Backend, T: StreamTerms = HeapTerms> {
     kind: AgentKind,
-    commands: RingReceiver<AgentCommand<O, T>>,
-    events: RingSender<AgentEvent<O, T>>,
+    commands: RingReceiver<AgentCommand<B, T>>,
+    events: RingSender<AgentEvent<B, T>>,
     budget: u32,
     stop: Arc<AtomicBool>,
     stopped: bool,
-    /// The endpoint halves this agent holds, at most `max_endpoints`
-    /// (allocated at creation).
-    halves: Vec<(EndpointId, Half<O>)>,
     /// The most halves the agent holds (`AgentConfig::max_endpoints`).
     max_endpoints: usize,
     /// Test only: records each duty cycle's agent, in call order.
     #[cfg(test)]
     calls: Option<Arc<std::sync::Mutex<Vec<AgentKind>>>>,
+    /// Test only: records the halves of the tables made for the agent.
+    #[cfg(test)]
+    record: Option<HalfRecord>,
+    /// Test only: runs when the agent is dropped.
+    #[cfg(test)]
+    on_drop: Option<test_backend::OnDrop>,
 }
 
-impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
+impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
+    /// An empty table for the agent's halves, on the calling thread.
+    fn new_halves(&self) -> AgentHalves<B> {
+        AgentHalves {
+            #[cfg(test)]
+            record: self.record.clone().map(|record| (self.kind, record)),
+            ..AgentHalves::new(self.max_endpoints)
+        }
+    }
+
     /// One duty cycle: the stop flag first, then up to the budget's
     /// commands; returns how many were served.
     fn serve_commands(
         &mut self,
-        role: &mut dyn FnMut(AgentCommand<O, T>) -> RoleReply<O, T>,
+        halves: &mut AgentHalves<B>,
+        role: &mut dyn FnMut(AgentCommand<B, T>) -> RoleReply<B, T>,
     ) -> Result<u32, AgentError> {
         #[cfg(test)]
         if let Some(calls) = &self.calls
@@ -1378,38 +1667,28 @@ impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
                 AgentCommand::Attach {
                     reply,
                     endpoint,
-                    half,
+                    seat,
                 } => {
-                    let event = if half.agent() != self.kind
-                        || self.halves.len() >= self.max_endpoints
-                        || self.halves.iter().any(|(held, _)| *held == endpoint)
-                    {
-                        AgentEvent::Refused {
+                    let event = match halves.attach(self.kind, endpoint, seat) {
+                        Ok(()) => AgentEvent::Attached {
                             agent: self.kind,
                             endpoint,
-                            half,
-                        }
-                    } else {
-                        self.halves.push((endpoint, half));
-                        AgentEvent::Attached {
+                        },
+                        Err(error) => AgentEvent::Refused {
                             agent: self.kind,
                             endpoint,
-                        }
+                            error,
+                        },
                     };
                     if self.reply(reply, event)? {
                         break;
                     }
                 }
                 AgentCommand::Detach { reply, endpoint } => {
-                    let half = self
-                        .halves
-                        .iter()
-                        .position(|(held, _)| *held == endpoint)
-                        .map(|index| self.halves.swap_remove(index).1);
                     let event = AgentEvent::Detached {
                         agent: self.kind,
                         endpoint,
-                        half,
+                        half: halves.detach(endpoint),
                     };
                     if self.reply(reply, event)? {
                         break;
@@ -1458,6 +1737,16 @@ impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
                     }
                 }
                 #[cfg(test)]
+                AgentCommand::FailReceive { endpoint, errno } => {
+                    for (held, half) in &mut halves.halves {
+                        if *held == endpoint
+                            && let Half::Rx(rx) = half
+                        {
+                            rx.shared_recv_failed(errno);
+                        }
+                    }
+                }
+                #[cfg(test)]
                 command @ AgentCommand::ForceReset { .. } => {
                     let _ = role(command);
                 }
@@ -1469,7 +1758,7 @@ impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
     /// Posts a reply into its reserved slot. Returns `true` when the
     /// conductor is gone: the agent stops (a half in the lost reply is
     /// dropped, which closes its descriptor).
-    fn reply(&mut self, reply: Reservation, event: AgentEvent<O, T>) -> Result<bool, AgentError> {
+    fn reply(&mut self, reply: Reservation, event: AgentEvent<B, T>) -> Result<bool, AgentError> {
         match self.events.post(reply, event) {
             Ok(()) => Ok(false),
             Err(PostError::Gone(_)) => {
@@ -1482,22 +1771,11 @@ impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
         }
     }
 
-    /// Takes the halves of the commands still unread in the command ring:
-    /// after a stop, an `Attach` the agent never served still carries its
-    /// half.
-    fn take_unread_halves(&mut self) -> Vec<(EndpointId, Half<O>)> {
-        let mut halves = Vec::new();
+    /// Drops the commands still unread in the command ring.
+    fn drop_unread(&mut self) {
         while let Ok(Some(command)) = self.commands.try_take() {
-            if let AgentCommand::Attach { endpoint, half, .. } = command {
-                halves.push((endpoint, half));
-            }
+            drop(command);
         }
-        halves
-    }
-
-    /// Hands back every half this agent holds.
-    fn take_halves(&mut self) -> impl Iterator<Item = (EndpointId, Half<O>)> + '_ {
-        self.halves.drain(..)
     }
 }
 
@@ -1512,11 +1790,12 @@ impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
 /// and what registrants' first SMs did. The cells of karyos#977 come
 /// last: the drops and replacements added by karyos#940 and #941, the
 /// unsent replies, the bindings kept for required ids, the CHALLENGEs
-/// left unanswered, and a gauge (0 or 1) for the sticky `overflowed` flag
-/// of either counter set. The two pending-table drop cells stay in place,
+/// left unanswered, then the status messages of a restarted required
+/// receiver (karyos#1605), and a gauge (0 or 1) for the sticky `overflowed`
+/// flag of either counter set. The two pending-table drop cells stay in place,
 /// so no existing cell moves, though they can no longer grow: the bounds
 /// replace an entry since karyos#940 and never drop.
-pub(crate) const SENDER_CELLS: [&str; 35] = [
+pub(crate) const SENDER_CELLS: [&str; 36] = [
     "network controls sent",
     "network control send failures",
     "naks received",
@@ -1551,6 +1830,7 @@ pub(crate) const SENDER_CELLS: [&str; 35] = [
     "registration replies unsent",
     "receiver bindings reserved",
     "challenges unbound",
+    "status messages refused boot changed",
     "sender counters overflowed",
 ];
 
@@ -1696,6 +1976,7 @@ fn sender_values(
         counters.registration_replies_unsent,
         counters.bindings_reserved,
         counters.challenges_unbound,
+        counters.sm_boot_changed,
         u64::from(counters.overflowed || registrations.overflowed),
     ]
 }
@@ -1791,7 +2072,7 @@ pub(crate) type AuthState = ((usize, usize, usize), (usize, usize, usize));
 
 /// The authenticated state of each role (tests; karyos#648).
 #[cfg(test)]
-impl<O: SocketOps, T: StreamTerms> NetworkAgents<O, T> {
+impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
     pub(crate) fn auth_state(&self) -> AuthState {
         (
             self.sender.role.auth_state(),
@@ -1852,8 +2133,8 @@ impl<O: SocketOps, T: StreamTerms> NetworkAgents<O, T> {
 /// The sender agent (`driver-network-agents.md` §3.1). This phase serves
 /// conductor commands only.
 #[derive(Debug)]
-pub struct SenderAgent<O: SocketOps, T: StreamTerms = HeapTerms> {
-    core: AgentCore<O, T>,
+pub struct SenderAgent<B: Backend, T: StreamTerms = HeapTerms> {
+    core: AgentCore<B, T>,
     role: roles::SenderRole<T>,
     cells: AgentCells,
 }
@@ -1861,14 +2142,14 @@ pub struct SenderAgent<O: SocketOps, T: StreamTerms = HeapTerms> {
 /// The receiver agent (`driver-network-agents.md` §3.2). This phase
 /// serves conductor commands only.
 #[derive(Debug)]
-pub struct ReceiverAgent<O: SocketOps, T: StreamTerms = HeapTerms> {
-    core: AgentCore<O, T>,
+pub struct ReceiverAgent<B: Backend, T: StreamTerms = HeapTerms> {
+    core: AgentCore<B, T>,
     role: roles::ReceiverRole<T>,
     sessions: chain::SessionEnd<T>,
     cells: AgentCells,
 }
 
-impl<O: SocketOps, T: StreamTerms> ReceiverAgent<O, T> {
+impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
     /// Its session table, ignored controls and path counters (tests).
     #[cfg(test)]
     pub(crate) fn sessions_debug(&self) -> String {
@@ -1930,7 +2211,37 @@ impl<O: SocketOps, T: StreamTerms> ReceiverAgent<O, T> {
     }
 }
 
-impl<O: SocketOps, T: StreamTerms> SenderAgent<O, T> {
+#[cfg(test)]
+impl<O, T> SenderAgent<karyos_io::sockets::backend::Sockets<O>, T>
+where
+    O: karyos_io::sockets::ops::SocketOps + Send + 'static,
+    T: StreamTerms,
+{
+    /// What its TX half on `endpoint` has open now (tests, karyos#859).
+    pub(crate) fn tx_commitment(
+        halves: &AgentHalves<karyos_io::sockets::backend::Sockets<O>>,
+        endpoint: EndpointId,
+    ) -> Option<karyos_io::sockets::endpoint::TxCommitment> {
+        halves.halves.iter().find_map(|(held, half)| match half {
+            Half::Tx(tx) if *held == endpoint => Some(tx.commitment()),
+            _ => None,
+        })
+    }
+
+    /// A duplicate of its TX half's socket on `endpoint` (tests): what is
+    /// sent from it leaves from the endpoint's own address and port.
+    pub(crate) fn tx_socket(
+        halves: &AgentHalves<karyos_io::sockets::backend::Sockets<O>>,
+        endpoint: EndpointId,
+    ) -> Option<O> {
+        halves.halves.iter().find_map(|(held, half)| match half {
+            Half::Tx(tx) if *held == endpoint => tx.try_clone_socket().ok(),
+            _ => None,
+        })
+    }
+}
+
+impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
     /// The receivers bound to `alias` on `endpoint` whose SMs arrived
     /// (tests).
     #[cfg(test)]
@@ -1980,28 +2291,6 @@ impl<O: SocketOps, T: StreamTerms> SenderAgent<O, T> {
             outbound
                 .guard_gate()
                 .and_then(crate::guard_gate::GuardGate::message_tokens)
-        })
-    }
-
-    /// What its TX half on `endpoint` has open now (tests, karyos#859).
-    #[cfg(test)]
-    pub(crate) fn tx_commitment(
-        &self,
-        endpoint: EndpointId,
-    ) -> Option<karyos_io::sockets::endpoint::TxCommitment> {
-        self.core.halves.iter().find_map(|(held, half)| match half {
-            Half::Tx(tx) if *held == endpoint => Some(tx.commitment()),
-            _ => None,
-        })
-    }
-
-    /// A duplicate of its TX half's socket on `endpoint` (tests): what is
-    /// sent from it leaves from the endpoint's own address and port.
-    #[cfg(test)]
-    pub(crate) fn tx_socket(&self, endpoint: EndpointId) -> Option<O> {
-        self.core.halves.iter().find_map(|(held, half)| match half {
-            Half::Tx(tx) if *held == endpoint => tx.try_clone_socket().ok(),
-            _ => None,
         })
     }
 
@@ -2096,16 +2385,17 @@ impl<O: SocketOps, T: StreamTerms> SenderAgent<O, T> {
         self.role.nak_debug()
     }
 
-    /// After a stop: the halves of `Attach` commands the agent never read
-    /// (DN-8). The conductor reclaims them with the held ones.
-    pub fn take_unread_halves(&mut self) -> Vec<(EndpointId, Half<O>)> {
-        self.core.take_unread_halves()
+    /// Maximum endpoints this agent may hold.
+    #[must_use]
+    pub fn max_endpoints(&self) -> usize {
+        self.core.max_endpoints
     }
 
-    /// Hands back every endpoint half the agent holds, for the conductor
-    /// to join and retire after a stop (DN-8).
-    pub fn take_halves(&mut self) -> impl Iterator<Item = (EndpointId, Half<O>)> + '_ {
-        self.core.take_halves()
+    /// After a stop: drops the commands that the agent never read, with the
+    /// seats in them ([`AgentCommand::Attach`]): no half was opened there
+    /// (DN-8, ADR-0145 rule 10).
+    pub(crate) fn drop_unread(&mut self) {
+        self.core.drop_unread();
     }
 
     /// One duty cycle at `now` (driver clock, ns), then its system
@@ -2114,8 +2404,8 @@ impl<O: SocketOps, T: StreamTerms> SenderAgent<O, T> {
     /// # Errors
     ///
     /// [`AgentError::Invariant`] or [`AgentError::CountOverflow`].
-    pub fn do_work(&mut self, now: u64) -> Result<u32, AgentError> {
-        let result = self.duty(now);
+    pub fn do_work(&mut self, halves: &mut AgentHalves<B>, now: u64) -> Result<u32, AgentError> {
+        let result = self.duty(halves, now);
         self.cells.publish(&sender_values(
             &self.role.counters(),
             &self.role.registration_counters(),
@@ -2124,13 +2414,14 @@ impl<O: SocketOps, T: StreamTerms> SenderAgent<O, T> {
         result
     }
 
-    fn duty(&mut self, now: u64) -> Result<u32, AgentError> {
+    fn duty(&mut self, halves: &mut AgentHalves<B>, now: u64) -> Result<u32, AgentError> {
         let Self { core, role, .. } = self;
-        let served = core.serve_commands(&mut |command| role.command(command))?;
+        let served = core.serve_commands(halves, &mut |command| role.command(command))?;
         if core.stopped {
             return Ok(served);
         }
-        let work = role.duty(&mut core.halves, now)?;
+        let work = role.duty(&mut halves.halves, now)?;
+        halves.report_failures(core.kind, &core.events);
         // A full ring drops the request; the next cycle asks again.
         let events = &core.events;
         role.request_resets(|endpoint, standing| {
@@ -2186,7 +2477,7 @@ impl<O: SocketOps, T: StreamTerms> SenderAgent<O, T> {
     }
 }
 
-impl<O: SocketOps, T: StreamTerms> ReceiverAgent<O, T> {
+impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
     /// Drops the DATA datagrams numbered `nth` (from 0) from now on at the
     /// intake, as a lossy path would (tests).
     #[cfg(test)]
@@ -2228,16 +2519,17 @@ impl<O: SocketOps, T: StreamTerms> ReceiverAgent<O, T> {
         self.role.tail_heartbeat_sources()
     }
 
-    /// After a stop: the halves of `Attach` commands the agent never read
-    /// (DN-8). The conductor reclaims them with the held ones.
-    pub fn take_unread_halves(&mut self) -> Vec<(EndpointId, Half<O>)> {
-        self.core.take_unread_halves()
+    /// Maximum endpoints this agent may hold.
+    #[must_use]
+    pub fn max_endpoints(&self) -> usize {
+        self.core.max_endpoints
     }
 
-    /// Hands back every endpoint half the agent holds, for the conductor
-    /// to join and retire after a stop (DN-8).
-    pub fn take_halves(&mut self) -> impl Iterator<Item = (EndpointId, Half<O>)> + '_ {
-        self.core.take_halves()
+    /// After a stop: drops the commands that the agent never read, with the
+    /// seats in them ([`AgentCommand::Attach`]): no half was opened there
+    /// (DN-8, ADR-0145 rule 10).
+    pub(crate) fn drop_unread(&mut self) {
+        self.core.drop_unread();
     }
 
     /// One duty cycle at `now` (driver clock, ns), then its system
@@ -2246,14 +2538,14 @@ impl<O: SocketOps, T: StreamTerms> ReceiverAgent<O, T> {
     /// # Errors
     ///
     /// [`AgentError::Invariant`] or [`AgentError::CountOverflow`].
-    pub fn do_work(&mut self, now: u64) -> Result<u32, AgentError> {
-        let result = self.duty(now);
+    pub fn do_work(&mut self, halves: &mut AgentHalves<B>, now: u64) -> Result<u32, AgentError> {
+        let result = self.duty(halves, now);
         self.cells.publish(&receiver_values(&self.role.counters()));
         self.role.publish_stream_cells();
         result
     }
 
-    fn duty(&mut self, now: u64) -> Result<u32, AgentError> {
+    fn duty(&mut self, halves: &mut AgentHalves<B>, now: u64) -> Result<u32, AgentError> {
         let Self {
             core,
             role,
@@ -2268,7 +2560,7 @@ impl<O: SocketOps, T: StreamTerms> ReceiverAgent<O, T> {
         } else {
             role.serve_sessions(sessions, now)?
         };
-        let served = core.serve_commands(&mut |command| role.command(command))?;
+        let served = core.serve_commands(halves, &mut |command| role.command(command))?;
         let served = served.checked_add(chains).ok_or(overflow.clone())?;
         if core.stopped {
             // ADR-0127 decision 7: the receive shards are withdrawn,
@@ -2277,7 +2569,8 @@ impl<O: SocketOps, T: StreamTerms> ReceiverAgent<O, T> {
             role.enc_shutdown(sessions, now);
             return Ok(served);
         }
-        let work = role.duty(&mut core.halves, sessions, now)?;
+        let work = role.duty(&mut halves.halves, sessions, now)?;
+        halves.report_failures(core.kind, &core.events);
         // A route fault asks for the endpoint's reset (RC-6); a full ring
         // drops the request and a later cycle asks again.
         let events = &core.events;
@@ -2340,14 +2633,14 @@ impl<O: SocketOps, T: StreamTerms> ReceiverAgent<O, T> {
 /// the Shared network mode's thread. The receiver runs first, so control
 /// it posts leaves in the same iteration.
 #[derive(Debug)]
-pub struct NetworkAgents<O: SocketOps, T: StreamTerms = HeapTerms> {
+pub struct NetworkAgents<B: Backend, T: StreamTerms = HeapTerms> {
     /// The sender agent.
-    pub sender: SenderAgent<O, T>,
+    pub sender: SenderAgent<B, T>,
     /// The receiver agent.
-    pub receiver: ReceiverAgent<O, T>,
+    pub receiver: ReceiverAgent<B, T>,
 }
 
-impl<O: SocketOps, T: StreamTerms> NetworkAgents<O, T> {
+impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
     /// Hands each agent its CnC cells (control path, before the agents
     /// start), in [`SENDER_CELLS`] and [`RECEIVER_CELLS`] order.
     pub(crate) fn attach_cells(&mut self, sender: AgentCells, receiver: AgentCells) {
@@ -2375,9 +2668,9 @@ impl<O: SocketOps, T: StreamTerms> NetworkAgents<O, T> {
     /// # Errors
     ///
     /// The first agent error.
-    pub fn do_work(&mut self, now: u64) -> Result<u32, AgentError> {
-        let received = self.receiver.do_work(now)?;
-        let sent = self.sender.do_work(now)?;
+    pub fn do_work(&mut self, halves: &mut NetworkHalves<B>, now: u64) -> Result<u32, AgentError> {
+        let received = self.receiver.do_work(&mut halves.receiver, now)?;
+        let sent = self.sender.do_work(&mut halves.sender, now)?;
         received
             .checked_add(sent)
             .ok_or(AgentError::CountOverflow(AgentKind::Sender))
@@ -2395,19 +2688,27 @@ impl<O: SocketOps, T: StreamTerms> NetworkAgents<O, T> {
         self.sender.core.calls = Some(Arc::clone(calls));
         self.receiver.core.calls = Some(Arc::clone(calls));
     }
+
+    /// Test only: records into `record` the halves of every table made for
+    /// the agents from now on.
+    #[cfg(test)]
+    fn record_halves(&mut self, record: &HalfRecord) {
+        self.sender.core.record = Some(Arc::clone(record));
+        self.receiver.core.record = Some(Arc::clone(record));
+    }
 }
 
 /// The conductor's end of one agent's rings and its stop flag.
 #[derive(Debug)]
-pub struct AgentLink<O: SocketOps, T: StreamTerms = HeapTerms> {
+pub struct AgentLink<B: Backend, T: StreamTerms = HeapTerms> {
     kind: AgentKind,
-    commands: RingSender<AgentCommand<O, T>>,
-    events: RingSender<AgentEvent<O, T>>,
-    received: RingReceiver<AgentEvent<O, T>>,
+    commands: RingSender<AgentCommand<B, T>>,
+    events: RingSender<AgentEvent<B, T>>,
+    received: RingReceiver<AgentEvent<B, T>>,
     stop: Arc<AtomicBool>,
 }
 
-impl<O: SocketOps, T: StreamTerms> AgentLink<O, T> {
+impl<B: Backend, T: StreamTerms> AgentLink<B, T> {
     /// Reserves a command slot and its reply slot, so that commands to
     /// several agents can be committed together or not at all.
     ///
@@ -2431,7 +2732,7 @@ impl<O: SocketOps, T: StreamTerms> AgentLink<O, T> {
     pub fn commit(
         &self,
         prepared: Prepared,
-        make: impl FnOnce(Reservation) -> AgentCommand<O, T>,
+        make: impl FnOnce(Reservation) -> AgentCommand<B, T>,
     ) -> Result<(), AgentError> {
         self.commands
             .post(prepared.slot, make(prepared.reply))
@@ -2451,7 +2752,7 @@ impl<O: SocketOps, T: StreamTerms> AgentLink<O, T> {
     /// [`AgentError::Invariant`] for a broken ring invariant.
     pub fn post(
         &self,
-        make: impl FnOnce(Reservation) -> AgentCommand<O, T>,
+        make: impl FnOnce(Reservation) -> AgentCommand<B, T>,
     ) -> Result<(), AgentError> {
         let prepared = self.prepare()?;
         self.commit(prepared, make)
@@ -2472,16 +2773,22 @@ impl<O: SocketOps, T: StreamTerms> AgentLink<O, T> {
         self.stop.store(true, Ordering::Release);
     }
 
+    /// Tests: the agent's stop flag.
+    #[cfg(test)]
+    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
     /// Posts `event` into the agent's event ring as the agent would
     /// (tests): returns whether the ring took it.
     #[cfg(test)]
-    pub(crate) fn post_event(&self, event: AgentEvent<O, T>) -> bool {
+    pub(crate) fn post_event(&self, event: AgentEvent<B, T>) -> bool {
         self.events.try_post(event).is_ok()
     }
 
     /// Takes the agent's oldest event.
     #[must_use]
-    pub fn take_event(&self) -> Option<AgentEvent<O, T>> {
+    pub fn take_event(&self) -> Option<AgentEvent<B, T>> {
         self.received.try_take().ok().flatten()
     }
 
@@ -2501,11 +2808,11 @@ pub struct Prepared {
 
 /// The conductor's links to both agents.
 #[derive(Debug)]
-pub struct AgentLinks<O: SocketOps, T: StreamTerms = HeapTerms> {
+pub struct AgentLinks<B: Backend, T: StreamTerms = HeapTerms> {
     /// The sender agent's link.
-    pub sender: AgentLink<O, T>,
+    pub sender: AgentLink<B, T>,
     /// The receiver agent's link.
-    pub receiver: AgentLink<O, T>,
+    pub receiver: AgentLink<B, T>,
     /// The session rings to the receiver ([`chain`]).
     pub sessions: chain::SessionLink<T>,
     /// The key fence both roles check at every authenticated use (H8
@@ -2520,10 +2827,10 @@ pub struct AgentLinks<O: SocketOps, T: StreamTerms = HeapTerms> {
 /// # Errors
 ///
 /// [`AgentError::InvalidConfig`] for a zero capacity or budget.
-pub fn network_agents<O: SocketOps>(
+pub fn network_agents<B: Backend>(
     config: AgentConfig,
-) -> Result<(NetworkAgents<O>, AgentLinks<O>), AgentError> {
-    network_agents_over::<O, HeapTerms>(config)
+) -> Result<(NetworkAgents<B>, AgentLinks<B>), AgentError> {
+    network_agents_over::<B, HeapTerms>(config)
 }
 
 /// As [`network_agents`], for streams over the term backing `T`.
@@ -2535,9 +2842,9 @@ pub fn network_agents<O: SocketOps>(
     clippy::type_complexity,
     reason = "the agents and their links, as network_agents returns them"
 )]
-pub fn network_agents_over<O: SocketOps, T: StreamTerms>(
+pub fn network_agents_over<B: Backend, T: StreamTerms>(
     config: AgentConfig,
-) -> Result<(NetworkAgents<O, T>, AgentLinks<O, T>), AgentError> {
+) -> Result<(NetworkAgents<B, T>, AgentLinks<B, T>), AgentError> {
     let (command_capacity, event_capacity, session_command_capacity) = config.validate()?;
     let make = |kind| {
         let (commands, command_receiver) = ring::ring(command_capacity);
@@ -2550,10 +2857,13 @@ pub fn network_agents_over<O: SocketOps, T: StreamTerms>(
             budget: config.command_budget,
             stop: Arc::clone(&stop),
             stopped: false,
-            halves: Vec::with_capacity(config.max_endpoints),
             max_endpoints: config.max_endpoints,
             #[cfg(test)]
             calls: None,
+            #[cfg(test)]
+            record: None,
+            #[cfg(test)]
+            on_drop: None,
         };
         let link = AgentLink {
             kind,
@@ -2599,12 +2909,12 @@ const FAILED: u8 = 2;
 
 /// What a runner thread drives.
 #[derive(Debug)]
-enum Work<O: SocketOps, T: StreamTerms = HeapTerms> {
+enum Work<B: Backend, T: StreamTerms = HeapTerms> {
     /// Every variant is boxed: the agents are large, and the runner builds
     /// this once, at start.
-    Sender(Box<SenderAgent<O, T>>),
-    Receiver(Box<ReceiverAgent<O, T>>),
-    Both(Box<NetworkAgents<O, T>>),
+    Sender(Box<SenderAgent<B, T>>),
+    Receiver(Box<ReceiverAgent<B, T>>),
+    Both(Box<NetworkAgents<B, T>>),
 }
 
 /// Runs one agent's duty cycle, turning a panic into
@@ -2616,7 +2926,31 @@ pub(crate) fn guarded(
     catch_unwind(AssertUnwindSafe(cycle)).unwrap_or(Err(AgentError::Panicked(kind)))
 }
 
-impl<O: SocketOps, T: StreamTerms> Work<O, T> {
+/// Thread-local halves owned by a runner thread while it drives [`Work`].
+enum WorkHalves<B: Backend> {
+    Sender(AgentHalves<B>),
+    Receiver(AgentHalves<B>),
+    Both(NetworkHalves<B>),
+}
+
+impl<B: Backend> WorkHalves<B> {
+    fn for_work<T: StreamTerms>(work: &Work<B, T>) -> Self {
+        match work {
+            Work::Sender(agent) => Self::Sender(agent.core.new_halves()),
+            Work::Receiver(agent) => Self::Receiver(agent.core.new_halves()),
+            Work::Both(agents) => Self::Both(NetworkHalves::for_agents(agents)),
+        }
+    }
+
+    fn take_all(&mut self) -> Vec<(EndpointId, HalfBack<B>)> {
+        match self {
+            Self::Sender(halves) | Self::Receiver(halves) => halves.take_halves().collect(),
+            Self::Both(halves) => halves.take_halves(),
+        }
+    }
+}
+
+impl<B: Backend, T: StreamTerms> Work<B, T> {
     /// The spin meter of this work's idle loop (M5).
     fn take_spin(&mut self) -> Option<crate::spin::SpinMeter> {
         match self {
@@ -2626,18 +2960,27 @@ impl<O: SocketOps, T: StreamTerms> Work<O, T> {
         }
     }
 
-    fn do_work(&mut self, now: u64) -> Result<u32, AgentError> {
-        match self {
-            Work::Sender(agent) => guarded(AgentKind::Sender, || agent.do_work(now)),
-            Work::Receiver(agent) => guarded(AgentKind::Receiver, || agent.do_work(now)),
-            Work::Both(agents) => {
+    fn do_work(&mut self, halves: &mut WorkHalves<B>, now: u64) -> Result<u32, AgentError> {
+        match (self, halves) {
+            (Work::Sender(agent), WorkHalves::Sender(h)) => {
+                guarded(AgentKind::Sender, || agent.do_work(h, now))
+            }
+            (Work::Receiver(agent), WorkHalves::Receiver(h)) => {
+                guarded(AgentKind::Receiver, || agent.do_work(h, now))
+            }
+            (Work::Both(agents), WorkHalves::Both(h)) => {
                 // The receiver first, as `NetworkAgents::do_work`.
-                let received = guarded(AgentKind::Receiver, || agents.receiver.do_work(now))?;
-                let sent = guarded(AgentKind::Sender, || agents.sender.do_work(now))?;
+                let received = guarded(AgentKind::Receiver, || {
+                    agents.receiver.do_work(&mut h.receiver, now)
+                })?;
+                let sent = guarded(AgentKind::Sender, || {
+                    agents.sender.do_work(&mut h.sender, now)
+                })?;
                 received
                     .checked_add(sent)
                     .ok_or(AgentError::CountOverflow(AgentKind::Sender))
             }
+            _ => Err(AgentError::Invariant(AgentKind::Receiver)),
         }
     }
 
@@ -2650,71 +2993,127 @@ impl<O: SocketOps, T: StreamTerms> Work<O, T> {
     }
 }
 
-/// A runner thread's result: its agents and the failure that stopped it,
-/// if any. `None` when the thread was never given work.
-type ThreadResult<O, T> = Option<(Work<O, T>, Option<AgentError>)>;
+/// A runner thread's result: its agents, the halves closed on that thread,
+/// and the failure that stopped it, if any.
+type RunOutput<B, T> = (
+    Work<B, T>,
+    Vec<(EndpointId, HalfBack<B>)>,
+    Option<AgentError>,
+);
+
+/// `None` when the thread was never given work.
+type ThreadResult<B, T> = Option<RunOutput<B, T>>;
 
 /// One runner thread: the agents it drives and its state cell.
-#[derive(Debug)]
-struct AgentThread<O: SocketOps, T: StreamTerms = HeapTerms> {
+struct AgentThread<B: Backend, T: StreamTerms = HeapTerms> {
     kinds: Vec<AgentKind>,
     state: Arc<AtomicU8>,
-    handle: JoinHandle<ThreadResult<O, T>>,
+    handle: JoinHandle<ThreadResult<B, T>>,
 }
 
 /// The threads of the Dedicated and Shared network modes (DN-2).
-#[derive(Debug)]
-pub struct AgentRunner<O: SocketOps, T: StreamTerms = HeapTerms> {
-    threads: Vec<AgentThread<O, T>>,
+///
+/// Dropping it without [`AgentRunner::stop`] asks the agents to stop and does
+/// not wait: each thread ends after its cycle and closes its halves itself.
+pub struct AgentRunner<B: Backend, T: StreamTerms = HeapTerms> {
+    threads: Vec<AgentThread<B, T>>,
     stops: [Arc<AtomicBool>; 2],
     stop_timeout: Duration,
 }
 
 /// Why [`AgentRunner::start`] failed. The agents come back, unstarted.
-#[derive(Debug)]
-pub struct StartError<O: SocketOps, T: StreamTerms = HeapTerms> {
+pub struct StartError<B: Backend, T: StreamTerms = HeapTerms> {
     /// What failed.
     pub error: AgentError,
     /// The agents, as they were given ([`Stopped::into_agents`]).
-    pub agents: Stopped<O, T>,
+    pub agents: Stopped<B, T>,
 }
 
 /// What [`AgentRunner::stop`] got back.
-#[derive(Debug)]
-pub struct Stopped<O: SocketOps, T: StreamTerms = HeapTerms> {
+pub struct Stopped<B: Backend, T: StreamTerms = HeapTerms> {
     /// The sender agent, unless its thread is late or lost it.
-    pub sender: Option<SenderAgent<O, T>>,
+    pub sender: Option<SenderAgent<B, T>>,
     /// The receiver agent, unless its thread is late or lost it.
-    pub receiver: Option<ReceiverAgent<O, T>>,
+    pub receiver: Option<ReceiverAgent<B, T>>,
+    /// What the halves gave back that the agent threads closed (ADR-0145
+    /// rule 4).
+    pub halves: Vec<(EndpointId, HalfBack<B>)>,
     /// The failures that stopped threads (DN-9).
     pub failures: Vec<AgentError>,
     /// Threads still running after the timeout, for the conductor to wait
     /// on or abandon.
-    pub late: Vec<LateAgent<O, T>>,
+    pub late: Vec<LateAgent<B, T>>,
 }
 
-impl<O: SocketOps, T: StreamTerms> Default for Stopped<O, T> {
+// `Debug` by hand: a backend need not have it.
+impl<B: Backend, T: StreamTerms> std::fmt::Debug for AgentRunner<B, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRunner")
+            .field(
+                "threads",
+                &self
+                    .threads
+                    .iter()
+                    .map(|thread| &thread.kinds)
+                    .collect::<Vec<_>>(),
+            )
+            .field("stop_timeout", &self.stop_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend, T: StreamTerms> std::fmt::Debug for StartError<B, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend, T: StreamTerms> std::fmt::Debug for Stopped<B, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stopped")
+            .field("sender", &self.sender.is_some())
+            .field("receiver", &self.receiver.is_some())
+            .field("halves", &self.halves)
+            .field("failures", &self.failures)
+            .field("late", &self.late)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend, T: StreamTerms> std::fmt::Debug for LateAgent<B, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LateAgent")
+            .field("kinds", &self.thread.kinds)
+            .field("finished", &self.is_finished())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend, T: StreamTerms> Default for Stopped<B, T> {
     fn default() -> Self {
         Self {
             sender: None,
             receiver: None,
+            halves: Vec::new(),
             failures: Vec::new(),
             late: Vec::new(),
         }
     }
 }
 
-impl<O: SocketOps, T: StreamTerms> Stopped<O, T> {
+impl<B: Backend, T: StreamTerms> Stopped<B, T> {
     /// Both agents, when both came back.
     #[must_use]
-    pub fn into_agents(self) -> Option<NetworkAgents<O, T>> {
+    pub fn into_agents(self) -> Option<NetworkAgents<B, T>> {
         Some(NetworkAgents {
             sender: self.sender?,
             receiver: self.receiver?,
         })
     }
 
-    fn take(&mut self, work: Work<O, T>) {
+    fn take(&mut self, work: Work<B, T>) {
         match work {
             Work::Sender(agent) => self.sender = Some(*agent),
             Work::Receiver(agent) => self.receiver = Some(*agent),
@@ -2725,11 +3124,12 @@ impl<O: SocketOps, T: StreamTerms> Stopped<O, T> {
         }
     }
 
-    fn absorb(&mut self, thread: AgentThread<O, T>) {
+    fn absorb(&mut self, thread: AgentThread<B, T>) {
         let kind = thread.kinds.first().copied().unwrap_or(AgentKind::Receiver);
         match thread.handle.join() {
-            Ok(Some((work, failure))) => {
+            Ok(Some((work, mut halves, failure))) => {
                 self.take(work);
+                self.halves.append(&mut halves);
                 self.failures.extend(failure);
             }
             Ok(None) => {}
@@ -2740,12 +3140,11 @@ impl<O: SocketOps, T: StreamTerms> Stopped<O, T> {
 }
 
 /// A runner thread that did not stop within the timeout.
-#[derive(Debug)]
-pub struct LateAgent<O: SocketOps, T: StreamTerms = HeapTerms> {
-    thread: AgentThread<O, T>,
+pub struct LateAgent<B: Backend, T: StreamTerms = HeapTerms> {
+    thread: AgentThread<B, T>,
 }
 
-impl<O: SocketOps, T: StreamTerms> LateAgent<O, T> {
+impl<B: Backend, T: StreamTerms> LateAgent<B, T> {
     /// The agents it drives.
     #[must_use]
     pub fn kinds(&self) -> &[AgentKind] {
@@ -2760,14 +3159,22 @@ impl<O: SocketOps, T: StreamTerms> LateAgent<O, T> {
 
     /// Waits for it to stop and takes its agents back.
     #[must_use]
-    pub fn join(self) -> Stopped<O, T> {
+    pub fn join(self) -> Stopped<B, T> {
         let mut stopped = Stopped::default();
         stopped.absorb(self.thread);
         stopped
     }
 }
 
-impl<O: SocketOps + Send + 'static, T: StreamTerms + 'static> AgentRunner<O, T> {
+impl<B: Backend, T: StreamTerms> Drop for AgentRunner<B, T> {
+    fn drop(&mut self) {
+        for stop in &self.stops {
+            stop.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl<B: Backend, T: StreamTerms + 'static> AgentRunner<B, T> {
     /// Starts the agents' threads in `mode`, each with an idle strategy
     /// from `idle`. Every thread is started before any agent is handed
     /// over, so a failed start leaves nothing running and returns the
@@ -2784,10 +3191,10 @@ impl<O: SocketOps + Send + 'static, T: StreamTerms + 'static> AgentRunner<O, T> 
     )]
     pub fn start<I: IdleStrategy + 'static>(
         mode: ThreadingMode,
-        agents: NetworkAgents<O, T>,
+        agents: NetworkAgents<B, T>,
         config: AgentConfig,
         idle: impl Fn() -> I,
-    ) -> Result<Self, StartError<O, T>> {
+    ) -> Result<Self, StartError<B, T>> {
         let stops = [
             Arc::clone(&agents.sender.core.stop),
             Arc::clone(&agents.receiver.core.stop),
@@ -2830,7 +3237,7 @@ impl<O: SocketOps + Send + 'static, T: StreamTerms + 'static> AgentRunner<O, T> 
             if let Some(meter) = item.take_spin() {
                 strategy.attach_spin_meter(meter);
             }
-            let (handoff, waiting) = mpsc::channel::<Work<O, T>>();
+            let (handoff, waiting) = mpsc::channel::<Work<B, T>>();
             let name = match kinds.as_slice() {
                 [AgentKind::Sender] => "karyos-sender",
                 [AgentKind::Receiver] => "karyos-receiver",
@@ -2882,7 +3289,7 @@ impl<O: SocketOps + Send + 'static, T: StreamTerms + 'static> AgentRunner<O, T> 
     }
 }
 
-impl<O: SocketOps, T: StreamTerms> AgentRunner<O, T> {
+impl<B: Backend, T: StreamTerms> AgentRunner<B, T> {
     /// The agents whose thread failed (an error or a panic) so far.
     #[must_use]
     pub fn failed(&self) -> Vec<AgentKind> {
@@ -2899,7 +3306,7 @@ impl<O: SocketOps, T: StreamTerms> AgentRunner<O, T> {
     /// [`Stopped::late`]; a `stop_timeout` too large for the clock waits
     /// without a deadline.
     #[must_use]
-    pub fn stop(self) -> Stopped<O, T> {
+    pub fn stop(mut self) -> Stopped<B, T> {
         for stop in &self.stops {
             stop.store(true, Ordering::Release);
         }
@@ -2913,7 +3320,7 @@ impl<O: SocketOps, T: StreamTerms> AgentRunner<O, T> {
             std::thread::sleep(Duration::from_millis(1));
         }
         let mut stopped = Stopped::default();
-        for thread in self.threads {
+        for thread in std::mem::take(&mut self.threads) {
             if thread.handle.is_finished() {
                 stopped.absorb(thread);
             } else {
@@ -2925,27 +3332,31 @@ impl<O: SocketOps, T: StreamTerms> AgentRunner<O, T> {
 }
 
 /// A runner thread's loop: duty cycles until the agents stop or fail; the
-/// agents come back with the failure, if any.
-fn run<O: SocketOps, T: StreamTerms, I: IdleStrategy>(
-    mut work: Work<O, T>,
+/// thread closes its halves on exit (ADR-0145 rule 4) and hands them back
+/// with the agents and any failure.
+fn run<B: Backend, T: StreamTerms, I: IdleStrategy>(
+    mut work: Work<B, T>,
     mut idle: I,
     state: &AtomicU8,
-) -> (Work<O, T>, Option<AgentError>) {
+) -> RunOutput<B, T> {
+    let mut halves = WorkHalves::for_work(&work);
     loop {
         let now = karyos_sys::host_clock::host_monotonic_ns();
-        match work.do_work(now) {
+        match work.do_work(&mut halves, now) {
             Ok(_) if work.is_stopped() => {
                 state.store(STOPPED, Ordering::Release);
-                return (work, None);
+                return (work, halves.take_all(), None);
             }
             Ok(count) => idle.idle(count),
             Err(error) => {
                 state.store(FAILED, Ordering::Release);
-                return (work, Some(error));
+                return (work, halves.take_all(), Some(error));
             }
         }
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod test_backend;
+#[cfg(test)]
+pub(crate) mod tests;

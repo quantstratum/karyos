@@ -43,6 +43,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use karyos_io::backend::driver::{Backend, RxHalf};
 use karyos_protocol::network::encrypted::{EncAnswer, EncSetup, decode_setup};
 use karyos_protocol::network::{
     Alias, ChallengeBlock, Control, Datagram, Identity, RspSolicit, RttmKind, TermParams, classify,
@@ -2683,10 +2684,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// path, once per endpoint and epoch: duplicates the descriptor per
     /// shard and starts the threads. When none can start, the role keeps
     /// receiving the endpoint itself.
-    pub(in crate::agents) fn enc_shards_start<O: karyos_io::sockets::ops::SocketOps>(
+    pub(in crate::agents) fn enc_shards_start<X: RxHalf>(
         &mut self,
         endpoint: EndpointId,
-        rx: &karyos_io::sockets::endpoint::SocketsRx<O>,
+        rx: &X,
         now: u64,
     ) {
         let (config, verify) = self.enc.shard_settings();
@@ -2732,6 +2733,32 @@ impl<T: StreamTerms> ReceiverRole<T> {
         }
     }
 
+    /// The error of its socket that a shard of `endpoint` received and that
+    /// only a reset ends.
+    pub(in crate::agents) fn enc_shards_failure(
+        &self,
+        endpoint: EndpointId,
+    ) -> Option<karyos_io::sockets::ops::Errno> {
+        let held = self.enc.shards.iter();
+        held.filter(|held| held.endpoint == endpoint)
+            .find_map(|held| held.set.failure())
+    }
+
+    /// One receive call of a shard of `endpoint` that answers `errno`
+    /// (tests).
+    #[cfg(test)]
+    pub(in crate::agents) fn enc_shard_receive_error(
+        &self,
+        endpoint: EndpointId,
+        errno: karyos_io::sockets::ops::Errno,
+    ) {
+        for held in &self.enc.shards {
+            if held.endpoint == endpoint {
+                held.set.receive_error(errno);
+            }
+        }
+    }
+
     /// ADR-0127 decision 7: stops the shards of every endpoint whose RX
     /// half is gone or reopened, or that has no encrypted subscription
     /// left. Their snapshots are taken back, their threads joined (and
@@ -2739,9 +2766,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// rings is decided before the set goes; the role then receives the
     /// endpoint itself. Then the clock is published, and the snapshots
     /// when they changed.
-    pub(in crate::agents) fn enc_shards_tend<O: karyos_io::sockets::ops::SocketOps>(
+    pub(in crate::agents) fn enc_shards_tend<B: Backend>(
         &mut self,
-        halves: &[(EndpointId, crate::agents::Half<O>)],
+        halves: &[(EndpointId, crate::agents::Half<B>)],
         sessions: &SessionEnd<T>,
         now: u64,
     ) {

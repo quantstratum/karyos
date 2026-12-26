@@ -32,6 +32,7 @@ use karyos_client::{
     ClientConcurrentPublication, ClientPublication, ClientSubscription, ConflatedSubscription,
     GenerationLink, MessageLimit,
 };
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::cnc::{
     CloseReason, Event as DriverEvent, MAX_RESPONSE_LENGTH, StreamId, StreamKey,
 };
@@ -60,6 +61,7 @@ use crate::counters::{DriverCounters, Event, TYPE_EVENTS};
 use crate::error::{DriverError, WalkerUnavailable};
 use crate::generations::{Cutover, Member, MemberKind, Retained};
 use crate::guards::GuardHandle;
+use crate::net::DefaultBackend;
 
 /// The term backing of a driver's streams (`quantstratum-docs:
 /// karyos/design/ipc-data-path.md`, Terms in the types): heap words for an
@@ -73,6 +75,7 @@ impl StreamTerms for HeapTerms {}
 impl StreamTerms for SharedTerms {}
 
 pub(crate) mod sealed {
+    use karyos_io::backend::driver::Backend;
     use karyos_sys::log_buffer::{ConflationShape, LogBuffer, LogBufferConfig};
     use karyos_sys::term::Generation;
     use karyos_sys::term_bytes::TermBytes;
@@ -96,8 +99,8 @@ pub(crate) mod sealed {
     pub trait Create: Sized {
         /// A log buffer of `generation` for `config`, carrying the shape of
         /// the stream's conflation table, if it has one.
-        fn create(
-            driver: &mut EmbeddedDriver<Self>,
+        fn create<B: Backend>(
+            driver: &mut EmbeddedDriver<Self, B>,
             config: LogBufferConfig,
             generation: Generation,
             conflation: Option<ConflationShape>,
@@ -124,8 +127,8 @@ pub(crate) mod sealed {
     }
 
     impl Create for karyos_sys::term_bytes::HeapTerms {
-        fn create(
-            _driver: &mut EmbeddedDriver<Self>,
+        fn create<B: Backend>(
+            _driver: &mut EmbeddedDriver<Self, B>,
             config: LogBufferConfig,
             generation: Generation,
             conflation: Option<ConflationShape>,
@@ -151,8 +154,8 @@ pub(crate) mod sealed {
 
     #[cfg(target_os = "linux")]
     impl Create for karyos_sys::term_bytes::SharedTerms {
-        fn create(
-            driver: &mut EmbeddedDriver<Self>,
+        fn create<B: Backend>(
+            driver: &mut EmbeddedDriver<Self, B>,
             config: LogBufferConfig,
             generation: Generation,
             conflation: Option<ConflationShape>,
@@ -1416,8 +1419,13 @@ impl std::fmt::Debug for RetireAnnounceProbe {
 }
 
 /// Owns streams and clients and runs conductor duty on demand.
-#[derive(Debug)]
-pub struct EmbeddedDriver<T: StreamTerms = HeapTerms> {
+///
+/// `B`, the backend of its network, is unstable until R-CORE-26. A driver that
+/// names none runs over the operating system's sockets ([`DefaultBackend`]);
+/// [`with_backend`](EmbeddedDriver::with_backend) takes another one
+/// (ADR-0145). An `impl` block names `B` unless it is for the default backend
+/// only.
+pub struct EmbeddedDriver<T: StreamTerms = HeapTerms, B: Backend = DefaultBackend> {
     pub(crate) id: u64,
     /// The random 128-bit `driver_id` of SPEC.md §4, drawn at start and
     /// again after each VM generation change (ADR-0114 section 10).
@@ -1542,7 +1550,7 @@ pub struct EmbeddedDriver<T: StreamTerms = HeapTerms> {
     /// the same words until its last outcome record is written.
     pub(crate) binding_exports: Vec<(u64, Arc<crate::shared_words::Words>)>,
     /// The network agents and their tables, when configured.
-    pub(crate) net: Option<crate::net::Network<T>>,
+    pub(crate) net: Option<crate::net::Network<T, B>>,
     /// Each guard's word gauge (M4).
     guard_cells: crate::guards::GuardCells,
     /// Each guard's close acknowledgement gauges (M4b).
@@ -1593,7 +1601,19 @@ pub struct EmbeddedDriver<T: StreamTerms = HeapTerms> {
 /// stream registration, kept across mapping cutovers.
 pub const FIRST_INCARNATION: u64 = 1;
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> std::fmt::Debug for EmbeddedDriver<T, B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedDriver")
+            .field("id", &self.id)
+            .field("streams", &self.streams.len())
+            .field("clients", &self.clients.len())
+            .field("terminal", &self.terminal)
+            .field("net", &self.net)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Exposes the lanes of an installed image as the lane streams of one
     /// aggregate, named by its registration (`quantstratum-docs:
     /// karyos/design/per-source-images.md`, D2-1; wiring note W-e, W3).
@@ -1752,7 +1772,32 @@ impl EmbeddedDriver<HeapTerms> {
         config: DriverConfig,
         clock: Box<dyn MonotonicClock>,
     ) -> Result<Self, DriverError> {
-        Self::build(config, clock, None)
+        Self::build(config, clock, None, DefaultBackend::default)
+    }
+}
+
+impl<B: Backend> EmbeddedDriver<HeapTerms, B> {
+    /// Unstable until R-CORE-26. [`EmbeddedDriver::with_clock`] over
+    /// `backend`, which opens the endpoints of the network (ADR-0145).
+    ///
+    /// The driver uses and drops `backend` on the thread that owns the
+    /// driver, and a call that fails drops it before it returns. A driver
+    /// whose backend, endpoints or halves are not `Send` is not `Send`
+    /// either.
+    ///
+    /// # Errors
+    ///
+    /// As [`EmbeddedDriver::with_config`], and
+    /// [`DriverError::BackendWithoutNetwork`] when `config` has no network.
+    pub fn with_backend(
+        config: DriverConfig,
+        clock: Box<dyn MonotonicClock>,
+        backend: B,
+    ) -> Result<Self, DriverError> {
+        if config.network.is_none() {
+            return Err(DriverError::BackendWithoutNetwork);
+        }
+        Self::build(config, clock, None, move || backend)
     }
 }
 
@@ -1774,16 +1819,39 @@ impl EmbeddedDriver<SharedTerms> {
         ipc: crate::admission::IpcConfig,
         clock: Box<dyn MonotonicClock>,
     ) -> Result<Self, DriverError> {
-        Self::build(config, clock, Some(ipc))
+        Self::build(config, clock, Some(ipc), DefaultBackend::default)
     }
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+#[cfg(target_os = "linux")]
+impl<B: Backend> EmbeddedDriver<SharedTerms, B> {
+    /// Unstable until R-CORE-26. [`EmbeddedDriver::with_ipc`] over
+    /// `backend`, which it takes as [`EmbeddedDriver::with_backend`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`EmbeddedDriver::with_ipc`], and
+    /// [`DriverError::BackendWithoutNetwork`] when `config` has no network.
+    pub fn with_ipc_backend(
+        config: DriverConfig,
+        ipc: crate::admission::IpcConfig,
+        clock: Box<dyn MonotonicClock>,
+        backend: B,
+    ) -> Result<Self, DriverError> {
+        if config.network.is_none() {
+            return Err(DriverError::BackendWithoutNetwork);
+        }
+        Self::build(config, clock, Some(ipc), move || backend)
+    }
+}
+
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     fn build(
         config: DriverConfig,
         clock: Box<dyn MonotonicClock>,
         #[cfg(target_os = "linux")] ipc: Option<crate::admission::IpcConfig>,
         #[cfg(not(target_os = "linux"))] ipc: Option<core::convert::Infallible>,
+        backend: impl FnOnce() -> B,
     ) -> Result<Self, DriverError>
     where
         T: 'static,
@@ -2049,7 +2117,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 .network
                 .as_ref()
                 .zip(network_cells)
-                .map(|(network, cells)| crate::net::Network::start(network, cells))
+                .map(|(network, cells)| crate::net::Network::start(network, cells, backend()))
                 .transpose()?,
         })
     }
@@ -2478,7 +2546,9 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     }
 
     /// Whether the driver is in its terminal state: the broadcast buffer is
-    /// closed and no command is served.
+    /// closed and no command is served. It enters it when the broadcast buffer
+    /// is full, or when the backend of its network has nothing left to serve
+    /// ([`DriverError::BackendEnded`]).
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         self.terminal
@@ -5239,7 +5309,8 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// deadline and duty cycle and the gauges were refreshed: a stream
     /// error (a corrupt claim record or a broken conductor invariant), or
     /// [`DriverError::WorkCountOverflow`] when the work count does not fit
-    /// `u32`.
+    /// `u32`. [`DriverError::BackendEnded`] wins over every other one: it comes
+    /// once.
     pub fn do_work(&mut self) -> Result<u32, DriverError> {
         // ADR-0114 section 10 step 3: the fresh `driver_id` of each VM
         // generation change, the one the sender role took; the admission
@@ -5276,9 +5347,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         // An agent failure is an error, not a counter overflow.
         let (network, failure) = self.serve_network();
         add_work(&self.counters, &mut work, &mut first_error, network);
-        if let Some(error) = failure {
-            first_error.get_or_insert(error);
-        }
+        add_failure(&mut first_error, failure);
         add_work(&self.counters, &mut work, &mut first_error, alive);
         let charged = self.charged_generations();
         let mut opened = Vec::new();
@@ -6051,10 +6120,12 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             Ok(work) => (work, None),
             Err(error) => (0, Some(error)),
         };
-        // The endpoints' capabilities after their opens and resets (M3).
+        // The endpoints' capabilities after their opens and resets (M3), and
+        // the resets that waited for their port.
+        let reopens_waited = net.reopens_waited();
         let (snapshots, missing) = net.endpoint_capabilities();
         self.capabilities
-            .sync(&mut self.counters, snapshots, missing);
+            .sync(&mut self.counters, snapshots, missing, reopens_waited);
         // Subscriptions created since the last cycle learn of the images
         // already there first; the cycle's image events then go to every
         // announced subscription, so none is told twice.
@@ -6068,7 +6139,9 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         self.deregister_released_guards();
         self.apply_schedule_violations();
         self.record_etf_late_reports();
+        self.record_failed_halves();
         self.record_failed_endpoints();
+        self.record_network_end(served.1);
         served
     }
 
@@ -6720,7 +6793,13 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// the driver does the same, then joins any agent thread that did not
     /// stop in time (blocking: such a thread exits once its rings are
     /// gone), so none is ever detached.
-    pub fn close_network(&mut self) -> Option<crate::net::NetworkShutdown<T>> {
+    ///
+    /// It waits until the backend has finished every endpoint, or given up on
+    /// it at its own bound (ADR-0145 rule 10): sockets are done at once. The
+    /// bounds run together, so the longest one counts. Meanwhile the driver
+    /// serves nothing and its heartbeat stands still, so clients that are still
+    /// attached can take it for dead. A supervisor must allow that time too.
+    pub fn close_network(&mut self) -> Option<crate::net::NetworkShutdown<T, B>> {
         let net = self.net.as_mut()?;
         // An image still asked for at the close is refused: no region or
         // memory is spent on a network that stops.
@@ -6729,6 +6808,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         for cell in net.take_cells() {
             self.counters.free(cell);
         }
+        self.record_failed_endpoints();
         self.capabilities.close(&mut self.counters);
         // The closed network released every tracked guard sender: none of
         // them stays in a close acknowledgement.
@@ -6760,6 +6840,64 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 [report.registration, report.txtime],
                 &message,
             );
+        }
+    }
+
+    /// Records each half of a network endpoint that stopped on a failure in
+    /// the error log (karyos#1572), keyed by the endpoint's id and the half.
+    fn record_failed_halves(&mut self) {
+        while let Some(failed) = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::pop_failed_half)
+        {
+            let endpoint = failed.endpoint.0;
+            let (half, key) = match failed.agent {
+                crate::agents::AgentKind::Sender => ("sending", 1),
+                crate::agents::AgentKind::Receiver => ("receiving", 2),
+            };
+            let message = format!(
+                "the {half} half of network endpoint {endpoint} at {} stopped: {}; the driver \
+                 resets the endpoint",
+                failed.local, failed.failure
+            );
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::EndpointHalfFailed,
+                [u64::from(endpoint), key],
+                &message,
+            );
+        }
+    }
+
+    /// Records in the error log, once each, that a network agent failed and that
+    /// the backend has nothing left to serve, when `error` says so; the second
+    /// is the driver's terminal state (ADR-0145 rule 9).
+    fn record_network_end(&mut self, error: Option<DriverError>) {
+        let failed = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::take_agent_failure);
+        if let Some(agent) = failed {
+            let key = match agent {
+                crate::agents::AgentKind::Sender => 1,
+                crate::agents::AgentKind::Receiver => 2,
+            };
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::NetworkAgentFailed,
+                [key, 0],
+                &DriverError::NetworkAgent { agent }.to_string(),
+            );
+        }
+        if let Some(ended @ DriverError::BackendEnded) = error {
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::BackendEnded,
+                [0, 0],
+                &format!("{ended}: the driver enters its terminal state"),
+            );
+            self.enter_terminal();
         }
     }
 
@@ -7262,6 +7400,19 @@ fn add_step(
     if let Some(error) = overflow {
         counters.add(Event::CounterOverflows, 1);
         first_error.get_or_insert(error);
+    }
+}
+
+/// Adds the error of the network's step to a duty cycle: an earlier one is
+/// kept, except before [`DriverError::BackendEnded`], which is reported only
+/// once and ends the driver.
+fn add_failure(first_error: &mut Option<DriverError>, failure: Option<DriverError>) {
+    match failure {
+        Some(DriverError::BackendEnded) => *first_error = failure,
+        Some(error) => {
+            first_error.get_or_insert(error);
+        }
+        None => {}
     }
 }
 
@@ -8054,6 +8205,27 @@ mod tests {
             Some(DriverError::WorkCountOverflow { count: 5, .. })
         ));
         assert_eq!(counters.value(Event::CounterOverflows), 2);
+    }
+
+    /// The end of the backend replaces an earlier error of its cycle, which
+    /// any other failure leaves as it is. A later one leaves the end.
+    #[test]
+    fn the_end_of_the_backend_wins_over_an_earlier_error() {
+        let overflow = DriverError::WorkCountOverflow { count: 5, delta: 9 };
+        let agent = DriverError::NetworkAgent {
+            agent: crate::agents::AgentKind::Sender,
+        };
+        let mut error = None;
+        for (failure, expected) in [
+            (Some(overflow), overflow),
+            (Some(agent), overflow),
+            (None, overflow),
+            (Some(DriverError::BackendEnded), DriverError::BackendEnded),
+            (Some(agent), DriverError::BackendEnded),
+        ] {
+            add_failure(&mut error, failure);
+            assert_eq!(error, Some(expected));
+        }
     }
 
     #[test]

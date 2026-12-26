@@ -1217,6 +1217,27 @@ fn a_paired_path_sends_from_its_interface_to_its_endpoint() {
     );
 }
 
+/// Only the error for an address that no interface has says so: a process out
+/// of descriptors is not told that its interface is unknown.
+#[test]
+fn only_an_address_not_available_is_unassigned() {
+    use karyos_io::sockets::ops::Errno;
+
+    let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77));
+    let says = |errno: i32| {
+        super::unassigned_with(address, |_| {
+            Err::<(), _>(std::io::Error::from_raw_os_error(errno))
+        })
+    };
+    assert!(says(Errno::ADDRNOTAVAIL.raw()));
+    // EMFILE, the same number on Linux and macOS.
+    assert!(!says(24));
+    for other in [Errno::NOBUFS, Errno::ACCES, Errno::ADDRINUSE] {
+        assert!(!says(other.raw()), "{other:?}");
+    }
+    assert!(!super::unassigned_with(address, |_| Ok(())));
+}
+
 /// karyos#1043: a paired path whose interface address this host does not
 /// have is refused at channel admission, typed, and nothing is held.
 #[cfg(target_os = "linux")]
@@ -2628,12 +2649,11 @@ fn a_dynamic_publication_holds_its_whole_destination_share_at_admission() {
     use crate::sessions::register::{AddressRange, RegistrationAllowlist};
 
     let mut driver = small_endpoints();
-    let control = receiver().local_addr().unwrap();
-    let dynamic = UdpConfig {
+    let dynamic_on = |port| UdpConfig {
         interface: None,
         ..channel(Destination::MultiDestination {
             destinations: Vec::new(),
-            control: Some(control),
+            control: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
             mode: karyos_protocol::channel::ControlMode::Dynamic,
         })
     };
@@ -2641,9 +2661,15 @@ fn a_dynamic_publication_holds_its_whole_destination_share_at_admission() {
         let range = AddressRange::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), 8).unwrap();
         RegistrationAllowlist::new(&[range]).unwrap()
     };
-    let first = driver
-        .add_dynamic_network_publication(aggregate(300, 1), &dynamic, allowlist(), None)
-        .unwrap();
+    let (first, port) = crate::test_ports::on_test_port(&mut driver, |driver, port| {
+        driver.add_dynamic_network_publication(
+            aggregate(300, 1),
+            &dynamic_on(port),
+            allowlist(),
+            None,
+        )
+    });
+    let dynamic = dynamic_on(port);
     assert_eq!(
         driver.add_dynamic_network_publication(aggregate(301, 1), &dynamic, allowlist(), None),
         Err(DriverError::EndpointCapacity {

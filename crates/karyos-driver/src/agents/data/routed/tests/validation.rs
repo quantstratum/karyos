@@ -10,6 +10,7 @@
 //! send SMs first.
 
 use super::*;
+use crate::agents::test_backend::Scripted;
 
 /// 100 µs between cycles.
 const STEP: u64 = 100_000;
@@ -22,7 +23,7 @@ const FRAMES: u8 = 30;
 /// left pending when the halves drop.
 fn drain(
     outbound: &mut Outbound,
-    halves: &mut [(EndpointId, Half<ScriptedSocket>)],
+    halves: &mut [(EndpointId, Half<Scripted>)],
     observers: &[&ScriptedSocket],
     from: u64,
 ) {

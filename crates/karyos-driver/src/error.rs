@@ -250,7 +250,8 @@ pub enum DriverError {
     NetworkEndpoint,
     /// A path of a paired unicast paths channel names an interface address
     /// this host does not have (`EADDRNOTAVAIL` at its bind), refused at
-    /// channel admission (karyos#1043).
+    /// channel admission (karyos#1043). With a backend other than the default
+    /// one, also a path of any channel with `paths` that is refused.
     #[error("no interface of this host has address {interface}")]
     UnknownInterface {
         /// The path's interface address.
@@ -280,7 +281,9 @@ pub enum DriverError {
     NetworkSubscriptionsFull,
     /// A network agent's command ring is full, or an endpoint at the
     /// fixed address an add needs is still retiring after its last
-    /// publication or subscription went (karyos#994); retry later.
+    /// publication or subscription went (karyos#994), or retired less than a
+    /// second ago and its address is still in use, or waits to bind that
+    /// address again after a reset (karyos#1573); retry later.
     #[error("network agent busy")]
     NetworkBusy,
     /// The driver's export and occupant ids are exhausted.
@@ -346,6 +349,17 @@ pub enum DriverError {
     /// A control-channel limit or size is invalid.
     #[error("invalid driver configuration")]
     InvalidConfig,
+    /// Unstable until R-CORE-26. `EmbeddedDriver::with_backend` or
+    /// `with_ipc_backend` got a configuration without a network
+    /// (`DriverConfig::network`), which would never use the backend.
+    #[error("invalid driver configuration: a backend was given, but the network is off")]
+    BackendWithoutNetwork,
+    /// Unstable until R-CORE-26. The backend of the network says that nothing
+    /// is left to serve (`karyos_io::backend::driver::Backend::poll`). The
+    /// duty cycle returns it once, and the driver is in its terminal state
+    /// (`EmbeddedDriver::is_terminal`).
+    #[error("the network backend has nothing left to serve")]
+    BackendEnded,
     /// A `control-mode=dynamic` publication's registration settings are
     /// refused, the field at fault named (karyos#941 item 7).
     #[error(transparent)]

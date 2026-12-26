@@ -40,6 +40,7 @@ use karyos_sys::alloc_count::count_allocations;
 use karyos_sys::log_buffer::{AppendOptions, AppendOutcome, PollOutcome, Role};
 
 use super::*;
+use crate::agents::test_backend::Os;
 use crate::wire_enc::{
     ChannelKeys, DEFAULT_ENC_VERIFY_SLOTS, EncSealer, EncVerifyConfig, MAX_SEALED,
 };
@@ -310,6 +311,8 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
         let receiver = &mut rig.agents.receiver;
         let (done, intakes, busy, allocating) = (&done, &mut intakes, &mut busy, &mut allocating);
         let (receiver_allocs, iterations) = (&mut receiver_allocs, &mut iterations);
+        let rx_halves = &mut rig.halves.receiver;
+        let tx_halves = &mut rig.halves.sender;
         let receive = move || {
             while !done.load(Ordering::Acquire) {
                 let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap();
@@ -321,7 +324,7 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
                 // verifies and refuses the forged datagrams and delivers
                 // the valid ones.
                 let timed = Instant::now();
-                let (work, allocations) = count_allocations(|| receiver.do_work(now));
+                let (work, allocations) = count_allocations(|| receiver.do_work(rx_halves, now));
                 let interval = u64::try_from(timed.elapsed().as_nanos()).unwrap();
                 *receiver_allocs += allocations;
                 if allocations > 0 && allocating.len() < allocating.capacity() {
@@ -375,7 +378,7 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
                 let _ = image_conductor.duty_cycle().unwrap();
                 let timed = phases.lap(1, timed);
                 let sender = &mut rig.agents.sender;
-                let (result, allocations) = count_allocations(|| sender.do_work(now));
+                let (result, allocations) = count_allocations(|| sender.do_work(tx_halves, now));
                 result.unwrap();
                 sender_allocs += allocations;
                 let timed = phases.lap(2, timed);
@@ -692,7 +695,9 @@ fn spawn_forgers(
             let go = Arc::clone(go);
             let pool = Arc::clone(pool);
             let route = RouteAddr::new(receiver_address);
-            let mut forger = rig.agents.sender.tx_socket(rig.publisher).unwrap();
+            let mut forger =
+                crate::agents::SenderAgent::<Os>::tx_socket(&rig.halves.sender, rig.publisher)
+                    .unwrap();
             std::thread::spawn(move || {
                 while !go.load(Ordering::Acquire) {
                     std::hint::spin_loop();

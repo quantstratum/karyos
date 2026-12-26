@@ -718,6 +718,11 @@ struct SetShared<B> {
     /// `max_datagram + 1`, a receive slot.
     stride: usize,
     max_datagram: usize,
+    /// The first error a shard received that stops a receiving half: the
+    /// raw errno in the low 32 bits, bit 32 set; 0 for none. The kernel
+    /// gives a socket's error to one caller only, so the role learns of it
+    /// here (karyos#1572).
+    failure: AtomicU64,
     shards_stop: AtomicBool,
     verifiers_stop: AtomicBool,
     /// Per verifier: parked, waiting for a dispatch.
@@ -728,6 +733,9 @@ struct SetShared<B> {
     #[cfg(test)]
     watch: (core::sync::atomic::AtomicUsize, AtomicU64),
 }
+
+/// The bit of [`SetShared::failure`] that says it holds an errno.
+const FAILED: u64 = 1 << 32;
 
 /// What a shard did with one datagram.
 enum Step {
@@ -823,6 +831,7 @@ impl<B> SetShared<B> {
             clock: Padded(clock),
             stride,
             max_datagram,
+            failure: AtomicU64::new(0),
             shards_stop: AtomicBool::new(false),
             verifiers_stop: AtomicBool::new(false),
             sleeping: (0..verifiers).map(|_| AtomicBool::new(false)).collect(),
@@ -1247,6 +1256,15 @@ impl<B: Copy> SetShared<B> {
                     if errno != Errno::AGAIN && errno != Errno::INTR && errno != Errno::CONNREFUSED
                     {
                         counts.errors.fetch_add(1, Ordering::Relaxed);
+                        if errno != Errno::NOBUFS && errno != Errno::NOMEM {
+                            let word = FAILED | u64::from(errno.raw().cast_unsigned());
+                            let _ = self.failure.compare_exchange(
+                                0,
+                                word,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            );
+                        }
                     }
                     continue;
                 }
@@ -1762,6 +1780,20 @@ impl<B: Copy + Send + Sync + 'static> ShardSet<B> {
     /// length and source.
     pub(crate) fn pop_other(&self, lane: usize, into: &mut [u8]) -> Option<(usize, SocketAddr)> {
         self.shared.rings.get(lane)?.pop(into)
+    }
+
+    /// The first error a shard received that stops a receiving half: only
+    /// a reset of the endpoint ends it.
+    pub(crate) fn failure(&self) -> Option<Errno> {
+        let word = self.shared.failure.load(Ordering::Relaxed);
+        let raw = u32::try_from(word.checked_sub(FAILED)?).ok()?;
+        Some(Errno::from_raw(raw.cast_signed()))
+    }
+
+    /// One receive call of the first shard that answers `errno` (tests).
+    #[cfg(test)]
+    pub(crate) fn receive_error(&self, errno: Errno) {
+        let _ = self.shared.batch(0, &[], &[RecvResult::Error(errno)]);
     }
 
     /// The shards' backend drops since the last call, taken.
