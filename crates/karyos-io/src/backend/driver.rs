@@ -200,7 +200,8 @@ pub trait Backend: 'static {
     /// others have filled its queue again: such an agent works, and has the whole
     /// bound for the next step. One that hangs fails the endpoint one bound after
     /// the last such sign. An agent that is only slow to open a seat, of an
-    /// endpoint that nobody wants back, has no bound.
+    /// endpoint that nobody wants back, has no bound. A reset that an agent asked
+    /// for counts as wanted until no agent is in its way.
     ///
     /// After the bound the driver drops the endpoint, while its agent can still
     /// use the half or open the seat. It calls the half back as soon as it can,

@@ -20,4 +20,5 @@
   not learn that its last one had ended. The late half is called back as soon as
   there is room; until then no other endpoint opens. The bound begins again when
   the agent opens its seat, or takes a command while its queue has no room for the
-  call, since it works then. (#1566)
+  call, since it works then. A reset that an agent asked for counts until no agent
+  is in its way. (#1566)

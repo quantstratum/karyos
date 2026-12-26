@@ -1452,8 +1452,8 @@ pub enum OpenError {
     #[error("the endpoint's halves are not joined")]
     HalvesNotJoined,
     /// Unstable until R-CORE-26. The backend has no free queue or port left for
-    /// another endpoint, or holds as many endpoints as it can. The driver takes it as final: an add fails, and is not
-    /// called retryable.
+    /// another endpoint, or holds as many endpoints as it can. The driver takes
+    /// it as final: an add fails, and is not called retryable.
     #[error("the backend has no room for another endpoint")]
     NoCapacity,
 }

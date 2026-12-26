@@ -520,6 +520,42 @@ fn a_reset_in_shared_mode_keeps_a_bound_of_zero() {
     });
 }
 
+/// The calls that the endpoint table owes come before the removals that waited
+/// for room: a retirement takes the one slot that the agent made.
+#[test]
+fn a_retirement_goes_before_the_removals_that_wait() {
+    let mut config = config(ThreadingMode::Shared);
+    let agents = &mut config.network.as_mut().unwrap().agents;
+    (agents.command_capacity, agents.command_budget) = (2, 1);
+    let mut driver =
+        EmbeddedDriver::with_backend(config, Box::new(SystemClock::new()), Local::new()).unwrap();
+    let held = [(10, 4001), (11, 4002), (12, 4002)].map(|(stream, port)| {
+        let there = channel(SocketAddr::new(LOOPBACK, port), true);
+        let held = driver.add_network_subscription(stream, &there).unwrap();
+        pump(&mut [&mut driver], |drivers| {
+            let net = drivers[0].net.as_ref().unwrap();
+            net.endpoints.is_active(held.endpoint())
+        });
+        for _ in 0..8 {
+            let _ = driver.do_work().unwrap();
+        }
+        held
+    });
+    let net = driver.net.as_mut().unwrap();
+    net.remove_subscription_later(held[0]);
+    assert_eq!(net.fill_receiver_ring(), 1);
+    net.remove_subscription_later(held[1]);
+    net.remove_subscription_later(held[2]);
+    assert_eq!(net.pending_unsubscribes(), 2);
+    let _ = driver.do_work().unwrap();
+    let net = driver.net.as_ref().unwrap();
+    assert!(!net.endpoints.is_active(held[0].endpoint()), "called back");
+    assert_eq!(net.pending_unsubscribes(), 2, "they come after it");
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints.is_empty()
+    });
+}
+
 /// A backend that has nothing left to serve ends the driver (ADR-0145 rule
 /// 9), here without any endpoint, in every mode: one error, one record and the
 /// terminal state. It is polled on until the close, and its answer no longer
