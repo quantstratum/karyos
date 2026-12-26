@@ -531,6 +531,7 @@ fn publisher(split: Split, rate: u64, invalid_percent: u64) -> String {
          length {forged_length})",
         achieved.0, achieved.1
     );
+    let _ = writeln!(report, "{}", super::forged_schedule(forged_rate));
     let _ = writeln!(
         report,
         "valid appended={appended} back_pressured_appends={back_pressured} \
@@ -780,6 +781,11 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
         two_host.receiver,
         two_host.publisher,
         rate * invalid_percent / 100
+    );
+    let _ = writeln!(
+        report,
+        "{}",
+        super::forged_schedule(rate * invalid_percent / 100)
     );
     let _ = writeln!(
         report,
