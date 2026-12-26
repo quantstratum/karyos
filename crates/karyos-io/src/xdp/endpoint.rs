@@ -923,14 +923,13 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
     /// Only a completion naming a Submitted frame releases it; AF_XDP gives
     /// no send result. Copy mode transmits only inside `sendto`, a bounded
     /// number of descriptors in each: while some wait in the ring, the call
-    /// kicks as often as they need, within the budget's operations, until the
-    /// kernel reaches the end of the ring or a kick fails (karyos#1653). An
-    /// empty ring gets none.
+    /// kicks as often as they need, within the budget's operations, and
+    /// stops at the first kick that does not answer `EAGAIN` (karyos#1653).
+    /// An empty ring gets none.
     ///
-    /// `EBUSY` took one descriptor at least, so the call goes on. `EAGAIN`
-    /// says that more remain, or that the send buffer is full: it is full
-    /// when every kick that the ring needs was made and the last one still
-    /// answers so. From then on a call kicks once for each
+    /// `EAGAIN` says that more remain, or that the send buffer is full: it is
+    /// full when every kick that the ring needs was made and the last one
+    /// still answers so. From then on a call kicks once for each
     /// `KICK_FRAMES` completions that came back, and at least once
     /// (karyos#1665).
     fn poll_completions<H: CompletionHandler>(
@@ -953,7 +952,6 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
                     outcome.spent.ops = outcome.spent.ops.saturating_add(1);
                 }
                 match kick {
-                    Kick::Dropped => {}
                     Kick::More => {
                         left = left.saturating_sub(1);
                         self.room = match self.room {
@@ -962,7 +960,10 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
                             None => None,
                         };
                     }
-                    Kick::NotAsked | Kick::End | Kick::Stopped(_) => break,
+                    // Dropped: the queue of the device is full, and another
+                    // kick now would only lose the next frame as well. What
+                    // waits in the ring can still be sent (karyos#1665).
+                    Kick::NotAsked | Kick::End | Kick::Dropped | Kick::Stopped(_) => break,
                 }
             }
         }

@@ -1117,17 +1117,20 @@ fn a_kernel_that_takes_nothing_bounds_the_kicks_of_a_poll() {
 }
 
 #[test]
-fn a_poll_goes_on_when_the_device_drops_a_frame() {
+fn a_poll_stops_when_the_device_drops_a_frame() {
     let mut f = bounded_kernel(32);
     f.endpoint.xsk_mut().unwrap().drop_frames(true);
     fill_ring(&mut f, 64);
-    // The kick of the flush took one of the 64.
-    assert_eq!(poll_ops(&mut f, 10), 10, "the budget holds");
-    assert_eq!(f.endpoint.submitted(), 53);
-    // One kick for each frame, and one that finds the end of the ring.
-    assert_eq!(poll_ops(&mut f, 256), 54);
+    // The kick of the flush lost one of the 64. A poll loses one more, not
+    // the rest: the queue of the device is full.
+    assert_eq!(poll_ops(&mut f, 64), 1);
+    assert_eq!(f.endpoint.counters().tx_dropped, 2);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 62);
+    // The queue has room again: the frames that waited are sent.
+    f.endpoint.xsk_mut().unwrap().drop_frames(false);
+    assert_eq!(poll_ops(&mut f, 64), 2);
     assert_eq!(f.endpoint.submitted(), 0);
-    assert_eq!(f.endpoint.counters().tx_dropped, 64);
+    assert_eq!(f.endpoint.counters().tx_dropped, 2);
 }
 
 #[test]
