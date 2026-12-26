@@ -7,6 +7,15 @@ Usage:
                               (--binary FILE | --libraries NAME[,NAME...])
   release-notices.py check [--require-rust-src]
   release-notices.py rust-std
+  release-notices.py generate --workspace DIR --package PACKAGE
+                              --artifact NAME --target TRIPLE --out FILE
+                              (--binary FILE | --libraries NAME[,NAME...] |
+                              --no-libraries)
+                              [--features NAME[,NAME...]]
+                              [--no-default-features]
+  release-notices.py check --workspace DIR --package PACKAGE --artifact NAME
+                           [--target TRIPLE]... [--no-libraries]
+                           [--features NAME[,NAME...]] [--no-default-features]
 
 "generate" writes THIRD-PARTY-NOTICES.txt for one artifact. It reads what the
 artifact links from Cargo, offline, and copies the texts from the packages in
@@ -26,6 +35,21 @@ without it, it says that it did not, or refuses with --require-rust-src.
 "rust-std" prints deps/notices/rust-std-VERSION.txt for the toolchain in use,
 from its rust-src component. Run it, and review the result, when
 rust-toolchain.toml changes.
+
+With --workspace, both do so for one package of another Cargo workspace that
+is built on the crates of this tree: Cargo and the toolchain are those of DIR,
+the tables and texts those of this tree. NAME is what the file calls the
+artifact. --features and --no-default-features are those that the artifact is
+built with: the crates that it links depend on them, and the file says which
+they are. The crates of this tree are then listed with their licence. Those in
+DIR are named without their notices, whoever wrote them. Refused are a crate
+from a directory that is in neither, one of this tree from another checkout in
+DIR, and a notice file in a crate of DIR, which the tables here cannot know.
+--no-libraries leaves out the
+section on shared libraries, for a workspace that names those itself, and the
+file says so. "check" reads each TRIPLE, all of them without one; whether the
+tables have rows that nothing links, and what rust-src says, is for the check
+of this tree.
 
 The output depends on the tree, the registry packages that Cargo.lock pins,
 the target and the names of the dynamic libraries, and on nothing else of the
@@ -210,21 +234,25 @@ def is_text_of(licence: str, text: str) -> bool:
 # What an artifact links.
 
 
-def linked(root: str, cargo: str, package: str, target: str) -> tuple:
+def linked(root: str, cargo: str, package: str, target: str, features: list = (), defaults: bool = True) -> dict:
     """The packages that an artifact links on a target, as (name, version),
     each with its features and whether it is a procedural macro.
 
     "cargo tree" resolves the features of the one package that is built;
     "cargo metadata" merges those of the whole workspace and its tests, so
-    it only says where each package is and what its manifest declares."""
+    it only says where each package is and what its manifest declares. It
+    leaves out the packages of a feature that is not on: with "features" it
+    is asked for those of all."""
     manifest = os.path.join(root, "Cargo.toml")
     common = ["--locked", "--offline", "--color", "never", "--manifest-path", manifest]
-    meta = json.loads(run([cargo, "metadata", "--format-version", "1", "--filter-platform", target] + common, root))
+    every = ["--all-features"] if features else []
+    chosen = ([] if defaults else ["--no-default-features"]) + (["--features", ",".join(features)] if features else [])
+    meta = json.loads(run([cargo, "metadata", "--format-version", "1", "--filter-platform", target] + every + common, root))
     packages = {}
     for p in meta["packages"]:
         packages.setdefault((p["name"], p["version"]), []).append(p)
     tree = run([cargo, "tree", "--package", package, "--target", target, "--edges", "normal", "--no-dedupe",
-                "--prefix", "depth", "--format", "{p}|{f}"] + common, root)
+                "--prefix", "depth", "--format", "{p}|{f}"] + chosen + common, root)
     found = {}
     inside = None
     for line in filter(None, tree.splitlines()):
@@ -431,14 +459,49 @@ def adapted_sections(root: str, package: dict, target: str) -> list:
     return ["--- Code taken from others ---", ""] + out if out else []
 
 
+def is_below(path: str, directory: str) -> bool:
+    """Whether a path is in a directory, by their names without links."""
+    directory = os.path.realpath(directory)
+    return os.path.commonpath([os.path.realpath(path), directory]) == directory
+
+
+def crates_of_directories(root: str, workspace: str, found: dict) -> tuple:
+    """The linked crates of this tree, for an artifact of another workspace,
+    and those of that workspace, whose notices the file does not have."""
+    out, theirs = {}, {}
+    for key, value in sorted(found.items()):
+        package = value[0]
+        if package["source"] is not None:
+            continue
+        top = os.path.dirname(package["manifest_path"])
+        if is_below(top, root):
+            if package.get("license") != "Apache-2.0":
+                raise Refusal("%s %s is under %s, not the licence of LICENSE.md" % (*key, package.get("license")))
+            out[key] = value
+        elif not is_below(top, workspace):
+            raise Refusal("%s %s is in %s, neither in the workspace nor in the tree of this script" % (*key, top))
+        elif os.path.isdir(os.path.join(root, "crates", key[0])):
+            raise Refusal("%s %s is in %s, and the tree of this script has that crate: run the script of that checkout"
+                          % (*key, top))
+        else:
+            theirs[key] = value
+            for directory, directories, files in os.walk(top):
+                directories[:] = sorted(d for d in directories if d not in ("target", ".git"))
+                for file in sorted(files):
+                    if NOTICE_FILE.match(file) and not file.endswith(".rs"):
+                        raise Refusal("%s %s has a notice file, and the tables have no rows for another workspace: %s"
+                                      % (*key, os.path.relpath(os.path.join(directory, file), top)))
+    return out, theirs
+
+
 def repository_notices(root: str, found: dict) -> dict:
     """The notices that this repository holds for code its crates include."""
-    out = {}
+    root, out = os.path.realpath(root), {}
     rows = table(root, "repository.tsv", 3)
     for (name, _), (package, features, _) in sorted(found.items()):
         if package["source"] is not None:
             continue
-        top = os.path.dirname(package["manifest_path"])
+        top = os.path.realpath(os.path.dirname(package["manifest_path"]))
         for crate, feature, _ in rows:
             if crate == name and feature != "-" and feature not in package["features"]:
                 raise Refusal("deps/notices/repository.tsv: %s has no feature %s" % (name, feature))
@@ -514,14 +577,15 @@ def library_sections(root: str, target: str, names: list) -> list:
 # The Rust standard library.
 
 
-def rust_std(root: str, rustc: str, target: str, must_be_installed: bool) -> str:
-    version = run([rustc, "-V"], root).split()[1]
+def rust_std(root: str, workspace: str, rustc: str, target: str, must_be_installed: bool) -> str:
+    # In the directory of the workspace: rustup takes the toolchain from there.
+    version = run([rustc, "-V"], workspace).split()[1]
     file = "rust-std-%s.txt" % version
     sha256 = next((row[1] for row in table(root, "texts.tsv", 3) if row[0] == file), None)
     if sha256 is None:
         raise Refusal("%s has no row in deps/notices/texts.tsv: no reviewed notices of the standard library of Rust %s "
                       "(release-notices.py rust-std)" % (file, version))
-    library = os.path.join(run([rustc, "--print", "sysroot"], root).strip(), "lib/rustlib", target, "lib")
+    library = os.path.join(run([rustc, "--print", "sysroot"], workspace).strip(), "lib/rustlib", target, "lib")
     if os.path.isdir(library):
         known = set(STD_IN_TREE + STD_VENDORED + STD_NOT_LINKED)
         present = {re.sub(r"^lib(.*)-[0-9a-f]+\.rlib$", r"\1", f) for f in os.listdir(library) if f.endswith(".rlib")}
@@ -590,14 +654,38 @@ def print_rust_std(root: str, rustc: str) -> str:
     return "\n".join(out).rstrip("\n") + "\n"
 
 
-def notices(root: str, artifact: str, target: str, libraries: list, host: bool) -> str:
+def notices(root: str, artifact: str, target: str, libraries: list, host: bool, other: tuple = None) -> str:
+    """The file for an artifact of this tree, or for the package of another
+    workspace, "other" as (directory, package, features, whether with the
+    default ones). Without a list of libraries
+    it says that it does not name them."""
     cargo, rustc = os.environ.get("CARGO", "cargo"), os.environ.get("RUSTC", "rustc")
-    found = linked(root, cargo, ARTIFACTS[artifact], target)
+    workspace, package_built, features, defaults = other or (root, ARTIFACTS[artifact], [], True)
+    found = linked(workspace, cargo, package_built, target, features, defaults)
     rows = table(root, "crates.tsv", 6)
-    out = ["Third-party notices of %s" % artifact, "target: %s" % target, "",
-           "%s is under the Apache License 2.0 (LICENSE.md). It contains the code named" % artifact,
-           "here, under the licences given. Where a licence is a choice, one is taken.", ""]
-    crates, refusals = [], []
+    out = ["Third-party notices of %s" % artifact, "target: %s" % target, ""]
+    if other:
+        out += ["%s contains the code named here, under the licences given. Where a" % artifact,
+                "licence is a choice, one is taken. This file does not give the licence of", "%s itself." % artifact, "",
+                "Read for the package: %s" % package_built,
+                "Its default features: %s" % ("on" if defaults else "off"),
+                "Other features asked for: %s" % (", ".join(features) or "none"), ""]
+    else:
+        out += ["%s is under the Apache License 2.0 (LICENSE.md). It contains the code named" % artifact,
+                "here, under the licences given. Where a licence is a choice, one is taken.", ""]
+    crates, refusals, own = [], [], found
+    if other:
+        try:
+            own, theirs = crates_of_directories(root, workspace, found)
+            crates += [RULE, "Crates of the workspace that %s is built in" % artifact, "",
+                       "Their notices are not in this file, also those of a crate of others that was",
+                       "copied into the workspace. Each with the licence that its manifest declares:"]
+            crates += ["  %s %s: %s" % (*key, value[0].get("license") or "none") for key, value in theirs.items()] + [""]
+        except Refusal as e:
+            refusals.append(str(e))
+        if own and not refusals:
+            crates += [RULE, "Crates of karyos", "", "Licence: Apache-2.0", "Source: https://github.com/quantstratum/karyos"]
+            crates += ["  %s %s" % key for key in own] + ["", "--- LICENSE.md ---", "", read(os.path.join(root, "LICENSE.md"))]
     for (name, version), (package, _, macro) in sorted(found.items()):
         if package["source"] is None:
             continue
@@ -635,10 +723,13 @@ def notices(root: str, artifact: str, target: str, libraries: list, host: bool) 
     if refusals:
         raise Refusal("\n".join(refusals))
     out += crates
-    for file, text in repository_notices(root, found).items():
-        out += [RULE, "Code that this repository includes: %s" % file, "", text]
-    out += [RULE, "The Rust standard library", "", rust_std(root, rustc, target, host)]
-    out += library_sections(root, target, libraries)
+    for file, text in repository_notices(root, own).items():
+        out += [RULE, "Code that %s includes: %s" % ("karyos" if other else "this repository", file), "", text]
+    out += [RULE, "The Rust standard library", "", rust_std(root, workspace, rustc, target, host)]
+    if libraries is None:
+        out += [RULE, "Libraries linked dynamically", "", "This file does not name them.", ""]
+    else:
+        out += library_sections(root, target, libraries)
     text = "\n".join(out + [RULE]) + "\n"
     return text + "End of the third-party notices of %s for %s; SHA-256 of the lines above: %s\n" % (
         artifact, target, hashlib.sha256(text.encode("utf-8")).hexdigest())
@@ -650,23 +741,61 @@ def main() -> int:
     parser.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     commands = parser.add_subparsers(dest="command", required=True)
     generate = commands.add_parser("generate")
-    generate.add_argument("--artifact", choices=sorted(ARTIFACTS), required=True)
+    generate.add_argument("--artifact", required=True, help="%s, or any name with --workspace" % ", ".join(sorted(ARTIFACTS)))
     generate.add_argument("--target", choices=LINUX + MACOS, required=True)
     generate.add_argument("--out", required=True)
     which = generate.add_mutually_exclusive_group(required=True)
     which.add_argument("--binary")
     which.add_argument("--libraries")
+    which.add_argument("--no-libraries", action="store_true")
     check = commands.add_parser("check")
     # CI sets it: there a comparison that was not made is a failure.
     check.add_argument("--require-rust-src", action="store_true")
+    check.add_argument("--artifact")
+    check.add_argument("--target", choices=LINUX + MACOS, action="append")
+    check.add_argument("--no-libraries", action="store_true")
+    for command in (generate, check):
+        command.add_argument("--workspace")
+        command.add_argument("--package")
+        command.add_argument("--features")
+        command.add_argument("--no-default-features", action="store_true")
     commands.add_parser("rust-std")
     args = parser.parse_args()
+    other = None
+    if args.command != "rust-std":
+        command = generate if args.command == "generate" else check
+        if args.workspace is not None:
+            if not args.package or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.artifact or ""):
+                command.error("--workspace needs --package and --artifact, a name of letters, digits, '.', '_' and '-'")
+            if args.command == "check" and args.require_rust_src:
+                command.error("--require-rust-src is for the check of this tree, without --workspace")
+            features = [] if args.features is None else sorted(set(args.features.split(",")))
+            if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_+.-]*(/[A-Za-z0-9_+.-]+)?", f) for f in features):
+                command.error("--features needs the names of features, with a comma between them")
+            other = (os.path.abspath(args.workspace), args.package, features, not args.no_default_features)
+        elif args.package is not None or args.no_libraries or args.features is not None or args.no_default_features:
+            command.error("--package, --features, --no-default-features and --no-libraries need --workspace")
+        elif args.command == "check" and (args.artifact is not None or args.target):
+            command.error("--artifact and --target need --workspace")
+        elif args.command == "generate" and args.artifact not in ARTIFACTS:
+            command.error("argument --artifact: invalid choice: %r (choose from %s)"
+                          % (args.artifact, ", ".join(sorted(ARTIFACTS))))
     try:
         if args.command == "generate":
-            names = args.libraries.split(",") if args.libraries else libraries_of(args.binary, args.target)
-            text = notices(args.root, args.artifact, args.target, names, True)
+            if args.no_libraries:
+                names = None
+            else:
+                names = args.libraries.split(",") if args.libraries else libraries_of(args.binary, args.target)
+            text = notices(args.root, args.artifact, args.target, names, True, other)
             with open(args.out, "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
+        elif args.command == "check" and other:
+            for target in args.target or LINUX + MACOS:
+                system = "linux" if target in LINUX else "macos"
+                names = None if args.no_libraries else [r[0] for r in table(args.root, "libraries.tsv", 6) if r[1] == system]
+                text = notices(args.root, args.artifact, target, names, False, other)
+                print("release-notices: %s for %s: %d crates, each with its text"
+                      % (args.artifact, target, text.count("\nDeclared: ")))
         elif args.command == "check":
             linked_somewhere = set()
             for target in LINUX + MACOS:
