@@ -1874,6 +1874,9 @@ impl<B: Copy + Send + Sync + 'static> ShardSet<B> {
         for (thread, _) in &self.shards {
             thread.unpark();
         }
+        // Waking the shards is work of the role; the wait begins here.
+        #[cfg(test)]
+        let _wait = super::waited::QuietWait::begin();
         let start = Instant::now();
         loop {
             let quiet = self

@@ -10,10 +10,10 @@ use std::time::Instant;
 /// Nanoseconds this thread waited since [`take`] was last called.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Waited {
-    /// In `ShardSet::quiet`.
+    /// In `ShardSet::quiet`, once the shards are woken.
     pub(crate) quiet_ns: u64,
     /// In the `take_waiting` of the shards or of the pool, without the jobs
-    /// that the role ran itself meanwhile.
+    /// that the role ran itself meanwhile and without taking the finished one.
     pub(crate) jobs_ns: u64,
 }
 
@@ -30,18 +30,28 @@ fn between(from: Instant, to: Instant) -> u64 {
     u64::try_from(to.duration_since(from).as_nanos()).unwrap()
 }
 
-/// Runs `wait`, a wait for the shards.
-pub(crate) fn quiet<R>(wait: impl FnOnce() -> R) -> R {
-    let from = Instant::now();
-    let result = wait();
-    let mut waited = WAITED.get();
-    waited.quiet_ns += between(from, Instant::now());
-    WAITED.set(waited);
-    result
+/// One wait for the shards, until it is dropped.
+#[derive(Debug)]
+pub(crate) struct QuietWait(Instant);
+
+impl QuietWait {
+    /// The role has nothing left to do but wait.
+    pub(crate) fn begin() -> Self {
+        Self(Instant::now())
+    }
 }
 
-/// One wait for jobs: from the first look that found none done until one is,
-/// without the jobs that the role ran itself.
+impl Drop for QuietWait {
+    fn drop(&mut self) {
+        let mut waited = WAITED.get();
+        waited.quiet_ns += between(self.0, Instant::now());
+        WAITED.set(waited);
+    }
+}
+
+/// One wait for jobs: from the first look that found none done to the last one,
+/// so without the jobs that the role ran itself and without the take that
+/// succeeds.
 #[derive(Debug, Default)]
 pub(crate) struct JobWait {
     began: Option<Instant>,
@@ -56,17 +66,11 @@ impl JobWait {
         self.looked = Some(now);
     }
 
-    /// The role ran a job itself after the last look: the wait ended there.
+    /// The role has work since the last look: the wait ended there.
     pub(crate) fn ran(&mut self) {
-        if let Some(looked) = self.looked.take() {
-            self.end(looked);
-        }
-    }
-
-    fn end(&mut self, at: Instant) {
-        if let Some(began) = self.began.take() {
+        if let (Some(began), Some(looked)) = (self.began.take(), self.looked.take()) {
             let mut waited = WAITED.get();
-            waited.jobs_ns += between(began, at);
+            waited.jobs_ns += between(began, looked);
             WAITED.set(waited);
         }
     }
@@ -74,7 +78,7 @@ impl JobWait {
 
 impl Drop for JobWait {
     fn drop(&mut self) {
-        self.end(Instant::now());
+        self.ran();
     }
 }
 
@@ -101,8 +105,13 @@ fn a_wait_counts_once_and_without_the_work_of_the_role() {
     drop(wait);
     assert_eq!(take(), Waited::default(), "it had ended");
 
+    // The take of the finished job is work too.
     let mut wait = JobWait::default();
+    let began = Instant::now();
     wait.look();
+    std::thread::sleep(PAUSE);
+    wait.look();
+    let looked = Instant::now();
     std::thread::sleep(PAUSE);
     drop(wait);
     let second = take();
@@ -110,8 +119,11 @@ fn a_wait_counts_once_and_without_the_work_of_the_role() {
         second.jobs_ns >= pause && second.quiet_ns == 0,
         "{second:?}"
     );
+    assert!(second.jobs_ns <= between(began, looked), "{second:?}");
 
-    quiet(|| std::thread::sleep(PAUSE));
+    let wait = QuietWait::begin();
+    std::thread::sleep(PAUSE);
+    drop(wait);
     let third = take();
     assert!(third.quiet_ns >= pause && third.jobs_ns == 0, "{third:?}");
 }

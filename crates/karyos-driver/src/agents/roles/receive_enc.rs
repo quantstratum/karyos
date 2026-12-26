@@ -3031,9 +3031,6 @@ impl<T: StreamTerms> ReceiverRole<T> {
         let mut served = 0_u32;
         for at in 0..self.enc.shards.len() {
             let Some(endpoint) = self.enc.shards.get(at).map(|held| {
-                #[cfg(test)]
-                crate::wire_enc::waited::quiet(|| held.set.quiet(SHARD_QUIET));
-                #[cfg(not(test))]
                 held.set.quiet(SHARD_QUIET);
                 held.endpoint
             }) else {
