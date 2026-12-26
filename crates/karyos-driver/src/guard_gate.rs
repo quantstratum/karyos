@@ -44,7 +44,14 @@
 //!   head is reported submitted (or unknown, which may have left). A head
 //!   exposed again while pending is not charged twice; a head that left
 //!   without exposure, or that an abort or a reopen drops, gets its tokens
-//!   back. Only first sends are charged.
+//!   back. Only first sends are charged, and the repairs that may be one:
+//!   the gate keeps per lane up to 64 ranges of what was read and left no
+//!   copy, until the receivers consumed it. A repair that touches one is
+//!   checked and charged as a first send; once it left, the next repair
+//!   there is free. While such a repair waits for the rate, the first sends
+//!   of every lane wait behind it, until the next round of repairs
+//!   (karyos#1635). At the bound, neighbouring ranges are joined, so a
+//!   repair of what was sent between them may be charged too.
 //! - **Control reserve.** With a reserve ([`GuardGate::set_control_reserve`],
 //!   R-CORE-21), the gate keeps a second bucket, of the reserve's message
 //!   rate and burst and, at the largest datagram, its byte rate and burst.
@@ -275,6 +282,9 @@ struct Charge {
     holders: usize,
     /// Its tokens are reserved.
     charged: bool,
+    /// The message tokens taken so far for one that is not charged yet: it
+    /// starts more messages than the burst a policy lowered since.
+    advance: u64,
     /// Let through while the gate had no rate: never charged, so never
     /// refunded, nor charged for a later copy once a policy is adopted.
     exempt: bool,
@@ -300,13 +310,13 @@ enum Fate {
 
 /// One lane's submission frontier as the gate keeps it
 /// (`karyos_sys::submission_frontier`).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct LaneFrontier {
     /// The highest end staged.
     staged_hi: u64,
-    /// The end of the last datagram staged: one starting above it leaves a
-    /// gap that no first send covers.
-    next: Option<u64>,
+    /// The end of the last datagram staged, or where the lane starts: one
+    /// starting above it leaves a gap that no first send covers.
+    next: u64,
     /// The highest end of a datagram that may have left unproven, or that
     /// left no copy outside a close.
     unknown_hi: u64,
@@ -323,6 +333,129 @@ struct LaneFrontier {
     published: Option<Frontier>,
     /// The final word was set.
     finished: bool,
+    /// What was read for a first send and left no copy: a repair there may
+    /// be its first exposure, so it passes the gate
+    /// ([`GuardGate::check_repair`]).
+    unsent: Unsent,
+}
+
+/// The most ranges [`Unsent`] keeps apart.
+const UNSENT_RANGES: usize = 64;
+
+/// The positions of a lane that were read for a first send and that nothing
+/// carried yet, neither a first send nor a repair: ranges in position order,
+/// apart from each other. At its bound it errs strict: a range may then hold
+/// what was sent, whose repair is charged once more, never the reverse.
+#[derive(Debug, Clone)]
+struct Unsent {
+    /// Up to [`UNSENT_RANGES`], allocated at construction.
+    ranges: Vec<(u64, u64)>,
+    /// The highest end read. What lies below was entered once, so a datagram
+    /// that a reset reads again is not entered again.
+    read_hi: u64,
+}
+
+impl Default for Unsent {
+    fn default() -> Self {
+        Self {
+            ranges: Vec::with_capacity(UNSENT_RANGES),
+            read_hi: 0,
+        }
+    }
+}
+
+impl Unsent {
+    /// The lane was read up to `end`.
+    fn read(&mut self, end: u64) {
+        let start = self.read_hi;
+        if start >= end {
+            return;
+        }
+        self.read_hi = end;
+        if let Some(last) = self.ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            return;
+        }
+        if self.ranges.len() >= UNSENT_RANGES {
+            self.join_nearest();
+        }
+        self.ranges.push((start, end));
+    }
+
+    /// Joins the two neighbours with the least between them.
+    fn join_nearest(&mut self) {
+        let gap = |pair: &[(u64, u64)]| match pair {
+            [(_, end), (start, _)] => start.saturating_sub(*end),
+            _ => u64::MAX,
+        };
+        let nearest = self
+            .ranges
+            .windows(2)
+            .enumerate()
+            .min_by_key(|(_, pair)| gap(pair))
+            .map(|(at, _)| at.saturating_add(1));
+        if let Some(at) = nearest
+            && at < self.ranges.len()
+        {
+            let (_, end) = self.ranges.remove(at);
+            if let Some(low) = at.checked_sub(1).and_then(|at| self.ranges.get_mut(at)) {
+                low.1 = end;
+            }
+        }
+    }
+
+    /// The first range that `start` to `end` touches.
+    fn find(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        self.ranges
+            .iter()
+            .copied()
+            .find(|(low, high)| *low < end && start < *high)
+    }
+
+    /// Whether `start` to `end` can be taken out: only a part in the middle
+    /// of a range needs room, for the second half.
+    fn can_take(&self, start: u64, end: u64) -> bool {
+        self.ranges.len() < UNSENT_RANGES
+            || !self
+                .ranges
+                .iter()
+                .any(|(low, high)| *low < start && end < *high)
+    }
+
+    /// Something carried `start` to `end`, or nobody will ask for it. A part
+    /// that there is no room to take out stays.
+    fn take(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let mut at = 0;
+        while let Some((low, high)) = self.ranges.get(at).copied() {
+            if low >= end {
+                return;
+            }
+            let (below, above) = (low < start, end < high);
+            if high <= start {
+                at = at.saturating_add(1);
+            } else if below && above {
+                if self.ranges.len() < UNSENT_RANGES {
+                    if let Some(range) = self.ranges.get_mut(at) {
+                        range.1 = start;
+                    }
+                    self.ranges.insert(at.saturating_add(1), (end, high));
+                }
+                return;
+            } else if below || above {
+                if let Some(range) = self.ranges.get_mut(at) {
+                    *range = if below { (low, start) } else { (end, high) };
+                }
+                at = at.saturating_add(1);
+            } else {
+                self.ranges.remove(at);
+            }
+        }
+    }
 }
 
 impl LaneFrontier {
@@ -355,10 +488,11 @@ impl LaneFrontier {
     fn staged(&mut self, head: &GateHead) {
         // Positions read and never staged (a commit that failed): no first
         // send covers them, only a repair.
-        if self.next.is_some_and(|next| head.start > next) {
+        if head.start > self.next {
             self.unknown_hi = self.unknown_hi.max(head.start);
         }
-        self.next = Some(head.end);
+        self.next = head.end;
+        self.unsent.read(head.end);
         self.staged_hi = self.staged_hi.max(head.end);
         // A rewind stages the returned datagrams again: each one covered
         // holds the frontier as any staged one does.
@@ -388,13 +522,51 @@ struct State {
     frontier: LaneFrontier,
 }
 
+impl Charge {
+    /// What the bucket pays next for it, in bytes and messages, and whether
+    /// that is all it still owes. No more messages than the burst at once.
+    fn payment(&self, limiter: &RateLimiter) -> (u64, u64, bool) {
+        let owed = self.head.messages.saturating_sub(self.advance);
+        let burst = limiter.policy().messages.burst;
+        if owed > burst {
+            (0, burst, false)
+        } else {
+            (self.head.length, owed, true)
+        }
+    }
+
+    /// Whether the bucket holds the next payment.
+    fn payable(&self, limiter: &RateLimiter) -> bool {
+        let (length, messages, _) = self.payment(limiter);
+        limiter.admits_datagram(length, messages)
+    }
+
+    /// Takes the next payment; whether it is charged now.
+    fn pay(&mut self, limiter: &mut RateLimiter) -> bool {
+        let (length, messages, all) = self.payment(limiter);
+        if !limiter.try_admit_datagram(length, messages) {
+            return false;
+        }
+        if all {
+            self.advance = 0;
+            self.charged = true;
+        } else {
+            self.advance = self.advance.saturating_add(messages);
+        }
+        all
+    }
+}
+
 fn refund(limiter: &mut Option<RateLimiter>, charge: &mut Charge) {
-    if charge.charged
-        && let Some(limiter) = limiter
-    {
-        limiter.refund_datagram(charge.head.length, charge.head.messages);
+    if let Some(limiter) = limiter {
+        if charge.charged {
+            limiter.refund_datagram(charge.head.length, charge.head.messages);
+        } else if charge.advance > 0 {
+            limiter.refund_datagram(0, charge.advance);
+        }
     }
     charge.charged = false;
+    charge.advance = 0;
 }
 
 /// A copy ending at `end` left its ring, `sent` or not: once no copy of
@@ -548,6 +720,9 @@ pub struct GuardGate {
     lanes: Vec<State>,
     /// The publication's bucket, shared by its lanes.
     limiter: Option<RateLimiter>,
+    /// A repair waits for the rate: first sends wait behind it, on every
+    /// lane, or they would take each token as it comes.
+    repair_waits: bool,
     /// The control bucket of the reserve, for cancel and resolve traffic
     /// alone (R-CORE-21); `None` without a reserve.
     control: Option<RateLimiter>,
@@ -712,6 +887,7 @@ impl GuardGate {
             cell,
             lanes,
             limiter: rate.map(|policy| RateLimiter::new(policy, now)),
+            repair_waits: false,
             control: None,
             max_datagram,
             policy: None,
@@ -1409,6 +1585,7 @@ impl State {
                 head,
                 holders: 1,
                 charged: false,
+                advance: 0,
                 exempt: false,
                 sent: false,
                 submitted: false,
@@ -1431,35 +1608,11 @@ impl SenderGate for GuardGate {
         let Some(index) = self.flushing.take() else {
             return self.fault(None);
         };
-        let observed = self.load();
-        let Some(state) = self.lanes.get(index) else {
+        if self.lanes.get(index).is_none() {
             return self.fault(None);
-        };
-        if state.aborting.is_some() {
-            return GateDecision::Deny;
         }
-        let open = observed
-            == Some(GuardState {
-                epoch: state.epoch,
-                open: true,
-            });
-        if !open {
-            self.deny_guard(index, observed);
+        if !self.open_now(index) {
             return GateDecision::Deny;
-        }
-        // A managed guard's lease, on a fresh clock reading: the word still
-        // at the lane's epoch (I11), unlatched, before the cutoff, and no
-        // late exposure reported by this gate (karyos#683).
-        if let Some(lease) = self.lease.as_ref() {
-            let now = (self.handoff.clock)();
-            let read = lease.read_with(|| self.word.load_acquire(0));
-            let admitted = read.filter(|read| read.admits(state.epoch, now));
-            match admitted {
-                Some(read) if !self.handoff.breached => {
-                    self.handoff.checked = read.cutoff;
-                }
-                _ => return GateDecision::Deny,
-            }
         }
         // Each candidate must be its route's next head, in order; the
         // prefix whose tokens are reserved is permitted.
@@ -1502,11 +1655,10 @@ impl SenderGate for GuardGate {
                 match limiter.as_mut() {
                     None => charge.exempt = true,
                     Some(limiter) => {
-                        if !limiter.try_admit_datagram(charge.head.length, charge.head.messages) {
+                        if self.repair_waits || !charge.pay(limiter) {
                             held = true;
                             break;
                         }
-                        charge.charged = true;
                     }
                 }
             }
@@ -1529,6 +1681,137 @@ impl SenderGate for GuardGate {
 }
 
 impl GuardGate {
+    /// The guard's part of a check: whether `index` may expose now, by a
+    /// fresh load of the word and, for a managed guard, of its lease.
+    fn open_now(&mut self, index: usize) -> bool {
+        let observed = self.load();
+        let Some(state) = self.lanes.get(index) else {
+            return false;
+        };
+        if state.aborting.is_some() {
+            return false;
+        }
+        let open = observed
+            == Some(GuardState {
+                epoch: state.epoch,
+                open: true,
+            });
+        if !open {
+            self.deny_guard(index, observed);
+            return false;
+        }
+        // A managed guard's lease, on a fresh clock reading: the word still
+        // at the lane's epoch (I11), unlatched, before the cutoff, and no
+        // late exposure reported by this gate (karyos#683).
+        if let Some(lease) = self.lease.as_ref() {
+            let now = (self.handoff.clock)();
+            let read = lease.read_with(|| self.word.load_acquire(0));
+            let admitted = read.filter(|read| read.admits(state.epoch, now));
+            match admitted {
+                Some(read) if !self.handoff.breached => {
+                    self.handoff.checked = read.cutoff;
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// The part of `lane` that `from` to `to` touches and that may never
+    /// have left (karyos#1635): a repair there may be a first exposure.
+    /// `None`: everything in it was sent, and its repair is free of the
+    /// rate.
+    pub(crate) fn unsent(&self, lane: usize, from: u64, to: u64) -> Option<(u64, u64)> {
+        self.lanes.get(lane)?.frontier.unsent.find(from, to)
+    }
+
+    /// `lane` is read from `start` on: what lies between there and the first
+    /// datagram staged is a gap.
+    pub(crate) fn start_at(&mut self, lane: usize, start: u64) {
+        if let Some(state) = self.lanes.get_mut(lane) {
+            state.frontier.next = start;
+            state.frontier.unsent.read_hi = start;
+        }
+    }
+
+    /// Every receiver of `lane` consumed up to `position`, or nothing below
+    /// it is retained: no repair is asked for there.
+    pub(crate) fn consumed(&mut self, lane: usize, position: u64) {
+        if let Some(state) = self.lanes.get_mut(lane) {
+            state.frontier.unsent.take(0, position);
+        }
+    }
+
+    /// A new round of repairs: none waits yet.
+    pub(crate) fn begin_repairs(&mut self) {
+        self.repair_waits = false;
+    }
+
+    /// Whether the gate can note a repair of `from` to `to` as sent. If not,
+    /// it waits until the lane has fewer unsent ranges: the ones asked for
+    /// from their start end first.
+    pub(crate) fn can_note(&self, lane: usize, from: u64, to: u64) -> bool {
+        self.lanes
+            .get(lane)
+            .is_some_and(|state| state.frontier.unsent.can_take(from, to))
+    }
+
+    /// A repair of `from` to `to` left, or may have: the next one is free.
+    pub(crate) fn repaired(&mut self, lane: usize, from: u64, to: u64) {
+        if let Some(state) = self.lanes.get_mut(lane) {
+            state.frontier.unsent.take(from, to);
+        }
+    }
+
+    /// The most messages one datagram may start and still be paid for at
+    /// once: the burst. `None` without a rate.
+    pub(crate) fn message_burst(&self) -> Option<u64> {
+        let limiter = self.limiter.as_ref()?;
+        Some(limiter.policy().messages.burst)
+    }
+
+    /// Whether the bucket can pay for a repair of what `GuardGate::unsent`
+    /// names, of `length` bytes that start `messages` messages. If not, first
+    /// sends wait until the next round of repairs.
+    pub(crate) fn affords_repair(&mut self, length: u64, messages: u64) -> bool {
+        let affordable = self
+            .limiter
+            .as_ref()
+            .is_none_or(|limiter| limiter.admits_datagram(length, messages));
+        if !affordable {
+            self.repair_waits = true;
+            bump(&mut self.counts.rate_held, &mut self.counts.overflows);
+        }
+        affordable
+    }
+
+    /// The check of a first send for one copy of such a repair, at its
+    /// exposure: the word, the lease and, unless a copy `paid`, the rate.
+    pub(crate) fn check_repair(
+        &mut self,
+        lane: usize,
+        (length, messages): (u64, u64),
+        paid: &mut bool,
+    ) -> bool {
+        bump(&mut self.counts.checks, &mut self.counts.overflows);
+        if !self.open_now(lane) {
+            return false;
+        }
+        if !*paid && let Some(limiter) = self.limiter.as_mut() {
+            *paid = limiter.try_admit_datagram(length, messages);
+            return *paid;
+        }
+        true
+    }
+
+    /// Gives back what [`GuardGate::check_repair`] charged a repair no copy
+    /// of which left.
+    pub(crate) fn refund_repair(&mut self, length: u64, messages: u64) {
+        if let Some(limiter) = self.limiter.as_mut() {
+            limiter.refund_datagram(length, messages);
+        }
+    }
+
     /// A managed gate's handoff (design §4): a late one stops the gate and
     /// is reported in the lease cell.
     fn judge_handoff(&mut self, handoff: karyos_io::backend::Handoff) {
@@ -1587,9 +1870,10 @@ impl LaneGate for GuardGate {
         };
         let affordable = charge.charged
             || charge.exempt
-            || self.limiter.as_ref().is_none_or(|limiter| {
-                limiter.admits_datagram(charge.head.length, charge.head.messages)
-            });
+            || self
+                .limiter
+                .as_ref()
+                .is_none_or(|limiter| !self.repair_waits && charge.payable(limiter));
         if !affordable {
             bump(&mut self.counts.rate_held, &mut self.counts.overflows);
         }
@@ -1699,8 +1983,9 @@ impl LaneGate for GuardGate {
                     Fate::MaybeSent,
                 )
             }
-            // It left without exposure: not a send.
-            Left::Returned => settle(
+            // It left without exposure: not a send. A repair may expose it
+            // first, through this gate ([`GuardGate::check_repair`]).
+            Left::Returned | Left::Dropped => settle(
                 &mut self.limiter,
                 charges,
                 entry.head.end,
@@ -1708,6 +1993,10 @@ impl LaneGate for GuardGate {
                 Fate::Unsent,
             ),
         };
+        if matches!(how, Left::Submitted | Left::Unknown) {
+            let GateHead { start, end, .. } = entry.head;
+            frontier.unsent.take(start, end);
+        }
         if let Some(charge) = decided {
             frontier.decided(&charge, aborting.is_some(), false);
         }

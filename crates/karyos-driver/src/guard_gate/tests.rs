@@ -1676,3 +1676,253 @@ fn an_unreadable_handoff_is_late() {
     assert!(f.gate.breached());
     assert_eq!(lease.breaches().1.t1, u64::MAX);
 }
+
+/// karyos#1635: the gate names what may never have left: a head still
+/// staged, one that came back with no copy sent, and a gap. A first send
+/// again after a reset ends the range, and so does the consumption.
+#[test]
+fn the_gate_names_what_no_first_send_took() {
+    let mut f = Fixture::new(1, None);
+    let frame = u64::from(FRAME);
+    let (first, _, first_staged) = f.stage(0);
+    assert_eq!(f.gate.unsent(0, 0, frame), Some((0, frame)), "staged");
+    let (second, _, second_staged) = f.stage(0);
+    // The third is read and never staged.
+    f.next_position[0] += frame;
+    let (_, _, fourth_staged) = f.stage(0);
+    assert_eq!(check(&mut f.gate, 0, &[first, second]), permit(2));
+    f.gate.left(0, first_staged, Left::Submitted);
+    f.gate.left(0, second_staged, Left::Unknown);
+    assert_eq!(f.gate.unsent(0, 0, 2 * frame), None, "both paid");
+    let range = (2 * frame, 4 * frame);
+    assert_eq!(f.gate.unsent(0, frame, 2 * frame + 1), Some(range));
+    f.gate.left(0, fourth_staged, Left::Returned);
+    assert_eq!(f.gate.unsent(0, 3 * frame, 5 * frame), Some(range));
+    assert_eq!(f.gate.unsent(0, 4 * frame, 5 * frame), None);
+    assert_eq!(f.gate.unsent(0, 0, 2 * frame), None);
+    f.gate.consumed(0, 3 * frame);
+    assert_eq!(f.gate.unsent(0, 0, 9 * frame), Some((3 * frame, 4 * frame)));
+    f.gate.consumed(0, 4 * frame);
+    assert_eq!(f.gate.unsent(0, 0, 9 * frame), None);
+
+    // A reset returns two, and the lane sends them again.
+    let mut f = Fixture::new(1, None);
+    f.stage(0);
+    f.stage(0);
+    f.reset(0, true);
+    assert_eq!(f.gate.unsent(0, 0, 1), Some((0, 2 * frame)));
+    f.next_position[0] = 0;
+    let again = [f.stage(0), f.stage(0)];
+    assert_eq!(check(&mut f.gate, 0, &[again[0].0, again[1].0]), permit(2));
+    for ((_, end, staged), rest) in again.into_iter().zip([Some((frame, 2 * frame)), None]) {
+        f.gate.left(0, staged, Left::Submitted);
+        assert_eq!(f.gate.unsent(0, 0, end), None);
+        assert_eq!(f.gate.unsent(0, 0, 2 * frame), rest);
+    }
+}
+
+/// karyos#1635: a repair that may be a first exposure reads the word and the
+/// lease afresh at its exposure, and its late handoff is a breach.
+#[test]
+fn a_first_exposure_as_a_repair_passes_the_guard_at_its_exposure() {
+    let cost = (u64::from(FRAME), 1);
+    let mut f = Fixture::new(1, Some(rate(1, 2)));
+    assert!(f.gate.check_repair(0, cost, &mut false));
+    close(&f.word);
+    let mut paid = false;
+    assert!(!f.gate.check_repair(0, cost, &mut paid));
+    assert!(!paid);
+    assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Guard));
+
+    for (cutoff, latest, open) in [(6, 5, true), (5, 5, false)] {
+        let mut f = Fixture::new(1, None);
+        let lease = live_lease(&f, cutoff);
+        f.gate.set_lease(Some(Arc::clone(&lease)), 50);
+        f.gate.set_lease_clock(|| 5);
+        assert_eq!(f.gate.check_repair(0, cost, &mut false), open);
+        if open {
+            f.gate.handed_over(karyos_io::backend::Handoff {
+                t0: Some(latest),
+                t1: Some(cutoff),
+                count: 1,
+            });
+            assert!(f.gate.breached());
+            assert!(!f.gate.check_repair(0, cost, &mut false));
+        }
+    }
+}
+
+/// karyos#1635: what the lane read before the first datagram it staged is
+/// named too, from where the lane starts.
+#[test]
+fn a_gap_before_the_first_staged_datagram_is_unsent() {
+    let mut f = Fixture::new(1, None);
+    let frame = u64::from(FRAME);
+    f.gate.start_at(0, 5 * frame);
+    f.next_position[0] = 6 * frame;
+    let (_, _, staged) = f.stage(0);
+    f.gate.left(0, staged, Left::Submitted);
+    let gap = (5 * frame, 6 * frame);
+    assert_eq!(f.gate.unsent(0, 0, 9 * frame), Some(gap));
+    assert_eq!(f.gate.unsent(0, 0, 5 * frame), None);
+    assert_eq!(f.gate.unsent(0, 6 * frame, 9 * frame), None);
+}
+
+/// karyos#1635: a repair that left ends the range for what it held alone,
+/// wherever it lies, also while a copy of it waits on its first queue and
+/// after a reset; a datagram sent between two that were not is not named.
+#[test]
+fn what_left_once_is_named_no_more() {
+    for unsent in [Left::Returned, Left::Dropped] {
+        left_once_is_named_no_more(unsent);
+    }
+}
+
+fn left_once_is_named_no_more(unsent: Left) {
+    let mut f = Fixture::new(1, None);
+    let frame = u64::from(FRAME);
+    let staged: Vec<Staged> = (0..4).map(|_| f.stage(0).2).collect();
+    f.gate.left(0, staged[0], unsent);
+    f.gate.left(0, staged[1], Left::Submitted);
+    let named = |gate: &GuardGate| -> Vec<bool> {
+        (0..4)
+            .map(|at| gate.unsent(0, at * frame, (at + 1) * frame).is_some())
+            .collect()
+    };
+    assert_eq!(named(&f.gate), [true, false, true, true]);
+    f.gate.repaired(0, 2 * frame, 3 * frame);
+    assert_eq!(named(&f.gate), [true, false, false, true]);
+    f.gate.repaired(0, 0, frame);
+    f.reset(0, true);
+    assert_eq!(named(&f.gate), [false, false, false, true]);
+    // The lane reads them again: none is named anew.
+    f.next_position[0] = 0;
+    f.stage(0);
+    f.stage(0);
+    assert_eq!(named(&f.gate), [false, false, false, true]);
+    f.gate.repaired(0, frame, 4 * frame);
+    assert_eq!(named(&f.gate), [false; 4]);
+}
+
+/// karyos#1635: the ranges of a lane are bounded. Past the bound the nearest
+/// are joined, and one is not divided: its ends still go.
+#[test]
+fn the_unsent_ranges_are_bounded() {
+    let mut ranges = Unsent::default();
+    let capacity = ranges.ranges.capacity();
+    // Ranges of 100 with 10 between them, 1 between the second and third.
+    let mut at = 0;
+    for range in 0..UNSENT_RANGES as u64 {
+        ranges.read(at + 100);
+        let gap = if range == 1 { 1 } else { 10 };
+        ranges.read(at + 100 + gap);
+        ranges.take(at + 100, at + 100 + gap);
+        at += 100 + gap;
+    }
+    assert_eq!(ranges.ranges.len(), UNSENT_RANGES);
+    assert!(!ranges.can_take(20, 30));
+    assert!(ranges.can_take(0, 30) && ranges.can_take(70, 100) && ranges.can_take(0, 100));
+    ranges.take(20, 30);
+    assert_eq!(ranges.find(20, 30), Some((0, 100)));
+    ranges.take(0, 30);
+    assert_eq!(ranges.find(0, 100), Some((30, 100)));
+    ranges.read(at + 100);
+    assert_eq!(ranges.ranges.len(), UNSENT_RANGES);
+    assert_eq!(ranges.find(0, 111), Some((30, 100)));
+    assert_eq!(ranges.find(110, 111), Some((110, 311)), "the nearest");
+    assert_eq!(ranges.find(at, at + 1), Some((at, at + 100)));
+    ranges.take(0, 105);
+    assert!(ranges.can_take(150, 160));
+    ranges.take(150, 250);
+    assert_eq!(ranges.find(100, 250), Some((110, 150)));
+    assert_eq!(ranges.find(150, 311), Some((250, 311)));
+    assert!(ranges.ranges.windows(2).all(|pair| pair[0].1 < pair[1].0));
+    assert_eq!(ranges.ranges.capacity(), capacity, "never allocates");
+}
+
+/// karyos#1635: while a repair waits for the rate, no lane takes a token for
+/// a first send, of messages or bytes; one already paid for goes on. The
+/// next round of repairs ends the wait.
+#[test]
+fn first_sends_wait_behind_a_repair_that_waits() {
+    let bytes = RatePolicy {
+        messages: Rate {
+            per_second: 1_000,
+            burst: 1_000,
+        },
+        bytes: Some(Rate {
+            per_second: u64::from(FRAME),
+            burst: u64::from(MAX_FRAME),
+        }),
+    };
+    let sends = u64::from(MAX_FRAME / FRAME);
+    let most = u64::from(MAX_FRAME);
+    for (policy, sends, cost) in [(rate(1, 2), 2, (64, 2)), (bytes, sends, (most, 1))] {
+        let mut f = Fixture::new(2, Some(policy));
+        let paid: Vec<SenderToken> = (0..sends).map(|_| f.stage(1).0).collect();
+        let all = u16::try_from(sends).unwrap();
+        assert_eq!(check(&mut f.gate, 1, &paid), permit(all));
+        let next = f.stage(0).0;
+        assert!(!f.gate.affords_repair(cost.0, cost.1));
+        f.gate.set_now(1_000_000_000);
+        assert!(!f.gate.admits(0), "one token, the repair needs more");
+        assert_eq!(check(&mut f.gate, 0, &[next]), GateDecision::Deny);
+        assert!(f.gate.admits(1));
+        assert_eq!(check(&mut f.gate, 1, &paid), permit(all));
+        // It would have gone without the repair.
+        f.gate.begin_repairs();
+        assert!(f.gate.admits(0));
+        f.gate.set_now(sends * 1_000_000_000);
+        assert!(f.gate.affords_repair(cost.0, cost.1));
+        assert!(f.gate.check_repair(0, cost, &mut false));
+        assert!(!f.gate.admits(0), "the repair took them");
+    }
+}
+
+/// karyos#1638: a head staged before a policy lowered the burst below the
+/// messages it starts pays burst by burst and then goes; the lane does not
+/// stop. One that a reset returns gives back what it had paid.
+#[test]
+fn a_head_of_more_messages_than_a_lowered_burst_pays_in_parts() {
+    let second = 1_000_000_000;
+    for returned in [false, true] {
+        // Bytes refill at one a second too, so each is seen.
+        let policy = |burst| RatePolicy {
+            bytes: Some(Rate {
+                per_second: 1,
+                burst: u64::from(MAX_FRAME),
+            }),
+            ..rate(1, burst)
+        };
+        let bytes = |f: &Fixture| f.gate.limiter.as_ref().unwrap().byte_tokens();
+        let left = u64::from(MAX_FRAME - FRAME);
+        let mut f = Fixture::new(1, Some(policy(5)));
+        let (_, _, _) = f.stage_with(0, FRAME, 5, None);
+        let (token, _, _) = f.stage_with(0, FRAME, 5, None);
+        f.accept(1);
+        let _ = f.serve(0);
+        assert_eq!(f.sender.pending(0), Some(1));
+        let limiter = f.gate.limiter.as_mut().unwrap();
+        limiter.set_policy(policy(2), 0);
+        assert_eq!(bytes(&f), Some(left));
+        // Two, two and one: five seconds. The bytes go with the last part.
+        for (at, open) in [(1, false), (2, true), (3, false), (4, true)] {
+            f.gate.set_now(at * second);
+            assert_eq!(f.gate.admits(0), open, "{at} s");
+            assert_eq!(check(&mut f.gate, 0, &[token]), GateDecision::Deny);
+            assert_eq!(bytes(&f), Some(left + at), "{at} s");
+        }
+        assert_eq!(f.gate.message_tokens(), Some(0));
+        if returned {
+            f.reset(0, true);
+            assert_eq!(f.gate.message_tokens(), Some(2), "the burst at most");
+            assert_eq!(bytes(&f), Some(left + 4), "none were paid");
+            continue;
+        }
+        f.gate.set_now(5 * second);
+        assert!(f.gate.admits(0));
+        assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
+        assert_eq!(f.gate.message_tokens(), Some(0));
+        assert_eq!(bytes(&f), Some(left + 5 - u64::from(FRAME)));
+    }
+}
