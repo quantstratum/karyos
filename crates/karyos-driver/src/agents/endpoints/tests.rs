@@ -279,14 +279,15 @@ fn a_reset_drains_every_returned_item() {
     backend.join(&mut endpoint, tx, rx).unwrap();
     let mut report = TxReport::new();
     let mut events = Vec::new();
-    let returned = Endpoints::<Scripted>::drain(
+    let mut returned = 0;
+    let done = drain(
         &mut report,
         EndpointId(1),
+        &mut returned,
         &mut |event| events.push(event),
         |report| backend.reset(&mut endpoint, report),
-    )
-    .unwrap();
-    assert_eq!(returned, 150);
+    );
+    assert_eq!((done, returned), (Ok(true), 150));
     assert_eq!(
         events
             .iter()
@@ -330,9 +331,9 @@ fn a_stop_reclaims_every_endpoint() {
     assert_eq!(opened, 3);
     let mut stopped = runner.stop();
     let stopped_halves = core::mem::take(&mut stopped.halves);
-    let mut agents = stopped.into_agents().unwrap();
+    let agents = stopped.into_agents().unwrap();
     assert_eq!(
-        endpoints.reclaim(&links, &mut agents, stopped_halves, |_| {}),
+        endpoints.reclaim(&links, agents, stopped_halves, || 0, |_| {}),
         3
     );
     assert!(endpoints.is_empty());
@@ -400,7 +401,7 @@ fn a_stop_reclaims_work_in_flight() {
         .stop
         .store(true, std::sync::atomic::Ordering::Release);
     assert_eq!(
-        endpoints.reclaim(&links, &mut agents, halves.take_halves(), |_| {}),
+        endpoints.reclaim(&links, agents, halves.take_halves(), || 0, |_| {}),
         1
     );
     assert!(endpoints.is_empty());
@@ -488,9 +489,9 @@ fn a_loopback_endpoint_opens_resets_and_retires() {
         ));
         let mut stopped = runner.stop();
         let stopped_halves = core::mem::take(&mut stopped.halves);
-        let mut agents = stopped.into_agents().unwrap();
+        let agents = stopped.into_agents().unwrap();
         assert_eq!(
-            endpoints.reclaim(&links, &mut agents, stopped_halves, |_| {}),
+            endpoints.reclaim(&links, agents, stopped_halves, || 0, |_| {}),
             0
         );
     }
@@ -829,10 +830,10 @@ fn a_retirement_drops_an_endpoint_that_waits_to_reopen() {
 
     let (mut agents, mut halves, links, mut endpoints, id, observer) = waiting_to_reopen(1, SEC);
     let bound = endpoints.local_address(id).unwrap();
-    assert!(endpoints.reserved(bound));
+    assert!(endpoints.reserved(bound, None));
     endpoints.retire(&links, id).unwrap();
     assert!(endpoints.is_empty());
-    assert!(!endpoints.reserved(bound));
+    assert!(!endpoints.reserved(bound, None));
     assert!(endpoints.vacated(bound, SEC));
     assert!(poll_at(&mut endpoints, &mut agents, &mut halves, &links, 2 * SEC).is_empty());
     assert_eq!(observer.open_calls(), 2, "never tried again");
@@ -945,9 +946,9 @@ fn a_clock_stepped_back_keeps_the_bound_of_a_reopen() {
 /// socket and nothing to retire.
 #[test]
 fn a_stop_drops_an_endpoint_that_waits_to_reopen() {
-    let (mut agents, mut halves, links, mut endpoints, _, observer) = waiting_to_reopen(1, 0);
+    let (agents, mut halves, links, mut endpoints, _, observer) = waiting_to_reopen(1, 0);
     assert_eq!(
-        endpoints.reclaim(&links, &mut agents, halves.take_halves(), |_| {}),
+        endpoints.reclaim(&links, agents, halves.take_halves(), || 0, |_| {}),
         0
     );
     assert!(endpoints.is_empty());

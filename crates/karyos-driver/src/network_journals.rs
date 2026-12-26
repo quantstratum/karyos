@@ -43,6 +43,7 @@ use crate::agents::net_trace::{GapIntervals, TraceHook};
 use crate::embedded::StreamTerms;
 use crate::net::trace::{Handed, TraceEvent, Traced};
 use crate::sessions::receive::SlotRef;
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::trace_hook::{
     HOST_MONOTONIC_PROVENANCE, NetJournal, NetSide, NetworkTraceHook, PublicationIdentity,
     TRACE_RECORD_WORDS,
@@ -159,7 +160,7 @@ impl NetworkTracing {
     }
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Sets the network trace hook of `side`, or removes it with `None`
     /// (control path). Its agent closes the journals the previous hook
     /// held, through it, without facts: each is `Lost`, and counted

@@ -18,7 +18,7 @@ use karyos_io::sockets::scripted::ScriptedSocket;
 use super::*;
 use crate::agents::test_backend::Scripted;
 
-mod any_backend;
+pub(crate) mod any_backend;
 mod halves;
 
 type S = ScriptedSocket;
