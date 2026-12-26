@@ -268,6 +268,10 @@ impl LaneGate for DataGate<'_> {
             Some((ticket, next, _)) if ticket == staged.ticket => {
                 match how {
                     Left::Submitted => track.submitted = Some(next),
+                    Left::Dropped => {
+                        track.high = track.high.max(next);
+                        track.unsent = true;
+                    }
                     Left::Returned | Left::Unknown => track.unsent = true,
                 }
                 left_at = Some(next);
@@ -275,14 +279,14 @@ impl LaneGate for DataGate<'_> {
             _ => track.mismatched = true,
         }
         // A timed message's last fragment left (ScheduleConsumer::
-        // message_left): sent or maybe sent, at the position its message
-        // ends, which a reliable lane releases once acknowledged; returned
-        // unsent, which an unreliable lane never sends again.
-        let sent = matches!(how, Left::Submitted | Left::Unknown);
+        // message_left): sent, maybe sent or lost on the way, at the position
+        // its message ends, which a reliable lane releases once acknowledged;
+        // returned unsent, which an unreliable lane never sends again.
+        let sent = how != Left::Returned;
         track.started = !ends && (sent || track.started);
         if ends {
             match (how, left_at) {
-                (Left::Submitted | Left::Unknown, Some(end))
+                (Left::Submitted | Left::Unknown | Left::Dropped, Some(end))
                     if track.left_ends.len() < track.left_ends.capacity() =>
                 {
                     track.left_ends.push_back(end);
@@ -310,11 +314,12 @@ struct LaneTrack {
     staged: VecDeque<(TxTicket, u64, SealStamp)>,
     /// The position the last submitted head reached, this call.
     submitted: Option<u64>,
-    /// The highest position any submitted head reached: a reliable lane's
-    /// registered position follows the receivers' consumption up to it,
-    /// also in cycles that submit nothing.
+    /// The highest position any head reached that was submitted, or dropped
+    /// at its flush ([`Left::Dropped`]), which a repair sends (karyos#1634): a
+    /// reliable lane's registered position follows the receivers' consumption
+    /// up to it, also in cycles that submit nothing.
     high: u64,
-    /// A head was returned or of unknown exposure, this call.
+    /// A head was returned, dropped or of unknown exposure, this call.
     unsent: bool,
     /// A head left out of staging order, this call.
     mismatched: bool,
@@ -381,7 +386,7 @@ pub struct OutboundCounters {
     pub bytes: u64,
     /// Datagrams the backend submitted.
     pub submitted: u64,
-    /// Calls in which a head was returned or of unknown exposure.
+    /// Calls in which a head was returned, dropped or of unknown exposure.
     pub unsent: u64,
     /// Calls in which a head left out of staging order: a broken
     /// invariant, counted.
@@ -1526,7 +1531,6 @@ impl<T: StreamTerms> Outbound<T> {
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.set_now(now);
             guard.between_gates();
-            guard.begin_repairs();
             for (lane, closed) in closed.iter_mut().enumerate() {
                 // A managed guard's lease holds repairs back as it holds
                 // first sends (karyos#683).
@@ -1653,6 +1657,9 @@ impl<T: StreamTerms> Outbound<T> {
             .fanout
             .as_deref_mut()
             .map_or(0, fanout::Fanout::cancel_repairs);
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.end_repairs(false);
+        }
         own.saturating_add(fanout)
     }
 

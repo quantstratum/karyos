@@ -545,7 +545,9 @@ struct Unpaid<'a> {
     wire: Wire,
     lane: u8,
     unpaid: (u64, u64),
-    waiting: &'a Cell<Option<(u64, u64)>>,
+    waiting: &'a Cell<Option<Waiting>>,
+    /// The wire refuses every head of this lane for good.
+    refused: Option<u8>,
 }
 
 impl RepairSubmit for Unpaid<'_> {
@@ -553,7 +555,11 @@ impl RepairSubmit for Unpaid<'_> {
         let (start, end) = self.unpaid;
         if lane == self.lane && from < end && start < head.next() {
             self.wire.attempts += 1;
-            self.waiting.set(Some(self.unpaid));
+            self.waiting.set(Some(Waiting::Rate(self.unpaid)));
+            return Submit::NotSubmitted;
+        }
+        if self.refused == Some(lane) {
+            self.waiting.set(Some(Waiting::Refused));
             return Submit::NotSubmitted;
         }
         self.wire.submit(lane, job, from, head)
@@ -583,6 +589,7 @@ fn a_job_that_waits_for_the_rate_holds_up_no_other() {
         lane: 0,
         unpaid: (256, 1024),
         waiting: &waiting,
+        refused: None,
     };
     let mut jobs = new_jobs();
     let mut scheduler = new_scheduler(2);
@@ -604,4 +611,152 @@ fn a_job_that_waits_for_the_rate_holds_up_no_other() {
         submit.wire.submitted[4..],
         [(0, 256), (0, 256), (0, 512), (0, 768)]
     );
+}
+
+/// karyos#1635: a job waits for the rate until it leaves, fails or is
+/// cancelled, also over calls that do not come to it or find no room. A
+/// broken repair queue ends every wait, and a job that its queue refuses as
+/// it is ends those of its lane: what may never leave holds up no first
+/// send.
+#[test]
+fn a_wait_for_the_rate_outlives_a_call_that_ends_early() {
+    let budget = |loads| RepairBudget {
+        loads,
+        ..RepairBudget::default()
+    };
+    for end in ["left", "failed", "cancelled", "broken", "refused"] {
+        let mut log = Log::default().data(0, 0, 256, 8).data(1, 0, 256, 8);
+        let waiting = Cell::new(None);
+        let mut submit = Unpaid {
+            wire: Wire::default(),
+            lane: 0,
+            unpaid: (0, 256),
+            waiting: &waiting,
+            refused: None,
+        };
+        let mut jobs = new_jobs();
+        let mut scheduler = new_scheduler(2);
+        let mut serve = |jobs: &mut Jobs, log: &mut Log, submit: &mut Unpaid<'_>, loads| {
+            let _ = scheduler.serve_waiting(jobs, budget(loads), (log, submit, &waiting), 0);
+        };
+        let _ = job(&mut jobs, 1, 0, 0, 512);
+        assert!(!jobs.any_unpaid());
+        serve(&mut jobs, &mut log, &mut submit, 2);
+        assert!(jobs.any_unpaid(), "{end}");
+        // The cursor is on lane 1 now.
+        let _ = job(&mut jobs, 1, 1, 0, 512);
+        serve(&mut jobs, &mut log, &mut submit, 1);
+        assert_eq!(submit.wire.submitted, [(1, 0)]);
+        assert!(jobs.any_unpaid(), "{end}: its budget ended the call");
+        submit.wire.script = vec![Submit::NoRoom];
+        serve(&mut jobs, &mut log, &mut submit, 1);
+        assert!(jobs.any_unpaid(), "{end}: no room");
+        match end {
+            "left" => {
+                submit.unpaid = (0, 0);
+                // The rate could pay, but the socket did not take it.
+                submit.wire.failing = Some(0);
+                serve(&mut jobs, &mut log, &mut submit, 1);
+                assert!(jobs.any_unpaid(), "not sent yet");
+                submit.wire.failing = None;
+                serve(&mut jobs, &mut log, &mut submit, 1);
+                assert_eq!(submit.wire.submitted.last(), Some(&(0, 0)));
+            }
+            "failed" => {
+                let _ = log.errors.insert((0, 0), RepairReadError::Retry);
+                serve(&mut jobs, &mut log, &mut submit, 8);
+            }
+            "cancelled" => assert_eq!(jobs.cancel_all(), 2),
+            "refused" => {
+                // On lane 1 it changes nothing for lane 0.
+                submit.refused = Some(1);
+                serve(&mut jobs, &mut log, &mut submit, 1);
+                assert!(jobs.any_unpaid(), "another lane");
+                // Behind it, one that waits in this call still counts.
+                submit.refused = Some(0);
+                let _ = job(&mut jobs, 1, 0, 1024, 256);
+                serve(&mut jobs, &mut log, &mut submit, 8);
+                assert!(jobs.any_unpaid(), "asked for in this call");
+                submit.unpaid = (0, 0);
+                serve(&mut jobs, &mut log, &mut submit, 8);
+            }
+            _ => {
+                submit.unpaid = (0, 0);
+                submit.wire.script = vec![Submit::Broken];
+                serve(&mut jobs, &mut log, &mut submit, 1);
+            }
+        }
+        assert!(!jobs.any_unpaid(), "{end}");
+    }
+}
+
+/// karyos#1635: a job that waited for the rate and that the gate cannot note
+/// now does not count as waiting for the rate: that may last, and holds up no
+/// first send.
+#[test]
+fn a_job_that_the_gate_cannot_note_waits_for_no_rate() {
+    /// Answers as a guard that can note no datagram.
+    struct Unnoted<'a>(&'a Cell<Option<Waiting>>);
+    impl RepairSubmit for Unnoted<'_> {
+        fn submit(&mut self, _: u8, _: JobRef, from: u64, _: Head) -> Submit {
+            self.0.set(Some(Waiting::Gate((from, from + 1))));
+            Submit::NotSubmitted
+        }
+        fn reply(&mut self, _: &JobKey, _: &[Receiver], _: &[usize], _: NakReplyReason) {}
+    }
+
+    let mut log = Log::default().data(0, 0, 256, 8);
+    let waiting = Cell::new(None);
+    let mut submit = Unpaid {
+        wire: Wire::default(),
+        lane: 0,
+        unpaid: (512, 1024),
+        waiting: &waiting,
+        refused: None,
+    };
+    let mut jobs = new_jobs();
+    let mut scheduler = new_scheduler(2);
+    let budget = RepairBudget::default();
+    let waits = job(&mut jobs, 1, 0, 512, 256);
+    let _ = scheduler.serve_waiting(&mut jobs, budget, (&mut log, &mut submit, &waiting), 0);
+    assert!(jobs.any_unpaid());
+    let mut unnoted = Unnoted(&waiting);
+    let _ = scheduler.serve_waiting(&mut jobs, budget, (&mut log, &mut unnoted, &waiting), 0);
+    assert!(jobs.current(waits) && !jobs.any_unpaid());
+    // Once the gate can note it, the rate decides again.
+    let _ = scheduler.serve_waiting(&mut jobs, budget, (&mut log, &mut submit, &waiting), 0);
+    assert!(jobs.any_unpaid());
+}
+
+/// karyos#1635: a job that waits for the rate goes before those of its lane
+/// that a receiver asks for later, also when they start before it and take
+/// its order: with a budget of one datagram a call, it leaves in the first
+/// call that the rate can pay for.
+#[test]
+fn a_job_that_waits_for_the_rate_is_not_overtaken() {
+    let mut log = Log::default().data(0, 0, 256, 8);
+    let waiting = Cell::new(None);
+    let mut submit = Unpaid {
+        wire: Wire::default(),
+        lane: 0,
+        unpaid: (1024, 1280),
+        waiting: &waiting,
+        refused: None,
+    };
+    let mut jobs = new_jobs();
+    let mut scheduler = new_scheduler(2);
+    let budget = RepairBudget {
+        bytes: 256,
+        ..RepairBudget::default()
+    };
+    let waits = job(&mut jobs, 1, 0, 1024, 256);
+    let _ = scheduler.serve_waiting(&mut jobs, budget, (&mut log, &mut submit, &waiting), 0);
+    assert!(jobs.any_unpaid());
+    submit.unpaid = (0, 0);
+    let _ = job(&mut jobs, 1, 0, 0, 256);
+    let _ = scheduler.serve_waiting(&mut jobs, budget, (&mut log, &mut submit, &waiting), 0);
+    assert_eq!(submit.wire.submitted, [(0, 1024)]);
+    assert!(!jobs.current(waits) && !jobs.any_unpaid());
+    let _ = scheduler.serve_waiting(&mut jobs, budget, (&mut log, &mut submit, &waiting), 0);
+    assert_eq!(submit.wire.submitted, [(0, 1024), (0, 0)]);
 }

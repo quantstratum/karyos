@@ -65,6 +65,9 @@ pub(crate) struct Rig<B: Backend> {
     pub(crate) seen: Arc<Seen>,
     address: IpAddr,
     limit: Duration,
+    /// The error of a duty cycle in which something else was waited for: the
+    /// driver tells it once, so the next cycle that is asked for gives it.
+    untold: Option<DriverError>,
 }
 
 impl<B: Backend> Rig<B> {
@@ -92,6 +95,7 @@ impl<B: Backend> Rig<B> {
             seen,
             address,
             limit,
+            untold: None,
         };
         rig.until("the driver polls its backend", |rig, _| {
             rig.seen.polls() > 1
@@ -190,8 +194,17 @@ impl<B: Backend> Rig<B> {
         found
     }
 
+    /// One duty cycle, or the error that an earlier one has left.
+    pub(crate) fn work(&mut self) -> Result<u32, DriverError> {
+        match self.untold.take() {
+            Some(error) => Err(error),
+            None => self.driver.do_work(),
+        }
+    }
+
     /// Duty cycles until `done`, which also gets the result of each one. An
-    /// agent that failed does not end this, and any other error does.
+    /// agent that failed does not end this, and any other error does. One that
+    /// comes in the cycle of `done` is kept for the next [`work`](Self::work).
     pub(crate) fn until(
         &mut self,
         what: &str,
@@ -200,8 +213,11 @@ impl<B: Backend> Rig<B> {
         let (began, limit) = (Instant::now(), self.limit);
         step(what);
         loop {
-            let result = self.driver.do_work();
+            let result = self.work();
             if done(self, &result) {
+                self.untold = result
+                    .err()
+                    .filter(|error| !matches!(error, DriverError::NetworkAgent { .. }));
                 return Ok(());
             }
             match result {
@@ -221,6 +237,7 @@ impl<B: Backend> Rig<B> {
         self.until("the end of the last port ends the driver", |_, result| {
             *result == Err(DriverError::BackendEnded)
         })?;
+        self.untold = None;
         if !self.driver.is_terminal() {
             return Err("the driver is not in its terminal state".to_owned());
         }
@@ -254,7 +271,11 @@ impl<B: Backend> Rig<B> {
         waited(&self.seen)
     }
 
+    /// Closes the driver, unless an error is left that nobody was told.
     pub(crate) fn close(mut self) -> Result<(Shutdown<B>, Arc<Seen>), String> {
+        if let Some(error) = &self.untold {
+            return Err(format!("a duty cycle failed: {error}"));
+        }
         step("the stop of the driver");
         let shutdown = self
             .driver
@@ -319,4 +340,36 @@ pub(crate) fn receiver<H: Harness>(
         .map_err(|error| format!("no endpoint: {error}"))?;
     rig.halves(2)?;
     Ok((rig, subscription))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cable::Cable;
+
+    /// The backend ends in the cycle of another wait, and nothing asks for one more
+    /// cycle: the close tells it. After [`Rig::ends`] there is nothing to tell.
+    #[test]
+    fn a_close_tells_the_error_that_is_left() -> Result<(), String> {
+        for (mode, called) in MODES {
+            for expected in [false, true] {
+                let (cable, _other) = Cable::pair(Duration::from_secs(1));
+                let handle = cable.handle();
+                let limit = Duration::from_secs(60);
+                let mut rig = Rig::new(cable, Cable::address(), limit, mode, None)?;
+                handle.cause(Fault::PortEnds)?;
+                rig.until("a cycle fails", |_, result| result.is_err())?;
+                if expected {
+                    rig.ends()?;
+                }
+                let told = rig.close().err();
+                let left = told
+                    .as_ref()
+                    .is_some_and(|error| error.contains("nothing left to serve"));
+                assert_eq!(left, !expected, "{called}: {told:?}");
+                assert_eq!(told.is_none(), expected, "{called}: {told:?}");
+            }
+        }
+        Ok(())
+    }
 }

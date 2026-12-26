@@ -1773,10 +1773,16 @@ fn a_gap_before_the_first_staged_datagram_is_unsent() {
 /// after a reset; a datagram sent between two that were not is not named.
 #[test]
 fn what_left_once_is_named_no_more() {
+    for unsent in [Left::Returned, Left::Dropped] {
+        left_once_is_named_no_more(unsent);
+    }
+}
+
+fn left_once_is_named_no_more(unsent: Left) {
     let mut f = Fixture::new(1, None);
     let frame = u64::from(FRAME);
     let staged: Vec<Staged> = (0..4).map(|_| f.stage(0).2).collect();
-    f.gate.left(0, staged[0], Left::Returned);
+    f.gate.left(0, staged[0], unsent);
     f.gate.left(0, staged[1], Left::Submitted);
     let named = |gate: &GuardGate| -> Vec<bool> {
         (0..4)
@@ -1835,8 +1841,8 @@ fn the_unsent_ranges_are_bounded() {
 }
 
 /// karyos#1635: while a repair waits for the rate, no lane takes a token for
-/// a first send, of messages or bytes; one already paid for goes on. The
-/// next round of repairs ends the wait.
+/// a first send, of messages or bytes; one already paid for goes on. A round
+/// of repairs that leaves none waiting ends the wait.
 #[test]
 fn first_sends_wait_behind_a_repair_that_waits() {
     let bytes = RatePolicy {
@@ -1864,7 +1870,7 @@ fn first_sends_wait_behind_a_repair_that_waits() {
         assert!(f.gate.admits(1));
         assert_eq!(check(&mut f.gate, 1, &paid), permit(all));
         // It would have gone without the repair.
-        f.gate.begin_repairs();
+        f.gate.end_repairs(false);
         assert!(f.gate.admits(0));
         f.gate.set_now(sends * 1_000_000_000);
         assert!(f.gate.affords_repair(cost.0, cost.1));
@@ -1880,29 +1886,43 @@ fn first_sends_wait_behind_a_repair_that_waits() {
 fn a_head_of_more_messages_than_a_lowered_burst_pays_in_parts() {
     let second = 1_000_000_000;
     for returned in [false, true] {
-        let mut f = Fixture::new(1, Some(rate(1, 5)));
+        // Bytes refill at one a second too, so each is seen.
+        let policy = |burst| RatePolicy {
+            bytes: Some(Rate {
+                per_second: 1,
+                burst: u64::from(MAX_FRAME),
+            }),
+            ..rate(1, burst)
+        };
+        let bytes = |f: &Fixture| f.gate.limiter.as_ref().unwrap().byte_tokens();
+        let left = u64::from(MAX_FRAME - FRAME);
+        let mut f = Fixture::new(1, Some(policy(5)));
         let (_, _, _) = f.stage_with(0, FRAME, 5, None);
         let (token, _, _) = f.stage_with(0, FRAME, 5, None);
         f.accept(1);
         let _ = f.serve(0);
         assert_eq!(f.sender.pending(0), Some(1));
         let limiter = f.gate.limiter.as_mut().unwrap();
-        limiter.set_policy(rate(1, 2), 0);
-        // Two, two and one: five seconds.
+        limiter.set_policy(policy(2), 0);
+        assert_eq!(bytes(&f), Some(left));
+        // Two, two and one: five seconds. The bytes go with the last part.
         for (at, open) in [(1, false), (2, true), (3, false), (4, true)] {
             f.gate.set_now(at * second);
             assert_eq!(f.gate.admits(0), open, "{at} s");
             assert_eq!(check(&mut f.gate, 0, &[token]), GateDecision::Deny);
+            assert_eq!(bytes(&f), Some(left + at), "{at} s");
         }
         assert_eq!(f.gate.message_tokens(), Some(0));
         if returned {
             f.reset(0, true);
             assert_eq!(f.gate.message_tokens(), Some(2), "the burst at most");
+            assert_eq!(bytes(&f), Some(left + 4), "none were paid");
             continue;
         }
         f.gate.set_now(5 * second);
         assert!(f.gate.admits(0));
         assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
         assert_eq!(f.gate.message_tokens(), Some(0));
+        assert_eq!(bytes(&f), Some(left + 5 - u64::from(FRAME)));
     }
 }

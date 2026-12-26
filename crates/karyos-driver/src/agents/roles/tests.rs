@@ -886,6 +886,55 @@ fn a_faulted_reply_does_not_leave_the_destinations_queue_faulted() {
     assert_eq!(last, encoded(&challenge_with(3)));
 }
 
+/// karyos#1631: a control that its full queue refuses takes the queue with it,
+/// so the next one leaves on a fresh one. A reply on the route of a destination
+/// leaves the queue in place.
+#[test]
+fn a_control_that_a_full_queue_refuses_closes_it() {
+    use karyos_io::backend::{Commit, InstanceId, SenderToken, TxBackend, TxFrame, TxOptions};
+    use karyos_io::sockets::endpoint::SocketsEndpoint;
+    use karyos_io::sockets::ops::SendResult;
+    use karyos_io::sockets::scripted::ScriptedSocket;
+
+    use super::super::control::{CONTROL_QUEUE_DEPTH, ControlRoutes, ControlSendError};
+
+    let socket = ScriptedSocket::new();
+    for _ in 0..2 {
+        socket.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+    }
+    let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
+    let (mut tx, _rx) = endpoint.split().unwrap();
+    let mut routes = ControlRoutes::new(4);
+    let destination = SocketAddr::from(([127, 0, 0, 1], 41_001));
+    routes
+        .send(&mut tx, destination, &challenge_with(1))
+        .unwrap();
+    let queue = routes.queue_to(destination).unwrap();
+    for _ in 0..CONTROL_QUEUE_DEPTH {
+        let frame = tx.claim_tx(queue, 1).unwrap();
+        let _ = frame
+            .commit(Commit {
+                len: 1,
+                token: SenderToken::new(0),
+                options: TxOptions::none(),
+            })
+            .unwrap();
+    }
+    let reply = routes.send_reply(&mut tx, destination, &challenge_with(2));
+    assert_eq!(reply, Err(ControlSendError::Claim));
+    assert_eq!(routes.queue_to(destination), Some(queue));
+    let refused = routes.send(&mut tx, destination, &challenge_with(3));
+    assert_eq!(refused, Err(ControlSendError::Claim));
+    assert_eq!(routes.queue_to(destination), None);
+    routes
+        .send(&mut tx, destination, &challenge_with(4))
+        .unwrap();
+    assert_ne!(routes.queue_to(destination), Some(queue));
+}
+
 /// P1-2: after A is reset, the sender's controls on A go out on the new
 /// epoch's routes; none fails on a stale cached id.
 #[test]
@@ -2163,6 +2212,96 @@ fn rttm_probes_measure_bound_paths() {
         1,
         "stale report ignored"
     );
+}
+
+/// karyos#1639: a SETUP from a silent path is challenged and its answer renews
+/// the path, on unicast and, from the control endpoint, on multicast. A SETUP
+/// that verified under a channel key, of an authenticated or an encrypted
+/// channel, asks for no challenge.
+#[test]
+fn only_a_trusted_silent_path_is_challenged_again() {
+    use karyos_protocol::network::{ChallengeBlock, SetupAnnounce, SetupAnswer};
+
+    use crate::sessions::NonceSource;
+    use crate::sessions::receive::{AnnounceOutcome, AnswerOutcome, ReadyOutcome};
+
+    struct One;
+    impl NonceSource for One {
+        fn nonce(&mut self) -> Option<[u64; 2]> {
+            Some([1, 1])
+        }
+    }
+
+    for multicast in [false, true] {
+        let (_sender, mut role) = receiver_with(AgentConfig::default());
+        let (mut image, _) = installed_image();
+        let (key, identity) = (image.key, image.identity);
+        let term = TermParams {
+            term_length: 65_536,
+            initial_term_id: 9,
+            mtu: 1408,
+        };
+        let announce = SetupAnnounce {
+            alias: key.alias,
+            identity,
+            term,
+            lane_count: 1,
+        };
+        let receiver_boot_id = role.sessions.boot_id();
+        let answer_for = |nonce| SetupAnswer {
+            alias: key.alias,
+            identity,
+            term,
+            challenge: ChallengeBlock {
+                receiver_boot_id,
+                nonce,
+            },
+            joins: Lanes::new(&[0]).unwrap(),
+        };
+        let AnnounceOutcome::Challenge(_) = role.sessions.announce(key, &announce, 0, &mut One)
+        else {
+            panic!("expected a challenge");
+        };
+        let AnswerOutcome::CreateImage { slot, .. } =
+            role.sessions.answer(key, &answer_for([1, 1]), 1, || true)
+        else {
+            panic!("expected an image");
+        };
+        let ReadyOutcome::Installed(slot) = role.sessions.image_ready(slot, 2) else {
+            panic!("expected an installed image");
+        };
+        image.slot = slot;
+        role.images.push(image);
+        role.subscriptions
+            .push((key.endpoint, key.alias.stream_id, 65_536, true, multicast));
+        let control = EndpointId(key.endpoint.0 + 1);
+        if multicast {
+            role.solicit_from
+                .push((key.endpoint, key.alias.stream_id, control));
+        }
+        let (events, _link) = event_ring();
+        let setup = Control::SetupAnnounce(announce);
+
+        intake(&mut role, &events, 900_000_000).control(key.source, setup);
+        assert!(role.posted_challenges.is_empty(), "not silent yet");
+        role.verified_setup = true;
+        intake(&mut role, &events, 1_500_000_000).control(key.source, setup);
+        assert!(role.posted_challenges.is_empty(), "not trusted");
+        role.verified_setup = false;
+        intake(&mut role, &events, 1_500_000_000).control(key.source, setup);
+        let (from, Control::Challenge(challenge)) = role.posted_challenges.pop().unwrap() else {
+            panic!("expected a challenge");
+        };
+        assert_eq!(from, if multicast { control } else { key.endpoint });
+        intake(&mut role, &events, 1_500_000_001).control(
+            key.source,
+            Control::SetupAnswer(answer_for(challenge.challenge.nonce)),
+        );
+        let paths = role.sessions.paths();
+        assert_eq!(paths.last_fresh(key), Some(1_500_000_001));
+        assert_eq!((paths.live(slot), paths.counters().renewed), (1, 1));
+        assert_eq!(role.counters().paths_bound, 0, "no new path");
+    }
 }
 
 /// karyos#1610: evicting a silent path when `max_paths` are full (both via

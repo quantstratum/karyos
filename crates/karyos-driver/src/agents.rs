@@ -1777,6 +1777,17 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
         }
     }
 
+    /// Reports the halves that stopped and are not reported yet, once the
+    /// agent runs no more cycles: one that ends with an error or a panic does
+    /// not get to its reports (karyos#1585). A half that panics here loses
+    /// only the reports.
+    fn last_reports(&self, halves: &mut AgentHalves<B>) {
+        let _ = guarded(self.kind, || {
+            halves.report_failures(self.kind, &self.events);
+            Ok(0)
+        });
+    }
+
     /// Drops the commands still unread in the command ring.
     fn drop_unread(&mut self) {
         while let Ok(Some(command)) = self.commands.try_take() {
@@ -2193,6 +2204,17 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
         self.role.session_counters()
     }
 
+    /// When the path from `source` for `alias` last had fresh evidence, and
+    /// the path counters (tests).
+    #[cfg(test)]
+    pub(crate) fn path_state(
+        &self,
+        source: std::net::SocketAddr,
+        alias: karyos_protocol::network::Alias,
+    ) -> (Option<u64>, crate::sessions::paths::PathCounters) {
+        self.role.path_state(source, alias)
+    }
+
     /// How often each reason made the receive sessions ignore a control
     /// (tests).
     #[cfg(test)]
@@ -2359,6 +2381,16 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
     #[cfg(test)]
     pub(crate) fn reset_bindings(&self) -> Vec<std::net::SocketAddr> {
         self.role.reset_bindings()
+    }
+
+    /// What the windows of its `index`-th publication's destinations have
+    /// left on lane 0 (tests).
+    #[cfg(test)]
+    pub(crate) fn destination_windows(&self, index: usize) -> Vec<u64> {
+        self.role
+            .outbound(index)
+            .map(data::Outbound::destination_windows)
+            .unwrap_or_default()
     }
 
     /// The per-destination counters of its `index`-th publication (tests).
@@ -2711,6 +2743,14 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
             .ok_or(AgentError::CountOverflow(AgentKind::Sender))
     }
 
+    /// Reports the halves of both agents that stopped and are not reported
+    /// yet. To call when neither runs another cycle, before the halves are
+    /// taken (karyos#1585).
+    pub(crate) fn last_reports(&self, halves: &mut NetworkHalves<B>) {
+        self.receiver.core.last_reports(&mut halves.receiver);
+        self.sender.core.last_reports(&mut halves.sender);
+    }
+
     /// Whether both agents stopped.
     #[must_use]
     pub fn is_stopped(&self) -> bool {
@@ -3025,6 +3065,16 @@ impl<B: Backend, T: StreamTerms> Work<B, T> {
                     .ok_or(AgentError::CountOverflow(AgentKind::Sender))
             }
             _ => Err(AgentError::Invariant(AgentKind::Receiver)),
+        }
+    }
+
+    /// [`NetworkAgents::last_reports`] for the agents of this thread.
+    fn last_reports(&self, halves: &mut WorkHalves<B>) {
+        match (self, halves) {
+            (Work::Sender(agent), WorkHalves::Sender(h)) => agent.core.last_reports(h),
+            (Work::Receiver(agent), WorkHalves::Receiver(h)) => agent.core.last_reports(h),
+            (Work::Both(agents), WorkHalves::Both(h)) => agents.last_reports(h),
+            _ => {}
         }
     }
 
@@ -3378,7 +3428,9 @@ impl<B: Backend, T: StreamTerms> AgentRunner<B, T> {
     }
 }
 
-/// A runner thread's loop: duty cycles until the agents stop or fail; the
+/// A runner thread's loop: duty cycles until the agents stop or fail. The
+/// halves that stopped are reported before the state says so, for the
+/// conductor to read them once it has seen the state (karyos#1585). The
 /// thread closes its halves on exit (ADR-0145 rule 4) and hands them back
 /// with the agents and any failure.
 fn run<B: Backend, T: StreamTerms, I: IdleStrategy>(
@@ -3391,11 +3443,13 @@ fn run<B: Backend, T: StreamTerms, I: IdleStrategy>(
         let now = karyos_sys::host_clock::host_monotonic_ns();
         match work.do_work(&mut halves, now) {
             Ok(_) if work.is_stopped() => {
+                work.last_reports(&mut halves);
                 state.store(STOPPED, Ordering::Release);
                 return (work, halves.take_all(), None);
             }
             Ok(count) => idle.idle(count),
             Err(error) => {
+                work.last_reports(&mut halves);
                 state.store(FAILED, Ordering::Release);
                 return (work, halves.take_all(), Some(error));
             }

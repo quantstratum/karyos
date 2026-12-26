@@ -33,6 +33,11 @@ struct Bench {
     port: bool,
     /// Says that it causes the faults of the link, and does nothing.
     idle: bool,
+    /// How long a reset or a retirement may wait.
+    bound: Duration,
+    /// The thread of the sender stands still for longer than the bound before a
+    /// half fails. In Shared mode that is the thread of the driver.
+    late: bool,
 }
 
 impl Bench {
@@ -47,6 +52,8 @@ impl Bench {
             single: false,
             port: false,
             idle: false,
+            bound: BOUND,
+            late: false,
         }
     }
 
@@ -63,7 +70,7 @@ impl Harness for Bench {
     type Peer = Cable;
 
     fn backend(&mut self) -> Result<Cable, String> {
-        let (mut cable, mut other) = Cable::pair(BOUND);
+        let (mut cable, mut other) = Cable::pair(self.bound);
         if self.port {
             (cable, other) = (cable.like_a_port(), other.like_a_port());
         }
@@ -120,6 +127,11 @@ impl Harness for Bench {
                 Ok(())
             }
             Fault::LinkDown | Fault::LinkUp if self.idle => Ok(()),
+            Fault::HalfFails(agent) if self.late => {
+                let pause = self.bound + Duration::from_millis(100);
+                handle.trap(agent, move || std::thread::sleep(pause));
+                handle.cause(fault)
+            }
             other => handle.cause(other),
         }
     }
@@ -148,7 +160,7 @@ fn a_device_like_a_port_passes() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 61] = [
+const DEFECTS: [(Defect, &[&str]); 63] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -175,17 +187,29 @@ const DEFECTS: [(Defect, &[&str]); 61] = [
         Defect::LastFirst,
         &[
             "halves_carry_in_order",
+            "halves_return_in_the_order_of_the_commits",
             "halves_stay_within_their_budgets",
             "halves_go_on_while_another_endpoint_ends",
             "halves_go_on_while_another_endpoint_waits",
         ],
+    ),
+    (
+        Defect::BySlot,
+        &["halves_return_in_the_order_of_the_commits"],
     ),
     (Defect::BrokenGate, &["halves_expose_what_the_gate_permits"]),
     (
         Defect::SendsDenied,
         &["halves_expose_what_the_gate_permits"],
     ),
-    (Defect::SendsAll, &["halves_expose_what_the_gate_permits"]),
+    (
+        Defect::SendsAll,
+        &[
+            "halves_expose_what_the_gate_permits",
+            // It sends the queue in several flushes.
+            "halves_return_in_the_order_of_the_commits",
+        ],
+    ),
     (
         Defect::WrongTokens,
         &["halves_expose_what_the_gate_permits"],
@@ -236,6 +260,7 @@ const DEFECTS: [(Defect, &[&str]); 61] = [
         Defect::ForgetsUnsent,
         &[
             "halves_open_again_after_a_reset",
+            "halves_return_in_the_order_of_the_commits",
             "halves_wait_for_their_memory",
             "halves_return_what_a_retirement_finds",
             "halves_do_not_send_what_a_retirement_returned",
@@ -356,6 +381,10 @@ const DEFECTS: [(Defect, &[&str]); 61] = [
     ),
     (
         Defect::ReopenTakesEpoch,
+        &["halves_open_again_after_an_address_in_use"],
+    ),
+    (
+        Defect::HidesInUse,
         &["halves_open_again_after_an_address_in_use"],
     ),
     (
@@ -491,6 +520,49 @@ fn every_case_can_fail() {
         let case = case_of(name);
         let breaks = DEFECTS.iter().any(|(_, broken)| broken.contains(&case));
         assert!(breaks, "{name}");
+    }
+}
+
+/// A driver that stands still for longer than the bound of the device, just before
+/// the first call of a reset, finds the device as it was.
+#[test]
+fn a_late_driver_does_not_use_up_the_bound() {
+    let mut suite = Suite::new(|| Bench {
+        late: true,
+        limit: Duration::from_secs(60),
+        ..Bench::new()
+    });
+    for name in [
+        "driver_goes_on_after_a_reset_that_waits/shared",
+        "end_with_a_reset_past_its_bound/shared",
+    ] {
+        let outcome = suite.run_one(name).unwrap().outcome;
+        assert!(matches!(outcome, Outcome::Passed), "{name}: {outcome:?}");
+    }
+}
+
+/// The backend ends in the cycle of the first reset, for which the case waits. The
+/// driver says so once, and the case fails with that, not at its limit.
+#[test]
+fn an_end_beside_a_reset_is_not_lost() {
+    let mut suite = Suite::new(|| Bench {
+        bound: Duration::ZERO,
+        limit: Duration::from_secs(60),
+        ..Bench::new()
+    });
+    for mode in ["shared", "dedicated", "shared_network"] {
+        for (case, why) in [
+            (
+                "driver_goes_on_after_a_reset_that_waits",
+                "nothing left to serve\" came before this",
+            ),
+            ("end_with_a_reset_past_its_bound", "without a wait"),
+        ] {
+            let name = format!("{case}/{mode}");
+            let outcome = suite.run_one(&name).unwrap().outcome;
+            let told = matches!(&outcome, Outcome::Failed(error) if error.contains(why));
+            assert!(told, "{name}: {outcome:?}");
+        }
     }
 }
 

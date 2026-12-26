@@ -199,6 +199,18 @@ pub enum EndpointEvent {
         /// Why.
         failure: BackendFailure,
     },
+    /// A publisher's port 0 endpoint found its port taken at a reset and
+    /// bound a new one ([`Endpoints::allow_move`], karyos#1636).
+    /// [`EndpointEvent::Reopened`] follows once both agents hold the new
+    /// halves.
+    Moved {
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The address it was bound to.
+        from: std::net::SocketAddr,
+        /// The address it is bound to now.
+        to: std::net::SocketAddr,
+    },
     /// Unstable until R-CORE-26. A half of an endpoint that was failing already
     /// did not come back within the bound of the backend
     /// ([`Backend::detach_bound`]), and can still be open.
@@ -531,6 +543,10 @@ pub struct Endpoints<B: Backend> {
     /// Tests: the sockets [`Endpoints::occupy_on_reset`] bound, held.
     #[cfg(test)]
     occupied: Vec<std::net::UdpSocket>,
+    /// Tests: the port a moved endpoint gets next, as if the kernel chose it;
+    /// 0 leaves the choice to the kernel.
+    #[cfg(test)]
+    next_port: u16,
     /// Tests: runs when the table is dropped.
     #[cfg(test)]
     pub(crate) on_drop: Option<super::test_backend::OnDrop>,
@@ -589,6 +605,8 @@ impl<B: Backend> Endpoints<B> {
             #[cfg(test)]
             occupied: Vec::new(),
             #[cfg(test)]
+            next_port: 0,
+            #[cfg(test)]
             on_drop: None,
         }
     }
@@ -619,6 +637,13 @@ impl<B: Backend> Endpoints<B> {
     #[cfg(test)]
     pub fn occupy_on_reset(&mut self) {
         self.occupy_on_reset = true;
+    }
+
+    /// Tests: every later move of an endpoint takes it to `port`, as if the
+    /// kernel chose that one; 0 leaves the choice to the kernel.
+    #[cfg(test)]
+    pub fn move_to(&mut self, port: u16) {
+        self.next_port = port;
     }
 
     /// Tests: the sockets that took reset endpoints' addresses, handed
@@ -1015,27 +1040,11 @@ impl<B: Backend> Endpoints<B> {
                     continue;
                 }
                 if let AgentEvent::HalfFailed {
-                    agent,
-                    endpoint,
-                    epoch,
-                    failure,
+                    endpoint, epoch, ..
                 } = event
                 {
-                    // Only a half its agent still works with: one of an
-                    // endpoint being reset or retired is on its way back.
-                    let local = self.entries.iter().find_map(|entry| {
-                        (entry.id == endpoint
-                            && entry.capabilities.epoch == epoch
-                            && matches!(entry.state, State::Active | State::Attaching { .. }))
-                        .then_some(entry.local)
-                    });
-                    if let Some(local) = local {
-                        on_event(EndpointEvent::HalfFailed {
-                            endpoint,
-                            agent,
-                            local,
-                            failure,
-                        });
+                    if let Some(failed) = self.half_failed(&event) {
+                        on_event(failed);
                         self.requested(links, endpoint, Some(epoch), now);
                     }
                     continue;
@@ -1262,6 +1271,53 @@ impl<B: Backend> Endpoints<B> {
                         }
                         self.counters.bump(|c| &mut c.resets_refused);
                     }
+                }
+            }
+        }
+    }
+
+    /// The report of a failed half, if `event` is one and its agent still
+    /// worked with the half: one of an endpoint being reset or retired is on
+    /// its way back.
+    fn half_failed<T: StreamTerms>(&self, event: &AgentEvent<B, T>) -> Option<EndpointEvent> {
+        let AgentEvent::HalfFailed {
+            agent,
+            endpoint,
+            epoch,
+            failure,
+        } = *event
+        else {
+            return None;
+        };
+        let entry = self.entries.iter().find(|entry| {
+            entry.id == endpoint
+                && entry.capabilities.epoch == epoch
+                && matches!(entry.state, State::Active | State::Attaching { .. })
+        })?;
+        Some(EndpointEvent::HalfFailed {
+            endpoint,
+            agent,
+            local: entry.local,
+            failure,
+        })
+    }
+
+    /// Once an agent has failed: reads what both have posted and gives the
+    /// failed halves to `on_event` (karyos#1585). Answers about endpoints go
+    /// into the table, for [`Endpoints::reclaim`] to find the halves in them;
+    /// all else is dropped, as at the stop. Nothing is reset and no entry goes
+    /// on. It allocates nothing.
+    pub(crate) fn read_failed_halves<T: StreamTerms>(
+        &mut self,
+        links: &AgentLinks<B, T>,
+        mut on_event: impl FnMut(EndpointEvent),
+    ) {
+        for link in [&links.sender, &links.receiver] {
+            while let Some(event) = link.take_event() {
+                if let Some(failed) = self.half_failed(&event) {
+                    on_event(failed);
+                } else {
+                    let _ = self.answer(event);
                 }
             }
         }
@@ -1716,6 +1772,8 @@ impl<B: Backend> Endpoints<B> {
             Err(error) if movable && error.address_in_use() => {
                 moved = true;
                 request.local.set_port(0);
+                #[cfg(test)]
+                request.local.set_port(self.next_port);
                 self.backend.reopen(&mut entry.endpoint, &request)
             }
             Err(error) if error.address_in_use() => {
@@ -1742,7 +1800,8 @@ impl<B: Backend> Endpoints<B> {
         };
         match reopened {
             Ok(seats) if seats.capabilities.local == bound || moved => {
-                entry.local = seats.capabilities.local;
+                let to = seats.capabilities.local;
+                entry.local = to;
                 entry.capabilities = seats.capabilities;
                 entry.state = State::Reopened {
                     tx: seats.tx,
@@ -1751,6 +1810,11 @@ impl<B: Backend> Endpoints<B> {
                 };
                 if moved {
                     self.counters.bump(|c| &mut c.ports_moved);
+                    on_event(EndpointEvent::Moved {
+                        endpoint: id,
+                        from: bound,
+                        to,
+                    });
                 }
             }
             // The seats are dropped with the endpoint, never opened.
@@ -1900,9 +1964,10 @@ impl<B: Backend> Endpoints<B> {
     /// While a backend answers [`Progress::NotYet`] this waits: it calls
     /// [`Backend::poll`] with `clock` (driver clock, ns) and asks every endpoint
     /// that is not done, once per millisecond, until none is left. Only the
-    /// bounds of the backend end that. Returned items, and each endpoint that
-    /// the backend could not join or finish, are reported to `on_event`; returns
-    /// how many endpoints retired cleanly.
+    /// bounds of the backend end that. Returned items, each failed half whose
+    /// report was still unread, and each endpoint that the backend could not
+    /// join or finish, are reported to `on_event`; returns how many endpoints
+    /// retired cleanly.
     pub fn reclaim<T: StreamTerms>(
         &mut self,
         links: &AgentLinks<B, T>,
@@ -1924,6 +1989,9 @@ impl<B: Backend> Endpoints<B> {
         }
         for link in [&links.sender, &links.receiver] {
             while let Some(event) = link.take_event() {
+                if let Some(failed) = self.half_failed(&event) {
+                    on_event(failed);
+                }
                 if let AgentEvent::Detached {
                     endpoint,
                     half: Some(back),

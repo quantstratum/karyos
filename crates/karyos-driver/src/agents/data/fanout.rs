@@ -202,23 +202,30 @@ struct TargetLane {
     /// publication, the provenance of its seal (H8 R5-03), per staged
     /// datagram.
     staged: VecDeque<(TxTicket, u64, super::SealStamp)>,
-    /// The highest position a submitted head reached.
+    /// The highest position a head reached that was submitted, or dropped at
+    /// its flush ([`Left::Dropped`]).
     high: u64,
+    /// The highest position a submitted head reached.
+    sent: u64,
     /// A head was returned unsent or of unknown exposure.
     unsent: bool,
-    /// Where the first head returned unsent in this epoch began (its
-    /// `high` then): a later submitted head raises `high` past it, so a
-    /// catch-up after a reset starts here, not at `high` (MD-20,
-    /// karyos#802). A head of an earlier epoch reported after the reopen
+    /// Where the first head returned unsent began (its `high` then), and
+    /// where the last one ended: a later submitted head raises `high` past
+    /// it, so a catch-up after a reset starts here, not at `high` (MD-20,
+    /// karyos#802). What the destination consumed is no longer part of it
+    /// (karyos#1631). A head of an earlier epoch reported after the reopen
     /// matches no staged ticket, as the reopen cleared them, so it never
     /// records one.
-    hole: Option<u64>,
+    hole: Option<(u64, u64)>,
+    /// Where heads that left since the `hole` began ended, in order: a frame
+    /// starts there. At most [`HOLE_ENDS`], spread over it.
+    hole_ends: VecDeque<u64>,
     /// A catch-up range waiting for a job in the destination's share.
     catch_up: Option<(u64, u64)>,
     /// The catch-up job now serving part of that range, if any.
     catch_up_job: Option<crate::repair::jobs::JobRef>,
-    /// The end of the last catch-up queued: its jobs read up to it, above
-    /// `high`, which only submitted heads raise.
+    /// The end of the last catch-up queued: its jobs read up to it, also above
+    /// `high`, which follows them only as they are submitted.
     catch_up_to: u64,
     /// A head left out of staging order.
     mismatched: bool,
@@ -226,21 +233,61 @@ struct TargetLane {
     submitted: bool,
 }
 
+/// The ends a lane keeps inside its hole.
+const HOLE_ENDS: usize = 16;
+
 impl TargetLane {
     /// A staged head ending at `next` left `how`: a submitted one raises
-    /// `high`; the first one returned unsent in the epoch records where it
-    /// began, `high` then, as the lane's `hole` (MD-20, karyos#802).
+    /// `high`, and so does a dropped one, which this destination's repairs
+    /// send (karyos#1634); one returned unsent begins the lane's `hole` at
+    /// `high`, or extends it (MD-20, karyos#802).
     fn left(&mut self, next: u64, how: Left) {
         match how {
             Left::Submitted => {
                 self.high = self.high.max(next);
+                self.sent = self.sent.max(next);
                 self.submitted = true;
+            }
+            Left::Dropped => {
+                self.high = self.high.max(next);
+                self.unsent = true;
             }
             Left::Returned | Left::Unknown => {
                 self.unsent = true;
-                let high = self.high;
-                self.hole.get_or_insert(high);
+                let (_, to) = self.hole.get_or_insert((self.high, next));
+                *to = next.max(*to);
             }
+        }
+        if self.hole.is_some() {
+            if self.hole_ends.len() >= HOLE_ENDS {
+                // The one with the least around it goes, so the others still
+                // span the hole.
+                let around = |at: usize| {
+                    let before = at.checked_sub(1).and_then(|at| self.hole_ends.get(at));
+                    let after = self.hole_ends.get(at.saturating_add(1)).unwrap_or(&next);
+                    after.saturating_sub(before.copied().unwrap_or(0))
+                };
+                if let Some(at) = (0..self.hole_ends.len()).min_by_key(|at| around(*at)) {
+                    self.hole_ends.remove(at);
+                }
+            }
+            self.hole_ends.push_back(next);
+        }
+    }
+
+    /// The destination consumed the lane below `consumed`, which the `hole`
+    /// no longer covers: repairs filled it there. It begins at the last head
+    /// that ended there.
+    fn consumed(&mut self, consumed: u64) {
+        while let Some(end) = self.hole_ends.front().copied()
+            && end <= consumed
+        {
+            self.hole_ends.pop_front();
+            self.hole = self.hole.map(|(from, to)| (from.max(end), to));
+        }
+        self.hole = self.hole.filter(|(from, to)| consumed < *to && from < to);
+        if self.hole.is_none() {
+            self.hole_ends.clear();
         }
     }
 
@@ -249,7 +296,8 @@ impl TargetLane {
     /// (its `hole`, else `high`) to `position`, joins any catch-up still
     /// waiting (MD-20, karyos#802). Nothing when it has it all.
     fn catch_up_after_reset(&mut self, position: u64) {
-        let start = self.hole.take().unwrap_or(self.high);
+        let start = self.hole.take().map_or(self.high, |(from, _)| from);
+        self.hole_ends.clear();
         let from = self
             .catch_up
             .map_or(start, |(pending, _)| pending.min(start));
@@ -373,8 +421,10 @@ impl Target {
                 .map(|join| TargetLane {
                     staged: VecDeque::with_capacity(bound),
                     high: *join,
+                    sent: *join,
                     unsent: false,
                     hole: None,
+                    hole_ends: VecDeque::with_capacity(HOLE_ENDS),
                     catch_up: None,
                     catch_up_job: None,
                     catch_up_to: 0,
@@ -421,7 +471,7 @@ impl Target {
         if self.live {
             return from;
         }
-        let end = track.hole.unwrap_or(track.high);
+        let end = track.hole.map_or(track.high, |(from, _)| from);
         Some(from.map_or(end, |from| from.min(end)))
     }
 
@@ -1566,14 +1616,22 @@ impl<T: StreamTerms> Outbound<T> {
                 membership.is_some_and(|membership| membership.live_at(target.address, now));
             target.live = target.removed.is_none() && target.moved.is_none() && member;
             for (lane, edge) in target.edges.iter_mut().enumerate() {
-                *edge = u8::try_from(lane)
-                    .ok()
-                    .and_then(|lane| Lane::try_new(lane).ok())
-                    .and_then(|lane| {
-                        membership
-                            .and_then(|membership| membership.edge_at(target.address, lane, now))
-                    })
+                let bound = membership.zip(
+                    u8::try_from(lane)
+                        .ok()
+                        .and_then(|at| Lane::try_new(at).ok()),
+                );
+                *edge = bound
+                    .and_then(|(membership, lane)| membership.edge_at(target.address, lane, now))
                     .unwrap_or(0);
+                if let Some(track) = target.lanes.get_mut(lane)
+                    && track.hole.is_some()
+                    && let Some(consumed) = bound.and_then(|(membership, lane)| {
+                        membership.consumed_at(target.address, lane, now)
+                    })
+                {
+                    track.consumed(consumed);
+                }
             }
             // Behind until its catch-up is sent and its window has room for
             // new data again, at least what it is short of the widest one:
@@ -1754,10 +1812,17 @@ impl<T: StreamTerms> Outbound<T> {
             if let (Some(sent), Some(track)) = (sent, self.tracks.get_mut(lane))
                 && sent > track.high
             {
+                // Nothing was sent when each target dropped it.
+                let submitted = self.fanout.as_deref().is_some_and(|fanout| {
+                    let lanes = fanout.targets.iter().filter_map(|one| one.lanes.get(lane));
+                    lanes.map(|one| one.sent).any(|sent| sent > track.high)
+                });
                 track.high = sent;
-                self.counters.bump(|c| &mut c.submitted, 1);
-                if let Some(idle) = self.idle_since.get_mut(lane) {
-                    *idle = Some(now);
+                if submitted {
+                    self.counters.bump(|c| &mut c.submitted, 1);
+                    if let Some(idle) = self.idle_since.get_mut(lane) {
+                        *idle = Some(now);
+                    }
                 }
             }
         }
@@ -2394,6 +2459,18 @@ impl<T: StreamTerms> Outbound<T> {
             .unwrap_or_default()
     }
 
+    /// What each destination's window has left on lane 0: from what was sent
+    /// to it up to its edge (tests).
+    #[cfg(test)]
+    pub(crate) fn destination_windows(&self) -> Vec<u64> {
+        let targets = self.fanout.as_deref().map(|fanout| &fanout.targets);
+        targets
+            .into_iter()
+            .flatten()
+            .map(|target| target.edges[0].saturating_sub(target.lanes[0].high))
+            .collect()
+    }
+
     /// Each destination's counters (tests).
     #[cfg(test)]
     pub(crate) fn destination_counters(&self) -> Vec<(SocketAddr, TargetCounters)> {
@@ -2947,8 +3024,10 @@ mod tests {
         TargetLane {
             staged: VecDeque::new(),
             high,
+            sent: high,
             unsent: false,
             hole: None,
+            hole_ends: VecDeque::new(),
             catch_up: None,
             catch_up_job: None,
             catch_up_to: 0,
@@ -2970,7 +3049,7 @@ mod tests {
         let mut holed = lane_at(2_000);
         holed.left(3_000, Left::Returned);
         holed.left(4_000, Left::Submitted);
-        assert_eq!((holed.high, holed.hole), (4_000, Some(2_000)));
+        assert_eq!((holed.high, holed.hole), (4_000, Some((2_000, 3_000))));
         let mut unknown = lane_at(5_000);
         unknown.left(5_500, Left::Unknown);
         for lane in [&mut behind, &mut caught_up, &mut holed, &mut unknown] {
@@ -2992,6 +3071,63 @@ mod tests {
         holed.catch_up_after_reset(7_000);
         assert_eq!(holed.catch_up, Some((2_000, 7_000)));
         assert_eq!(holed.catch_up_to, 7_000);
+    }
+
+    /// karyos#1634: a dropped head moves the destination's own frontier, below
+    /// which its repairs are served, leaves no hole, and is not one it sent.
+    #[test]
+    fn a_dropped_head_moves_the_frontier_and_is_not_sent() {
+        let mut lane = lane_at(2_000);
+        lane.left(3_000, Left::Dropped);
+        assert_eq!((lane.high, lane.sent, lane.hole), (3_000, 2_000, None));
+        assert!(lane.unsent && !lane.submitted);
+        lane.left(4_000, Left::Submitted);
+        lane.left(5_000, Left::Dropped);
+        assert_eq!((lane.high, lane.sent, lane.hole), (5_000, 4_000, None));
+    }
+
+    /// karyos#1631: what a destination consumed leaves its hole, so a later
+    /// reset begins behind it.
+    #[test]
+    fn a_hole_ends_where_the_destination_has_consumed() {
+        let mut lane = lane_at(2_000);
+        lane.left(3_000, Left::Returned);
+        lane.left(4_000, Left::Returned);
+        lane.left(5_000, Left::Submitted);
+        assert_eq!(lane.hole, Some((2_000, 4_000)));
+        lane.consumed(1_000);
+        assert_eq!(lane.hole, Some((2_000, 4_000)));
+        lane.consumed(2_500);
+        assert_eq!(lane.hole, Some((2_000, 4_000)));
+        lane.consumed(3_000);
+        assert_eq!(lane.hole, Some((3_000, 4_000)));
+        lane.consumed(3_500);
+        assert_eq!(lane.hole, Some((3_000, 4_000)));
+        lane.consumed(4_000);
+        assert_eq!(lane.hole, None);
+        assert!(lane.hole_ends.is_empty());
+        // The next one begins anew.
+        lane.left(6_000, Left::Returned);
+        lane.left(7_000, Left::Submitted);
+        lane.catch_up_after_reset(7_000);
+        assert_eq!(lane.catch_up, Some((5_000, 7_000)));
+        assert!(lane.hole_ends.is_empty());
+
+        // Of a long one the ends are kept further apart.
+        let mut lane = lane_at(0);
+        for end in 1..=100 {
+            lane.left(end * 100, Left::Returned);
+            assert!(lane.hole_ends.len() <= HOLE_ENDS);
+        }
+        lane.consumed(9_950);
+        assert_eq!(lane.hole, Some((9_900, 10_000)));
+        let mut lane = lane_at(0);
+        for end in 1..=100 {
+            lane.left(end * 100, Left::Returned);
+        }
+        lane.consumed(5_050);
+        let (from, _) = lane.hole.unwrap();
+        assert!((3_000..=5_000).contains(&from) && from % 100 == 0, "{from}");
     }
 
     /// karyos#890 review: an outcome of a head staged before a reset that
@@ -3055,7 +3191,10 @@ mod tests {
             flushing: None,
         };
         gate.left(0, staged, Left::Returned);
-        assert_eq!((lanes[0].hole, lanes[0].mismatched), (Some(1_000), false));
+        assert_eq!(
+            (lanes[0].hole, lanes[0].mismatched),
+            (Some((1_000, 2_000)), false)
+        );
         // The committed item is never sent: a TX half dropped with it
         // pending asserts, so the test lets it go.
         std::mem::forget(tx);
@@ -3343,6 +3482,25 @@ mod tests {
             .set_destinations(max, &[first], &[], Some(true))
             .unwrap();
         outbound
+    }
+
+    /// karyos#1634: what every destination dropped moves the publication's
+    /// frontier and is no datagram sent; what one of them sent is.
+    #[test]
+    fn a_datagram_that_every_destination_dropped_is_not_counted_as_sent() {
+        let mut outbound = fanned("127.0.0.1:7001".parse().unwrap());
+        let mut tx = roomy_tx();
+        for (next, how, sent) in [(64, Left::Dropped, 0), (128, Left::Submitted, 1)] {
+            let fanout = outbound.fanout.as_deref_mut().unwrap();
+            fanout.targets[0].lanes[0].left(next, how);
+            let budget = Budget {
+                work: 8,
+                bytes: 65_536,
+            };
+            let _ = outbound.serve_fanout(&mut tx, budget, None, 0).unwrap();
+            assert_eq!(outbound.tracks[0].high, next);
+            assert_eq!(outbound.counters().submitted, sent);
+        }
     }
 
     /// A protected target's gate lets a staged head reach the backend only

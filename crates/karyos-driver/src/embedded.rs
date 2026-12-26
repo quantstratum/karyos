@@ -6121,11 +6121,16 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             Err(error) => (0, Some(error)),
         };
         // The endpoints' capabilities after their opens and resets (M3), and
-        // the resets that waited for their port.
-        let reopens_waited = net.reopens_waited();
+        // the resets that waited for their port or took a new one.
+        let (reopens_waited, ports_moved) = (net.reopens_waited(), net.ports_moved());
         let (snapshots, missing) = net.endpoint_capabilities();
-        self.capabilities
-            .sync(&mut self.counters, snapshots, missing, reopens_waited);
+        self.capabilities.sync(
+            &mut self.counters,
+            snapshots,
+            missing,
+            reopens_waited,
+            ports_moved,
+        );
         // Subscriptions created since the last cycle learn of the images
         // already there first; the cycle's image events then go to every
         // announced subscription, so none is told twice.
@@ -6141,6 +6146,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.record_etf_late_reports();
         self.record_failed_halves();
         self.record_overdue_halves();
+        self.record_moved_endpoints();
         self.record_failed_endpoints();
         self.record_network_end(served.1);
         served
@@ -6809,6 +6815,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         for cell in net.take_cells() {
             self.counters.free(cell);
         }
+        self.record_failed_halves();
         self.record_failed_endpoints();
         self.capabilities.close(&mut self.counters);
         // The closed network released every tracked guard sender: none of
@@ -6857,9 +6864,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 crate::agents::AgentKind::Sender => ("sending", 1),
                 crate::agents::AgentKind::Receiver => ("receiving", 2),
             };
+            let then = if failed.resets {
+                "resets the endpoint"
+            } else {
+                "no longer resets the endpoint"
+            };
             let message = format!(
-                "the {half} half of network endpoint {endpoint} at {} stopped: {}; the driver \
-                 resets the endpoint",
+                "the {half} half of network endpoint {endpoint} at {} stopped: {}; the driver {then}",
                 failed.local, failed.failure
             );
             self.diagnostics.error(
@@ -6894,6 +6905,30 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 &mut self.counters,
                 crate::diagnostics::ErrorCode::EndpointHalfOverdue,
                 [u64::from(endpoint), key],
+                &message,
+            );
+        }
+    }
+
+    /// Records each publisher's endpoint that moved to a new port in the error
+    /// log (karyos#1636), keyed by its id and the new port. So moves to
+    /// different ports have a record each; two to the same port within
+    /// `error_dedup_window` are one record, with two occurrences.
+    fn record_moved_endpoints(&mut self) {
+        while let Some(moved) = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::pop_moved_endpoint)
+        {
+            let (endpoint, from, to) = (moved.endpoint.0, moved.from, moved.to);
+            let message = format!(
+                "network endpoint {endpoint} moved from {from} to {to}: port taken during a reset; \
+                 firewalls must allow the new one"
+            );
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::EndpointPortMoved,
+                [u64::from(endpoint), u64::from(to.port())],
                 &message,
             );
         }

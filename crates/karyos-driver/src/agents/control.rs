@@ -29,9 +29,9 @@ use std::sync::{Arc, Mutex};
 
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
-    Authority, BackendEpoch, Commit, Exposure, FlushRequest, FlushStop, GateDecision, PendingCause,
-    RouteId, SenderGate, SenderToken, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId,
-    TxReport,
+    Authority, BackendEpoch, ClaimError, Commit, Exposure, FlushRequest, FlushStop, GateDecision,
+    PendingCause, QueueError, RouteId, SenderGate, SenderToken, TxFrame, TxItemOutcome, TxOptions,
+    TxQueueConfig, TxQueueId, TxReport,
 };
 use karyos_protocol::network::{Control, MAX_CONTROL_LENGTH};
 
@@ -889,6 +889,14 @@ impl ControlRoutes {
             .map(|epoch| (epoch, refusal))
     }
 
+    /// The open queue to `address` (tests).
+    #[cfg(test)]
+    pub(crate) fn queue_to(&self, address: SocketAddr) -> Option<TxQueueId> {
+        let mut open = self.entries.iter().filter(|entry| !entry.closing);
+        open.find(|entry| entry.address == address)
+            .map(|entry| entry.queue)
+    }
+
     /// The cached destinations, oldest use first (tests).
     #[cfg(test)]
     pub(crate) fn cached(&self) -> Vec<SocketAddr> {
@@ -1414,8 +1422,12 @@ impl ControlRoutes {
                 .iter()
                 .any(|entry| entry.address == address && !entry.closing && !entry.transient);
         let queue = self.queue(tx, address, transient)?;
+        // A half that waits for its link, or for the end of its reset, which
+        // drops every queue anyway (karyos#1631).
+        let mut inactive = false;
         let claimed = tx
             .claim_tx(queue, encoded.len())
+            .map_err(|error| inactive = error == ClaimError::NotActive)
             .ok()
             .and_then(|mut frame| {
                 frame
@@ -1431,8 +1443,9 @@ impl ControlRoutes {
                     .ok()
             });
         if claimed.is_none() {
-            // Nothing was queued: a protected route stays as it was.
-            if !protected {
+            // Nothing was queued: a protected route stays as it was, and so
+            // does any while the half is not active.
+            if !protected && !inactive {
                 self.evict(tx, queue);
             }
             return Err(ControlSendError::Claim);
@@ -1450,11 +1463,15 @@ impl ControlRoutes {
         // which a cancellation does not clear: the next control on it
         // would stop at the fault and be dropped (karyos#1016). Such a
         // queue is evicted even on a protected route; only ordinary
-        // backpressure keeps the queue and cancels in place.
-        let mut faulted = matches!(
-            flushed.stop,
-            FlushStop::Faulted(_) | FlushStop::Queue(_) | FlushStop::Failed(_)
-        );
+        // backpressure keeps the queue and cancels in place. So does a half
+        // that waits for its link, on any route: the flush returned the
+        // control (karyos#1631).
+        let inactive = flushed.stop == FlushStop::Queue(QueueError::NotActive);
+        let mut faulted = !inactive
+            && matches!(
+                flushed.stop,
+                FlushStop::Faulted(_) | FlushStop::Queue(_) | FlushStop::Failed(_)
+            );
         let (mut sent, mut unknown) = (false, false);
         let mut waits = None;
         while let Some(entry) = self.report.pop_front() {
@@ -1483,7 +1500,7 @@ impl ControlRoutes {
         // backpressure a protected route keeps its queue and route, and
         // the unsent reply is cancelled in place; otherwise the queue is
         // evicted, so no stale control waits.
-        if protected && !faulted {
+        if (protected || inactive) && !faulted {
             self.discard(tx, queue);
         } else {
             self.evict(tx, queue);
