@@ -202,6 +202,9 @@ struct Job {
     cursor: u64,
     /// Its order of creation, for first-come service.
     order: u64,
+    /// It waits for the rate of its guard: passed over until the next call
+    /// of the scheduler.
+    waits: bool,
 }
 
 /// A linger entry: the key of a job done at `since`.
@@ -401,6 +404,7 @@ impl Jobs {
             key,
             cursor: key.start,
             order,
+            waits: false,
         });
         let generation = slot.generation;
         // At its end the order stays: later jobs tie, served by slot, and
@@ -464,6 +468,7 @@ impl Jobs {
             key,
             cursor: key.start,
             order,
+            waits: false,
         });
         let generation = slot.generation;
         match order.checked_add(1) {
@@ -484,13 +489,47 @@ impl Jobs {
     /// lowest start (karyos#650).
     #[must_use]
     pub fn next_for_lane(&self, lane: u8) -> Option<Pending> {
+        self.next_where(lane, |_| true)
+    }
+
+    /// [`Jobs::next_for_lane`] among the jobs that do not wait
+    /// ([`Jobs::wait`]).
+    pub(super) fn next_ready(&self, lane: u8) -> Option<Pending> {
+        self.next_where(lane, |job| !job.waits)
+    }
+
+    /// Passes over `job`, and every job of its lane whose cursor lies between
+    /// `start` and `end`, until [`Jobs::end_waits`]. Each keeps its cursor
+    /// and its order.
+    pub(super) fn wait(&mut self, job: JobRef, (start, end): (u64, u64)) {
+        let Some(lane) = self.job(job).map(|job| job.key.lane) else {
+            return;
+        };
+        for held in self.slots.iter_mut().filter_map(|slot| slot.job.as_mut()) {
+            if held.key.lane == lane && (start..end).contains(&held.cursor) {
+                held.waits = true;
+            }
+        }
+        if let Some(job) = self.job_mut(job) {
+            job.waits = true;
+        }
+    }
+
+    /// No job waits any more.
+    pub(super) fn end_waits(&mut self) {
+        for job in self.slots.iter_mut().filter_map(|slot| slot.job.as_mut()) {
+            job.waits = false;
+        }
+    }
+
+    fn next_where(&self, lane: u8, ready: impl Fn(&Job) -> bool) -> Option<Pending> {
         self.slots
             .iter()
             .enumerate()
             .filter_map(|(at, slot)| {
                 slot.job
                     .as_ref()
-                    .filter(|job| job.key.lane == lane)
+                    .filter(|job| job.key.lane == lane && ready(job))
                     .map(|job| (at, slot.generation, job))
             })
             // A tie in order is an earliest hole served before its
