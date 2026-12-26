@@ -38,6 +38,13 @@ pub trait LaneGate: SenderGate {
     /// Whether `lane` may send its head now.
     fn admits(&mut self, lane: usize) -> bool;
 
+    /// Whether `lane` is currently held only by a rate budget (has work,
+    /// guard open) so the scheduler can preserve its turn (karyos#1644).
+    fn rate_held(&self, lane: usize) -> bool {
+        let _ = lane;
+        false
+    }
+
     /// The sender is about to flush `lane`'s head: the next
     /// [`SenderGate::check`] is that lane's exposure, so a gate need not
     /// place it by its tokens, which need not be unique across lanes.
@@ -463,6 +470,8 @@ impl<B: TxBackend, G: LaneGate> LaneSource for Source<'_, B, G> {
         let charge = head.charge;
         if self.gate.admits(lane) {
             Probe::Eligible { charge }
+        } else if self.gate.rate_held(lane) {
+            Probe::Held
         } else {
             Probe::Ineligible
         }

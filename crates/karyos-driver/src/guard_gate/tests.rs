@@ -1116,6 +1116,32 @@ fn a_rateless_gates_positions_are_never_refunded_after_adoption() {
     assert_eq!(f.gate.counts().faults, 0);
 }
 
+#[test]
+fn two_busy_lanes_share_guard_rate_equally_across_poll_intervals() {
+    for interval_ns in [70_000_000u64, 100_000_000, 370_000_000, 1_000_000_000] {
+        let mut f = Fixture::new(2, Some(rate(1, 1)));
+        f.accept(40);
+        let mut now = 0u64;
+        let end_ns = 10_000_000_000u64;
+        let mut sent = [0u64; 2];
+        while now <= end_ns {
+            for lane in 0..2 {
+                while f.sender.pending(lane).unwrap_or(0) < usize::from(BOUND) {
+                    let _ = f.stage(lane);
+                }
+            }
+            let report = f.serve(now);
+            sent[0] += report.drr.lanes[0].served_frames;
+            sent[1] += report.drr.lanes[1].served_frames;
+            now += interval_ns;
+        }
+        assert!(
+            sent[0] >= 4 && sent[1] >= 4 && sent[0].abs_diff(sent[1]) <= 1,
+            "interval={interval_ns}ns sent={sent:?}"
+        );
+    }
+}
+
 /// Z2 and A1 of the #841 review: a published policy the gate refuses (a
 /// byte burst below its largest datagram, which the driver never
 /// publishes) is counted, and the gate fails closed: it limits with the

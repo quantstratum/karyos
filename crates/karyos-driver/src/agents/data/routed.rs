@@ -642,6 +642,14 @@ impl LaneGate for RoutedGate<'_> {
         guarded && !self.held
     }
 
+    fn rate_held(&self, lane: usize) -> bool {
+        !self.held
+            && self
+                .guard
+                .as_deref()
+                .is_some_and(|guard| guard.rate_held(lane))
+    }
+
     fn aborting(&self, lane: usize) -> bool {
         self.guard
             .as_deref()
