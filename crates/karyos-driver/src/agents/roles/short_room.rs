@@ -12,8 +12,9 @@
 //! That cannot stop the others. An endpoint is noted only in a cycle in which
 //! something else left there: a repair, a first send, or the heartbeat of an
 //! idle lane. Nor is it noted in a cycle that began with a place there. So the
-//! others have the whole room at least in every third cycle with room. Where
-//! nothing found the buffer full nothing is noted, and the order stays as it
+//! others have the whole room at least in every third cycle with room. That is no
+//! promise for the data alone: the heartbeats of idle lanes are among the
+//! others. Where nothing found the buffer full nothing is noted, and the order stays as it
 //! was.
 //!
 //! A place lasts one cycle, or longer while its endpoint stays full: a control

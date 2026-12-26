@@ -755,6 +755,7 @@ impl Busy {
             round_submitted: false,
             paid: false,
             missed: false,
+            round_failed: false,
         });
     }
 }
@@ -963,57 +964,93 @@ fn controls_find_room_between_the_heartbeats_of_idle_lanes() {
     }
 }
 
+/// Aborts of one publication on one endpoint, and the receivers they are tried
+/// at.
+struct Aborts {
+    busy: Busy,
+    tried: Arc<Mutex<Vec<u16>>>,
+}
+
+/// `aborts_sent`, `aborts_resent` and `abort_send_failures`.
+type AbortCounts = (u64, u64, u64);
+
+impl Aborts {
+    /// One abort for the receivers at `ports`, whose guard has the reserve for
+    /// `burst` frames.
+    fn new(ports: &[u16], burst: u64) -> Self {
+        let mut busy = Busy::new(1);
+        busy.idle.push(0);
+        busy.rig.sender.path_heartbeat_interval = 1_000_000_000_000;
+        busy.rig.sender.sender_heartbeat_interval = 1_000_000_000_000;
+        busy.rig.sender.bindings.clear();
+        for port in ports {
+            let source = SocketAddr::from(([10, 0, 0, 9], *port));
+            let mut answer = super::sm_answer([u64::from(*port), 1], 0);
+            answer.alias = busy.aliases[0];
+            busy.rig
+                .sender
+                .bind(EndpointId(1), source, &answer, None, 1_000);
+        }
+        let tried = Arc::new(Mutex::new(Vec::new()));
+        let to = Arc::clone(&tried);
+        busy.rig
+            .observer
+            .set_send_hook(Box::new(move |route, datagrams| {
+                if datagrams[0] == ABORT {
+                    to.lock().unwrap().push(route.address().port());
+                }
+            }));
+        busy.guard(0, burst);
+        busy.rig.cycle(busy.now);
+        busy.abort(0);
+        Self { busy, tried }
+    }
+
+    /// The abort of another incarnation with the same alias.
+    fn another(&mut self) {
+        self.busy.abort(0);
+        let abort = self.busy.rig.sender.aborts.last_mut().unwrap();
+        abort.identity.incarnation += 1;
+    }
+
+    /// One cycle `after` ns later: the ports tried, and the counters.
+    fn cycle(&mut self, after: u64, results: &[Result<(), Errno>]) -> (Vec<u16>, AbortCounts) {
+        for result in results {
+            match result {
+                Ok(()) => self.busy.rig.script(1),
+                Err(error) => {
+                    self.busy.rig.observer.push_send(SendResult::Error(*error));
+                }
+            }
+        }
+        self.busy.now += after;
+        self.busy.rig.cycle(self.busy.now);
+        assert_eq!(self.busy.rig.observer.remaining_sends(), 0);
+        let counters = self.busy.rig.sender.counters();
+        let counts = (
+            counters.aborts_sent,
+            counters.aborts_resent,
+            counters.abort_send_failures,
+        );
+        (std::mem::take(&mut *self.tried.lock().unwrap()), counts)
+    }
+
+    fn held(&self) -> u64 {
+        self.busy.rig.sender.counters().aborts_held
+    }
+}
+
 /// karyos#1624: a receiver that the kernel has no buffers for holds up no
 /// other one, also where it never has any. It is tried again in each duty, and
 /// the next round does not wait for it. The guard has the reserve for one
 /// frame to each receiver in each round, and none for a second try.
 #[test]
 fn a_receiver_without_buffers_holds_up_no_other_one() {
-    let mut busy = Busy::new(1);
-    busy.idle.push(0);
-    busy.rig.sender.path_heartbeat_interval = 1_000_000_000_000;
-    busy.rig.sender.sender_heartbeat_interval = 1_000_000_000_000;
-    busy.rig.sender.bindings.clear();
-    for port in [6666, 7001, 7002] {
-        let source = SocketAddr::from(([10, 0, 0, 9], port));
-        let mut answer = super::sm_answer([u64::from(port), 1], 0);
-        answer.alias = busy.aliases[0];
-        busy.rig
-            .sender
-            .bind(EndpointId(1), source, &answer, None, 1_000);
-    }
-    let tried = Arc::new(Mutex::new(Vec::new()));
-    let to = Arc::clone(&tried);
-    busy.rig
-        .observer
-        .set_send_hook(Box::new(move |route, datagrams| {
-            if datagrams[0] == ABORT {
-                to.lock().unwrap().push(route.address().port());
-            }
-        }));
-    busy.guard(0, 13);
-    busy.rig.cycle(busy.now);
-    busy.abort(0);
-    let mut cycle = |after: u64, results: &[Result<(), Errno>]| {
-        for result in results {
-            match result {
-                Ok(()) => busy.rig.script(1),
-                Err(error) => {
-                    busy.rig.observer.push_send(SendResult::Error(*error));
-                }
-            }
-        }
-        busy.now += after;
-        busy.rig.cycle(busy.now);
-        assert_eq!(busy.rig.observer.remaining_sends(), 0);
-        let counters = busy.rig.sender.counters();
-        assert_eq!(counters.aborts_held, 0);
-        let sent = (
-            counters.aborts_sent,
-            counters.aborts_resent,
-            counters.abort_send_failures,
-        );
-        (std::mem::take(&mut *tried.lock().unwrap()), sent)
+    let mut aborts = Aborts::new(&[6666, 7001, 7002], 13);
+    let mut cycle = |after, results: &[_]| {
+        let cycle = aborts.cycle(after, results);
+        assert_eq!(aborts.held(), 0);
+        cycle
     };
     let none = Err(Errno::NOBUFS);
     let all = vec![6666, 7001, 7002];
@@ -1052,22 +1089,135 @@ fn a_receiver_without_buffers_holds_up_no_other_one() {
     assert_eq!(cycle(1_000, &[]), (vec![], (1, 3, 1)));
 }
 
-/// karyos#1624: a path heartbeat that found no buffers has a place too.
+/// karyos#1624: where nobody got the frame, and one receiver failed for another
+/// reason, the next round waits, so that one does not pay in each duty. The
+/// receiver without buffers is still tried, and the schedule begins when it
+/// gets the frame.
 #[test]
-fn a_path_heartbeat_without_buffers_has_a_place() {
-    let mut busy = Busy::new(2);
-    busy.idle.push(0);
-    busy.cycle(4);
-    busy.rig.sender.path_heartbeat_interval = 0;
-    busy.rig.script(1);
+fn a_round_that_failed_otherwise_too_waits() {
+    let mut aborts = Aborts::new(&[6666, 7001], 7);
+    let (none, failed) = (Err(Errno::NOBUFS), Err(Errno::INTR));
+    let both = vec![6666, 7001];
+    assert_eq!(
+        aborts.cycle(1_000, &[none, failed]),
+        (both.clone(), (0, 0, 1))
+    );
     for _ in 0..8 {
-        busy.rig
-            .observer
-            .push_send(SendResult::Error(Errno::NOBUFS));
+        assert_eq!(aborts.cycle(1_000, &[none]), (vec![6666], (0, 0, 1)));
     }
-    busy.step(4);
-    assert!(busy.rig.observer.remaining_sends() > 0);
-    assert!(busy.rig.sender.short_room.has_place(EndpointId(1)));
+    // The next round, which a full buffer stops on its way.
+    assert_eq!(aborts.cycle(10_000_000, &[failed]), (both, (0, 0, 1)));
+    assert_eq!(aborts.cycle(1_000, &[none]), (vec![7001], (0, 0, 2)));
+    assert_eq!(aborts.cycle(1_000, &[Ok(())]), (vec![7001], (1, 0, 2)));
+    assert_eq!(aborts.cycle(1_000, &[]), (vec![], (1, 0, 2)));
+    assert_eq!(
+        aborts.cycle(10_000_000, &[Ok(()), Ok(())]),
+        (vec![6666, 7001], (1, 1, 2))
+    );
+    // A lack of buffers alone: again at once.
+    for after in [20_000_000, 1_000, 1_000] {
+        assert_eq!(
+            aborts.cycle(after, &[none; 2]),
+            (vec![6666, 7001], (1, 1, 2))
+        );
+    }
+    assert_eq!(aborts.held(), 0);
+}
+
+/// karyos#1624: a round without receivers is a failed attempt, also where the
+/// one that missed the round before is gone.
+#[test]
+fn a_round_without_receivers_waits() {
+    let mut aborts = Aborts::new(&[6666, 7001], 2);
+    assert_eq!(
+        aborts.cycle(1_000, &[Err(Errno::NOBUFS), Ok(())]),
+        (vec![6666, 7001], (1, 0, 0))
+    );
+    aborts.busy.rig.sender.bindings.clear();
+    for after in [10_000_000, 1_000] {
+        assert_eq!(aborts.cycle(after, &[]), (vec![], (1, 0, 1)));
+    }
+}
+
+/// karyos#1624: two aborts that find no buffers at one receiver do not both pay
+/// in each duty: the first is tried again at once, the second in its next
+/// round. Once the first got there, the second is tried again at once too.
+#[test]
+fn two_aborts_without_buffers_at_one_receiver_pay_once_a_round() {
+    let mut aborts = Aborts::new(&[7001], 5);
+    aborts.another();
+    let none = Err(Errno::NOBUFS);
+    let (one, two) = (vec![7001], vec![7001, 7001]);
+    assert_eq!(aborts.cycle(1_000, &[none; 2]), (two.clone(), (0, 0, 1)));
+    for _ in 0..8 {
+        assert_eq!(aborts.cycle(1_000, &[none]), (one.clone(), (0, 0, 1)));
+    }
+    assert_eq!(
+        aborts.cycle(10_000_000, &[none; 2]),
+        (two.clone(), (0, 0, 2))
+    );
+    assert_eq!(aborts.cycle(1_000, &[Ok(())]), (one.clone(), (1, 0, 2)));
+    assert_eq!(aborts.cycle(1_000, &[]), (vec![], (1, 0, 2)));
+    // The second round of the first, and the third of the second.
+    assert_eq!(aborts.cycle(20_000_000, &[Ok(()), none]), (two, (1, 1, 2)));
+    assert_eq!(aborts.cycle(1_000, &[none]), (one, (1, 1, 2)));
+    assert_eq!(aborts.held(), 0);
+}
+
+/// karyos#1624: the abort of a new incarnation pays for its frame, although an
+/// older one that is gone had paid at the same receiver.
+#[test]
+fn a_new_incarnation_pays_for_its_own_abort() {
+    let mut aborts = Aborts::new(&[7001], 1);
+    let none = Err(Errno::NOBUFS);
+    assert_eq!(aborts.cycle(1_000, &[none]), (vec![7001], (0, 0, 0)));
+    assert_eq!(aborts.held(), 0);
+    aborts.another();
+    aborts.busy.rig.sender.aborts.remove(0);
+    assert_eq!(aborts.cycle(1_000, &[]), (vec![], (0, 0, 0)));
+    assert_eq!(aborts.held(), 1);
+}
+
+/// karyos#1624: an abort that ended, and is not reported yet, does not keep a
+/// newer one from being tried again at once.
+#[test]
+fn an_ended_abort_keeps_no_receiver() {
+    let mut aborts = Aborts::new(&[7001], 2);
+    let none = Err(Errno::NOBUFS);
+    assert_eq!(aborts.cycle(1_000, &[none]), (vec![7001], (0, 0, 0)));
+    aborts.another();
+    aborts.busy.rig.sender.aborts[0].ended = Some(true);
+    for _ in 0..4 {
+        assert_eq!(aborts.cycle(1_000, &[none]), (vec![7001], (0, 0, 0)));
+    }
+    assert_eq!(aborts.held(), 0);
+}
+
+/// karyos#1624: a path heartbeat or an abort that found no buffers has a place
+/// too.
+#[test]
+fn a_control_without_buffers_has_a_place() {
+    for abort in [false, true] {
+        let mut busy = Busy::new(2);
+        busy.idle.push(0);
+        busy.cycle(4);
+        busy.rig.sender.path_heartbeat_interval = if abort { 1_000_000_000_000 } else { 0 };
+        if abort {
+            busy.abort(0);
+        }
+        busy.rig.script(1);
+        for _ in 0..8 {
+            busy.rig
+                .observer
+                .push_send(SendResult::Error(Errno::NOBUFS));
+        }
+        busy.step(4);
+        assert!(busy.rig.observer.remaining_sends() > 0);
+        assert!(
+            busy.rig.sender.short_room.has_place(EndpointId(1)),
+            "{abort}"
+        );
+    }
 }
 
 /// karyos#1624: a round that found no room on the way counts as sent, although

@@ -7246,6 +7246,9 @@ struct PendingAbort {
     /// Whether a receiver missed the frame for lack of buffers
     /// ([`ReceiverBinding::missed_abort`]).
     missed: bool,
+    /// Whether the current round failed at a receiver in a way that is not
+    /// tried again in the next duty.
+    round_failed: bool,
 }
 
 /// The alias of a frame a sender authenticates in domain 1 that names an
@@ -8312,6 +8315,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 round_submitted: false,
                 paid: false,
                 missed: false,
+                round_failed: false,
             });
         }
     }
@@ -9508,6 +9512,7 @@ impl<T: StreamTerms> SenderRole<T> {
             round_submitted: false,
             paid: false,
             missed: false,
+            round_failed: false,
         });
         true
     }
@@ -9668,8 +9673,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// does not: it goes on at the same receiver in the next duty, or where
     /// [`ShortRoom`] admits it. A receiver that the kernel had no buffers for
     /// holds up nobody: the round goes on behind it, and it is tried again in
-    /// each duty. Returns the attempts made, without those of a round that has
-    /// receivers left.
+    /// each duty. One where another pending abort is tried again like that
+    /// waits for the next round of this one. Returns the attempts made,
+    /// without those of a round that has receivers left.
     fn send_aborts<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
@@ -9743,6 +9749,7 @@ impl<T: StreamTerms> SenderRole<T> {
             let mut submitted = round && pending.round_submitted;
             let mut paid = round && pending.paid;
             let mut missed = from > 0 && pending.missed;
+            let mut failed = round && pending.round_failed;
             // Where the round goes on in a later duty, and whether for want
             // of room.
             let mut held = None;
@@ -9754,7 +9761,8 @@ impl<T: StreamTerms> SenderRole<T> {
                     continue;
                 }
                 let destination = binding.source();
-                let again = binding.missed_abort == Some(identity);
+                let mark = binding.missed_abort;
+                let again = mark == Some(identity);
                 if !round && !again {
                     continue;
                 }
@@ -9794,11 +9802,20 @@ impl<T: StreamTerms> SenderRole<T> {
                     self.short_room.left(Kind::Abort, endpoint);
                     submitted = true;
                 }
-                let without = sent == Sent::NoBuffers;
+                // A binding has one mark. Two aborts that took it from each
+                // other would both pay in each duty.
+                let without = sent == Sent::NoBuffers
+                    && (again
+                        || !self.aborts.iter().any(|pending| {
+                            (pending.endpoint, pending.alias, Some(pending.identity))
+                                == (endpoint, alias, mark)
+                                && pending.ended.is_none()
+                        }));
                 if without {
                     self.short_room.note(Kind::Abort, endpoint, others);
                     missed = true;
                 }
+                failed |= !sent.submitted() && !without;
                 if (without || again)
                     && let Some(binding) = self.bindings.get_mut(index)
                 {
@@ -9810,14 +9827,18 @@ impl<T: StreamTerms> SenderRole<T> {
                 }
             }
             if !round {
-                // Those who missed a round that was counted.
+                // Those who missed a round that was counted. The first
+                // submission of all begins the schedule below.
+                missed |= held.take().is_some();
                 if let Some(pending) = self.aborts.get_mut(at) {
-                    pending.missed = missed || held.is_some();
+                    pending.missed = missed;
                 }
                 if !submitted {
                     attempts -= 1;
                 }
-                continue;
+                if !submitted || resend {
+                    continue;
+                }
             }
             if let Some((index, full)) = held {
                 // Held by the control reserve, or without room in the send
@@ -9830,6 +9851,7 @@ impl<T: StreamTerms> SenderRole<T> {
                     pending.round_submitted = submitted;
                     pending.paid = paid;
                     pending.missed = missed;
+                    pending.round_failed = failed;
                 }
                 attempts -= 1;
                 if !full {
@@ -9842,9 +9864,11 @@ impl<T: StreamTerms> SenderRole<T> {
                 pending.round_submitted = false;
                 pending.paid = false;
                 pending.missed = missed;
+                pending.round_failed = false;
             }
-            if missed && !submitted {
-                // Nobody got it, for lack of buffers: again in the next duty.
+            if missed && !submitted && !failed {
+                // Nobody got it, for lack of buffers alone: again in the next
+                // duty. A receiver that failed otherwise would pay each time.
                 attempts -= 1;
                 continue;
             }
