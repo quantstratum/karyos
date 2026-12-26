@@ -1506,7 +1506,7 @@ impl<T: StreamTerms> Outbound<T> {
             (&sent_high, &closed),
             budget,
             now,
-            self.auth.sealer(),
+            (self.auth.sealer(), self.guard.as_deref_mut()),
         );
         let frames = report
             .lanes

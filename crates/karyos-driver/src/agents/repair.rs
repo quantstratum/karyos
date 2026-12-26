@@ -596,7 +596,7 @@ impl RepairPath {
         budget: &mut RepairBudget,
         now: u64,
     ) -> Report {
-        self.serve_routes(&mut [Some(tx)], readers, limits, budget, now, None)
+        self.serve_routes(&mut [Some(tx)], readers, limits, budget, now, (None, None))
     }
 
     /// Leaves room for an envelope of `envelope` bytes in every repair
@@ -630,7 +630,10 @@ impl RepairPath {
         (sent_high, closed): (&[u64], &[bool]),
         budget: &mut RepairBudget,
         now: u64,
-        seal: Option<&mut (dyn DatagramSeal + 'static)>,
+        (seal, guard): (
+            Option<&mut (dyn DatagramSeal + 'static)>,
+            Option<&mut crate::guard_gate::GuardGate>,
+        ),
     ) -> Report {
         let mut read = ReadView {
             readers,
@@ -642,6 +645,7 @@ impl RepairPath {
         let mut submit = SubmitView {
             routes,
             seal,
+            guard,
             queues: self.queues,
             route_counts: &mut self.route_counts,
             scratch: &self.scratch,
@@ -799,6 +803,8 @@ struct SubmitView<'a, 'b, X: TxHalf> {
     routes: &'a mut [Option<&'b mut X>],
     /// An authenticated publication's sealer.
     seal: Option<&'a mut (dyn DatagramSeal + 'static)>,
+    /// The publication's guard gate, consulted for repairs of returned heads.
+    guard: Option<&'a mut crate::guard_gate::GuardGate>,
     queues: [Option<TxQueueId>; MAX_ROUTES],
     route_counts: &'a mut [RouteRepairCounts; MAX_ROUTES],
     scratch: &'a RefCell<Scratch>,
@@ -854,14 +860,42 @@ fn cancel<X: TxHalf>(
     }
 }
 
+struct RepairRateGate<'a> {
+    guard: &'a mut crate::guard_gate::GuardGate,
+    length: u64,
+    messages: u64,
+    charged: bool,
+    denied: bool,
+}
+
+impl SenderGate for RepairRateGate<'_> {
+    fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
+        let Some(count) = u16::try_from(candidate.tokens.len())
+            .ok()
+            .and_then(NonZeroU16::new)
+        else {
+            return GateDecision::Deny;
+        };
+        if !self.charged {
+            if !self.guard.try_charge_repair(self.length, self.messages) {
+                self.denied = true;
+                return GateDecision::Deny;
+            }
+            self.charged = true;
+        }
+        GateDecision::Permit { count }
+    }
+}
+
 /// Copies `bytes` into `queue` on `tx`, sealed under `seal` when the
 /// publication is authenticated, and submits it: one route's submission of
 /// a repair datagram.
-fn submit_on<X: TxHalf>(
+fn submit_on<X: TxHalf, G: SenderGate>(
     tx: &mut X,
     queue: TxQueueId,
     bytes: &[u8],
     seal: Option<&mut (dyn DatagramSeal + 'static)>,
+    gate: &mut G,
     report: &mut TxReport,
     counts: &mut RepairCounts,
 ) -> Submit {
@@ -907,7 +941,7 @@ fn submit_on<X: TxHalf>(
             max_datagrams: NonZeroU16::MIN,
             max_bytes: u32::MAX,
         },
-        &mut RepairGate,
+        gate,
         report,
     );
     let mut outcome = None;
@@ -962,7 +996,7 @@ fn rank(outcome: Submit) -> u8 {
 }
 
 impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, X> {
-    fn submit(&mut self, lane: u8, _job: JobRef, from: u64, _head: Head) -> Submit {
+    fn submit(&mut self, lane: u8, _job: JobRef, from: u64, head: Head) -> Submit {
         let Ok(scratch) = self.scratch.try_borrow() else {
             return Submit::Broken;
         };
@@ -977,6 +1011,21 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, X> {
         let Some(bytes) = scratch.bytes.get(..len) else {
             return Submit::Broken;
         };
+        let next = head.next();
+        let repair_charge = self
+            .guard
+            .as_deref()
+            .and_then(|guard| guard.repair_returned(usize::from(lane), from, next));
+        let mut rate_gate = match (repair_charge, self.guard.as_deref_mut()) {
+            (Some((length, messages)), Some(guard)) => Some(RepairRateGate {
+                guard,
+                length,
+                messages,
+                charged: false,
+                denied: false,
+            }),
+            _ => None,
+        };
         let mut best: Option<Submit> = None;
         for (index, tx) in self.routes.iter_mut().enumerate() {
             let queue = self.queues.get(index).copied().flatten();
@@ -989,14 +1038,26 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, X> {
                 }
                 continue;
             };
-            let outcome = submit_on(
-                tx,
-                queue,
-                bytes,
-                self.seal.as_deref_mut(),
-                self.report,
-                self.counts,
-            );
+            let outcome = match rate_gate.as_mut() {
+                Some(gate) => submit_on(
+                    tx,
+                    queue,
+                    bytes,
+                    self.seal.as_deref_mut(),
+                    gate,
+                    self.report,
+                    self.counts,
+                ),
+                None => submit_on(
+                    tx,
+                    queue,
+                    bytes,
+                    self.seal.as_deref_mut(),
+                    &mut RepairGate,
+                    self.report,
+                    self.counts,
+                ),
+            };
             if let Some(counts) = self.route_counts.get_mut(index) {
                 match outcome {
                     Submit::Submitted => counts.bump(|c| &mut c.submitted),
@@ -1010,9 +1071,25 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, X> {
                 Some(held) if rank(held) >= rank(outcome) => held,
                 _ => outcome,
             });
+            if rate_gate.as_ref().is_some_and(|gate| gate.denied) {
+                break;
+            }
         }
         // No live route with a repair queue: as one path without one.
         let outcome = best.unwrap_or(Submit::Broken);
+        if let Some(gate) = rate_gate
+            && gate.charged
+        {
+            let sent = matches!(outcome, Submit::Submitted | Submit::Uncertain);
+            gate.guard.settle_repair(
+                usize::from(lane),
+                from,
+                next,
+                gate.length,
+                gate.messages,
+                sent,
+            );
+        }
         if outcome == Submit::Submitted {
             self.counts.bump(|c| &mut c.submitted);
         }

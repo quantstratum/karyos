@@ -371,6 +371,16 @@ impl LaneFrontier {
     }
 }
 
+/// A datagram range that left every route unsent and had its rate charge
+/// refunded, so its first repair must still pay the rate budget (karyos#1635).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReturnedRange {
+    start: u64,
+    end: u64,
+    length: u64,
+    messages: u64,
+}
+
 #[derive(Debug)]
 struct State {
     lane: Lane,
@@ -384,6 +394,8 @@ struct State {
     /// Per route, heads that left with an unproven exposure (`Unknown`), in
     /// flight until the control path resolves them with a reopen.
     unknown: Vec<u64>,
+    /// Returned unsent ranges waiting for a rate-checked repair.
+    returned: VecDeque<ReturnedRange>,
     /// Its submission frontier.
     frontier: LaneFrontier,
 }
@@ -703,6 +715,7 @@ impl GuardGate {
                     bound: lane.bound,
                     aborting: None,
                     unknown: vec![0; routes],
+                    returned: VecDeque::with_capacity(held),
                     frontier: LaneFrontier::default(),
                 })
             })
@@ -1559,6 +1572,52 @@ impl GuardGate {
     pub const fn breached(&self) -> bool {
         self.handoff.breached
     }
+
+    /// Returns `(length, messages)` if `[from, next)` overlaps a datagram
+    /// previously returned unsent on `lane` (karyos#1635).
+    #[must_use]
+    pub(crate) fn repair_returned(&self, lane: usize, from: u64, next: u64) -> Option<(u64, u64)> {
+        self.lanes.get(lane).and_then(|state| {
+            state
+                .returned
+                .iter()
+                .find(|r| r.start < next && from < r.end)
+                .map(|r| (r.length, r.messages))
+        })
+    }
+
+    /// Attempts to charge the rate limiter for a repair of a previously
+    /// returned datagram on `lane`.
+    pub(crate) fn try_charge_repair(&mut self, length: u64, messages: u64) -> bool {
+        let Some(limiter) = &mut self.limiter else {
+            return true;
+        };
+        if limiter.try_admit_datagram(length, messages) {
+            true
+        } else {
+            bump(&mut self.counts.rate_held, &mut self.counts.overflows);
+            false
+        }
+    }
+
+    /// Settles a rate-checked repair of `[from, next)` on `lane`.
+    pub(crate) fn settle_repair(
+        &mut self,
+        lane: usize,
+        from: u64,
+        next: u64,
+        length: u64,
+        messages: u64,
+        sent: bool,
+    ) {
+        if sent {
+            if let Some(state) = self.lanes.get_mut(lane) {
+                state.returned.retain(|r| r.end <= from || r.start >= next);
+            }
+        } else if let Some(limiter) = &mut self.limiter {
+            limiter.refund_datagram(length, messages);
+        }
+    }
 }
 
 impl LaneGate for GuardGate {
@@ -1615,6 +1674,7 @@ impl LaneGate for GuardGate {
             heads,
             charges,
             unknown,
+            returned,
             lane: publication_lane,
             aborting,
             frontier,
@@ -1709,6 +1769,24 @@ impl LaneGate for GuardGate {
             ),
         };
         if let Some(charge) = decided {
+            if charge.sent {
+                returned.retain(|r| r.end <= charge.head.start || r.start >= charge.head.end);
+            } else if self.limiter.is_some()
+                && returned.capacity() > 0
+                && !returned
+                    .iter()
+                    .any(|r| r.start == charge.head.start && r.end == charge.head.end)
+            {
+                if returned.len() == returned.capacity() {
+                    returned.pop_front();
+                }
+                returned.push_back(ReturnedRange {
+                    start: charge.head.start,
+                    end: charge.head.end,
+                    length: charge.head.length,
+                    messages: charge.head.messages,
+                });
+            }
             frontier.decided(&charge, aborting.is_some(), false);
         }
     }
