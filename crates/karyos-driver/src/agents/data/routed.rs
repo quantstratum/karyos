@@ -1609,7 +1609,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             }
             for (lane, queue) in slot.queues.iter().enumerate() {
                 // A guarded lane reopens through its gate, which refunds what
-                // only this route held.
+                // only this route held and never exposed.
                 match self.guard.as_deref_mut() {
                     Some(guard) => guard.reopen_route(
                         &mut routed.sender,

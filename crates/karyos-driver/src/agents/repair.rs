@@ -637,8 +637,9 @@ impl RepairPath {
     }
 
     /// [`RepairPath::serve_routes`] of a publication whose first sends pass
-    /// `guard`. A datagram that may never have left passes it too, at its
-    /// exposure on each route, and pays its rate once (karyos#1635). One that
+    /// `guard`. A datagram that has not provably left passes it too, at its
+    /// exposure on each route, and pays its rate once (karyos#1635), unless it
+    /// was paid for before (karyos#1664). One that
     /// the rate cannot pay for waits with its cursor, and so do the lane's
     /// other jobs in the same unsent range, and the first sends of every
     /// lane, until it leaves or ends; other repairs go on.
@@ -887,7 +888,9 @@ struct FirstExposure<'a> {
     lane: usize,
     /// Its bytes and the messages it starts, as a first send is charged.
     cost: (u64, u64),
-    /// A copy on an earlier route paid.
+    /// It takes tokens: it was not paid for before.
+    charge: bool,
+    /// It was paid for before, or a copy on an earlier route paid.
     paid: bool,
 }
 
@@ -1090,7 +1093,7 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
         let mut first = None;
         let index = usize::from(lane);
         if let Some(guard) = guard.as_deref_mut()
-            && let Some(range) = guard.unsent(index, from, head.next())
+            && guard.unsent(index, from, head.next()).is_some()
         {
             if !guard.can_note(index, from, head.next()) {
                 self.waiting
@@ -1103,7 +1106,11 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
                 Head::Record { .. } => 0,
             };
             let cost = (u64::try_from(len).unwrap_or(u64::MAX), messages);
-            if !guard.affords_repair(cost.0, cost.1) {
+            // What may have left was paid for (karyos#1664).
+            let unpaid = guard.unpaid(index, from, head.next());
+            if let Some(range) = unpaid
+                && !guard.affords_repair(cost.0, cost.1)
+            {
                 self.waiting.set(Some(Waiting::Rate(range)));
                 return Submit::NotSubmitted;
             }
@@ -1111,7 +1118,8 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
                 guard,
                 lane: index,
                 cost,
-                paid: false,
+                charge: unpaid.is_some(),
+                paid: unpaid.is_none(),
             });
         }
         let mut best: Option<Submit> = None;
@@ -1153,8 +1161,10 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
         let outcome = best.unwrap_or(Submit::Broken);
         if let Some(first) = first {
             if matches!(outcome, Submit::Submitted | Submit::Uncertain) {
-                first.guard.repaired(first.lane, from, head.next());
-            } else if first.paid {
+                let left = outcome == Submit::Submitted;
+                let range = (from, head.next());
+                first.guard.repaired(first.lane, range, left);
+            } else if first.charge && first.paid {
                 first.guard.refund_repair(first.cost.0, first.cost.1);
             }
         }
