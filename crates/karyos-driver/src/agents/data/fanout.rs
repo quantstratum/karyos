@@ -2394,6 +2394,18 @@ impl<T: StreamTerms> Outbound<T> {
             .unwrap_or_default()
     }
 
+    /// What each destination's window has left on lane 0: from what was sent
+    /// to it up to its edge (tests).
+    #[cfg(test)]
+    pub(crate) fn destination_windows(&self) -> Vec<u64> {
+        let targets = self.fanout.as_deref().map(|fanout| &fanout.targets);
+        targets
+            .into_iter()
+            .flatten()
+            .map(|target| target.edges[0].saturating_sub(target.lanes[0].high))
+            .collect()
+    }
+
     /// Each destination's counters (tests).
     #[cfg(test)]
     pub(crate) fn destination_counters(&self) -> Vec<(SocketAddr, TargetCounters)> {

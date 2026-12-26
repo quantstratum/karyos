@@ -2571,6 +2571,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.endpoints.occupy_on_reset();
     }
 
+    /// Tests: every later move of a publisher takes it to `port`
+    /// ([`crate::agents::endpoints::Endpoints::move_to`]).
+    #[cfg(test)]
+    pub(crate) fn move_ports_to(&mut self, port: u16) {
+        self.endpoints.move_to(port);
+    }
+
     /// Endpoint resets that moved a publisher to a new port
     /// (`endpoint ports moved`).
     pub(crate) fn ports_moved(&self) -> u64 {
