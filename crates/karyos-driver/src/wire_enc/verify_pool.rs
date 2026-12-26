@@ -549,6 +549,8 @@ impl<C: Copy + Send + 'static> VerifyPool<C> {
     /// waits the role runs queued jobs itself, so it never waits on a
     /// verifier that is not running. `None` when nothing is in flight.
     pub(crate) fn take_waiting(&mut self, plain: &mut [u8; MAX_PLAINTEXT]) -> Option<Done<C>> {
+        #[cfg(test)]
+        let mut wait = super::waited::JobWait::default();
         loop {
             if self.len == 0 {
                 return None;
@@ -556,8 +558,15 @@ impl<C: Copy + Send + 'static> VerifyPool<C> {
             if let Some(done) = self.take(plain) {
                 return Some(done);
             }
-            if !self.shared.run_one() {
+            #[cfg(test)]
+            wait.look();
+            let ran = self.shared.run_one();
+            if !ran {
                 core::hint::spin_loop();
+            }
+            #[cfg(test)]
+            if ran {
+                wait.ran();
             }
         }
     }

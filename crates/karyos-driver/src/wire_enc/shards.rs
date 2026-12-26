@@ -1745,6 +1745,8 @@ impl<B: Copy + Send + Sync + 'static> ShardSet<B> {
         limit: u64,
         plain: &mut [u8; MAX_PLAINTEXT],
     ) -> Option<Done<ShardJob<B>>> {
+        #[cfg(test)]
+        let mut wait = super::waited::JobWait::default();
         loop {
             // The marks first: a number below `limit` published after this
             // read is seen in its lane next.
@@ -1758,6 +1760,8 @@ impl<B: Copy + Send + Sync + 'static> ShardSet<B> {
                 // A number given out is published by its shard straight
                 // after.
                 _ if unpublished => {
+                    #[cfg(test)]
+                    wait.look();
                     core::hint::spin_loop();
                     continue;
                 }
@@ -1766,12 +1770,18 @@ impl<B: Copy + Send + Sync + 'static> ShardSet<B> {
             if let Some(done) = self.take(lane, plain) {
                 return Some(done);
             }
+            #[cfg(test)]
+            wait.look();
             let ran = self.shared.lanes.get(lane).is_some_and(|held| {
                 held.cell(held.consumed.0.load(Ordering::Acquire))
                     .is_some_and(|cell| run(cell, &self.shared.clock.0))
             });
             if !ran {
                 core::hint::spin_loop();
+            }
+            #[cfg(test)]
+            if ran {
+                wait.ran();
             }
         }
     }
