@@ -1242,16 +1242,17 @@ fn a_registered_receiver_re_registers_after_a_port_move() {
     // 1. 16 messages before the simulated port-move gap.
     super::exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..16);
     // 2. Pause A for > image_liveness_timeout (500 ms) while pumping B, so B's
-    //    image of A loses liveness -- the same silence a registrant faces when
+    //    image of A loses liveness: the same silence a registrant faces when
     //    the publisher moves to a new port and the registrant is not in the
     //    listed-destination table.
-    let gap_end = std::time::Instant::now() + std::time::Duration::from_millis(600);
+    let gap_started = std::time::Instant::now();
+    let gap_end = gap_started + std::time::Duration::from_millis(600);
     while std::time::Instant::now() < gap_end {
         let _ = b.do_work().unwrap();
         std::thread::sleep(std::time::Duration::from_micros(100));
     }
-    // 3. Resume both pumps.  B re-registers at the control address and A
-    //    acknowledges with a new ANNOUNCE.
+    // 3. Resume both pumps. B re-registers at the control address, A
+    //    acknowledges with a new ANNOUNCE, and data arrives again.
     pump(&mut [&mut a, &mut b], |drivers| {
         registrations(drivers[0]).registered >= 2
     });
@@ -1260,7 +1261,32 @@ fn a_registered_receiver_re_registers_after_a_port_move() {
         counters.registered >= 2,
         "re-registration did not happen: {counters:?}"
     );
-    let _ = (publication, lane, reader, image);
+    drop(reader);
+    let new_image = image_of(&mut a, &mut b, 10);
+    let mut new_reader = b.subscribe_aggregate(&new_image, Role::Required).unwrap();
+    let mut next_msg = 16u32;
+    let mut got = 0u32;
+    let read_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while got < 16 && std::time::Instant::now() < read_deadline {
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+        if next_msg < 32 {
+            if matches!(
+                lane.offer(&next_msg.to_le_bytes()).unwrap(),
+                karyos_client::OfferOutcome::Accepted { .. }
+            ) {
+                next_msg += 1;
+            }
+        }
+        let _ = new_reader.poll(|_, _, _| got += 1, super::BUDGET);
+    }
+    assert_eq!(got, 16, "did not receive 16 messages after re-registration");
+    let elapsed = gap_started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(500),
+        "expected receiver to wait for liveness timeout, recovered in {elapsed:?}"
+    );
+    let _ = (publication, lane, new_reader, new_image);
 }
 
 /// The rejoin test's network clock (karyos#1067): the host's monotonic

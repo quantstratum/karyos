@@ -7,5 +7,5 @@
   default) and re-registers at the control address, which does not move,
   receiving a fresh ANNOUNCE with the new data address and binding it.
   The gap is at most `image_liveness_timeout`. A new test covers this path
-  (`a_registered_receiver_re_registers_and_receives_after_a_port_move`).
+  (`a_registered_receiver_re_registers_after_a_port_move`).
   `add_dynamic_network_subscription` documents the behaviour (karyos#1598).
