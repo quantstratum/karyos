@@ -105,6 +105,15 @@ struct Busy {
     other: Option<(ScriptedSocket, usize)>,
 }
 
+/// Datagrams without room still wait in its halves at the end. A half that is
+/// dropped with them counts for the whole process (`tx_discarded_on_drop`),
+/// where a test in another thread would take them for its own.
+impl Drop for Busy {
+    fn drop(&mut self) {
+        std::mem::forget(std::mem::take(&mut self.rig.halves));
+    }
+}
+
 impl Busy {
     fn new(publications: i32) -> Self {
         let aliases: Vec<_> = (0..publications)
@@ -616,7 +625,7 @@ fn many_removals_leave_room_for_the_others() {
 fn a_removal_without_its_half_ends_at_the_bound() {
     let mut busy = Busy::new(2);
     busy.remove(1, LINGER, INTERVAL);
-    busy.rig.halves.clear();
+    std::mem::forget(std::mem::take(&mut busy.rig.halves));
     for _ in 0..=101 {
         busy.now += 1_000;
         busy.rig.cycle(busy.now);
