@@ -224,8 +224,8 @@ struct TargetLane {
     catch_up: Option<(u64, u64)>,
     /// The catch-up job now serving part of that range, if any.
     catch_up_job: Option<crate::repair::jobs::JobRef>,
-    /// The end of the last catch-up queued: its jobs read up to it, above
-    /// `high`, which only submitted and dropped heads raise.
+    /// The end of the last catch-up queued: its jobs read up to it, also above
+    /// `high`, which follows them only as they are submitted.
     catch_up_to: u64,
     /// A head left out of staging order.
     mismatched: bool,
