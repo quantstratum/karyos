@@ -279,6 +279,15 @@ struct Device {
     /// No memory comes back.
     held: bool,
     link_down: bool,
+    /// The local addresses whose link alone is down.
+    cut: Vec<IpAddr>,
+    /// Datagrams that the TX halves commit before the link goes down.
+    commits: Option<u32>,
+    /// Keeps what the TX halves carry, for [`Handle::carried`].
+    records: bool,
+    carried: Vec<Carried>,
+    /// Queues that the TX halves opened.
+    queues: u64,
     /// The next poll of the completions of a TX half has work to do.
     work: bool,
     open_fails: bool,
@@ -353,6 +362,17 @@ impl fmt::Debug for Device {
     }
 }
 
+/// A datagram that a TX half sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carried {
+    /// The address it left from.
+    pub from: SocketAddr,
+    /// Where it went.
+    pub to: SocketAddr,
+    /// All of it.
+    pub bytes: Vec<u8>,
+}
+
 /// Causes the faults of one end, from any thread.
 #[derive(Debug, Clone)]
 pub struct Handle(Arc<Mutex<Device>>);
@@ -398,6 +418,43 @@ impl Handle {
         Ok(())
     }
 
+    /// Takes the link of the endpoints at `address` down, or puts it back. The
+    /// others keep theirs.
+    pub fn cut(&self, address: IpAddr, down: bool) {
+        let mut device = lock(&self.0);
+        device.cut.retain(|cut| *cut != address);
+        if down {
+            device.cut.push(address);
+        }
+    }
+
+    /// Takes the link down once the TX halves have committed `count` more
+    /// datagrams, before they flush the last of them.
+    pub fn down_after(&self, count: u32) {
+        lock(&self.0).commits = Some(count);
+    }
+
+    /// Whether the link is down.
+    #[must_use]
+    pub fn is_down(&self) -> bool {
+        lock(&self.0).link_down
+    }
+
+    /// What the TX halves sent since the last call. The first one begins the
+    /// record.
+    #[must_use]
+    pub fn carried(&self) -> Vec<Carried> {
+        let mut device = lock(&self.0);
+        device.records = true;
+        std::mem::take(&mut device.carried)
+    }
+
+    /// How many queues the TX halves have opened.
+    #[must_use]
+    pub fn queues(&self) -> u64 {
+        lock(&self.0).queues
+    }
+
     /// Runs `trap` once on the thread of `agent`, at the next call of one of
     /// its halves. One that panics makes the agent fail.
     pub fn trap(&self, agent: AgentKind, trap: impl FnOnce() + Send + 'static) {
@@ -424,8 +481,9 @@ impl Handle {
         lock(&self.0).defect == Some(defect)
     }
 
-    fn link_down(&self) -> bool {
-        lock(&self.0).link_down
+    fn link_down(&self, local: SocketAddr) -> bool {
+        let device = lock(&self.0);
+        device.link_down || device.cut.contains(&local.ip())
     }
 
     fn spring(&self, agent: AgentKind) {
@@ -466,6 +524,16 @@ impl Cable {
             bound: u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX),
         };
         (end(), end())
+    }
+
+    /// One more end of the same cable, with a device of its own.
+    #[must_use]
+    pub fn another(&self) -> Self {
+        Self {
+            wire: Arc::clone(&self.wire),
+            device: Handle(Arc::default()),
+            bound: self.bound,
+        }
     }
 
     /// An end with `defect`.
@@ -848,6 +916,11 @@ impl Backend for Cable {
             }
         }
         self.give_back(endpoint, report, End::Retirement)
+    }
+
+    /// An endpoint gets only what goes to its own address.
+    fn isolates_paths(&self) -> bool {
+        true
     }
 
     fn poll(&mut self, now: u64) -> bool {
@@ -1244,6 +1317,13 @@ impl TxFrame for Frame<'_> {
             bytes,
         });
         self.committed = true;
+        let mut device = lock(&self.tx.common.place.device.0);
+        if let Some(left) = device.commits {
+            let left = left.saturating_sub(1);
+            device.link_down |= left == 0;
+            device.commits = (left > 0).then_some(left);
+        }
+        drop(device);
         Ok(ticket)
     }
 }
@@ -1252,7 +1332,12 @@ impl TxBackend for Tx {
     type Frame<'a> = Frame<'a>;
 
     fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Frame<'_>, ClaimError> {
-        if self.common.place.device.link_down() {
+        if self
+            .common
+            .place
+            .device
+            .link_down(self.common.place.inbox.local)
+        {
             return Err(ClaimError::NotActive);
         }
         let open = self.queue(queue).map_err(|_| ClaimError::UnknownQueue)?;
@@ -1331,7 +1416,7 @@ impl TxBackend for Tx {
         }
         let offered = tokens.len();
         let asks = device.has(Defect::AsksWithoutLink) && offered > 0;
-        if device.link_down() && !asks {
+        if device.link_down(source) && !asks {
             let reason = ReturnReason::LinkDown;
             for item in queue.pending.drain(..offered) {
                 let entry = item.entry(TxItemOutcome::Returned { reason });
@@ -1456,6 +1541,15 @@ impl TxBackend for Tx {
             }
         }
         for bytes in leaving {
+            let mut recorder = lock(&device.0);
+            if recorder.records {
+                recorder.carried.push(Carried {
+                    from: source,
+                    to: queue.destination,
+                    bytes: bytes.clone(),
+                });
+            }
+            drop(recorder);
             self.wire.carry(source, queue.destination, bytes);
         }
         let cause = PendingCause::GateDenied;
@@ -1580,6 +1674,10 @@ impl TxHalf for Tx {
             return Err(QueueError::OverCommitted { requested, free });
         }
         let generation = self.generation().ok_or(QueueError::IdentityExhausted)?;
+        {
+            let mut device = lock(&self.common.place.device.0);
+            device.queues = device.queues.saturating_add(1);
+        }
         let id = TxQueueId::new(self.common.place.snapshot.epoch, 0, generation);
         self.queues.push(Queue {
             id,

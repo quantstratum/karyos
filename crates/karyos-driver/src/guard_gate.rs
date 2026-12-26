@@ -45,9 +45,13 @@
 //!   exposed again while pending is not charged twice; a head that left
 //!   without exposure, or that an abort or a reopen drops, gets its tokens
 //!   back. Only first sends are charged, and the repairs that may be one:
-//!   the gate keeps per lane a range that holds what left no copy, until the
-//!   receivers consumed it, and a repair that touches it is checked and
-//!   charged as a first send, each time (karyos#1635).
+//!   the gate keeps per lane up to 64 ranges of what was read and left no
+//!   copy, until the receivers consumed it. A repair that touches one is
+//!   checked and charged as a first send; once it left, the next repair
+//!   there is free. While such a repair waits for the rate, the first sends
+//!   of every lane wait behind it, until the next round of repairs
+//!   (karyos#1635). At the bound, neighbouring ranges are joined, so a
+//!   repair of what was sent between them may be charged too.
 //! - **Control reserve.** With a reserve ([`GuardGate::set_control_reserve`],
 //!   R-CORE-21), the gate keeps a second bucket, of the reserve's message
 //!   rate and burst and, at the largest datagram, its byte rate and burst.
@@ -1979,8 +1983,9 @@ impl LaneGate for GuardGate {
                     Fate::MaybeSent,
                 )
             }
-            // It left without exposure: not a send.
-            Left::Returned => settle(
+            // It left without exposure: not a send. A repair may expose it
+            // first, through this gate ([`GuardGate::check_repair`]).
+            Left::Returned | Left::Dropped => settle(
                 &mut self.limiter,
                 charges,
                 entry.head.end,
@@ -1988,7 +1993,7 @@ impl LaneGate for GuardGate {
                 Fate::Unsent,
             ),
         };
-        if how != Left::Returned {
+        if matches!(how, Left::Submitted | Left::Unknown) {
             let GateHead { start, end, .. } = entry.head;
             frontier.unsent.take(start, end);
         }
