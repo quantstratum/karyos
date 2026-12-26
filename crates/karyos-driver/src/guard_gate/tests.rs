@@ -1116,6 +1116,36 @@ fn a_rateless_gates_positions_are_never_refunded_after_adoption() {
     assert_eq!(f.gate.counts().faults, 0);
 }
 
+#[test]
+fn returned_range_is_recorded_and_charged_on_repair_for_one_and_two_routes() {
+    // One path: returned datagram is recorded and requires budget on repair.
+    let mut f1 = Fixture::new(1, Some(rate(1, 1)));
+    f1.gate.set_now(0);
+    let (tok1, end1, staged1) = f1.stage(0);
+    let (tok2, _, staged2) = f1.stage(0);
+    assert_eq!(check(&mut f1.gate, 0, &[tok1]), permit(1));
+    f1.gate.left(0, staged1, Left::Returned);
+    assert_eq!(f1.gate.message_tokens(), Some(1), "refunded on return");
+    assert!(f1.gate.repair_returned(0, 0, end1).is_some());
+
+    // Exhaust the 1-token burst with the second datagram.
+    assert_eq!(check(&mut f1.gate, 0, &[tok2]), permit(1));
+    f1.gate.left(0, staged2, Left::Submitted);
+    assert_eq!(f1.gate.message_tokens(), Some(0));
+
+    // Repair of the returned datagram is held while bucket is empty.
+    let (length, messages) = f1.gate.repair_returned(0, 0, end1).unwrap();
+    assert!(!f1.gate.try_charge_repair(length, messages));
+    assert_eq!(f1.gate.counts().rate_held, 1);
+
+    // Refill after 1s: repair is charged and clears returned range.
+    f1.gate.set_now(1_000_000_000);
+    f1.gate.between_gates();
+    assert!(f1.gate.try_charge_repair(length, messages));
+    f1.gate.settle_repair(0, 0, end1, length, messages, true);
+    assert!(f1.gate.repair_returned(0, 0, end1).is_none());
+}
+
 /// Z2 and A1 of the #841 review: a published policy the gate refuses (a
 /// byte burst below its largest datagram, which the driver never
 /// publishes) is counted, and the gate fails closed: it limits with the

@@ -79,7 +79,7 @@ pub enum Head {
 }
 
 impl Head {
-    const fn next(self) -> u64 {
+    pub(crate) const fn next(self) -> u64 {
         match self {
             Self::Data { next, .. } | Self::Record { next } => next,
         }

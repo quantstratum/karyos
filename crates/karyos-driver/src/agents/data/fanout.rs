@@ -2571,7 +2571,7 @@ impl<T: StreamTerms> Outbound<T> {
                 (&sent_high, &closed),
                 budget,
                 now,
-                target.auth.sealer(),
+                (target.auth.sealer(), self.guard.as_deref_mut()),
             );
             let after = repair.counts().submitted;
             // What the catch-up submitted is the destination's: its

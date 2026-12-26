@@ -584,3 +584,22 @@ fn a_later_routes_submission_above_a_hole_is_covered_by_sent_hi() {
         )
     );
 }
+
+#[test]
+fn routed_returned_range_tracks_whether_any_route_submitted() {
+    let mut f = Fixture::new(Some(rate(2)));
+    f.gate.set_now(0);
+
+    // Position 1: route 0 submits, route 1 is cancelled/returned -> sent on route 0,
+    // so repair_returned is None (repairs stay free of rate budget).
+    let pos1 = f.stage(&[0, 1]);
+    f.routes[0].accept(1);
+    let _ = f.serve();
+    f.cancel();
+    assert!(f.gate.repair_returned(0, 0, pos1).is_none());
+
+    // Position 2: BOTH routes return unsent -> repair_returned is Some.
+    let pos2 = f.stage(&[0, 1]);
+    f.cancel();
+    assert!(f.gate.repair_returned(0, pos1, pos2).is_some());
+}
