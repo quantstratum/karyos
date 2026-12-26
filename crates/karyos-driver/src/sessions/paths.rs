@@ -35,7 +35,7 @@
 //! does one that is still bound but silent for `path_evict_silent`: its
 //! publisher may have left it and come back (karyos#1639). Until that
 //! challenge is answered nothing about the binding changes
-//! ([`PathBindings::renew`]).
+//! (`PathBindings::renew`).
 //!
 //! The table is preallocated, `max_images` rows of `max_paths` bindings;
 //! the data calls do not allocate. Every deadline is an elapsed time from

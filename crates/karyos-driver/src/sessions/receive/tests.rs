@@ -1943,6 +1943,28 @@ fn only_the_answer_to_a_fresh_challenge_renews_a_silent_path() {
     assert_eq!(healthy, bound);
 }
 
+/// karyos#1639: PATH_HBs alone keep an idle path from being challenged, for
+/// much longer than `path_evict_silent` and with one of them lost at times.
+#[test]
+fn an_idle_path_with_path_heartbeats_is_not_challenged() {
+    let mut sessions = table(SessionConfig::default());
+    let mut nonces = Counter::default();
+    let image = install_on_key_one(&mut sessions, &mut nonces);
+    for tick in 1..=50 {
+        let at = tick * 100 * MS;
+        // Asked just before the evidence, when the path has been quiet longest.
+        assert_eq!(
+            sessions.announce(key(1), &announce(1), at, &mut nonces),
+            AnnounceOutcome::Dropped(Ignored::BoundSameIdentity),
+            "tick {tick}"
+        );
+        if tick % 7 != 0 {
+            assert_eq!(sessions.paths_mut().path_hb(key(1), at), Some((image, 0)));
+        }
+    }
+    assert_eq!(sessions.counters().challenges, 1, "the first one only");
+}
+
 /// karyos#1639: SETUPs without a right answer keep no silent path alive: it
 /// ends at `path_liveness_timeout` as before. Another identity, other term
 /// parameters or lanes get no challenge at all.
@@ -1954,7 +1976,11 @@ fn a_silent_path_ends_without_a_right_answer() {
     lanes.lane_count += 1;
     let mut geometry = announce(1);
     geometry.term.term_length *= 2;
+    // The publisher's driver after a restart: only its driver id differs.
+    let mut restarted = announce(1);
+    restarted.identity.driver_id[1] ^= 1;
     for (other, reason) in [
+        (restarted, Ignored::BoundOtherIdentity),
         (announce(2), Ignored::BoundOtherIdentity),
         (lanes, Ignored::BoundSameIdentity),
         (geometry, Ignored::BoundSameIdentity),

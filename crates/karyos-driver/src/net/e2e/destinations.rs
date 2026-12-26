@@ -18,6 +18,7 @@ use karyos_protocol::channel::{
 };
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::{Role, SealReason};
+use karyos_sys::sizing::DEFAULT_MTU;
 
 use super::{ANY_PORT, BUDGET, LOOPBACK, aggregate, bound, channel, driver, driver_with, pump};
 use crate::agents::ThreadingMode;
@@ -2318,12 +2319,16 @@ fn a_publisher_moving_four_times_in_three_seconds_does_not_stall_receiver() {
 /// karyos#1639: a publisher that moves back to an earlier port, whose path its
 /// receivers still hold, goes on once they have challenged that silent path
 /// again, long before `path_liveness_timeout` ends it; the destination that
-/// bounds the stream holds the other one no longer than that. A hole from
-/// before the return is asked for over the old path too, and nothing that
-/// the publisher sends meanwhile keeps that path from being silent.
+/// bounds the stream holds the other one no longer than that, although its
+/// window is full at the return. A hole from before the return is asked for
+/// over the old path too, and nothing that the publisher sends meanwhile
+/// keeps that path from being silent.
 #[test]
 fn a_publisher_back_at_an_earlier_port_goes_on_before_its_old_path_ends() {
     use std::time::{Duration, Instant};
+
+    /// Runs all drivers once; returns what was sent and seen so far.
+    type Turn<'a> = dyn FnMut(&mut EmbeddedDriver, &mut [EmbeddedDriver]) -> (u32, [u32; 2]) + 'a;
 
     let mut a = driver(ThreadingMode::Shared);
     let (mut receivers, addresses) = receivers_on(2, true);
@@ -2372,9 +2377,7 @@ fn a_publisher_back_at_an_earlier_port_goes_on_before_its_old_path_ends() {
     };
     // Turns until both receivers have what was sent before them and more.
     let goes_on =
-        |turn: &mut dyn FnMut(&mut EmbeddedDriver, &mut [EmbeddedDriver]) -> (u32, [u32; 2]),
-         a: &mut EmbeddedDriver,
-         receivers: &mut [EmbeddedDriver]| {
+        |turn: &mut Turn<'_>, a: &mut EmbeddedDriver, receivers: &mut [EmbeddedDriver]| {
             let until = turn(a, receivers).0 + 16;
             let began = Instant::now();
             while turn(a, receivers).1.iter().any(|seen| *seen < until) {
@@ -2397,9 +2400,18 @@ fn a_publisher_back_at_an_earlier_port_goes_on_before_its_old_path_ends() {
     // back to the first port.
     a.net.as_mut().unwrap().sender_ignores_naks(true);
     super::shared(&mut receivers[0]).receiver.drop_data(&[0]);
-    for _ in 0..64 {
-        let _ = turn(&mut a, &mut receivers);
+    // The hole holds the reader of the required one, until its window is full.
+    let filling = Instant::now();
+    let (mut last, mut same) = (0, 0);
+    while same < 100 {
+        let now = turn(&mut a, &mut receivers).0;
+        same = if now == last { same + 1 } else { 0 };
+        last = now;
+        assert!(filling.elapsed() < Duration::from_secs(60), "never full");
     }
+    let left = super::shared(&mut a).sender.destination_windows(0)[0];
+    // Full for the sender: no room for a datagram of the largest size.
+    assert!(left < u64::from(DEFAULT_MTU), "{left} left in its window");
     drop(a.net.as_mut().unwrap().take_occupied());
     a.net.as_mut().unwrap().move_ports_to(first.port());
     super::force_reset(&a, &publication);

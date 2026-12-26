@@ -2372,6 +2372,16 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
         self.role.reset_bindings()
     }
 
+    /// What the windows of its `index`-th publication's destinations have
+    /// left on lane 0 (tests).
+    #[cfg(test)]
+    pub(crate) fn destination_windows(&self, index: usize) -> Vec<u64> {
+        self.role
+            .outbound(index)
+            .map(data::Outbound::destination_windows)
+            .unwrap_or_default()
+    }
+
     /// The per-destination counters of its `index`-th publication (tests).
     #[cfg(test)]
     pub(crate) fn destination_counters(
