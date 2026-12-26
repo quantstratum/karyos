@@ -2312,7 +2312,7 @@ impl<C: Connection> Client<C> {
     /// karyos#637): `Open`; `NotJoined` while a configured required
     /// receiver has not joined; `LostRequired` once one is lost;
     /// `EndpointFailed` when every path's endpoint failed for good
-    /// (karyos#1571) — remove and add the publication again to recover.
+    /// (karyos#1571): remove and add the publication again to recover.
     /// `None` until the driver reports it, for a publication that is not a
     /// network one, and after this client lapped the driver's broadcast
     /// until the state is sent again. It is the last state observed, not a
