@@ -3457,6 +3457,41 @@ fn a_close_does_not_wait_for_an_endpoint_that_failed() {
     }
 }
 
+/// karyos#1663: a guard closes while a path is away. What that path was handed
+/// and has no result for may have been sent, so its outcome is not `Aborted`:
+/// the lane ends with it as unknown. What was never exposed never leaves. With
+/// another path it was given up before the close, so it is unknown too.
+#[test]
+fn a_close_keeps_what_an_away_path_may_have_sent_unknown() {
+    use karyos_sys::frame::Lane;
+    use karyos_sys::submission_frontier::{Final, SubmissionFrontier};
+
+    for exposed in [false, true] {
+        for other in [true, false] {
+            let (mut outbound, _log, mut halves, away, _seen, word) = away_rig(exposed, None);
+            let outcomes = Arc::new(SubmissionFrontier::new());
+            let guard = outbound.guard_gate_mut().unwrap();
+            guard.set_frontier(Arc::clone(&outcomes));
+            let a = (!other).then(|| halves.pop().unwrap());
+            let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
+            for now in 3..6 {
+                let _ = outbound
+                    .serve_routes(&mut halves, BUDGET, None, now)
+                    .unwrap();
+            }
+            let case = format!("exposed {exposed}, other {other}");
+            let (state, at) = outcomes.read(Lane::ZERO);
+            assert!(matches!(state, Final::Finished { .. }), "{case}");
+            // Only a message that ends above `sent_hi` is `Aborted`.
+            let unknown = exposed || other;
+            assert_eq!(at.sent_hi >= 2 * FRAME, unknown, "{case}: {at:?}");
+            assert_eq!(at.unknown_hi >= 2 * FRAME, unknown, "{case}: {at:?}");
+            halves.extend(a);
+            halves.push(away);
+        }
+    }
+}
+
 /// [`away_rig`], where B's send of the second datagram proved nothing.
 #[allow(clippy::type_complexity, reason = "a test's parts")]
 fn unknown_rig() -> (
