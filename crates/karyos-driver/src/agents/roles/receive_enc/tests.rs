@@ -258,6 +258,68 @@ fn a_verified_announce_passes_and_a_solicit_is_never_bare() {
     assert!(intake.enc_rsp_seal(EndpointId(1), &other).is_none());
 }
 
+/// karyos#1639: a verified ANNOUNCE from a bound path that has been silent for
+/// longer than `path_evict_silent` asks for no challenge on an encrypted
+/// channel, unlike on the trusted profile: the ANSWER for an installed image
+/// resynchronises its keys and renews no path.
+#[test]
+fn a_verified_announce_on_a_silent_path_asks_for_no_challenge() {
+    use crate::sessions::receive::{AnnounceOutcome, AnswerOutcome, BindingKey, ReadyOutcome};
+    use karyos_protocol::network::{Lanes, SetupAnswer};
+
+    struct One;
+    impl crate::sessions::NonceSource for One {
+        fn nonce(&mut self) -> Option<[u64; 2]> {
+            Some([1, 1])
+        }
+    }
+
+    let mut rig = rig();
+    let key = BindingKey {
+        endpoint: EndpointId(1),
+        source: rig.source,
+        alias: ALIAS,
+    };
+    let Control::SetupAnnounce(setup) = announce() else {
+        panic!("an ANNOUNCE");
+    };
+    let AnnounceOutcome::Challenge(challenge) =
+        rig.role.sessions.announce(key, &setup, 0, &mut One)
+    else {
+        panic!("expected a challenge");
+    };
+    let answer = SetupAnswer {
+        alias: ALIAS,
+        identity: IDENTITY,
+        term: setup.term,
+        challenge: challenge.challenge,
+        joins: Lanes::new(&[0]).unwrap(),
+    };
+    let AnswerOutcome::CreateImage { slot, .. } =
+        rig.role.sessions.answer(key, &answer, 1, || true)
+    else {
+        panic!("expected an image");
+    };
+    assert!(matches!(
+        rig.role.sessions.image_ready(slot, 2),
+        ReadyOutcome::Installed(_)
+    ));
+    let before = rig.role.sessions.counters();
+    let bytes = sealed(&mut setup_sealer(0x11), &announce());
+    rig.role.inject_datagram(
+        &rig.sessions,
+        key.endpoint,
+        key.source,
+        &bytes,
+        1_500_000_000,
+    );
+    assert_eq!(rig.rejections().total(), 0, "verified");
+    let after = rig.role.sessions.counters();
+    assert_eq!(after.dropped, before.dropped + 1);
+    assert_eq!(after.challenges, before.challenges);
+    assert!(rig.role.posted_challenges().is_empty());
+}
+
 /// The envelopes of a local encrypted publication go to the sender
 /// undecoded; a bare control for it is refused, never parsed.
 #[test]

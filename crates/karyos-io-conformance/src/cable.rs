@@ -61,6 +61,8 @@ pub enum Defect {
     LostInReport,
     /// The items of one flush leave in the reverse order.
     LastFirst,
+    /// A reset and a retirement return the items by their slots.
+    BySlot,
     /// A permit above the offer sends all that was offered.
     BrokenGate,
     /// A denied flush sends the items all the same, and reports them as
@@ -138,6 +140,9 @@ pub enum Defect {
     AbandonStops,
     /// A reopen that finds its address in use takes an epoch all the same.
     ReopenTakesEpoch,
+    /// A reopen that finds its address in use says that the endpoint cannot have
+    /// it.
+    HidesInUse,
     /// An endpoint sends nothing after its own reset while another one is open.
     MuteAfterReset,
     /// An open without a free queue gives another error.
@@ -289,6 +294,8 @@ struct Device {
     past: Vec<InstanceId>,
     /// The endpoint of each half that was opened.
     seated: Vec<InstanceId>,
+    /// The calls of [`TxBackend::poll_completions`] of each endpoint.
+    completions: Vec<(InstanceId, u64)>,
     /// The only endpoint that still sends, for [`Defect::StopsOthers`].
     alone: Option<InstanceId>,
     failing: Option<AgentKind>,
@@ -317,6 +324,14 @@ impl Device {
     /// A call of the endpoint `instance` gives back what waited for one.
     fn called(&mut self, instance: InstanceId) {
         self.waiting.retain(|(of, _)| *of == instance);
+    }
+
+    /// The TX half of the endpoint `instance` was asked for its completions.
+    fn asked(&mut self, instance: InstanceId) {
+        match self.completions.iter_mut().find(|(of, _)| *of == instance) {
+            Some((_, calls)) => *calls = calls.saturating_add(1),
+            None => self.completions.push((instance, 1)),
+        }
     }
 }
 
@@ -389,6 +404,16 @@ impl Handle {
         !lock(&self.0).work
     }
 
+    /// How often each TX half was asked for its completions
+    /// ([`TxBackend::poll_completions`]), in the order of the first call. A half
+    /// that was never asked is not there, and one that is gone keeps its count.
+    /// Unstable until R-CORE-26.
+    #[must_use]
+    pub fn completion_polls(&self) -> Vec<u64> {
+        let device = lock(&self.0);
+        device.completions.iter().map(|(_, calls)| *calls).collect()
+    }
+
     fn has(&self, defect: Defect) -> bool {
         lock(&self.0).defect == Some(defect)
     }
@@ -457,6 +482,8 @@ impl Cable {
     ///   [`TxBackend::poll_completions`], and the others there once some endpoint
     ///   has sent.
     /// - A poll gives each datagram that its budget has room for.
+    /// - A reopen takes the address of the endpoint or port 0. Any other address is
+    ///   refused as [`OpenError::InvalidConfig`], whether it is in use or not.
     #[must_use]
     pub fn like_a_port(self) -> Self {
         lock(&self.device.0).port = true;
@@ -764,7 +791,19 @@ impl Backend for Cable {
         }
         // The old halves are gone, so only the endpoint uses its address.
         if request.local != endpoint.inbox.local {
+            if lock(&self.device.0).port && request.local.port() != 0 {
+                return Err(OpenError::InvalidConfig {
+                    field: "local",
+                    value: u64::from(request.local.port()),
+                });
+            }
             let bound = self.wire.bind(request.local, false);
+            if bound.is_err() && self.has(Defect::HidesInUse) {
+                return Err(OpenError::InvalidConfig {
+                    field: "local",
+                    value: u64::from(request.local.port()),
+                });
+            }
             if bound.is_err() && self.has(Defect::ReopenTakesEpoch) {
                 endpoint.epoch = endpoint.epoch.next()?;
             }
@@ -990,17 +1029,21 @@ impl Seat for TxSeat {
             ..entry
         });
         let told = !half.common.place.device.has(Defect::ForgetsUnsent);
+        let mut unsent: Vec<_> = half
+            .queues
+            .iter()
+            .filter(|_| told)
+            .flat_map(|queue| &queue.pending)
+            .map(|item| item.entry(TxItemOutcome::Returned { reason }))
+            .chain(unproven)
+            .collect();
+        if half.common.place.device.has(Defect::BySlot) {
+            unsent.sort_by_key(|entry| entry.ticket.id().slot());
+        }
         Left {
             of: half.common.of(),
             leaks,
-            unsent: half
-                .queues
-                .iter()
-                .filter(|_| told)
-                .flat_map(|queue| &queue.pending)
-                .map(|item| item.entry(TxItemOutcome::Returned { reason }))
-                .chain(unproven)
-                .collect(),
+            unsent: unsent.into(),
         }
     }
 }
@@ -1428,12 +1471,17 @@ impl TxBackend for Tx {
 
     fn poll_completions<H: CompletionHandler>(
         &mut self,
-        _budget: Budget,
+        budget: Budget,
         _handler: &mut H,
     ) -> CompletionOutcome {
         let mut device = lock(&self.common.place.device.0);
+        device.asked(self.common.place.snapshot.instance);
         let mut outcome = CompletionOutcome::default();
-        self.free.append(&mut self.used);
+        // Each slot that comes back is a datagram of which the driver hears.
+        let back = usize::try_from(budget.datagrams()).unwrap_or(usize::MAX);
+        let back = back.min(self.used.len());
+        outcome.spent.datagrams = u32::try_from(back).unwrap_or(u32::MAX);
+        self.free.extend(self.used.drain(..back));
         if !device.unproven {
             self.free.append(&mut self.missing);
         } else if self.free.is_empty() {

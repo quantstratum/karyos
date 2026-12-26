@@ -1351,6 +1351,61 @@ fn inv_r5_an_authenticated_lifecycle_refuses_every_stale_or_foreign_response() {
     assert!(refused_for(&rig, AuthReason::Full) >= 1);
 }
 
+/// karyos#1639: an authenticated image whose path has been silent for longer
+/// than `path_evict_silent` meets a replayed ANNOUNCE of its publisher. It is
+/// dropped without a challenge, unlike on the trusted profile: the DATA key
+/// derives from the nonce of the establishment, so a second challenge could
+/// only be refused by the publisher. The key stays and delivery goes on.
+#[test]
+fn a_replayed_announce_after_a_silence_leaves_an_authenticated_image_alone() {
+    use crate::wire_auth::{ENVELOPE_LEN, Proof, ProofKind};
+    use karyos_protocol::network::Control;
+
+    let (mut rig, b, channel, _previous, _current) = lifecycle_rig();
+    let slot = established(&mut rig);
+    assert!(send_one(&mut rig, 200) >= 1);
+    let state = key_state(&rig);
+    let proof = Proof::new(
+        ProofKind::Setup,
+        alias(),
+        Some(&channel),
+        [&channel],
+        channel.file_epoch,
+    )
+    .unwrap();
+    let mut bytes = vec![0u8; karyos_protocol::network::MAX_CONTROL_LENGTH + ENVELOPE_LEN];
+    let length = Control::SetupAnnounce(announce(65_536))
+        .encode(&mut bytes)
+        .unwrap();
+    let length = proof.seal(&mut bytes, length).unwrap();
+    bytes.truncate(length);
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+
+    // The publisher goes silent, and what it had sent is received.
+    rig.sender_stopped = true;
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    rig.now += 1_500 * MS;
+    let last = rig.agents.receiver.role.path_state(source, alias()).0;
+    assert!(rig.now - last.expect("still bound") >= 1_000 * MS);
+    let before = rig.agents.receiver.role.session_counters();
+    let receiver = &mut rig.agents.receiver;
+    receiver
+        .role
+        .inject_datagram(&receiver.sessions, b, source, &bytes, rig.now);
+    let after = rig.agents.receiver.role.session_counters();
+    assert_eq!(after.dropped, before.dropped + 1, "verified and ignored");
+    assert_eq!(after.challenges, before.challenges);
+
+    rig.sender_stopped = false;
+    assert!(send_one(&mut rig, 200) >= 1, "delivery goes on");
+    assert_eq!(key_state(&rig), state, "the same key and establishment");
+    assert!(rig.agents.receiver.role.has_image(slot), "the same image");
+    let paths = rig.agents.receiver.role.path_state(source, alias()).1;
+    assert_eq!(paths.renewed, 0);
+}
+
 /// The key files of the store rollover tests: the rig's epoch 1 channel
 /// and pairwise files, their epoch 2 successors, and the authority's
 /// signing file and its successor.

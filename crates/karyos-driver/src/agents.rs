@@ -2193,6 +2193,17 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
         self.role.session_counters()
     }
 
+    /// When the path from `source` for `alias` last had fresh evidence, and
+    /// the path counters (tests).
+    #[cfg(test)]
+    pub(crate) fn path_state(
+        &self,
+        source: std::net::SocketAddr,
+        alias: karyos_protocol::network::Alias,
+    ) -> (Option<u64>, crate::sessions::paths::PathCounters) {
+        self.role.path_state(source, alias)
+    }
+
     /// How often each reason made the receive sessions ignore a control
     /// (tests).
     #[cfg(test)]
@@ -2359,6 +2370,16 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
     #[cfg(test)]
     pub(crate) fn reset_bindings(&self) -> Vec<std::net::SocketAddr> {
         self.role.reset_bindings()
+    }
+
+    /// What the windows of its `index`-th publication's destinations have
+    /// left on lane 0 (tests).
+    #[cfg(test)]
+    pub(crate) fn destination_windows(&self, index: usize) -> Vec<u64> {
+        self.role
+            .outbound(index)
+            .map(data::Outbound::destination_windows)
+            .unwrap_or_default()
     }
 
     /// The per-destination counters of its `index`-th publication (tests).
