@@ -167,7 +167,7 @@ fn a_half_opens_and_closes_on_the_thread_of_its_agent() {
                 assert_eq!(observer.live_descriptors(), 0, "{case}");
             }
             let failure = break_agent(&links, end);
-            let (mut agents, halves) = match runner {
+            let (agents, halves) = match runner {
                 Some(runner) => {
                     if let End::Error(kind) | End::Panic(kind) = end {
                         wait_failed(&runner, kind);
@@ -198,7 +198,7 @@ fn a_half_opens_and_closes_on_the_thread_of_its_agent() {
                     "{case}"
                 );
             }
-            let retired = endpoints.reclaim(&links, &mut agents, halves, |_| {});
+            let retired = endpoints.reclaim(&links, agents, halves, || 0, |_| {});
             assert_eq!(retired, usize::from(end != End::Detach), "{case}");
             assert_eq!(observer.live_descriptors(), 0, "{case}");
         }
@@ -229,9 +229,9 @@ fn a_failed_agent_closes_only_its_own_half() {
         assert_eq!(steps(&record, other).len(), 1, "{other:?} holds its half");
         let mut stopped = runner.stop();
         let halves = std::mem::take(&mut stopped.halves);
-        let mut agents = stopped.into_agents().unwrap();
+        let agents = stopped.into_agents().unwrap();
         assert_eq!(steps(&record, other).len(), 2);
-        assert_eq!(endpoints.reclaim(&links, &mut agents, halves, |_| {}), 1);
+        assert_eq!(endpoints.reclaim(&links, agents, halves, || 0, |_| {}), 1);
     }
 }
 
@@ -313,8 +313,8 @@ fn the_end_of_an_agent_shows_before_its_half_closes() {
         drop(closes);
         let mut stopped = runner.stop();
         let halves = std::mem::take(&mut stopped.halves);
-        let mut agents = stopped.into_agents().unwrap();
-        assert_eq!(endpoints.reclaim(&links, &mut agents, halves, |_| {}), 1);
+        let agents = stopped.into_agents().unwrap();
+        assert_eq!(endpoints.reclaim(&links, agents, halves, || 0, |_| {}), 1);
     }
 }
 

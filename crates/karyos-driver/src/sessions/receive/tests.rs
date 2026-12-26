@@ -1776,3 +1776,114 @@ fn the_authenticated_ceilings_are_checked() {
         assert!(!above.within_auth_ceilings(), "{above:?}");
     }
 }
+
+/// karyos#1610: when all `max_paths` places are occupied, a new address of
+/// the same image evicts the longest-silent place once it has been silent
+/// for `path_evict_silent` and reports it as lost; when all places are
+/// live, a new address is still refused with `Ignored::PathsFull`.
+#[test]
+fn a_silent_path_is_evicted_on_announce_and_answer_when_full() {
+    let mut sessions = table(SessionConfig {
+        max_paths: 4,
+        path_liveness_timeout: 10_000 * MS,
+        path_evict_silent: 1_000 * MS,
+        ..SessionConfig::default()
+    });
+    let mut nonces = Counter::default();
+    let image = install_on_key_one(&mut sessions, &mut nonces);
+    for (k, at) in [(2, 100 * MS), (3, 200 * MS), (4, 300 * MS)] {
+        let nonce = challenged(sessions.announce(key(k), &announce(1), at, &mut nonces))
+            .challenge
+            .nonce;
+        assert!(matches!(
+            sessions.answer(key(k), &answer(1, nonce), at + MS, || true),
+            AnswerOutcome::PathBound { image: got, .. } if got == image
+        ));
+    }
+    // Keep paths 1..=3 live within `path_evict_silent` while key(1) stays silent since 1 * MS.
+    for k in [2, 3, 4] {
+        assert!(sessions.paths_mut().path_hb(key(k), 900 * MS).is_some());
+    }
+    // Before 1 s has passed for key(1), a 5th address is refused with PathsFull.
+    assert_eq!(
+        sessions.announce(key(5), &announce(1), 950 * MS, &mut nonces),
+        AnnounceOutcome::Dropped(Ignored::PathsFull)
+    );
+    // Once key(1) has been silent for >= 1 s, key(5) is challenged and evicts key(1).
+    let nonce = challenged(sessions.announce(key(5), &announce(1), 1_050 * MS, &mut nonces))
+        .challenge
+        .nonce;
+    let mut lost = Vec::new();
+    let outcome = sessions.answer_with(
+        key(5),
+        &answer(1, nonce),
+        1_060 * MS,
+        || true,
+        |slot, path, k| lost.push((slot, path, k)),
+    );
+    assert_eq!(outcome, AnswerOutcome::PathBound { image, path: 0 });
+    assert_eq!(lost, vec![(image, 0, key(1))]);
+    assert_eq!(sessions.paths().lookup(key(1)), None);
+    assert_eq!(sessions.paths().lookup(key(5)), Some((image, 0)));
+
+    // With all 4 paths live again, a 6th address is refused with PathsFull and loses no path.
+    for k in [2, 3, 4, 5] {
+        assert!(sessions.paths_mut().path_hb(key(k), 1_200 * MS).is_some());
+    }
+    assert_eq!(
+        sessions.announce(key(6), &announce(1), 1_300 * MS, &mut nonces),
+        AnnounceOutcome::Dropped(Ignored::PathsFull)
+    );
+    assert_eq!(sessions.paths().live(image), 4);
+}
+
+/// karyos#1610: on 4 paths, moving 1 path or moving all 4 paths rebinds
+/// after `path_evict_silent` while keeping the same image.
+#[test]
+fn four_path_one_move_and_all_move_keep_same_image() {
+    let mut sessions = table(SessionConfig {
+        max_paths: 4,
+        path_liveness_timeout: 10_000 * MS,
+        path_evict_silent: 1_000 * MS,
+        ..SessionConfig::default()
+    });
+    let mut nonces = Counter::default();
+    let image = install_on_key_one(&mut sessions, &mut nonces);
+    for k in 2..=4 {
+        let nonce = challenged(sessions.announce(key(k), &announce(1), 10 * MS, &mut nonces))
+            .challenge
+            .nonce;
+        assert!(matches!(
+            sessions.answer(key(k), &answer(1, nonce), 11 * MS, || true),
+            AnswerOutcome::PathBound { .. }
+        ));
+    }
+    // 1 path moves: key(1) goes silent while 2, 3, 4 stay live; after 1 s, key(10) rebinds.
+    for k in 2..=4 {
+        assert!(sessions.paths_mut().path_hb(key(k), 900 * MS).is_some());
+    }
+    let nonce = challenged(sessions.announce(key(10), &announce(1), 1_050 * MS, &mut nonces))
+        .challenge
+        .nonce;
+    assert_eq!(
+        sessions.answer(key(10), &answer(1, nonce), 1_051 * MS, || true),
+        AnswerOutcome::PathBound { image, path: 0 }
+    );
+    // All 4 paths move together: after 1 s of silence, 4 new addresses replace them on the same image.
+    for (idx, k) in (11..=14).enumerate() {
+        let nonce = challenged(sessions.announce(key(k), &announce(1), 2_100 * MS, &mut nonces))
+            .challenge
+            .nonce;
+        let outcome = sessions.answer(key(k), &answer(1, nonce), 2_101 * MS, || true);
+        assert!(
+            matches!(
+                outcome,
+                AnswerOutcome::PathBound { image: got, path } if got == image && path < 4
+            ),
+            "move {idx}: {outcome:?}"
+        );
+        assert_eq!(sessions.paths().lookup(key(k)).map(|(i, _)| i), Some(image));
+    }
+    assert_eq!(sessions.counters().installed, 1);
+    assert_eq!(sessions.paths().live(image), 4);
+}
