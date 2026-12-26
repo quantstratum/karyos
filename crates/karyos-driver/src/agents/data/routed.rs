@@ -176,17 +176,18 @@ impl PathWindow {
 
 /// Path `index` leaves the live set (RP-8): out of the sender's live set,
 /// its never-exposed copies of `lanes` lanes back through `gate` (the guard's
-/// ring settles), and those it held alone counted abandoned. Returns whether
-/// the cancel failed.
+/// ring settles), and those it held alone counted abandoned. A repair sends
+/// those, so the sent frontier is to pass them ([`RoutedTrack::abandoned`]).
+/// Returns whether the cancel failed.
 #[allow(clippy::too_many_arguments, reason = "one step over the routed state")]
-fn leave<R: Routes, G: LaneGate>(
+fn leave<R: Routes>(
     sender: &mut RoutedLaneSender,
     routes: &mut [RouteSlot],
     index: usize,
     lanes: usize,
     (policy, now): (PathPolicy, u64),
     lent: &mut R,
-    gate: &mut G,
+    gate: &mut RoutedGate<'_>,
 ) -> bool {
     let Some(slot) = routes.get_mut(index) else {
         return false;
@@ -215,6 +216,9 @@ fn leave<R: Routes, G: LaneGate>(
         match alone.and_then(|alone| slot.counters.copies_abandoned.checked_add(alone)) {
             Some(total) => slot.counters.copies_abandoned = total,
             None => slot.counters.overflowed = true,
+        }
+        if let Some(track) = gate.tracks.get_mut(lane) {
+            track.abandon(index);
         }
     }
     // A path whose TX half is not lent this cycle (its endpoint resetting)
@@ -287,6 +291,12 @@ pub(super) struct RoutedTrack {
     submitted: Option<u64>,
     /// The highest position a dropped copy reached ([`Left::Dropped`]).
     dropped: u64,
+    /// Per route: the end of the last copy staged on it.
+    taken: [u64; MAX_ROUTES],
+    /// The end of the last copy of a route that left, or whose reset gave
+    /// back copies the lane does not read again (karyos#1661). The sent
+    /// frontier goes up to here, but never past a copy a route still holds.
+    abandoned: u64,
     /// A copy left out of staging order, this call.
     mismatched: bool,
     /// Per route: a copy left with an unproven exposure; only that route's
@@ -301,6 +311,36 @@ pub(super) struct RoutedTrack {
     /// Per route: since when the lane sent nothing on it, neither DATA nor
     /// a heartbeat, and held nothing for it (SPEC §6; #842).
     idle_since: [Option<u64>; MAX_ROUTES],
+}
+
+impl RoutedTrack {
+    /// `route` sends none of the copies it took any more.
+    fn abandon(&mut self, route: usize) {
+        if let Some(taken) = self.taken.get(route) {
+            self.abandoned = self.abandoned.max(*taken);
+        }
+    }
+
+    /// The lane reads again from its registered position: what was abandoned
+    /// is staged once more.
+    fn rewound(&mut self) {
+        self.taken = [0; MAX_ROUTES];
+        self.abandoned = 0;
+    }
+
+    /// The sent frontier, now at `high`, with the abandoned copies: up to the
+    /// last of them, or to the first copy above `high` a route still holds.
+    fn frontier(&self, high: u64) -> u64 {
+        if self.abandoned <= high {
+            return high;
+        }
+        let unsent = |copies: &VecDeque<(TxTicket, u64, u64)>| {
+            let first = copies.iter().find(|(_, _, next)| *next > high);
+            first.map(|(_, start, _)| *start)
+        };
+        let first = self.staged.iter().filter_map(unsent).min();
+        high.max(first.map_or(self.abandoned, |first| self.abandoned.min(first)))
+    }
 }
 
 /// The copies `route` holds for `lane`: staged and not submitted yet
@@ -465,6 +505,8 @@ impl Routed {
                     staged: std::array::from_fn(|_| VecDeque::with_capacity(bound)),
                     submitted: None,
                     dropped: 0,
+                    taken: [0; MAX_ROUTES],
+                    abandoned: 0,
                     mismatched: false,
                     unknown: [false; MAX_ROUTES],
                     sent: [false; MAX_ROUTES],
@@ -1494,6 +1536,11 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                     if let Some(copies) = track.staged.get_mut(index) {
                         copies.clear();
                     }
+                    if rewound.get(lane) == Some(&true) {
+                        track.rewound();
+                    } else {
+                        track.abandon(index);
+                    }
                     if let Some(unknown) = track.unknown.get_mut(index) {
                         *unknown = false;
                     }
@@ -1703,6 +1750,9 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                     && let Some(held) = track.staged.get_mut(route)
                 {
                     held.push_back((ticket, from, next));
+                    if let Some(taken) = track.taken.get_mut(route) {
+                        *taken = next;
+                    }
                 }
                 copies = copies.checked_add(1).ok_or(overflow.clone())?;
                 if let Some(took) = took.get_mut(route) {
@@ -2073,6 +2123,12 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             // sent (karyos#1634).
             if let Some(track) = self.tracks.get_mut(lane) {
                 track.high = track.high.max(routed_track.dropped);
+                // So does a copy that its path gave back and no other path
+                // holds, unless the guard aborted the lane (karyos#1661).
+                let guard = self.guard.as_deref();
+                if !guard.is_some_and(|guard| guard.aborting(lane)) {
+                    track.high = routed_track.frontier(track.high);
+                }
             }
             let Some(submitted) = routed_track.submitted.take() else {
                 continue;
