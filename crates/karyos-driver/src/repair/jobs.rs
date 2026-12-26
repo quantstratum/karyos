@@ -200,7 +200,8 @@ struct Job {
     key: JobKey,
     /// The first position not yet submitted.
     cursor: u64,
-    /// Its order of creation, for first-come service.
+    /// Its order of creation, for first-come service; a path that refuses it
+    /// puts it behind the others ([`Jobs::refused`]).
     order: u64,
     /// It waits for the rate of its guard: passed over until the next call
     /// of the scheduler.
@@ -532,6 +533,20 @@ impl Jobs {
     pub(super) fn not_unpaid(&mut self, job: JobRef) {
         if let Some(job) = self.job_mut(job) {
             job.unpaid = false;
+        }
+    }
+
+    /// A path refused `job` as it is: it goes behind every other job there
+    /// is now, so it does not keep those of its lane from being asked.
+    pub(super) fn refused(&mut self, job: JobRef) {
+        let order = self.next_order;
+        let Some(job) = self.job_mut(job) else {
+            return;
+        };
+        job.order = order;
+        match order.checked_add(1) {
+            Some(next) => self.next_order = next,
+            None => self.counts.overflowed = true,
         }
     }
 

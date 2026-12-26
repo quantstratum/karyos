@@ -69,6 +69,7 @@ struct Script {
     next_open: usize,
     clone_failures: Vec<Errno>,
     route_mtu: Option<u32>,
+    send_limit: Option<usize>,
     send_calls: u64,
     datagrams_offered: u64,
     unscripted_sends: u64,
@@ -265,6 +266,14 @@ impl ScriptedSocket {
         self.lock().etf_live
     }
 
+    /// Refuses a send call whose first datagram is longer than `bytes` with
+    /// `EMSGSIZE`, as a path with that maximum does. A refused call takes no
+    /// scripted result.
+    pub fn set_send_limit(&self, bytes: usize) -> &Self {
+        self.lock().send_limit = Some(bytes);
+        self
+    }
+
     /// Send calls made.
     #[must_use]
     pub fn send_calls(&self) -> u64 {
@@ -405,6 +414,11 @@ impl SocketOps for ScriptedSocket {
         }
         if let Some(hook) = script.send_hook.as_mut() {
             hook(route, datagrams);
+        }
+        if let (Some(limit), Some(first)) = (script.send_limit, datagrams.first())
+            && first.len() > limit
+        {
+            return SendResult::Error(Errno::MSGSIZE);
         }
         match script.sends.get(script.next_send) {
             Some(result) => {
@@ -643,6 +657,20 @@ mod tests {
         assert_eq!(socket.datagrams_offered(), 3);
         assert_eq!(socket.unscripted_sends(), 1);
         assert_eq!(socket.remaining_sends(), 0);
+    }
+
+    #[test]
+    fn a_send_limit_refuses_what_is_longer_and_takes_no_result() {
+        let mut socket = live();
+        let sent = SendResult::Sent {
+            sent: 1,
+            error: None,
+        };
+        socket.push_send(sent).set_send_limit(2);
+        let refused = SendResult::Error(Errno::MSGSIZE);
+        assert_eq!(socket.send(&route(), &[b"abc"]), refused);
+        assert_eq!(socket.remaining_sends(), 1);
+        assert_eq!(socket.send(&route(), &[b"ab"]), sent);
     }
 
     #[test]

@@ -760,3 +760,69 @@ fn a_job_that_waits_for_the_rate_is_not_overtaken() {
     let _ = scheduler.serve_waiting(&mut jobs, budget, (&mut log, &mut submit, &waiting), 0);
     assert_eq!(submit.wire.submitted, [(0, 1024), (0, 0)]);
 }
+
+/// karyos#1659: a job that a path refuses goes behind the others of its lane,
+/// which keep their order, and is asked again after them. One that only finds
+/// no room keeps its place. So it is too when all of them waited for the rate.
+#[test]
+fn a_refused_job_goes_behind_the_others() {
+    /// Sends nothing for the head at `at`, for the reason `why`, and nothing
+    /// at all while the rate cannot pay.
+    struct Kept<'a> {
+        unpaid: bool,
+        waiting: &'a Cell<Option<Waiting>>,
+        at: u64,
+        why: Option<Waiting>,
+        asked: Vec<u64>,
+    }
+    impl RepairSubmit for Kept<'_> {
+        fn submit(&mut self, _: u8, _: JobRef, from: u64, _: Head) -> Submit {
+            if self.unpaid {
+                self.waiting.set(Some(Waiting::Rate((from, from + 1))));
+                return Submit::NotSubmitted;
+            }
+            self.asked.push(from);
+            if from == self.at {
+                self.waiting.set(self.why);
+                return Submit::NotSubmitted;
+            }
+            Submit::Submitted
+        }
+        fn reply(&mut self, _: &JobKey, _: &[Receiver], _: &[usize], _: NakReplyReason) {}
+    }
+
+    for (unpaid, why, asked) in [
+        (false, Some(Waiting::Refused), &[512, 0, 256, 512][..]),
+        (false, None, &[512, 512]),
+        (true, Some(Waiting::Refused), &[512, 0, 256, 512]),
+        (true, None, &[512, 512]),
+    ] {
+        let mut log = Log::default().data(0, 0, 256, 8);
+        let waiting = Cell::new(None);
+        let mut submit = Kept {
+            unpaid,
+            waiting: &waiting,
+            at: 512,
+            why,
+            asked: Vec::new(),
+        };
+        let mut jobs = new_jobs();
+        let mut scheduler = new_scheduler(2);
+        let budget = RepairBudget::default();
+        let kept = job(&mut jobs, 1, 0, 512, 256);
+        let _ = job(&mut jobs, 2, 0, 0, 256);
+        let _ = job(&mut jobs, 3, 0, 256, 256);
+        if unpaid {
+            let _ =
+                scheduler.serve_waiting(&mut jobs, budget, (&mut log, &mut submit, &waiting), 0);
+            assert!(jobs.any_unpaid());
+            submit.unpaid = false;
+        }
+        for _ in 0..2 {
+            let _ =
+                scheduler.serve_waiting(&mut jobs, budget, (&mut log, &mut submit, &waiting), 0);
+        }
+        assert_eq!(submit.asked, asked, "{why:?}, waited {unpaid}");
+        assert!(jobs.current(kept));
+    }
+}

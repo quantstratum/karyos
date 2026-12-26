@@ -2800,3 +2800,81 @@ fn a_dropped_copy_moves_the_frontier_and_is_not_sent() {
     assert_eq!(outbound.counters().submitted, 0);
     drop((first, second));
 }
+
+/// karyos#1659: a repair that every path refuses for good, as too large for
+/// them, does not keep a younger one of its lane from leaving. It is asked
+/// again after the others, and ends when the lane no longer retains it.
+#[test]
+fn a_refused_repair_gives_the_others_of_its_lane_their_turn() {
+    use crate::repair::scheduler::RepairBudget;
+
+    let (a, observer_a, seen_a) = path(1, 0);
+    let (b, observer_b, _seen_b) = path(2, 0);
+    let mut halves = vec![a, b];
+    let routes = [
+        (EndpointId(1), SocketAddr::from(([127, 0, 0, 1], 41_000))),
+        (EndpointId(2), SocketAddr::from(([127, 0, 0, 2], 41_000))),
+    ];
+    let (mut outbound, mut log) = outbound_routed(&routes, ALIAS, TERM, 1, true);
+    let config = crate::agents::repair::RepairConfig {
+        retransmit_window: Some(4 * 1056),
+        ..Default::default()
+    };
+    outbound
+        .enable_repair(&config, TERM.term_length, repair_identity())
+        .unwrap();
+    outbound.set_path_policy(super::super::PathPolicy::default());
+    let mut now = 0;
+    // One datagram for each message.
+    let mut publish = |outbound: &mut Outbound, halves: &mut [_], length: usize| {
+        let _ = log.publications[0]
+            .append(&vec![0; length], AppendOptions::default())
+            .unwrap();
+        let _ = log.conductors[0].duty_cycle();
+        now += 1;
+        sent(&observer_a, 1);
+        sent(&observer_b, 1);
+        let _ = outbound.serve_routes(halves, BUDGET, None, now).unwrap();
+        now
+    };
+    for length in [1000, 32, 32, 32] {
+        let _ = publish(&mut outbound, &mut halves, length);
+    }
+    assert_eq!(outbound.submitted_high(0), Some(FRAME + 3 * 64));
+    // From now on both paths take the small datagrams only.
+    observer_a.set_send_limit(500);
+    observer_b.set_send_limit(500);
+    let _ = outbound.nak_on(&first_nak(), MEMBER, (0, true), 10);
+    for (id, start) in [(2, FRAME), (3, FRAME + 64)] {
+        let mut nak = first_nak();
+        nak.receiver.receiver_id = id;
+        nak.range.start = start;
+        nak.range.length = 64;
+        let _ = outbound.nak_on(&nak, MEMBER, (0, true), 10);
+    }
+    let before = seen_a.lock().unwrap().len();
+    sent(&observer_a, 2);
+    sent(&observer_b, 2);
+    let mut repair = |outbound: &mut Outbound, now| {
+        outbound.serve_repair_routes(&mut halves, &mut RepairBudget::default(), now)
+    };
+    assert_eq!(repair(&mut outbound, 20), 0, "the oldest is refused");
+    assert_eq!(repair(&mut outbound, 30), 2, "the others go before it");
+    for round in 0..100 {
+        assert_eq!(repair(&mut outbound, 40 + round), 0);
+    }
+    let asked: Vec<usize> = seen_a.lock().unwrap()[before..]
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(asked[1..3], [64, 64]);
+    assert_eq!(asked.iter().filter(|len| **len > 500).count(), 102);
+    let failed = |outbound: &Outbound| outbound.repair().unwrap().parts().1.counts().failed;
+    assert_eq!(failed(&outbound), 0, "it is asked in each round");
+    // The lane goes on until it no longer retains it.
+    while outbound.readers()[0].floor() < FRAME {
+        assert!(publish(&mut outbound, &mut halves, 32) < 1000);
+    }
+    let _ = outbound.serve_repair_routes(&mut halves, &mut RepairBudget::default(), 2000);
+    assert_eq!(failed(&outbound), 1);
+}

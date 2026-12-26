@@ -11,10 +11,11 @@
 //! then repair, then first sends, each to its own budget.
 //!
 //! - **Selection.** Each lane serves its oldest pending job, one that waits
-//!   for the rate before the others, one job per lane at a time, from the
-//!   job's unsent cursor, one whole frame at a time. The head comes from [`RepairRead::head`]: a DATA frame is
-//!   charged its aligned length, PAD and ABORTED their canonical 32
-//!   bytes (SPEC section 7.4). Repair charges debit only this DRR.
+//!   for the rate before the others and one that a path refused after them,
+//!   one job per lane at a time, from the job's unsent cursor, one whole
+//!   frame at a time. The head comes from [`RepairRead::head`]: a DATA
+//!   frame is charged its aligned length, PAD and ABORTED their canonical
+//!   32 bytes (SPEC section 7.4). Repair charges debit only this DRR.
 //! - **Budget.** A head that does not fit the remaining bytes suspends the
 //!   call and keeps the lane's deficit (owner decision P3); the protocol
 //!   [`Drr`] carries that rule.
@@ -413,8 +414,12 @@ impl<R: RepairRead, S: RepairSubmit> LaneSource for Source<'_, R, S> {
                 match waiting {
                     Some(Waiting::Rate(_)) => self.jobs.unpaid(selected.job),
                     Some(Waiting::Gate(_)) => self.jobs.not_unpaid(selected.job),
-                    // The lane's jobs may not be asked for any more.
-                    Some(Waiting::Refused) => self.jobs.forget_unpaid(Some(lane_id)),
+                    // It may never leave: the others go before it next time.
+                    // Those that this call did not come to wait no more.
+                    Some(Waiting::Refused) => {
+                        self.jobs.forget_unpaid(Some(lane_id));
+                        self.jobs.refused(selected.job);
+                    }
                     _ => {}
                 }
                 Service::NotServed
