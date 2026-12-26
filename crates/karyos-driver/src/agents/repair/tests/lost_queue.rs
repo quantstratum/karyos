@@ -45,8 +45,8 @@ const SHAPES: [Shape; 3] = [Shape::OnePath, Shape::TwoPaths, Shape::Destinations
 struct Path {
     backend: Local,
     rx: Option<SocketsRx<ScriptedSocket>>,
-    /// What its socket sent, in datagrams.
-    sent: Arc<Mutex<usize>>,
+    /// The term offset of each datagram that its socket sent.
+    sent: Arc<Mutex<Vec<u32>>>,
 }
 
 /// A reliable publication of one lane that sent one message.
@@ -128,10 +128,11 @@ impl LostRig {
         for index in 0..count {
             let socket = ScriptedSocket::new();
             let observer = socket.observer();
-            let sent = Arc::new(Mutex::new(0));
+            let sent = Arc::new(Mutex::new(Vec::new()));
             let record = Arc::clone(&sent);
             observer.set_send_hook(Box::new(move |_, datagrams| {
-                *record.lock().unwrap() += datagrams.len();
+                let offset = |sent: &&[u8]| u32::from_le_bytes(sent[8..12].try_into().unwrap());
+                record.lock().unwrap().extend(datagrams.iter().map(offset));
             }));
             for _ in 0..64 {
                 observer.push_send(SendResult::Sent {
@@ -223,7 +224,10 @@ impl LostRig {
     }
 
     fn sent(&self) -> Vec<usize> {
-        let sent = self.paths.iter().map(|path| *path.sent.lock().unwrap());
+        let sent = self
+            .paths
+            .iter()
+            .map(|path| path.sent.lock().unwrap().len());
         sent.collect()
     }
 
@@ -290,6 +294,47 @@ fn a_lost_repair_queue_asks_for_the_reset_of_its_endpoint() {
             assert!(!rig.outbound.needs_reset(), "{what}");
             assert_eq!(rig.outbound.repair_queues_lost(), 1, "{what}");
         }
+    }
+}
+
+/// Over redundant paths, when the path of a lost repair queue is the only live
+/// one, first sends wait for the reset as well, as with a lost lane. After it
+/// all of them leave, in order: nothing is lost.
+#[test]
+fn first_sends_on_the_only_live_path_wait_for_the_reset() {
+    const MESSAGES: usize = 4;
+    for fault in FAULTS {
+        let mut rig = LostRig::new(Shape::TwoPaths);
+        // The other path goes away.
+        rig.halves.truncate(1);
+        rig.serve();
+        rig.fault(fault);
+        let _ = rig.repair(0);
+        let _ = rig.repair(0);
+        assert_eq!(rig.asked(0), [EndpointId(1)], "{fault:?}");
+
+        let before = rig.sent()[0];
+        for _ in 0..MESSAGES {
+            let _ = rig.log.publications[0]
+                .append(&[2; 1000], AppendOptions::default())
+                .unwrap();
+            rig.now += LATER;
+            rig.serve();
+        }
+        assert_eq!(rig.sent()[0], before, "{fault:?}: held");
+        assert_eq!(rig.outbound.sent_high(0), Some(FRAME), "{fault:?}");
+
+        rig.reset();
+        rig.now += LATER;
+        for _ in 0..MESSAGES {
+            rig.serve();
+        }
+        let sent = rig.paths[0].sent.lock().unwrap()[before..].to_vec();
+        // The reset goes back to the registered position, here the start, so
+        // the first message leaves again: receivers drop the copy.
+        assert_eq!(sent, [0, 1056, 2112, 3168, 4224], "{fault:?}");
+        assert_eq!(rig.outbound.sent_high(0), Some(5 * FRAME), "{fault:?}");
+        assert!(!rig.outbound.needs_reset(), "{fault:?}");
     }
 }
 

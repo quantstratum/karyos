@@ -650,7 +650,10 @@ impl Routed {
     }
 
     /// Only a reset of route `index`'s endpoint brings its repair queue back
-    /// (karyos#1667).
+    /// (karyos#1667). Until then the route takes no first send either, as with
+    /// a lost lane, though its lane queues are sound: another live route
+    /// carries them. When it is the only live one they wait for the reset, and
+    /// leave after it.
     pub(super) fn repair_lost(&mut self, index: usize) {
         if let Some(route) = self.routes.get_mut(index) {
             route.needs_reset = true;
