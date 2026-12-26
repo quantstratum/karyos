@@ -6815,7 +6815,9 @@ impl<T: StreamTerms> Intake<'_, T> {
                     alias: announce.alias,
                 };
                 let role = &mut *self.role;
-                let renews = !role.enc.is_announcing();
+                // The trusted profile alone: a SETUP of an authenticated or
+                // an encrypted channel comes here only verified.
+                let renews = !role.verified_setup;
                 if let AnnounceOutcome::Challenge(challenge) =
                     role.sessions
                         .announce_with(key, &announce, now, &mut role.nonces, renews)

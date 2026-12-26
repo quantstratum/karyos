@@ -2031,6 +2031,24 @@ fn a_path_that_ended_before_its_answer_is_bound_as_a_new_one() {
     assert_eq!((counters.bound, counters.renewed), (3, 0));
 }
 
+/// karyos#1639: once the image has retired, the answer to the challenge of
+/// its silent path binds nothing: the old identity is in its quarantine.
+#[test]
+fn a_silent_paths_answer_after_its_image_retired_is_refused() {
+    let (mut sessions, mut nonces, image) = with_a_silent_path(SessionConfig::default());
+    let at = 3 * SECOND;
+    let nonce = challenged(sessions.announce(key(1), &announce(1), at, &mut nonces))
+        .challenge
+        .nonce;
+    assert!(sessions.retire(image, at + MS));
+    assert_eq!(
+        sessions.answer(key(1), &answer(1, nonce), at + 2 * MS, || true),
+        AnswerOutcome::Dropped(Ignored::Quarantined)
+    );
+    assert_eq!(sessions.paths().lookup(key(1)), None);
+    assert_eq!(sessions.paths().counters().renewed, 0);
+}
+
 /// karyos#1639: a renewed path needs no free place and takes nobody else's.
 #[test]
 fn a_silent_path_is_renewed_when_the_paths_are_full() {

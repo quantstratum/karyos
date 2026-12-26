@@ -2166,11 +2166,11 @@ fn rttm_probes_measure_bound_paths() {
 }
 
 /// karyos#1639: a SETUP from a silent path is challenged and its answer renews
-/// the path, on unicast and, from the control endpoint, on multicast. An
-/// encrypted SETUP asks for no challenge: its answer would resynchronise the
-/// keys of the image and not come to its paths.
+/// the path, on unicast and, from the control endpoint, on multicast. A SETUP
+/// that verified under a channel key, of an authenticated or an encrypted
+/// channel, asks for no challenge.
 #[test]
-fn a_silent_path_is_challenged_again_unless_it_is_encrypted() {
+fn only_a_trusted_silent_path_is_challenged_again() {
     use karyos_protocol::network::{ChallengeBlock, SetupAnnounce, SetupAnswer};
 
     use crate::sessions::NonceSource;
@@ -2235,11 +2235,10 @@ fn a_silent_path_is_challenged_again_unless_it_is_encrypted() {
 
         intake(&mut role, &events, 900_000_000).control(key.source, setup);
         assert!(role.posted_challenges.is_empty(), "not silent yet");
-        role.enc
-            .announce_for_test(key.endpoint, key.alias, &identity);
+        role.verified_setup = true;
         intake(&mut role, &events, 1_500_000_000).control(key.source, setup);
-        assert!(role.posted_challenges.is_empty(), "encrypted");
-        role.enc.end_announce_for_test();
+        assert!(role.posted_challenges.is_empty(), "not trusted");
+        role.verified_setup = false;
         intake(&mut role, &events, 1_500_000_000).control(key.source, setup);
         let (from, Control::Challenge(challenge)) = role.posted_challenges.pop().unwrap() else {
             panic!("expected a challenge");

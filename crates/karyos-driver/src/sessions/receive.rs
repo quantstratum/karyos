@@ -1154,9 +1154,13 @@ impl ReceiveSessions {
     }
 
     /// [`ReceiveSessions::announce`], where a bound path that is silent is
-    /// challenged again only if `renews`: the ANSWER of an encrypted image
-    /// that is installed resynchronises its keys instead (ADR-0114) and
-    /// never comes to [`ReceiveSessions::answer_with`].
+    /// challenged again only if `renews`, which is for the trusted profile
+    /// alone. The DATA key of an authenticated unicast image derives from
+    /// the nonce it was established with, so its publisher refuses the bound
+    /// boot id under another nonce and never answers a second challenge
+    /// (ADR-0086 section 7). The ANSWER of an encrypted image that is
+    /// installed resynchronises its keys instead (ADR-0114) and never comes
+    /// to [`ReceiveSessions::answer_with`].
     pub(crate) fn announce_with(
         &mut self,
         key: BindingKey,
