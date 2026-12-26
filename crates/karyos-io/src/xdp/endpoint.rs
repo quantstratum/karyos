@@ -915,7 +915,14 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
                 xsk.reap_completions(completions.get_mut(..take).unwrap_or_default())
             });
             for completion in completions.iter().take(reaped) {
-                outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
+                #[allow(
+                    clippy::manual_saturating_arithmetic,
+                    reason = "clamps at u32::MAX on counter saturation"
+                )]
+                {
+                    outcome.spent.datagrams =
+                        outcome.spent.datagrams.checked_add(1).unwrap_or(u32::MAX);
+                }
                 let frame = match *completion {
                     Completion::Released { frame } => frame,
                     Completion::Invalid { .. } => {
@@ -945,7 +952,13 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
                     id,
                     token: meta.token,
                 });
-                outcome.events = outcome.events.saturating_add(1);
+                #[allow(
+                    clippy::manual_saturating_arithmetic,
+                    reason = "clamps at u32::MAX on counter saturation"
+                )]
+                {
+                    outcome.events = outcome.events.checked_add(1).unwrap_or(u32::MAX);
+                }
                 if let Some(slot_meta) = self.slots.get_mut(usize::from(frame)) {
                     *slot_meta = SlotMeta {
                         generation: meta.generation,
@@ -956,7 +969,17 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
                     self.broken();
                 }
             }
-            remaining = remaining.saturating_sub(reaped);
+            #[allow(
+                clippy::implicit_saturating_sub,
+                reason = "bounded remaining datagrams subtraction"
+            )]
+            {
+                remaining = if remaining >= reaped {
+                    remaining - reaped
+                } else {
+                    0
+                };
+            }
             if reaped < take {
                 break;
             }
