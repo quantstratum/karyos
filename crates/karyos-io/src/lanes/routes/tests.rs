@@ -435,6 +435,30 @@ fn a_catch_up_sends_several_copies_within_its_budget() {
     }
 }
 
+/// karyos#1625: the lanes of a route end together at its budget: one whose
+/// copies are smaller does not get ahead.
+#[test]
+fn a_catch_up_ends_every_lane_of_a_route_together() {
+    let mut f = Fixture::new(&[1000, 1000], 100, 2);
+    for position in [0, 128] {
+        f.stage(0, position, 100, 100, &[0, 1]);
+        f.stage(1, position, 10, 10, &[0, 1]);
+    }
+    f.routes[0].accept(4);
+    let _ = f.serve(&mut Gate::default(), 10_000);
+    f.routes[1].accept(4);
+    let budget = Budget {
+        bytes: 150,
+        ..CATCH_UP
+    };
+    let Fixture { routes, sender, .. } = &mut f;
+    // The second copy of lane 1 would still fit.
+    let done = sender.catch_up(&mut Lent(routes), &mut Gate::default(), budget);
+    assert_eq!(done.submitted, 2);
+    let pending = [0, 1].map(|lane| sender.pending(lane, 1).unwrap());
+    assert_eq!(pending, [1, 1]);
+}
+
 /// karyos#1625: a copy that the gate denies, or whose send is interrupted, is
 /// tried once in a catch-up, and the other lanes go on.
 #[test]
