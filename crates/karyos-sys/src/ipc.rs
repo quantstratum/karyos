@@ -2055,9 +2055,18 @@ mod tests {
     #[test]
     fn a_client_that_tries_during_a_start_never_sees_a_wrong_mode() {
         use std::sync::atomic::AtomicBool;
+        /// Ends the clients also when a start fails: the scope waits for
+        /// them, so the test would otherwise run on instead of failing.
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let dir = private_dir();
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
+            let end = Done(&done);
             let clients: Vec<_> = (0..4)
                 .map(|_| {
                     scope.spawn(|| {
@@ -2083,7 +2092,7 @@ mod tests {
                     std::thread::yield_now();
                 }
             }
-            done.store(true, Ordering::Relaxed);
+            drop(end);
             let connected: u32 = clients
                 .into_iter()
                 .map(|client| client.join().unwrap().unwrap())
