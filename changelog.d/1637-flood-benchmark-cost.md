@@ -8,5 +8,7 @@
   could show a loss or a gain that was not there. Each forged datagram now comes
   at a random offset within its period, from a fixed seed that the report names;
   the rate and the count stay the same. A median is given only for a number of
-  datagrams that at least 10 % of the polls with datagrams had. The new figures
-  are not comparable with the older ones (karyos#1637).
+  datagrams that at least 10 % of the polls with datagrams had. Over
+  receive shards the medians still differ between runs of one build, and the
+  report says to compare builds there only by the range over many runs. The new
+  figures are not comparable with the older ones (karyos#1637).

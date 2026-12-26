@@ -278,6 +278,13 @@ impl Costs {
             share(twos, working),
             share(working - ones - twos, working),
         );
+        let _ = writeln!(
+            report,
+            "comparing builds: a median of the direct set-up (KARYOS_R4_SHARDS=0, \
+             KARYOS_R4_VERIFIERS=0) hardly differs between runs of one build; over receive \
+             shards it does, so compare builds there only by the range over many runs of each, \
+             never by single runs"
+        );
     }
 }
 
@@ -1072,6 +1079,7 @@ fn the_tail_of_a_cost_comes_with_enough_polls() {
          p99=590ns p99.9=599ns \
          p99.99=n/a max=600ns",
         "not comparable with the older figures",
+        "over receive shards it does, so compare builds there only by the range over many runs",
     ] {
         assert!(report.contains(expected), "{expected}\n{report}");
     }
