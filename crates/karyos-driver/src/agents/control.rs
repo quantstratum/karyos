@@ -884,6 +884,14 @@ impl ControlRoutes {
             .map(|epoch| (epoch, refusal))
     }
 
+    /// The open queue to `address` (tests).
+    #[cfg(test)]
+    pub(crate) fn queue_to(&self, address: SocketAddr) -> Option<TxQueueId> {
+        let mut open = self.entries.iter().filter(|entry| !entry.closing);
+        open.find(|entry| entry.address == address)
+            .map(|entry| entry.queue)
+    }
+
     /// The cached destinations, oldest use first (tests).
     #[cfg(test)]
     pub(crate) fn cached(&self) -> Vec<SocketAddr> {

@@ -887,6 +887,55 @@ fn a_faulted_reply_does_not_leave_the_destinations_queue_faulted() {
     assert_eq!(last, encoded(&challenge_with(3)));
 }
 
+/// karyos#1631: a control that its full queue refuses takes the queue with it,
+/// so the next one leaves on a fresh one. A reply on the route of a destination
+/// leaves the queue in place.
+#[test]
+fn a_control_that_a_full_queue_refuses_closes_it() {
+    use karyos_io::backend::{Commit, InstanceId, SenderToken, TxBackend, TxFrame, TxOptions};
+    use karyos_io::sockets::endpoint::SocketsEndpoint;
+    use karyos_io::sockets::ops::SendResult;
+    use karyos_io::sockets::scripted::ScriptedSocket;
+
+    use super::super::control::{CONTROL_QUEUE_DEPTH, ControlRoutes, ControlSendError};
+
+    let socket = ScriptedSocket::new();
+    for _ in 0..2 {
+        socket.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+    }
+    let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
+    let (mut tx, _rx) = endpoint.split().unwrap();
+    let mut routes = ControlRoutes::new(4);
+    let destination = SocketAddr::from(([127, 0, 0, 1], 41_001));
+    routes
+        .send(&mut tx, destination, &challenge_with(1))
+        .unwrap();
+    let queue = routes.queue_to(destination).unwrap();
+    for _ in 0..CONTROL_QUEUE_DEPTH {
+        let frame = tx.claim_tx(queue, 1).unwrap();
+        let _ = frame
+            .commit(Commit {
+                len: 1,
+                token: SenderToken::new(0),
+                options: TxOptions::none(),
+            })
+            .unwrap();
+    }
+    let reply = routes.send_reply(&mut tx, destination, &challenge_with(2));
+    assert_eq!(reply, Err(ControlSendError::Claim));
+    assert_eq!(routes.queue_to(destination), Some(queue));
+    let refused = routes.send(&mut tx, destination, &challenge_with(3));
+    assert_eq!(refused, Err(ControlSendError::Claim));
+    assert_eq!(routes.queue_to(destination), None);
+    routes
+        .send(&mut tx, destination, &challenge_with(4))
+        .unwrap();
+    assert_ne!(routes.queue_to(destination), Some(queue));
+}
+
 /// P1-2: after A is reset, the sender's controls on A go out on the new
 /// epoch's routes; none fails on a stale cached id.
 #[test]
