@@ -1270,13 +1270,13 @@ fn a_registered_receiver_re_registers_after_a_port_move() {
     while got < 16 && std::time::Instant::now() < read_deadline {
         let _ = a.do_work().unwrap();
         let _ = b.do_work().unwrap();
-        if next_msg < 32 {
-            if matches!(
+        if next_msg < 32
+            && matches!(
                 lane.offer(&next_msg.to_le_bytes()).unwrap(),
                 karyos_client::OfferOutcome::Accepted { .. }
-            ) {
-                next_msg += 1;
-            }
+            )
+        {
+            next_msg += 1;
         }
         let _ = new_reader.poll(|_, _, _| got += 1, super::BUDGET);
     }
