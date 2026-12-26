@@ -1087,7 +1087,8 @@ fn seqpacket(flags: SocketFlags) -> Result<OwnedFd, SysError> {
 /// be a private directory of this uid; the socket, `0600`, non-blocking
 /// and close-on-exec, listens with `backlog`. A socket file of a live
 /// driver is never replaced; a socket of this uid that refuses connections
-/// is stale, whatever its mode, and removed first.
+/// is stale, whatever its mode, and removed first; one that its owner may
+/// not write to ends the start with an error, unless this runs as root.
 ///
 /// A client that looks meanwhile finds no socket, one that refuses it, or
 /// the driver; the socket has its mode from the moment it is at its path
@@ -1196,8 +1197,9 @@ fn remove_stale(
         Err(error) => return Err(io_error("stat(socket)")(error)),
         Ok(metadata) => {
             // Only a socket of this uid is ever replaced; anything else at
-            // the path is left alone. The mode does not count: a driver
-            // from before karyos#1626 could die before it had set it.
+            // the path is left alone. The mode is not compared: a driver
+            // from before karyos#1626 could die before it had set it. The
+            // look below fails if the owner may not write to the socket.
             if !owned_socket(&metadata) {
                 return Err(SysError::Protocol {
                     reason: "the socket path holds something other than a driver socket",

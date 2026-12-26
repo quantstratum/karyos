@@ -6,7 +6,8 @@
   socket that was only not ready yet. Such a client now finds no socket, one
   that refuses the connection, or the driver. A start also works after a driver
   that died before it had set the mode: a socket of the same user that nobody
-  listens on is replaced whatever its mode. Two drivers that start in the same
+  listens on is replaced whatever its mode, as long as its owner may write to
+  it. Two drivers that start in the same
   directory at the same time now take turns by a lock of the directory, so
   neither can remove the socket of the other; before, both could start and
   clients reached only one of them. A start waits up to one second for that
