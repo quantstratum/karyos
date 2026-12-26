@@ -1804,7 +1804,7 @@ impl<T: StreamTerms> Outbound<T> {
         }
         for (lane, queue) in self.queues.iter().enumerate() {
             // A guarded lane reopens through its gate, which refunds what
-            // the old queue held.
+            // the old queue held and never exposed.
             match self.guard.as_deref_mut() {
                 Some(guard) => guard.reopen(&mut self.sender, lane, *queue, rewound),
                 None => self.sender.reopen(lane, *queue),

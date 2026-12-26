@@ -2502,9 +2502,10 @@ fn rated_guard(burst: u64) -> super::GuardSpec {
     }
 }
 
-/// karyos#1635: a lane that starts above zero has no gap below its start.
+/// karyos#1664: a lane that starts above zero did not send what lies below, so
+/// a repair there is checked as a first exposure. What it sent is not named.
 #[test]
-fn nothing_is_unsent_below_where_the_lane_starts() {
+fn what_lies_below_where_the_lane_starts_is_unsent() {
     let (mut tx, observer, _path, _log) = scripted(4, 1);
     let term = TermParams {
         term_length: 65_536,
@@ -2526,7 +2527,10 @@ fn nothing_is_unsent_below_where_the_lane_starts() {
     });
     let _ = path.serve(&mut tx, AUTH_BUDGET, None, 1).unwrap();
     assert_eq!(observer.datagrams_offered(), 1);
-    assert_eq!(path.guard_gate().unwrap().unsent(0, 0, u64::MAX), None);
+    let gate = path.guard_gate().unwrap();
+    assert_eq!(gate.unsent(0, 0, u64::MAX), Some((0, start)));
+    assert_eq!(gate.unpaid(0, 0, u64::MAX), Some((0, start)));
+    assert_eq!(gate.unsent(0, start, u64::MAX), None);
 }
 
 /// karyos#1644: a lane that the rate holds is held at the probe, not denied at
@@ -2702,7 +2706,8 @@ fn small_messages_leave_at_a_small_burst_also_after_a_reset() {
         let _ = path.serve(&mut tx, AUTH_BUDGET, None, tick * half).unwrap();
         again.push(observer.datagrams_offered());
     }
-    assert_eq!(again, [6, 6, 7, 7, 8, 8, 9, 9, 10, 10]);
+    // Read again, they were paid for (karyos#1664).
+    assert_eq!(again, [10; 10]);
 }
 
 /// karyos#1634: a head dropped at its flush moves the lane's frontier, so that

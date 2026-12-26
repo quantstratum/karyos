@@ -172,8 +172,10 @@ pub enum Kind {
     /// A pending backend operation whose cancellation the backend
     /// established.
     ConfirmedCancelled = 2,
-    /// The backend could not establish whether the operation was handed
-    /// off.
+    /// It may have been sent, and may still be: the backend could not
+    /// establish whether the operation was handed off, or no path sent it
+    /// and a repair may. It does not mean lost, and it stays when a repair
+    /// delivers the message.
     Unknown = 3,
     /// Refused at the gate under a closed or changed guard.
     Rejected = 4,

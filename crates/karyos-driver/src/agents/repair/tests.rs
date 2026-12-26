@@ -1103,3 +1103,53 @@ fn a_late_handoff_through_a_publications_gates_is_a_breach() {
     assert_eq!(rig.datagrams().len(), 1, "nothing after a late exposure");
     rig.finish();
 }
+
+/// karyos#1664, over one path: a repair whose result is unknown was paid for
+/// and may not have left, so the gate keeps its range for the check of the
+/// next one. The guard begins after the first datagram, so this gate has not
+/// sent it.
+#[test]
+fn a_repair_of_unknown_exposure_is_paid_for_and_still_checked() {
+    use karyos_sys::rate_limit::{Rate, RatePolicy};
+
+    let mut rig = Rig::new(&RepairConfig::default());
+    rig.publish(1);
+    let messages = Rate {
+        per_second: 1,
+        burst: 2,
+    };
+    let spec = super::super::data::GuardSpec {
+        lease: None,
+        handoff_bound: 0,
+        word: open_guard() as Arc<dyn karyos_client::SharedWords>,
+        cell: Arc::new(karyos_sys::applied_epoch::AppliedEpoch::new()),
+        epoch: 2,
+        empty_since: None,
+        rate: Some(RatePolicy {
+            messages,
+            bytes: None,
+        }),
+        reserve: None,
+        policy: None,
+        frontier: Default::default(),
+    };
+    rig.path.guard(spec, 0).unwrap();
+    let notes = |rig: &Rig| {
+        let gate = rig.path.guard_gate().unwrap();
+        let unsent = gate.unsent(0, 0, FRAME).is_some();
+        (
+            unsent,
+            gate.unpaid(0, 0, FRAME).is_some(),
+            gate.message_tokens(),
+        )
+    };
+    assert_eq!(notes(&rig), (true, true, Some(2)));
+    assert_eq!(rig.nak(0, 1056, 1), NakOutcome::Queued);
+    rig.observer.push_send(SendResult::Sent {
+        sent: 0,
+        error: None,
+    });
+    let _ = rig.repair(&mut RepairBudget::default(), 2);
+    assert_eq!(notes(&rig), (true, false, Some(1)));
+    rig.finish();
+}
