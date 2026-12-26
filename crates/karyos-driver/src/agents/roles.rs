@@ -2880,6 +2880,48 @@ impl<T: StreamTerms> ReceiverRole<T> {
                     },
                 ))
             }
+            AgentCommand::SetControlGroup {
+                reply,
+                endpoint,
+                stream_id,
+                control_group: (control, group),
+            } => {
+                let held = self
+                    .subscriptions
+                    .iter()
+                    .any(|(held, stream, ..)| (*held, *stream) == (endpoint, stream_id));
+                let has_group = self
+                    .groups
+                    .iter()
+                    .any(|(held, stream, ..)| (*held, *stream) == (endpoint, stream_id));
+                let accepted = held && !has_group && self.groups.len() < self.groups.capacity();
+                if accepted {
+                    self.groups.push((endpoint, stream_id, control, group));
+                    for image in &mut self.images {
+                        if image.key.alias.stream_id != stream_id {
+                            continue;
+                        }
+                        if image.key.endpoint == endpoint {
+                            image.control_group = Some((control, group));
+                        }
+                        for (path, slot) in image.path_groups.iter_mut().enumerate() {
+                            if let Some(key) = self.sessions.paths().key(image.slot, path)
+                                && key.endpoint == endpoint
+                            {
+                                *slot = Some((control, group));
+                            }
+                        }
+                    }
+                }
+                Some((
+                    reply,
+                    AgentEvent::Configured {
+                        agent: AgentKind::Receiver,
+                        accepted,
+                        subscription: Some((endpoint, stream_id)),
+                    },
+                ))
+            }
             AgentCommand::AddPublishedAlias {
                 reply,
                 endpoint,
@@ -8582,6 +8624,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 ));
             }
             AgentCommand::AddSubscription { reply, .. }
+            | AgentCommand::SetControlGroup { reply, .. }
             | AgentCommand::AddPublishedAlias { reply, .. }
             | AgentCommand::RemovePublishedAlias { reply, .. }
             | AgentCommand::RemoveSubscription { reply, .. } => {

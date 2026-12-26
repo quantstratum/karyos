@@ -483,7 +483,7 @@ fn closing_and_failing_one_side_leaves_the_other_clean() {
 }
 
 /// The value of each allocated cell labelled `label`, with its keys.
-fn cells<T: StreamTerms>(
+pub(super) fn cells<T: StreamTerms>(
     driver: &EmbeddedDriver<T>,
     label: &str,
 ) -> Vec<(u64, karyos_sys::counters::CounterKeys)> {
