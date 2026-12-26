@@ -58,13 +58,13 @@ pub enum TimedNetworkUnsupported {
     /// dropped.
     #[error("another etf publication declares this priority on this interface")]
     EtfPriorityShared,
-    /// The `etf` route anywhere but on a unicast destination of a Linux
-    /// driver (ADR-0109 point 5).
-    #[error("the etf route off Linux or off a unicast destination")]
+    /// The `etf` route on a backend that does not support it or off a
+    /// unicast destination (ADR-0109 point 5).
+    #[error("the etf route on an unsupported backend or off a unicast destination")]
     EtfUnavailable,
     /// An `etf` declaration a URI could not give: a zero `delta` or one of
     /// 2^32 ns or more, no `interface` address, or an interface address
-    /// this host cannot resolve to an interface (ADR-0109 point 2).
+    /// the backend cannot resolve to an interface (ADR-0109 point 2).
     #[error("an etf declaration with no valid delta or resolvable interface")]
     EtfDeclarationInvalid,
 }

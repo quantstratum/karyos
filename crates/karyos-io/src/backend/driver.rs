@@ -245,21 +245,19 @@ pub trait Backend: 'static {
     /// one of them is reset, retires or fails, an add on the other interface
     /// does not wait for it. With `false` it waits.
     ///
-    /// The driver asks once, when it starts: the answer does not change
-    /// during the life of the value.
-    ///
-    /// `true` does not make the driver take the backend's word for the
-    /// addresses. For redundant paths and for an `etf` declaration it still
-    /// asks the operating system which interface has an address, and refuses
-    /// a channel whose address only the backend knows (karyos#1603).
+    /// A backend that answers `true` must also answer
+    /// [`path_interface`](Self::path_interface), and
+    /// [`owns_address`](Self::owns_address) for paired paths.
     #[must_use]
     fn isolates_paths(&self) -> bool {
         false
     }
 
     /// Unstable until R-CORE-26. Whether this backend owns `address` as a
-    /// local interface address. With `false`, the default, paired-paths
-    /// admission refuses a non-unspecified source address.
+    /// local interface address. `false`, the default, means known to be
+    /// absent; paired-paths admission refuses a non-unspecified source
+    /// address, and [`SocketOps::owns_address`] treats every bind error
+    /// except `AddrNotAvailable` as owned.
     #[must_use]
     fn owns_address(&self, address: std::net::IpAddr) -> bool {
         let _ = address;
@@ -287,8 +285,11 @@ pub trait Backend: 'static {
         false
     }
 
-    /// Unstable until R-CORE-26. The interface index of `address`, for ETF
-    /// queue admission. `None`, the default, when no interface owns it.
+    /// Unstable until R-CORE-26. The interface identifier of `address`, for
+    /// ETF queue admission: a number that the backend chooses, the same for
+    /// every address of one interface and different between interfaces; for
+    /// sockets it is the index of the operating system. `None`, the
+    /// default, when no interface owns it.
     #[must_use]
     fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
         let _ = address;

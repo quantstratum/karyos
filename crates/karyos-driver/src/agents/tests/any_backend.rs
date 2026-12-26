@@ -195,6 +195,9 @@ pub(crate) struct Local<O: SocketOps = S> {
     pub(crate) device: Arc<Mutex<Device>>,
     /// The answer of [`Backend::detach_bound`].
     pub(crate) detach_bound: Option<Duration>,
+    /// Address-to-interface table for [`Backend::owns_address`] and
+    /// [`Backend::path_interface`] in admission tests.
+    pub(crate) interfaces: Vec<(std::net::Ipv4Addr, String)>,
 }
 
 impl Local {
@@ -219,6 +222,7 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             refuse: None,
             device: Arc::default(),
             detach_bound: None,
+            interfaces: Vec::new(),
         }
     }
 
@@ -367,6 +371,24 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
 
     fn isolates_paths(&self) -> bool {
         self.isolates
+    }
+
+    fn owns_address(&self, address: std::net::IpAddr) -> bool {
+        let std::net::IpAddr::V4(v4) = address else {
+            return false;
+        };
+        self.interfaces.iter().any(|(ip, _)| *ip == v4)
+    }
+
+    fn path_interface(
+        &self,
+        address: std::net::Ipv4Addr,
+        _target: std::net::Ipv4Addr,
+    ) -> Option<String> {
+        self.interfaces
+            .iter()
+            .find(|(ip, _)| *ip == address)
+            .map(|(_, name)| name.clone())
     }
 }
 

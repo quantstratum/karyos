@@ -266,10 +266,7 @@ pub trait SocketOps: Sized {
     /// Whether this host owns `address` as a local interface address.
     #[must_use]
     fn owns_address(address: std::net::IpAddr) -> bool {
-        !matches!(
-            std::net::UdpSocket::bind(std::net::SocketAddr::new(address, 0)),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable
-        )
+        owns_address_with(address, std::net::UdpSocket::bind)
     }
 
     /// The name of the interface owning `address`, or, when `address` is
@@ -539,4 +536,33 @@ mod tests {
         let address = SocketAddr::from((Ipv6Addr::LOCALHOST, 9));
         assert_eq!(RouteAddr::new(address).address(), address);
     }
+
+    /// Only the error for an address that no interface has says so: a
+    /// process out of descriptors is not told that its address is unowned.
+    #[test]
+    fn only_an_address_not_available_is_unassigned() {
+        let address = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 77));
+        let owned = |errno: i32| {
+            owns_address_with(address, |_| {
+                Err::<(), _>(std::io::Error::from_raw_os_error(errno))
+            })
+        };
+        assert!(!owned(Errno::ADDRNOTAVAIL.raw()));
+        // EMFILE, the same number on Linux and macOS.
+        assert!(owned(24));
+        for other in [Errno::NOBUFS, Errno::ACCES, Errno::ADDRINUSE] {
+            assert!(owned(other.raw()), "{other:?}");
+        }
+        assert!(owns_address_with(address, |_| Ok(())));
+    }
+}
+
+fn owns_address_with<T>(
+    address: std::net::IpAddr,
+    bind: impl Fn(std::net::SocketAddr) -> std::io::Result<T>,
+) -> bool {
+    !matches!(
+        bind(std::net::SocketAddr::new(address, 0)),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable
+    )
 }

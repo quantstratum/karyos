@@ -66,7 +66,7 @@ use karyos_sys::log_buffer::Role;
 /// routes through, would hold two memberships on that interface, so each
 /// socket receives every datagram even with `IP_MULTICAST_ALL` off and one
 /// physical path looks like two. Such a channel is refused, as is one whose
-/// path cannot be resolved where the isolation is real (Linux). The same
+/// path cannot be resolved where the backend isolates paths. The same
 /// address given twice shares one endpoint and is skipped as before.
 /// Runs on the control path, so it may allocate.
 pub(super) fn paths_on_distinct_interfaces(
@@ -113,12 +113,16 @@ pub(super) fn paths_on_distinct_interfaces_with(
     Ok(())
 }
 
-/// The answer for a `channel` whose paths the operating system refused with
+/// The answer for a `channel` whose paths the backend refused with
 /// `error`. A backend other than the default one can have an interface that
-/// the operating system does not know, so its caller is told of the first
-/// path address that no interface of this host has. The default one keeps
+/// its address table does not know, so its caller is told of the first
+/// path address that no interface of the backend owns. The default one keeps
 /// `error`.
-pub(super) fn path_refusal<B: Backend>(channel: &UdpConfig, error: DriverError) -> DriverError {
+pub(super) fn path_refusal<B: Backend>(
+    channel: &UdpConfig,
+    backend: &B,
+    error: DriverError,
+) -> DriverError {
     use std::any::TypeId;
 
     if TypeId::of::<B>() == TypeId::of::<super::DefaultBackend>() {
@@ -126,7 +130,7 @@ pub(super) fn path_refusal<B: Backend>(channel: &UdpConfig, error: DriverError) 
     }
     let unknown = channel.paths.iter().find_map(|path| match path {
         Interface::Address(address)
-            if !address.is_unspecified() && super::publish::unassigned(*address) =>
+            if !address.is_unspecified() && !backend.owns_address(*address) =>
         {
             Some(*address)
         }
@@ -139,16 +143,15 @@ pub(super) fn path_refusal<B: Backend>(channel: &UdpConfig, error: DriverError) 
 
 /// A paired unicast paths publication (owner item 11, karyos#1043) whose
 /// paths really leave through distinct interfaces. Binding a source
-/// address does not pin a datagram's egress on Linux: the route to the
+/// address does not pin a datagram's egress on sockets: the route to the
 /// destination does. So for each path `i` the egress interface of the
-/// route to `endpoints[i]` (longest prefix match in `/proc/net/route`)
-/// must be the interface owning path `i`'s address, and the egress
-/// interfaces must differ pairwise; otherwise both paths could leave
-/// through one NIC and one physical path would count twice. A path that
-/// cannot be resolved is refused. IPv6 paired paths are refused as
-/// unverifiable: there is no IPv6 route lookup here. Linux only, where
-/// paths are served; elsewhere they are refused before this. Runs on the
-/// control path, so it may allocate.
+/// route to `endpoints[i]` must be the interface owning path `i`'s address,
+/// and the egress interfaces must differ pairwise; otherwise both paths
+/// could leave through one NIC and one physical path would count twice. A
+/// path that cannot be resolved is refused. IPv6 paired paths are refused
+/// as unverifiable. Checked wherever the backend isolates paths; elsewhere
+/// they are refused before this. Runs on the control path, so it may
+/// allocate.
 pub(super) fn paired_paths_on_distinct_interfaces(
     channel: &UdpConfig,
     backend: &impl karyos_io::backend::driver::Backend,
@@ -795,7 +798,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         }
         if let Err(error) = paths_on_distinct_interfaces(channel, net.backend()) {
             net.count_paths_refused();
-            return Err(path_refusal::<B>(channel, error));
+            return Err(path_refusal(channel, net.backend(), error));
         }
         // A conflated view of an unreliable channel needs its fail-safe to
         // close the view before the far-window close ends the image

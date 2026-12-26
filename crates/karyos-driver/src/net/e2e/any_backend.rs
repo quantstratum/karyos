@@ -230,13 +230,18 @@ fn a_refused_path_names_the_address_that_the_system_does_not_know() {
         interface: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
     };
     let mut channel = unknown_paths();
-    assert_eq!(path_refusal::<OsLocal>(&channel, refused), unknown);
-    assert_eq!(path_refusal::<DefaultBackend>(&channel, refused), refused);
+    let mut os_local = OsLocal::os();
+    os_local.interfaces = vec![(Ipv4Addr::LOCALHOST, String::from("lo"))];
+    assert_eq!(path_refusal(&channel, &os_local, refused), unknown);
+    assert_eq!(
+        path_refusal(&channel, &DefaultBackend::default(), refused),
+        refused
+    );
     channel.paths = vec![
         Interface::Address(LOOPBACK),
         Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
     ];
-    assert_eq!(path_refusal::<OsLocal>(&channel, refused), refused);
+    assert_eq!(path_refusal(&channel, &os_local, refused), refused);
 
     // Only Linux looks the interfaces up.
     #[cfg(target_os = "linux")]
@@ -887,4 +892,62 @@ fn every_method_of_the_driver_is_there_over_any_backend() {
     found.sort();
     assert_eq!(found, allowed, "a block for the default backend only");
     assert!(blocks >= 18, "{blocks}");
+}
+
+/// karyos#1603: a backend with interfaces of its own admits redundant
+/// paths on distinct interfaces and refuses two owned addresses on one
+/// interface with `UnsupportedChannel` (not `UnknownInterface`).
+#[test]
+fn a_backend_with_its_own_interfaces_admits_distinct_paths_and_refuses_shared() {
+    let addr_a = Ipv4Addr::new(198, 51, 100, 1);
+    let addr_b = Ipv4Addr::new(198, 51, 100, 2);
+    let addr_c = Ipv4Addr::new(198, 51, 100, 3);
+    let group = SocketAddr::from(([239, 255, 0, 12], 4012));
+
+    let mut backend = Local::new();
+    backend.isolates = true;
+    backend.interfaces = vec![
+        (addr_a, String::from("nic0")),
+        (addr_b, String::from("nic1")),
+        (addr_c, String::from("nic0")),
+    ];
+    let mut driver = EmbeddedDriver::with_backend(
+        config(ThreadingMode::Shared),
+        Box::new(SystemClock::new()),
+        backend,
+    )
+    .unwrap();
+
+    let distinct = UdpConfig {
+        destination: Destination::Multicast {
+            group,
+            ttl: Some(0),
+        },
+        interface: None,
+        paths: vec![
+            Interface::Address(IpAddr::V4(addr_a)),
+            Interface::Address(IpAddr::V4(addr_b)),
+        ],
+        ..channel(group, true)
+    };
+    driver.add_network_subscription(10, &distinct).unwrap();
+    driver
+        .add_network_publication(aggregate(12, 3, 1), &distinct)
+        .unwrap();
+
+    let shared = UdpConfig {
+        paths: vec![
+            Interface::Address(IpAddr::V4(addr_a)),
+            Interface::Address(IpAddr::V4(addr_c)),
+        ],
+        ..distinct
+    };
+    assert_eq!(
+        driver.add_network_subscription(11, &shared),
+        Err(DriverError::UnsupportedChannel)
+    );
+    assert!(matches!(
+        driver.add_network_publication(aggregate(13, 3, 1), &shared),
+        Err(DriverError::UnsupportedChannel)
+    ));
 }

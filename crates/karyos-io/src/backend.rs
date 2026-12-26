@@ -458,7 +458,10 @@ pub struct TxQueueConfig {
 /// the declaration is recorded, and only `priority` reaches the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EtfQueue {
-    /// The index of the interface holding the `etf` leaf.
+    /// Interface identifier holding the `etf` leaf: a number that the
+    /// backend chooses, the same for every address of one interface and
+    /// different between interfaces; for sockets it is the index of the
+    /// operating system.
     pub interface: u32,
     /// The `SO_PRIORITY` that the interface's root qdisc (`mqprio` or
     /// `taprio`) maps to the TX queue holding the leaf.

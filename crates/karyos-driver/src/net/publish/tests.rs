@@ -1225,25 +1225,73 @@ fn a_paired_path_sends_from_its_interface_to_its_endpoint() {
     );
 }
 
-/// Only the error for an address that no interface has says so: a process out
-/// of descriptors is not told that its interface is unknown.
+/// The four new admission methods on [`karyos_io::backend::driver::Backend`]
+/// default to refusing.
 #[test]
-fn only_an_address_not_available_is_unassigned() {
-    use karyos_io::sockets::ops::Errno;
+fn backend_admission_defaults_refuse() {
+    use karyos_io::backend::driver::Backend;
+    use karyos_io::sockets::OsSocket;
+    use karyos_io::sockets::backend::Sockets;
 
-    let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77));
-    let says = |errno: i32| {
-        super::unassigned_with(address, |_| {
-            Err::<(), _>(std::io::Error::from_raw_os_error(errno))
-        })
-    };
-    assert!(says(Errno::ADDRNOTAVAIL.raw()));
-    // EMFILE, the same number on Linux and macOS.
-    assert!(!says(24));
-    for other in [Errno::NOBUFS, Errno::ACCES, Errno::ADDRINUSE] {
-        assert!(!says(other.raw()), "{other:?}");
+    struct DefaultStub;
+
+    impl Backend for DefaultStub {
+        type TxSeat = <Sockets<OsSocket> as Backend>::TxSeat;
+        type RxSeat = <Sockets<OsSocket> as Backend>::RxSeat;
+        type Endpoint = <Sockets<OsSocket> as Backend>::Endpoint;
+
+        fn open(
+            &mut self,
+            _request: &karyos_io::backend::driver::EndpointRequest,
+            _id: karyos_io::backend::InstanceId,
+        ) -> Result<(Self::Endpoint, karyos_io::backend::driver::Seats<Self>), karyos_io::backend::OpenError> {
+            unreachable!()
+        }
+
+        fn join(
+            &mut self,
+            _endpoint: &mut Self::Endpoint,
+            _tx: karyos_io::backend::driver::TxBack<Self>,
+            _rx: karyos_io::backend::driver::RxBack<Self>,
+        ) -> Result<(), karyos_io::backend::OpenError> {
+            unreachable!()
+        }
+
+        fn reset(
+            &mut self,
+            _endpoint: &mut Self::Endpoint,
+            _report: &mut karyos_io::backend::TxReport,
+        ) -> Result<karyos_io::backend::driver::Progress, karyos_io::backend::OpenError> {
+            unreachable!()
+        }
+
+        fn reopen(
+            &mut self,
+            _endpoint: &mut Self::Endpoint,
+            _request: &karyos_io::backend::driver::EndpointRequest,
+        ) -> Result<karyos_io::backend::driver::Seats<Self>, karyos_io::backend::OpenError> {
+            unreachable!()
+        }
+
+        fn retire(
+            &mut self,
+            _endpoint: &mut Self::Endpoint,
+            _report: &mut karyos_io::backend::TxReport,
+        ) -> Result<karyos_io::backend::driver::Progress, karyos_io::backend::OpenError> {
+            unreachable!()
+        }
+
+        fn poll(&mut self, _now: u64) -> bool {
+            false
+        }
     }
-    assert!(!super::unassigned_with(address, |_| Ok(())));
+
+    let stub = DefaultStub;
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    assert!(!stub.owns_address(ip));
+    assert_eq!(stub.path_interface(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST), None);
+    assert!(!stub.etf_supported());
+    assert_eq!(stub.interface_index(ip), None);
 }
 
 /// karyos#1043: a paired path whose interface address this host does not

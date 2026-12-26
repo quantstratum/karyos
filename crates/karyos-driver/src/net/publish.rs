@@ -174,18 +174,6 @@ fn paired_sources_owned(
     Ok(())
 }
 
-/// Whether no interface of this host has `address`, as a bind there says.
-pub(super) fn unassigned(address: IpAddr) -> bool {
-    unassigned_with(address, std::net::UdpSocket::bind)
-}
-
-/// [`unassigned`] with the bind given (tests). Any other error, such as a
-/// process out of descriptors, says nothing about the address.
-fn unassigned_with<T>(address: IpAddr, bind: impl Fn(SocketAddr) -> std::io::Result<T>) -> bool {
-    bind(SocketAddr::new(address, 0))
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrNotAvailable)
-}
-
 /// A path of a publication: the local address its endpoint binds, and
 /// where it sends.
 pub(crate) type Path = (SocketAddr, SocketAddr);
@@ -767,7 +755,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             })
         {
             net.count_paths_refused();
-            return Err(super::subscribe::path_refusal::<B>(channel, error));
+            return Err(super::subscribe::path_refusal(channel, net.backend(), error));
         }
         let etf = etf_queue(channel, net.backend()).filter(|_| timed.is_some());
         let (destination, binds) = route(channel, allowlist.is_some())?;
@@ -1622,9 +1610,10 @@ fn timed_supported(
 
 /// What refuses the `etf` route of `options` on `channel` (ADR-0109
 /// points 2 and 5), if anything: a declaration and the route go together,
-/// on a unicast destination of a Linux driver, with the leaf's `delta` at
-/// most the declared advance. The priority's isolation is checked against
-/// the driver's other etf publications when the endpoint is held.
+/// on a unicast destination of a backend that supports ETF, with the
+/// leaf's `delta` at most the declared advance. The priority's isolation is
+/// checked against the driver's other etf publications when the endpoint is
+/// held.
 fn etf_refused(
     channel: &UdpConfig,
     options: karyos_client::schedule::ScheduleOptions,
