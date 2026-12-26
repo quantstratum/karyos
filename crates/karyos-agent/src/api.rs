@@ -1050,6 +1050,28 @@ pub struct ExportRecord {
     pub payload: Vec<u64>,
 }
 
+impl ExportRecord {
+    /// Decodes the publisher-declared sampling policy in force for a layout
+    /// version 5 `Publish` record (`karyos#1460`), returning `None` for
+    /// layout versions 1 to 4 or non-`Publish` records (never inferred from
+    /// cadence).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`karyos_trace::TraceError`] if the payload length is not
+    /// [`karyos_trace::OBSERVATION_WORDS`] or the record fails validation.
+    pub fn sampling(
+        &self,
+    ) -> Result<Option<karyos_trace::PublishSampling>, karyos_trace::TraceError> {
+        let words: &[u64; karyos_trace::OBSERVATION_WORDS] = self
+            .payload
+            .as_slice()
+            .try_into()
+            .map_err(|_| karyos_trace::TraceError::Version { version: 0 })?;
+        karyos_trace::TraceRecord::decode_with_sampling(words).map(|(_, sampling)| sampling)
+    }
+}
+
 /// Mirror sequences `first..=last` an export never delivers, and why
 /// (R-CORE-13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1153,6 +1175,95 @@ pub struct ExportPage {
     /// samples, means a network journal may be missing, and no later
     /// trace is a final `Complete` for that attach (NT-4, karyos#931).
     pub network_journals_refused: RefusedReads,
+    /// Insights histogram dimensions for the records in this page
+    /// (`karyos#1460`): `backend`, `backend_mode`, and `protection_class`,
+    /// each `Known` when provable from mirror/protocol evidence or
+    /// `Unavailable` with a typed reason.
+    pub dimensions: ExportDimensions,
+}
+
+/// Availability of an Insights histogram dimension in a trace export
+/// (`karyos#1460`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Dimension<T> {
+    /// Provably known from driver/mirror/protocol evidence.
+    Known(T),
+    /// Explicitly unavailable, with a typed reason.
+    Unavailable(DimensionUnavailable),
+}
+
+/// Why a trace export histogram dimension is unavailable (`karyos#1460`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DimensionUnavailable {
+    /// Not yet exported by the driver instance or its protocol evidence.
+    NotExported,
+    /// The record or journal metadata needed to attribute it was lost or
+    /// unreadable (`Unknown` / `Unreadable` journal, or v1..v4 record).
+    MetadataMissing,
+}
+
+/// Transport backend dimension for Insights histograms (`karyos#1460`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ExportBackend {
+    /// Portable sockets backend.
+    Sockets,
+    /// `io_uring` backend.
+    IoUring,
+    /// `AF_XDP` backend.
+    AfXdp,
+    /// Any other backend.
+    Other,
+}
+
+/// Transport backend mode dimension for Insights histograms (`karyos#1460`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ExportBackendMode {
+    /// Shared mode.
+    Shared,
+    /// Exclusive mode.
+    Exclusive,
+    /// `SQPOLL` mode.
+    Sqpoll,
+    /// Any other mode.
+    Other,
+}
+
+/// Protection class dimension for Insights histograms (`karyos#1460`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ExportProtectionClass {
+    /// Unauthenticated, unencrypted traffic.
+    Plain,
+    /// Authenticated traffic.
+    Authenticated,
+    /// Encrypted traffic.
+    Encrypted,
+}
+
+/// Histogram dimensions carried on an [`ExportPage`] (`karyos#1460`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ExportDimensions {
+    /// Transport backend in use.
+    pub backend: Dimension<ExportBackend>,
+    /// Transport backend mode in use.
+    pub backend_mode: Dimension<ExportBackendMode>,
+    /// Protection class of the publication.
+    pub protection_class: Dimension<ExportProtectionClass>,
+}
+
+impl Default for ExportDimensions {
+    fn default() -> Self {
+        Self {
+            backend: Dimension::Unavailable(DimensionUnavailable::NotExported),
+            backend_mode: Dimension::Unavailable(DimensionUnavailable::NotExported),
+            protection_class: Dimension::Unavailable(DimensionUnavailable::NotExported),
+        }
+    }
 }
 
 /// Three reads of the mirror header's `network_journals_refused`

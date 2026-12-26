@@ -1406,8 +1406,51 @@ pub fn trace_export(page: &ExportPage) -> String {
             fields.number("before", refused.before);
             fields.number("after", refused.after);
         });
+        let dims = page.dimensions;
+        fields.key("dimensions").object(|fields| {
+            write_dimension(fields, "backend", dims.backend, |v| match v {
+                crate::api::ExportBackend::Sockets => "sockets",
+                crate::api::ExportBackend::IoUring => "io_uring",
+                crate::api::ExportBackend::AfXdp => "af_xdp",
+                crate::api::ExportBackend::Other => "other",
+            });
+            write_dimension(fields, "backend_mode", dims.backend_mode, |v| match v {
+                crate::api::ExportBackendMode::Shared => "shared",
+                crate::api::ExportBackendMode::Exclusive => "exclusive",
+                crate::api::ExportBackendMode::Sqpoll => "sqpoll",
+                crate::api::ExportBackendMode::Other => "other",
+            });
+            write_dimension(
+                fields,
+                "protection_class",
+                dims.protection_class,
+                |v| match v {
+                    crate::api::ExportProtectionClass::Plain => "plain",
+                    crate::api::ExportProtectionClass::Authenticated => "authenticated",
+                    crate::api::ExportProtectionClass::Encrypted => "encrypted",
+                },
+            );
+        });
     });
     text
+}
+
+fn write_dimension<T>(
+    fields: &mut Fields<'_, '_>,
+    key: &str,
+    dim: crate::api::Dimension<T>,
+    name: impl FnOnce(T) -> &'static str,
+) {
+    fields.key(key).object(|obj| match dim {
+        crate::api::Dimension::Known(value) => obj.string("known", name(value)),
+        crate::api::Dimension::Unavailable(reason) => obj.string(
+            "unavailable",
+            match reason {
+                crate::api::DimensionUnavailable::NotExported => "not_exported",
+                crate::api::DimensionUnavailable::MetadataMissing => "metadata_missing",
+            },
+        ),
+    });
 }
 
 /// The bytes of a `trace-export` reply besides its records and journals:
@@ -1416,7 +1459,7 @@ pub fn trace_export(page: &ExportPage) -> String {
 /// `MAX_LOST_RANGES` of at most `LOSS_BYTES` each (malformed records are
 /// counted as the read meets them).
 pub(crate) const EXPORT_REPLY_OVERHEAD: usize =
-    384 + crate::trace_export::MAX_LOST_RANGES * crate::trace_export::LOSS_BYTES;
+    640 + crate::trace_export::MAX_LOST_RANGES * crate::trace_export::LOSS_BYTES;
 
 /// The bytes `record`'s encoding takes in a page, with its separator,
 /// computed without encoding it:
