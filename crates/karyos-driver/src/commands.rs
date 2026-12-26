@@ -73,6 +73,7 @@ use karyos_client::ClientConductor;
 use karyos_client::link::{
     Capability, ClientLink, HandOverEntry, Lease, LeaseEnd, LeaseState, Owner,
 };
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::cnc::{
     CloseReason, Command, CounterLabel, ErrorCode, Event as DriverEvent, LossPolicyCode,
     MAX_EVENT_LENGTH, MAX_RESPONSE_LENGTH, RejoinOutcomeCode, ReportedLoss, RequestId, Response,
@@ -218,7 +219,7 @@ impl Registration {
     }
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Admits a client (control path: allocates its command ring and
     /// broadcast receiver) and returns its conductor.
     ///
@@ -2392,7 +2393,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     }
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// A remote client's `Add*` (`quantstratum-docs:
     /// karyos/design/ipc-data-path.md`, Grants and the export ledger, step
     /// 1): reserves the participant in the buffer under the next export id,
@@ -3109,7 +3110,7 @@ fn issue_refusal(error: &karyos_sys::error::SysError) -> ErrorCode {
     }
 }
 
-impl<T: StreamTerms> Drop for EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> Drop for EmbeddedDriver<T, B> {
     fn drop(&mut self) {
         // The agents stop first: nothing may still send from the logs. A
         // late thread is joined, never detached (wiring note W-g).

@@ -561,8 +561,8 @@ pub struct Outbound<T: StreamTerms = HeapTerms> {
     /// On one path, when it last submitted DATA or a PATH_HB: its PATH_HB
     /// is due `path_heartbeat_interval` later (RP-3, karyos#859).
     path_sent: Option<u64>,
-    /// The endpoints on which its first sends submitted DATA since the last
-    /// [`Outbound::take_first_sends`] (karyos#1619).
+    /// The endpoints on which its first sends submitted DATA, or its removal
+    /// an EOS, since the last [`Outbound::take_first_sends`] (karyos#1619).
     first_sends: FirstSends,
     /// Its removal linger, once removing (driver-network-agents.md §7).
     removal: Option<Box<removal::Removal>>,
@@ -2268,8 +2268,9 @@ impl<T: StreamTerms> Outbound<T> {
         Ok(work)
     }
 
-    /// The endpoints on which its first sends submitted DATA since the last
-    /// call: whose turn the sender ends there (karyos#1619).
+    /// The endpoints on which its first sends submitted DATA, or its removal
+    /// an EOS, since the last call: whose turn the sender ends there
+    /// (karyos#1619).
     pub(crate) fn take_first_sends(&mut self) -> FirstSends {
         std::mem::replace(&mut self.first_sends, [None; MAX_ROUTES])
     }
@@ -3323,7 +3324,7 @@ const _: () = assert!(
 /// with the epoch it refused in.
 pub(crate) type Limited = [Option<(EndpointId, BackendEpoch)>; MAX_ROUTES];
 
-/// The endpoints on which a publication's first sends submitted DATA
+/// The endpoints on which a publication submitted DATA or an EOS
 /// ([`Outbound::take_first_sends`]), one per route.
 pub(crate) type FirstSends = [Option<EndpointId>; MAX_ROUTES];
 

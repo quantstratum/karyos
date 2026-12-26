@@ -30,13 +30,12 @@
 //! The counts of a path on which nobody sends any more end after [`QUIET`]
 //! cycles.
 //!
-//! The end of stream frames of removed publications do not take turns: a
-//! lane sends one and then waits an interval, so none keeps another from
-//! sending for long. They come after all first sends, though. While those of
-//! other publications fill the buffer in every cycle, a removed one finds no
-//! room for its frames, and once its linger is over it is given up
-//! (`removals_undrained`) and its receivers end at their liveness timeout.
-//! An order among the removed ones would not change that.
+//! A removed publication sends its end of stream frames in its turn, behind
+//! its own first sends (karyos#1622), and one that is the first to leave ends
+//! the turn as DATA does. So other publications that fill the buffer cannot
+//! keep it from ending its stream, and many removals at once cannot keep the
+//! others from sending: a turn of theirs is one frame per lane and
+//! destination, and the next frame of a lane waits an interval.
 
 use std::cmp::Reverse;
 
@@ -80,8 +79,8 @@ struct Turn {
 pub(super) struct Turns {
     /// Every index of the publications once (allocated at creation).
     order: Vec<Turn>,
-    /// The endpoints that took DATA this cycle, each with the place of the
-    /// first one that sent there (allocated at creation).
+    /// The endpoints that took DATA or an EOS this cycle, each with the place
+    /// of the first one that sent there (allocated at creation).
     taken: Vec<(EndpointId, usize)>,
 }
 
@@ -117,7 +116,7 @@ impl Turns {
     }
 
     /// Notes the endpoints on which the publication at `place` submitted
-    /// DATA: where it was the first, its turn is over.
+    /// DATA or an EOS: where it was the first, its turn is over.
     pub(super) fn sent(&mut self, place: usize, endpoints: FirstSends) {
         for endpoint in endpoints.into_iter().flatten() {
             if self.taken.iter().any(|(taken, _)| *taken == endpoint) {
@@ -128,6 +127,12 @@ impl Turns {
                 self.taken.push((endpoint, place));
             }
         }
+    }
+
+    /// Whether `endpoint` took DATA or an EOS in the cycle that ended last,
+    /// or in this one until now.
+    pub(super) fn took(&self, endpoint: EndpointId) -> bool {
+        self.taken.iter().any(|(taken, _)| *taken == endpoint)
     }
 
     /// Ends the cycle: brings the claims up to date and orders by them.
