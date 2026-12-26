@@ -16,7 +16,7 @@
 //!   channel with `paths` sends on one endpoint per path, bound to that
 //!   path's interface address, every path toward the channel's group: one
 //!   routed publication. Refused while the sockets cannot be isolated per
-//!   path ([`SocketOps::isolates_paths`], owner item 12), as subscriptions
+//!   path ([`Backend::isolates_paths`], owner item 12), as subscriptions
 //!   are. Unicast paths are paired (owner item 11, karyos#1043): path `i`
 //!   binds the address of its interface and sends to its own endpoint.
 //!   Item 12 also covers the sending side: each path's socket must pick its
@@ -24,13 +24,12 @@
 //! - **Readers.** Each lane's sender reader is a required participant of
 //!   its log with an L_send reservation (S2 2.1), so a publisher never
 //!   overruns what the sender has not sent.
-//!
-//! [`SocketOps::isolates_paths`]: karyos_io::sockets::ops::SocketOps::isolates_paths
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use crate::embedded::StreamTerms;
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::channel::{ControlMode, Destination, FlowControl, Interface, UdpConfig};
 use karyos_protocol::network::{Alias, Identity, Lanes, TermParams};
 use karyos_sys::frame::Lane;
@@ -165,13 +164,23 @@ fn paired_sources_owned(channel: &UdpConfig) -> Result<(), DriverError> {
         if ip.is_unspecified() {
             continue;
         }
-        if let Err(error) = std::net::UdpSocket::bind(SocketAddr::new(*ip, 0))
-            && error.kind() == std::io::ErrorKind::AddrNotAvailable
-        {
+        if unassigned(*ip) {
             return Err(DriverError::UnknownInterface { interface: *ip });
         }
     }
     Ok(())
+}
+
+/// Whether no interface of this host has `address`, as a bind there says.
+pub(super) fn unassigned(address: IpAddr) -> bool {
+    unassigned_with(address, std::net::UdpSocket::bind)
+}
+
+/// [`unassigned`] with the bind given (tests). Any other error, such as a
+/// process out of descriptors, says nothing about the address.
+fn unassigned_with<T>(address: IpAddr, bind: impl Fn(SocketAddr) -> std::io::Result<T>) -> bool {
+    bind(SocketAddr::new(address, 0))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrNotAvailable)
 }
 
 /// A path of a publication: the local address its endpoint binds, and
@@ -309,7 +318,7 @@ pub(crate) fn strategy_of(channel: &UdpConfig) -> Result<Strategy, DriverError> 
     }
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Creates an aggregate publication, as [`EmbeddedDriver::add_aggregate`]
     /// does, whose lanes the sender agent sends over `channel` (control
     /// path). The publication is posted to the agents; its state is
@@ -753,7 +762,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             .and_then(|()| super::subscribe::paired_paths_on_distinct_interfaces(channel))
         {
             net.count_paths_refused();
-            return Err(error);
+            return Err(super::subscribe::path_refusal::<B>(channel, error));
         }
         let (destination, binds) = route(channel, allowlist.is_some())?;
         let max_destinations = net.max_destinations();

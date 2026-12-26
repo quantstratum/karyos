@@ -5,11 +5,12 @@
 //! commands that hand hooks and journals to the agents, and their answers
 //! queued for the conductor, which owns the journals' table entries.
 
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::network::{Alias, Identity};
 use karyos_protocol::trace_hook::{NetJournal, NetSide, PublicationIdentity};
 use karyos_sys::frame::Lane;
 
-use super::{NetBackend, Network, NetworkPublicationState};
+use super::{Network, NetworkPublicationState};
 use crate::agents::net_trace::{JournalFacts, TraceHook};
 use crate::agents::{AgentCommand, AgentEvent, AgentLink, EndpointId};
 use crate::embedded::StreamTerms;
@@ -70,10 +71,10 @@ pub(crate) enum TraceEvent {
 impl TraceEvent {
     /// Hands the trace event `event` is to `trace`; any other event comes
     /// back.
-    pub(crate) fn route<T: StreamTerms>(
-        event: AgentEvent<NetBackend, T>,
+    pub(crate) fn route<T: StreamTerms, B: Backend>(
+        event: AgentEvent<B, T>,
         trace: impl FnOnce(Self),
-    ) -> Option<AgentEvent<NetBackend, T>> {
+    ) -> Option<AgentEvent<B, T>> {
         let traced = match event {
             AgentEvent::NetworkTraceSet { previous, .. } => {
                 // The agent closed the journals the previous hook held; the
@@ -122,8 +123,8 @@ pub(crate) struct Traced {
     pub(crate) registration: u64,
 }
 
-impl<T: StreamTerms> Network<T> {
-    fn link(&self, side: NetSide) -> &AgentLink<NetBackend, T> {
+impl<T: StreamTerms, B: Backend> Network<T, B> {
+    fn link(&self, side: NetSide) -> &AgentLink<B, T> {
         match side {
             NetSide::Sender => &self.links.sender,
             NetSide::Receiver => &self.links.receiver,

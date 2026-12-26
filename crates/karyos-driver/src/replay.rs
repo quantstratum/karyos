@@ -42,6 +42,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use karyos_io::backend::driver::Backend;
 use karyos_sys::frame::{FRAME_ALIGNMENT, Lane};
 use karyos_sys::local_gap::GapReason;
 use karyos_sys::log_buffer::{
@@ -358,7 +359,7 @@ pub(crate) struct ReplayTargets {
     targets: Vec<(AggregateHandle, Arc<AtomicBool>)>,
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Makes a replay target: a one-lane image joined at `config.join`,
     /// exposed as an aggregate of lane streams, and the feed that writes
     /// it.

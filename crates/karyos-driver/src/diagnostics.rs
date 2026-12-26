@@ -68,6 +68,14 @@ pub enum ErrorCode {
     /// and the half, 1 for sending and 2 for receiving; the message has the
     /// address and the reason.
     EndpointHalfFailed = 14,
+    /// A network agent failed or panicked (DN-9): the driver's network does
+    /// nothing more. The key is the agent, 1 for the sender and 2 for the
+    /// receiver.
+    NetworkAgentFailed = 15,
+    /// Unstable until R-CORE-26. The backend of the network said that nothing
+    /// is left to serve (ADR-0145 rule 9): the driver entered its terminal
+    /// state. The key is zero.
+    BackendEnded = 16,
 }
 
 /// The agent that reported an error.
