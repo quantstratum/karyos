@@ -6118,15 +6118,16 @@ fn a_removal_repairs_an_abandoned_last_message() {
 }
 
 /// karyos#1663, end to end: the only path that holds the last message has its
-/// endpoint reset while another socket has its port, for `taken` ms. The other
-/// path's heartbeats go on meanwhile. The image lives, asks for nothing, and
-/// gets the message once the port is free.
+/// endpoint reset while another socket has its port, for `taken` ms or for
+/// good. The other path's heartbeat announces the message and a repair on that
+/// path sends it, unless the reset ended before. The image lives and gets it
+/// once, without the port.
 #[test]
 fn a_long_reset_of_the_path_that_holds_the_last_message_keeps_the_image() {
     use karyos_sys::log_buffer::{AppendOptions, Role};
     use karyos_sys::rate_limit::{Rate, RatePolicy};
 
-    for taken in [0, 80, 100, 900] {
+    for taken in [Some(0), Some(80), Some(100), Some(900), None] {
         // The rate holds the second message for up to 20 ms, so that it is
         // still held when the reset starts.
         let (_word, mut spec) = open_guard_spec();
@@ -6168,23 +6169,25 @@ fn a_long_reset_of_the_path_that_holds_the_last_message_keeps_the_image() {
         let start = rig.now;
         let mut seen = Vec::new();
         let mut freed = false;
-        while rig.now - start < (taken + 300) * MS {
+        while rig.now - start < (taken.unwrap_or(1_000) + 300) * MS {
             rig.round(true);
-            if !freed && rig.now - start >= taken * MS {
+            if !freed && taken.is_some_and(|taken| rig.now - start >= taken * MS) {
                 freed = !rig.endpoints.take_occupied().is_empty();
             }
             while let Some(message) = poll_message(&mut reader.1) {
-                assert!(message[0] == 0 || freed, "taken {taken}: sent by no path");
+                let late = message[0] == 1 && rig.now - start > 150 * MS;
+                assert!(!late, "taken {taken:?}: it waited for the port");
                 seen.push(message[0]);
             }
         }
-        assert!(freed, "taken {taken}: the reset found its port taken");
-        assert_eq!(seen, [0, 1], "taken {taken}");
+        assert_eq!(freed, taken.is_some(), "the reset found its port taken");
+        assert_eq!(rig.endpoints.is_active(a2), freed, "taken {taken:?}");
+        assert_eq!(seen, [0, 1], "taken {taken:?}");
         assert!(rig.agents.receiver.role.loss_counters(slot).is_some());
-        assert_eq!(rig.events.len(), 1, "taken {taken}: {:?}", rig.events);
-        let counters = rig.agents.sender.role.counters();
-        assert_eq!(counters.naks, 0, "taken {taken}: {counters:?}");
-        assert!(counters.heartbeats_sent > 0);
+        assert_eq!(rig.events.len(), 1, "taken {taken:?}: {:?}", rig.events);
+        let repairs = rig.agents.sender.role.counters().repairs;
+        let waits = taken.is_none_or(|taken| taken > 100);
+        assert!(repairs > 0 || !waits, "taken {taken:?}");
     }
 }
 

@@ -816,11 +816,13 @@ impl<T: StreamTerms> Outbound<T> {
         let bound = usize::from(STAGED_PER_LANE);
         let drr = config;
         let sender = LaneSender::new(config, &queues, bound).map_err(|_| OutboundError::Lanes)?;
-        let tracks = (0..lanes)
-            .map(|_| LaneTrack {
+        let tracks = readers
+            .iter()
+            .map(|reader| LaneTrack {
                 staged: VecDeque::with_capacity(bound),
                 submitted: None,
-                high: 0,
+                // Where the lane begins: nothing below it is sent here.
+                high: reader.position(),
                 unsent: false,
                 mismatched: false,
                 waiting: false,
@@ -3365,6 +3367,18 @@ pub(crate) mod testing {
         lanes: u8,
         reliable: bool,
     ) -> (Box<Outbound>, TestLog) {
+        outbound_routed_joined(routes, alias, term, (lanes, 0), reliable)
+    }
+
+    /// [`outbound_routed`], whose readers join each lane after `before`
+    /// messages of 1000 bytes.
+    pub(crate) fn outbound_routed_joined(
+        routes: &[(EndpointId, SocketAddr)],
+        alias: Alias,
+        term: TermParams,
+        (lanes, before): (u8, u8),
+        reliable: bool,
+    ) -> (Box<Outbound>, TestLog) {
         let (endpoint, destination) = routes[0];
         build(
             endpoint,
@@ -3373,7 +3387,7 @@ pub(crate) mod testing {
             term,
             lanes,
             reliable,
-            0,
+            before,
             Some(routes),
             None,
             0,
