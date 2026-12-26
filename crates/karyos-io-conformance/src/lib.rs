@@ -24,10 +24,7 @@
 //! - a commit of a frame that was claimed before the link went down;
 //! - `share_recv` and `shared_recv_failed`;
 //! - `submit_borrowed`, and a queue with the timed route;
-//! - frames in flight at a close, and what a reset says of them;
-//! - a backend that finishes work without traffic: its case is in the list, and
-//!   is [`Outcome::NotRun`] until the driver asks an idle half for its
-//!   completions (karyos#1588).
+//! - frames in flight at a close, and what a reset says of them.
 //!
 //! [`cable::Cable`] is a backend in memory without any socket, over which
 //! the suite tests itself.
