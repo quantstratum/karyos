@@ -4,7 +4,8 @@
 
 Usage:
   release-notices.py generate --artifact NAME --target TRIPLE --out FILE
-                              (--binary FILE | --libraries NAME[,NAME...])
+                              [--workspace DIR] [--package NAME]
+                              (--binary FILE | --libraries NAME[,NAME...] | --no-libraries)
   release-notices.py check [--require-rust-src]
   release-notices.py rust-std
 
@@ -590,9 +591,17 @@ def print_rust_std(root: str, rustc: str) -> str:
     return "\n".join(out).rstrip("\n") + "\n"
 
 
-def notices(root: str, artifact: str, target: str, libraries: list, host: bool) -> str:
+def notices(
+    root: str,
+    artifact: str,
+    target: str,
+    libraries: list,
+    host: bool,
+    workspace: str = None,
+    package: str = None,
+) -> str:
     cargo, rustc = os.environ.get("CARGO", "cargo"), os.environ.get("RUSTC", "rustc")
-    found = linked(root, cargo, ARTIFACTS[artifact], target)
+    found = linked(workspace or root, cargo, package or ARTIFACTS[artifact], target)
     rows = table(root, "crates.tsv", 6)
     out = ["Third-party notices of %s" % artifact, "target: %s" % target, "",
            "%s is under the Apache License 2.0 (LICENSE.md). It contains the code named" % artifact,
@@ -638,7 +647,8 @@ def notices(root: str, artifact: str, target: str, libraries: list, host: bool) 
     for file, text in repository_notices(root, found).items():
         out += [RULE, "Code that this repository includes: %s" % file, "", text]
     out += [RULE, "The Rust standard library", "", rust_std(root, rustc, target, host)]
-    out += library_sections(root, target, libraries)
+    if libraries is not None:
+        out += library_sections(root, target, libraries)
     text = "\n".join(out + [RULE]) + "\n"
     return text + "End of the third-party notices of %s for %s; SHA-256 of the lines above: %s\n" % (
         artifact, target, hashlib.sha256(text.encode("utf-8")).hexdigest())
@@ -650,21 +660,39 @@ def main() -> int:
     parser.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     commands = parser.add_subparsers(dest="command", required=True)
     generate = commands.add_parser("generate")
-    generate.add_argument("--artifact", choices=sorted(ARTIFACTS), required=True)
+    generate.add_argument("--artifact", required=True)
+    generate.add_argument("--workspace")
+    generate.add_argument("--package")
     generate.add_argument("--target", choices=LINUX + MACOS, required=True)
     generate.add_argument("--out", required=True)
     which = generate.add_mutually_exclusive_group(required=True)
     which.add_argument("--binary")
     which.add_argument("--libraries")
+    which.add_argument("--no-libraries", action="store_true")
     check = commands.add_parser("check")
     # CI sets it: there a comparison that was not made is a failure.
     check.add_argument("--require-rust-src", action="store_true")
     commands.add_parser("rust-std")
     args = parser.parse_args()
+    if args.command == "generate" and not args.package and args.artifact not in ARTIFACTS:
+        parser.error("--package is required when --artifact is not one of: %s" % ", ".join(sorted(ARTIFACTS)))
     try:
         if args.command == "generate":
-            names = args.libraries.split(",") if args.libraries else libraries_of(args.binary, args.target)
-            text = notices(args.root, args.artifact, args.target, names, True)
+            if args.no_libraries:
+                names = None
+            elif args.libraries:
+                names = args.libraries.split(",")
+            else:
+                names = libraries_of(args.binary, args.target)
+            text = notices(
+                args.root,
+                args.artifact,
+                args.target,
+                names,
+                True,
+                workspace=args.workspace,
+                package=args.package,
+            )
             with open(args.out, "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
         elif args.command == "check":
