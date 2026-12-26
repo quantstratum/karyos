@@ -219,3 +219,30 @@ fn a_head_paid_in_parts_keeps_the_turn_of_its_lane() {
     let report = f.serve(6 * SECOND);
     assert_eq!(served(&report, 1), 64);
 }
+
+/// Under a byte rate a later frame of a large message costs its
+/// bytes, so it takes none while another lane or a repair waits.
+#[test]
+fn a_later_frame_that_costs_bytes_waits() {
+    for repair in [false, true] {
+        let mut f = Fixture::new(2, Some(byte_rate()));
+        f.accept(4);
+        f.stage_with(0, MAX_FRAME, 1, None);
+        f.stage_with(0, MAX_FRAME, 1, None);
+        let report = f.serve(0);
+        assert_eq!(served(&report, 0), Q);
+        f.stage_with(1, 64, 0, None);
+        let _ = f.serve(0);
+        assert_eq!(f.sender.drr().waiting(), Some(0));
+        if repair {
+            assert!(!f.gate.affords_repair(256, 1));
+        }
+        let report = f.serve(SECOND);
+        assert_eq!(
+            (served(&report, 0), served(&report, 1)),
+            (0, 0),
+            "repair {repair}"
+        );
+        assert_eq!(f.gate.byte_tokens(), Some(64), "repair {repair}");
+    }
+}
