@@ -969,10 +969,17 @@ pub trait TxBackend {
     /// Reports completion events within `budget`. Copied sockets report
     /// none (decision O-10).
     ///
-    /// The driver calls this once per duty cycle for each transmit half it
-    /// holds, including when it has nothing to send, with a budget of at
-    /// least two items so a backend may do bounded work of its own beside
-    /// a completion (#1588).
+    /// The driver calls this once in each duty cycle for each transmit half
+    /// that it holds, before it sends, and also when it has nothing to send
+    /// (karyos#1588). So a backend may do bounded work of its own here: the
+    /// budget has at least two datagrams and two operations, one of them for
+    /// that work beside a completion.
+    ///
+    /// Events and [`Spent::datagrams`] count as work of the driver's cycle;
+    /// [`Spent::ops`] and [`Spent::bytes`] do not, since asking a device that
+    /// has nothing is no reason to stay awake. After a cycle without work the
+    /// driver can sleep, as long as its idle strategy allows, before it calls
+    /// again.
     fn poll_completions<H: CompletionHandler>(
         &mut self,
         budget: Budget,

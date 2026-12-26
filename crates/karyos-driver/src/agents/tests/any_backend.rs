@@ -3,9 +3,6 @@
 //! The agents and the endpoint table over a backend that is not the sockets
 //! one (ADR-0145 step 4, karyos#1566): its halves are not `Send`, its seats can
 //! refuse to open and its resets and retirements can take several cycles.
-//!
-//! Left for karyos#1588: the end to end case of a backend that finishes work
-//! without traffic, whose completions no agent polls for yet.
 
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
@@ -18,8 +15,8 @@ use karyos_io::backend::driver::{
 use karyos_io::backend::{
     BackendEpoch, Budget, CancelOutcome, ClaimError, CompletionHandler, CompletionOutcome,
     FlushOutcome, FlushRequest, InstanceId, OpenError, QueueError, ReturnReason, RouteError,
-    RouteId, RxBackend, RxHandler, RxOutcome, SenderGate, SenderToken, SubmissionId, TxBackend,
-    TxEntry, TxItemOutcome, TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    RouteId, RxBackend, RxHandler, RxOutcome, SenderGate, SenderToken, Spent, SubmissionId,
+    TxBackend, TxEntry, TxEvent, TxItemOutcome, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::backend::{Sockets, SocketsHeld};
@@ -31,6 +28,8 @@ use super::super::endpoints::{EndpointError, EndpointEvent, Endpoints};
 use super::halves::thread_of;
 use super::*;
 use crate::agents::test_backend::{OnDrop, scripted};
+
+mod completions;
 
 /// A call that the backend, a seat or a half got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,6 +94,13 @@ pub(crate) struct Device {
     /// How often the backend was polled, and the last time it got.
     pub(crate) polls: usize,
     pub(crate) now: u64,
+    /// The calls for completions: of which half, and with what budget.
+    pub(crate) completed: Vec<(InstanceId, Budget)>,
+    /// What the next one reports, and that it spends beside.
+    pub(crate) events: Vec<TxEvent>,
+    pub(crate) spends: Spent,
+    /// A TX half has work that only such a call does.
+    pub(crate) works: bool,
 }
 
 impl Device {
@@ -212,11 +218,13 @@ impl<O: SocketOps + Send + 'static> Local<O> {
         Seats {
             tx: LocalSeat {
                 half: seats.tx,
+                device: Arc::clone(&self.device),
                 calls: self.calls.clone(),
                 refuse: self.refuse == Some(AgentKind::Sender),
             },
             rx: LocalSeat {
                 half: seats.rx,
+                device: Arc::clone(&self.device),
                 calls: self.calls.clone(),
                 refuse: self.refuse == Some(AgentKind::Receiver),
             },
@@ -343,6 +351,7 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
 
 pub(crate) struct LocalSeat<H> {
     half: Box<H>,
+    device: Arc<Mutex<Device>>,
     calls: Calls,
     refuse: bool,
 }
@@ -351,6 +360,7 @@ pub(crate) struct LocalSeat<H> {
 /// compiler checks wherever an agent holds one.
 pub(crate) struct LocalHalf<H> {
     half: Box<H>,
+    device: Arc<Mutex<Device>>,
     calls: Rc<Calls>,
 }
 
@@ -378,6 +388,7 @@ impl<H: Side> Seat for LocalSeat<H> {
         }
         Ok(LocalHalf {
             half: self.half,
+            device: self.device,
             calls: Rc::new(self.calls),
         })
     }
@@ -416,7 +427,17 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
         budget: Budget,
         handler: &mut H,
     ) -> CompletionOutcome {
-        self.used().poll_completions(budget, handler)
+        let instance = self.half.capabilities().instance;
+        let mut outcome = self.used().poll_completions(budget, handler);
+        let mut device = self.device.lock().unwrap();
+        device.completed.push((instance, budget));
+        device.works = false;
+        outcome.spent = std::mem::take(&mut device.spends);
+        for event in device.events.drain(..) {
+            handler.event(event);
+            outcome.events += 1;
+        }
+        outcome
     }
 
     fn cancel_pending(

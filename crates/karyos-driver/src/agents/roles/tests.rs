@@ -7805,42 +7805,10 @@ mod invariants;
 /// close (karyos#1483).
 mod trusted_guard_close;
 
-#[test]
-fn sender_completion_handler_handles_release_failure_and_stale_epoch() {
-    use karyos_io::backend::{
-        BackendEpoch, CompletionHandler, InstanceId, SendError, SenderToken, SubmissionId, TxEvent,
-    };
-    use std::num::{NonZeroU32, NonZeroU64};
-
-    let epoch1 = BackendEpoch::new(NonZeroU32::new(1).unwrap());
-    let epoch2 = BackendEpoch::new(NonZeroU32::new(2).unwrap());
-    let id_cur = SubmissionId::new(InstanceId::FIRST, epoch2, 0, NonZeroU64::new(1).unwrap());
-    let id_old = SubmissionId::new(InstanceId::FIRST, epoch1, 0, NonZeroU64::new(1).unwrap());
-    let token = SenderToken::new(1);
-
-    let mut handler = super::SenderCompletionHandler::new(epoch2);
-    // Older-epoch events change nothing.
-    handler.event(TxEvent::Released { id: id_old, token });
-    handler.event(TxEvent::SendResult {
-        id: id_old,
-        token,
-        result: Err(SendError::AddressUnavailable),
-    });
-    assert_eq!((handler.released, handler.send_failures), (0, 0));
-
-    // Current-epoch release and failure are recorded.
-    handler.event(TxEvent::Released { id: id_cur, token });
-    handler.event(TxEvent::SendResult {
-        id: id_cur,
-        token,
-        result: Err(SendError::AddressUnavailable),
-    });
-    assert_eq!((handler.released, handler.send_failures), (1, 1));
-}
-
+/// Sockets complete a datagram in its flush, so an idle sender finds no work.
 #[test]
 fn idle_sender_poll_completions_reports_zero_work_on_sockets() {
-    let (mut agents, _links, _endpoints, _a, _b) = two_endpoints();
-    let work = agents.sender.do_work(0).unwrap();
+    let (mut agents, mut halves, _links, _endpoints, _a, _b) = two_endpoints();
+    let work = agents.sender.do_work(&mut halves.sender, 0).unwrap();
     assert_eq!(work, 0, "idle sender with no completion work returns 0");
 }
