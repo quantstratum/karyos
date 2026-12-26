@@ -540,6 +540,24 @@ else
     echo "release-checks-selftest: no rust-src component: the notices of the standard library are not compared"
 fi
 
+# External workspace with --workspace, --package, custom --artifact, and
+# --no-libraries, still using --root for the reviewed tables.
+ext_notices() {
+    mkdir -p "$work/notices/ext"
+    env PATH="$work/notices:$PATH" CARGO="$work/notices/cargo" RUSTC="$work/notices/rustc" \
+        python3 -I "$root/scripts/release-notices.py" --root "$work/notices/root" generate \
+        --workspace "$work/notices/ext" --package karyos-tools --artifact other-bin \
+        --target x86_64-unknown-linux-gnu --no-libraries --out "$work/notices/ext-out"
+}
+expect ok "notices for a package of another workspace without system libraries" "" ext_notices
+if ! grep -qxF -- "Third-party notices of other-bin" "$work/notices/ext-out" \
+    || ! grep -qxF -- "plain 1.0.0" "$work/notices/ext-out" \
+    || grep -qF -- "Dynamic library " "$work/notices/ext-out"; then
+    echo "FAIL: external workspace notices content mismatch" >&2
+    failures=$((failures + 1))
+fi
+rm -f "$work/notices/ext-out"
+
 echo 'const C: &str = "Copyright (c) 2016 Printed";' >"$work/notices/registry/both-2.0.0/src/c.rs"
 refuse_notices "a notice in a source file outside a comment" "both-2.0.0/src/c.rs:1 has a copyright notice that is not in a comment"
 cp "$tables/texts/Unicode-3.0.txt" "$work/notices/registry/plain-1.0.0/LICENSE-MIT"
@@ -556,6 +574,9 @@ rm -r "$work/notices/std/lib/rustlib/x86_64-unknown-linux-gnu"
 refuse_notices "a target without its standard library" "the toolchain has no standard library for x86_64-unknown-linux-gnu"
 rm "$work/notices/registry/plain-1.0.0/LICENSE-MIT"
 refuse_notices "a crate without its licence text" "plain 1.0.0 has no text of its licence"
+rm "$work/notices/registry/plain-1.0.0/LICENSE-MIT"
+expect refuse "external workspace crate without its licence text" "plain 1.0.0 has no text of its licence" ext_notices
+notices_tree
 echo "MIT" >"$work/notices/registry/plain-1.0.0/LICENSE-MIT"
 refuse_notices "a licence file that names the licence and has no text" "plain 1.0.0 has no text of its licence"
 cp "$work/notices/registry/plain-1.0.0/LICENSE-MIT" "$work/notices/registry/both-2.0.0/LICENSE"
