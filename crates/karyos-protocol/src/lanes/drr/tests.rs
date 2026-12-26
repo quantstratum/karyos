@@ -757,3 +757,6 @@ fn a_saturated_lane_three_is_served_every_open_round() {
         .0
     );
 }
+
+/// Lanes that a shared rate holds (karyos#1644).
+mod held;
