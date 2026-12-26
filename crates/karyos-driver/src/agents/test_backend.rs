@@ -36,6 +36,12 @@ pub(crate) fn scripted() -> Scripted {
 /// Runs its function when it is dropped.
 pub(crate) struct OnDrop(pub(crate) Box<dyn FnMut() + Send>);
 
+impl std::fmt::Debug for OnDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnDrop")
+    }
+}
+
 impl Drop for OnDrop {
     fn drop(&mut self) {
         (self.0)();

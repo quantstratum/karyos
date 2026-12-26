@@ -2137,6 +2137,163 @@ fn rttm_probes_measure_bound_paths() {
     );
 }
 
+/// karyos#1610: evicting a silent path when `max_paths` are full (both via
+/// ANNOUNCE and via SOLICIT) reports the loss to `ReceiverRole::mark_path_lost`
+/// so the path's RTT state is rebound.
+#[test]
+fn evicting_a_silent_path_by_announce_or_solicit_reports_loss_to_receiver() {
+    use std::sync::atomic::Ordering;
+
+    use karyos_protocol::network::{ChallengeBlock, SetupAnnounce, SetupAnswer};
+
+    use crate::sessions::NonceSource;
+    use crate::sessions::receive::{AnnounceOutcome, AnswerOutcome, BindingKey, ReadyOutcome};
+
+    struct SeqNonce(u64);
+    impl NonceSource for SeqNonce {
+        fn nonce(&mut self) -> Option<[u64; 2]> {
+            self.0 += 1;
+            Some([self.0, 1])
+        }
+    }
+
+    RTT_CLOCK.store(0, Ordering::Relaxed);
+    let config = AgentConfig::default();
+    let (_sender, mut role) = receiver_with(config);
+    role.clock = rtt_clock;
+    let (mut image, _) = installed_image();
+    let (key, identity) = (image.key, image.identity);
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let announce = SetupAnnounce {
+        alias: key.alias,
+        identity,
+        term,
+        lane_count: 1,
+    };
+    let mut nonces = SeqNonce(0);
+    let AnnounceOutcome::Challenge(challenge) =
+        role.sessions.announce(key, &announce, 0, &mut nonces)
+    else {
+        panic!("expected challenge");
+    };
+    let boot_id = role.sessions.boot_id();
+    let answer_for = |nonce| SetupAnswer {
+        alias: key.alias,
+        identity,
+        term,
+        challenge: ChallengeBlock {
+            receiver_boot_id: boot_id,
+            nonce,
+        },
+        joins: Lanes::new(&[0]).unwrap(),
+    };
+    let AnswerOutcome::CreateImage { slot, .. } =
+        role.sessions
+            .answer(key, &answer_for(challenge.challenge.nonce), 1, || true)
+    else {
+        panic!("expected CreateImage");
+    };
+    let ReadyOutcome::Installed(slot) = role.sessions.image_ready(slot, 2) else {
+        panic!("expected Installed");
+    };
+    image.slot = slot;
+    role.images.push(image);
+    role.subscriptions
+        .push((key.endpoint, key.alias.stream_id, 65_536, true, false));
+
+    let (events, _link) = event_ring();
+    let src = |port: u16| SocketAddr::from((std::net::Ipv4Addr::new(10, 0, 0, 1), port));
+
+    // Bind paths 1..=3 via intake ANNOUNCE + ANSWER.
+    for (idx, port) in [4001u16, 4002, 4003].into_iter().enumerate() {
+        let at = 10_000_000 * (u64::try_from(idx).unwrap() + 1);
+        intake(&mut role, &events, at).control(src(port), Control::SetupAnnounce(announce));
+        let (_, Control::Challenge(ch)) = role.posted_challenges.pop().unwrap() else {
+            panic!("expected RspChallenge");
+        };
+        intake(&mut role, &events, at + 1).control(
+            src(port),
+            Control::SetupAnswer(answer_for(ch.challenge.nonce)),
+        );
+    }
+    assert_eq!(role.sessions.paths().live(slot), 4);
+
+    // Give path 0 and path 1 non-initial RTT samples so `mark_path_lost` is observable.
+    for path in [0usize, 1] {
+        let probe = role.images[0].rtt.due(path, 1_000).unwrap();
+        role.images[0].rtt.submitted(probe, 1_000);
+        let _ = role.images[0]
+            .rtt
+            .reply(path, probe.generation, probe.probe_id, 4_001_000);
+        assert_ne!(role.images[0].rtt.estimate(path), config.rtt.rtt_initial);
+    }
+
+    // Keep paths 1..=3 fresh at 900 ms so path 0 (silent since 1 ns) is evicted by ANNOUNCE at 1.5 s.
+    for port in [4001u16, 4002, 4003] {
+        let k = BindingKey {
+            endpoint: key.endpoint,
+            source: src(port),
+            alias: key.alias,
+        };
+        assert!(role.sessions.paths_mut().path_hb(k, 900_000_000).is_some());
+    }
+    intake(&mut role, &events, 1_500_000_000).control(src(4004), Control::SetupAnnounce(announce));
+    let (_, Control::Challenge(ch)) = role.posted_challenges.pop().unwrap() else {
+        panic!("expected RspChallenge");
+    };
+    intake(&mut role, &events, 1_500_000_001).control(
+        src(4004),
+        Control::SetupAnswer(answer_for(ch.challenge.nonce)),
+    );
+    assert_eq!(
+        role.images[0].rtt.estimate(0),
+        config.rtt.rtt_initial,
+        "ANNOUNCE eviction must call mark_path_lost and rebind RTT"
+    );
+    assert_eq!(role.images[0].stats.inconsistent(), 0);
+
+    // Now keep paths 0 (4004), 2 (4002), 3 (4003) fresh at 2.4 s so path 1 (4001) is silent longest,
+    // and evict path 1 via SOLICIT + ANSWER at 3.0 s.
+    for port in [4004u16, 4002, 4003] {
+        let k = BindingKey {
+            endpoint: key.endpoint,
+            source: src(port),
+            alias: key.alias,
+        };
+        assert!(
+            role.sessions
+                .paths_mut()
+                .path_hb(k, 2_400_000_000)
+                .is_some()
+        );
+    }
+    let solicit_key = BindingKey {
+        endpoint: key.endpoint,
+        source: src(4005),
+        alias: key.alias,
+    };
+    let crate::sessions::receive::SolicitOutcome::Solicit(sol) =
+        role.sessions
+            .solicit(solicit_key, 3_000_000_000, &mut nonces)
+    else {
+        panic!("expected Solicit");
+    };
+    intake(&mut role, &events, 3_000_000_001).control(
+        src(4005),
+        Control::SetupAnswer(answer_for(sol.challenge.nonce)),
+    );
+    assert_eq!(
+        role.images[0].rtt.estimate(1),
+        config.rtt.rtt_initial,
+        "SOLICIT eviction must call mark_path_lost and rebind RTT"
+    );
+    assert_eq!(role.images[0].stats.inconsistent(), 0);
+}
+
 /// The sender's clock in the RTT tests.
 static SENDER_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

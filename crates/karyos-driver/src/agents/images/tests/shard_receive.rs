@@ -468,8 +468,8 @@ fn a_reset_waits_for_the_shards_that_still_hold_the_port() {
 }
 
 /// karyos#1566: a receiver that panics gives its half back while its shards
-/// still run, each with a handle on the same socket. The endpoint retires, and
-/// the port is free once the agent is dropped, which joins the shards.
+/// still run, each with a handle on the same socket. The stop drops the agent,
+/// which joins the shards, and retires the endpoint: the port is free then.
 #[test]
 fn a_receiver_that_panicked_leaves_no_descriptor_of_its_shards() {
     use crate::agents::{AgentCommand, AgentError, AgentKind, guarded};
@@ -493,15 +493,9 @@ fn a_receiver_that_panicked_leaves_no_descriptor_of_its_shards() {
     );
     let retired = rig
         .endpoints
-        .reclaim(&rig.links, &mut rig.agents, halves, |_| {});
+        .reclaim(&rig.links, rig.agents, halves, || now, |_| {});
     assert_eq!(retired, open);
     let bind = || std::net::UdpSocket::bind(address).map(drop);
-    assert_eq!(
-        bind().unwrap_err().kind(),
-        std::io::ErrorKind::AddrInUse,
-        "a shard's handle holds the port"
-    );
-    drop(rig);
     // Another test's child process can hold a copy for a moment (karyos#1573).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while let Err(error) = bind() {

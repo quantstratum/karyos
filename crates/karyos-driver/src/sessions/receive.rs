@@ -105,6 +105,13 @@ pub struct SessionConfig {
     /// (`path_liveness_timeout`, RP-2; provisional default 10 s, the image
     /// liveness timeout).
     pub path_liveness_timeout: u64,
+    /// A path with no fresh evidence for this long may give its place to
+    /// a new address of the same image when `max_paths` are full, in ns
+    /// (`path_evict_silent`, RP-2; default 1 s, 10 `PATH_HB`s of 100 ms).
+    /// Must be several times the publisher's `path_heartbeat_interval`: at
+    /// 1 s or more, an idle but live path counts as silent and can lose
+    /// its place.
+    pub path_evict_silent: u64,
 }
 
 impl Default for SessionConfig {
@@ -121,6 +128,7 @@ impl Default for SessionConfig {
             solicit_attempts: 6,
             max_paths: 4,
             path_liveness_timeout: 10_000_000_000,
+            path_evict_silent: 1_000_000_000,
         }
     }
 }
@@ -173,6 +181,7 @@ impl SessionConfig {
         if self.setup_challenge_timeout == 0
             || self.alias_quarantine == 0
             || self.path_liveness_timeout == 0
+            || self.path_evict_silent == 0
         {
             return Err(SessionConfigError("a timeout is zero"));
         }
@@ -529,6 +538,7 @@ impl ReceiveSessions {
                 .map_err(|_| SessionConfigError("max_images above u32"))?,
             max_paths: config.max_paths,
             path_liveness_timeout: config.path_liveness_timeout,
+            path_evict_silent: config.path_evict_silent,
         })
         .map_err(|_| SessionConfigError("a capacity or budget is zero"))?;
         Ok(Self {
@@ -775,6 +785,7 @@ impl ReceiveSessions {
         &self,
         key: &BindingKey,
         announce: &SetupAnnounce,
+        now: u64,
     ) -> Result<Option<SlotRef>, Ignored> {
         let identity = &announce.identity;
         if self.pending_elsewhere(identity, key) {
@@ -791,11 +802,11 @@ impl ReceiveSessions {
         if !same_alias {
             return Err(Ignored::DuplicateIdentity);
         }
-        match self.paths.image(image) {
-            Some((held, term, lanes, free))
+        match self.paths.image_room(image, now) {
+            Some((held, term, lanes, room))
                 if held == *identity && term == announce.term && lanes == announce.lane_count =>
             {
-                if free {
+                if room {
                     Ok(Some(image))
                 } else {
                     Err(Ignored::PathsFull)
@@ -1148,7 +1159,7 @@ impl ReceiveSessions {
             };
             return AnnounceOutcome::Dropped(self.ignore(reason));
         }
-        let path_of = match self.path_target(&key, announce) {
+        let path_of = match self.path_target(&key, announce, now) {
             Ok(path_of) => path_of,
             Err(reason) => return AnnounceOutcome::Dropped(self.ignore(reason)),
         };
@@ -1327,6 +1338,20 @@ impl ReceiveSessions {
         now: u64,
         reserve: impl FnOnce() -> bool,
     ) -> AnswerOutcome {
+        self.answer_with(key, answer, now, reserve, |_, _, _| {})
+    }
+
+    /// Like [`ReceiveSessions::answer`], reporting any silent path binding
+    /// evicted to make room for a later path to `lost` as image, path and
+    /// key, just as [`ReceiveSessions::timers_with`] does.
+    pub fn answer_with(
+        &mut self,
+        key: BindingKey,
+        answer: &SetupAnswer,
+        now: u64,
+        reserve: impl FnOnce() -> bool,
+        lost: impl FnMut(SlotRef, usize, super::paths::PathKey),
+    ) -> AnswerOutcome {
         let timeout = self.config.setup_challenge_timeout;
         let boot_id = self.boot_id;
         let found = self
@@ -1365,6 +1390,7 @@ impl ReceiveSessions {
                 (nonce, created_at, over),
                 now,
                 reserve,
+                lost,
             );
         }
         let State::Challenged {
@@ -1403,7 +1429,7 @@ impl ReceiveSessions {
             return AnswerOutcome::Dropped(self.ignore(Ignored::Quarantined));
         }
         if let Some(image) = path_of {
-            return self.answer_path(index, image, key, answer, now);
+            return self.answer_path(index, image, key, answer, now, lost);
         }
         if self.elsewhere(&identity, &key) {
             return AnswerOutcome::Dropped(self.ignore(Ignored::DuplicateIdentity));
@@ -1451,6 +1477,7 @@ impl ReceiveSessions {
         (nonce, created_at, over): ([u64; 2], u64, bool),
         now: u64,
         reserve: impl FnOnce() -> bool,
+        lost: impl FnMut(SlotRef, usize, super::paths::PathKey),
     ) -> AnswerOutcome {
         // The caller builds the key from the answer's alias.
         debug_assert_eq!(answer.alias, key.alias);
@@ -1483,7 +1510,7 @@ impl ReceiveSessions {
             if !same {
                 return consumed(self, Ignored::DuplicateIdentity);
             }
-            let outcome = self.answer_path(index, image, key, answer, now);
+            let outcome = self.answer_path(index, image, key, answer, now, lost);
             match outcome {
                 AnswerOutcome::PathBound { .. } => {
                     self.counters.bump(|c| &mut c.solicits_answered);
@@ -1541,6 +1568,7 @@ impl ReceiveSessions {
         key: BindingKey,
         answer: &SetupAnswer,
         now: u64,
+        lost: impl FnMut(SlotRef, usize, super::paths::PathKey),
     ) -> AnswerOutcome {
         if self.active_elsewhere(&answer.identity, &key) != Some(image) {
             if let Some(entry) = self.slots.get_mut(index) {
@@ -1548,9 +1576,15 @@ impl ReceiveSessions {
             }
             return AnswerOutcome::Dropped(self.ignore(Ignored::DuplicateIdentity));
         }
-        let bound =
-            self.paths
-                .offer_later(image, key, answer.identity, answer.term, answer.joins, now);
+        let bound = self.paths.offer_later_with(
+            image,
+            key,
+            answer.identity,
+            answer.term,
+            answer.joins,
+            now,
+            lost,
+        );
         if let Some(entry) = self.slots.get_mut(index) {
             entry.state = State::Free;
         }
