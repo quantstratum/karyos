@@ -1833,3 +1833,36 @@ fn a_failure_of_an_older_epoch_or_of_a_retiring_endpoint_is_dropped() {
     );
     assert_eq!(endpoints.counters().reset_requests, 0);
 }
+
+/// Only two interfaces that are both named, in the same way, are told apart:
+/// index 0 and the unspecified address leave the choice to the system.
+#[test]
+fn an_interface_left_to_the_system_is_not_told_apart() {
+    let on = |interface| {
+        let group = std::net::IpAddr::from([239, 255, 0, 1]);
+        Some(MulticastConfig::new(group, interface))
+    };
+    let index = InterfaceSel::Index;
+    let address = |last| InterfaceSel::Address([10, 77, 0, last].into());
+    let any = InterfaceSel::Address([0; 4].into());
+    for (one, other, apart) in [
+        (index(1), index(2), true),
+        (index(1), index(1), false),
+        (index(0), index(1), false),
+        (address(1), address(2), true),
+        (any, address(1), false),
+        (index(1), address(1), false),
+    ] {
+        assert_eq!(
+            on_two_interfaces(on(one), on(other)),
+            apart,
+            "{one:?} {other:?}"
+        );
+        assert_eq!(
+            on_two_interfaces(on(other), on(one)),
+            apart,
+            "{other:?} {one:?}"
+        );
+    }
+    assert!(!on_two_interfaces(on(index(1)), None));
+}

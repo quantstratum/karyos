@@ -53,6 +53,7 @@ use karyos_client::{ClientSubscription, MessageLimit};
 use karyos_driver::DriverError;
 use karyos_driver::embedded::{AggregateHandle, EmbeddedDriver};
 use karyos_driver::net::NetworkSubscription;
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::channel::{Destination, Security, UdpConfig};
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::Role;
@@ -322,8 +323,8 @@ impl Replicas {
     /// # Errors
     ///
     /// [`ReplicaStartError`].
-    pub fn start(
-        driver: &mut EmbeddedDriver<SharedTerms>,
+    pub fn start<B: Backend>(
+        driver: &mut EmbeddedDriver<SharedTerms, B>,
         archive: &Path,
         location: [u8; 32],
         options: &[ReplicaOption],
@@ -375,8 +376,8 @@ impl Replicas {
     /// # Errors
     ///
     /// [`ReplicaStartError::Subscribe`].
-    pub fn subscribe(
-        driver: &mut EmbeddedDriver<SharedTerms>,
+    pub fn subscribe<B: Backend>(
+        driver: &mut EmbeddedDriver<SharedTerms, B>,
         location: [u8; 32],
         opened: OpenedReplicas,
     ) -> Result<Self, ReplicaStartError> {
@@ -439,7 +440,7 @@ impl Replicas {
     }
 
     /// One duty of every replica; returns whether anything moved.
-    pub fn duty(&mut self, driver: &mut EmbeddedDriver<SharedTerms>) -> bool {
+    pub fn duty<B: Backend>(&mut self, driver: &mut EmbeddedDriver<SharedTerms, B>) -> bool {
         let now = Instant::now();
         let mut worked = false;
         for listener in &mut self.listeners {
@@ -449,7 +450,7 @@ impl Replicas {
     }
 
     /// Drops every reader and subscription, and syncs every store.
-    pub fn shutdown(self, driver: &mut EmbeddedDriver<SharedTerms>) {
+    pub fn shutdown<B: Backend>(self, driver: &mut EmbeddedDriver<SharedTerms, B>) {
         if !self.listeners.is_empty() {
             tracing::info!(counters = ?self.counters, "replicas stopped");
         }
@@ -487,9 +488,9 @@ impl ReplicaListener {
             .ok()
     }
 
-    fn duty(
+    fn duty<B: Backend>(
         &mut self,
-        driver: &mut EmbeddedDriver<SharedTerms>,
+        driver: &mut EmbeddedDriver<SharedTerms, B>,
         now: Instant,
         counters: &mut ReplicaCounters,
     ) -> bool {
@@ -560,9 +561,9 @@ impl ReplicaListener {
     /// Leaves the stream for [`REJOIN_PAUSE`]: the source sees its
     /// receiver gone, then back, and asks again from its start, so payload
     /// this replica lost is sent again (ADR-0102 decision 7).
-    fn leave(
+    fn leave<B: Backend>(
         &mut self,
-        driver: &mut EmbeddedDriver<SharedTerms>,
+        driver: &mut EmbeddedDriver<SharedTerms, B>,
         now: Instant,
         counters: &mut ReplicaCounters,
     ) {
@@ -583,9 +584,9 @@ impl ReplicaListener {
     /// Follows the newest image of the stream from the source's address:
     /// a newer incarnation retires the one followed, and its request
     /// starts again at its start marker.
-    fn follow(
+    fn follow<B: Backend>(
         &mut self,
-        driver: &mut EmbeddedDriver<SharedTerms>,
+        driver: &mut EmbeddedDriver<SharedTerms, B>,
         now: Instant,
         counters: &mut ReplicaCounters,
     ) -> bool {

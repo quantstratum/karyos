@@ -40,7 +40,9 @@ use karyos_archive::recorder::Mode;
 use karyos_archive::server::{ArchiveHost, HostRecording, HostRefusal, replay_session_id};
 use karyos_archive::source::Guarded;
 use karyos_driver::embedded::{AggregateHandle, EmbeddedDriver, StreamTerms};
+use karyos_driver::net::DefaultBackend;
 use karyos_driver::replay::{ReplayFeed, ReplayTargetConfig};
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::cnc::StreamKey;
 use karyos_sys::log_buffer::Role;
 
@@ -61,9 +63,10 @@ struct Ended<T: StreamTerms> {
 pub const DEFAULT_REPLAY_LINGER: Duration = Duration::from_secs(5);
 
 /// The Archive's host over a driver: its recordings read the driver's
-/// local streams, and its replays open targets on it.
-pub struct DriverHost<T: StreamTerms> {
-    driver: EmbeddedDriver<T>,
+/// local streams, and its replays open targets on it. `B`, the backend of the
+/// driver's network, is unstable until R-CORE-26.
+pub struct DriverHost<T: StreamTerms, B: Backend = DefaultBackend> {
+    driver: EmbeddedDriver<T, B>,
     ended: (Sender<Ended<T>>, Receiver<Ended<T>>),
     /// Replays that ended, each with when the host saw it, kept for the
     /// linger.
@@ -73,7 +76,7 @@ pub struct DriverHost<T: StreamTerms> {
     unfinished: u64,
 }
 
-impl<T: StreamTerms> core::fmt::Debug for DriverHost<T> {
+impl<T: StreamTerms, B: Backend> core::fmt::Debug for DriverHost<T, B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DriverHost")
             .field("unfinished", &self.unfinished)
@@ -81,10 +84,10 @@ impl<T: StreamTerms> core::fmt::Debug for DriverHost<T> {
     }
 }
 
-impl<T: StreamTerms> DriverHost<T> {
+impl<T: StreamTerms, B: Backend> DriverHost<T, B> {
     /// A host over `driver`.
     #[must_use]
-    pub fn new(driver: EmbeddedDriver<T>) -> Self {
+    pub fn new(driver: EmbeddedDriver<T, B>) -> Self {
         Self {
             driver,
             ended: channel(),
@@ -103,12 +106,12 @@ impl<T: StreamTerms> DriverHost<T> {
 
     /// The driver.
     #[must_use]
-    pub const fn driver(&self) -> &EmbeddedDriver<T> {
+    pub const fn driver(&self) -> &EmbeddedDriver<T, B> {
         &self.driver
     }
 
     /// The driver, to run its duty or add streams.
-    pub const fn driver_mut(&mut self) -> &mut EmbeddedDriver<T> {
+    pub const fn driver_mut(&mut self) -> &mut EmbeddedDriver<T, B> {
         &mut self.driver
     }
 
@@ -174,7 +177,7 @@ impl<T: StreamTerms> DriverHost<T> {
     /// The driver back, for its own shutdown, once the server is stopped
     /// and [`DriverHost::finish_all_ended`] has run.
     #[must_use]
-    pub fn into_driver(self) -> EmbeddedDriver<T> {
+    pub fn into_driver(self) -> EmbeddedDriver<T, B> {
         self.driver
     }
 }
@@ -184,7 +187,7 @@ fn refused(error: &impl core::fmt::Display) -> HostRefusal {
     HostRefusal(error.to_string())
 }
 
-impl<T: StreamTerms + 'static> ArchiveHost for DriverHost<T>
+impl<T: StreamTerms + 'static, B: Backend> ArchiveHost for DriverHost<T, B>
 where
     karyos_driver::agents::data::LaneReader<T>: karyos_archive::recorder::FrameSource + Send,
     ReplayFeed<T>: Send,

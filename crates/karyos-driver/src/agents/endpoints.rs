@@ -35,7 +35,8 @@
 //!   from the first one that finds the half out. An answer that arrived is
 //!   served before the bound. It holds for a half that was called back, not for
 //!   a seat that the agent has not answered yet. Without that bound, as over
-//!   sockets, the table waits.
+//!   sockets, the table waits. An endpoint that was failing already keeps its
+//!   first error, and [`EndpointEvent::HalfOverdue`] reports the bound.
 //! - **Failure.** When an agent refuses a seat, a seat does not open, or a
 //!   command to one agent
 //!   cannot be posted after the other's was, the entry is failing: it is
@@ -185,6 +186,18 @@ pub enum EndpointEvent {
         local: std::net::SocketAddr,
         /// Why.
         failure: BackendFailure,
+    },
+    /// Unstable until R-CORE-26. A half of an endpoint that was failing already
+    /// did not come back within the bound of the backend
+    /// ([`Backend::detach_bound`]), and can still be open.
+    /// [`EndpointEvent::Failed`] follows, with the first error.
+    HalfOverdue {
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The agent. The sender when both halves are out.
+        agent: AgentKind,
+        /// The bound.
+        bound: Duration,
     },
     /// The endpoint failed: both halves are closed and the entry is gone.
     Failed {
@@ -456,6 +469,8 @@ pub struct Endpoints<B: Backend> {
     backend: B,
     /// [`Backend::detach_bound`], asked once.
     detach_bound: Option<Duration>,
+    /// [`Backend::isolates_paths`], asked once.
+    isolates_paths: bool,
     max: usize,
     next: Option<InstanceId>,
     report: TxReport,
@@ -521,6 +536,7 @@ impl<B: Backend> Endpoints<B> {
         Self {
             entries: Vec::with_capacity(max),
             detach_bound: backend.detach_bound(),
+            isolates_paths: backend.isolates_paths(),
             backend,
             max,
             next: Some(InstanceId::FIRST),
@@ -638,9 +654,10 @@ impl<B: Backend> Endpoints<B> {
     /// waits to reopen it has no socket, so a new endpoint would take its port
     /// (karyos#1573). A port 0 bind never conflicts.
     ///
-    /// `multicast` is the group that the new endpoint joins, if any. Endpoints
-    /// of groups on two interfaces share a port, so one of them does not make
-    /// an add on the other interface wait.
+    /// `multicast` is the group that the new endpoint joins, if any. Over a
+    /// backend with isolated paths ([`Backend::isolates_paths`]) the endpoints
+    /// of a group on two interfaces share its port, so one of them does not make
+    /// an add on the other interface wait. Over any other one it does.
     ///
     /// The wait for a half ends at [`Backend::detach_bound`]. Without that
     /// bound, as over sockets, one that never comes back keeps the address
@@ -650,7 +667,8 @@ impl<B: Backend> Endpoints<B> {
         bind.port() != 0
             && self.entries.iter().any(|entry| {
                 entry.local == bind
-                    && !on_two_interfaces(entry.request.multicast, multicast)
+                    && !(self.isolates_paths
+                        && on_two_interfaces(entry.request.multicast, multicast))
                     && matches!(
                         entry.state,
                         State::Detaching { .. }
@@ -1022,6 +1040,11 @@ impl<B: Backend> Endpoints<B> {
             self.counters.bump(|c| &mut c.failed);
         }
         self.counters.overflowed |= overflowed;
+    }
+
+    /// The answer of [`Backend::isolates_paths`].
+    pub(crate) const fn isolates_paths(&self) -> bool {
+        self.isolates_paths
     }
 
     /// The backend's own work at `now` ([`Backend::poll`]), after
@@ -1406,8 +1429,19 @@ impl<B: Backend> Endpoints<B> {
                     && let Some(bound) = self.detach_bound
                     && called.expired(now, bound)
                 {
-                    // Why it failed first says more than the late half.
+                    // Why it failed first says more than the late half, which
+                    // is reported beside it.
                     let error = error.clone();
+                    let agent = if fates[0] == Fate::Done {
+                        AgentKind::Receiver
+                    } else {
+                        AgentKind::Sender
+                    };
+                    on_event(EndpointEvent::HalfOverdue {
+                        endpoint: id,
+                        agent,
+                        bound,
+                    });
                     self.give_up(index, now, error, on_event);
                 }
             }
@@ -1861,6 +1895,11 @@ fn drain(
 /// Whether both are multicast, on interfaces that are named and differ. The
 /// unspecified address and index 0 leave the choice to the system, and an
 /// address and an index can name one interface: neither is told apart.
+///
+/// It matters only over a backend with isolated paths. On the portable sockets
+/// a group port has one receiver for each host: an add on another interface
+/// waits as any other one, and once the first endpoint is in service again it
+/// fails for good.
 fn on_two_interfaces(one: Option<MulticastConfig>, other: Option<MulticastConfig>) -> bool {
     match (one.map(|c| c.interface), other.map(|c| c.interface)) {
         (Some(InterfaceSel::Address(one)), Some(InterfaceSel::Address(other))) => {
