@@ -31,7 +31,7 @@ use karyos_io::backend::{
     TxBackend, TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxTicket,
 };
 use karyos_io::lanes::routes::{MAX_ROUTES, RoutedLaneSender, RoutedStaged, Routes};
-use karyos_io::lanes::{LaneGate, Left, Staged};
+use karyos_io::lanes::{HeadRate, LaneGate, Left, Staged};
 use karyos_protocol::lanes::drr::{Budget, DrrConfig};
 use karyos_sys::log_buffer::{ReadError, ReadOutcome};
 
@@ -645,6 +645,12 @@ impl LaneGate for RoutedGate<'_> {
             .as_deref_mut()
             .is_none_or(|guard| guard.admits(lane));
         guarded && !self.held
+    }
+
+    fn rate(&mut self, lane: usize, head: Staged) -> HeadRate {
+        self.guard
+            .as_deref_mut()
+            .map_or(HeadRate::Paid, |guard| guard.rate(lane, head))
     }
 
     fn aborting(&self, lane: usize) -> bool {

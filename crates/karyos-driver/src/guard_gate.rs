@@ -38,8 +38,11 @@
 //!   a channel's lanes are one publication (GC-5, ACS 15344). A datagram
 //!   costs one message token per message it starts and its length in byte
 //!   tokens. A head the bucket cannot pay for is held in order, never
-//!   skipped; its lane is ineligible, so it forfeits its DRR deficit as any
-//!   lane its gate closed, and with the bucket empty every lane is held.
+//!   skipped. Its lane keeps its DRR deficit and its visit, and while it waits
+//!   no other lane takes tokens (karyos#1644). The sender's scheduler keeps
+//!   that turn; the gate only answers, for the head the sender would send,
+//!   whether it is paid or exempt, can be paid now, or cannot
+//!   ([`LaneGate::rate`]).
 //!   Tokens are reserved when an exposure is permitted and kept once the
 //!   head is reported submitted (or unknown, which may have left). A head
 //!   exposed again while pending is not charged twice; a head that left
@@ -49,8 +52,8 @@
 //!   copy, until the receivers consumed it. A repair that touches one is
 //!   checked and charged as a first send; once it left, the next repair
 //!   there is free. While such a repair waits for the rate, the first sends
-//!   of every lane wait behind it, until the next round of repairs
-//!   (karyos#1635). At the bound, neighbouring ranges are joined, so a
+//!   of every lane that take tokens wait behind it, until the next round of
+//!   repairs (karyos#1635). At the bound, neighbouring ranges are joined, so a
 //!   repair of what was sent between them may be charged too.
 //! - **Control reserve.** With a reserve ([`GuardGate::set_control_reserve`],
 //!   R-CORE-21), the gate keeps a second bucket, of the reserve's message
@@ -99,7 +102,7 @@ use core::num::NonZeroU16;
 use karyos_client::SharedWords;
 use karyos_io::backend::{Exposure, GateDecision, SenderGate, SenderToken, TxQueueId, TxTicket};
 use karyos_io::lanes::routes::{MAX_ROUTES, RoutedLaneSender, RoutedStaged};
-use karyos_io::lanes::{LaneGate, LaneSender, Left, StageError, Staged};
+use karyos_io::lanes::{HeadRate, LaneGate, LaneSender, Left, StageError, Staged};
 use karyos_sys::applied_epoch::{Applied, AppliedEpoch};
 use karyos_sys::frame::FrameType;
 use karyos_sys::frame::Lane;
@@ -196,7 +199,8 @@ pub enum AbortCause {
 pub struct GateCounts {
     /// Exposure checks run.
     pub checks: u64,
-    /// Probes and checks that held a head for its rate: not faults.
+    /// Probes and checks that held a head for its rate: not faults. A head
+    /// that only another lane's wait keeps back is not counted.
     pub rate_held: u64,
     /// Denials because the guard was not the lane's open epoch, once per
     /// incarnation.
@@ -522,6 +526,32 @@ struct State {
     frontier: LaneFrontier,
 }
 
+impl State {
+    /// The position of the next head with `ticket` on some route. Not always
+    /// the lowest position held: a route that lags may still hold one that
+    /// another route sent.
+    fn charge_of(&self, ticket: TxTicket) -> Option<&Charge> {
+        let end = self
+            .heads
+            .iter()
+            .filter_map(VecDeque::front)
+            .find(|entry| entry.ticket == ticket)?
+            .head
+            .end;
+        // In position order, and most often the first.
+        match self.charges.front() {
+            Some(charge) if charge.head.end == end => Some(charge),
+            _ => {
+                let at = self
+                    .charges
+                    .binary_search_by_key(&end, |charge| charge.head.end)
+                    .ok()?;
+                self.charges.get(at)
+            }
+        }
+    }
+}
+
 impl Charge {
     /// What the bucket pays next for it, in bytes and messages, and whether
     /// that is all it still owes. No more messages than the burst at once.
@@ -533,6 +563,12 @@ impl Charge {
         } else {
             (self.head.length, owed, true)
         }
+    }
+
+    /// Whether it takes no tokens: paid, exempt, or nothing in it costs any,
+    /// as a later part of a large message under a message rate alone.
+    fn is_paid(&self, limiter: &RateLimiter) -> bool {
+        self.charged || self.exempt || (self.head.messages == 0 && limiter.policy().bytes.is_none())
     }
 
     /// Whether the bucket holds the next payment.
@@ -1655,7 +1691,8 @@ impl SenderGate for GuardGate {
                 match limiter.as_mut() {
                     None => charge.exempt = true,
                     Some(limiter) => {
-                        if self.repair_waits || !charge.pay(limiter) {
+                        let waits = self.repair_waits && !charge.is_paid(limiter);
+                        if waits || !charge.pay(limiter) {
                             held = true;
                             break;
                         }
@@ -1773,7 +1810,7 @@ impl GuardGate {
 
     /// Whether the bucket can pay for a repair of what `GuardGate::unsent`
     /// names, of `length` bytes that start `messages` messages. If not, first
-    /// sends wait until a round of repairs ends and none waits
+    /// sends that take tokens wait until a round of repairs ends and none waits
     /// ([`GuardGate::end_repairs`]).
     pub(crate) fn affords_repair(&mut self, length: u64, messages: u64) -> bool {
         let affordable = self
@@ -1863,23 +1900,30 @@ impl LaneGate for GuardGate {
             self.deny_guard(lane, observed);
             return false;
         }
-        if !self.lease_admits(epoch) {
-            return false;
-        }
-        // The lowest position held: the lane's next head on some route.
-        let Some(charge) = self.lanes.get(lane).and_then(|state| state.charges.front()) else {
-            return true;
+        self.lease_admits(epoch)
+    }
+
+    fn rate(&mut self, lane: usize, head: Staged) -> HeadRate {
+        // With no rate, or no record of the head, its exposure decides.
+        let Some(limiter) = self.limiter.as_ref() else {
+            return HeadRate::Paid;
         };
-        let affordable = charge.charged
-            || charge.exempt
-            || self
-                .limiter
-                .as_ref()
-                .is_none_or(|limiter| !self.repair_waits && charge.payable(limiter));
-        if !affordable {
-            bump(&mut self.counts.rate_held, &mut self.counts.overflows);
+        let Some(charge) = self
+            .lanes
+            .get(lane)
+            .and_then(|state| state.charge_of(head.ticket))
+        else {
+            return HeadRate::Paid;
+        };
+        if charge.is_paid(limiter) {
+            return HeadRate::Paid;
         }
-        affordable
+        // A repair that waits for the rate goes before every first send.
+        if !self.repair_waits && charge.payable(limiter) {
+            return HeadRate::Payable;
+        }
+        bump(&mut self.counts.rate_held, &mut self.counts.overflows);
+        HeadRate::Held
     }
 
     fn aborting(&self, lane: usize) -> bool {

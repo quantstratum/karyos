@@ -2529,6 +2529,42 @@ fn nothing_is_unsent_below_where_the_lane_starts() {
     assert_eq!(path.guard_gate().unwrap().unsent(0, 0, u64::MAX), None);
 }
 
+/// karyos#1644: a lane that the rate holds is held at the probe, not denied at
+/// a flush, and the first one held waits for the next token.
+#[test]
+fn the_rate_holds_a_lane_at_its_probe() {
+    let (mut tx, observer, _path, _log) = scripted(4, 1);
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let destination = SocketAddr::from(([127, 0, 0, 1], 41_000));
+    let (mut path, mut log) =
+        outbound_joined(EndpointId(1), AUTH_ALIAS, destination, term, 2, true, 0);
+    path.guard(rated_guard(1), 0).unwrap();
+    for publication in &mut log.publications {
+        for _ in 0..2 {
+            let _ = publication
+                .append(&[1; 1000], AppendOptions::default())
+                .unwrap();
+        }
+    }
+    for _ in 0..4 {
+        observer.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+    }
+    let _ = path.serve(&mut tx, AUTH_BUDGET, None, 1).unwrap();
+    assert_eq!(observer.datagrams_offered(), 1);
+    let checks = |path: &super::Outbound| path.guard_gate().unwrap().counts().checks;
+    let before = checks(&path);
+    let _ = path.serve(&mut tx, AUTH_BUDGET, None, 2).unwrap();
+    assert_eq!(checks(&path), before, "no flush without a token");
+    assert!(path.sender.drr().waiting().is_some());
+}
+
 /// karyos#1635, one path: the lane reads past a datagram that cannot be
 /// sealed, so only a repair can carry it. That repair pays the rate, once,
 /// though nothing was staged before it.

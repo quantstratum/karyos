@@ -2440,6 +2440,55 @@ fn lane_1_nak() -> karyos_protocol::network::Nak {
     nak
 }
 
+/// karyos#1644: as with one path, a lane that the rate holds is held at the
+/// probe, not denied at a flush of each path.
+#[test]
+fn the_rate_holds_a_lane_of_several_paths_at_its_probe() {
+    use karyos_sys::sync::Ordering;
+
+    let (a, observer_a, seen_a) = path(1, 0);
+    let (b, observer_b, _seen_b) = path(2, 0);
+    sent(&observer_a, 8);
+    sent(&observer_b, 8);
+    let mut halves = vec![a, b];
+    let routes = [
+        (EndpointId(1), SocketAddr::from(([127, 0, 0, 1], 41_000))),
+        (EndpointId(2), SocketAddr::from(([127, 0, 0, 2], 41_000))),
+    ];
+    let (mut outbound, mut log) = outbound_routed(&routes, ALIAS, TERM, 2, false);
+    let word = Arc::new(karyos_client::HeapWords::zeroed(1));
+    word.words()[0].store(karyos_sys::guard::created(), Ordering::Release);
+    assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
+    let spec = GuardSpec {
+        lease: None,
+        handoff_bound: 0,
+        word: word as Arc<dyn karyos_client::SharedWords>,
+        cell: Arc::new(karyos_sys::applied_epoch::AppliedEpoch::new()),
+        epoch: 2,
+        empty_since: None,
+        rate: Some(message_rate(1)),
+        reserve: None,
+        policy: None,
+        frontier: Default::default(),
+    };
+    outbound.guard(spec, 0).unwrap();
+    for publication in &mut log.publications {
+        for _ in 0..2 {
+            let _ = publication
+                .append(&[1; 1000], AppendOptions::default())
+                .unwrap();
+        }
+    }
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+    assert_eq!(seen_a.lock().unwrap().len(), 1);
+    let checks = |outbound: &Outbound| outbound.guard_gate().unwrap().counts().checks;
+    let before = checks(&outbound);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+    assert_eq!(checks(&outbound), before, "no flush without a token");
+    let sender = outbound.routed_sender().unwrap();
+    assert!(sender.drr().waiting().is_some());
+}
+
 /// karyos#1635: a round of repairs that its budget ends before it comes to
 /// the repair that waits for the rate does not end that wait: no first send
 /// takes the tokens, whether the round went to a repair that is free or to
@@ -2544,7 +2593,7 @@ fn a_refused_repair_holds_up_no_first_send() {
         (Errno::MSGSIZE, false),
     ] {
         let (mut outbound, _log, mut halves, observer_a, _seen_a, now) =
-            waiting_rig((2, 9), |_, _, now| now);
+            waiting_rig((2, 6), |_, _, now| now);
         assert_eq!(observer_a.remaining_sends(), 0);
         let now = now + SECOND;
         observer_a.push_send(SendResult::Error(errno));

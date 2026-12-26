@@ -285,6 +285,18 @@ fn check(gate: &mut GuardGate, lane: usize, tokens: &[SenderToken]) -> GateDecis
     })
 }
 
+/// What the rate says of `lane`'s next head, whose lane `admits` lets through.
+fn rate_of(gate: &mut GuardGate, lane: usize) -> HeadRate {
+    assert!(gate.admits(lane));
+    let ticket = gate.lanes[lane].heads[0].front().unwrap().ticket;
+    let head = Staged {
+        ticket,
+        charge: u64::from(FRAME),
+        len: FRAME,
+    };
+    gate.rate(lane, head)
+}
+
 fn permit(count: u16) -> GateDecision {
     GateDecision::Permit {
         count: NonZeroU16::new(count).unwrap(),
@@ -441,11 +453,12 @@ fn an_empty_bucket_holds_every_lane_in_order() {
     assert_eq!(f.gate.counts().faults, 0, "a held head is not a fault");
 }
 
-/// A head the bucket cannot pay for holds its lane, which forfeits its
-/// deficit, while another lane whose head fits is served; after a refill
-/// the held head goes first.
+/// A head the bucket cannot pay for holds its lane, which keeps its deficit.
+/// Lane 1 is served before, since the large head is above the residual of lane
+/// 0's first visit. Once lane 0 waits, a small head that the bucket could pay
+/// for leaves only after the large one (karyos#1644).
 #[test]
-fn a_held_lane_does_not_starve_another() {
+fn a_held_lane_keeps_its_deficit_and_its_turn() {
     let policy = RatePolicy {
         messages: Rate {
             per_second: 1000,
@@ -466,17 +479,31 @@ fn a_held_lane_does_not_starve_another() {
     f.accept(4);
     let report = f.serve(0);
     assert_eq!((served(&report, 0), served(&report, 1)), (64, 128));
-    assert!(report.drr.lanes[0].forfeited > 0, "{report:?}");
+    assert_eq!(report.drr.lanes[0].forfeited, 0, "{report:?}");
+    // Two visits' quanta less the small datagram.
+    let deficit = 2 * u64::from(MAX_FRAME) - 64;
+    assert_eq!(f.sender.drr().deficit(0), Some(deficit));
+    assert_eq!(f.sender.drr().waiting(), Some(0));
     assert_eq!(f.gate.last_submitted(lane(0)), small);
     assert_eq!(f.gate.last_submitted(lane(1)), other);
     assert!(f.gate.counts().rate_held > 0);
+    // 64 bytes are left, which a small head of lane 1 does not get.
+    let (_, behind, _) = f.stage(1);
+    f.accept(1);
+    let report = f.serve(0);
+    assert_eq!((served(&report, 0), served(&report, 1)), (0, 0));
     // A second refills the bytes: the held head goes.
     let report = f.serve(SECOND);
-    assert_eq!(served(&report, 0), u64::from(MAX_FRAME));
+    let sent = (served(&report, 0), served(&report, 1));
+    assert_eq!(sent, (u64::from(MAX_FRAME), 0));
     assert_eq!(f.gate.last_submitted(lane(0)), held);
+    let report = f.serve(2 * SECOND);
+    assert_eq!(served(&report, 1), 64);
+    assert_eq!(f.gate.last_submitted(lane(1)), behind);
 }
 
-/// A rate-held lane is ineligible at the probe: it is never flushed.
+/// The probe holds a lane whose head the rate cannot pay for: it is never
+/// flushed.
 #[test]
 fn a_rate_held_lane_is_never_flushed() {
     let mut f = Fixture::new(1, Some(rate(1, 1)));
@@ -1150,7 +1177,7 @@ fn a_policy_the_gate_refuses_is_applied_as_the_stricter() {
     // The largest datagram: more bytes than the refused burst holds.
     let (token, _, _) = f.stage_with(0, MAX_FRAME, 1, None);
     f.gate.set_now(10_000_000_000);
-    assert!(!f.gate.admits(0), "held");
+    assert_eq!(rate_of(&mut f.gate, 0), HeadRate::Held);
     assert_eq!(check(&mut f.gate, 0, &[token]), GateDecision::Deny);
     // Read once: the next serve does not count it again.
     assert_eq!(f.gate.counts().policies_refused, 1);
@@ -1865,17 +1892,19 @@ fn first_sends_wait_behind_a_repair_that_waits() {
         let next = f.stage(0).0;
         assert!(!f.gate.affords_repair(cost.0, cost.1));
         f.gate.set_now(1_000_000_000);
-        assert!(!f.gate.admits(0), "one token, the repair needs more");
+        let held = rate_of(&mut f.gate, 0);
+        assert_eq!(held, HeadRate::Held, "one token, the repair needs more");
         assert_eq!(check(&mut f.gate, 0, &[next]), GateDecision::Deny);
-        assert!(f.gate.admits(1));
+        assert_eq!(rate_of(&mut f.gate, 1), HeadRate::Paid);
         assert_eq!(check(&mut f.gate, 1, &paid), permit(all));
         // It would have gone without the repair.
         f.gate.end_repairs(false);
-        assert!(f.gate.admits(0));
+        assert_eq!(rate_of(&mut f.gate, 0), HeadRate::Payable);
         f.gate.set_now(sends * 1_000_000_000);
         assert!(f.gate.affords_repair(cost.0, cost.1));
         assert!(f.gate.check_repair(0, cost, &mut false));
-        assert!(!f.gate.admits(0), "the repair took them");
+        let held = rate_of(&mut f.gate, 0);
+        assert_eq!(held, HeadRate::Held, "the repair took them");
     }
 }
 
@@ -1908,7 +1937,8 @@ fn a_head_of_more_messages_than_a_lowered_burst_pays_in_parts() {
         // Two, two and one: five seconds. The bytes go with the last part.
         for (at, open) in [(1, false), (2, true), (3, false), (4, true)] {
             f.gate.set_now(at * second);
-            assert_eq!(f.gate.admits(0), open, "{at} s");
+            let rate = rate_of(&mut f.gate, 0);
+            assert_eq!(rate == HeadRate::Payable, open, "{at} s");
             assert_eq!(check(&mut f.gate, 0, &[token]), GateDecision::Deny);
             assert_eq!(bytes(&f), Some(left + at), "{at} s");
         }
@@ -1920,9 +1950,12 @@ fn a_head_of_more_messages_than_a_lowered_burst_pays_in_parts() {
             continue;
         }
         f.gate.set_now(5 * second);
-        assert!(f.gate.admits(0));
+        assert_eq!(rate_of(&mut f.gate, 0), HeadRate::Payable);
         assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
         assert_eq!(f.gate.message_tokens(), Some(0));
         assert_eq!(bytes(&f), Some(left + 5 - u64::from(FRAME)));
     }
 }
+
+/// Lanes that the rate holds, always busy (karyos#1644).
+mod held;

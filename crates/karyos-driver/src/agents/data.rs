@@ -68,7 +68,7 @@ use karyos_io::backend::{
     TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::lanes::routes::MAX_ROUTES;
-use karyos_io::lanes::{LaneGate, LaneSender, Left, SenderFailure, Staged};
+use karyos_io::lanes::{HeadRate, LaneGate, LaneSender, Left, SenderFailure, Staged};
 use karyos_protocol::lanes::drr::{Budget, DrrConfig};
 use karyos_protocol::network::{Alias, Identity, Lanes, MAX_LANES, Nak, NakReply};
 use karyos_sys::log_buffer::{
@@ -237,6 +237,12 @@ impl LaneGate for DataGate<'_> {
             .as_deref_mut()
             .is_none_or(|guard| guard.admits(lane));
         guarded && !self.held && self.sealed_head_admits(lane)
+    }
+
+    fn rate(&mut self, lane: usize, head: Staged) -> HeadRate {
+        self.guard
+            .as_deref_mut()
+            .map_or(HeadRate::Paid, |guard| guard.rate(lane, head))
     }
 
     // Read by a gate that wraps this one (a timed gate, G7); the lane
