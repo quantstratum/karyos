@@ -2117,9 +2117,10 @@ impl<T: StreamTerms> Outbound<T> {
                     return EosSent::Tried {
                         submitted: 0,
                         missed: wanted,
+                        failed: 0,
                     };
                 };
-                let (mut submitted, mut missed, mut full) = (0, 0, false);
+                let (mut submitted, mut missed, mut failed, mut full) = (0, 0, 0, false);
                 let count = outbound
                     .fanout
                     .as_deref()
@@ -2147,7 +2148,7 @@ impl<T: StreamTerms> Outbound<T> {
                         match sent {
                             HeaderSent::Submitted => submitted |= bit(at),
                             HeaderSent::Full | HeaderSent::Later => missed |= bit(at),
-                            HeaderSent::NotSent => {}
+                            HeaderSent::NotSent => failed |= bit(at),
                         }
                     }
                 }
@@ -2156,7 +2157,11 @@ impl<T: StreamTerms> Outbound<T> {
                 {
                     *first = Some(outbound.endpoint);
                 }
-                EosSent::Tried { submitted, missed }
+                EosSent::Tried {
+                    submitted,
+                    missed,
+                    failed,
+                }
             },
         )
     }
