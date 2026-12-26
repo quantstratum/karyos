@@ -121,6 +121,25 @@ pub enum Defect {
     /// A half that opens after its endpoint was dropped does not keep the
     /// address.
     LateHalfForgets,
+    /// The address of an endpoint that is gone waits for a call of another one.
+    AddressWaits,
+    /// A refused join does not give the address back.
+    RefusedJoinKeeps,
+    /// The address of an endpoint that was dropped after a reset opens again, also
+    /// while a half of it is out.
+    LaterEpochForgets,
+    /// A seat that is not open yet does not keep the address of a dropped
+    /// endpoint once the other half has closed.
+    SeatForgets,
+    /// No other endpoint sends while a reset waits for its memory.
+    StopsWhileHeld,
+    /// After the drop of an endpoint whose halves are out no other one sends any
+    /// more.
+    AbandonStops,
+    /// A reopen that finds its address in use takes an epoch all the same.
+    ReopenTakesEpoch,
+    /// An endpoint sends nothing after its own reset while another one is open.
+    MuteAfterReset,
     /// An open without a free queue gives another error.
     HidesNoRoom,
     /// The work that waits for the TX half is never done.
@@ -198,7 +217,7 @@ enum Peer {
 }
 
 /// The endpoints of both ends by address. One is in use as long as its
-/// endpoint, a seat, a half or the device still has its inbox.
+/// endpoint, a seat or a half still has its inbox.
 #[derive(Debug, Default)]
 struct Wire(Mutex<BTreeMap<SocketAddr, Weak<Inbox>>>);
 
@@ -260,12 +279,16 @@ struct Device {
     port: bool,
     /// The endpoints that opened, with their inboxes.
     opened: Vec<(InstanceId, Weak<Inbox>)>,
-    /// What a port has not seen to be free yet.
-    unproven: Vec<(InstanceId, Arc<Inbox>)>,
+    /// A port has not seen yet that an endpoint which is gone left it nothing.
+    unproven: bool,
+    /// Addresses that wait for a call of another endpoint, for a defect.
+    waiting: Vec<(InstanceId, Arc<Inbox>)>,
     /// Addresses that open again whoever has them, for a defect.
     dropped: Vec<SocketAddr>,
     /// The endpoints that were dropped.
     past: Vec<InstanceId>,
+    /// The endpoint of each half that was opened.
+    seated: Vec<InstanceId>,
     /// The only endpoint that still sends, for [`Defect::StopsOthers`].
     alone: Option<InstanceId>,
     failing: Option<AgentKind>,
@@ -277,7 +300,7 @@ struct Device {
     /// When the oldest reset or retirement that waits began, and which.
     waits: Option<(u64, End)>,
     ended: Option<End>,
-    /// What the device never gave back.
+    /// Addresses that never come back, for a defect.
     kept: Vec<Arc<Inbox>>,
 }
 
@@ -289,6 +312,11 @@ impl Device {
             .filter(|(of, _)| *of != instance)
             .filter_map(|(_, inbox)| inbox.upgrade())
             .collect()
+    }
+
+    /// A call of the endpoint `instance` gives back what waited for one.
+    fn called(&mut self, instance: InstanceId) {
+        self.waiting.retain(|(of, _)| *of == instance);
     }
 }
 
@@ -424,8 +452,9 @@ impl Cable {
     /// - Slots come back only in [`TxBackend::poll_completions`].
     /// - A reset and a retirement report the last datagrams that were submitted as
     ///   [`TxItemOutcome::Unknown`].
-    /// - An endpoint that is gone leaves its address and its room only once another
-    ///   one was asked for its completions.
+    /// - An endpoint that is gone leaves its address at once. A new one begins with
+    ///   one free slot until some endpoint has sent, and gets the others in
+    ///   [`TxBackend::poll_completions`].
     /// - A poll gives each datagram that its budget has room for.
     #[must_use]
     pub fn like_a_port(self) -> Self {
@@ -461,6 +490,7 @@ impl Cable {
                 place: place(),
                 wire: Arc::clone(&self.wire),
                 request: endpoint.request,
+                short: endpoint.short,
             },
             rx: RxSeat(place()),
             capabilities,
@@ -502,6 +532,9 @@ impl Cable {
         let mut device = lock(&self.device.0);
         let waits =
             device.held || (endpoint.began.is_some() && device.defect == Some(Defect::EndlessWait));
+        if device.defect == Some(Defect::StopsWhileHeld) {
+            device.alone = waits.then_some(endpoint.instance);
+        }
         if !waits {
             if device.defect == Some(Defect::StopsOthers(why)) {
                 device.alone = Some(endpoint.instance);
@@ -527,7 +560,6 @@ impl Cable {
         {
             return Ok(Progress::NotYet);
         }
-        device.kept.push(Arc::clone(&endpoint.inbox));
         Err(OpenError::BoundExpired)
     }
 }
@@ -554,6 +586,8 @@ pub struct Endpoint {
     stage: Stage,
     /// When the reset or the retirement began.
     began: Option<u64>,
+    /// Begins with one free slot.
+    short: bool,
     device: Handle,
 }
 
@@ -561,18 +595,21 @@ impl Drop for Endpoint {
     fn drop(&mut self) {
         let mut device = lock(&self.device.0);
         device.endpoints = device.endpoints.saturating_sub(1);
-        if device.defect == Some(Defect::ForgetsOldHalves) {
-            device.dropped.push(self.inbox.local);
+        let later = self.epoch != BackendEpoch::FIRST;
+        match device.defect {
+            Some(Defect::ForgetsOldHalves) => device.dropped.push(self.inbox.local),
+            Some(Defect::LaterEpochForgets) if later => device.dropped.push(self.inbox.local),
+            Some(Defect::AbandonStops) if self.unsent.is_none() => {
+                device.alone = Some(self.instance);
+            }
+            Some(Defect::AddressWaits) => {
+                let inbox = Arc::clone(&self.inbox);
+                device.waiting.push((self.instance, inbox));
+            }
+            _ => {}
         }
         device.past.push(self.instance);
-        if device.port {
-            let inbox = Arc::clone(&self.inbox);
-            device.unproven.push((self.instance, inbox));
-        }
-        // What the device did not give back stays in use.
-        if device.held {
-            device.kept.push(Arc::clone(&self.inbox));
-        }
+        device.unproven = device.port;
     }
 }
 
@@ -660,11 +697,12 @@ impl Backend for Cable {
         };
         let shared = forgotten || request.local.port() != 0 && self.has(Defect::SharedAddress);
         let inbox = self.wire.bind(request.local, shared)?;
-        {
+        let short = {
             let mut device = lock(&self.device.0);
             device.endpoints = device.endpoints.saturating_add(1);
             device.opened.push((instance, Arc::downgrade(&inbox)));
-        }
+            device.unproven
+        };
         let endpoint = Endpoint {
             inbox,
             request: *request,
@@ -674,6 +712,7 @@ impl Backend for Cable {
             leaks: Vec::new(),
             stage: Stage::Joined,
             began: None,
+            short,
             device: self.device.clone(),
         };
         let seats = self.seats(&endpoint);
@@ -689,6 +728,10 @@ impl Backend for Cable {
         let mine = (endpoint.instance, endpoint.epoch);
         let refused = rx != mine || tx.of != mine && !self.has(Defect::JoinsAnyTx);
         if refused && !self.has(Defect::JoinsAny) {
+            if self.has(Defect::RefusedJoinKeeps) {
+                let inbox = Arc::clone(&endpoint.inbox);
+                lock(&self.device.0).kept.push(inbox);
+            }
             return Err(OpenError::HalvesNotJoined);
         }
         endpoint.unsent = Some(tx.unsent);
@@ -720,7 +763,11 @@ impl Backend for Cable {
         }
         // The old halves are gone, so only the endpoint uses its address.
         if request.local != endpoint.inbox.local {
-            endpoint.inbox = self.wire.bind(request.local, false)?;
+            let bound = self.wire.bind(request.local, false);
+            if bound.is_err() && self.has(Defect::ReopenTakesEpoch) {
+                endpoint.epoch = endpoint.epoch.next()?;
+            }
+            endpoint.inbox = bound?;
             let place = (endpoint.instance, Arc::downgrade(&endpoint.inbox));
             lock(&self.device.0).opened.push(place);
         }
@@ -730,6 +777,7 @@ impl Backend for Cable {
         endpoint.request = *request;
         endpoint.unsent = None;
         endpoint.began = None;
+        endpoint.short = false;
         Ok(self.seats(endpoint))
     }
 
@@ -803,6 +851,7 @@ impl Common {
         {
             let mut device = lock(&place.device.0);
             device.halves = device.halves.saturating_add(1);
+            device.seated.push(place.snapshot.instance);
             if device.defect == Some(Defect::LateHalfForgets)
                 && device.past.contains(&place.snapshot.instance)
             {
@@ -837,6 +886,14 @@ impl Common {
     fn close(&self) {
         let mut device = lock(&self.place.device.0);
         device.halves = device.halves.saturating_sub(1);
+        let instance = self.place.snapshot.instance;
+        let seated = device.seated.iter().filter(|of| **of == instance).count();
+        if device.defect == Some(Defect::SeatForgets)
+            && seated == 1
+            && device.past.contains(&instance)
+        {
+            device.dropped.push(self.place.inbox.local);
+        }
     }
 
     /// Whether a seat still opens here. A panic of [`Defect::NeedsTheBackend`]
@@ -862,6 +919,8 @@ pub struct TxSeat {
     place: Place,
     wire: Arc<Wire>,
     request: EndpointRequest,
+    /// Begins with one free slot.
+    short: bool,
 }
 
 /// The seat of an [`Rx`].
@@ -882,6 +941,9 @@ impl Seat for TxSeat {
     type Back = Left;
 
     fn open(self) -> Result<Tx, OpenError> {
+        let mut free: Vec<_> = (0..u32::from(self.request.tx_slots.get())).rev().collect();
+        let begins = if self.short { 1 } else { free.len() };
+        let missing = free.split_off(begins.min(free.len()));
         Ok(Tx {
             common: Common::new(self.place),
             wire: self.wire,
@@ -889,7 +951,8 @@ impl Seat for TxSeat {
             routes: Vec::new(),
             queues: Vec::new(),
             handles: 0,
-            free: (0..u32::from(self.request.tx_slots.get())).rev().collect(),
+            free,
+            missing,
             claims: 0,
             carried: 0,
             late: Vec::new(),
@@ -996,6 +1059,8 @@ pub struct Tx {
     /// Routes and queues made: the generation tells their handles apart.
     handles: u32,
     free: Vec<u32>,
+    /// Slots that a port does not know to be free yet.
+    missing: Vec<u32>,
     /// Claims made: the generation of every slot.
     claims: u64,
     /// Datagrams sent.
@@ -1319,9 +1384,19 @@ impl TxBackend for Tx {
                 *peer = Peer::Wanted;
             }
         }
-        let alone = lock(&device.0).alone;
-        if alone.is_some_and(|instance| instance != self.common.place.snapshot.instance) {
-            leaving.clear();
+        {
+            let mut device = lock(&device.0);
+            let others = device.endpoints > 1;
+            let mute = device.defect == Some(Defect::MuteAfterReset)
+                && epoch != BackendEpoch::FIRST
+                && others;
+            let instance = self.common.place.snapshot.instance;
+            if mute || device.alone.is_some_and(|alone| alone != instance) {
+                leaving.clear();
+            }
+            if outcome.submitted > 0 {
+                device.unproven = false;
+            }
         }
         for bytes in leaving {
             self.wire.carry(source, queue.destination, bytes);
@@ -1355,8 +1430,10 @@ impl TxBackend for Tx {
         let mut device = lock(&self.common.place.device.0);
         let mut outcome = CompletionOutcome::default();
         self.free.append(&mut self.used);
-        let instance = self.common.place.snapshot.instance;
-        device.unproven.retain(|(of, _)| *of == instance);
+        if !device.unproven {
+            self.free.append(&mut self.missing);
+        }
+        device.called(self.common.place.snapshot.instance);
         let mut peer = lock(&self.common.place.inbox.peer);
         if *peer == Peer::Wanted {
             *peer = Peer::Asked;
@@ -1484,6 +1561,7 @@ impl RxBackend for Rx {
         }
         let inbox = &self.0.place.inbox;
         let device = &self.0.place.device;
+        lock(&device.0).called(self.0.place.snapshot.instance);
         let mut peer = lock(&inbox.peer);
         if *peer == Peer::Asked {
             *peer = Peer::Known;

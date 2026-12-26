@@ -18,7 +18,6 @@
 //!
 //! These parts of the contract have no case yet:
 //!
-//! - a reopen that finds its address in use and is tried again;
 //! - that `failure` of a half stays the first one;
 //! - a report that is not empty when a call gets it;
 //! - a commit of a frame that was claimed before the link went down;
@@ -26,8 +25,9 @@
 //! - `submit_borrowed`, and a queue with the timed route;
 //! - frames in flight at a close: that a reset names one of them is no failure,
 //!   and neither is that it names none;
-//! - that the address of an endpoint is free again over a backend with room for
-//!   one endpoint only, since it can need another one to find that out;
+//! - that there is room for a new endpoint after a refused join, or after the end
+//!   of the only one: without another endpoint the backend can lack the evidence
+//!   for it, so these cases look at the address alone;
 //! - a backend that finishes work without traffic: its case is in the list, and
 //!   is [`Outcome::NotRun`] until the driver asks an idle half for its
 //!   completions (karyos#1588).

@@ -60,7 +60,8 @@ fn the_sockets_pass_what_needs_no_fault() {
             || name.starts_with("seats_")
             || (name.starts_with("halves_")
                 && !name.starts_with("halves_wait_for")
-                && name != "halves_open_again_without_room_for_another")
+                && name != "halves_open_again_without_room_for_another"
+                && name != "halves_go_on_while_another_endpoint_waits")
     };
     for result in &report.results {
         let wanted = passed(&result.name);

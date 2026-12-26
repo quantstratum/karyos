@@ -63,13 +63,21 @@ use crate::sockets::ops::{Errno, SharedRecv};
 /// on any thread. A backend keeps, and never reuses, what it cannot prove to
 /// be free.
 ///
-/// **What is free again.** The address of an endpoint is refused while a half
-/// of it is open. Once both halves are closed or dropped, with or without a
-/// retirement, and the backend has evidence that the device has nothing of the
-/// endpoint any more, the address and the endpoint's share of the backend are
-/// free again. The backend can find that evidence in later calls, also in those
-/// of another endpoint and its open halves, so both can stay taken while nobody
-/// makes such calls. When the device never gives the evidence, they stay taken.
+/// **What is free again.** An endpoint keeps its address and its share of the
+/// backend from its open to its end, also during a reset. Only a reopen can find
+/// that the address was lost meanwhile: a backend over sockets closes its own.
+/// An endpoint has ended once the driver retired or dropped it and each of its
+/// halves was closed or dropped. A seat that was dropped, or that no longer
+/// opens, counts as such a half. Then:
+///
+/// - The address is free again, at the latest after the next
+///   [`poll`](Self::poll). It does not wait for the device.
+/// - The share is free again as far as the backend has evidence that the device
+///   has nothing of the endpoint any more. That evidence can come in later calls,
+///   also in those of other endpoints and their halves, a send of theirs
+///   included. So a new endpoint can begin with fewer free slots than it asked
+///   for, but with at least one, and gets the others as it sends. What the
+///   backend never gets evidence for stays taken.
 pub trait Backend: 'static {
     /// What the conductor keeps of one endpoint.
     type Endpoint: 'static;
@@ -348,7 +356,8 @@ pub struct EndpointRequest {
     pub multicast: Option<MulticastConfig>,
     /// The endpoint carries timed queues (ADR-0109). Unicast only.
     pub etf_route: bool,
-    /// TX slots. The table sizes stay the same over a reopen.
+    /// TX slots. A new endpoint can begin with fewer free ones, as [`Backend`]
+    /// says. The table sizes stay the same over a reopen.
     pub tx_slots: NonZeroU16,
     /// TX queues.
     pub max_queues: NonZeroU16,

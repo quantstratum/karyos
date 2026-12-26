@@ -159,7 +159,7 @@ fn a_device_like_a_port_passes() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 53] = [
+const DEFECTS: [(Defect, &[&str]); 61] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -174,6 +174,7 @@ const DEFECTS: [(Defect, &[&str]); 53] = [
             "late_seat_keeps_its_address",
             // The second endpoint takes the address of the peer.
             "halves_do_not_send_what_a_retirement_returned",
+            "halves_go_on_while_another_endpoint_waits",
         ],
     ),
     (Defect::SlotLost, &["halves_refuse_bad_claims_and_commits"]),
@@ -187,6 +188,7 @@ const DEFECTS: [(Defect, &[&str]); 53] = [
             "halves_carry_in_order",
             "halves_stay_within_their_budgets",
             "halves_go_on_while_another_endpoint_ends",
+            "halves_go_on_while_another_endpoint_waits",
         ],
     ),
     (Defect::BrokenGate, &["halves_expose_what_the_gate_permits"]),
@@ -257,13 +259,20 @@ const DEFECTS: [(Defect, &[&str]); 53] = [
             "halves_do_not_send_what_a_retirement_returned",
         ],
     ),
-    (Defect::OldEpoch, &["halves_open_again_after_a_reset"]),
+    (
+        Defect::OldEpoch,
+        &[
+            "halves_open_again_after_a_reset",
+            "halves_go_on_while_another_endpoint_ends",
+        ],
+    ),
     (
         Defect::ReopensAtOnce,
         &[
             "halves_open_again_without_room_for_another",
             "halves_open_again_after_a_reset",
             "halves_wait_for_their_memory",
+            "halves_go_on_while_another_endpoint_ends",
         ],
     ),
     (
@@ -279,7 +288,10 @@ const DEFECTS: [(Defect, &[&str]); 53] = [
     ),
     (
         Defect::StopsOthers(End::Reset),
-        &["halves_go_on_while_another_endpoint_ends"],
+        &[
+            "halves_go_on_while_another_endpoint_ends",
+            "halves_go_on_while_another_endpoint_waits",
+        ],
     ),
     (
         Defect::StopsOthers(End::Retirement),
@@ -311,7 +323,13 @@ const DEFECTS: [(Defect, &[&str]); 53] = [
     ),
     (Defect::JoinsAny, &["halves_join_only_their_own_endpoint"]),
     (Defect::JoinsAnyTx, &["halves_join_only_their_own_endpoint"]),
-    (Defect::RxForgetsAddress, &["halves_outlive_their_endpoint"]),
+    (
+        Defect::RxForgetsAddress,
+        &[
+            "halves_outlive_their_endpoint",
+            "halves_go_on_while_another_endpoint_ends",
+        ],
+    ),
     (Defect::LateHalfForgets, &["halves_outlive_their_endpoint"]),
     (
         Defect::ForgetsOldHalves,
@@ -320,6 +338,40 @@ const DEFECTS: [(Defect, &[&str]); 53] = [
             "late_half_keeps_its_address",
             "late_seat_keeps_its_address",
         ],
+    ),
+    (
+        Defect::AddressWaits,
+        &[
+            "halves_join_only_their_own_endpoint",
+            "halves_return_what_a_retirement_finds",
+            "halves_do_not_send_what_a_retirement_returned",
+            "halves_outlive_their_endpoint",
+        ],
+    ),
+    (
+        Defect::RefusedJoinKeeps,
+        &["halves_join_only_their_own_endpoint"],
+    ),
+    (
+        Defect::LaterEpochForgets,
+        &["halves_outlive_their_endpoint"],
+    ),
+    (Defect::SeatForgets, &["halves_outlive_their_endpoint"]),
+    (
+        Defect::StopsWhileHeld,
+        &["halves_go_on_while_another_endpoint_waits"],
+    ),
+    (
+        Defect::AbandonStops,
+        &["halves_go_on_while_another_endpoint_ends"],
+    ),
+    (
+        Defect::ReopenTakesEpoch,
+        &["halves_open_again_after_an_address_in_use"],
+    ),
+    (
+        Defect::MuteAfterReset,
+        &["halves_go_on_while_another_endpoint_ends"],
     ),
     (Defect::NeedsTheBackend, &["seats_outlive_the_backend"]),
     (Defect::AsksWithoutLink, &["halves_wait_for_the_link"]),
@@ -330,6 +382,7 @@ const DEFECTS: [(Defect, &[&str]); 53] = [
         &[
             "driver_goes_on_after_a_reset_that_waits",
             "halves_wait_for_their_memory",
+            "halves_go_on_while_another_endpoint_waits",
         ],
     ),
     (
@@ -352,6 +405,7 @@ const DEFECTS: [(Defect, &[&str]); 53] = [
             "end_with_a_retirement_past_its_bound",
             "end_with_a_reset_that_an_agent_left",
             "stop_over_a_backend_that_never_finishes",
+            "halves_go_on_while_another_endpoint_waits",
         ],
     ),
     (Defect::SilentEnd(End::Unused), &["end_without_an_endpoint"]),
@@ -390,9 +444,14 @@ fn case_of(name: &str) -> &str {
 }
 
 /// Whether `defect` can break the case `name` beside its own: a driver drops
-/// claims too, so its streams can run out of slots.
+/// claims too, so its streams can run out of slots, and the agent whose seat is not
+/// late can close its half before or after the driver gives the endpoint up.
 fn can_break(defect: Defect, name: &str) -> bool {
-    defect == Defect::SlotLost && name.starts_with("driver_")
+    match defect {
+        Defect::SlotLost => name.starts_with("driver_"),
+        Defect::SeatForgets => name.starts_with("late_seat"),
+        _ => false,
+    }
 }
 
 /// Every case over an end with `defect`. Some defects show only at the limit, so

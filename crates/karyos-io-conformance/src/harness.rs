@@ -23,6 +23,7 @@ pub enum Fault {
     /// The device gives no memory back: every reset and every retirement
     /// answers [`Progress::NotYet`](karyos_io::backend::driver::Progress::NotYet)
     /// and runs into the bound of the backend, and the last port ends with it.
+    /// Until then the other endpoints send and receive.
     MemoryHeld,
     /// No queue and no port is free for one more endpoint
     /// ([`OpenError::NoCapacity`](karyos_io::backend::OpenError::NoCapacity)),

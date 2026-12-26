@@ -55,6 +55,16 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         case("halves_open_again_after_a_reset", &[PEER], reopens),
         case("halves_wait_for_their_memory", &[HELD, BACK], memory),
         case(
+            "halves_go_on_while_another_endpoint_waits",
+            &[PEER, TWO, HELD, BACK],
+            others_go_on_meanwhile,
+        ),
+        case(
+            "halves_open_again_after_an_address_in_use",
+            &[TWO],
+            reopen_in_use,
+        ),
+        case(
             "halves_open_again_without_room_for_another",
             &[Need::Fault(Fault::NoRoom)],
             keeps_its_share,
@@ -176,9 +186,11 @@ type Backs<B> = (TxBack<B>, RxBack<B>);
 impl<B: Backend> Opened<B> {
     /// The endpoint number `instance` of `backend`.
     fn new(backend: &mut B, request: &EndpointRequest, instance: u32) -> Result<Self, String> {
-        let (endpoint, seats) = backend
-            .open(request, identity_of(instance))
-            .map_err(|error| format!("no endpoint: {error}"))?;
+        let opened = backend.open(request, identity_of(instance));
+        Self::of(opened.map_err(|error| format!("no endpoint: {error}"))?)
+    }
+
+    fn of((endpoint, seats): (B::Endpoint, Seats<B>)) -> Result<Self, String> {
         let local = seats.capabilities.local;
         let (tx, rx) = halves::<B>(seats)?;
         Ok(Self {
@@ -1143,40 +1155,42 @@ fn memory<H: Harness>(harness: &mut H) -> Done {
     next_epoch(&mut backend, &mut endpoint, local, epoch).map(|_| ())
 }
 
-/// Opens an endpoint at `local`, where an older one has just ended. A backend can
-/// find out that the device has nothing of it any more only in calls of
-/// `other`, an endpoint that is open, so this makes them.
+/// Opens an endpoint at `local`, where an older one has just ended. The address
+/// is free after one poll of the backend. The room can take longer: a backend can
+/// find out that the device has nothing of the old one any more only in calls of
+/// an endpoint that is open, and `calls` makes them.
 fn opens_again<B: Backend>(
     backend: &mut B,
-    other: &mut Opened<B>,
+    mut calls: impl FnMut(),
     local: SocketAddr,
     instance: u32,
-    time: (Instant, Duration),
-) -> Result<Opened<B>, String> {
-    let request = EndpointRequest::new(local);
-    until_free(backend, other, time, |backend| {
-        Opened::new(backend, &request, instance)
-    })
-}
-
-fn until_free<B: Backend, T>(
-    backend: &mut B,
-    other: &mut Opened<B>,
     (began, limit): (Instant, Duration),
-    mut open: impl FnMut(&mut B) -> Result<T, String>,
-) -> Result<T, String> {
+) -> Result<(B::Endpoint, Seats<B>), String> {
     step("the address of an endpoint that is gone opens again");
+    let request = EndpointRequest::new(local);
     let asked = Instant::now();
     loop {
         poll(backend, began)?;
-        other.drive(&mut Seen::default());
-        match open(backend) {
+        match backend.open(&request, identity_of(instance)) {
             Ok(opened) => return Ok(opened),
-            Err(error) if asked.elapsed() >= limit => {
+            Err(OpenError::NoCapacity) if asked.elapsed() < limit => {
+                calls();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => {
                 return Err(format!("the address of an endpoint that is gone: {error}"));
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(1)),
         }
+    }
+}
+
+/// The address of an endpoint that has ended is free after one poll, also when no
+/// other endpoint is open. The backend can still lack the room for a new one.
+fn is_free<B: Backend>(backend: &mut B, local: SocketAddr, instance: u32, began: Instant) -> Done {
+    poll(backend, began)?;
+    match backend.open(&EndpointRequest::new(local), identity_of(instance)) {
+        Ok(_) | Err(OpenError::NoCapacity) => Ok(()),
+        Err(error) => Err(format!("the address of an endpoint that is gone: {error}")),
     }
 }
 
@@ -1194,12 +1208,14 @@ fn keeps_its_share<H: Harness>(harness: &mut H) -> Done {
     turned(side, &[]).map(|_| ())
 }
 
-/// A retirement returns the items that were not sent, as a reset does.
+/// A retirement returns the items that were not sent, as a reset does, and gives
+/// the address back.
 fn retires<H: Harness>(harness: &mut H) -> Done {
     let mut side = here(harness)?;
-    let to = side.local;
-    let items = retired(&mut side.tx, to)?;
-    ended(side, &items).map(|_| ())
+    let (local, began) = (side.local, side.began);
+    let items = retired(&mut side.tx, local)?;
+    let mut backend = ended(side, &items)?;
+    is_free(&mut backend, local, 2, began)
 }
 
 /// What a retirement returned never leaves: a new endpoint at the same address
@@ -1207,10 +1223,12 @@ fn retires<H: Harness>(harness: &mut H) -> Done {
 fn retired_for_good<H: Harness>(harness: &mut H) -> Done {
     let (mut here, mut there) = both(harness)?;
     let mut other = second(&mut here.backend, here.local)?;
+    let calls = || other.drive(&mut Seen::default());
     let items = retired(&mut here.tx, there.local)?;
     let (local, began, limit) = (here.local, here.began, here.limit);
     let mut backend = ended(here, &items)?;
-    let opened = opens_again(&mut backend, &mut other, local, 3, (began, limit))?;
+    let opened = opens_again(&mut backend, calls, local, 3, (began, limit))?;
+    let opened = Opened::of(opened)?;
     let mut here = Side {
         tx: opened.tx,
         rx: opened.rx,
@@ -1270,12 +1288,85 @@ fn second<B: Backend>(backend: &mut B, local: SocketAddr) -> Result<Opened<B>, S
         .ok_or_else(|| format!("no second endpoint: {refused}"))
 }
 
-/// An endpoint sends and receives as before while another one of its backend is
-/// joined, reset, open again and retired, and after that one is gone. What waited
-/// in its queue meanwhile leaves too, what the device had for it still arrives,
-/// and its address stays its own.
+/// An endpoint sends and receives as before while the reset of another one of its
+/// backend waits for memory, and once that is done.
+fn others_go_on_meanwhile<H: Harness>(harness: &mut H) -> Done {
+    let (mut here, mut there) = both(harness)?;
+    let (_, queue) = open_queue(&mut here.tx, there.local)?;
+    let (_, back) = open_queue(&mut there.tx, here.local)?;
+    let goes_on = |here: &mut Side<H::Backend>, there: &mut Side<H::Peer>, when: &str| {
+        let items = queued(&mut here.tx, queue, 3)?;
+        sends(here, there, queue, &items)
+            .and_then(|()| queued(&mut there.tx, back, 3))
+            .and_then(|items| sends(there, here, back, &items))
+            .map_err(|error| format!("the other endpoint {when}: {error}"))
+    };
+    let other = second(&mut here.backend, here.local)?;
+    let time = (here.began, here.limit);
+    cause(harness, Fault::MemoryHeld)?;
+    let (mut endpoint, backs) = other.close();
+    join(&mut here.backend, &mut endpoint, backs)?;
+    let _ = steps(&mut here.backend, time, true, |backend, report| {
+        backend.reset(&mut endpoint, report)
+    })?;
+    goes_on(&mut here, &mut there, "waits in its reset")?;
+    cause(harness, Fault::MemoryBack)?;
+    let _ = steps(&mut here.backend, time, false, |backend, report| {
+        backend.reset(&mut endpoint, report)
+    })?;
+    goes_on(&mut here, &mut there, "is reset")
+}
+
+/// A reopen at an address in use is refused as that and takes no epoch: the
+/// endpoint opens at its own address in the next one, also after two of them.
+fn reopen_in_use<H: Harness>(harness: &mut H) -> Done {
+    let mut side = here(harness)?;
+    let other = second(&mut side.backend, side.local)?;
+    let epoch = side.tx.capabilities().epoch;
+    let Side {
+        tx,
+        rx,
+        mut endpoint,
+        mut backend,
+        local,
+        began,
+        limit,
+        ..
+    } = side;
+    let backs = (
+        <H::Backend as Backend>::TxSeat::close(tx),
+        <H::Backend as Backend>::RxSeat::close(rx),
+    );
+    join(&mut backend, &mut endpoint, backs)?;
+    let _ = steps(&mut backend, (began, limit), false, |backend, report| {
+        backend.reset(&mut endpoint, report)
+    })?;
+    for _ in 0..2 {
+        match backend.reopen(&mut endpoint, &EndpointRequest::new(other.local)) {
+            Err(error) if error.address_in_use() => {}
+            Err(error) => {
+                return Err(format!(
+                    "a reopen at an address in use is refused as \"{error}\""
+                ));
+            }
+            Ok(_) => return Err("a reopen took an address in use".to_owned()),
+        }
+        poll(&mut backend, began)?;
+    }
+    next_epoch(&mut backend, &mut endpoint, local, epoch).map(|_| ())
+}
+
+/// An endpoint sends and receives after its own reset, with another one of its
+/// backend open. It then does so while that one is joined, reset, open again and
+/// retired, after that one is gone, and when the driver drops one whose halves
+/// are out. What waited in its queue meanwhile leaves too, what the device had for
+/// it still arrives, and its address stays its own.
 fn others_go_on<H: Harness>(harness: &mut H) -> Done {
     let (mut here, mut there) = both(harness)?;
+    let mut other = second(&mut here.backend, here.local)?;
+    here = turned(here, &[])?;
+    greet(&mut here, &mut there).map_err(|error| format!("after its own reset: {error}"))?;
+    greet(&mut there, &mut here).map_err(|error| format!("after its own reset: {error}"))?;
     let (_, queue) = open_queue(&mut here.tx, there.local)?;
     let (_, back) = open_queue(&mut there.tx, here.local)?;
     let mut waiting = queued(&mut here.tx, queue, 3)?;
@@ -1294,7 +1385,6 @@ fn others_go_on<H: Harness>(harness: &mut H) -> Done {
         Ok::<_, String>(())
     };
 
-    let mut other = second(&mut here.backend, here.local)?;
     let (local, epoch) = (other.local, other.tx.capabilities().epoch);
     let time = (here.began, here.limit);
     goes_on(&mut here, &mut there, "is open")?;
@@ -1325,7 +1415,24 @@ fn others_go_on<H: Harness>(harness: &mut H) -> Done {
     only(&mut there, &mut here, &bytes_of(&items)).map_err(|error| failed("is retired", error))?;
     goes_on(&mut here, &mut there, "is retired")?;
     drop(endpoint);
-    goes_on(&mut here, &mut there, "is gone")
+    goes_on(&mut here, &mut there, "is gone")?;
+
+    let (tx, rx) = (&mut here.tx, &mut here.rx);
+    let calls = || {
+        let _ = tx.poll_completions(PLENTY, &mut Unheard);
+        let _ = rx.poll_rx(PLENTY, &mut here.came);
+    };
+    let given_up = opens_again(&mut here.backend, calls, local, 4, time)?;
+    let Opened {
+        tx, rx, endpoint, ..
+    } = Opened::<H::Backend>::of(given_up)?;
+    drop(endpoint);
+    goes_on(&mut here, &mut there, "is dropped with its halves out")?;
+    drop((
+        <H::Backend as Backend>::TxSeat::close(tx),
+        <H::Backend as Backend>::RxSeat::close(rx),
+    ));
+    goes_on(&mut here, &mut there, "has closed the halves it left")
 }
 
 /// Lets the RX half of `other` pass by what waits for `to`, the first endpoint
@@ -1388,8 +1495,9 @@ fn leave<S: Backend>(from: &mut Side<S>, queue: TxQueueId, items: &[Item]) -> Do
 }
 
 /// The halves of two endpoints do not join, whichever of the two is the foreign
-/// one, and the backend goes on. Halves of an older epoch cannot come here: an
-/// endpoint opens again only after its own have joined.
+/// one. The backend drops them and goes on, and the addresses are free once the
+/// endpoints are gone. Halves of an older epoch cannot come here: an endpoint
+/// opens again only after its own have joined.
 fn joins<H: Harness>(harness: &mut H) -> Done {
     let side = here(harness)?;
     let Side {
@@ -1401,7 +1509,9 @@ fn joins<H: Harness>(harness: &mut H) -> Done {
         began,
         ..
     } = side;
-    let (other, (other_tx, other_rx)) = second(&mut backend, local)?.close();
+    let other = second(&mut backend, local)?;
+    let other_local = other.local;
+    let (other, (other_tx, other_rx)) = other.close();
     let (tx, rx) = (
         <H::Backend as Backend>::TxSeat::close(tx),
         <H::Backend as Backend>::RxSeat::close(rx),
@@ -1417,12 +1527,14 @@ fn joins<H: Harness>(harness: &mut H) -> Done {
         )?;
     }
     drop((endpoint, other));
-    poll(&mut backend, began)
+    is_free(&mut backend, local, 3, began)?;
+    is_free(&mut backend, other_local, 4, began)
 }
 
-/// The driver can drop an endpoint while its halves are out, or its seats. Its
-/// address does not open again meanwhile, unless the old seats no longer open,
-/// and does so in the end. Each half is once the last one.
+/// The driver can drop an endpoint while its halves are out, or its seats, in its
+/// first epoch and in a later one. Its address does not open again meanwhile,
+/// unless the old seats no longer open, and does so in the end. Each half is once
+/// the last one, and each seat opens once after the other half has closed.
 fn outlives<H: Harness>(harness: &mut H) -> Done {
     let Side {
         tx,
@@ -1438,26 +1550,48 @@ fn outlives<H: Harness>(harness: &mut H) -> Done {
     let mut other = second(&mut backend, local)?;
     let mut instances = 3..;
     let mut next = || instances.next().unwrap_or(u32::MAX);
-    drop(endpoint);
-    let (mut tx, mut rx) = (tx, rx);
-    for last in [AgentKind::Sender, AgentKind::Receiver] {
-        keeps_its_address(&mut backend, local, (Some(tx), Some(rx)), last, &mut next)
-            .map_err(|error| format!("halves of a dropped endpoint: {error}"))?;
-        let opened = opens_again(&mut backend, &mut other, local, next(), time)?;
-        (tx, rx) = (opened.tx, opened.rx);
-        drop(opened.endpoint);
+    let mut calls = || other.drive(&mut Seen::default());
+    let mut opened = Opened::<H::Backend> {
+        tx,
+        rx,
+        endpoint,
+        local,
+    };
+    for (resets, last) in [false, true]
+        .into_iter()
+        .flat_map(|resets| AGENTS.map(|last| (resets, last)))
+    {
+        if resets {
+            let epoch = opened.tx.capabilities().epoch;
+            let (mut endpoint, backs) = opened.close();
+            join(&mut backend, &mut endpoint, backs)?;
+            let _ = steps(&mut backend, time, false, |backend, report| {
+                backend.reset(&mut endpoint, report)
+            })?;
+            let (tx, rx) = next_epoch(&mut backend, &mut endpoint, local, epoch)?;
+            opened = Opened {
+                tx,
+                rx,
+                endpoint,
+                local,
+            };
+        }
+        let Opened {
+            tx, rx, endpoint, ..
+        } = opened;
+        drop(endpoint);
+        keeps_its_address(&mut backend, local, (Some(tx), Some(rx)), last, &mut next).map_err(
+            |error| {
+                let epoch = if resets { "a later" } else { "the first" };
+                format!("halves of an endpoint dropped in {epoch} epoch: {error}")
+            },
+        )?;
+        opened = Opened::of(opens_again(&mut backend, &mut calls, local, next(), time)?)?;
     }
-    drop((
-        <H::Backend as Backend>::TxSeat::close(tx),
-        <H::Backend as Backend>::RxSeat::close(rx),
-    ));
+    drop(opened.close());
 
-    for last in [AgentKind::Sender, AgentKind::Receiver] {
-        let (endpoint, seats) = until_free(&mut backend, &mut other, time, |backend| {
-            backend
-                .open(&request, identity_of(next()))
-                .map_err(|error| format!("for late seats: {error}"))
-        })?;
+    for last in AGENTS {
+        let (endpoint, seats) = opens_again(&mut backend, &mut calls, local, next(), time)?;
         drop(endpoint);
         let early = backend.open(&request, identity_of(next())).is_ok();
         let (tx, rx) = (seats.tx.open().ok(), seats.rx.open().ok());
@@ -1468,8 +1602,33 @@ fn outlives<H: Harness>(harness: &mut H) -> Done {
         keeps_its_address(&mut backend, local, (tx, rx), last, &mut next)
             .map_err(|error| format!("halves that opened late: {error}"))?;
     }
-    opens_again(&mut backend, &mut other, local, next(), time).map(|_| ())
+
+    for last in AGENTS {
+        let (endpoint, seats) = opens_again(&mut backend, &mut calls, local, next(), time)?;
+        drop(endpoint);
+        let Seats { tx, rx, .. } = seats;
+        let mut early = || backend.open(&request, identity_of(next())).is_ok();
+        let (early, late) = match last {
+            AgentKind::Sender => {
+                drop(rx.open().map(<H::Backend as Backend>::RxSeat::close));
+                (early(), (tx.open().ok(), None))
+            }
+            AgentKind::Receiver => {
+                drop(tx.open().map(<H::Backend as Backend>::TxSeat::close));
+                (early(), (None, rx.open().ok()))
+            }
+        };
+        holds(
+            "the last seat opened at an address that a new endpoint has",
+            !early || late.0.is_none() && late.1.is_none(),
+        )?;
+        keeps_its_address(&mut backend, local, late, last, &mut next)
+            .map_err(|error| format!("a half that opened after the other closed: {error}"))?;
+    }
+    opens_again(&mut backend, &mut calls, local, next(), time).map(|_| ())
 }
+
+const AGENTS: [AgentKind; 2] = [AgentKind::Sender, AgentKind::Receiver];
 
 /// The halves that an endpoint can have, once its agents tried to open them.
 type Late<B> = (Option<TxOf<B>>, Option<RxOf<B>>);
