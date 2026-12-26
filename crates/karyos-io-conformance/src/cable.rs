@@ -140,6 +140,9 @@ pub enum Defect {
     AbandonStops,
     /// A reopen that finds its address in use takes an epoch all the same.
     ReopenTakesEpoch,
+    /// A reopen that finds its address in use says that the endpoint cannot have
+    /// it.
+    HidesInUse,
     /// An endpoint sends nothing after its own reset while another one is open.
     MuteAfterReset,
     /// An open without a free queue gives another error.
@@ -479,8 +482,8 @@ impl Cable {
     ///   [`TxBackend::poll_completions`], and the others there once some endpoint
     ///   has sent.
     /// - A poll gives each datagram that its budget has room for.
-    /// - It never moves an endpoint: a reopen at another address is refused as
-    ///   [`OpenError::InvalidConfig`], whether that one is in use or not.
+    /// - A reopen takes the address of the endpoint or port 0. Any other address is
+    ///   refused as [`OpenError::InvalidConfig`], whether it is in use or not.
     #[must_use]
     pub fn like_a_port(self) -> Self {
         lock(&self.device.0).port = true;
@@ -788,13 +791,19 @@ impl Backend for Cable {
         }
         // The old halves are gone, so only the endpoint uses its address.
         if request.local != endpoint.inbox.local {
-            if lock(&self.device.0).port {
+            if lock(&self.device.0).port && request.local.port() != 0 {
                 return Err(OpenError::InvalidConfig {
                     field: "local",
                     value: u64::from(request.local.port()),
                 });
             }
             let bound = self.wire.bind(request.local, false);
+            if bound.is_err() && self.has(Defect::HidesInUse) {
+                return Err(OpenError::InvalidConfig {
+                    field: "local",
+                    value: u64::from(request.local.port()),
+                });
+            }
             if bound.is_err() && self.has(Defect::ReopenTakesEpoch) {
                 endpoint.epoch = endpoint.epoch.next()?;
             }

@@ -1426,10 +1426,12 @@ fn reopen_in_use<H: Harness>(harness: &mut H) -> Done {
     let _ = steps(&mut backend, (began, limit), false, |backend, report| {
         backend.reset(&mut endpoint, report)
     })?;
+    let taken = EndpointRequest::new(other.local);
+    let mut stays = false;
     for _ in 0..2 {
-        match backend.reopen(&mut endpoint, &EndpointRequest::new(other.local)) {
+        match backend.reopen(&mut endpoint, &taken) {
             Err(error) if error.address_in_use() => {}
-            Err(OpenError::InvalidConfig { field: "local", .. }) => {}
+            Err(OpenError::InvalidConfig { field: "local", .. }) => stays = true,
             Err(error) => {
                 return Err(format!(
                     "a reopen at the address of another endpoint is refused as \"{error}\""
@@ -1438,6 +1440,20 @@ fn reopen_in_use<H: Harness>(harness: &mut H) -> Done {
             Ok(_) => return Err("a reopen took an address in use".to_owned()),
         }
         poll(&mut backend, began)?;
+    }
+    if stays {
+        // It has to be the address that it refuses, not that it is in use: only
+        // for that error does the driver try again.
+        drop(other);
+        poll(&mut backend, began)?;
+        let refused = backend.reopen(&mut endpoint, &taken).err();
+        holds(
+            "an address in use is refused as one that the endpoint cannot have",
+            matches!(
+                refused,
+                Some(OpenError::InvalidConfig { field: "local", .. })
+            ),
+        )?;
     }
     next_epoch(&mut backend, &mut endpoint, local, epoch).map(|_| ())
 }
