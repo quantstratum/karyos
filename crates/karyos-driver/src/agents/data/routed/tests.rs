@@ -219,6 +219,52 @@ fn every_datagram_goes_on_both_paths_once() {
     assert_eq!(frontier, 3 * FRAME);
 }
 
+/// karyos#1619: the first sends name the endpoints that took DATA, once:
+/// not a path whose buffer is full, and none in a cycle that sent nothing.
+#[test]
+fn the_first_sends_name_the_paths_that_took_data() {
+    let (a, observer_a, _) = path(1, 0);
+    let (b, _observer_b, _) = path(2, 8);
+    sent(&observer_a, 16);
+    let mut halves = vec![a, b];
+    let (mut outbound, _log) = routed(1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
+    let first: Vec<_> = outbound.take_first_sends().into_iter().flatten().collect();
+    assert_eq!(first, [EndpointId(1)]);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
+    assert!(outbound.take_first_sends().iter().all(Option::is_none));
+}
+
+/// karyos#1594: a new epoch of one path's endpoint ends that path's need of
+/// a reset without serving it, and no other's; a need that arose in the
+/// epoch stays.
+#[test]
+fn a_new_epoch_ends_only_its_own_paths_older_need_of_a_reset() {
+    let (a, observer_a, _) = path(1, 0);
+    let (b, observer_b, _) = path(2, 0);
+    sent(&observer_a, 16);
+    sent(&observer_b, 16);
+    let mut halves = vec![a, b];
+    let (mut outbound, _log) = routed(1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
+    for route in &mut outbound.routed.as_deref_mut().unwrap().routes {
+        route.needs_reset = true;
+    }
+    let epoch = karyos_io::backend::BackendEpoch::FIRST;
+    let needing = |outbound: &Outbound| -> Vec<EndpointId> {
+        outbound
+            .routed
+            .as_deref()
+            .unwrap()
+            .routes_needing_reset()
+            .collect()
+    };
+    outbound.reset_done(EndpointId(1), epoch);
+    assert_eq!(needing(&outbound), [EndpointId(1), EndpointId(2)]);
+    outbound.reset_done(EndpointId(1), epoch.next().unwrap());
+    assert_eq!(needing(&outbound), [EndpointId(2)]);
+}
+
 /// A path that would block falls behind and catches up: it sends every
 /// datagram afterwards, counted late, while the frontier never moves
 /// back and nothing is debited twice.
@@ -363,17 +409,20 @@ fn copies_leaving_out_of_order_across_routes_keep_the_frontier() {
     let (a, observer_a, _seen_a) = path(1, 0);
     let (b, observer_b, seen_b) = path(2, 1);
     sent(&observer_a, 16);
-    sent(&observer_b, 16);
+    sent(&observer_b, 1);
     let mut halves = vec![a, b];
     let (mut outbound, _log) = routed(2);
-    // One call: B blocks in serve, A sends both, B catches up the first.
+    // One call: B blocks in serve, A sends both, B catches up the first and
+    // blocks again.
     let _ = outbound.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
-    assert_eq!(seen_b.lock().unwrap().len(), 1);
+    assert_eq!(outbound.routed_sender().unwrap().pending(0, 1), Some(1));
     assert_eq!(outbound.sent_high(0), Some(2 * FRAME));
+    seen_b.lock().unwrap().clear();
+    sent(&observer_b, 16);
     for _ in 0..4 {
         let _ = outbound.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
     }
-    assert_eq!(seen_b.lock().unwrap().len(), 2);
+    assert_eq!(seen_b.lock().unwrap().len(), 1);
     assert_eq!(outbound.sent_high(0), Some(2 * FRAME));
     assert_eq!(outbound.counters().mismatched, 0);
 }
@@ -1826,8 +1875,11 @@ fn a_detached_path_does_not_hold_the_eos() {
     }
     assert_eq!(outbound.routed_sender().unwrap().pending(0, 1), Some(0));
     let calls = (observer_a.send_calls(), observer_b.send_calls());
+    let _ = outbound.take_first_sends();
     let step = outbound.serve_removal_routes(&mut halves, 220);
     assert_eq!(step.sent, 1, "{step:?}");
+    let ends_turns_on = [Some(EndpointId(1)), Some(EndpointId(2)), None, None];
+    assert_eq!(outbound.take_first_sends(), ends_turns_on);
     assert_eq!(observer_a.send_calls(), calls.0 + 1, "the repeat on A");
     assert_eq!(observer_b.send_calls(), calls.1 + 1, "the repeat on B");
 }
@@ -1917,6 +1969,51 @@ fn a_closed_guard_sends_no_eos_on_any_path() {
         "no EOS leaves a closed lane"
     );
     assert!(outbound.serve_removal_routes(&mut halves, 1_010).drained);
+}
+
+/// karyos#1622: a removal whose guard closed is counted as such alone, also
+/// when the EOS had failed on one path before.
+#[test]
+fn a_guard_that_closes_after_a_failed_eos_counts_alone() {
+    use karyos_sys::applied_epoch::AppliedEpoch;
+    use karyos_sys::sync::Ordering;
+
+    let (mut outbound, mut halves, [_, observer_b]) = sealed_routed(false);
+    // Just its two copies: the next result is that of its EOS.
+    sent(&observer_b, 2);
+    for _ in 0..3 {
+        let _ = outbound.serve_routes(&mut halves, BUDGET, None, 8).unwrap();
+    }
+    assert_eq!(observer_b.remaining_sends(), 0);
+    let word = Arc::new(karyos_client::HeapWords::zeroed(1));
+    word.words()[0].store(karyos_sys::guard::created(), Ordering::Release);
+    assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
+    outbound
+        .guard(
+            GuardSpec {
+                lease: None,
+                handoff_bound: 0,
+                word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
+                cell: Arc::new(AppliedEpoch::new()),
+                epoch: 2,
+                empty_since: None,
+                rate: None,
+                reserve: None,
+                policy: None,
+                frontier: Default::default(),
+            },
+            0,
+        )
+        .unwrap();
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 9).unwrap();
+    observer_b.push_send(SendResult::Error(Errno::ACCES));
+    let step = outbound.serve_removal_routes(&mut halves, 10);
+    assert_eq!((step.sent, observer_b.remaining_sends()), (1, 0));
+    let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
+    let step = outbound.serve_removal_routes(&mut halves, 110);
+    assert!(step.guard_closed && !step.unsent);
+    let step = outbound.serve_removal_routes(&mut halves, 1_110);
+    assert!(step.drained && !step.unsent);
 }
 
 /// #354 review P3-6: a routed publication reports, per path, the route

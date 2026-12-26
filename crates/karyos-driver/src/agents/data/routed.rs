@@ -37,7 +37,8 @@ use karyos_sys::log_buffer::{ReadError, ReadOrigin, ReadOutcome};
 
 use super::super::repair::RouteRepairCounts;
 use super::super::{AgentError, AgentKind, EndpointId, Half, TxOf};
-use super::removal::{EosSent, RemovalStep};
+use super::heartbeat::HeaderSent;
+use super::removal::{EosSent, RemovalStep, bit};
 use super::{
     Limit, Outbound, OutboundError, STAGED_PER_LANE, TxDemand, align_frame, messages_started,
 };
@@ -476,6 +477,16 @@ impl Routed {
             .iter()
             .filter(|route| route.needs_reset)
             .map(|route| route.endpoint)
+    }
+
+    /// [`Outbound::reset_done`] for the route on `endpoint`.
+    pub(super) fn reset_done(&mut self, endpoint: EndpointId, epoch: BackendEpoch) {
+        for route in self.routes.iter_mut().filter(|route| {
+            route.endpoint == endpoint && route.opened.is_some_and(|opened| opened != epoch)
+        }) {
+            route.needs_reset = false;
+            route.reset_requested = None;
+        }
     }
 
     /// The routes needing a reset whose request is due in `cycle`: each
@@ -1099,7 +1110,13 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         self.serve_removal_with(
             now,
             |outbound, lane| outbound.routed_drained_seal(lane, &sending),
-            |outbound, lane, seal| outbound.send_eos_routes(halves, &sending, lane, seal),
+            |outbound, lane, seal, wanted| {
+                let mut routes = sending;
+                for (index, route) in routes.iter_mut().enumerate() {
+                    *route &= wanted & bit(index) != 0;
+                }
+                outbound.send_eos_routes(halves, &routes, lane, seal)
+            },
         )
     }
 
@@ -1221,6 +1238,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 });
                 if let Some(tx) = tx
                     && self.write_heartbeat_on(tx, queue, lane, position, false)
+                        == HeaderSent::Submitted
                 {
                     sent = sent.checked_add(1)?;
                     if let Some(idle) = self
@@ -1257,7 +1275,11 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             return EosSent::Closed;
         }
         let Some(routed) = self.routed.as_deref() else {
-            return EosSent::NotSent;
+            return EosSent::Tried {
+                submitted: 0,
+                missed: 0,
+                failed: 0,
+            };
         };
         let mut queues: [Option<(EndpointId, TxQueueId)>; MAX_ROUTES] = [None; MAX_ROUTES];
         for ((slot, route), sending) in queues.iter_mut().zip(&routed.routes).zip(sending) {
@@ -1265,20 +1287,32 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 *slot = route.queues.get(lane).map(|queue| (route.endpoint, *queue));
             }
         }
-        let mut submitted = false;
-        for (endpoint, queue) in queues.into_iter().flatten() {
+        let (mut submitted, mut missed, mut failed) = (0, 0, 0);
+        for (index, slot) in queues.into_iter().enumerate() {
+            let Some((endpoint, queue)) = slot else {
+                continue;
+            };
             let tx = halves.iter_mut().find_map(|(held, half)| match half {
                 Half::Tx(tx) if *held == endpoint => Some(tx),
                 _ => None,
             });
             if let Some(tx) = tx {
-                submitted |= self.write_heartbeat_on(tx, queue, lane, seal, true);
+                match self.write_heartbeat_on(tx, queue, lane, seal, true) {
+                    HeaderSent::Submitted => {
+                        submitted |= bit(index);
+                        if let Some(first) = self.first_sends.get_mut(index) {
+                            *first = Some(endpoint);
+                        }
+                    }
+                    HeaderSent::Full | HeaderSent::Later => missed |= bit(index),
+                    HeaderSent::NotSent => failed |= bit(index),
+                }
             }
         }
-        if submitted {
-            EosSent::Submitted
-        } else {
-            EosSent::NotSent
+        EosSent::Tried {
+            submitted,
+            missed,
+            failed,
         }
     }
 
@@ -1771,7 +1805,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             );
         }
         let report = routed.sender.serve(&mut lent, &mut gate, budget);
-        let caught = routed.sender.catch_up(&mut lent, &mut gate);
+        let caught = routed.sender.catch_up(&mut lent, &mut gate, budget);
         // RP-8, after this cycle's flushes: a lagging path leaves the live
         // set, while another live path remains; its never-exposed copies
         // come back through the gate (the guard's ring settles), and those
@@ -1970,6 +2004,9 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             }
             if sent {
                 slot.last_sent = Some(now);
+                if let Some(first) = self.first_sends.get_mut(index) {
+                    *first = Some(slot.endpoint);
+                }
             }
             if failed.get(index).copied().flatten().is_some() {
                 self.counters.bump(|c| &mut c.send_failures, 1);

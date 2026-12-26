@@ -2337,6 +2337,30 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
             .and_then(data::Outbound::etf_counts)
     }
 
+    /// The destinations publication `index` announces to again (tests).
+    #[cfg(test)]
+    pub(crate) fn destinations_not_live(&self, index: usize) -> Vec<std::net::SocketAddr> {
+        self.role
+            .outbound(index)
+            .map(|outbound| outbound.destinations_not_live().collect())
+            .unwrap_or_default()
+    }
+
+    /// The lowest position of lane 0 that publication `index` can still send
+    /// again (tests).
+    #[cfg(test)]
+    pub(crate) fn retention_floor(&self, index: usize) -> Option<u64> {
+        let reader = self.role.outbound(index)?.readers().first()?;
+        Some(reader.floor())
+    }
+
+    /// Where the receivers answered again that sent no SM since are
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn reset_bindings(&self) -> Vec<std::net::SocketAddr> {
+        self.role.reset_bindings()
+    }
+
     /// The per-destination counters of its `index`-th publication (tests).
     #[cfg(test)]
     pub(crate) fn destination_counters(
