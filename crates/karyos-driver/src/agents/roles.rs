@@ -2897,6 +2897,21 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 let accepted = held && !has_group && self.groups.len() < self.groups.capacity();
                 if accepted {
                     self.groups.push((endpoint, stream_id, control, group));
+                    for image in &mut self.images {
+                        if image.key.alias.stream_id != stream_id {
+                            continue;
+                        }
+                        if image.key.endpoint == endpoint {
+                            image.control_group = Some((control, group));
+                        }
+                        for (path, slot) in image.path_groups.iter_mut().enumerate() {
+                            if let Some(key) = self.sessions.paths().key(image.slot, path)
+                                && key.endpoint == endpoint
+                            {
+                                *slot = Some((control, group));
+                            }
+                        }
+                    }
                 }
                 Some((
                     reply,

@@ -591,8 +591,6 @@ pub(crate) type KeyOptions = (
     Option<u64>,
 );
 
-/// A network subscription of this driver (W3): the receiver holds one
-/// entry per endpoint and stream, so the handles of one key are counted
 /// Interval between retries of a later subscription path or NAK control
 /// group refused with `DriverError::NetworkBusy` (karyos#1606).
 const LATER_RETRY_INTERVAL_NS: u64 = 10_000_000;
@@ -651,10 +649,10 @@ enum ControlGroupTry {
         slot: usize,
     },
     /// Passing refusal (`NetworkBusy`, e.g. retiring endpoint): retry in duty.
-    Busy,
+    Busy { slot: usize },
     /// Non-passing refusal (e.g. `NetworkEndpoint` held by another program):
     /// counted once and never retried.
-    Failed,
+    Failed { slot: usize },
 }
 
 /// Outcome of opening, pinning, and posting a later subscription path.
@@ -689,6 +687,8 @@ struct LaterPathSpec {
     path_skew: Option<u64>,
 }
 
+/// A network subscription of this driver (W3): the receiver holds one
+/// entry per endpoint and stream, so the handles of one key are counted
 /// (#283 P2).
 #[derive(Debug, Clone)]
 struct NetSubscription {
@@ -759,9 +759,15 @@ impl NetSubscription {
             && (self.endpoint == endpoint || self.later.contains(&Some(endpoint)))
     }
 
-    /// The receiver entries it holds: its first path's and each later one's.
+    /// The receiver entries it holds: its first path's, each later one's,
+    /// and each pending later path waiting to retry after `NetworkBusy`.
     fn entries(&self) -> Option<usize> {
-        self.later.iter().flatten().count().checked_add(1)
+        self.later
+            .iter()
+            .zip(self.pending_later.iter())
+            .filter(|(held, pending)| held.is_some() || pending.is_some())
+            .count()
+            .checked_add(1)
     }
 }
 
@@ -1832,6 +1838,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         }
         let endpoint = opened.map_err(|error| {
             let (errno, in_use) = match error {
+                crate::agents::endpoints::EndpointError::Agent(_) => {
+                    return (DriverError::NetworkBusy, None);
+                }
                 crate::agents::endpoints::EndpointError::Open(open) => (
                     match open {
                         karyos_io::backend::OpenError::Os { errno, .. } => Some(errno),
@@ -1982,6 +1991,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 .all(|(admitted, asked)| admitted.is_none_or(|admitted| admitted == asked));
             if names_control && !admitted {
                 release(&mut self.send_endpoints, endpoint);
+                if entry.pending_controls.iter().any(Option::is_some) {
+                    return Err(DriverError::NetworkBusy);
+                }
                 return Err(DriverError::ControlGroupConflict {
                     data_group: SocketAddr::new(
                         multicast.map_or(bind.ip(), |config| config.group),
@@ -2036,7 +2048,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     control_group::hold_slot(&mut self.control_group_uses, &mut control_held, slot);
                     Some((control_ep, group))
                 }
-                ControlGroupTry::Busy => {
+                ControlGroupTry::Busy { slot } => {
+                    control_group::hold_slot(&mut self.control_group_uses, &mut control_held, slot);
                     pending_controls[0] = Some(PendingControl {
                         path_index: 0,
                         bind,
@@ -2046,7 +2059,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     });
                     None
                 }
-                ControlGroupTry::Failed | ControlGroupTry::None => None,
+                ControlGroupTry::Failed { slot } => {
+                    control_group::hold_slot(&mut self.control_group_uses, &mut control_held, slot);
+                    None
+                }
+                ControlGroupTry::None => None,
             },
             _ => None,
         };
@@ -2349,7 +2366,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 Err(DriverError::UnsupportedChannel)
             };
         };
-        // Each path's interface as `hold_control_group` looks it up: an
+        // Each path's interface as `try_hold_control_group` looks it up: an
         // address, `None` for the unspecified one or no interface.
         let interface = |one: Option<&Interface>| match one {
             None => Ok(None),
@@ -2536,8 +2553,14 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     control = Some((control_ep, group));
                     control_slot = Some(slot);
                 }
-                ControlGroupTry::Busy => control_busy = true,
-                ControlGroupTry::Failed | ControlGroupTry::None => {}
+                ControlGroupTry::Busy { slot } => {
+                    control_slot = Some(slot);
+                    control_busy = true;
+                }
+                ControlGroupTry::Failed { slot } => {
+                    control_slot = Some(slot);
+                }
+                ControlGroupTry::None => {}
             }
         }
         let posted = self
@@ -2595,12 +2618,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 group,
                 slot,
             },
-            Err(DriverError::NetworkBusy) => ControlGroupTry::Busy,
+            Err(DriverError::NetworkBusy) => ControlGroupTry::Busy { slot },
             Err(_) => {
                 if let Some(count) = self.control_join_failures.checked_add(1) {
                     self.control_join_failures = count;
                 }
-                ControlGroupTry::Failed
+                ControlGroupTry::Failed { slot }
             }
         }
     }
@@ -2763,7 +2786,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                             }
                         }
                     }
-                    ControlGroupTry::Busy => {
+                    ControlGroupTry::Busy { .. } => {
                         let exhausted =
                             advance_retry(&mut item.attempts, &mut item.next_try_ns, now);
                         if exhausted && let Some(count) = self.control_join_failures.checked_add(1)
@@ -2776,7 +2799,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                             *p = (!exhausted).then_some(item);
                         }
                     }
-                    ControlGroupTry::Failed | ControlGroupTry::None => {
+                    ControlGroupTry::Failed { .. } | ControlGroupTry::None => {
                         if let Some(entry) = self.subscriptions.get_mut(sub_idx)
                             && let Some(p) = entry.pending_controls.get_mut(ctrl_idx)
                         {
