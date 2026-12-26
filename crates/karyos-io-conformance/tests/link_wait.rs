@@ -500,6 +500,8 @@ fn a_tail_lost_in_a_wait_arrives() {
         let after = sent_to(&net);
         assert!(before.is_disjoint(&after), "{before:?} {after:?}");
         assert_eq!(before.len() + after.len(), 4 * count, "{staged}");
+        net.carry(1);
+        assert_eq!(net.ends, vec![None; count]);
     }
 }
 

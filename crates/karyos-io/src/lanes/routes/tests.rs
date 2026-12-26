@@ -1570,3 +1570,60 @@ fn a_blocked_route_keeps_lane_fairness() {
         .cancel_route(&mut Lent(routes), 1, &mut gate)
         .unwrap();
 }
+
+/// karyos#1634: a copy that the flush of a catch-up gives back is lost on the
+/// way, as one of a serve is, and the next one goes in the same call.
+#[test]
+fn a_catch_up_copy_given_back_by_its_flush_is_dropped() {
+    use crate::backend::Release;
+    use crate::lanes::tests::fake::{self, Fake, Reply};
+
+    let outcome =
+        |outcome, slot| -> Reply { (Some((outcome, fake::ticket(slot))), FlushStop::Exposed) };
+    let submitted = TxItemOutcome::Submitted {
+        release: Release::AtSubmission,
+    };
+    let blocked = TxItemOutcome::Pending {
+        cause: PendingCause::WouldBlock,
+    };
+    for (reason, left) in [
+        (ReturnReason::LinkDown, [3, 0, 0, 1]),
+        (ReturnReason::Cancelled, [3, 1, 0, 0]),
+    ] {
+        let config = DrrConfig::new(&[200], 100).unwrap();
+        let queues = [fake::queue(0)];
+        let mut sender = RoutedLaneSender::new(config, &[&queues, &queues], 4).unwrap();
+        for (route, slot, position) in [(0, 0, 0), (1, 2, 0), (0, 1, 64), (1, 3, 64)] {
+            let staged = Staged {
+                ticket: fake::ticket(slot),
+                charge: 64,
+                len: 50,
+            };
+            sender
+                .staged(0, route, RoutedStaged { staged, position })
+                .unwrap();
+        }
+        let returned = TxItemOutcome::Returned { reason };
+        let mut routes = Faked(vec![
+            Fake {
+                replies: vec![outcome(submitted, 0), outcome(submitted, 1)].into(),
+                flushes: 0,
+            },
+            Fake {
+                replies: vec![
+                    outcome(blocked, 2),
+                    outcome(returned, 2),
+                    outcome(submitted, 3),
+                ]
+                .into(),
+                flushes: 0,
+            },
+        ]);
+        let mut gate = Gate::default();
+        let _ = sender.serve(&mut routes, &mut gate, CATCH_UP);
+        assert_eq!(gate.left, [2, 0, 0, 0]);
+        let done = sender.catch_up(&mut routes, &mut gate, CATCH_UP);
+        assert_eq!((done.submitted, gate.left), (1, left), "{reason:?}");
+        assert_eq!(sender.pending(0, 1), Some(0));
+    }
+}
