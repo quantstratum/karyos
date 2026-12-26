@@ -55,24 +55,18 @@
 //!   found while an entry is stuck waits for it again: about 1 ms for the
 //!   table, then up to 1 ms for the log.
 
-//! - **Insights dimensions (`karyos#1460`).**
-//!   - **Sampling policy.** Layout version 5 `Point::Publish` records carry
-//!     [`karyos_trace::PublishSampling`] in word 16 (`ExportRecord::sampling`),
-//!     recording the exact sampling policy (`Sampled(n)` or `All`) and
-//!     decision class (`RootSelected` or `ChildForced`) in force when the
-//!     message was published. Layout versions 1 to 4 carry no sampling
-//!     declaration (`Ok(None)`) and consumers must never infer policy from
-//!     message-id cadence; records before the first v5 declaration or with
-//!     missing journal metadata must be partitioned separately as unknown.
-//!   - **Backend, mode, and protection class.** [`ExportPage::dimensions`]
-//!     (`ExportDimensions`) exposes `backend`, `backend_mode`, and
-//!     `protection_class` as `Dimension<T>`, explicitly marked
-//!     `Dimension::Unavailable(DimensionUnavailable::NotExported)` until
-//!     the driver exports them, or `MetadataMissing` when journal metadata
-//!     was lost or unreadable.
-//! - **Compatibility.** All dimension enums and structs are
-//!   `#[non_exhaustive]`; consumers treat unrecognized variants or
-//!   `Unavailable` as unattributed rather than failing page ingest.
+//! - **Sampling policy (`karyos#1460`).** Layout version 5 `Point::Publish`
+//!   records carry [`karyos_trace::PublishSampling`] in word 16
+//!   ([`ExportRecord::sampling`]), recording the publisher's declared
+//!   sampling policy (`Sampled(n)` or `All`) and decision class
+//!   (`RootSelected` or `ChildForced`). Layout versions 1 to 4 carry no
+//!   sampling declaration (`Ok(None)`) and consumers must never infer policy
+//!   from message-id cadence. The record alone does not confirm the policy:
+//!   a consumer may use it only when the delivering [`ExportPage`] confirms
+//!   it (matching epoch, one live publisher journal with the same stream,
+//!   lane and incarnation, a registration above 0, and the wire ids of
+//!   ADR-0144); contradicting records or missing journal metadata leave the
+//!   policy unavailable.
 
 use std::collections::BTreeSet;
 
@@ -80,8 +74,7 @@ use karyos_sys::counters::{CellRead, CountersReader, TYPE_TRACE_POINT};
 use karyos_sys::trace_mirror::{EntryRead, LogRead, TraceMirrorReader};
 
 use crate::api::{
-    ExportDimensions, ExportJournal, ExportLoss, ExportPage, ExportPoint, ExportRecord,
-    ExportRefusal, LossReason,
+    ExportJournal, ExportLoss, ExportPage, ExportPoint, ExportRecord, ExportRefusal, LossReason,
 };
 
 /// Overwrites within one page retried at most before the page ends.
@@ -415,7 +408,6 @@ pub(crate) fn export_within(
             before: refused_before,
             after: refused_after,
         },
-        dimensions: ExportDimensions::default(),
     })
 }
 

@@ -1,3 +1,3 @@
 ### Added
 
-- Add `ExportDimensions` (`backend`, `backend_mode`, `protection_class` as `Dimension<T>`) on `ExportPage` and its JSON `dimensions` field, plus `ExportRecord::sampling` to decode `PublishSampling` from layout version 5 `Publish` records without cadence inference, and document consumer/compatibility rules in `trace_export` (karyos#1460).
+- Add `ExportRecord::sampling` (decoding 25-word `RECORD_WORDS` payloads via `decode_record_with_sampling`) and `SamplingError`, and document ADR-0144 page confirmation and non-inference rules in `trace_export` (Part of `karyos#1460`).
