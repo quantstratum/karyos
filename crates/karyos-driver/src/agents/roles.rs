@@ -10994,7 +10994,16 @@ impl<T: StreamTerms> SenderRole<T> {
                 .checked_add(self.serve_removal(halves, place, now))
                 .ok_or(overflow.clone())?;
         }
-        self.turns.end();
+        let publications = &self.publications;
+        self.turns.end(|index| {
+            let mut endpoints = super::data::FirstSends::default();
+            if let Some(outbound) = publications.get(index) {
+                for (slot, endpoint) in endpoints.iter_mut().zip(outbound.route_endpoints()) {
+                    *slot = Some(endpoint);
+                }
+            }
+            endpoints
+        });
         self.counters.needs_reset = needing_reset;
         // Purge any queued SETUP ANNOUNCEs for publications whose guard close
         // became effective in this cycle before another control can drain them
