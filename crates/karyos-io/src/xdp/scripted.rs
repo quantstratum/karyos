@@ -44,6 +44,13 @@ pub struct ScriptedXsk {
     /// Descriptors that a kick takes; `None`: a kick takes none, and the
     /// test moves them itself.
     kick_takes: Option<usize>,
+    /// Frames that the send buffer holds; `None`: it has no bound, and a
+    /// frame completes when it is taken.
+    send_buffer: Option<usize>,
+    /// Addresses of the frames in the send buffer.
+    in_buffer: VecDeque<u64>,
+    /// Every frame that a kick takes is dropped, one in each.
+    drops: bool,
     /// Descriptors taken by kicks that stopped on their budget: the
     /// consumer does not show them yet.
     tx_unseen: usize,
@@ -73,6 +80,9 @@ impl ScriptedXsk {
             kick_errors: VecDeque::with_capacity(LOG),
             need_wakeup: true,
             kick_takes: None,
+            send_buffer: None,
+            in_buffer: VecDeque::with_capacity(LOG),
+            drops: false,
             tx_unseen: 0,
             touches_while_owned: 0,
         }
@@ -137,6 +147,25 @@ impl ScriptedXsk {
     /// buffer is full.
     pub fn take_per_kick(&mut self, frames: usize) {
         self.kick_takes = Some(frames);
+    }
+
+    /// From now on the send buffer holds `frames`: a kick takes no more than
+    /// fit, and a frame leaves the buffer, and completes, with
+    /// [`ScriptedXsk::complete_sent`].
+    pub fn bound_send_buffer(&mut self, frames: usize) {
+        self.send_buffer = Some(frames);
+    }
+
+    /// The oldest `frames` of the send buffer complete.
+    pub fn complete_sent(&mut self, frames: usize) {
+        let frames = frames.min(self.in_buffer.len());
+        self.completions.extend(self.in_buffer.drain(..frames));
+    }
+
+    /// Whether the device drops every frame from now on: a kick takes one,
+    /// which completes, and answers `EBUSY`.
+    pub fn drop_frames(&mut self, drops: bool) {
+        self.drops = drops;
     }
 
     /// Published TX descriptors the kernel has not consumed.
@@ -297,7 +326,19 @@ impl XskOps for ScriptedXsk {
             return Ok(());
         };
         let before = self.tx_published.len();
-        self.transmit_some(frames);
+        if self.drops && before > 0 {
+            self.transmit_some(1);
+            self.tx_unseen = self.tx_unseen.saturating_add(1);
+            return Err(Errno(16));
+        }
+        let room = self.send_buffer.map_or(frames, |held| {
+            frames.min(held.saturating_sub(self.in_buffer.len()))
+        });
+        let completed = self.completions.len();
+        self.transmit_some(room);
+        if self.send_buffer.is_some() {
+            self.in_buffer.extend(self.completions.drain(completed..));
+        }
         let left = self.tx_published.len();
         if left == 0 {
             self.tx_unseen = 0;

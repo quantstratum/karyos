@@ -177,6 +177,21 @@ pub enum Teardown {
     ReportNotEmpty,
 }
 
+/// What one TX kick came to (design 7.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kick {
+    /// The ring asks for none, or there is no socket: no system call.
+    NotAsked,
+    /// The kernel reached the end of the ring.
+    End,
+    /// `EAGAIN`: more remain, or the send buffer is full.
+    More,
+    /// `EBUSY`: a descriptor was taken and its frame dropped.
+    Dropped,
+    /// Another error, and the stop it implies.
+    Stopped(FlushStop),
+}
+
 fn bump(counter: &mut u64) {
     *counter = counter.saturating_add(1);
 }
@@ -195,6 +210,10 @@ pub struct XdpEndpoint<O: XskOps> {
     routes: HandleTable<RouteId, RouteEntry>,
     counters: XdpCounters,
     failed: Option<BackendFailure>,
+    /// The kernel's send buffer was full at the last kicks: the completions
+    /// since then that no kick has answered yet, which is the room that came
+    /// back.
+    room: Option<u32>,
     /// `retire` has started: no claim, commit, flush, route or queue.
     retiring: bool,
     /// The simulator's negative control: release each frame at its
@@ -261,6 +280,7 @@ impl<O: XskOps> XdpEndpoint<O> {
             xsk: Some(xsk),
             counters: XdpCounters::default(),
             failed: None,
+            room: None,
             retiring: false,
             #[cfg(any(test, feature = "test-hooks"))]
             release_at_submission: false,
@@ -890,19 +910,29 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
         // Step 6: one nonblocking kick when the ring asks for it. A request
         // has no budget of operations: what this kick leaves in the ring is
         // for the next flush, or for `poll_completions`, which has one.
-        let (kicked, stop) = self.kick();
-        outcome.spent.ops = u32::from(kicked);
-        outcome.stop = stop.unwrap_or(FlushStop::Exposed);
+        let kick = self.kick();
+        outcome.spent.ops = u32::from(kick != Kick::NotAsked);
+        outcome.stop = match kick {
+            Kick::NotAsked | Kick::End | Kick::Dropped => FlushStop::Exposed,
+            Kick::More => FlushStop::WouldBlock,
+            Kick::Stopped(stop) => stop,
+        };
         outcome
     }
 
     /// Only a completion naming a Submitted frame releases it; AF_XDP gives
     /// no send result. Copy mode transmits only inside `sendto`, a bounded
     /// number of descriptors in each: while some wait in the ring, the call
-    /// kicks as often as they need, within the budget's operations, and
-    /// stops at the first kick that does not answer `EAGAIN` (more remain).
-    /// That answer also stands for a full send buffer, so the number of
-    /// kicks is bounded by what waits (karyos#1653). An empty ring gets none.
+    /// kicks as often as they need, within the budget's operations, until the
+    /// kernel reaches the end of the ring or a kick fails (karyos#1653). An
+    /// empty ring gets none.
+    ///
+    /// `EBUSY` took one descriptor at least, so the call goes on. `EAGAIN`
+    /// says that more remain, or that the send buffer is full: it is full
+    /// when every kick that the ring needs was made and the last one still
+    /// answers so. From then on a call kicks once for each
+    /// `KICK_FRAMES` completions that came back, and at least once
+    /// (karyos#1665).
     fn poll_completions<H: CompletionHandler>(
         &mut self,
         budget: Budget,
@@ -912,13 +942,27 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
         let Some(xsk) = self.xsk.as_mut() else {
             return outcome;
         };
-        let kicks = xsk.tx_waiting().div_ceil(KICK_FRAMES).min(budget.ops());
-        if kicks > 0 && self.submitted() > 0 {
-            while outcome.spent.ops < kicks {
-                let (kicked, stop) = self.kick();
-                outcome.spent.ops = outcome.spent.ops.saturating_add(u32::from(kicked));
-                if stop != Some(FlushStop::WouldBlock) {
-                    break;
+        let need = xsk.tx_waiting().div_ceil(KICK_FRAMES);
+        if need > 0 && budget.ops() > 0 && self.submitted() > 0 {
+            let mut left = self
+                .room
+                .map_or(need, |room| need.min(room.div_ceil(KICK_FRAMES).max(1)));
+            while left > 0 && outcome.spent.ops < budget.ops() {
+                let kick = self.kick();
+                if kick != Kick::NotAsked {
+                    outcome.spent.ops = outcome.spent.ops.saturating_add(1);
+                }
+                match kick {
+                    Kick::Dropped => {}
+                    Kick::More => {
+                        left = left.saturating_sub(1);
+                        self.room = match self.room {
+                            Some(room) => Some(room.saturating_sub(KICK_FRAMES)),
+                            None if left == 0 => Some(0),
+                            None => None,
+                        };
+                    }
+                    Kick::NotAsked | Kick::End | Kick::Stopped(_) => break,
                 }
             }
         }
@@ -999,6 +1043,9 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
                 break;
             }
         }
+        if let Some(room) = self.room.as_mut() {
+            *room = room.saturating_add(outcome.spent.datagrams);
+        }
         outcome
     }
 
@@ -1021,35 +1068,37 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
 
 impl<O: XskOps> XdpEndpoint<O> {
     /// One nonblocking TX kick when the ring asks for it (design 7.3
-    /// step 6, 7.4): whether it kicked, and the stop it implies.
-    fn kick(&mut self) -> (bool, Option<FlushStop>) {
+    /// step 6, 7.4).
+    fn kick(&mut self) -> Kick {
         let Some(xsk) = self.xsk.as_mut() else {
-            return (false, None);
+            return Kick::NotAsked;
         };
         if !xsk.tx_needs_wakeup() {
-            return (false, None);
+            return Kick::NotAsked;
         }
         bump(&mut self.counters.tx_kicks);
-        let stop = match xsk.kick_tx() {
-            Ok(()) => None,
+        match xsk.kick_tx() {
+            Ok(()) => {
+                self.room = None;
+                Kick::End
+            }
             Err(errno) => match errno.0 {
-                11 => Some(FlushStop::WouldBlock),
-                105 => Some(FlushStop::NoBuffers),
-                4 => Some(FlushStop::Interrupted),
+                11 => Kick::More,
+                105 => Kick::Stopped(FlushStop::NoBuffers),
+                4 => Kick::Stopped(FlushStop::Interrupted),
                 16 => {
                     bump(&mut self.counters.tx_dropped);
-                    None
+                    Kick::Dropped
                 }
                 errno => {
                     let failure = BackendFailure::Os {
                         operation: KICK,
                         errno,
                     };
-                    Some(FlushStop::Failed(*self.failed.get_or_insert(failure)))
+                    Kick::Stopped(FlushStop::Failed(*self.failed.get_or_insert(failure)))
                 }
             },
-        };
-        (true, stop)
+        }
     }
 }
 

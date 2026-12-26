@@ -1117,14 +1117,67 @@ fn a_kernel_that_takes_nothing_bounds_the_kicks_of_a_poll() {
 }
 
 #[test]
+fn a_poll_goes_on_when_the_device_drops_a_frame() {
+    let mut f = bounded_kernel(32);
+    f.endpoint.xsk_mut().unwrap().drop_frames(true);
+    fill_ring(&mut f, 64);
+    // The kick of the flush took one of the 64.
+    assert_eq!(poll_ops(&mut f, 10), 10, "the budget holds");
+    assert_eq!(f.endpoint.submitted(), 53);
+    // One kick for each frame, and one that finds the end of the ring.
+    assert_eq!(poll_ops(&mut f, 256), 54);
+    assert_eq!(f.endpoint.submitted(), 0);
+    assert_eq!(f.endpoint.counters().tx_dropped, 64);
+}
+
+#[test]
+fn a_full_send_buffer_gets_the_kicks_that_its_completions_make_room_for() {
+    let mut f = bounded_kernel(32);
+    f.endpoint.xsk_mut().unwrap().bound_send_buffer(64);
+    // The flushes fill the buffer; 192 frames wait and the consumer shows none
+    // of the 64 taken.
+    fill_ring(&mut f, 256);
+    assert_eq!(poll_ops(&mut f, 64), 8, "every kick that the ring needs");
+    assert_eq!(poll_ops(&mut f, 64), 1, "the buffer is full");
+    assert_eq!(poll_ops(&mut f, 64), 1, "and nothing came back");
+    let xsk = f.endpoint.xsk_mut().unwrap();
+    assert_eq!(xsk.tx_outstanding(), 192);
+    xsk.complete_sent(64);
+    assert_eq!(poll_ops(&mut f, 0), 0, "takes the 64 back");
+    assert_eq!(poll_ops(&mut f, 64), 2);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 128);
+    // Room that comes back is used by this poll and the next one.
+    f.endpoint.xsk_mut().unwrap().complete_sent(64);
+    assert_eq!(poll_ops(&mut f, 64), 1);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 96);
+    assert_eq!(poll_ops(&mut f, 64), 2);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 64);
+}
+
+#[test]
+fn the_end_of_the_ring_ends_the_wait_for_a_full_send_buffer() {
+    let mut f = bounded_kernel(32);
+    f.endpoint.xsk_mut().unwrap().bound_send_buffer(64);
+    fill_ring(&mut f, 128);
+    assert_eq!(poll_ops(&mut f, 64), 4, "the buffer is full");
+    // It grows, and nothing comes back: one kick a poll, up to the end.
+    f.endpoint.xsk_mut().unwrap().bound_send_buffer(512);
+    assert_eq!(poll_ops(&mut f, 64), 1);
+    assert_eq!(poll_ops(&mut f, 64), 1);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 0);
+    fill_ring(&mut f, 128);
+    assert_eq!(poll_ops(&mut f, 64), 2, "as many as the ring needs again");
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 0);
+}
+
+#[test]
 fn a_poll_stops_at_a_kick_that_fails() {
-    // ENOBUFS, EINTR, EBUSY, ENETDOWN.
-    for errno in [105, 4, 16, 100] {
+    // ENOBUFS, EINTR, ENETDOWN.
+    for errno in [105, 4, 100] {
         let mut f = bounded_kernel(32);
         fill_ring(&mut f, 128);
         f.endpoint.xsk_mut().unwrap().fail_next_kick(errno);
         assert_eq!(poll_ops(&mut f, 8), 1, "errno {errno}");
-        assert_eq!(f.endpoint.counters().tx_dropped, u64::from(errno == 16));
         assert_eq!(f.endpoint.failure().is_some(), errno == 100);
     }
 }
