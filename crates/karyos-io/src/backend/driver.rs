@@ -136,6 +136,10 @@ pub trait Backend: 'static {
     /// again, with the same request or another one. The endpoint stays
     /// joined and closed meanwhile, and the failed call takes no epoch.
     ///
+    /// An endpoint keeps its share of the backend, such as its queues, from its
+    /// open to its end, also during a reset. So a reopen does not answer
+    /// [`OpenError::NoCapacity`] for what the endpoint had before.
+    ///
     /// # Errors
     ///
     /// Returns [`OpenError::Retired`] when an endpoint of this backend never

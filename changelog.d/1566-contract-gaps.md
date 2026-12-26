@@ -2,7 +2,8 @@
 
 - `karyos_io::backend::OpenError` has the value `NoCapacity`: the backend has no
   free queue or port left for another endpoint. The driver takes it as final, not
-  as `NetworkBusy`. Unstable until the backend contract has a version
+  as `NetworkBusy`. `Backend::reopen` does not answer it for what the endpoint
+  had before its reset. Unstable until the backend contract has a version
   (R-CORE-26). (#1566)
 - `QueueAssignment` has the value `BackendAssigned`, for a backend that gives its
   endpoints their queues itself. The gauge `capability queue assignment` is 2

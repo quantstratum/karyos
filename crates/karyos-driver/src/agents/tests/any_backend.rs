@@ -1624,6 +1624,45 @@ fn a_request_that_was_refused_is_not_carried_out_later() {
     }
 }
 
+/// A standing request that found an agent in the way is kept and tried again after
+/// the interval. An agent that hangs by then fails the endpoint one bound after
+/// that call.
+#[test]
+fn a_standing_request_that_was_refused_is_carried_out_later() {
+    use crate::agents::endpoints::RESET_BACKOFF_MIN;
+    for (busy, _) in AGENTS {
+        for (hangs, works) in AGENTS {
+            let what = format!("{busy:?} {hangs:?}");
+            let mut backend = Local::new();
+            backend.detach_bound = Some(BOUND);
+            let mut rig = Rig::with(backend, small());
+            let (id, _observer) = rig.open();
+            assert_eq!(rig.turn(0), [EndpointEvent::Opened(id)]);
+            fill(&rig, busy);
+            want(&mut rig, Call::Reset, id, true);
+            assert_eq!(rig.poll(1000), [], "{what}");
+            rig.work(busy);
+            let again = 1000 + RESET_BACKOFF_MIN;
+            for now in [2000, again - 1] {
+                assert_eq!(rig.poll(now), [], "{what}");
+                assert!(rig.endpoints.is_active(id), "{what} {now}");
+            }
+            assert_eq!(rig.poll(again), [], "{what}");
+            assert!(!rig.endpoints.is_active(id), "{what}: the call is out");
+            rig.work(works);
+            assert_eq!(rig.poll(again + 99), [], "{what}");
+            let failed = EndpointEvent::Failed {
+                endpoint: id,
+                error: EndpointError::DetachBound {
+                    agent: hangs,
+                    bound: BOUND,
+                },
+            };
+            assert_eq!(rig.poll(again + 100), [failed], "{what}");
+        }
+    }
+}
+
 /// An agent that has room is not in the way, however long the other one is: its
 /// count ends when it makes room, and starts anew when its ring is full again.
 #[test]
