@@ -672,6 +672,12 @@ fn data_frame(bytes: &[u8], position: u64) -> LaneFrame {
 /// begin flag. A malformed header ends the count (the read validated every
 /// frame, so it does not happen).
 fn messages_started(bytes: &[u8]) -> u64 {
+    messages_within(bytes, u64::MAX).0
+}
+
+/// [`messages_started`] by the leading frames that start at most `most`
+/// messages, and where those frames end.
+pub(super) fn messages_within(bytes: &[u8], most: u64) -> (u64, usize) {
     use karyos_sys::frame::{FrameType, Word0};
 
     let mut count = 0u64;
@@ -694,6 +700,9 @@ fn messages_started(bytes: &[u8]) -> u64 {
         };
         let data = FrameType::try_from_code(word.frame_type_code()) == Ok(FrameType::Data);
         if data && word.flags().begin() {
+            if count == most {
+                break;
+            }
             // At most one per 32 bytes of the datagram.
             let Some(next) = count.checked_add(1) else {
                 break;
@@ -705,7 +714,7 @@ fn messages_started(bytes: &[u8]) -> u64 {
         };
         at = next;
     }
-    count
+    (count, at)
 }
 
 /// Why an outbound publication was refused.
@@ -1496,13 +1505,13 @@ impl<T: StreamTerms> Outbound<T> {
         let Some(repair) = self.repair.as_deref_mut() else {
             return 0;
         };
-        let report = repair.serve_routes(
+        let report = repair.serve_guarded(
             routes,
             &mut self.readers,
             (&sent_high, &closed),
             budget,
             now,
-            self.auth.sealer(),
+            (self.auth.sealer(), self.guard.as_deref_mut()),
         );
         let frames = report
             .lanes
@@ -2427,13 +2436,21 @@ impl<T: StreamTerms> Outbound<T> {
             // The hold only grows (`SenderRead::hold_at`); below the
             // window's first bytes it stays at the publication's start,
             // where it was admitted.
-            if let Some(held) = retransmit_window.and_then(|window| submitted.checked_sub(window)) {
+            let held = retransmit_window.and_then(|window| match self.fanout.as_deref() {
+                Some(fanout) => fanout.hold(lane, submitted, window),
+                None => submitted.checked_sub(window),
+            });
+            if let Some(held) = held {
                 let held = retention.map_or(held, |retained| held.min(retained));
                 let _ = reader.hold_at(held);
             }
             // With no bound receiver the restart stays at the hold.
-            if let Some(consumed) = consumption.and_then(|positions| positions.get(lane)) {
+            let consumed = consumption.and_then(|positions| positions.get(lane));
+            if let Some(consumed) = consumed {
                 let _ = reader.restart_at(*consumed);
+            }
+            if let Some(guard) = self.guard.as_deref_mut() {
+                guard.consumed(lane, consumed.map_or(0, |at| *at).max(reader.floor()));
             }
         }
     }
@@ -2529,6 +2546,20 @@ impl<T: StreamTerms> Outbound<T> {
                 .routed
                 .as_deref()
                 .is_some_and(|routed| routed.routes_needing_reset().next().is_some())
+    }
+
+    /// For a publication not served: its `endpoint` is held in `epoch`, so a
+    /// reset it needed in the earlier epoch it is open in is done. Serving
+    /// it would open it in the new one and end the need there; until a
+    /// receiver answers it would ask for another reset, and each one
+    /// interrupts the answer (karyos#1594). A need of `epoch` itself stays.
+    pub(crate) fn reset_done(&mut self, endpoint: EndpointId, epoch: BackendEpoch) {
+        if let Some(routed) = self.routed.as_deref_mut() {
+            routed.reset_done(endpoint, epoch);
+        } else if self.endpoint == endpoint && self.opened.is_some_and(|opened| opened != epoch) {
+            self.needs_reset = false;
+            self.reset_requested = None;
+        }
     }
 
     /// Posts, through `post` (which says whether the request was posted),

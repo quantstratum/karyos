@@ -1676,3 +1676,79 @@ fn an_unreadable_handoff_is_late() {
     assert!(f.gate.breached());
     assert_eq!(lease.breaches().1.t1, u64::MAX);
 }
+
+/// karyos#1635: the gate names what may never have left: a head still
+/// staged, one that came back with no copy sent, and a gap. A first send
+/// again after a reset ends the range, and so does the consumption.
+#[test]
+fn the_gate_names_what_no_first_send_took() {
+    let mut f = Fixture::new(1, None);
+    let frame = u64::from(FRAME);
+    let (first, _, first_staged) = f.stage(0);
+    assert_eq!(f.gate.unsent(0, 0, frame), Some((0, frame)), "staged");
+    let (second, _, second_staged) = f.stage(0);
+    // The third is read and never staged.
+    f.next_position[0] += frame;
+    let (_, _, fourth_staged) = f.stage(0);
+    assert_eq!(check(&mut f.gate, 0, &[first, second]), permit(2));
+    f.gate.left(0, first_staged, Left::Submitted);
+    f.gate.left(0, second_staged, Left::Unknown);
+    assert_eq!(f.gate.unsent(0, 0, 2 * frame), None, "both paid");
+    let gap = (2 * frame, 3 * frame);
+    assert_eq!(f.gate.unsent(0, frame, 2 * frame + 1), Some(gap));
+    f.gate.left(0, fourth_staged, Left::Returned);
+    let range = (2 * frame, 4 * frame);
+    assert_eq!(f.gate.unsent(0, 3 * frame, 5 * frame), Some(range));
+    assert_eq!(f.gate.unsent(0, 4 * frame, 5 * frame), None);
+    assert_eq!(f.gate.unsent(0, 0, 2 * frame), None);
+    f.gate.consumed(0, 3 * frame);
+    assert_eq!(f.gate.unsent(0, 0, 9 * frame), Some((3 * frame, 4 * frame)));
+    f.gate.consumed(0, 4 * frame);
+    assert_eq!(f.gate.unsent(0, 0, 9 * frame), None);
+
+    // A reset returns two, and the lane sends them again.
+    let mut f = Fixture::new(1, None);
+    f.stage(0);
+    f.stage(0);
+    f.reset(0, true);
+    assert_eq!(f.gate.unsent(0, 0, 1), Some((0, 2 * frame)));
+    f.next_position[0] = 0;
+    let again = [f.stage(0), f.stage(0)];
+    assert_eq!(check(&mut f.gate, 0, &[again[0].0, again[1].0]), permit(2));
+    for ((_, end, staged), rest) in again.into_iter().zip([Some((frame, 2 * frame)), None]) {
+        f.gate.left(0, staged, Left::Submitted);
+        assert_eq!(f.gate.unsent(0, 0, end), None);
+        assert_eq!(f.gate.unsent(0, 0, 2 * frame), rest);
+    }
+}
+
+/// karyos#1635: a repair that may be a first exposure reads the word and the
+/// lease afresh at its exposure, and its late handoff is a breach.
+#[test]
+fn a_first_exposure_as_a_repair_passes_the_guard_at_its_exposure() {
+    let cost = (u64::from(FRAME), 1);
+    let mut f = Fixture::new(1, Some(rate(1, 2)));
+    assert!(f.gate.check_repair(0, cost, &mut false));
+    close(&f.word);
+    let mut paid = false;
+    assert!(!f.gate.check_repair(0, cost, &mut paid));
+    assert!(!paid);
+    assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Guard));
+
+    for (cutoff, latest, open) in [(6, 5, true), (5, 5, false)] {
+        let mut f = Fixture::new(1, None);
+        let lease = live_lease(&f, cutoff);
+        f.gate.set_lease(Some(Arc::clone(&lease)), 50);
+        f.gate.set_lease_clock(|| 5);
+        assert_eq!(f.gate.check_repair(0, cost, &mut false), open);
+        if open {
+            f.gate.handed_over(karyos_io::backend::Handoff {
+                t0: Some(latest),
+                t1: Some(cutoff),
+                count: 1,
+            });
+            assert!(f.gate.breached());
+            assert!(!f.gate.check_repair(0, cost, &mut false));
+        }
+    }
+}

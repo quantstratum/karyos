@@ -9275,8 +9275,10 @@ impl<T: StreamTerms> SenderRole<T> {
     /// longer established, so it announces again at once: its receivers
     /// bind the new source through the ANNOUNCE's challenge, as a new path
     /// of their image, instead of waiting for the old binding to lapse
-    /// (sealed DATA from an unbound source asks for nothing).
-    fn note_moves<B: Backend>(&mut self, halves: &[(EndpointId, Half<B>)]) {
+    /// (sealed DATA from an unbound source asks for nothing). Each
+    /// destination of a multi-destination publication is announced to until
+    /// it answers from there.
+    fn note_moves<B: Backend>(&mut self, halves: &[(EndpointId, Half<B>)], now: u64) {
         for (endpoint, half) in halves {
             let Half::Tx(tx) = half else {
                 continue;
@@ -9288,8 +9290,9 @@ impl<T: StreamTerms> SenderRole<T> {
                 Some((_, seen)) => {
                     *seen = local;
                     self.count(|c| &mut c.endpoints_moved);
-                    for outbound in &self.publications {
+                    for outbound in &mut self.publications {
                         if outbound.serves(*endpoint) {
+                            outbound.destinations_moved(now);
                             let _ = self.sessions.disconnected(*endpoint, outbound.alias());
                         }
                     }
@@ -10633,7 +10636,7 @@ impl<T: StreamTerms> SenderRole<T> {
         let overflow = AgentError::CountOverflow(AgentKind::Sender);
         self.cycle = self.cycle.checked_add(1).ok_or(overflow.clone())?;
         self.prune(halves);
-        self.note_moves(halves);
+        self.note_moves(halves, now);
         // Before anything is closed or sent: a close is judged by whether its
         // frames are still in flight, and a send finds the slots that the
         // device gave back.
@@ -10941,6 +10944,15 @@ impl<T: StreamTerms> SenderRole<T> {
                 if let Some(outbound) = self.publications.get_mut(index) {
                     outbound.guard_tick(now);
                     promote_sessions(&mut self.sessions, &mut self.deferred_sessions, outbound);
+                    // What serving it would bring up to date (karyos#1594).
+                    outbound.lapse_destinations(now);
+                    if outbound.needs_reset() {
+                        for (held, half) in halves.iter() {
+                            if let Half::Tx(tx) = half {
+                                outbound.reset_done(*held, tx.capabilities().epoch);
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -11598,17 +11610,52 @@ impl<T: StreamTerms> SenderRole<T> {
     /// Removes the bindings past their lifetime at `now`: an unconfirmed
     /// one after `setup_challenge_timeout`, a confirmed one with no SM for
     /// `image_liveness_timeout` (its image is retired by then), each with
-    /// its adoptions.
+    /// its adoptions. One that an answer after the publisher's move to a
+    /// new port reset lives as long as its former member, which ends
+    /// `receiver_timeout` after its last SM: what it lacks is kept for it
+    /// until then (karyos#1594).
     fn expire_bindings(&mut self, now: u64) {
-        let (unconfirmed, confirmed) = (self.unconfirmed_timeout, self.confirmed_timeout);
-        let expired = |binding: &ReceiverBinding| match binding.last_sm {
-            None => age_ns(now, binding.answered_at) >= unconfirmed,
-            Some(last) => age_ns(now, last) >= confirmed,
-        };
-        while let Some(index) = self.bindings.iter().position(expired) {
+        while let Some(index) = self
+            .bindings
+            .iter()
+            .position(|binding| self.binding_expired(binding, now))
+        {
             self.count(|c| &mut c.bindings_expired);
             self.remove_binding(index, now, |c| &mut c.bindings_expired);
         }
+    }
+
+    /// Whether `binding` is past its lifetime at `now`
+    /// ([`Self::expire_bindings`]).
+    fn binding_expired(&self, binding: &ReceiverBinding, now: u64) -> bool {
+        match binding.last_sm {
+            Some(last) => age_ns(now, last) >= self.confirmed_timeout,
+            None => {
+                age_ns(now, binding.answered_at) >= self.unconfirmed_timeout
+                    && !(binding.former.is_some() && self.awaits_after_move(binding, now))
+            }
+        }
+    }
+
+    /// Whether `binding` was answered at a listed destination that has sent
+    /// no SM since the publisher moved to a new port and whose member is
+    /// still live at `now`.
+    fn awaits_after_move(&self, binding: &ReceiverBinding, now: u64) -> bool {
+        self.publications
+            .iter()
+            .find(|outbound| outbound.serves(binding.endpoint) && outbound.alias() == binding.alias)
+            .is_some_and(|outbound| outbound.awaits_destination(binding.solicited_from, now))
+    }
+
+    /// Where the receivers answered again that sent no SM since are
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn reset_bindings(&self) -> Vec<SocketAddr> {
+        self.bindings
+            .iter()
+            .filter(|binding| binding.last_sm.is_none() && binding.former.is_some())
+            .map(ReceiverBinding::source)
+            .collect()
     }
 
     /// Frees each optional registrant slot of the dynamic publication of
@@ -12287,14 +12334,17 @@ impl<T: StreamTerms> SenderRole<T> {
         if let Some(former) = gone {
             self.binding_gone(&held, former, now);
         }
+        let answered_at = self.last_answered(&held);
         // Accepted here, the SM goes to the publication's membership.
-        if let Some(membership) = self
+        if let Some(outbound) = self
             .publications
             .iter_mut()
             .find(|outbound| outbound.serves(endpoint) && outbound.alias() == status.alias)
-            .and_then(|outbound| outbound.membership_mut())
         {
-            let _ = membership.status(&key, status, now);
+            outbound.destination_answered(source, answered_at);
+            if let Some(membership) = outbound.membership_mut() {
+                let _ = membership.status(&key, status, now);
+            }
         }
         (None, true)
     }
@@ -13161,6 +13211,15 @@ impl<T: StreamTerms> SenderRole<T> {
             return None;
         }
         Some(SmBinding::Adopt(parent))
+    }
+
+    /// When the receiver of `binding` was last answered: an adoption's
+    /// ANSWERs go through its parent.
+    fn last_answered(&self, binding: &ReceiverBinding) -> u64 {
+        binding
+            .parent
+            .and_then(|parent| self.bindings.iter().find(|held| held.id == parent))
+            .map_or(binding.answered_at, |parent| parent.answered_at)
     }
 
     /// Adopts a binding for the receiver of the ANSWER-created binding at

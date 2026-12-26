@@ -40,7 +40,10 @@
 //!   ERRs they cause, stay within the loads budget: a refused job makes the
 //!   probe ineligible and the lane's next job waits for its next probe. A
 //!   known failed submission holds its lane for the rest of the call, the
-//!   job kept, so one failing queue cannot spend the call's budget. A head
+//!   job kept, so one failing queue cannot spend the call's budget. One that
+//!   waits for the rate of its guard is passed over instead, with the lane's
+//!   other jobs whose next head lies in the same range, and the rest of the
+//!   lane goes on. A head
 //!   the DRR would refuse (a charge of zero or above the largest, or one
 //!   that does not move forward) is dropped and counted rather than left to
 //!   fail every later call.
@@ -50,6 +53,8 @@
 //! One [`Scheduler`] serves one incarnation; the round robin across
 //! incarnations with a persistent cursor, sharing one repair budget per
 //! cycle, is the sender agent's (the wiring, ACS 15773).
+
+use core::cell::Cell;
 
 use karyos_protocol::lanes::drr::{Budget, Drr, DrrConfig, LaneSource, Probe, Report, Service};
 use karyos_protocol::network::{NakReplyReason, Receiver};
@@ -79,7 +84,7 @@ pub enum Head {
 }
 
 impl Head {
-    const fn next(self) -> u64 {
+    pub(crate) const fn next(self) -> u64 {
         match self {
             Self::Data { next, .. } | Self::Record { next } => next,
         }
@@ -243,6 +248,10 @@ struct Source<'a, R, S> {
     /// Lanes held for the rest of the call after a known failed
     /// submission: the job is kept for the next call.
     held: [bool; karyos_protocol::lanes::drr::MAX_LANES],
+    /// What the last submission left waiting for the rate of its guard.
+    waiting: &'a Cell<Option<(u64, u64)>>,
+    /// A job waited in this call.
+    waited: bool,
     /// The largest valid charge.
     max_charge: u64,
     /// A head read ran out of loads: the next service halts the call,
@@ -291,7 +300,7 @@ impl<R: RepairRead, S: RepairSubmit> LaneSource for Source<'_, R, S> {
         // At most one head is read per probe: a refused or dropped job
         // makes this probe ineligible, and the lane's next job waits for
         // its next probe, so reads and ERRs stay within the loads budget.
-        let Some(pending) = self.jobs.next_for_lane(lane_id) else {
+        let Some(pending) = self.jobs.next_ready(lane_id) else {
             return Probe::Ineligible;
         };
         let key = pending.key;
@@ -380,7 +389,10 @@ impl<R: RepairRead, S: RepairSubmit> LaneSource for Source<'_, R, S> {
                 Service::Served
             }
             Submit::NotSubmitted => {
-                if let Some(held) = self.held.get_mut(lane) {
+                if let Some(range) = self.waiting.take() {
+                    self.jobs.wait(selected.job, range);
+                    self.waited = true;
+                } else if let Some(held) = self.held.get_mut(lane) {
                     *held = true;
                 }
                 Service::NotServed
@@ -428,6 +440,20 @@ impl Scheduler {
         submit: &mut S,
         now: u64,
     ) -> Report {
+        self.serve_waiting(jobs, budget, (read, submit, &Cell::new(None)), now)
+    }
+
+    /// [`Scheduler::serve`] of a guarded publication: a submission that its
+    /// rate cannot pay for answers [`Submit::NotSubmitted`] and leaves the
+    /// range it touched in `waiting`. The jobs of the lane in that range
+    /// wait for the next call, and the others go on.
+    pub(crate) fn serve_waiting<R: RepairRead, S: RepairSubmit>(
+        &mut self,
+        jobs: &mut Jobs,
+        budget: RepairBudget,
+        (read, submit, waiting): (&mut R, &mut S, &Cell<Option<(u64, u64)>>),
+        now: u64,
+    ) -> Report {
         let mut source = Source {
             jobs,
             read,
@@ -435,17 +461,23 @@ impl Scheduler {
             counts: &mut self.counts,
             selected: [None; karyos_protocol::lanes::drr::MAX_LANES],
             held: [false; karyos_protocol::lanes::drr::MAX_LANES],
+            waiting,
+            waited: false,
             max_charge: self.drr.config().max_charge(),
             suspended: false,
             now,
         };
-        self.drr.run(
+        let report = self.drr.run(
             Budget {
                 work: budget.loads,
                 bytes: budget.bytes,
             },
             &mut source,
-        )
+        );
+        if source.waited {
+            source.jobs.end_waits();
+        }
+        report
     }
 }
 

@@ -219,6 +219,36 @@ fn every_datagram_goes_on_both_paths_once() {
     assert_eq!(frontier, 3 * FRAME);
 }
 
+/// karyos#1594: a new epoch of one path's endpoint ends that path's need of
+/// a reset without serving it, and no other's; a need that arose in the
+/// epoch stays.
+#[test]
+fn a_new_epoch_ends_only_its_own_paths_older_need_of_a_reset() {
+    let (a, observer_a, _) = path(1, 0);
+    let (b, observer_b, _) = path(2, 0);
+    sent(&observer_a, 16);
+    sent(&observer_b, 16);
+    let mut halves = vec![a, b];
+    let (mut outbound, _log) = routed(1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
+    for route in &mut outbound.routed.as_deref_mut().unwrap().routes {
+        route.needs_reset = true;
+    }
+    let epoch = karyos_io::backend::BackendEpoch::FIRST;
+    let needing = |outbound: &Outbound| -> Vec<EndpointId> {
+        outbound
+            .routed
+            .as_deref()
+            .unwrap()
+            .routes_needing_reset()
+            .collect()
+    };
+    outbound.reset_done(EndpointId(1), epoch);
+    assert_eq!(needing(&outbound), [EndpointId(1), EndpointId(2)]);
+    outbound.reset_done(EndpointId(1), epoch.next().unwrap());
+    assert_eq!(needing(&outbound), [EndpointId(2)]);
+}
+
 /// A path that would block falls behind and catches up: it sends every
 /// datagram afterwards, counted late, while the frontier never moves
 /// back and nothing is debited twice.
@@ -1949,4 +1979,229 @@ fn a_routed_publication_reports_what_it_opened_per_path() {
     let mut none = Vec::new();
     fresh.opened_resources(|held| none.push(held));
     assert!(none.is_empty());
+}
+
+/// A guarded publication over two paths, of `burst` messages and one more
+/// per second, with a first datagram of messages of `first` bytes in B's
+/// queue alone, and eight more on both. The first has come back unsent: at
+/// B's reset, or as B left the live set (`leaves`). A's socket, which takes
+/// `sends` datagrams, sent what the rate allows.
+#[allow(clippy::type_complexity, reason = "a test's parts")]
+fn unsent_rig(
+    burst: u64,
+    first: &[usize],
+    leaves: bool,
+    sends: usize,
+) -> (
+    Box<Outbound>,
+    TestLog,
+    Vec<(EndpointId, Half<Scripted>)>,
+    ScriptedSocket,
+    Seen,
+    SocketsRx<ScriptedSocket>,
+    u64,
+) {
+    use karyos_sys::rate_limit::{Rate, RatePolicy};
+    use karyos_sys::sync::Ordering;
+
+    let (a, observer_a, seen_a) = path(1, 0);
+    let (b, _observer_b, _seen_b, rx_b) = path_rx(2, 256);
+    let routes = [
+        (EndpointId(1), SocketAddr::from(([127, 0, 0, 1], 41_000))),
+        (EndpointId(2), SocketAddr::from(([127, 0, 0, 2], 41_000))),
+    ];
+    let (mut outbound, mut log) = outbound_routed(&routes, ALIAS, TERM, 1, true);
+    outbound
+        .enable_repair(
+            &crate::agents::repair::RepairConfig::default(),
+            TERM.term_length,
+            repair_identity(),
+        )
+        .unwrap();
+    if leaves {
+        outbound.set_path_policy(policy());
+    }
+    let word = Arc::new(karyos_client::HeapWords::zeroed(1));
+    word.words()[0].store(karyos_sys::guard::created(), Ordering::Release);
+    assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
+    let spec = GuardSpec {
+        lease: None,
+        handoff_bound: 0,
+        word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
+        cell: Arc::new(karyos_sys::applied_epoch::AppliedEpoch::new()),
+        epoch: 2,
+        empty_since: None,
+        rate: Some(RatePolicy {
+            messages: Rate {
+                per_second: 1,
+                burst,
+            },
+            bytes: None,
+        }),
+        reserve: None,
+        policy: None,
+        frontier: Default::default(),
+    };
+    outbound.guard(spec, 0).unwrap();
+    // Only B is there for the first datagram: A skips it, B's socket blocks.
+    let mut halves = vec![b];
+    for length in first {
+        let _ = log.publications[0]
+            .append(&vec![0; *length], AppendOptions::default())
+            .unwrap();
+    }
+    let _ = outbound
+        .serve_routes(&mut halves, BUDGET, None, 10)
+        .unwrap();
+    halves.insert(0, a);
+    commit(&mut log, 1, 8);
+    let _ = outbound
+        .serve_routes(&mut halves, BUDGET, None, 20)
+        .unwrap();
+    assert!(seen_a.lock().unwrap().is_empty(), "the lane waits on B");
+    let (rx_b, now) = if leaves {
+        (rx_b, 1_000_100)
+    } else {
+        (reset(&mut halves, 1, rx_b), 30)
+    };
+    sent(&observer_a, sends);
+    for now in now..now + 8 {
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+    }
+    (outbound, log, halves, observer_a, seen_a, rx_b, now + 8)
+}
+
+/// karyos#1635: a datagram that no path sent leaves for the first time as a
+/// repair, so it waits for the rate and pays it, once for all paths. A
+/// repair of one that was sent waits for neither.
+#[test]
+fn a_repair_of_a_datagram_no_path_sent_pays_the_rate() {
+    use crate::agents::repair::NakOutcome;
+    use crate::repair::scheduler::RepairBudget;
+
+    for leaves in [false, true] {
+        let (mut outbound, _log, mut halves, _observer_a, seen_a, _rx_b, now) =
+            unsent_rig(2, &[1000], leaves, 64);
+        let first = |seen: &Seen| -> Vec<u8> {
+            let seen = seen.lock().unwrap();
+            seen.iter().map(|datagram| datagram[40]).collect()
+        };
+        assert_eq!(first(&seen_a), [1, 2], "the burst");
+        let tokens = |outbound: &Outbound| outbound.guard_gate().unwrap().message_tokens();
+        assert_eq!(tokens(&outbound), Some(0));
+        let mut sent_nak = first_nak();
+        sent_nak.range.start = FRAME;
+        for nak in [first_nak(), sent_nak] {
+            assert_eq!(
+                outbound.nak_on(&nak, MEMBER, (0, true), now),
+                NakOutcome::Queued
+            );
+        }
+        for now in now..now + 4 {
+            let _ = outbound.serve_repair_routes(&mut halves, &mut RepairBudget::default(), now);
+        }
+        assert_eq!(first(&seen_a), [1, 2, 1], "leaves {leaves}");
+        // Two tokens later it goes, for one of them.
+        let now = now + 2_000_000_000;
+        let served = outbound.serve_repair_routes(&mut halves, &mut RepairBudget::default(), now);
+        assert_eq!(served, 1);
+        assert_eq!(first(&seen_a), [1, 2, 1, 0]);
+        assert_eq!(tokens(&outbound), Some(1));
+    }
+}
+
+/// A repair the kernel refuses on every path keeps its tokens, and goes
+/// later.
+#[test]
+fn an_unsent_repair_that_no_path_takes_is_not_charged() {
+    use crate::repair::scheduler::RepairBudget;
+
+    let (mut outbound, _log, mut halves, observer_a, seen_a, _rx_b, now) =
+        unsent_rig(2, &[1000], false, 2);
+    let _ = outbound.nak_on(&first_nak(), MEMBER, (0, true), now);
+    assert_eq!(observer_a.remaining_sends(), 0);
+    let now = now + 2_000_000_000;
+    let mut serve = |outbound: &mut Outbound| {
+        let mut budget = RepairBudget::default();
+        let served = outbound.serve_repair_routes(&mut halves, &mut budget, now);
+        (served, outbound.guard_gate().unwrap().message_tokens())
+    };
+    assert_eq!(serve(&mut outbound), (0, Some(2)));
+    assert_eq!(seen_a.lock().unwrap().len(), 3, "offered to the kernel");
+    sent(&observer_a, 1);
+    assert_eq!(serve(&mut outbound), (1, Some(1)));
+}
+
+/// A repair never holds more messages than the rate grants at once: it
+/// would wait for good.
+#[test]
+fn an_unsent_datagram_of_more_messages_than_the_burst_goes_in_parts() {
+    use crate::repair::scheduler::RepairBudget;
+
+    let (mut outbound, _log, mut halves, _observer_a, seen_a, _rx_b, now) =
+        unsent_rig(2, &[32, 32, 32], false, 64);
+    let mut nak = first_nak();
+    nak.range.length = 3 * 64;
+    let _ = outbound.nak_on(&nak, MEMBER, (0, true), now);
+    let before = seen_a.lock().unwrap().len();
+    for second in 1..=4 {
+        let now = now + second * 1_000_000_000;
+        let _ = outbound.serve_repair_routes(&mut halves, &mut RepairBudget::default(), now);
+    }
+    let lengths: Vec<usize> = seen_a.lock().unwrap()[before..]
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(lengths, [128, 64]);
+}
+
+/// The range that no path sent ends once every receiver consumed it.
+#[test]
+fn a_consumed_datagram_is_unsent_no_longer() {
+    let (mut outbound, _log, mut halves, _observer_a, _seen_a, _rx_b, now) =
+        unsent_rig(2, &[1000], false, 2);
+    let unsent = |outbound: &Outbound| outbound.guard_gate().unwrap().unsent(0, 0, FRAME);
+    assert_eq!(unsent(&outbound), Some((0, FRAME)));
+    for (consumed, left) in [(0, Some((0, FRAME))), (FRAME, None)] {
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, Some(&[consumed]), now)
+            .unwrap();
+        assert_eq!(unsent(&outbound), left);
+    }
+}
+
+/// A late handoff of a repair that is a first exposure is a breach of the
+/// lease, as a first send's.
+#[test]
+fn a_late_first_exposure_as_a_repair_is_a_breach() {
+    use crate::repair::scheduler::RepairBudget;
+    use karyos_sys::guard_lease::{LeaseCell, LeaseState};
+
+    let (mut outbound, _log, mut halves, observer_a, _seen_a, _rx_b, now) =
+        unsent_rig(3, &[1000], false, 2);
+    let lease = Arc::new(LeaseCell::new());
+    lease.write(&karyos_sys::sync::AtomicU64::new(0), |_, state| {
+        let cutoff = Some(u64::MAX);
+        let latched = false;
+        (
+            LeaseState {
+                cutoff,
+                latched,
+                ..state
+            },
+            (),
+        )
+    });
+    let gate = outbound.guard_gate_mut().unwrap();
+    gate.set_lease(Some(Arc::clone(&lease)), 50);
+    gate.set_lease_clock(|| 5);
+    let _ = outbound.nak_on(&first_nak(), MEMBER, (0, true), now);
+    observer_a.push_monotonic_ns(&[10, 70]);
+    sent(&observer_a, 1);
+    let mut budget = RepairBudget::default();
+    let served = outbound.serve_repair_routes(&mut halves, &mut budget, now + 3_000_000_000);
+    assert_eq!(served, 1);
+    assert!(outbound.guard_gate().unwrap().breached());
 }
