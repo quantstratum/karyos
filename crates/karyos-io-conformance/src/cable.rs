@@ -1448,13 +1448,17 @@ impl TxBackend for Tx {
 
     fn poll_completions<H: CompletionHandler>(
         &mut self,
-        _budget: Budget,
+        budget: Budget,
         _handler: &mut H,
     ) -> CompletionOutcome {
         let mut device = lock(&self.common.place.device.0);
         device.asked(self.common.place.snapshot.instance);
         let mut outcome = CompletionOutcome::default();
-        self.free.append(&mut self.used);
+        // Each slot that comes back is a datagram of which the driver hears.
+        let back = usize::try_from(budget.datagrams()).unwrap_or(usize::MAX);
+        let back = back.min(self.used.len());
+        outcome.spent.datagrams = u32::try_from(back).unwrap_or(u32::MAX);
+        self.free.extend(self.used.drain(..back));
         if !device.unproven {
             self.free.append(&mut self.missing);
         } else if self.free.is_empty() {

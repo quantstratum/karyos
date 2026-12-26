@@ -137,18 +137,25 @@ fn each_half_of_an_idle_driver_is_asked_once_in_a_cycle() {
     }
 }
 
-/// Nor does a half that sends get a second call, or the one beside it none.
+/// Nor does a half that sends get a second call when datagrams came back in the
+/// first one, or the half after it none.
 #[test]
 fn each_half_of_a_sending_driver_is_asked_once_in_a_cycle() {
     let (cable, other) = Cable::pair(LIMIT);
     let handle = cable.handle();
-    let (mut from, mut to) = (driver(cable), driver(other));
+    // Its slots come back only in a call for the completions, which says so.
+    let (mut from, mut to) = (driver(cable.like_a_port()), driver(other));
     let address = subscribe(&mut to, STREAM, 0);
-    // The port of the publication is open, so this one names a port of its own.
-    let _ = subscribe(&mut from, STREAM + 1, address.port() + 100);
     let publication = from
         .add_network_publication(publication(), &channel(address))
         .unwrap();
+    until("the sender holds the half that sends", || {
+        let _ = from.do_work().unwrap();
+        handle.completion_polls().len() == 1
+    });
+    // The idle half comes after it. The port of the publication is open, so
+    // this one names a port of its own.
+    let _ = subscribe(&mut from, STREAM + 1, address.port() + 100);
     until("the receiver has an image", || {
         let _ = from.do_work().unwrap();
         let _ = to.do_work().unwrap();
