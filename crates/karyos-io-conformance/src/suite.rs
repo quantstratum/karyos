@@ -215,7 +215,6 @@ fn watched<H: Harness>(case: &Case<H>, mut harness: H) -> Outcome {
         let has = match lacks {
             Need::Peer => harness.reaches_peer(),
             Need::TwoEndpoints => harness.opens_two(),
-            Need::Issue(_) => Err("the driver does not do this yet".to_owned()),
             Need::Fault(fault) => harness.can_cause(*fault),
         };
         if let Err(reason) = has {

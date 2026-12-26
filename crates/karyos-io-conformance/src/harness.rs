@@ -59,9 +59,6 @@ pub enum Need {
     TwoEndpoints,
     /// A fault that the harness causes.
     Fault(Fault),
-    /// The driver does not do yet what the case asks of it. The number is the
-    /// issue in `quantstratum/karyos`. Such a case is never run.
-    Issue(u32),
 }
 
 impl fmt::Display for Need {
@@ -70,7 +67,6 @@ impl fmt::Display for Need {
             Self::Peer => f.write_str("a peer that it reaches"),
             Self::TwoEndpoints => f.write_str("two endpoints at one time"),
             Self::Fault(fault) => write!(f, "{fault}"),
-            Self::Issue(number) => write!(f, "karyos#{number}"),
         }
     }
 }

@@ -133,28 +133,17 @@ impl Harness for Bench {
 fn every_case_passes_over_the_cable() {
     let report = Suite::new(Bench::new).run();
     assert!(report.is_good(), "{report}");
-    for result in &report.results {
-        let not_yet = case_of(&result.name) == NOT_YET;
-        assert_eq!(result.outcome == Outcome::Passed, !not_yet, "{report}");
-    }
-    assert_eq!(report.not_run(), 3, "{report}");
+    assert_eq!(report.not_run(), 0, "{report}");
 }
 
-/// A right backend of another kind passes too. Its driver has to ask the halves
-/// for their completions (karyos#1588), so only the cases without a driver run.
+/// A right backend of another kind passes too.
 #[test]
 fn a_device_like_a_port_passes() {
-    let mut suite = Suite::new(|| Bench {
+    let report = Suite::new(|| Bench {
         port: true,
         ..Bench::new()
-    });
-    let names: Vec<_> = suite.names().map(str::to_owned).collect();
-    let results = names
-        .iter()
-        .filter(|name| !name.contains('/'))
-        .map(|name| suite.run_one(name).unwrap())
-        .collect();
-    let report = Report { results };
+    })
+    .run();
     assert!(report.is_good() && report.not_run() == 0, "{report}");
 }
 
@@ -431,12 +420,8 @@ const DEFECTS: [(Defect, &[&str]); 61] = [
         Defect::ClockOfTheHalves,
         &["stop_over_a_backend_that_never_finishes"],
     ),
-    // Its case is not run before the driver can do it.
-    (Defect::LeavesWork, &[]),
+    (Defect::LeavesWork, &["driver_lets_an_idle_half_work"]),
 ];
-
-/// The case that waits for a driver which does not exist yet.
-const NOT_YET: &str = "driver_lets_an_idle_half_work";
 
 /// The name of a case without its threading mode.
 fn case_of(name: &str) -> &str {
@@ -505,7 +490,7 @@ fn every_case_can_fail() {
     for name in suite.names() {
         let case = case_of(name);
         let breaks = DEFECTS.iter().any(|(_, broken)| broken.contains(&case));
-        assert!(breaks || case == NOT_YET, "{name}");
+        assert!(breaks, "{name}");
     }
 }
 
@@ -556,19 +541,6 @@ fn a_result_says_what_was_missing() {
     let single = suite.run_one("halves_refuse_an_address_in_use").unwrap();
     let (lacks, reason) = (Need::TwoEndpoints, "one endpoint at a time".to_owned());
     assert_eq!(single.outcome, Outcome::NotRun { lacks, reason });
-
-    let idle = suite
-        .run_one("driver_lets_an_idle_half_work/shared")
-        .unwrap();
-    assert_eq!(
-        Report {
-            results: vec![idle]
-        }
-        .to_string(),
-        "NOT RUN  driver_lets_an_idle_half_work/shared: needs \"karyos#1588\": \
-         the driver does not do this yet\n\
-         1 cases: 0 passed, 0 failed, 1 not run; NOTHING PASSED"
-    );
 
     let report = Report {
         results: vec![result],

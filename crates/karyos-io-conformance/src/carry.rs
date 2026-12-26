@@ -57,7 +57,7 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
     ))
     .chain(each_mode(
         "driver_lets_an_idle_half_work",
-        &[Need::Issue(1588), Need::Fault(Fault::WorkWaits)],
+        &[Need::Fault(Fault::WorkWaits)],
         idle_half_works,
     ))
     .collect()

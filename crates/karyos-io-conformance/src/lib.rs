@@ -27,10 +27,7 @@
 //!   and neither is that it names none;
 //! - that there is room for a new endpoint after a refused join, or after the end
 //!   of the only one: without another endpoint the backend can lack the evidence
-//!   for it, so these cases look at the address alone;
-//! - a backend that finishes work without traffic: its case is in the list, and
-//!   is [`Outcome::NotRun`] until the driver asks an idle half for its
-//!   completions (karyos#1588).
+//!   for it, so these cases look at the address alone.
 //!
 //! [`cable::Cable`] is a backend in memory without any socket, over which
 //! the suite tests itself.
