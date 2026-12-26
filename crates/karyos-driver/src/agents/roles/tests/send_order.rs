@@ -68,6 +68,15 @@ struct Busy {
     idle: Vec<usize>,
 }
 
+/// Datagrams without room still wait in its halves at the end. A half that is
+/// dropped with them counts for the whole process (`tx_discarded_on_drop`),
+/// where a test in another thread would take them for its own.
+impl Drop for Busy {
+    fn drop(&mut self) {
+        std::mem::forget(std::mem::take(&mut self.rig.halves));
+    }
+}
+
 impl Busy {
     fn new(publications: i32) -> Self {
         let aliases: Vec<_> = (0..publications)
