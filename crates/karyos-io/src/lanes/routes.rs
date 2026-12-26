@@ -1005,6 +1005,8 @@ impl<R: Routes, G: LaneGate> LaneSource for Source<'_, R, G> {
         };
         if self.gate.admits(lane) {
             Probe::Eligible { charge }
+        } else if self.gate.rate_held(lane) {
+            Probe::Held
         } else {
             Probe::Ineligible
         }

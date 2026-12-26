@@ -148,6 +148,9 @@ pub enum Probe {
     /// Nothing eligible: no committed or terminal head, a future head
     /// time, a closed guard or window, or an inadmissible backend.
     Ineligible,
+    /// A head is ready, but held by an admission rate limit; keeps its
+    /// deficit and its turn.
+    Held,
 }
 
 /// The confirmed result of serving a lane's head.
@@ -362,6 +365,8 @@ impl Drr {
         // Consecutive lanes found with nothing eligible: a full pass of
         // them ends the call.
         let mut ineligible = 0;
+        let mut first_held: Option<usize> = None;
+        let mut just_served: Option<usize> = None;
         loop {
             // No budget left: suspend before any probe (step 1).
             let Some(left) = work.checked_sub(1) else {
@@ -379,6 +384,7 @@ impl Drr {
             let overflow = DrrError::Overflow { lane };
             match source.probe(lane) {
                 Probe::Ineligible => {
+                    just_served = None;
                     let lost = self.deficit.get(lane).copied().unwrap_or(0);
                     let entry = report.lanes.get_mut(lane).ok_or(overflow)?;
                     entry.forfeited = entry.forfeited.checked_add(lost).ok_or(overflow)?;
@@ -388,6 +394,29 @@ impl Drr {
                     self.advance(report)?;
                     ineligible += 1;
                     if ineligible >= self.config.lanes {
+                        if let Some(held) = first_held {
+                            self.cursor = held;
+                        }
+                        return Ok(Stop::Idle);
+                    }
+                }
+                Probe::Held => {
+                    if just_served != Some(lane) {
+                        first_held.get_or_insert(lane);
+                    }
+                    just_served = None;
+                    let lost = self.deficit.get(lane).copied().unwrap_or(0);
+                    let entry = report.lanes.get_mut(lane).ok_or(overflow)?;
+                    entry.forfeited = entry.forfeited.checked_add(lost).ok_or(overflow)?;
+                    if let Some(deficit) = self.deficit.get_mut(lane) {
+                        *deficit = 0;
+                    }
+                    self.advance(report)?;
+                    ineligible += 1;
+                    if ineligible >= self.config.lanes {
+                        if let Some(held) = first_held {
+                            self.cursor = held;
+                        }
                         return Ok(Stop::Idle);
                     }
                 }
@@ -428,6 +457,7 @@ impl Drr {
                     let entry = report.lanes.get_mut(lane).ok_or(overflow)?;
                     match source.serve(lane) {
                         Service::Served => {
+                            just_served = Some(lane);
                             let served_bytes =
                                 entry.served_bytes.checked_add(charge).ok_or(overflow)?;
                             let served_frames =

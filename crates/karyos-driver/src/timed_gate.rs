@@ -825,6 +825,10 @@ impl<G: LaneGate> LaneGate for TimedView<'_, G> {
         inner && due
     }
 
+    fn rate_held(&self, lane: usize) -> bool {
+        self.inner.rate_held(lane)
+    }
+
     fn aborting(&self, lane: usize) -> bool {
         self.state.deadline_missed(lane) || self.inner.aborting(lane)
     }
@@ -931,6 +935,10 @@ impl<G: LaneGate> SenderGate for TimedGate<G> {
 impl<G: LaneGate> LaneGate for TimedGate<G> {
     fn admits(&mut self, lane: usize) -> bool {
         self.view().admits(lane)
+    }
+
+    fn rate_held(&self, lane: usize) -> bool {
+        self.inner.rate_held(lane)
     }
 
     fn aborting(&self, lane: usize) -> bool {

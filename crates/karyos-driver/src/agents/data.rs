@@ -239,6 +239,15 @@ impl LaneGate for DataGate<'_> {
         guarded && !self.held && self.sealed_head_admits(lane)
     }
 
+    fn rate_held(&self, lane: usize) -> bool {
+        !self.held
+            && self.sealed_head_admits(lane)
+            && self
+                .guard
+                .as_deref()
+                .is_some_and(|guard| guard.rate_held(lane))
+    }
+
     // Read by a gate that wraps this one (a timed gate, G7); the lane
     // sender itself does not ask.
     fn aborting(&self, lane: usize) -> bool {

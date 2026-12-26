@@ -559,6 +559,8 @@ pub struct GuardGate {
     policy: Option<PolicySlot>,
     /// The lane the sender is flushing, from [`LaneGate::flushing`].
     flushing: Option<usize>,
+    /// The lane last found rate-held in [`LaneGate::admits`].
+    rate_held_lane: Option<usize>,
     /// The epoch last published to the cell.
     applied: u64,
     /// Whether this gate has applied a guard close (a closed/changed epoch or
@@ -716,6 +718,7 @@ impl GuardGate {
             max_datagram,
             policy: None,
             flushing: None,
+            rate_held_lane: None,
             applied: 0,
             guard_closed: false,
             published_in_flight: 0,
@@ -1563,6 +1566,7 @@ impl GuardGate {
 
 impl LaneGate for GuardGate {
     fn admits(&mut self, lane: usize) -> bool {
+        self.rate_held_lane = None;
         let Some(state) = self.lanes.get(lane) else {
             return false;
         };
@@ -1591,9 +1595,14 @@ impl LaneGate for GuardGate {
                 limiter.admits_datagram(charge.head.length, charge.head.messages)
             });
         if !affordable {
+            self.rate_held_lane = Some(lane);
             bump(&mut self.counts.rate_held, &mut self.counts.overflows);
         }
         affordable
+    }
+
+    fn rate_held(&self, lane: usize) -> bool {
+        self.rate_held_lane == Some(lane)
     }
 
     fn aborting(&self, lane: usize) -> bool {
