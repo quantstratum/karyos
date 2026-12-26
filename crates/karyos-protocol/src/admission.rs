@@ -196,7 +196,10 @@ use thiserror::Error;
 /// `ImageJoinLoss`) was published by alpha.4. Version 4
 /// (karyos#740's `RateChange` and `RateState`) was never released; alpha.3
 /// published version 3 (karyos#637's `AddNetworkPublicationWithRoles` and
-/// `AddNetworkSubscriptionAs`).
+/// `AddNetworkSubscriptionAs`). Version 8 covers the karyos#1571 additions
+/// (`NetworkAdmission::EndpointFailed` and `SubscriptionEndpointFailed`
+/// 0xCA): old clients read `EndpointFailed` as `None` (not yet reported)
+/// and never receive 0xCA from an old driver, so no version bump is needed.
 pub const VERSION: u64 = 8;
 /// Most records in one manifest.
 pub const MAX_RECORDS: usize = 16;
