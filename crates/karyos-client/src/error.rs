@@ -185,10 +185,10 @@ impl ClientError {
     /// busy: the endpoint's address is still closing after a previous
     /// remove, or the agent's command ring is full (karyos#1578).
     ///
-    /// A `true` result means the same call succeeds once the removal ends;
-    /// a `false` result for a `Refused` with code `ResourcesUnavailable`
-    /// means another program holds the port and no retry succeeds without
-    /// freeing it.
+    /// A `true` result means the condition is transient and the caller
+    /// should retry; a `false` result for a `Refused` with code
+    /// `ResourcesUnavailable` means another program holds the port, so
+    /// retrying will not help without freeing it first.
     #[must_use]
     pub fn is_network_busy(&self) -> bool {
         matches!(
