@@ -1409,33 +1409,41 @@ fn an_eos_that_failed_for_good_is_counted() {
     );
     let later = SendResult::Error(Errno::NOBUFS);
     let destinations = [9, 10, 11].map(|host| SocketAddr::from(([10, 0, 0, host], 5000)));
-    for (linger, interval, first, unsent) in [
-        (0, INTERVAL, &[sent, denied, sent][..], 1),
-        (0, INTERVAL, &[sent, full, denied, sent], 1),
-        (0, INTERVAL, &[sent, denied, full, sent], 1),
-        (1_000, 1_000, &[sent, later, sent, denied], 1),
-        (LINGER, INTERVAL, &[sent, denied, sent], 1),
-        (LINGER, INTERVAL, &[sent, sent, sent, sent, denied, sent], 0),
+    for (linger, interval, first, unsent, ends) in [
+        (0, INTERVAL, &[sent, denied, sent][..], 1, 1),
+        (0, INTERVAL, &[sent, full, denied, sent], 1, 2),
+        (0, INTERVAL, &[sent, denied, full, sent], 1, 2),
+        (1_000, 1_000, &[sent, later, sent, denied], 1, 2),
+        (LINGER, INTERVAL, &[sent, denied, sent], 1, 101),
+        (
+            LINGER,
+            INTERVAL,
+            &[sent, sent, sent, sent, denied, sent],
+            0,
+            101,
+        ),
     ] {
         let mut busy = with_destinations(1, &destinations);
         busy.remove_drained(0, linger, interval);
         for result in first {
             busy.rig.observer.push_send(*result);
         }
-        for _ in 0..120 {
-            let removed = &busy.rig.sender.publications[0];
-            if removed.drained_unreported().is_some() {
-                break;
-            }
+        let mut cycles = 0;
+        while busy.rig.sender.publications[0]
+            .drained_unreported()
+            .is_none()
+        {
+            cycles += 1;
+            assert!(cycles <= 120, "{linger}, {first:?}");
             if busy.rig.observer.remaining_sends() <= 1 {
                 busy.rig.script(3);
             }
             busy.now += 1_000;
             busy.rig.cycle(busy.now);
         }
-        let removed = &busy.rig.sender.publications[0];
-        assert!(removed.drained_unreported().is_some());
         assert_eq!(busy.given_up(), (unsent, 0), "{linger}, {first:?}");
+        // It waits for nobody whose EOS failed for good.
+        assert_eq!(cycles, ends, "{linger}, {first:?}");
     }
 
     let mut busy = over_two_paths(1);
