@@ -639,7 +639,8 @@ impl RepairPath {
     /// `guard`. A datagram that may never have left passes it too, at its
     /// exposure on each route, and pays its rate once (karyos#1635). One that
     /// the rate cannot pay for waits with its cursor, and so do the lane's
-    /// other jobs in the same unsent range; the rest of the lane goes on.
+    /// other jobs in the same unsent range, and the first sends of every
+    /// lane; other repairs go on.
     pub(crate) fn serve_guarded<X: TxHalf, T: StreamTerms>(
         &mut self,
         routes: &mut [Option<&mut X>],
@@ -1072,6 +1073,10 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
         if let Some(guard) = guard.as_deref_mut()
             && let Some(range) = guard.unsent(index, from, head.next())
         {
+            if !guard.can_note(index, from, head.next()) {
+                self.waiting.set(from.checked_add(1).map(|end| (from, end)));
+                return Submit::NotSubmitted;
+            }
             // A canonical record starts no message, as in a first send.
             let messages = match head {
                 Head::Data { .. } => messages_within(bytes, u64::MAX).0,
@@ -1126,10 +1131,12 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
         }
         // No live route with a repair queue: as one path without one.
         let outcome = best.unwrap_or(Submit::Broken);
-        if let Some(first) = first.filter(|first| first.paid)
-            && !matches!(outcome, Submit::Submitted | Submit::Uncertain)
-        {
-            first.guard.refund_repair(first.cost.0, first.cost.1);
+        if let Some(first) = first {
+            if matches!(outcome, Submit::Submitted | Submit::Uncertain) {
+                first.guard.repaired(first.lane, from, head.next());
+            } else if first.paid {
+                first.guard.refund_repair(first.cost.0, first.cost.1);
+            }
         }
         if outcome == Submit::Submitted {
             self.counts.bump(|c| &mut c.submitted);

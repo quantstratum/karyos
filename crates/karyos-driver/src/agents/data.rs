@@ -1076,6 +1076,9 @@ impl<T: StreamTerms> Outbound<T> {
             )?,
         };
         let mut gate = gate;
+        for (lane, reader) in self.readers.iter().enumerate() {
+            gate.start_at(lane, reader.position());
+        }
         gate.set_lease(spec.lease, spec.handoff_bound);
         if let Some(since) = spec.empty_since {
             gate.empty_bucket_since(since, now);
@@ -1490,6 +1493,7 @@ impl<T: StreamTerms> Outbound<T> {
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.set_now(now);
             guard.between_gates();
+            guard.begin_repairs();
             for (lane, closed) in closed.iter_mut().enumerate() {
                 // A managed guard's lease holds repairs back as it holds
                 // first sends (karyos#683).

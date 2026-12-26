@@ -140,7 +140,7 @@ fn reset(
 fn local() -> SocketsConfig {
     let mut local = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
     local.max_routes = NonZeroU16::new(2).unwrap();
-    local.max_queues = NonZeroU16::new(2).unwrap();
+    local.max_queues = NonZeroU16::new(3).unwrap();
     local
 }
 
@@ -2001,7 +2001,48 @@ fn unsent_rig(
     SocketsRx<ScriptedSocket>,
     u64,
 ) {
-    use karyos_sys::rate_limit::{Rate, RatePolicy};
+    let config = crate::agents::repair::RepairConfig::default();
+    unsent_rig_of((message_rate(burst), 1, config), leaves, sends, |log| {
+        for length in first {
+            let _ = log.publications[0]
+                .append(&vec![0; *length], AppendOptions::default())
+                .unwrap();
+        }
+    })
+}
+
+/// One message per second, `burst` at once.
+fn message_rate(burst: u64) -> karyos_sys::rate_limit::RatePolicy {
+    karyos_sys::rate_limit::RatePolicy {
+        messages: karyos_sys::rate_limit::Rate {
+            per_second: 1,
+            burst,
+        },
+        bytes: None,
+    }
+}
+
+/// [`unsent_rig`] with `lanes` lanes under `rate`, whose lane 0 holds what
+/// `first` appended.
+#[allow(clippy::type_complexity, reason = "a test's parts")]
+fn unsent_rig_of(
+    (rate, lanes, config): (
+        karyos_sys::rate_limit::RatePolicy,
+        u8,
+        crate::agents::repair::RepairConfig,
+    ),
+    leaves: bool,
+    sends: usize,
+    first: impl FnOnce(&mut TestLog),
+) -> (
+    Box<Outbound>,
+    TestLog,
+    Vec<(EndpointId, Half<Scripted>)>,
+    ScriptedSocket,
+    Seen,
+    SocketsRx<ScriptedSocket>,
+    u64,
+) {
     use karyos_sys::sync::Ordering;
 
     let (a, observer_a, seen_a) = path(1, 0);
@@ -2010,13 +2051,9 @@ fn unsent_rig(
         (EndpointId(1), SocketAddr::from(([127, 0, 0, 1], 41_000))),
         (EndpointId(2), SocketAddr::from(([127, 0, 0, 2], 41_000))),
     ];
-    let (mut outbound, mut log) = outbound_routed(&routes, ALIAS, TERM, 1, true);
+    let (mut outbound, mut log) = outbound_routed(&routes, ALIAS, TERM, lanes, true);
     outbound
-        .enable_repair(
-            &crate::agents::repair::RepairConfig::default(),
-            TERM.term_length,
-            repair_identity(),
-        )
+        .enable_repair(&config, TERM.term_length, repair_identity())
         .unwrap();
     if leaves {
         outbound.set_path_policy(policy());
@@ -2031,13 +2068,7 @@ fn unsent_rig(
         cell: Arc::new(karyos_sys::applied_epoch::AppliedEpoch::new()),
         epoch: 2,
         empty_since: None,
-        rate: Some(RatePolicy {
-            messages: Rate {
-                per_second: 1,
-                burst,
-            },
-            bytes: None,
-        }),
+        rate: Some(rate),
         reserve: None,
         policy: None,
         frontier: Default::default(),
@@ -2045,11 +2076,7 @@ fn unsent_rig(
     outbound.guard(spec, 0).unwrap();
     // Only B is there for the first datagram: A skips it, B's socket blocks.
     let mut halves = vec![b];
-    for length in first {
-        let _ = log.publications[0]
-            .append(&vec![0; *length], AppendOptions::default())
-            .unwrap();
-    }
+    first(&mut log);
     let _ = outbound
         .serve_routes(&mut halves, BUDGET, None, 10)
         .unwrap();
@@ -2204,4 +2231,203 @@ fn a_late_first_exposure_as_a_repair_is_a_breach() {
     let served = outbound.serve_repair_routes(&mut halves, &mut budget, now + 3_000_000_000);
     assert_eq!(served, 1);
     assert!(outbound.guard_gate().unwrap().breached());
+}
+
+/// karyos#1635: a repair whose cost is more than the rate gives between two
+/// first sends still leaves, in messages and in bytes: first sends of every
+/// lane wait behind it, and go on after it.
+#[test]
+fn a_repair_gets_the_tokens_it_waits_for() {
+    use crate::repair::scheduler::RepairBudget;
+    use karyos_sys::rate_limit::{Rate, RatePolicy};
+
+    let bytes = RatePolicy {
+        messages: Rate {
+            per_second: 1_000,
+            burst: 1_000,
+        },
+        bytes: Some(Rate {
+            per_second: 1_100,
+            burst: 1_408,
+        }),
+    };
+    for (rate, first, length) in [
+        (message_rate(2), &[32usize, 32][..], 128),
+        (bytes, &[1300][..], 1_344),
+    ] {
+        let config = crate::agents::repair::RepairConfig::default();
+        let (mut outbound, mut log, mut halves, observer_a, seen_a, _rx_b, now) =
+            unsent_rig_of((rate, 2, config), true, 64, |log| {
+                for length in first {
+                    let _ = log.publications[0]
+                        .append(&vec![0; *length], AppendOptions::default())
+                        .unwrap();
+                }
+            });
+        let mut nak = first_nak();
+        nak.range.length = length;
+        let begin = seen_a.lock().unwrap().len();
+        let (mut on_1, mut committed, mut left) = (0u64, 0u64, None);
+        for tick in 0..200u64 {
+            let now = now + tick * 100_000_000;
+            sent(&observer_a, 1);
+            if committed < on_1 + 6 {
+                let _ = log.publications[1]
+                    .append(&[99; 1000], AppendOptions::default())
+                    .unwrap();
+                committed += 1;
+            }
+            let _ = log.conductors[1].duty_cycle();
+            if left.is_none() && tick % 5 == 0 {
+                let _ = outbound.nak_on(&nak, MEMBER, (0, true), now);
+            }
+            let mut budget = RepairBudget::default();
+            if outbound.serve_repair_routes(&mut halves, &mut budget, now) > 0 {
+                left = left.or(Some(tick));
+            }
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, Some(&[0, on_1 * FRAME]), now)
+                .unwrap();
+            let seen = seen_a.lock().unwrap();
+            on_1 = seen.iter().filter(|datagram| datagram[40] == 99).count() as u64;
+        }
+        let left = left.expect("the repair left");
+        assert!(left <= 25, "{left} tenths of a second");
+        let firsts = seen_a.lock().unwrap().len() - begin - 1;
+        assert!(firsts >= 14 && on_1 > 0, "{firsts} first sends, {on_1}");
+    }
+}
+
+/// karyos#1635: a datagram that left as a repair is one that was sent: when
+/// it is asked for again it costs nothing, waits for nothing and holds up no
+/// first send, wherever it lies among those that were not sent.
+#[test]
+fn a_repair_that_left_is_free_when_asked_for_again() {
+    use crate::repair::scheduler::RepairBudget;
+
+    for leaves in [false, true] {
+        let (mut outbound, _log, mut halves, observer_a, seen_a, _rx_b, now) =
+            unsent_rig(2, &[1000, 1000, 1000], leaves, 64);
+        let mut nak = first_nak();
+        nak.range.start = FRAME;
+        let start = now + 1_000_000_000;
+        let mut sends = Vec::new();
+        for round in 0..100u64 {
+            let now = start + round * 10_000_000;
+            sent(&observer_a, 2);
+            let _ = outbound.nak_on(&nak, MEMBER, (0, true), now);
+            let mut budget = RepairBudget::default();
+            sends.push(outbound.serve_repair_routes(&mut halves, &mut budget, now));
+            assert_eq!(outbound.guard_gate().unwrap().message_tokens(), Some(0));
+        }
+        assert_eq!(sends, [1; 100], "leaves {leaves}");
+        let guard = outbound.guard_gate().unwrap();
+        assert_eq!(guard.unsent(0, FRAME, 2 * FRAME), None);
+        assert_eq!(guard.unsent(0, 0, FRAME), Some((0, FRAME)));
+        assert_eq!(
+            guard.unsent(0, 2 * FRAME, 3 * FRAME),
+            Some((2 * FRAME, 3 * FRAME))
+        );
+        // First sends take the tokens that come meanwhile.
+        let before = seen_a.lock().unwrap().len();
+        for second in 2..5 {
+            let now = start + second * 1_000_000_000;
+            let _ = outbound.nak_on(&nak, MEMBER, (0, true), now);
+            let mut budget = RepairBudget::default();
+            let served = outbound.serve_repair_routes(&mut halves, &mut budget, now);
+            assert_eq!(served, 1);
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+        }
+        let after = seen_a.lock().unwrap().len();
+        assert!(
+            after >= before + 6,
+            "leaves {leaves}: {} left",
+            after - before
+        );
+    }
+}
+
+/// karyos#1635: the canonical record of an aborted block starts no message,
+/// as a repair as in a first send.
+#[test]
+fn an_unsent_canonical_record_costs_no_message() {
+    use crate::repair::scheduler::RepairBudget;
+    use karyos_sys::log_buffer::ClaimOutcome;
+
+    let config = crate::agents::repair::RepairConfig::default();
+    let (mut outbound, _log, mut halves, _observer_a, _seen_a, _rx_b, now) =
+        unsent_rig_of((message_rate(2), 1, config), false, 64, |log| {
+            let claimed = log.publications[0]
+                .try_claim(100, AppendOptions::default())
+                .unwrap();
+            let ClaimOutcome::Claimed(claim) = claimed else {
+                panic!("not claimed");
+            };
+            claim.abort();
+        });
+    let mut nak = first_nak();
+    nak.range.length = 160;
+    let guard = outbound.guard_gate().unwrap();
+    assert_eq!(guard.message_tokens(), Some(0));
+    assert_eq!(guard.unsent(0, 0, 160), Some((0, 160)));
+    let _ = outbound.nak_on(&nak, MEMBER, (0, true), now);
+    let served = outbound.serve_repair_routes(&mut halves, &mut RepairBudget::default(), now);
+    assert_eq!(served, 1);
+}
+
+/// karyos#1635: what lies below the retention floor cannot be repaired, so
+/// the gate names it no more, also with no receiver that reports.
+#[test]
+fn what_is_no_longer_retained_is_unsent_no_longer() {
+    let config = crate::agents::repair::RepairConfig {
+        retransmit_window: Some(4 * 1056),
+        ..Default::default()
+    };
+    let (mut outbound, mut log, mut halves, observer_a, _seen_a, _rx_b, now) =
+        unsent_rig_of((message_rate(64), 1, config), true, 64, |log| {
+            let _ = log.publications[0]
+                .append(&[0; 1000], AppendOptions::default())
+                .unwrap();
+        });
+    sent(&observer_a, 64);
+    let unsent = |outbound: &Outbound| outbound.guard_gate().unwrap().unsent(0, 0, FRAME);
+    assert_eq!(unsent(&outbound), Some((0, FRAME)));
+    for now in now..now + 8 {
+        let _ = log.conductors[0].duty_cycle();
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+    }
+    assert!(outbound.readers()[0].floor() >= FRAME);
+    assert_eq!(unsent(&outbound), None);
+}
+
+/// karyos#1635: a repair that the gate has no room to note waits alone, its
+/// tokens unspent, and goes once the lane has fewer unsent ranges.
+#[test]
+fn a_repair_that_cannot_be_noted_waits_alone() {
+    use crate::repair::scheduler::RepairBudget;
+
+    let (mut outbound, _log, mut halves, _observer_a, _seen_a, _rx_b, now) =
+        unsent_rig(2, &[1000, 1000, 1000], false, 64);
+    let now = now + 1_000_000_000;
+    let gate = outbound.guard_gate_mut().unwrap();
+    for at in 0..63 {
+        gate.repaired(0, 2 * at + 1, 2 * at + 2);
+    }
+    let mut nak = first_nak();
+    nak.range.start = FRAME;
+    let _ = outbound.nak_on(&nak, MEMBER, (0, true), now);
+    let mut serve = |outbound: &mut Outbound| {
+        let mut budget = RepairBudget::default();
+        let served = outbound.serve_repair_routes(&mut halves, &mut budget, now);
+        let gate = outbound.guard_gate().unwrap();
+        (served, gate.message_tokens(), gate.counts().rate_held)
+    };
+    let held = outbound.guard_gate().unwrap().counts().rate_held;
+    assert_eq!(serve(&mut outbound), (0, Some(1), held));
+    outbound.guard_gate_mut().unwrap().consumed(0, 2);
+    assert_eq!(serve(&mut outbound), (1, Some(0), held));
 }
