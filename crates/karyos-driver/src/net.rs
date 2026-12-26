@@ -202,13 +202,13 @@ pub struct NetworkStreamDefaults {
     /// seal by then (a seal never positioned, a faulted reader, a closed
     /// flow-control window, a blocked socket or a detached route) sends no
     /// EOS, the removal is counted (`removals_undrained`,
-    /// `removals_eos_unsent` for a drained lane that could not send its EOS,
-    /// or `removals_guard_closed` for a lane its guard closed) and the session
-    /// is reported drained anyway. The removal ends at the later of `start +
-    /// linger` and the latest first EOS plus `linger`, so at worst at
-    /// `start + max(linger, interval) + linger`. A linger of 0 still lets a
-    /// tail drain within one interval: it sends one EOS on each lane
-    /// drained by then, then frees; a lost EOS then falls back to the
+    /// `removals_eos_unsent` for a drained lane whose EOS did not leave to a
+    /// destination or path, or `removals_guard_closed` for a lane its guard
+    /// closed) and the session is reported drained anyway. The removal ends
+    /// at the later of `start + linger` and the latest first EOS plus
+    /// `linger`, so at worst at `start + max(linger, interval) + linger`. A
+    /// linger of 0 still lets a tail drain within one interval: it sends one
+    /// EOS on each lane drained by then, then frees; a lost EOS then falls back to the
     /// receivers' liveness timeout. While a removal lingers, its stream key
     /// stays in use: re-adding it is refused with `DuplicateStream` until
     /// the removal ends, at worst `max(linger, interval) + linger` after it
