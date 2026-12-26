@@ -302,6 +302,10 @@ fn a_refused_lane_takes_no_region_id() {
 ///
 /// Regenerated for karyos#869: the driver counters region holds
 /// `max_trace_point_copies` (256) more cells, the trace point copies'.
+///
+/// Changed for karyos#1566: the line about the kernel's socket buffers also
+/// says that the memory of a network backend that is not the default one is
+/// excluded. No number changed.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_uncapped_report_is_unchanged() {

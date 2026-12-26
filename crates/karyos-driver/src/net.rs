@@ -837,6 +837,18 @@ pub(crate) struct FailedHalf {
     pub(crate) failure: karyos_io::backend::BackendFailure,
 }
 
+/// A half of an endpoint that was failing already and did not come back within
+/// the bound of the backend, for the conductor's error log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OverdueHalf {
+    /// The endpoint.
+    pub(crate) endpoint: EndpointId,
+    /// The agent that has the half.
+    pub(crate) agent: AgentKind,
+    /// The bound.
+    pub(crate) bound: std::time::Duration,
+}
+
 impl ScheduleViolations {
     fn push(&mut self, violation: ScheduleViolation) {
         if self.pending.len() < self.pending.capacity() {
@@ -963,6 +975,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// The halves that stopped on a failure in the last cycle, for the
     /// conductor's error log: at most two per endpoint, reserved at start.
     failed_halves: Vec<FailedHalf>,
+    /// The halves past the bound of the backend in the last cycle, for the
+    /// conductor's error log: at most one per endpoint, reserved at start.
+    overdue_halves: Vec<OverdueHalf>,
     subscriptions: Vec<NetSubscription>,
     /// Subscriptions whose removal found the receiver's ring full: retried
     /// each cycle.
@@ -1143,8 +1158,6 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 value: config.agents.max_destinations,
             });
         }
-        // Read once: the answer holds for the life of the value.
-        let paths_isolated = backend.isolates_paths();
         let (mut agents, links) =
             network_agents_over::<B, T>(config.agents).map_err(|error| match error {
                 AgentError::BarrierAckTimeout(bound) => DriverError::BarrierAckTimeout(bound),
@@ -1161,9 +1174,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     .map_err(|_| DriverError::NetworkStart)?,
             ),
         };
+        let endpoints = Endpoints::new(&config.agents, backend);
         Ok(Self {
             links,
-            endpoints: Endpoints::new(&config.agents, backend),
+            paths_isolated: endpoints.isolates_paths(),
+            endpoints,
             images: ImageTable::new(config.agents.sessions.max_images, config.images),
             agents,
             failed: None,
@@ -1175,6 +1190,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             send_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             failed_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             failed_halves: Vec::with_capacity(config.agents.max_endpoints.saturating_mul(2)),
+            overdue_halves: Vec::with_capacity(config.agents.max_endpoints),
             subscriptions: Vec::with_capacity(config.agents.subscriptions),
             subscription_capacity: config.agents.subscriptions,
             pending_unsubscribe: Vec::with_capacity(config.agents.subscriptions),
@@ -1246,7 +1262,6 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             pin_data_ports: false,
             #[cfg(test)]
             last_open_failure: None,
-            paths_isolated,
             paths_refused: 0,
             path_failures: 0,
             views: NetworkViewCounters::default(),
@@ -1687,7 +1702,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         // An endpoint retiring or failing at this fixed address still holds
         // it, and one being reset there needs it again: the add is refused as
         // retryable (karyos#994, karyos#1573). A group on another interface
-        // is no conflict.
+        // is no conflict if the backend isolates paths.
         if self.endpoints.reserved(bind, multicast) {
             return Err((DriverError::NetworkBusy, None));
         }
@@ -3490,6 +3505,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.failed_halves.pop()
     }
 
+    /// The next half past the bound of the backend, for the conductor's error
+    /// log.
+    pub(crate) fn pop_overdue_half(&mut self) -> Option<OverdueHalf> {
+        self.overdue_halves.pop()
+    }
+
     /// The late etf drop reports of the publication `registration`
     /// (ADR-0109 point 7); `None` for no such network publication.
     pub(crate) fn etf_late_drop_reports(&self, registration: u64) -> Option<u64> {
@@ -4070,6 +4091,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let violations = &mut self.schedule_violations;
         let failed_endpoints = &mut self.failed_endpoints;
         let failed_halves = &mut self.failed_halves;
+        let overdue_halves = &mut self.overdue_halves;
         let (publications, send_endpoints, released, trace_events, reincarnations, cells) = (
             &mut self.publications,
             &mut self.send_endpoints,
@@ -4108,6 +4130,18 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                         agent,
                         local,
                         failure,
+                    });
+                }
+                if let crate::agents::endpoints::EndpointEvent::HalfOverdue {
+                    endpoint,
+                    agent,
+                    bound,
+                } = event
+                {
+                    overdue_halves.push(OverdueHalf {
+                        endpoint,
+                        agent,
+                        bound,
                     });
                 }
                 if let crate::agents::endpoints::EndpointEvent::Failed { endpoint, error } = event {

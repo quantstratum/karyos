@@ -76,6 +76,13 @@ pub enum ErrorCode {
     /// is left to serve (ADR-0145 rule 9): the driver entered its terminal
     /// state. The key is zero.
     BackendEnded = 16,
+    /// Unstable until R-CORE-26. A network endpoint had failed, and the agent of
+    /// its other half did not give it back within the bound of the backend
+    /// (ADR-0145 rule 6): the half can still be open. The record of
+    /// [`EndpointFailed`](Self::EndpointFailed) has the first error. The key is
+    /// the endpoint's id and the half, 1 for sending and 2 for receiving; the
+    /// message has the bound.
+    EndpointHalfOverdue = 17,
 }
 
 /// The agent that reported an error.
