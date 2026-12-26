@@ -701,11 +701,44 @@ fn a_removed_publication_ends_its_stream_at_each_destination() {
 }
 
 impl Busy {
+    /// Gives publication `at` an open guard whose control reserve has `burst`
+    /// frames.
+    fn guard(&mut self, at: usize, burst: u64) {
+        let word = Arc::new(karyos_client::HeapWords::zeroed(1));
+        word.words()[0].store(
+            karyos_sys::guard::created(),
+            karyos_sys::sync::Ordering::Release,
+        );
+        assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
+        let spec = super::super::super::data::GuardSpec {
+            lease: None,
+            handoff_bound: 0,
+            word,
+            cell: Arc::new(karyos_sys::applied_epoch::AppliedEpoch::new()),
+            epoch: 2,
+            empty_since: None,
+            rate: None,
+            reserve: Some(karyos_sys::rate_limit::Rate {
+                per_second: 1,
+                burst,
+            }),
+            policy: None,
+            frontier: Default::default(),
+        };
+        let now = self.now;
+        self.rig.sender.publications[at].guard(spec, now).unwrap();
+    }
+
     /// Requests an abort of publication `at` that is due at once.
     fn abort(&mut self, at: usize) {
+        self.abort_on(at, EndpointId(1));
+    }
+
+    /// The same for a publication that is bound on `endpoint`.
+    fn abort_on(&mut self, at: usize, endpoint: EndpointId) {
         let sender = &mut self.rig.sender;
         sender.aborts.push(super::super::PendingAbort {
-            endpoint: EndpointId(1),
+            endpoint,
             alias: self.aliases[at],
             identity: identity(),
             guard_id: 0,
@@ -721,6 +754,7 @@ impl Busy {
             cursor: 0,
             round_submitted: false,
             paid: false,
+            missed: false,
         });
     }
 }
@@ -827,29 +861,7 @@ fn an_abort_round_without_room_goes_on_at_the_same_receiver() {
                 .bind(EndpointId(1), source, &answer, None, 1_000);
             wanted.push(source);
         }
-        let word = Arc::new(karyos_client::HeapWords::zeroed(1));
-        word.words()[0].store(
-            karyos_sys::guard::created(),
-            karyos_sys::sync::Ordering::Release,
-        );
-        assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
-        let spec = super::super::super::data::GuardSpec {
-            lease: None,
-            handoff_bound: 0,
-            word,
-            cell: Arc::new(karyos_sys::applied_epoch::AppliedEpoch::new()),
-            epoch: 2,
-            empty_since: None,
-            rate: None,
-            reserve: Some(karyos_sys::rate_limit::Rate {
-                per_second: 1,
-                burst: 8,
-            }),
-            policy: None,
-            frontier: Default::default(),
-        };
-        let now = busy.now;
-        busy.rig.sender.publications[0].guard(spec, now).unwrap();
+        busy.guard(0, 8);
         for _ in 0..4 {
             busy.cycle(room);
         }
@@ -857,12 +869,20 @@ fn an_abort_round_without_room_goes_on_at_the_same_receiver() {
         for _ in 0..40 {
             busy.cycle(room);
         }
-        let mut to = to.lock().unwrap().clone();
+        let sent_to = to;
+        let mut to = sent_to.lock().unwrap().clone();
         to.sort_unstable();
         wanted.sort_unstable();
         assert_eq!(to, wanted, "room {room}");
         let counters = busy.rig.sender.counters();
         assert_eq!((counters.aborts_sent, counters.aborts_held), (1, 0));
+        // The next round pays for each frame again, and the reserve is empty.
+        busy.now += 10_000_000;
+        for _ in 0..40 {
+            busy.cycle(room);
+        }
+        assert_eq!(sent_to.lock().unwrap().len(), wanted.len(), "room {room}");
+        assert!(busy.rig.sender.counters().aborts_held > 0);
     }
 }
 
@@ -890,8 +910,210 @@ fn a_path_heartbeat_leaves_between_repairs() {
     }
 }
 
-/// karyos#1624: what leaves at the start of a cycle is part of the control
-/// budget, and heartbeats come before aborts there too.
+/// karyos#1624: a repair on another endpoint is nobody's room here: where only
+/// controls ask for room, they get no place before the first sends.
+#[test]
+fn a_repair_gives_no_place_on_another_endpoint() {
+    let mut config = AgentConfig::default();
+    config.repair.budget.bytes = super::FRAME;
+    let rig = RepairRig::new(config, &[alias()], 4);
+    let mut busy = Busy {
+        rig,
+        aliases: vec![alias()],
+        taken: Arc::default(),
+        now: 1_000,
+        idle: Vec::new(),
+        other: None,
+    };
+    let socket = ScriptedSocket::new();
+    let second = socket.observer();
+    busy.open_second(socket);
+    busy.add_over_two_paths(200, [2, 1]);
+    busy.rig.sender.path_heartbeat_interval = 0;
+    busy.abort_on(1, EndpointId(2));
+    let source = SocketAddr::from(RECEIVER_SOURCE);
+    busy.rig.nak(alias(), source, 0, 4 * 1056);
+    for _ in 0..4 {
+        busy.now += 1_000;
+        busy.rig.script(1);
+        let tried = second.send_calls();
+        busy.rig.cycle(busy.now);
+        assert!(second.send_calls() > tried, "the abort found no room");
+        assert!(!busy.rig.sender.short_room.has_place(EndpointId(2)));
+    }
+    assert!(busy.rig.sender.counters().repairs >= 2);
+}
+
+/// karyos#1624: the heartbeats of idle lanes are others too: while they take all
+/// the room, path heartbeats and an abort leave between them.
+#[test]
+fn controls_find_room_between_the_heartbeats_of_idle_lanes() {
+    for mut busy in [Busy::new(8), over_two_paths(8)] {
+        busy.idle.extend(0..8);
+        busy.rig.sender.sender_heartbeat_interval = 0;
+        busy.rig.sender.path_heartbeat_interval = 24_000;
+        busy.abort(0);
+        for _ in 0..500 {
+            busy.step(4);
+        }
+        let counters = busy.rig.sender.counters();
+        assert_eq!(counters.aborts_sent, 1);
+        assert!(counters.path_heartbeats_sent >= 8 * 15, "{counters:?}");
+        assert!(counters.heartbeats_sent >= 1_000, "{counters:?}");
+    }
+}
+
+/// karyos#1624: a receiver that the kernel has no buffers for holds up no
+/// other one, also where it never has any. It is tried again in each duty, and
+/// the next round does not wait for it. The guard has the reserve for one
+/// frame to each receiver in each round, and none for a second try.
+#[test]
+fn a_receiver_without_buffers_holds_up_no_other_one() {
+    let mut busy = Busy::new(1);
+    busy.idle.push(0);
+    busy.rig.sender.path_heartbeat_interval = 1_000_000_000_000;
+    busy.rig.sender.sender_heartbeat_interval = 1_000_000_000_000;
+    busy.rig.sender.bindings.clear();
+    for port in [6666, 7001, 7002] {
+        let source = SocketAddr::from(([10, 0, 0, 9], port));
+        let mut answer = super::sm_answer([u64::from(port), 1], 0);
+        answer.alias = busy.aliases[0];
+        busy.rig
+            .sender
+            .bind(EndpointId(1), source, &answer, None, 1_000);
+    }
+    let tried = Arc::new(Mutex::new(Vec::new()));
+    let to = Arc::clone(&tried);
+    busy.rig
+        .observer
+        .set_send_hook(Box::new(move |route, datagrams| {
+            if datagrams[0] == ABORT {
+                to.lock().unwrap().push(route.address().port());
+            }
+        }));
+    busy.guard(0, 13);
+    busy.rig.cycle(busy.now);
+    busy.abort(0);
+    let mut cycle = |after: u64, results: &[Result<(), Errno>]| {
+        for result in results {
+            match result {
+                Ok(()) => busy.rig.script(1),
+                Err(error) => {
+                    busy.rig.observer.push_send(SendResult::Error(*error));
+                }
+            }
+        }
+        busy.now += after;
+        busy.rig.cycle(busy.now);
+        assert_eq!(busy.rig.observer.remaining_sends(), 0);
+        let counters = busy.rig.sender.counters();
+        assert_eq!(counters.aborts_held, 0);
+        let sent = (
+            counters.aborts_sent,
+            counters.aborts_resent,
+            counters.abort_send_failures,
+        );
+        (std::mem::take(&mut *tried.lock().unwrap()), sent)
+    };
+    let none = Err(Errno::NOBUFS);
+    let all = vec![6666, 7001, 7002];
+    // Nobody got it: again at once.
+    assert_eq!(cycle(1_000, &[none; 3]), (all.clone(), (0, 0, 0)));
+    assert_eq!(
+        cycle(1_000, &[none, Ok(()), Ok(())]),
+        (all.clone(), (1, 0, 0))
+    );
+    assert_eq!(cycle(1_000, &[none]), (vec![6666], (1, 0, 0)));
+    // A full buffer in between.
+    assert_eq!(cycle(1_000, &[]), (vec![6666], (1, 0, 0)));
+    assert_eq!(cycle(1_000, &[none]), (vec![6666], (1, 0, 0)));
+    // The next round.
+    assert_eq!(
+        cycle(20_000_000, &[none, Ok(()), Ok(())]),
+        (all.clone(), (1, 1, 0))
+    );
+    assert_eq!(cycle(1_000, &[Ok(())]), (vec![6666], (1, 1, 0)));
+    assert_eq!(cycle(1_000, &[]), (vec![], (1, 1, 0)));
+    // One that a full buffer stops on its way.
+    assert_eq!(cycle(40_000_000, &[none]), (vec![6666, 7001], (1, 1, 0)));
+    assert_eq!(
+        cycle(1_000, &[Ok(()), Ok(())]),
+        (vec![7001, 7002], (1, 2, 0))
+    );
+    assert_eq!(cycle(1_000, &[Ok(())]), (vec![6666], (1, 2, 0)));
+    // One that fails for another reason is a failed attempt, whoever missed
+    // the one before.
+    assert_eq!(
+        cycle(80_000_000, &[none, Ok(()), Ok(())]),
+        (all.clone(), (1, 3, 0))
+    );
+    let failed = Err(Errno::INTR);
+    assert_eq!(cycle(160_000_000, &[failed; 3]), (all, (1, 3, 1)));
+    assert_eq!(cycle(1_000, &[]), (vec![], (1, 3, 1)));
+}
+
+/// karyos#1624: a path heartbeat that found no buffers has a place too.
+#[test]
+fn a_path_heartbeat_without_buffers_has_a_place() {
+    let mut busy = Busy::new(2);
+    busy.idle.push(0);
+    busy.cycle(4);
+    busy.rig.sender.path_heartbeat_interval = 0;
+    busy.rig.script(1);
+    for _ in 0..8 {
+        busy.rig
+            .observer
+            .push_send(SendResult::Error(Errno::NOBUFS));
+    }
+    busy.step(4);
+    assert!(busy.rig.observer.remaining_sends() > 0);
+    assert!(busy.rig.sender.short_room.has_place(EndpointId(1)));
+}
+
+/// karyos#1624: a round that found no room on the way counts as sent, although
+/// its last frame then fails.
+#[test]
+fn a_round_that_waited_keeps_what_it_sent() {
+    let mut busy = Busy::new(1);
+    busy.idle.push(0);
+    busy.rig.sender.path_heartbeat_interval = 1_000_000_000_000;
+    busy.rig.sender.sender_heartbeat_interval = 1_000_000_000_000;
+    let mut answer = super::sm_answer([7001, 1], 0);
+    answer.alias = busy.aliases[0];
+    let source = SocketAddr::from(([10, 0, 0, 9], 7001));
+    busy.rig
+        .sender
+        .bind(EndpointId(1), source, &answer, None, 1_000);
+    busy.abort(0);
+    busy.rig.script(1);
+    busy.rig.cycle(2_000);
+    assert_eq!(busy.rig.sender.counters().aborts_sent, 0);
+    busy.rig.observer.push_send(SendResult::Error(Errno::INTR));
+    busy.rig.cycle(3_000);
+    let counters = busy.rig.sender.counters();
+    assert_eq!((counters.aborts_sent, counters.abort_send_failures), (1, 0));
+}
+
+/// karyos#1624: an abort that ended before its place came leaves none behind.
+#[test]
+fn an_abort_that_ended_leaves_no_place() {
+    let mut busy = Busy::new(2);
+    busy.idle.push(0);
+    busy.rig.sender.path_heartbeat_interval = 1_000_000_000_000;
+    for _ in 0..4 {
+        busy.cycle(4);
+    }
+    busy.abort(0);
+    busy.cycle(4);
+    let has_place = |busy: &Busy| busy.rig.sender.short_room.has_place(EndpointId(1));
+    assert!(has_place(&busy));
+    busy.rig.sender.aborts.clear();
+    busy.cycle(4);
+    assert!(!has_place(&busy));
+}
+
+/// karyos#1624: at the start of a cycle too, heartbeats come before aborts, and
+/// an abort takes only what the control budget left.
 #[test]
 fn an_early_abort_takes_only_what_the_control_budget_left() {
     let mut busy = Busy::new(2);
@@ -907,9 +1129,42 @@ fn an_early_abort_takes_only_what_the_control_budget_left() {
     }
     assert_eq!(busy.rig.sender.counters().aborts_sent, 0);
     busy.rig.sender.set_control_budget(2);
-    busy.cycle(4);
-    busy.cycle(4);
+    for _ in 0..4 {
+        busy.cycle(4);
+    }
     assert_eq!(busy.rig.sender.counters().aborts_sent, 1);
+}
+
+/// karyos#1624: an abort round that ends at the start of a cycle is charged to
+/// the control budget: another abort finds that much less at its end.
+#[test]
+fn an_early_abort_is_part_of_the_control_budget() {
+    let mut busy = Busy::new(2);
+    let socket = ScriptedSocket::new();
+    let second = socket.observer();
+    busy.open_second(socket);
+    busy.add_over_two_paths(200, [2, 1]);
+    busy.idle.extend([0, 2]);
+    busy.rig.sender.path_heartbeat_interval = 1_000_000_000_000;
+    busy.rig.sender.sender_heartbeat_interval = 1_000_000_000_000;
+    for _ in 0..4 {
+        busy.step(4);
+    }
+    busy.abort(0);
+    busy.step(4);
+    assert!(busy.rig.sender.short_room.has_place(EndpointId(1)));
+    busy.rig.sender.set_control_budget(1);
+    busy.abort_on(2, EndpointId(2));
+    for _ in 0..4 {
+        second.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+    }
+    busy.step(4);
+    assert_eq!(busy.rig.sender.counters().aborts_sent, 1);
+    busy.step(4);
+    assert_eq!(busy.rig.sender.counters().aborts_sent, 2);
 }
 
 /// karyos#1624: an endpoint that the agent no longer holds has no place left.
@@ -918,14 +1173,13 @@ fn an_endpoint_that_went_away_has_no_place() {
     let mut busy = Busy::new(2);
     busy.idle.push(0);
     busy.rig.sender.path_heartbeat_interval = 0;
-    for _ in 0..4 {
+    let has_place = |busy: &Busy| busy.rig.sender.short_room.has_place(EndpointId(1));
+    while !has_place(&busy) {
         busy.cycle(4);
     }
-    let noted = |busy: &mut Busy| busy.rig.sender.short_room.begin(super::super::Pass::First);
-    assert!(noted(&mut busy));
-    busy.rig.halves.clear();
+    std::mem::forget(std::mem::take(&mut busy.rig.halves));
     busy.rig.cycle(busy.now + 1);
-    assert!(!noted(&mut busy));
+    assert!(!has_place(&busy));
 }
 
 /// karyos#1622: a path that never had room for the EOS is counted, once,

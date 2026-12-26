@@ -785,7 +785,10 @@ fn an_unsent_reply_keeps_the_destinations_route() {
 
     use super::super::control::{ControlRoutes, ControlSendError};
 
-    for full in [Errno::AGAIN, Errno::NOBUFS] {
+    for (full, error) in [
+        (Errno::AGAIN, ControlSendError::NoRoom),
+        (Errno::NOBUFS, ControlSendError::NoBuffers),
+    ] {
         let socket = ScriptedSocket::new();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
@@ -816,7 +819,7 @@ fn an_unsent_reply_keeps_the_destinations_route() {
             .unwrap();
         let before = routes.entries();
         let reply = routes.send_reply(&mut tx, destination, &challenge_with(2));
-        assert_eq!(reply, Err(ControlSendError::NoRoom));
+        assert_eq!(reply, Err(error));
         assert_eq!(routes.cached(), [destination]);
         assert_eq!(routes.entries(), before, "no entry evicted or added");
         assert_eq!(routes.lingering(), 0);
