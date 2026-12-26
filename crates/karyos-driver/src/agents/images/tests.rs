@@ -4744,6 +4744,49 @@ fn a_faulted_founding_route_naks_on_the_later_path_only() {
     assert_eq!(rig.agents.receiver.role.founding_naks(), founding);
 }
 
+/// karyos#1639: a path whose route is faulted takes no NAK copies. Its renewal
+/// clears that at once, without a reset of its endpoint, and the next loss is
+/// NAKed on it again.
+#[test]
+fn a_renewed_path_gets_nak_copies_again() {
+    use karyos_sys::log_buffer::AppendOptions;
+
+    let setup = Setup {
+        reliable: true,
+        repairs: false,
+        ..Setup::default()
+    };
+    let (mut rig, _) = Rig::new(setup.again());
+    let slot = established(&mut rig);
+    let b2 = rig.second_path(&setup, announce(setup.term_length), None);
+    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+    // The publisher sends to the first path alone: the second one is silent.
+    for _ in 0..12 {
+        rig.now += 100 * MS;
+        rig.round(true);
+    }
+    assert_eq!(rig.agents.receiver.role.live_paths(slot), 2);
+    rig.agents.receiver.role.fault_route(slot, 1);
+    rig.reannounce(b2, announce(setup.term_length));
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let paths = rig.agents.receiver.role.path_state(source, alias()).1;
+    assert_eq!(paths.renewed, 1);
+    assert!(!rig.agents.receiver.role.route_faulted(slot, 1));
+    let copies = rig.agents.receiver.counters().nak_copies;
+    // The idle heartbeat of each lane can come first: at least one of these
+    // three has a payload.
+    rig.agents.receiver.role.drop_data(&[1, 2, 3]);
+    for i in 0..4u8 {
+        let log = rig.log.as_mut().unwrap();
+        let _ = log.publications[0]
+            .append(&[i; 900], AppendOptions::default())
+            .unwrap();
+    }
+    rig.until(true, |rig| {
+        rig.agents.receiver.counters().nak_copies > copies
+    });
+}
+
 /// #315 review P3: with the founding subscription gone and the later
 /// route faulted, no copy can go. The NAK is not counted as sent; it
 /// stays due.

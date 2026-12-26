@@ -2031,6 +2031,28 @@ fn a_path_that_ended_before_its_answer_is_bound_as_a_new_one() {
     assert_eq!((counters.bound, counters.renewed), (3, 0));
 }
 
+/// karyos#1639: a renewed path has the joins of its new answer, and the other
+/// path keeps its own.
+#[test]
+fn a_renewed_path_records_its_new_joins() {
+    let (mut sessions, mut nonces, image) = with_a_silent_path(SessionConfig::default());
+    let at = SECOND + MS;
+    let nonce = challenged(sessions.announce(key(1), &announce(1), at, &mut nonces))
+        .challenge
+        .nonce;
+    let joins = Lanes::new(&[4096, 8192]).unwrap();
+    let renewing = SetupAnswer {
+        joins,
+        ..answer(1, nonce)
+    };
+    assert_eq!(
+        sessions.answer(key(1), &renewing, at + MS, || true),
+        AnswerOutcome::PathRenewed { image, path: 0 }
+    );
+    assert_eq!(sessions.paths().joins(image, 0), Some(joins));
+    assert_eq!(sessions.paths().joins(image, 1), Lanes::new(&[0, 0]).ok());
+}
+
 /// karyos#1639: once the image has retired, the answer to the challenge of
 /// its silent path binds nothing: the old identity is in its quarantine.
 #[test]

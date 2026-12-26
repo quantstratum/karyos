@@ -156,7 +156,9 @@ pub trait Backend: 'static {
     /// address or at port 0, for which the backend chooses a new one. The
     /// endpoint stays joined and closed meanwhile, and the failed call takes
     /// no epoch. The driver asks for no other address, and a backend may
-    /// refuse one as [`OpenError::InvalidConfig`] with the field `local`.
+    /// refuse one as [`OpenError::InvalidConfig`] with the field `local`. One
+    /// whose endpoints never find their own address in use need not take port 0
+    /// either.
     ///
     /// An endpoint keeps its share of the backend, such as its queues, from its
     /// open to its end, also during a reset. So a reopen does not answer
