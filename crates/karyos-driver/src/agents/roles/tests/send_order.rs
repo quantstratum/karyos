@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use karyos_io::backend::InstanceId;
 use karyos_io::sockets::endpoint::SocketsEndpoint;
+use karyos_io::sockets::ops::SendResult;
 use karyos_io::sockets::scripted::ScriptedSocket;
 use karyos_protocol::network::{Alias, Datagram, classify};
 use karyos_sys::log_buffer::AppendOptions;
@@ -42,6 +43,21 @@ struct Taken {
     sessions: Vec<i32>,
 }
 
+/// Records in `taken` the DATA that `socket` takes.
+fn record(socket: &ScriptedSocket, taken: &Arc<Mutex<Taken>>) {
+    let taken = Arc::clone(taken);
+    socket.set_send_hook(Box::new(move |_, datagrams| {
+        let mut taken = taken.lock().unwrap();
+        // The script takes the first datagram of a call, or none.
+        if let Some(left) = taken.room.checked_sub(1) {
+            taken.room = left;
+            if let Ok(Datagram::DataBatch(data)) = classify(datagrams[0]) {
+                taken.sessions.push(data.alias().session_id);
+            }
+        }
+    }));
+}
+
 /// Publications with data all the time on one endpoint.
 struct Busy {
     rig: RepairRig,
@@ -62,17 +78,7 @@ impl Busy {
             .collect();
         let rig = RepairRig::new(AgentConfig::default(), &aliases, 0);
         let taken = Arc::new(Mutex::new(Taken::default()));
-        let record = Arc::clone(&taken);
-        rig.observer.set_send_hook(Box::new(move |_, datagrams| {
-            let mut taken = record.lock().unwrap();
-            // The script takes the first datagram of a call, or none.
-            if let Some(left) = taken.room.checked_sub(1) {
-                taken.room = left;
-                if let Ok(Datagram::DataBatch(data)) = classify(datagrams[0]) {
-                    taken.sessions.push(data.alias().session_id);
-                }
-            }
-        }));
+        record(&rig.observer, &taken);
         Self {
             rig,
             aliases,
@@ -220,22 +226,19 @@ fn an_added_and_a_removed_publication_keep_the_shares_even() {
     assert!(least > 0 && most - least <= 8, "three: {least} to {most}");
 }
 
-/// karyos#1619: the same for publications over two paths. The other path's
-/// buffer has no room at all, which is nobody's turn.
-#[test]
-fn publications_over_two_paths_share_a_full_send_buffer() {
-    let source = SocketAddr::from(RECEIVER_SOURCE);
-    let mut busy = Busy::new(0);
-    let other = SocketsEndpoint::open(
-        &super::loopback(),
-        InstanceId::new(NonZeroU32::new(2).unwrap()),
-        ScriptedSocket::new(),
-    )
-    .unwrap();
-    let (tx, _rx) = other.split().unwrap();
-    busy.rig.halves.push((EndpointId(2), Half::tx(tx)));
-    let (replies, _keep) = ring::<AgentEvent<Os>>(NonZeroUsize::new(8).unwrap());
-    for session_id in 100..103 {
+impl Busy {
+    /// Opens the endpoint of a second path over `socket`.
+    fn open_second(&mut self, socket: ScriptedSocket) {
+        let id = InstanceId::new(NonZeroU32::new(2).unwrap());
+        let endpoint = SocketsEndpoint::open(&super::loopback(), id, socket).unwrap();
+        let (tx, _rx) = endpoint.split().unwrap();
+        self.rig.halves.push((EndpointId(2), Half::tx(tx)));
+    }
+
+    /// Adds a publication over both paths.
+    fn add_over_two_paths(&mut self, session_id: i32) {
+        let source = SocketAddr::from(RECEIVER_SOURCE);
+        let (replies, _keep) = ring::<AgentEvent<Os>>(NonZeroUsize::new(1).unwrap());
         let alias = Alias {
             session_id,
             ..alias()
@@ -251,7 +254,7 @@ fn publications_over_two_paths_share_a_full_send_buffer() {
             1,
             true,
         );
-        let added = busy.rig.sender.command(AgentCommand::<Os>::AddPublication {
+        let added = self.rig.sender.command(AgentCommand::<Os>::AddPublication {
             reply: replies.reserve().unwrap(),
             publication,
             outbound,
@@ -264,17 +267,95 @@ fn publications_over_two_paths_share_a_full_send_buffer() {
         ));
         let mut answer = super::sm_answer([7, 8], 0);
         answer.alias = alias;
-        busy.rig
+        self.rig
             .sender
             .bind(EndpointId(1), source, &answer, None, 0);
-        busy.rig._logs.push(log);
-        busy.aliases.push(alias);
+        self.rig._logs.push(log);
+        self.aliases.push(alias);
+    }
+}
+
+/// karyos#1619: the same for publications over two paths. The other path's
+/// buffer has no room at all, which is nobody's turn.
+#[test]
+fn publications_over_two_paths_share_a_full_send_buffer() {
+    let mut busy = Busy::new(0);
+    busy.open_second(ScriptedSocket::new());
+    for session_id in 100..103 {
+        busy.add_over_two_paths(session_id);
     }
     for _ in 0..150 {
         busy.cycle(4);
     }
     let (least, most) = busy.spread(0, 0);
     assert!(least > 0 && most - least <= 4, "{least} to {most}");
+}
+
+/// karyos#1619: a publication over two paths, one with room and one whose
+/// buffer another publication fills, gets its turns on the full one too,
+/// whichever of the two is served first.
+#[test]
+fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
+    for two_paths_first in [false, true] {
+        let mut busy = Busy::new(1);
+        let socket = ScriptedSocket::new();
+        let (observer, second) = (socket.observer(), Arc::new(Mutex::new(Taken::default())));
+        record(&observer, &second);
+        busy.open_second(socket);
+        busy.add_over_two_paths(200);
+        if two_paths_first {
+            busy.rig.sender.publications.swap(0, 1);
+        }
+        let (one, two) = (busy.aliases[0], busy.aliases[1]);
+        let (mut waited, mut longest) = (0, 0);
+        for cycle in 1..=600 {
+            busy.now += 1_000;
+            // One datagram per cycle for the two paths, and always more
+            // than the room for the other publication.
+            let left = second.lock().unwrap().sessions.len();
+            for (at, sent, waiting) in [
+                (0, busy.sent(one), busy.sent(one) + 5),
+                (1, busy.sent(two).max(left), cycle),
+            ] {
+                let frames = |count| u64::try_from(count).unwrap() * FRAME;
+                let mut status = super::sm_status([7, 8], frames(sent));
+                status.alias = busy.aliases[at];
+                let source = SocketAddr::from(RECEIVER_SOURCE);
+                busy.rig
+                    .sender
+                    .status(EndpointId(1), source, &status, busy.now);
+                let log = &mut busy.rig._logs[at];
+                let _ = log.conductors[0].duty_cycle().unwrap();
+                while log.conductors[0].head().unwrap() < frames(waiting) {
+                    let _ = log.publications[0]
+                        .append(&PAYLOAD, AppendOptions::default())
+                        .unwrap();
+                }
+            }
+            busy.taken.lock().unwrap().room = 4;
+            busy.rig.script(4);
+            second.lock().unwrap().room = 4;
+            for _ in observer.remaining_sends()..4 {
+                observer.push_send(SendResult::Sent {
+                    sent: 1,
+                    error: None,
+                });
+            }
+            let before = busy.sent(two);
+            busy.rig.cycle(busy.now);
+            waited = if busy.sent(two) == before {
+                waited + 1
+            } else {
+                0
+            };
+            longest = longest.max(waited);
+        }
+        // A path that fell behind sends one datagram in a turn.
+        assert!(busy.sent(two) >= 290, "{} on the full path", busy.sent(two));
+        assert!(longest <= 2, "{longest} cycles without a turn");
+        assert_eq!(second.lock().unwrap().sessions.len(), 600);
+        assert_eq!(busy.sent(one) + busy.sent(two), 2400);
+    }
 }
 
 /// karyos#1619: the same for publications with a list of destinations.
