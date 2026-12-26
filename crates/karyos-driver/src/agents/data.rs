@@ -1531,7 +1531,6 @@ impl<T: StreamTerms> Outbound<T> {
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.set_now(now);
             guard.between_gates();
-            guard.begin_repairs();
             for (lane, closed) in closed.iter_mut().enumerate() {
                 // A managed guard's lease holds repairs back as it holds
                 // first sends (karyos#683).
@@ -1658,6 +1657,9 @@ impl<T: StreamTerms> Outbound<T> {
             .fanout
             .as_deref_mut()
             .map_or(0, fanout::Fanout::cancel_repairs);
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.end_repairs(false);
+        }
         own.saturating_add(fanout)
     }
 

@@ -1841,8 +1841,8 @@ fn the_unsent_ranges_are_bounded() {
 }
 
 /// karyos#1635: while a repair waits for the rate, no lane takes a token for
-/// a first send, of messages or bytes; one already paid for goes on. The
-/// next round of repairs ends the wait.
+/// a first send, of messages or bytes; one already paid for goes on. A round
+/// of repairs that leaves none waiting ends the wait.
 #[test]
 fn first_sends_wait_behind_a_repair_that_waits() {
     let bytes = RatePolicy {
@@ -1870,7 +1870,7 @@ fn first_sends_wait_behind_a_repair_that_waits() {
         assert!(f.gate.admits(1));
         assert_eq!(check(&mut f.gate, 1, &paid), permit(all));
         // It would have gone without the repair.
-        f.gate.begin_repairs();
+        f.gate.end_repairs(false);
         assert!(f.gate.admits(0));
         f.gate.set_now(sends * 1_000_000_000);
         assert!(f.gate.affords_repair(cost.0, cost.1));

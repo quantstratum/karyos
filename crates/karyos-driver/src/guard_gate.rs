@@ -1742,9 +1742,10 @@ impl GuardGate {
         }
     }
 
-    /// A new round of repairs: none waits yet.
-    pub(crate) fn begin_repairs(&mut self) {
-        self.repair_waits = false;
+    /// A round of repairs ended, or they were cancelled: whether one still
+    /// waits for the rate, also one that the round did not come to.
+    pub(crate) fn end_repairs(&mut self, waits: bool) {
+        self.repair_waits = waits;
     }
 
     /// Whether the gate can note a repair of `from` to `to` as sent. If not,
@@ -1772,7 +1773,8 @@ impl GuardGate {
 
     /// Whether the bucket can pay for a repair of what `GuardGate::unsent`
     /// names, of `length` bytes that start `messages` messages. If not, first
-    /// sends wait until the next round of repairs.
+    /// sends wait until a round of repairs ends and none waits
+    /// ([`GuardGate::end_repairs`]).
     pub(crate) fn affords_repair(&mut self, length: u64, messages: u64) -> bool {
         let affordable = self
             .limiter
