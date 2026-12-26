@@ -235,6 +235,11 @@ impl TargetLane {
             Left::Submitted => {
                 self.high = self.high.max(next);
                 self.submitted = true;
+                // The hole is covered once high reaches it: the buffer has
+                // released the data at that position (karyos#1631).
+                if self.hole.is_some_and(|h| self.high >= h) {
+                    self.hole = None;
+                }
             }
             Left::Returned | Left::Unknown => {
                 self.unsent = true;
@@ -2961,7 +2966,8 @@ mod tests {
     /// destination catches up over exactly what it lacks: one at 1 000
     /// from 1 000, one already at 6 000 nothing, and one whose head at
     /// 2 000 was returned unsent while a later one was submitted (its
-    /// `high` 4 000 passed the hole) from 2 000, not from 4 000.
+    /// `high` 4 000 covers the hole) from 4 000 (karyos#1631: the buffer
+    /// released the data at 2 000 when `high` passed it).
     #[test]
     fn a_reset_catches_up_each_destination_over_what_it_lacks() {
         let position = 6_000;
@@ -2970,7 +2976,8 @@ mod tests {
         let mut holed = lane_at(2_000);
         holed.left(3_000, Left::Returned);
         holed.left(4_000, Left::Submitted);
-        assert_eq!((holed.high, holed.hole), (4_000, Some(2_000)));
+        // The submission at 4 000 covers the hole at 2 000: the gap is gone.
+        assert_eq!((holed.high, holed.hole), (4_000, None));
         let mut unknown = lane_at(5_000);
         unknown.left(5_500, Left::Unknown);
         for lane in [&mut behind, &mut caught_up, &mut holed, &mut unknown] {
@@ -2981,17 +2988,35 @@ mod tests {
             caught_up.catch_up, None,
             "nothing to a destination that has it"
         );
-        assert_eq!(holed.catch_up, Some((2_000, 6_000)));
+        assert_eq!(holed.catch_up, Some((4_000, 6_000)));
         assert_eq!(unknown.catch_up, Some((5_000, 6_000)));
-        // The hole is used once; `high`, the publication's sent frontier,
-        // never moves back.
+        // `high`, the publication's sent frontier, never moves back.
         assert_eq!((holed.hole, holed.high), (None, 4_000));
         assert_eq!(holed.catch_up_to, 6_000);
         // A second reset before the first catch-up found room keeps the
         // lower start and the new end.
         holed.catch_up_after_reset(7_000);
-        assert_eq!(holed.catch_up, Some((2_000, 7_000)));
+        assert_eq!(holed.catch_up, Some((4_000, 7_000)));
         assert_eq!(holed.catch_up_to, 7_000);
+    }
+
+    /// karyos#1631: when a head is returned (link down) and later ones are
+    /// submitted, the hole is covered by the submissions; a subsequent reset
+    /// starts its catch-up from `high`, not from the stale hole position.
+    #[test]
+    fn a_hole_covered_by_later_submissions_does_not_reach_catch_up_after_reset() {
+        let mut lane = lane_at(1_000);
+        // Item returned due to link down: sets hole = 1_000.
+        lane.left(2_000, Left::Returned);
+        assert_eq!((lane.high, lane.hole), (1_000, Some(1_000)));
+        // Link recovers; later items are submitted, advancing high past the hole.
+        lane.left(3_000, Left::Submitted);
+        assert_eq!((lane.high, lane.hole), (3_000, None), "hole covered");
+        lane.left(4_000, Left::Submitted);
+        // Reset with readers at 6_000: catch-up starts from high (3_000 at
+        // first submission past the hole, now 4_000), not from the old hole.
+        lane.catch_up_after_reset(6_000);
+        assert_eq!(lane.catch_up, Some((4_000, 6_000)));
     }
 
     /// karyos#890 review: an outcome of a head staged before a reset that

@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex};
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
     Authority, BackendEpoch, Commit, Exposure, FlushRequest, FlushStop, GateDecision, PendingCause,
-    RouteId, SenderGate, SenderToken, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId,
-    TxReport,
+    ReturnReason, RouteId, SenderGate, SenderToken, TxFrame, TxItemOutcome, TxOptions,
+    TxQueueConfig, TxQueueId, TxReport,
 };
 use karyos_protocol::network::{Control, MAX_CONTROL_LENGTH};
 
@@ -1457,6 +1457,7 @@ impl ControlRoutes {
         );
         let (mut sent, mut unknown) = (false, false);
         let mut waits = None;
+        let mut link_down = false;
         while let Some(entry) = self.report.pop_front() {
             sent |= matches!(entry.outcome, TxItemOutcome::Submitted { .. });
             match entry.outcome {
@@ -1466,6 +1467,9 @@ impl ControlRoutes {
                 TxItemOutcome::Pending {
                     cause: PendingCause::NoBuffers,
                 } => waits = Some(ControlSendError::NoBuffers),
+                TxItemOutcome::Returned {
+                    reason: ReturnReason::LinkDown,
+                } => link_down = true,
                 _ => {}
             }
             unknown |= matches!(entry.outcome, TxItemOutcome::Unknown);
@@ -1482,8 +1486,12 @@ impl ControlRoutes {
         // Not taken now: a control is not worth a retry. Under ordinary
         // backpressure a protected route keeps its queue and route, and
         // the unsent reply is cancelled in place; otherwise the queue is
-        // evicted, so no stale control waits.
-        if protected && !faulted {
+        // evicted, so no stale control waits. A link-down return leaves
+        // the queue and route as they are: the endpoint is still open and
+        // the link will return (karyos#1631).
+        if link_down && !faulted {
+            // The item was returned, not pending: nothing left to cancel.
+        } else if protected && !faulted {
             self.discard(tx, queue);
         } else {
             self.evict(tx, queue);

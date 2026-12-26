@@ -835,6 +835,140 @@ fn an_unsent_reply_keeps_the_destinations_route() {
     }
 }
 
+/// karyos#1631: a control whose only outcome is `Returned { LinkDown }` does
+/// not evict the destination's queue or route; a later control to the same
+/// destination goes out on the same queue without opening a new one.
+#[test]
+fn a_control_returned_link_down_keeps_its_queue_and_route() {
+    use karyos_io::backend::driver::{CapabilitySnapshot, TxHalf};
+    use karyos_io::backend::{
+        BackendFailure, Budget, CancelOutcome, CompletionHandler, CompletionOutcome, FlushOutcome,
+        FlushRequest, QueueError, ReturnReason, RouteError, RouteId, SenderGate,
+        TxItemOutcome, TxQueueConfig, TxQueueId, TxReport,
+    };
+    use karyos_io::sockets::endpoint::SocketsEndpoint;
+    use karyos_io::sockets::scripted::ScriptedSocket;
+    use karyos_io::sockets::ops::SendResult;
+    use karyos_io::backend::InstanceId;
+
+    use super::super::control::{ControlRoutes, ControlSendError};
+
+    struct InjectLinkDown<X> {
+        inner: X,
+        active: bool,
+    }
+
+    impl<X: TxHalf> karyos_io::backend::TxBackend for InjectLinkDown<X> {
+        type Frame<'a>
+            = X::Frame<'a>
+        where
+            Self: 'a;
+
+        fn claim_tx(
+            &mut self,
+            queue: TxQueueId,
+            len: usize,
+        ) -> Result<Self::Frame<'_>, karyos_io::backend::ClaimError> {
+            self.inner.claim_tx(queue, len)
+        }
+
+        fn flush<G: SenderGate>(
+            &mut self,
+            request: FlushRequest,
+            gate: &mut G,
+            report: &mut TxReport,
+        ) -> FlushOutcome {
+            let outcome = self.inner.flush(request, gate, report);
+            if self.active {
+                let mut swapped = Vec::new();
+                while let Some(mut entry) = report.pop_front() {
+                    if matches!(entry.outcome, TxItemOutcome::Submitted { .. }) {
+                        entry.outcome = TxItemOutcome::Returned {
+                            reason: ReturnReason::LinkDown,
+                        };
+                    }
+                    swapped.push(entry);
+                }
+                if let Some(mut writer) = report.writer() {
+                    for entry in swapped {
+                        let _ = writer.push(entry);
+                    }
+                }
+            }
+            outcome
+        }
+
+        fn poll_completions<H: CompletionHandler>(
+            &mut self,
+            budget: Budget,
+            handler: &mut H,
+        ) -> CompletionOutcome {
+            self.inner.poll_completions(budget, handler)
+        }
+
+        fn cancel_pending(
+            &mut self,
+            queue: TxQueueId,
+            report: &mut TxReport,
+        ) -> Result<CancelOutcome, QueueError> {
+            self.inner.cancel_pending(queue, report)
+        }
+    }
+
+    impl<X: TxHalf> TxHalf for InjectLinkDown<X> {
+        fn capabilities(&self) -> &CapabilitySnapshot {
+            self.inner.capabilities()
+        }
+        fn failure(&self) -> Option<BackendFailure> {
+            self.inner.failure()
+        }
+        fn add_route(&mut self, destination: SocketAddr) -> Result<RouteId, RouteError> {
+            self.inner.add_route(destination)
+        }
+        fn remove_route(&mut self, route: RouteId) -> Result<(), RouteError> {
+            self.inner.remove_route(route)
+        }
+        fn open_queue(&mut self, config: TxQueueConfig) -> Result<TxQueueId, QueueError> {
+            self.inner.open_queue(config)
+        }
+        fn close_queue(
+            &mut self,
+            queue: TxQueueId,
+            report: &mut TxReport,
+        ) -> Result<CancelOutcome, QueueError> {
+            self.inner.close_queue(queue, report)
+        }
+        fn retry_queue(&mut self, queue: TxQueueId) -> Result<(), QueueError> {
+            self.inner.retry_queue(queue)
+        }
+    }
+
+    let socket = ScriptedSocket::new();
+    socket.push_send(SendResult::Sent { sent: 1, error: None });
+    socket.push_send(SendResult::Sent { sent: 1, error: None });
+    socket.push_send(SendResult::Sent { sent: 1, error: None });
+    let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
+    let (tx, _rx) = endpoint.split().unwrap();
+    let mut tx = InjectLinkDown { inner: tx, active: false };
+
+    let mut routes = ControlRoutes::new(4);
+    let destination = SocketAddr::from(([127, 0, 0, 1], 43_001));
+
+    routes.send(&mut tx, destination, &challenge_with(1)).unwrap();
+    let before = routes.entries();
+
+    tx.active = true;
+    let err = routes.send(&mut tx, destination, &challenge_with(2));
+    assert_eq!(err, Err(ControlSendError::Unsent));
+    assert_eq!(routes.cached(), [destination]);
+    assert_eq!(routes.entries(), before, "no entry evicted on link-down");
+
+    tx.active = false;
+    routes.send(&mut tx, destination, &challenge_with(3)).unwrap();
+    assert_eq!(routes.cached(), [destination]);
+    assert_eq!(routes.entries(), before, "still one entry after recovery");
+}
+
 /// karyos#1016: a reply on a destination's own route whose send latches a
 /// queue fault (`EMSGSIZE`) does not leave that fault in place: the queue
 /// is evicted, and the destination's next control goes out on a fresh one
