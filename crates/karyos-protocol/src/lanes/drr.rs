@@ -580,10 +580,10 @@ impl Drr {
 
     #[cfg(test)]
     fn inject_call_faults(&mut self) {
-        if self.faults.credit_on_resume {
-            if let Some(slot) = self.credited.get_mut(self.cursor) {
-                *slot = false;
-            }
+        if self.faults.credit_on_resume
+            && let Some(slot) = self.credited.get_mut(self.cursor)
+        {
+            *slot = false;
         }
         if self.faults.restart_cursor {
             self.cursor = 0;
