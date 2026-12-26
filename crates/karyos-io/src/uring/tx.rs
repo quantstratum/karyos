@@ -1003,15 +1003,43 @@ impl<R: RingOps> UringTx<R> {
             outcome.spent.ops = 1;
             let _ = self.enter_control();
         }
-        let max = usize::try_from(budget.datagrams())
-            .unwrap_or(REAP)
-            .min(REAP);
+        let mut remaining = usize::try_from(budget.datagrams()).unwrap_or(usize::MAX);
         let mut cqes = [Cqe::EMPTY; REAP];
-        let reaped = self.ring.reap(cqes.get_mut(..max).unwrap_or_default());
-        for cqe in cqes.iter().take(reaped) {
-            outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
-            let events = self.complete(*cqe, handler);
-            outcome.events = outcome.events.saturating_add(events);
+        while remaining > 0 {
+            let take = remaining.min(REAP);
+            let reaped = self.ring.reap(cqes.get_mut(..take).unwrap_or_default());
+            for cqe in cqes.iter().take(reaped) {
+                #[allow(
+                    clippy::manual_saturating_arithmetic,
+                    reason = "clamps at u32::MAX on counter saturation"
+                )]
+                {
+                    outcome.spent.datagrams =
+                        outcome.spent.datagrams.checked_add(1).unwrap_or(u32::MAX);
+                }
+                let events = self.complete(*cqe, handler);
+                #[allow(
+                    clippy::manual_saturating_arithmetic,
+                    reason = "clamps at u32::MAX on counter saturation"
+                )]
+                {
+                    outcome.events = outcome.events.checked_add(events).unwrap_or(u32::MAX);
+                }
+            }
+            #[allow(
+                clippy::implicit_saturating_sub,
+                reason = "bounded remaining datagrams subtraction"
+            )]
+            {
+                remaining = if remaining >= reaped {
+                    remaining - reaped
+                } else {
+                    0
+                };
+            }
+            if reaped < take {
+                break;
+            }
         }
         if self.ring.cq_overflowed() {
             self.overflowed();
