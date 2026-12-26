@@ -349,6 +349,8 @@ pub enum ControlSendError {
     Claim,
     /// The kernel did not take it.
     Unsent,
+    /// The send buffer had no room for it.
+    NoRoom,
     /// Its exposure is unknown: the backend reported a result outside its
     /// documented range (it may have left).
     Uncertain,
@@ -1448,9 +1450,15 @@ impl ControlRoutes {
             flushed.stop,
             FlushStop::Faulted(_) | FlushStop::Queue(_) | FlushStop::Failed(_)
         );
-        let (mut sent, mut unknown) = (false, false);
+        let (mut sent, mut unknown, mut full) = (false, false, false);
         while let Some(entry) = self.report.pop_front() {
             sent |= matches!(entry.outcome, TxItemOutcome::Submitted { .. });
+            full |= matches!(
+                entry.outcome,
+                TxItemOutcome::Pending {
+                    cause: PendingCause::WouldBlock | PendingCause::NoBuffers
+                }
+            );
             unknown |= matches!(entry.outcome, TxItemOutcome::Unknown);
             faulted |= matches!(
                 entry.outcome,
@@ -1473,6 +1481,8 @@ impl ControlRoutes {
         }
         Err(if unknown {
             ControlSendError::Uncertain
+        } else if full {
+            ControlSendError::NoRoom
         } else {
             ControlSendError::Unsent
         })

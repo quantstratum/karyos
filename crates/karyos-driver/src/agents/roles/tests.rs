@@ -785,55 +785,51 @@ fn an_unsent_reply_keeps_the_destinations_route() {
 
     use super::super::control::{ControlRoutes, ControlSendError};
 
-    let socket = ScriptedSocket::new();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let record = Arc::clone(&seen);
-    socket
-        .observer()
-        .set_send_hook(Box::new(move |_, datagrams| {
-            for datagram in datagrams {
-                record.lock().unwrap().push(datagram.to_vec());
-            }
-        }));
-    // The destination's control, then the reply that would block, then
-    // the destination's next control.
-    socket.push_send(SendResult::Sent {
-        sent: 1,
-        error: None,
-    });
-    socket.push_send(SendResult::Error(Errno::AGAIN));
-    socket.push_send(SendResult::Sent {
-        sent: 1,
-        error: None,
-    });
-    let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
-    let (mut tx, _rx) = endpoint.split().unwrap();
-    let mut routes = ControlRoutes::new(4);
-    let destination = SocketAddr::from(([127, 0, 0, 1], 41_001));
-    routes
-        .send(&mut tx, destination, &challenge_with(1))
-        .unwrap();
-    let before = routes.entries();
-    let reply = routes.send_reply(&mut tx, destination, &challenge_with(2));
-    assert!(
-        matches!(
-            reply,
-            Err(ControlSendError::Unsent | ControlSendError::Uncertain)
-        ),
-        "{reply:?}"
-    );
-    assert_eq!(routes.cached(), [destination]);
-    assert_eq!(routes.entries(), before, "no entry evicted or added");
-    assert_eq!(routes.lingering(), 0);
-    routes
-        .send(&mut tx, destination, &challenge_with(3))
-        .unwrap();
-    assert_eq!(routes.cached(), [destination]);
-    // The cancelled reply is gone (karyos#1016): the last datagram
-    // submitted is the destination's next control, not the stale reply.
-    let last = seen.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(last, encoded(&challenge_with(3)));
-    assert_ne!(last, encoded(&challenge_with(2)));
+    for full in [Errno::AGAIN, Errno::NOBUFS] {
+        let socket = ScriptedSocket::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        socket
+            .observer()
+            .set_send_hook(Box::new(move |_, datagrams| {
+                for datagram in datagrams {
+                    record.lock().unwrap().push(datagram.to_vec());
+                }
+            }));
+        // The destination's control, then the reply that would block, then
+        // the destination's next control.
+        socket.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+        socket.push_send(SendResult::Error(full));
+        socket.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+        let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
+        let (mut tx, _rx) = endpoint.split().unwrap();
+        let mut routes = ControlRoutes::new(4);
+        let destination = SocketAddr::from(([127, 0, 0, 1], 41_001));
+        routes
+            .send(&mut tx, destination, &challenge_with(1))
+            .unwrap();
+        let before = routes.entries();
+        let reply = routes.send_reply(&mut tx, destination, &challenge_with(2));
+        assert_eq!(reply, Err(ControlSendError::NoRoom));
+        assert_eq!(routes.cached(), [destination]);
+        assert_eq!(routes.entries(), before, "no entry evicted or added");
+        assert_eq!(routes.lingering(), 0);
+        routes
+            .send(&mut tx, destination, &challenge_with(3))
+            .unwrap();
+        assert_eq!(routes.cached(), [destination]);
+        // The cancelled reply is gone (karyos#1016): the last datagram
+        // submitted is the destination's next control, not the stale reply.
+        let last = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last, encoded(&challenge_with(3)));
+        assert_ne!(last, encoded(&challenge_with(2)));
+    }
 }
 
 /// karyos#1016: a reply on a destination's own route whose send latches a

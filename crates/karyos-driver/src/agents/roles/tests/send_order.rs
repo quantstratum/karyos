@@ -425,6 +425,7 @@ fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
         record(&observer, 0, &second);
         busy.open_second(socket);
         busy.add_over_two_paths(200);
+        busy.rig.sender.path_heartbeat_interval = 1_000_000_000;
         if two_paths_first {
             busy.rig.sender.publications.swap(0, 1);
         }
@@ -476,7 +477,9 @@ fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
         assert!(busy.sent(two) >= 290, "{} on the full path", busy.sent(two));
         assert!(longest <= 2, "{longest} cycles without a turn");
         assert_eq!(second.lock().unwrap().sessions.len(), 600);
-        assert_eq!(busy.sent(one) + busy.sent(two), 2400);
+        // A PATH_HB of the second one's first cycle can have one place.
+        let data = busy.sent(one) + busy.sent(two);
+        assert!((2399..=2400).contains(&data), "{data}");
     }
 }
 
@@ -675,4 +678,232 @@ fn a_removed_publication_ends_its_stream_at_each_destination() {
         );
         assert_eq!(busy.given_up(), (0, 0));
     }
+}
+
+impl Busy {
+    /// Requests an abort of publication `at` that is due at once.
+    fn abort(&mut self, at: usize) {
+        let sender = &mut self.rig.sender;
+        sender.aborts.push(super::super::PendingAbort {
+            endpoint: EndpointId(1),
+            alias: self.aliases[at],
+            identity: identity(),
+            guard_id: 0,
+            guard_epoch: 1,
+            bytes: super::super::SealedBytes::copy(&ABORT).unwrap(),
+            deadline: u64::MAX,
+            first: None,
+            next_at: 0,
+            backoff: 10_000_000,
+            generation: sender.key_generation.current(),
+            ended: None,
+            acked: None,
+            cursor: 0,
+            round_submitted: false,
+            paid: false,
+        });
+    }
+}
+
+/// The datagram of a test's abort, which only the hook below looks at.
+const ABORT: [u8; 40] = [0xAB; 40];
+
+/// karyos#1624: while one publication fills the send buffer, the path
+/// heartbeats of an idle one leave at their interval and its abort leaves
+/// within a few cycles, also where there is room only in some cycles. The busy
+/// one goes on.
+#[test]
+fn a_path_heartbeat_and_an_abort_find_room_in_a_full_send_buffer() {
+    for rooms in [&[4][..], &[1], &[1, 0], &[4, 0, 0]] {
+        let mut busy = Busy::new(2);
+        busy.idle.push(0);
+        // 24 cycles of 1 us.
+        busy.rig.sender.path_heartbeat_interval = 24_000;
+        busy.rig.sender.sender_heartbeat_interval = 1_000_000_000;
+        for cycle in 0..48 {
+            busy.cycle(rooms[cycle % rooms.len()]);
+        }
+        let (before, data) = (busy.rig.sender.counters(), busy.total());
+        busy.abort(0);
+        let mut left_at = None;
+        for cycle in 0..480 {
+            busy.cycle(rooms[cycle % rooms.len()]);
+            if left_at.is_none() && busy.rig.sender.counters().aborts_sent > 0 {
+                left_at = Some(cycle);
+            }
+        }
+        let after = busy.rig.sender.counters();
+        let beats = after.path_heartbeats_sent - before.path_heartbeats_sent;
+        assert!((14..=20).contains(&beats), "{rooms:?}: {beats} heartbeats");
+        assert!(left_at.is_some_and(|at| at <= 12), "{rooms:?}: {left_at:?}");
+        assert_eq!(after.abort_send_failures, 0, "no room is no failed attempt");
+        // All the room that the controls left.
+        let room: usize = (0..480).map(|cycle| rooms[cycle % rooms.len()]).sum();
+        assert_eq!(
+            busy.total() - data + usize::try_from(beats).unwrap() + 1,
+            room,
+            "{rooms:?}"
+        );
+    }
+}
+
+/// karyos#1624: controls that are due all the time leave the first sends
+/// their room.
+#[test]
+fn controls_that_are_always_due_leave_room_for_data() {
+    for rooms in [&[4][..], &[1], &[1, 0], &[1, 0, 0]] {
+        let mut busy = Busy::new(6);
+        busy.idle.extend(0..5);
+        busy.rig.sender.path_heartbeat_interval = 0;
+        busy.rig.sender.sender_heartbeat_interval = 1_000_000_000;
+        for at in 0..5 {
+            for _ in 0..40 {
+                busy.abort(at);
+            }
+        }
+        for cycle in 0..300 {
+            busy.cycle(rooms[cycle % rooms.len()]);
+        }
+        let room: usize = (0..300).map(|cycle| rooms[cycle % rooms.len()]).sum();
+        let (data, counters) = (busy.total(), busy.rig.sender.counters());
+        assert!(data * 3 >= room, "{rooms:?}: {data} of {room}");
+        assert!(counters.path_heartbeats_sent * 8 >= room as u64);
+        assert!(counters.aborts_sent * 8 >= room as u64);
+    }
+}
+
+/// karyos#1624: an abort round that finds no room goes on where it stopped:
+/// each receiver gets it once before any gets it again, and pays once from
+/// the control reserve of the guard, which has just enough for one round.
+#[test]
+fn an_abort_round_without_room_goes_on_at_the_same_receiver() {
+    for room in [1, 2, 4] {
+        let mut busy = Busy::new(2);
+        busy.idle.push(0);
+        busy.rig.sender.path_heartbeat_interval = 1_000_000_000;
+        let to = Arc::new(Mutex::new(Vec::new()));
+        let (taken, aborts) = (Arc::clone(&busy.taken), Arc::clone(&to));
+        busy.rig
+            .observer
+            .set_send_hook(Box::new(move |route, datagrams| {
+                let mut taken = taken.lock().unwrap();
+                let Some(left) = taken.room[0].checked_sub(1) else {
+                    return;
+                };
+                taken.room[0] = left;
+                if datagrams[0] == ABORT {
+                    aborts.lock().unwrap().push(route.address());
+                } else if let Ok(Datagram::DataBatch(data)) = classify(datagrams[0]) {
+                    taken.sessions.push(data.alias().session_id);
+                }
+            }));
+        let mut wanted = vec![SocketAddr::from(RECEIVER_SOURCE)];
+        for port in 7001..7008 {
+            let source = SocketAddr::from(([10, 0, 0, 9], port));
+            let mut answer = super::sm_answer([u64::from(port), 1], 0);
+            answer.alias = busy.aliases[0];
+            busy.rig
+                .sender
+                .bind(EndpointId(1), source, &answer, None, 1_000);
+            wanted.push(source);
+        }
+        let word = Arc::new(karyos_client::HeapWords::zeroed(1));
+        word.words()[0].store(
+            karyos_sys::guard::created(),
+            karyos_sys::sync::Ordering::Release,
+        );
+        assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
+        let spec = super::super::super::data::GuardSpec {
+            lease: None,
+            handoff_bound: 0,
+            word,
+            cell: Arc::new(karyos_sys::applied_epoch::AppliedEpoch::new()),
+            epoch: 2,
+            empty_since: None,
+            rate: None,
+            reserve: Some(karyos_sys::rate_limit::Rate {
+                per_second: 1,
+                burst: 8,
+            }),
+            policy: None,
+            frontier: Default::default(),
+        };
+        let now = busy.now;
+        busy.rig.sender.publications[0].guard(spec, now).unwrap();
+        for _ in 0..4 {
+            busy.cycle(room);
+        }
+        busy.abort(0);
+        for _ in 0..40 {
+            busy.cycle(room);
+        }
+        let mut to = to.lock().unwrap().clone();
+        to.sort_unstable();
+        wanted.sort_unstable();
+        assert_eq!(to, wanted, "room {room}");
+        let counters = busy.rig.sender.counters();
+        assert_eq!((counters.aborts_sent, counters.aborts_held), (1, 0));
+    }
+}
+
+/// karyos#1624: repairs that take all the room are others too: a path heartbeat
+/// leaves between them.
+#[test]
+fn a_path_heartbeat_leaves_between_repairs() {
+    let mut config = AgentConfig::default();
+    config.repair.budget.bytes = super::FRAME;
+    let mut rig = RepairRig::new(config, &[alias()], 4);
+    rig.sender.path_heartbeat_interval = 0;
+    let source = SocketAddr::from(RECEIVER_SOURCE);
+    rig.nak(alias(), source, 0, 4 * 1056);
+    for (now, repairs, beats) in [(3, 1, 0), (4, 1, 1), (5, 2, 1), (6, 2, 2)] {
+        let before = rig.sender.counters().path_heartbeats_sent;
+        assert!(before <= beats);
+        rig.script(1);
+        rig.cycle(now);
+        let counters = rig.sender.counters();
+        assert_eq!(
+            (counters.repairs, counters.path_heartbeats_sent),
+            (repairs, beats),
+            "cycle {now}"
+        );
+    }
+}
+
+/// karyos#1624: what leaves at the start of a cycle is part of the control
+/// budget, and heartbeats come before aborts there too.
+#[test]
+fn an_early_abort_takes_only_what_the_control_budget_left() {
+    let mut busy = Busy::new(2);
+    busy.idle.push(0);
+    busy.rig.sender.path_heartbeat_interval = 0;
+    for _ in 0..4 {
+        busy.cycle(4);
+    }
+    busy.rig.sender.set_control_budget(1);
+    busy.abort(0);
+    for _ in 0..20 {
+        busy.cycle(4);
+    }
+    assert_eq!(busy.rig.sender.counters().aborts_sent, 0);
+    busy.rig.sender.set_control_budget(2);
+    busy.cycle(4);
+    busy.cycle(4);
+    assert_eq!(busy.rig.sender.counters().aborts_sent, 1);
+}
+
+/// karyos#1624: an endpoint that the agent no longer holds has no place left.
+#[test]
+fn an_endpoint_that_went_away_has_no_place() {
+    let mut busy = Busy::new(2);
+    busy.idle.push(0);
+    busy.rig.sender.path_heartbeat_interval = 0;
+    for _ in 0..4 {
+        busy.cycle(4);
+    }
+    let noted = |busy: &mut Busy| busy.rig.sender.short_room.begin(super::super::Pass::First);
+    assert!(noted(&mut busy));
+    busy.rig.halves.clear();
+    busy.rig.cycle(busy.now + 1);
+    assert!(!noted(&mut busy));
 }

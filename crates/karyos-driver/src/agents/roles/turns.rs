@@ -136,6 +136,12 @@ impl Turns {
         }
     }
 
+    /// Whether `endpoint` took DATA or an EOS in the cycle that ended last,
+    /// or in this one until now.
+    pub(super) fn took(&self, endpoint: EndpointId) -> bool {
+        self.taken.iter().any(|(taken, _)| *taken == endpoint)
+    }
+
     /// Ends the cycle: brings the claims up to date and orders by them.
     /// `serves` gives the endpoints of the publication at an index, one per
     /// path. Allocates nothing.

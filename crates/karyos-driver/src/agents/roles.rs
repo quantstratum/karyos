@@ -562,7 +562,9 @@ pub struct SenderCounters {
     /// Pending aborts past their deadline with no valid ACK: the session is
     /// reported interrupted and its incarnation retired.
     pub aborts_interrupted: u64,
-    /// Abort attempts that submitted nothing: backed off like a resend.
+    /// Abort attempts that submitted nothing: backed off like a resend. One
+    /// that found no room in the send buffer goes on in the next duty and is
+    /// not counted here.
     pub abort_send_failures: u64,
     /// Retirement reports the event ring refused: posted again next cycle.
     pub abort_reports_deferred: u64,
@@ -2216,6 +2218,8 @@ enum Sent {
     Submitted,
     /// It was not submitted.
     NotSubmitted,
+    /// It was not submitted: the send buffer had no room.
+    NoRoom,
     /// Its exposure is unknown.
     Uncertain,
 }
@@ -2330,6 +2334,10 @@ pub struct SenderRole<T: StreamTerms = HeapTerms> {
     repair_cursor: usize,
     /// The order of the publications' first sends.
     turns: turns::Turns,
+    /// The endpoints with no room left for a PATH_HB or an abort.
+    short_room: ShortRoom,
+    /// Whether repairs left in this cycle.
+    repaired: bool,
     /// Step 8 ERRs drained this cycle, with their endpoint (allocated at
     /// creation).
     nak_replies: Vec<(EndpointId, NakReply)>,
@@ -2534,6 +2542,8 @@ pub(super) fn roles<T: StreamTerms>(
             naks_this_cycle: 0,
             repair_cursor: 0,
             turns: turns::Turns::new(config.publications, config.max_endpoints),
+            short_room: ShortRoom::new(config.max_endpoints),
+            repaired: false,
             nak_replies: Vec::with_capacity(config.repair.replies),
             clock: karyos_sys::host_clock::host_monotonic_ns,
             counters: SenderCounters::default(),
@@ -7210,6 +7220,9 @@ struct PendingAbort {
     cursor: usize,
     /// Whether the current round submitted to some receiver already.
     round_submitted: bool,
+    /// Whether the frame for the receiver at `cursor` has paid from the
+    /// control budget of its guard: it found no room in the send buffer.
+    paid: bool,
 }
 
 /// The alias of a frame a sender authenticates in domain 1 that names an
@@ -8274,6 +8287,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 acked: None,
                 cursor: 0,
                 round_submitted: false,
+                paid: false,
             });
         }
     }
@@ -9301,11 +9315,19 @@ impl<T: StreamTerms> SenderRole<T> {
                 slot.routes.clear();
             }
         }
+        self.short_room
+            .retain(|endpoint| halves.iter().any(|(held, _)| *held == endpoint));
     }
 
-    /// Sends `control` on `endpoint` to `destination`.
+    /// Whether repairs or first sends left on `endpoint` in this cycle. A
+    /// repair counts for every endpoint.
+    fn others_left(&self, endpoint: EndpointId) -> bool {
+        self.repaired || self.turns.took(endpoint)
+    }
+
     /// Sends a PATH_HB on each idle path of every established publication,
-    /// on one path or routed (karyos#859); returns the count submitted.
+    /// on one path or routed (karyos#859), where [`ShortRoom`] admits it in
+    /// this pass; returns the count submitted.
     fn path_heartbeats<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
@@ -9337,10 +9359,20 @@ impl<T: StreamTerms> SenderRole<T> {
                 });
             }
             for (endpoint, destination) in due.into_iter().flatten() {
-                if matches!(
-                    self.send_sender_control(halves, endpoint, destination, &control),
-                    Sent::Submitted
-                ) {
+                let others = self.others_left(endpoint);
+                if !self
+                    .short_room
+                    .admits(Kind::PathHeartbeat, endpoint, others)
+                {
+                    continue;
+                }
+                let sent = self.send_sender_control(halves, endpoint, destination, &control);
+                if sent == Sent::NoRoom {
+                    self.short_room
+                        .found_full(Kind::PathHeartbeat, endpoint, others);
+                }
+                if sent.submitted() {
+                    self.short_room.left(Kind::PathHeartbeat, endpoint);
                     if let Some(outbound) = self.publications.get_mut(index) {
                         outbound.path_heartbeat_sent(endpoint, destination, now);
                     }
@@ -9445,6 +9477,7 @@ impl<T: StreamTerms> SenderRole<T> {
             acked: None,
             cursor: 0,
             round_submitted: false,
+            paid: false,
         });
         true
     }
@@ -9601,7 +9634,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// deadline is the submission deadline, `abort_expiry` from the
     /// request, until the first send, and then G3's horizon, `abort_expiry`
     /// from the first send (H8 ABT-11). An attempt that submits nothing
-    /// backs off like a resend. Returns the attempts made.
+    /// backs off like a resend. One that finds no room in the send buffer
+    /// does not: it goes on at the same receiver in the next duty, or where
+    /// [`ShortRoom`] admits it. Returns the attempts made.
     fn send_aborts<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
@@ -9657,19 +9692,21 @@ impl<T: StreamTerms> SenderRole<T> {
             let Some(pending) = self.aborts.get(at) else {
                 break;
             };
+            let (endpoint, others) = (pending.endpoint, self.others_left(pending.endpoint));
+            if !self.short_room.admits(Kind::Abort, endpoint, others) {
+                continue;
+            }
             if attempts >= allowance {
                 // Deferred to the next duty, never dropped.
                 self.count(|c| &mut c.aborts_deferred);
                 continue;
             }
             attempts += 1;
-            let (endpoint, alias, bytes, resend) = (
-                pending.endpoint,
-                pending.alias,
-                pending.bytes,
-                pending.first.is_some(),
-            );
+            let (alias, bytes, resend) = (pending.alias, pending.bytes, pending.first.is_some());
             let mut submitted = pending.round_submitted;
+            let mut paid = pending.paid;
+            // Where the round goes on in a later duty, and whether for want
+            // of room.
             let mut held = None;
             for index in pending.cursor..self.bindings.len() {
                 let Some(binding) = self.bindings.get(index) else {
@@ -9679,6 +9716,11 @@ impl<T: StreamTerms> SenderRole<T> {
                     continue;
                 }
                 let destination = binding.source();
+                // The first pass has one place for each endpoint.
+                if !self.short_room.admits(Kind::Abort, endpoint, others) {
+                    held = Some((index, true));
+                    break;
+                }
                 // Each frame pays from its guard's control budget, never
                 // the publication's (karyos#1021, R-CORE-21); past the
                 // reserve it waits for the control bucket's refill.
@@ -9686,6 +9728,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 let admission = self
                     .publications
                     .iter_mut()
+                    .filter(|_| !paid)
                     .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
                     .map(|outbound| {
                         outbound.admit_control(
@@ -9695,13 +9738,18 @@ impl<T: StreamTerms> SenderRole<T> {
                         )
                     });
                 if admission == Some(crate::guard_gate::ControlAdmission::Held) {
-                    held = Some(index);
+                    held = Some((index, false));
                     break;
                 }
-                if self
-                    .send_raw(halves, endpoint, destination, bytes.get())
-                    .submitted()
-                {
+                let sent = self.send_raw(halves, endpoint, destination, bytes.get());
+                paid = sent == Sent::NoRoom;
+                if paid {
+                    self.short_room.found_full(Kind::Abort, endpoint, others);
+                    held = Some((index, true));
+                    break;
+                }
+                if sent.submitted() {
+                    self.short_room.left(Kind::Abort, endpoint);
                     submitted = true;
                 }
                 #[cfg(test)]
@@ -9709,22 +9757,27 @@ impl<T: StreamTerms> SenderRole<T> {
                     self.last_abort = Some((endpoint, destination, bytes));
                 }
             }
-            if let Some(index) = held {
-                // Held by the control reserve: the round resumes at this
+            if let Some((index, full)) = held {
+                // Held by the control reserve, or without room in the send
+                // buffer (karyos#1624): the round resumes at this
                 // receiver at a later duty, never dropped, keeping its
                 // schedule; a held record takes no attempt slot from other
                 // publications' aborts (#1288 review).
                 if let Some(pending) = self.aborts.get_mut(at) {
                     pending.cursor = index;
                     pending.round_submitted = submitted;
+                    pending.paid = paid;
                 }
                 attempts -= 1;
-                self.count(|c| &mut c.aborts_held);
+                if !full {
+                    self.count(|c| &mut c.aborts_held);
+                }
                 continue;
             }
             if let Some(pending) = self.aborts.get_mut(at) {
                 pending.cursor = 0;
                 pending.round_submitted = false;
+                pending.paid = false;
             }
             if submitted {
                 if resend {
@@ -9959,6 +10012,10 @@ impl<T: StreamTerms> SenderRole<T> {
             Err(ControlSendError::Uncertain) => {
                 self.count(|c| &mut c.send_failures);
                 Sent::Uncertain
+            }
+            Err(ControlSendError::NoRoom) => {
+                self.count(|c| &mut c.send_failures);
+                Sent::NoRoom
             }
             Err(_) => {
                 self.count(|c| &mut c.send_failures);
@@ -10525,6 +10582,10 @@ impl<T: StreamTerms> SenderRole<T> {
                 self.count(|c| &mut c.send_failures);
                 Sent::Uncertain
             }
+            Err(ControlSendError::NoRoom) => {
+                self.count(|c| &mut c.send_failures);
+                Sent::NoRoom
+            }
             // Every cached route closing: an ANNOUNCE waited above; any
             // other control is dropped and counted by kind (#849): SMs and
             // NAKs are sent again periodically, a SETUP answer is solicited
@@ -10701,7 +10762,7 @@ impl<T: StreamTerms> SenderRole<T> {
                         Sent::Submitted => guard.submitted(),
                         Sent::Uncertain => guard.uncertain(),
                         // Dropped unsettled: not submitted.
-                        Sent::NotSubmitted => drop(guard),
+                        Sent::NotSubmitted | Sent::NoRoom => drop(guard),
                     }
                 }
                 ControlItem::Outgoing {
@@ -10880,11 +10941,24 @@ impl<T: StreamTerms> SenderRole<T> {
         }
         // Its capacity stays for the next cycle.
         self.due = due;
+        // A heartbeat and an abort for each endpoint where the last cycle had
+        // no room for them (karyos#1624).
+        if self.short_room.begin(Pass::First) {
+            let beats = self.path_heartbeats(halves, now);
+            control_spent = control_spent.saturating_add(beats);
+            let left = self.budget.saturating_sub(control_spent);
+            let aborts = self.send_aborts(halves, now, left);
+            control_spent = control_spent.saturating_add(aborts);
+            work = work
+                .checked_add(beats)
+                .and_then(|work| work.checked_add(aborts))
+                .ok_or(overflow.clone())?;
+        }
         // Repair, then first sends (reliable-transport.md, "Order in a
         // cycle"), each to its own budget.
-        work = work
-            .checked_add(self.serve_repairs(halves, now)?)
-            .ok_or(overflow.clone())?;
+        let repairs = self.serve_repairs(halves, now)?;
+        self.repaired = repairs > 0;
+        work = work.checked_add(repairs).ok_or(overflow.clone())?;
         // First sends (§3.1 step 8), only after establishment (§4.3).
         let mut needing_reset = 0u64;
         self.turns.begin(self.publications.len());
@@ -11015,6 +11089,7 @@ impl<T: StreamTerms> SenderRole<T> {
         // A routed publication's paths still idle after the first sends keep
         // their bindings live at the receivers with a PATH_HB, a heartbeat
         // of the control budget (RP-3).
+        let _ = self.short_room.begin(Pass::Last);
         let beats = self.path_heartbeats(halves, now);
         work = work.checked_add(beats).ok_or(overflow.clone())?;
         // Aborts last (design G3): heartbeats, then SETUP, then abort sends
@@ -13443,7 +13518,10 @@ pub(crate) mod publish_auth;
 pub(crate) mod publish_enc;
 pub(crate) mod receive_auth;
 pub(crate) mod receive_enc;
+mod short_room;
 mod turns;
+
+use short_room::{Kind, Pass, ShortRoom};
 
 pub use bind_auth::AuthBinding;
 pub(crate) use bind_auth::{Binding, BoundAuthority};
