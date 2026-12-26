@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use karyos_io::backend::driver::{EndpointRequest, TxHalf};
-use karyos_io::backend::{Authority, TxQueueConfig};
+use karyos_io::backend::{Authority, InstanceId, TxQueueConfig};
+use karyos_io::sockets::endpoint::SocketsEndpoint;
 use karyos_io::sockets::ops::SendResult;
 use karyos_io::sockets::scripted::ScriptedSocket;
 
@@ -103,4 +104,54 @@ fn completions_come_before_closes_and_sends() {
     assert_eq!(counters.removed_closed, 2, "the queue and its route");
     assert_eq!(counters.removed_close_timeouts, 0);
     assert_eq!(counters.removed_close_failed, 0);
+}
+
+/// They come before the short round of the controls too, which leaves ahead of
+/// the repairs and the first sends (karyos#1624): each half is asked once, and
+/// only then the path heartbeat that found no room in the last cycle takes the
+/// only room of this one.
+#[test]
+fn completions_come_before_the_short_round() {
+    let mut config = AgentConfig::default();
+    config.repair.budget.bytes = FRAME;
+    let mut rig = RepairRig::new(config, &[alias()], 4);
+    rig.sender.path_heartbeat_interval = 0;
+    let backend = Local::new();
+    let device = Arc::clone(&backend.device);
+    let mut halves = Vec::new();
+    for (endpoint, half) in rig.halves.drain(..) {
+        let Half::Tx(tx) = half else {
+            panic!("a TX half");
+        };
+        halves.push((endpoint, backend.tx_half(*tx)));
+    }
+    let second = InstanceId::FIRST.next().unwrap();
+    let socket = SocketsEndpoint::open(&loopback(), second, ScriptedSocket::new()).unwrap();
+    halves.push((EndpointId(2), backend.tx_half(socket.split().unwrap().0)));
+
+    // The first repair takes all the room, so the path heartbeat has a place.
+    rig.nak(alias(), SocketAddr::from(RECEIVER_SOURCE), 0, 4 * 1056);
+    rig.script(1);
+    let _ = rig.sender.duty(&mut halves, 3).unwrap();
+    assert!(rig.sender.short_room.has_place(EndpointId(1)));
+    let before = rig.sender.counters();
+    assert_eq!((before.repairs, before.path_heartbeats_sent), (1, 0));
+
+    device.lock().unwrap().order.clear();
+    device.lock().unwrap().completed.clear();
+    rig.script(1);
+    let _ = rig.sender.duty(&mut halves, 4).unwrap();
+    let after = rig.sender.counters();
+    assert_eq!((after.repairs, after.path_heartbeats_sent), (1, 1));
+    let asked: Vec<_> = {
+        let device = device.lock().unwrap();
+        device.completed.iter().map(|(half, _)| *half).collect()
+    };
+    assert_eq!(asked, [InstanceId::FIRST, second]);
+    let order = device.lock().unwrap().order.clone();
+    assert_eq!(order[..2], [Call::PollCompletions; 2]);
+    assert!(order.len() > 2 && order[2..].iter().all(|call| *call == Call::Flush));
+    // A repair still waits in the first half. Dropped with it, it would count
+    // for the whole process (`tx_discarded_on_drop`).
+    std::mem::forget(halves);
 }
