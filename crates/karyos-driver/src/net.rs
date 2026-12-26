@@ -850,6 +850,18 @@ pub(crate) struct OverdueHalf {
     pub(crate) bound: std::time::Duration,
 }
 
+/// A publisher's endpoint that moved to a new port at a reset, for the
+/// conductor's error log (karyos#1636).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MovedEndpoint {
+    /// The endpoint.
+    pub(crate) endpoint: EndpointId,
+    /// The address it was bound to.
+    pub(crate) from: SocketAddr,
+    /// The address it is bound to now.
+    pub(crate) to: SocketAddr,
+}
+
 impl ScheduleViolations {
     fn push(&mut self, violation: ScheduleViolation) {
         if self.pending.len() < self.pending.capacity() {
@@ -979,6 +991,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// The halves past the bound of the backend in the last cycle, for the
     /// conductor's error log: at most one per endpoint, reserved at start.
     overdue_halves: Vec<OverdueHalf>,
+    /// The endpoints that moved to a new port in the last cycle, for the
+    /// conductor's error log: at most the table's size, reserved at start.
+    moved_endpoints: Vec<MovedEndpoint>,
     subscriptions: Vec<NetSubscription>,
     /// Subscriptions whose removal found the receiver's ring full: retried
     /// each cycle.
@@ -1192,6 +1207,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             failed_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             failed_halves: Vec::with_capacity(config.agents.max_endpoints.saturating_mul(2)),
             overdue_halves: Vec::with_capacity(config.agents.max_endpoints),
+            moved_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             subscriptions: Vec::with_capacity(config.agents.subscriptions),
             subscription_capacity: config.agents.subscriptions,
             pending_unsubscribe: Vec::with_capacity(config.agents.subscriptions),
@@ -2555,8 +2571,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.endpoints.occupy_on_reset();
     }
 
-    /// Endpoint resets that moved a publisher to a new port, for tests.
-    #[cfg(test)]
+    /// Endpoint resets that moved a publisher to a new port
+    /// (`endpoint ports moved`).
     pub(crate) fn ports_moved(&self) -> u64 {
         self.endpoints.counters().ports_moved
     }
@@ -3512,6 +3528,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.overdue_halves.pop()
     }
 
+    /// The next endpoint that moved to a new port, for the conductor's error
+    /// log.
+    pub(crate) fn pop_moved_endpoint(&mut self) -> Option<MovedEndpoint> {
+        self.moved_endpoints.pop()
+    }
+
     /// The late etf drop reports of the publication `registration`
     /// (ADR-0109 point 7); `None` for no such network publication.
     pub(crate) fn etf_late_drop_reports(&self, registration: u64) -> Option<u64> {
@@ -4070,6 +4092,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let failed_endpoints = &mut self.failed_endpoints;
         let failed_halves = &mut self.failed_halves;
         let overdue_halves = &mut self.overdue_halves;
+        let moved_endpoints = &mut self.moved_endpoints;
         let (publications, send_endpoints, released, trace_events, reincarnations, cells) = (
             &mut self.publications,
             &mut self.send_endpoints,
@@ -4121,6 +4144,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                         agent,
                         bound,
                     });
+                }
+                if let crate::agents::endpoints::EndpointEvent::Moved { endpoint, from, to } = event
+                {
+                    moved_endpoints.push(MovedEndpoint { endpoint, from, to });
                 }
                 if let crate::agents::endpoints::EndpointEvent::Failed { endpoint, error } = event {
                     failed_endpoints.push(FailedEndpoint {
