@@ -1015,27 +1015,11 @@ impl<B: Backend> Endpoints<B> {
                     continue;
                 }
                 if let AgentEvent::HalfFailed {
-                    agent,
-                    endpoint,
-                    epoch,
-                    failure,
+                    endpoint, epoch, ..
                 } = event
                 {
-                    // Only a half its agent still works with: one of an
-                    // endpoint being reset or retired is on its way back.
-                    let local = self.entries.iter().find_map(|entry| {
-                        (entry.id == endpoint
-                            && entry.capabilities.epoch == epoch
-                            && matches!(entry.state, State::Active | State::Attaching { .. }))
-                        .then_some(entry.local)
-                    });
-                    if let Some(local) = local {
-                        on_event(EndpointEvent::HalfFailed {
-                            endpoint,
-                            agent,
-                            local,
-                            failure,
-                        });
+                    if let Some(failed) = self.half_failed(&event) {
+                        on_event(failed);
                         self.requested(links, endpoint, Some(epoch), now);
                     }
                     continue;
@@ -1262,6 +1246,53 @@ impl<B: Backend> Endpoints<B> {
                         }
                         self.counters.bump(|c| &mut c.resets_refused);
                     }
+                }
+            }
+        }
+    }
+
+    /// The report of a failed half, if `event` is one and its agent still
+    /// worked with the half: one of an endpoint being reset or retired is on
+    /// its way back.
+    fn half_failed<T: StreamTerms>(&self, event: &AgentEvent<B, T>) -> Option<EndpointEvent> {
+        let AgentEvent::HalfFailed {
+            agent,
+            endpoint,
+            epoch,
+            failure,
+        } = *event
+        else {
+            return None;
+        };
+        let entry = self.entries.iter().find(|entry| {
+            entry.id == endpoint
+                && entry.capabilities.epoch == epoch
+                && matches!(entry.state, State::Active | State::Attaching { .. })
+        })?;
+        Some(EndpointEvent::HalfFailed {
+            endpoint,
+            agent,
+            local: entry.local,
+            failure,
+        })
+    }
+
+    /// Once an agent has failed: reads what both have posted and gives the
+    /// failed halves to `on_event` (karyos#1585). Answers about endpoints go
+    /// into the table, for [`Endpoints::reclaim`] to find the halves in them;
+    /// all else is dropped, as at the stop. Nothing is reset and no entry goes
+    /// on. It allocates nothing.
+    pub(crate) fn read_failed_halves<T: StreamTerms>(
+        &mut self,
+        links: &AgentLinks<B, T>,
+        mut on_event: impl FnMut(EndpointEvent),
+    ) {
+        for link in [&links.sender, &links.receiver] {
+            while let Some(event) = link.take_event() {
+                if let Some(failed) = self.half_failed(&event) {
+                    on_event(failed);
+                } else {
+                    let _ = self.answer(event);
                 }
             }
         }
@@ -1900,9 +1931,10 @@ impl<B: Backend> Endpoints<B> {
     /// While a backend answers [`Progress::NotYet`] this waits: it calls
     /// [`Backend::poll`] with `clock` (driver clock, ns) and asks every endpoint
     /// that is not done, once per millisecond, until none is left. Only the
-    /// bounds of the backend end that. Returned items, and each endpoint that
-    /// the backend could not join or finish, are reported to `on_event`; returns
-    /// how many endpoints retired cleanly.
+    /// bounds of the backend end that. Returned items, each failed half whose
+    /// report was still unread, and each endpoint that the backend could not
+    /// join or finish, are reported to `on_event`; returns how many endpoints
+    /// retired cleanly.
     pub fn reclaim<T: StreamTerms>(
         &mut self,
         links: &AgentLinks<B, T>,
@@ -1924,6 +1956,9 @@ impl<B: Backend> Endpoints<B> {
         }
         for link in [&links.sender, &links.receiver] {
             while let Some(event) = link.take_event() {
+                if let Some(failed) = self.half_failed(&event) {
+                    on_event(failed);
+                }
                 if let AgentEvent::Detached {
                     endpoint,
                     half: Some(back),
