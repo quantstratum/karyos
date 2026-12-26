@@ -1872,8 +1872,11 @@ fn a_detached_path_does_not_hold_the_eos() {
     }
     assert_eq!(outbound.routed_sender().unwrap().pending(0, 1), Some(0));
     let calls = (observer_a.send_calls(), observer_b.send_calls());
+    let _ = outbound.take_first_sends();
     let step = outbound.serve_removal_routes(&mut halves, 220);
     assert_eq!(step.sent, 1, "{step:?}");
+    let ends_turns_on = [Some(EndpointId(1)), Some(EndpointId(2)), None, None];
+    assert_eq!(outbound.take_first_sends(), ends_turns_on);
     assert_eq!(observer_a.send_calls(), calls.0 + 1, "the repeat on A");
     assert_eq!(observer_b.send_calls(), calls.1 + 1, "the repeat on B");
 }

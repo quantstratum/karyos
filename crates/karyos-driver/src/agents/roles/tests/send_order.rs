@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use karyos_io::backend::InstanceId;
 use karyos_io::sockets::endpoint::SocketsEndpoint;
-use karyos_io::sockets::ops::SendResult;
+use karyos_io::sockets::ops::{Errno, SendResult};
 use karyos_io::sockets::scripted::ScriptedSocket;
 use karyos_protocol::network::{Alias, Datagram, classify};
 use karyos_sys::log_buffer::AppendOptions;
@@ -216,15 +216,20 @@ impl Busy {
             self.cycle(4);
         }
         for at in 0..count {
-            let log = &mut self.rig._logs[at];
-            log.publications.clear();
-            log.conductors[0].seal().unwrap();
-            let _ = log.conductors[0].duty_cycle().unwrap();
-            let removed = &mut self.rig.sender.publications[at];
-            let reader = &removed.readers()[0];
-            assert_eq!(reader.seal_position(), Some(reader.position()), "drained");
-            removed.begin_removal(1, linger, interval);
+            self.remove_drained(at, linger, interval);
         }
+    }
+
+    /// Removes publication `at`, all of whose data has left.
+    fn remove_drained(&mut self, at: usize, linger: u64, interval: u64) {
+        let log = &mut self.rig._logs[at];
+        log.publications.clear();
+        log.conductors[0].seal().unwrap();
+        let _ = log.conductors[0].duty_cycle().unwrap();
+        let removed = &mut self.rig.sender.publications[at];
+        let reader = &removed.readers()[0];
+        assert_eq!(reader.seal_position(), Some(reader.position()), "drained");
+        removed.begin_removal(1, linger, interval);
     }
 
     /// The EOS frames of publication `at`, all of them behind its data.
@@ -347,8 +352,8 @@ impl Busy {
         self.rig.halves.push((EndpointId(2), Half::tx(tx)));
     }
 
-    /// Adds a publication over both paths.
-    fn add_over_two_paths(&mut self, session_id: i32) {
+    /// Adds a publication over both paths, on the given endpoints.
+    fn add_over_two_paths(&mut self, session_id: i32, on: [u32; 2]) {
         let source = SocketAddr::from(RECEIVER_SOURCE);
         let (replies, _keep) = ring::<AgentEvent<Os>>(NonZeroUsize::new(1).unwrap());
         let alias = Alias {
@@ -357,10 +362,10 @@ impl Busy {
         };
         let publication = Publication {
             alias,
-            ..super::publication(EndpointId(1))
+            ..super::publication(EndpointId(on[0]))
         };
         let (outbound, log) = outbound_routed(
-            &[(EndpointId(1), source), (EndpointId(2), source)],
+            &on.map(|endpoint| (EndpointId(endpoint), source)),
             alias,
             publication.term,
             1,
@@ -381,7 +386,7 @@ impl Busy {
         answer.alias = alias;
         self.rig
             .sender
-            .bind(EndpointId(1), source, &answer, None, 0);
+            .bind(EndpointId(on[0]), source, &answer, None, 0);
         self.rig._logs.push(log);
         self.aliases.push(alias);
     }
@@ -396,7 +401,7 @@ fn over_two_paths(publications: i32) -> Busy {
     busy.other = Some((observer, 0));
     busy.open_second(socket);
     for session_id in 100..100 + publications {
-        busy.add_over_two_paths(session_id);
+        busy.add_over_two_paths(session_id, [1, 2]);
     }
     busy
 }
@@ -415,16 +420,21 @@ fn publications_over_two_paths_share_a_full_send_buffer() {
 
 /// karyos#1619: a publication over two paths, one with room and one whose
 /// buffer another publication fills, gets its turns on the full one too,
-/// whichever of the two is served first.
+/// whichever of the two is served first and whichever path is the full one.
 #[test]
 fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
-    for two_paths_first in [false, true] {
+    for (two_paths_first, on) in [
+        (false, [1, 2]),
+        (true, [1, 2]),
+        (false, [2, 1]),
+        (true, [2, 1]),
+    ] {
         let mut busy = Busy::new(1);
         let socket = ScriptedSocket::new();
         let (observer, second) = (socket.observer(), Arc::new(Mutex::new(Taken::default())));
         record(&observer, 0, &second);
         busy.open_second(socket);
-        busy.add_over_two_paths(200);
+        busy.add_over_two_paths(200, on);
         busy.rig.sender.path_heartbeat_interval = 1_000_000_000;
         if two_paths_first {
             busy.rig.sender.publications.swap(0, 1);
@@ -436,9 +446,9 @@ fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
             // One datagram per cycle for the two paths, and always more
             // than the room for the other publication.
             let left = second.lock().unwrap().sessions.len();
-            for (at, sent, waiting) in [
-                (0, busy.sent(one), busy.sent(one) + 5),
-                (1, busy.sent(two).max(left), cycle),
+            for (at, endpoint, sent, waiting) in [
+                (0, 1, busy.sent(one), busy.sent(one) + 5),
+                (1, on[0], busy.sent(two).max(left), cycle),
             ] {
                 let frames = |count| u64::try_from(count).unwrap() * FRAME;
                 let mut status = super::sm_status([7, 8], frames(sent));
@@ -446,7 +456,7 @@ fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
                 let source = SocketAddr::from(RECEIVER_SOURCE);
                 busy.rig
                     .sender
-                    .status(EndpointId(1), source, &status, busy.now);
+                    .status(EndpointId(endpoint), source, &status, busy.now);
                 let log = &mut busy.rig._logs[at];
                 let _ = log.conductors[0].duty_cycle().unwrap();
                 while log.conductors[0].head().unwrap() < frames(waiting) {
@@ -477,9 +487,10 @@ fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
         assert!(busy.sent(two) >= 290, "{} on the full path", busy.sent(two));
         assert!(longest <= 2, "{longest} cycles without a turn");
         assert_eq!(second.lock().unwrap().sessions.len(), 600);
-        // A PATH_HB of the second one's first cycle can have one place.
+        // The second one's announcement and first PATH_HB can have one place
+        // each.
         let data = busy.sent(one) + busy.sent(two);
-        assert!((2399..=2400).contains(&data), "{data}");
+        assert!((2398..=2400).contains(&data), "{data}");
     }
 }
 
@@ -906,4 +917,66 @@ fn an_endpoint_that_went_away_has_no_place() {
     busy.rig.halves.clear();
     busy.rig.cycle(busy.now + 1);
     assert!(!noted(&mut busy));
+}
+
+/// karyos#1622: a path that never had room for the EOS is counted, once,
+/// although the other path got it. One that got it, and then had no room for a
+/// repeat, is not.
+#[test]
+fn an_eos_that_never_left_on_one_path_is_counted() {
+    for (linger, before) in [(LINGER, 0), (0, 0), (LINGER, 5)] {
+        let mut busy = over_two_paths(2);
+        busy.fill_second_path(1);
+        busy.remove(1, linger, INTERVAL);
+        busy.other.as_mut().unwrap().1 = 1;
+        for _ in 0..before {
+            busy.step(4);
+        }
+        busy.other.as_mut().unwrap().1 = 0;
+        for _ in 0..120 {
+            busy.step(4);
+        }
+        assert_eq!(
+            busy.rig.sender.publications[0].drained_unreported(),
+            Some(1)
+        );
+        let eos = busy.eos(0);
+        assert!(eos.iter().any(|eos| eos.path == 0), "{eos:?}");
+        assert_eq!(eos.iter().any(|eos| eos.path == 1), before > 0, "{eos:?}");
+        assert_eq!(busy.given_up(), (u64::from(before == 0), 0));
+    }
+}
+
+/// karyos#1622: a destination whose EOS did not leave for a reason that ends
+/// gets it at the next try, without a linger too. Only a full socket keeps the
+/// others from being tried in the same cycle.
+#[test]
+fn an_eos_that_failed_for_now_is_tried_again() {
+    let destinations = [9, 10, 11].map(|host| SocketAddr::from(([10, 0, 0, host], 5000)));
+    for (error, tried) in [
+        (Errno::AGAIN, [9, 10, 10, 11]),
+        (Errno::NOBUFS, [9, 10, 11, 10]),
+        (Errno::INTR, [9, 10, 11, 10]),
+        (Errno::CONNREFUSED, [9, 10, 11, 10]),
+    ] {
+        let mut busy = with_destinations(1, &destinations);
+        busy.remove_drained(0, 0, INTERVAL);
+        busy.rig.script(1);
+        busy.rig.observer.push_send(SendResult::Error(error));
+        busy.rig.script(8);
+        busy.taken.lock().unwrap().room[0] = 8;
+        for _ in 0..3 {
+            busy.now += 1_000;
+            busy.rig.cycle(busy.now);
+        }
+        let to: Vec<_> = busy.eos(0).iter().map(|eos| eos.to).collect();
+        let tried = tried.map(|host| SocketAddr::from(([10, 0, 0, host], 5000)));
+        assert_eq!(to, tried, "{error:?}");
+        assert!(
+            busy.rig.sender.publications[0]
+                .drained_unreported()
+                .is_some()
+        );
+        assert_eq!(busy.given_up(), (0, 0));
+    }
 }

@@ -1549,6 +1549,18 @@ fn read_around_moves(
             std::time::Instant::now() >= back
         });
     }
+    if max && !required {
+        // Until the retention no longer has what the second one lacks. Which
+        // of the two is answered first at the new port is open, so without
+        // this the second one could come back in time.
+        let mut lacks = None;
+        pump(&mut [&mut a, &mut first], |drivers| {
+            let (_, seen) = step(5000);
+            let lacks = *lacks.get_or_insert(u64::from(seen[1]) * 1056);
+            let floor = super::shared(drivers[0]).sender.retention_floor(0);
+            floor.is_some_and(|floor| floor > lacks)
+        });
+    }
     let total = step(0).0 + 64;
     let mut removed = Vec::new();
     pump(&mut [&mut a, &mut first, &mut second], |drivers| {

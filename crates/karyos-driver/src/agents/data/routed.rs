@@ -1275,7 +1275,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         }
         let Some(routed) = self.routed.as_deref() else {
             return EosSent::Tried {
-                submitted: false,
+                submitted: 0,
                 missed: 0,
             };
         };
@@ -1285,7 +1285,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 *slot = route.queues.get(lane).map(|queue| (route.endpoint, *queue));
             }
         }
-        let (mut submitted, mut missed) = (false, 0);
+        let (mut submitted, mut missed) = (0, 0);
         for (index, slot) in queues.into_iter().enumerate() {
             let Some((endpoint, queue)) = slot else {
                 continue;
@@ -1297,12 +1297,12 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             if let Some(tx) = tx {
                 match self.write_heartbeat_on(tx, queue, lane, seal, true) {
                     HeaderSent::Submitted => {
-                        submitted = true;
+                        submitted |= bit(index);
                         if let Some(first) = self.first_sends.get_mut(index) {
                             *first = Some(endpoint);
                         }
                     }
-                    HeaderSent::NoRoom => missed |= bit(index),
+                    HeaderSent::Full | HeaderSent::Later => missed |= bit(index),
                     HeaderSent::NotSent => {}
                 }
             }

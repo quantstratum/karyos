@@ -2329,6 +2329,14 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
             .unwrap_or_default()
     }
 
+    /// The lowest position of lane 0 that publication `index` can still send
+    /// again (tests).
+    #[cfg(test)]
+    pub(crate) fn retention_floor(&self, index: usize) -> Option<u64> {
+        let reader = self.role.outbound(index)?.readers().first()?;
+        Some(reader.floor())
+    }
+
     /// Where the receivers answered again that sent no SM since are
     /// (tests).
     #[cfg(test)]
