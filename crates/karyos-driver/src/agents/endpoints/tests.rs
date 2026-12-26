@@ -18,7 +18,7 @@ use karyos_io::backend::{
     Authority, Commit, SenderToken, TxBackend, TxFrame, TxOptions, TxQueueConfig,
 };
 use karyos_io::sockets::endpoint::{CapabilitySet, SocketsConfig, SocketsEndpoint};
-use karyos_io::sockets::scripted::ScriptedSocket;
+use karyos_io::sockets::scripted::{ScriptedSocket, default_probes};
 
 use super::super::{
     AgentRunner, Half, NetworkHalves, ThreadingMode, YieldThenSleep, network_agents,
@@ -568,6 +568,51 @@ fn waiting_to_reopen(
     assert!(!endpoints.is_active(id));
     assert_eq!(endpoints.len(), 1);
     (agents, halves, links, endpoints, id, observer)
+}
+
+/// karyos#1636: a publisher's endpoint on port 0 whose port is taken moves:
+/// one `Moved` with both addresses, then `Reopened`. If the new port does not
+/// open either, it has not moved: only `Failed`, and nothing is counted.
+#[test]
+fn a_move_is_told_only_when_the_new_port_opened() {
+    for opens in [true, false] {
+        let (mut agents, links, mut endpoints) = table(&AgentConfig::default());
+        let mut halves = NetworkHalves::for_agents(&agents);
+        let socket = ScriptedSocket::new();
+        let observer = socket.observer();
+        let any = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let id = endpoints.open_over(&links, any, socket).unwrap();
+        endpoints.allow_move(id);
+        settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
+        let from = endpoints.local_address(id).unwrap();
+        let mut probes = default_probes(&SocketsConfig::new(from));
+        probes.local.set_port(49_999);
+        observer.push_open(Err(IN_USE));
+        observer.push_open(if opens { Ok(probes) } else { Err(IN_USE) });
+        endpoints.requested(&links, id, None, 0);
+        let events = poll_at(&mut endpoints, &mut agents, &mut halves, &links, 0);
+        assert_eq!(observer.open_calls(), 3);
+        let expected = if opens {
+            vec![
+                EndpointEvent::Moved {
+                    endpoint: id,
+                    from,
+                    to: probes.local,
+                },
+                EndpointEvent::Reopened {
+                    endpoint: id,
+                    returned: 0,
+                },
+            ]
+        } else {
+            vec![EndpointEvent::Failed {
+                endpoint: id,
+                error: EndpointError::Open(IN_USE),
+            }]
+        };
+        assert_eq!(events, expected);
+        assert_eq!(endpoints.counters().ports_moved, u64::from(opens));
+    }
 }
 
 /// A reset whose address stays in use tries it again with a doubling pause,

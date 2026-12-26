@@ -483,8 +483,8 @@ fn closing_and_failing_one_side_leaves_the_other_clean() {
 }
 
 /// The value of each allocated cell labelled `label`, with its keys.
-fn cells<T: StreamTerms>(
-    driver: &EmbeddedDriver<T>,
+fn cells<T: StreamTerms, B: Backend>(
+    driver: &EmbeddedDriver<T, B>,
     label: &str,
 ) -> Vec<(u64, karyos_sys::counters::CounterKeys)> {
     let reader = driver.counters();
@@ -3419,6 +3419,17 @@ fn a_reset_under_max_leaves_a_lagging_optional_receivers_loss_reported() {
     }
 }
 
+/// The `EndpointPortMoved` records of the error log: key and message.
+fn moves(driver: &EmbeddedDriver) -> Vec<([u64; 2], String)> {
+    let mut found = Vec::new();
+    let _ = driver.error_log().scan(&mut 0, |record| {
+        if record.code == crate::diagnostics::ErrorCode::EndpointPortMoved as u32 {
+            found.push((record.key, record.message.to_string()));
+        }
+    });
+    found
+}
+
 /// A port 0 publisher whose port another socket takes while a reset has
 /// it closed is not failed: it reopens on a new ephemeral port, announces
 /// again, and its receiver binds the new source as a path of the same
@@ -3462,8 +3473,19 @@ fn a_port_0_publisher_whose_port_is_taken_across_a_reset_moves() {
             net.ports_moved() >= u64::try_from(round).unwrap() && seen >= until
         });
     }
+    // An operator sees the move, with both ports (karyos#1636).
+    let after = a.net.as_ref().unwrap().endpoint_address(endpoint).unwrap();
+    assert_eq!(cells(&a, "endpoint ports moved")[0].0, 1);
+    assert_eq!(cells(&b, "endpoint ports moved")[0].0, 0);
+    let [(key, message)] = &moves(&a)[..] else {
+        panic!("one record: {:?}", moves(&a));
+    };
+    assert_eq!(*key, [u64::from(endpoint.0), u64::from(after.port())]);
+    assert!(
+        message.contains(&format!("from {before} to {after}")),
+        "{message}"
+    );
     let net = a.net.as_mut().unwrap();
-    let after = net.endpoint_address(endpoint).unwrap();
     assert_ne!(after.port(), before.port(), "moved to a new port");
     assert_eq!(after.ip(), before.ip());
     assert_eq!(net.endpoints_failed(), 0);
@@ -3515,6 +3537,8 @@ fn a_fixed_port_publisher_whose_port_is_taken_across_a_reset_fails() {
         let net = drivers[0].net.as_ref().unwrap();
         net.endpoints_failed() >= 1 || net.reopened() >= 1
     });
+    assert_eq!(cells(&a, "endpoint ports moved")[0].0, 0);
+    assert_eq!(moves(&a), []);
     let net = a.net.as_mut().unwrap();
     assert_eq!(net.endpoints_failed(), 1, "the endpoint failed");
     assert_eq!(net.ports_moved(), 0);

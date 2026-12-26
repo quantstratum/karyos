@@ -525,6 +525,34 @@ fn records<B: Backend>(driver: &EmbeddedDriver<HeapTerms, B>) -> Vec<(u32, [u64;
     found
 }
 
+/// karyos#1636: a publisher on port 0 whose new port fails to open too has
+/// not moved: no count and no record of a move, only the failure.
+#[test]
+fn a_move_that_fails_is_not_shown_as_a_move() {
+    let backend = OsLocal::os();
+    let device = Arc::clone(&backend.device);
+    let mut a = over(backend, config(ThreadingMode::Shared)).unwrap();
+    let mut b = over(OsLocal::os(), config(ThreadingMode::Shared)).unwrap();
+    let (publication, image) = connected(&mut a, &mut b, true, 10);
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    // Traffic first, so that the publication acts on the reset.
+    exchange(&mut a, &mut b, &publication, &mut reader, 16);
+    let in_use = OpenError::Os {
+        operation: "bind",
+        errno: karyos_io::sockets::ops::Errno::ADDRINUSE.raw(),
+    };
+    device.lock().unwrap().busy = Some((Call::Reopen, Err(in_use)));
+    force_reset(&a, &publication);
+    pump(&mut [&mut a, &mut b], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints_failed() == 1
+    });
+    assert_eq!(Device::asked(&device), 2, "its own port, then a new one");
+    assert_eq!(a.net.as_ref().unwrap().ports_moved(), 0);
+    assert_eq!(cells(&a, "endpoint ports moved")[0].0, 0);
+    let codes: Vec<u32> = records(&a).iter().map(|(code, ..)| *code).collect();
+    assert_eq!(codes, [ErrorCode::EndpointFailed as u32]);
+}
+
 /// In Shared mode no reset runs into a bound of zero: the conductor starts it
 /// for an agent in the same call of the table that looks at the bounds.
 #[test]

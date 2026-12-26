@@ -51,7 +51,7 @@ use crate::sockets::ops::{Errno, SharedRecv};
 /// closed, `join` takes what came back; then either `reset` until
 /// [`Progress::Done`] and `reopen`, which gives new seats, or `retire`
 /// until `Done`. A `reopen` that found its address in use may be tried
-/// again, with the same request or another one.
+/// again, at that address or, since it was in use, at port 0.
 ///
 /// **Failure.** After any other error of `join`, `reset`, `reopen` or
 /// `retire` the driver drops the endpoint. It joins nothing when a half did
@@ -151,9 +151,14 @@ pub trait Backend: 'static {
 
     /// Opens an endpoint again after its reset, in the next epoch.
     ///
-    /// A reopen that failed because the address is in use can be called
-    /// again, with the same request or another one. The endpoint stays
-    /// joined and closed meanwhile, and the failed call takes no epoch.
+    /// The request names the address that the endpoint had. A reopen that
+    /// failed because this one is in use can be called again, at the same
+    /// address or at port 0, for which the backend chooses a new one. The
+    /// endpoint stays joined and closed meanwhile, and the failed call takes
+    /// no epoch. The driver asks for no other address, and a backend may
+    /// refuse one as [`OpenError::InvalidConfig`] with the field `local`. One
+    /// whose endpoints never find their own address in use need not take port 0
+    /// either.
     ///
     /// An endpoint keeps its share of the backend, such as its queues, from its
     /// open to its end, also during a reset. So a reopen does not answer

@@ -3316,6 +3316,25 @@ impl<T: StreamTerms> ReceiverRole<T> {
         self.published.contains(&(endpoint, alias))
     }
 
+    /// When the path from `source` for `alias` last had fresh evidence, and
+    /// the path counters (tests).
+    #[cfg(test)]
+    pub(crate) fn path_state(
+        &self,
+        source: SocketAddr,
+        alias: Alias,
+    ) -> (Option<u64>, crate::sessions::paths::PathCounters) {
+        let paths = self.sessions.paths();
+        let last = self.subscriptions.iter().find_map(|(endpoint, ..)| {
+            paths.last_fresh(BindingKey {
+                endpoint: *endpoint,
+                source,
+                alias,
+            })
+        });
+        (last, paths.counters())
+    }
+
     /// Live paths of the image at `slot` (tests).
     #[cfg(test)]
     pub(super) fn live_paths(&self, slot: SlotRef) -> usize {
@@ -6796,9 +6815,12 @@ impl<T: StreamTerms> Intake<'_, T> {
                     alias: announce.alias,
                 };
                 let role = &mut *self.role;
+                // The trusted profile alone: a SETUP of an authenticated or
+                // an encrypted channel comes here only verified.
+                let renews = !role.verified_setup;
                 if let AnnounceOutcome::Challenge(challenge) =
                     role.sessions
-                        .announce(key, &announce, now, &mut role.nonces)
+                        .announce_with(key, &announce, now, &mut role.nonces, renews)
                 {
                     // Accepted: an encrypted one's publication is now a
                     // verified target (H8-26).
@@ -6974,8 +6996,14 @@ impl<T: StreamTerms> Intake<'_, T> {
                     self.role.count(|c| &mut c.create_image);
                     self.restart_register_backoff(endpoint, answer.alias.stream_id);
                 }
-                if let AnswerOutcome::PathBound { image, path } = outcome {
-                    self.role.count(|c| &mut c.paths_bound);
+                // A renewed path is taken as a new one in its old place: its
+                // publisher left it and came back (karyos#1639).
+                if let AnswerOutcome::PathBound { image, path }
+                | AnswerOutcome::PathRenewed { image, path } = outcome
+                {
+                    if matches!(outcome, AnswerOutcome::PathBound { .. }) {
+                        self.role.count(|c| &mut c.paths_bound);
+                    }
                     // The first later path: the path queues are allocated
                     // now, on the control path, and kept.
                     if self.role.path_intake.is_none() {

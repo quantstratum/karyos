@@ -83,6 +83,12 @@ pub enum ErrorCode {
     /// the endpoint's id and the half, 1 for sending and 2 for receiving; the
     /// message has the bound.
     EndpointHalfOverdue = 17,
+    /// A publisher on port 0 found its port taken by another socket at a reset
+    /// and sends from a new one (karyos#1636). A receiver behind a firewall
+    /// that lets only the old port through is lost later, as slow or by its
+    /// timeout. The key is the endpoint's id and the new port; the message has
+    /// both addresses.
+    EndpointPortMoved = 18,
 }
 
 /// The agent that reported an error.

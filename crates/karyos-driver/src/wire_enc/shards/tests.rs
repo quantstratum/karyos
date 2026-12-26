@@ -1301,3 +1301,46 @@ fn a_shard_keeps_the_first_error_that_only_a_reset_ends() {
     set.receive_error(Errno::BADF);
     assert_eq!(set.failure(), Some(Errno::CONNABORTED));
 }
+
+/// The clock of the job wait (karyos#1637): the wait for a job that a verifier
+/// has claimed counts, a job that the role runs itself does not.
+#[test]
+fn only_the_wait_for_a_claimed_job_is_waited() {
+    use crate::wire_enc::waited::{self, Waited};
+
+    let set = detached(1, 8, 4);
+    let mut opener = opener();
+    let rate = OpenRate::default();
+    let _counts = bind(&set, &mut opener, &rate);
+    let datagrams = sealed(0x11, 2);
+    let mut plain = [0_u8; MAX_PLAINTEXT];
+    let _ = waited::take();
+    assert!(matches!(
+        shard_take(&set, 0, &datagrams[0]),
+        Step::Dispatched
+    ));
+    let done = set.take_waiting(set.issued(), &mut plain).unwrap();
+    assert!(matches!(done.outcome, Outcome::Verified(_)));
+    assert_eq!(waited::take(), Waited::default(), "the role ran it");
+
+    assert!(matches!(
+        shard_take(&set, 0, &datagrams[1]),
+        Step::Dispatched
+    ));
+    let cell = set.shared.lanes[0].cell(1).unwrap();
+    cell.state.store(RUNNING, Ordering::Release);
+    let from = Instant::now();
+    let done = std::thread::scope(|scope| {
+        let _ = scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            cell.lock().outcome = Outcome::Cancelled;
+            cell.state.store(DONE, Ordering::Release);
+        });
+        set.take_waiting(set.issued(), &mut plain).unwrap()
+    });
+    let interval = u64::try_from(from.elapsed().as_nanos()).unwrap();
+    assert_eq!(done.outcome, Outcome::Cancelled);
+    let Waited { quiet_ns, jobs_ns } = waited::take();
+    assert!(jobs_ns > 1_000_000 && jobs_ns <= interval, "{jobs_ns}");
+    assert_eq!(quiet_ns, 0);
+}
