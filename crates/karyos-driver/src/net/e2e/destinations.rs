@@ -23,7 +23,7 @@ use super::{ANY_PORT, BUDGET, LOOPBACK, aggregate, bound, channel, driver, drive
 use crate::agents::ThreadingMode;
 use crate::embedded::EmbeddedDriver;
 use crate::error::DriverError;
-use crate::membership::{PublicationRoles, Strategy};
+use crate::membership::{PublicationRoles, ReceiverIdentity, Strategy};
 
 /// A manual multi-destination channel to `destinations`.
 pub(super) fn destinations(destinations: &[SocketAddr], reliable: bool) -> UdpConfig {
@@ -77,17 +77,156 @@ fn receivers(count: usize) -> (Vec<EmbeddedDriver>, Vec<SocketAddr>) {
 
 /// [`receivers`] on reliable or unreliable subscriptions.
 pub(super) fn receivers_on(count: usize, reliable: bool) -> (Vec<EmbeddedDriver>, Vec<SocketAddr>) {
+    receivers_as(count, reliable, None)
+}
+
+/// [`receivers_on`], every one with the same configured `identity`, or
+/// without one: the first image of each driver has the same id then too.
+fn receivers_as(
+    count: usize,
+    reliable: bool,
+    identity: Option<ReceiverIdentity>,
+) -> (Vec<EmbeddedDriver>, Vec<SocketAddr>) {
     let mut drivers = Vec::with_capacity(count);
     let mut addresses = Vec::with_capacity(count);
     for _ in 0..count {
         let mut receiver = driver(ThreadingMode::Shared);
-        let _ = receiver
-            .add_network_subscription(10, &channel(ANY_PORT, reliable))
-            .unwrap();
+        subscribe(&mut receiver, &channel(ANY_PORT, reliable), identity);
         addresses.push(bound(&receiver, 10));
         drivers.push(receiver);
     }
     (drivers, addresses)
+}
+
+/// Subscribes `receiver` to stream 10 on `channel`, as `identity` if it is
+/// given one.
+fn subscribe(
+    receiver: &mut EmbeddedDriver,
+    channel: &UdpConfig,
+    identity: Option<ReceiverIdentity>,
+) {
+    let _ = match identity {
+        None => receiver.add_network_subscription(10, channel),
+        Some(identity) => receiver.add_network_subscription_as(10, channel, identity),
+    }
+    .unwrap();
+}
+
+/// The identity `receiver_id` in the group `group_tag`.
+fn identity(receiver_id: u64, group_tag: u64) -> ReceiverIdentity {
+    ReceiverIdentity {
+        receiver_id: core::num::NonZeroU64::new(receiver_id).unwrap(),
+        group_tag,
+    }
+}
+
+/// The status messages of restarted required receivers `a` refused, as an
+/// operator reads them.
+fn refused_restarts(a: &EmbeddedDriver) -> u64 {
+    super::cells(a, "status messages refused boot changed")[0].0
+}
+
+/// karyos#1605: receivers of one id, the default one or a configured one,
+/// are different receivers at different destinations. A publication sends
+/// to all of them when the required one joins last and when every one is
+/// required, and no status message is refused as a restart.
+#[test]
+fn required_destinations_with_one_receiver_id_all_receive() {
+    use karyos_protocol::cnc::NetworkAdmission;
+
+    let strategies = [
+        None,
+        Some((Strategy::Min, FlowControl::Min)),
+        Some((Strategy::Max, FlowControl::Max)),
+        Some((Strategy::Tagged(9), FlowControl::Tagged(9))),
+    ];
+    for strategy in strategies {
+        let tagged = matches!(strategy, Some((Strategy::Tagged(_), _)));
+        let tag = if tagged { 9 } else { 0 };
+        for identity in [None, Some(identity(5, tag))] {
+            // A group's members need a configured id.
+            if tagged && identity.is_none() {
+                continue;
+            }
+            for all_required in [false, true] {
+                let case = format!("{strategy:?} {identity:?} all required {all_required}");
+                let mut a = driver(ThreadingMode::Shared);
+                let (mut receivers, addresses) = receivers_as(3, true, identity);
+                let mut channel = destinations(&addresses, true);
+                channel.flow_control = strategy.map(|(_, flow)| flow);
+                let roles = strategy.map(|(strategy, _)| PublicationRoles {
+                    strategy,
+                    required: Vec::new(),
+                    tags: if tagged { vec![(5, 9)] } else { Vec::new() },
+                });
+                let required = if all_required {
+                    &addresses[..]
+                } else {
+                    &addresses[2..]
+                };
+                let publication = a
+                    .add_network_publication_with_destinations(
+                        aggregate(10, 3, 1),
+                        &channel,
+                        roles,
+                        required,
+                    )
+                    .unwrap();
+                // They join one after the other, the last one required.
+                let mut images = Vec::new();
+                for at in 0..receivers.len() {
+                    let last = at + 1 == receivers.len();
+                    let mut running: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+                        .chain(receivers[..=at].iter_mut())
+                        .collect();
+                    pump(&mut running, |drivers| {
+                        assert_eq!(refused_restarts(drivers[0]), 0, "{case}: {at} joins");
+                        let sender = drivers[0].net.as_ref().unwrap().sender_counters().unwrap();
+                        let open = drivers[0].network_publication_admission(&publication)
+                            == Some(NetworkAdmission::Open);
+                        assert!(last || !open, "{case}: open without the last one");
+                        drivers[at + 1].network_image(10, 3).is_some()
+                            && sender.sm_accepted > 0
+                            && open == last
+                    });
+                    images.push(receivers[at].network_image(10, 3).unwrap());
+                }
+                let mut readers: Vec<_> = receivers
+                    .iter_mut()
+                    .zip(&images)
+                    .map(|(receiver, image)| {
+                        receiver.subscribe_aggregate(image, Role::Required).unwrap()
+                    })
+                    .collect();
+                let mut lane = a
+                    .publication(publication.lane(Lane::ZERO).unwrap())
+                    .unwrap();
+                let (mut sent, mut seen) = (0u32, vec![0u32; receivers.len()]);
+                let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+                    .chain(receivers.iter_mut())
+                    .collect();
+                pump(&mut all, |_| {
+                    while sent < 32 {
+                        match lane.offer(&sent.to_le_bytes()).unwrap() {
+                            OfferOutcome::Accepted { .. } => sent += 1,
+                            _ => break,
+                        }
+                    }
+                    for (reader, seen) in readers.iter_mut().zip(seen.iter_mut()) {
+                        let _ = reader.poll(
+                            |bytes, _, _| {
+                                assert_eq!(bytes, seen.to_le_bytes(), "{case}");
+                                *seen += 1;
+                            },
+                            BUDGET,
+                        );
+                    }
+                    seen.iter().all(|seen| *seen == 32)
+                });
+                assert_eq!(refused_restarts(&a), 0, "{case}");
+            }
+        }
+    }
 }
 
 /// karyos#900: a reserved address is never one a receiver bound, and no
@@ -596,15 +735,25 @@ fn an_optional_destination_moves_by_removal_and_addition() {
 
 /// ADR-0082: a required destination is fixed at creation. It is never
 /// removed or added at run time, and a restart of its receiver (a new boot
-/// at the same endpoint) is rejected: the old member is lost and the
-/// publication's admission is `LostRequired`.
+/// at the same endpoint) is rejected, with the default receiver id and
+/// with a configured one: the old member is lost, the publication's
+/// admission is `LostRequired` and an operator sees the refused status
+/// messages (karyos#1605).
 #[test]
 fn a_required_destination_neither_moves_nor_restarts() {
+    for identity in [None, Some(identity(5, 0))] {
+        required_destination_restarts(identity);
+    }
+}
+
+/// [`a_required_destination_neither_moves_nor_restarts`] with receivers of
+/// `identity`.
+fn required_destination_restarts(identity: Option<ReceiverIdentity>) {
     use crate::agents::data::DestinationChange;
     use karyos_protocol::cnc::NetworkAdmission;
 
     let mut a = super::fast_driver(ThreadingMode::Shared);
-    let (mut receivers, addresses) = receivers(2);
+    let (mut receivers, addresses) = receivers_as(2, false, identity);
     let (publication, _) = connect(
         &mut a,
         &mut receivers,
@@ -628,10 +777,9 @@ fn a_required_destination_neither_moves_nor_restarts() {
     // a new boot id.
     let old = receivers.remove(0);
     drop(old);
+    assert_eq!(refused_restarts(&a), 0);
     let mut restarted = super::fast_driver(ThreadingMode::Shared);
-    let _ = restarted
-        .add_network_subscription(10, &channel(addresses[0], false))
-        .unwrap();
+    subscribe(&mut restarted, &channel(addresses[0], false), identity);
     assert_eq!(bound(&restarted, 10), addresses[0], "the same endpoint");
     receivers.insert(0, restarted);
     let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
@@ -641,7 +789,9 @@ fn a_required_destination_neither_moves_nor_restarts() {
         drivers[0].network_publication_admission(&publication)
             == Some(NetworkAdmission::LostRequired)
     });
-    // The restarted receiver is never readmitted in its place.
+    // The restarted receiver is never readmitted in its place, also once
+    // the old one's binding is gone: only the restarted one is bound there.
+    let refused = refused_restarts(all[0]);
     for _ in 0..2_000 {
         for driver in all.iter_mut() {
             let _ = driver.do_work().unwrap();
@@ -652,6 +802,7 @@ fn a_required_destination_neither_moves_nor_restarts() {
         all[0].network_publication_admission(&publication),
         Some(NetworkAdmission::LostRequired)
     );
+    assert!(refused_restarts(all[0]) > refused, "{identity:?}");
 }
 
 /// Design 3.7: a removed destination is reported and retired, as a
