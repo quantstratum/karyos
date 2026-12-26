@@ -245,9 +245,11 @@ fn a_residual_carries_and_ineligibility_forfeits_it() {
 fn drr_with_residual() -> Drr {
     let mut drr = drr(&[1_000, 1_000], 1_000);
     let mut model = Model::with(&[&[600, 600], &[]]);
+    // Work=1: serves lane 0 (600), lookahead finds next 600 > residual 400
+    // and ends the visit for free, leaving cursor at lane 1 (rule 2.7).
     let _ = drr.run(
         Budget {
-            work: 2,
+            work: 1,
             bytes: u64::MAX,
         },
         &mut model,
@@ -833,15 +835,19 @@ fn a_held_lane_keeps_deficit_and_visit() {
     );
 }
 
-/// While a lane is held (waiting), other lanes in the DRR are still served
-/// normally: the DRR itself does not block quanta (the gate handles rate
-/// blocking).  The DRR waiting state only ensures the ineligible counter
-/// resets when the waiting lane is finally served (rule 6, karyos#1644).
+/// While a lane waits for the rate bucket, no other lane may draw a quantum
+/// (rule 4, karyos#1644): the DRR blocks token draws while `waiting` is set.
+/// A head already within the existing deficit can still proceed.  The
+/// ineligible counter resets when the waiting lane is finally served (rule 6).
 #[test]
-fn a_waiting_lane_does_not_block_other_lanes_in_the_drr() {
+fn a_waiting_lane_blocks_quantum_draw_from_other_lanes() {
+    // Rule 4 (karyos#1644): while a lane waits for the rate bucket, no
+    // other lane may draw a quantum (take tokens).  Heads already within
+    // the existing deficit proceed, but a lane at zero deficit is blocked.
+    //
     // Quantum 1000, max_charge 100.
-    // Lane 0: one head of 100 — will be held on the second call.
-    // Lane 1: one head of 100.
+    // Lane 0: one head of 100 — starts with deficit 0.
+    // Lane 1: one head of 100 — will be held (waiting) on the second call.
     let mut drr = drr(&[1000, 1000], 100);
     let mut src = HeldModel::with(&[&[100], &[100]]);
 
@@ -855,12 +861,31 @@ fn a_waiting_lane_does_not_block_other_lanes_in_the_drr() {
     src.inner.queues[1].push_back(100);
     src.set_held(1, true);
 
-    // Second call: lane 1 is held (waiting).  The DRR advances past it
-    // without forfeiting.  Lane 0 gets its quantum and serves normally.
+    // Second call: lane 1 is held (waiting).  Its deficit is not forfeited.
+    // Lane 0 starts at deficit 0 and needs a quantum to serve, but while
+    // lane 1 waits no quantum draw is allowed: lane 0 is held too.
     let r2 = drr.run(ALL, &mut src);
     assert_eq!(r2.lanes[1].forfeited, 0, "waiting lane must not forfeit");
-    assert_eq!(r2.lanes[0].credits, 1, "lane 0 still gets its quantum");
-    assert_eq!(r2.lanes[0].served_frames, 1, "lane 0 served while lane 1 held");
+    assert_eq!(
+        r2.lanes[0].credits, 0,
+        "no quantum drawn while another lane waits"
+    );
+    assert_eq!(
+        r2.lanes[0].served_frames, 0,
+        "lane 0 not served while lane 1 waits"
+    );
+
+    // Release lane 1; now both lanes can serve on the next call.
+    src.set_held(1, false);
+    let r3 = drr.run(ALL, &mut src);
+    assert_eq!(
+        r3.lanes[1].served_frames, 1,
+        "lane 1 served after wait released"
+    );
+    assert_eq!(
+        r3.lanes[0].served_frames, 1,
+        "lane 0 served after wait released"
+    );
 }
 
 /// With unequal quanta and unequal charges, proportional fairness holds

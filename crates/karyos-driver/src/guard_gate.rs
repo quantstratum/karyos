@@ -1585,8 +1585,15 @@ impl LaneGate for GuardGate {
         if !self.lease_admits(epoch) {
             return false;
         }
-        // The lowest position held: the lane's next head on some route.
-        let Some(charge) = self.lanes.get(lane).and_then(|state| state.charges.front()) else {
+        // Skip copies that are already paid AND sent: they belong to a path
+        // that lags behind the leading path and are not the head the sender
+        // would send next (rule 7, karyos#1644).  A paid-but-not-sent entry
+        // is the current head; an uncharged entry needs tokens.
+        let Some(charge) = self
+            .lanes
+            .get(lane)
+            .and_then(|state| state.charges.iter().find(|c| !(c.charged && c.sent)))
+        else {
             return true;
         };
         let affordable = charge.charged

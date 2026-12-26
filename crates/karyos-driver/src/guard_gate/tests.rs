@@ -246,6 +246,12 @@ impl Fixture {
             },
         )
     }
+
+    fn serve_budget(&mut self, now: u64, work: u32, bytes: u64) -> SenderReport {
+        self.gate.set_now(now);
+        self.sender
+            .serve(&mut self.tx, &mut self.gate, Budget { work, bytes })
+    }
 }
 
 impl Drop for Fixture {
@@ -466,7 +472,10 @@ fn a_held_lane_does_not_starve_another() {
     f.accept(4);
     let report = f.serve(0);
     assert_eq!((served(&report, 0), served(&report, 1)), (64, 128));
-    assert_eq!(report.drr.lanes[0].forfeited, 0, "held lane keeps deficit: {report:?}");
+    assert_eq!(
+        report.drr.lanes[0].forfeited, 0,
+        "held lane keeps deficit: {report:?}"
+    );
     assert_eq!(f.gate.last_submitted(lane(0)), small);
     assert_eq!(f.gate.last_submitted(lane(1)), other);
     assert!(f.gate.counts().rate_held > 0);
@@ -1130,7 +1139,11 @@ fn two_busy_lanes_share_guard_rate_equally_across_poll_intervals() {
                     let _ = f.stage(lane);
                 }
             }
-            let report = f.serve(now);
+            // Rule 9 (karyos#1644): budget = one quantum (1 probe to award it)
+            // plus one datagram (1 probe to serve it) = work:2. This keeps the
+            // cursor alternating lanes each call so neither lane accumulates
+            // deficit across poll intervals and starves the other.
+            let report = f.serve_budget(now, 2, 10_000_u64);
             sent[0] += report.drr.lanes[0].served_frames;
             sent[1] += report.drr.lanes[1].served_frames;
             now += interval_ns;

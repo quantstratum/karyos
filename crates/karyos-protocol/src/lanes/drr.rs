@@ -369,12 +369,11 @@ impl Drr {
     ) -> Result<Stop, DrrError> {
         let (mut work, mut bytes) = (budget.work, budget.bytes);
         // Consecutive lanes found with nothing eligible: a full pass of
-        // them ends the call.
+        // them ends the call (rule 6, karyos#1644).
         let mut ineligible = 0;
-        // The last lane that successfully served a frame this call; used at
-        // Stop::Idle to rotate the cursor past it so other lanes get the
-        // first probe on the next call (rate-fairness, karyos#1644).
-        let mut last_served: Option<usize> = None;
+        // A probe result carried from the post-serve lookahead (rule 2.7):
+        // used in the next iteration without spending a work unit.
+        let mut pending: Option<(usize, Probe)> = None;
         loop {
             // No budget left: suspend before any probe (step 1).
             let Some(left) = work.checked_sub(1) else {
@@ -390,7 +389,13 @@ impl Drr {
             work = left;
             let lane = self.cursor;
             let overflow = DrrError::Overflow { lane };
-            match source.probe(lane) {
+            // Use a pending probe from the post-serve lookahead if it
+            // belongs to the current cursor position; otherwise probe now.
+            let (probe, from_lookahead) = match pending.take() {
+                Some((pending_lane, p)) if pending_lane == lane => (p, true),
+                _ => (source.probe(lane), false),
+            };
+            match probe {
                 Probe::Ineligible => {
                     let lost = self.deficit.get(lane).copied().unwrap_or(0);
                     let entry = report.lanes.get_mut(lane).ok_or(overflow)?;
@@ -401,41 +406,25 @@ impl Drr {
                     self.advance(report)?;
                     ineligible += 1;
                     if ineligible >= self.config.lanes {
-                        if let Some(last) = last_served {
-                            self.cursor = match last
-                                .checked_add(1)
-                                .filter(|n| *n < self.config.lanes)
-                            {
-                                Some(next) => next,
-                                None => 0,
-                            };
-                        }
                         return Ok(Stop::Idle);
                     }
                 }
                 Probe::Held => {
-                    // Keep the deficit and the visit (rules 2–3): the head
+                    // Keep the deficit and the visit (rules 2-3): the head
                     // is waiting for the rate bucket; nothing is forfeited.
-                    if self.waiting.is_none() {
+                    // A lookahead Held means the NEXT frame needs tokens, not
+                    // the current head: the lane served already, so it is not
+                    // "waiting" in the scheduling sense (rule 4, karyos#1644).
+                    if !from_lookahead && self.waiting.is_none() {
                         self.waiting = Some(lane);
                     }
                     self.advance_held(report)?;
                     ineligible += 1;
                     if ineligible >= self.config.lanes {
-                        if let Some(last) = last_served {
-                            self.cursor = match last
-                                .checked_add(1)
-                                .filter(|n| *n < self.config.lanes)
-                            {
-                                Some(next) => next,
-                                None => 0,
-                            };
-                        }
                         return Ok(Stop::Idle);
                     }
                 }
                 Probe::Eligible { charge } => {
-                    ineligible = 0;
                     if charge == 0 || charge > self.config.max_charge {
                         return Err(DrrError::InvalidCharge {
                             lane,
@@ -448,12 +437,30 @@ impl Drr {
                         self.inject_budget_fault();
                         return Ok(Stop::BytesLimited { lane, charge });
                     }
-                    let deficit = self.deficit.get(lane).copied().unwrap_or(0);
+                    let current_deficit = self.deficit.get(lane).copied().unwrap_or(0);
+                    // Rule 4 (karyos#1644): while another lane waits for the
+                    // rate bucket, hold any lane whose head needs tokens (i.e.
+                    // it cannot be served from the existing deficit alone).
+                    // A head already within the deficit proceeds without taking
+                    // tokens; only the quantum draw is blocked.
+                    if !self.credited[lane]
+                        && charge > current_deficit
+                        && self.waiting.is_some()
+                        && self.waiting != Some(lane)
+                    {
+                        self.advance_held(report)?;
+                        ineligible += 1;
+                        if ineligible >= self.config.lanes {
+                            return Ok(Stop::Idle);
+                        }
+                        continue;
+                    }
+                    ineligible = 0;
                     let deficit = if self.credited[lane] {
-                        deficit
+                        current_deficit
                     } else {
                         let quantum = self.config.quantum(lane).ok_or(overflow)?;
-                        let credited = deficit.checked_add(quantum).ok_or(overflow)?;
+                        let credited = current_deficit.checked_add(quantum).ok_or(overflow)?;
                         let entry = report.lanes.get_mut(lane).ok_or(overflow)?;
                         entry.credits = entry.credits.checked_add(1).ok_or(overflow)?;
                         self.credited[lane] = true;
@@ -478,7 +485,6 @@ impl Drr {
                                 self.waiting = None;
                                 ineligible = 0;
                             }
-                            last_served = Some(lane);
                             let served_bytes =
                                 entry.served_bytes.checked_add(charge).ok_or(overflow)?;
                             let served_frames =
@@ -490,6 +496,17 @@ impl Drr {
                             }
                             // `charge <= bytes` was checked above.
                             bytes = bytes.checked_sub(charge).ok_or(overflow)?;
+                            // Rule 2.7 (karyos#1644): post-serve lookahead.
+                            // Check the next head without spending a work
+                            // unit; if it exceeds the residual, end the
+                            // visit at once.
+                            let next = source.probe(lane);
+                            if matches!(next, Probe::Eligible { charge } if charge > residual) {
+                                self.advance(report)?;
+                            } else {
+                                // Store result; the next iteration uses it.
+                                pending = Some((lane, next));
+                            }
                         }
                         Service::NotServed => {
                             entry.failed = entry.failed.checked_add(1).ok_or(overflow)?;
