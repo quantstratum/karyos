@@ -1477,6 +1477,42 @@ fn an_opened_endpoint_starts_a_new_wait() {
     }
 }
 
+/// An agent that takes other commands but does not answer the `Attach` gives no
+/// sign: its seat may never open.
+#[test]
+fn other_commands_are_no_answer_to_the_attach() {
+    for call in [Call::Reset, Call::Retire] {
+        for (late, other) in AGENTS {
+            let mut backend = Local::new();
+            backend.detach_bound = Some(BOUND);
+            let config = AgentConfig {
+                command_budget: 1,
+                ..AgentConfig::default()
+            };
+            let mut rig = Rig::with(backend, config);
+            // More of them before the `Attach` than the agent takes here.
+            fill(&rig, late);
+            fill(&rig, late);
+            let (id, _observer) = rig.open();
+            rig.work(other);
+            want(&mut rig, call, id, true);
+            for now in [0, 50, 99] {
+                assert_eq!(rig.poll(now), [], "{call:?} {late:?} {now}");
+                rig.work(late);
+                want(&mut rig, call, id, false);
+            }
+            let failed = EndpointEvent::Failed {
+                endpoint: id,
+                error: EndpointError::DetachBound {
+                    agent: late,
+                    bound: BOUND,
+                },
+            };
+            assert_eq!(rig.poll(100), [failed], "{call:?} {late:?}");
+        }
+    }
+}
+
 /// An endpoint that nobody wants back has no bound, however long an agent takes
 /// for its `Attach` or its ring is full. A wish that ends takes its count with
 /// it.
