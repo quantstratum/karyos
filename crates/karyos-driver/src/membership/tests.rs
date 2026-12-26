@@ -1579,6 +1579,11 @@ fn manual_destination_duplicate_receiver_behavior() {
         opt_second.status(&key_at(r, source_b), &sm_from(r, 0, &[(0, 100)]), 1),
         StatusOutcome::Accepted { joined: false, .. }
     ));
+    // Subsequent SMs from the required first destination A are still accepted.
+    assert!(matches!(
+        opt_second.status(&key_at(r, source_a), &sm_from(r, 0, &[(0, 100)]), 2),
+        StatusOutcome::Accepted { joined: false, .. }
+    ));
     assert_eq!(opt_second.counters().duplicate_receiver, 1);
     assert_eq!(opt_second.admission(1), Admission::Open);
 
