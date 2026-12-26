@@ -105,9 +105,10 @@ const DATA_BUDGET: karyos_protocol::lanes::drr::Budget = karyos_protocol::lanes:
 /// What one TX half may complete in a cycle: as many datagrams as an endpoint
 /// can have slots (`EndpointTables::tx_slots`), whatever the control ring
 /// holds, so that the driver never makes them come back more slowly than the
-/// data leaves. The operations let a backend take them in batches of 64. The
-/// halves of `io_uring` and AF_XDP take one such batch in a call so far
-/// (karyos#1628).
+/// data leaves. The halves of `io_uring` and AF_XDP take them in batches of
+/// 64 until the budget is spent (karyos#1628). The operations bound the system
+/// calls: on AF_XDP also the wake-ups for frames that still wait to leave, of
+/// which 64 can move 2048 frames in one call (karyos#1653).
 const COMPLETION_BUDGET: Budget = Budget::new(4096, 1 << 28, 64);
 
 use super::repair::{NakOutcome as NakIntake, RepairConfig};
