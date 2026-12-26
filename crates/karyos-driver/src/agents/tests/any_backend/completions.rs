@@ -3,6 +3,7 @@
 //! The sender asks each TX half for its completions (karyos#1588).
 
 use karyos_io::backend::SendError;
+use karyos_io::sockets::endpoint::MAX_TX_SLOTS;
 use karyos_sys::alloc_count::count_allocations;
 
 use super::*;
@@ -21,13 +22,14 @@ impl Rig {
     }
 }
 
-/// The halves that were asked since the last look, and that each could do two
-/// things in the call.
+/// The halves that were asked since the last look, and that each could complete
+/// all that an endpoint can have in flight, and do two things beside.
 fn asked(device: &Mutex<Device>) -> Vec<InstanceId> {
     let mut asked: Vec<_> = std::mem::take(&mut device.lock().unwrap().completed)
         .into_iter()
         .map(|(instance, budget)| {
-            assert!(budget.datagrams() >= 2 && budget.ops() >= 2, "{budget:?}");
+            assert!(budget.datagrams() >= u32::from(MAX_TX_SLOTS), "{budget:?}");
+            assert!(budget.ops() >= 2, "{budget:?}");
             instance
         })
         .collect();
@@ -151,6 +153,7 @@ fn asking_for_completions_allocates_nothing() {
     let (id, _observer) = rig.open();
     assert_eq!(rig.next(), EndpointEvent::Opened(id));
     device.lock().unwrap().completed = Vec::with_capacity(8);
+    device.lock().unwrap().order = Vec::with_capacity(8);
     device.lock().unwrap().events = vec![released(BackendEpoch::FIRST)];
     for work in [1, 0] {
         assert_eq!(count_allocations(|| rig.send()), (work, 0));

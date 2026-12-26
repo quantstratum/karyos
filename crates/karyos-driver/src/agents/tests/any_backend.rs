@@ -43,6 +43,8 @@ pub(crate) enum Call {
     /// Any call on the open half.
     Use(AgentKind),
     Close(AgentKind),
+    Flush,
+    PollCompletions,
     /// What the table keeps of an endpoint was dropped.
     DropEndpoint,
     DropBackend,
@@ -101,6 +103,12 @@ pub(crate) struct Device {
     pub(crate) spends: Spent,
     /// A TX half has work that only such a call does.
     pub(crate) works: bool,
+    /// The flushes and the calls for completions, in order.
+    pub(crate) order: Vec<Call>,
+    /// Closed queues have frames in flight. The next call for completions
+    /// says that these are done, once `landed` is set.
+    pub(crate) in_flight: bool,
+    pub(crate) landed: bool,
 }
 
 impl Device {
@@ -419,6 +427,7 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
         gate: &mut G,
         report: &mut TxReport,
     ) -> FlushOutcome {
+        self.device.lock().unwrap().order.push(Call::Flush);
         self.used().flush(request, gate, report)
     }
 
@@ -432,6 +441,10 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
         let mut device = self.device.lock().unwrap();
         device.completed.push((instance, budget));
         device.works = false;
+        device.order.push(Call::PollCompletions);
+        if device.landed {
+            device.in_flight = false;
+        }
         outcome.spent = std::mem::take(&mut device.spends);
         for event in device.events.drain(..) {
             handler.event(event);
@@ -476,6 +489,12 @@ impl<O: SocketOps + Send + 'static> TxHalf for LocalHalf<SocketsTx<O>> {
         queue: TxQueueId,
         report: &mut TxReport,
     ) -> Result<CancelOutcome, QueueError> {
+        if self.device.lock().unwrap().in_flight {
+            return Ok(CancelOutcome {
+                returned: 0,
+                more: true,
+            });
+        }
         self.used().close_queue(queue, report)
     }
 

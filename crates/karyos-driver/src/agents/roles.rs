@@ -101,8 +101,10 @@ const DATA_BUDGET: karyos_protocol::lanes::drr::Budget = karyos_protocol::lanes:
 
 /// What one TX half may complete in a cycle: as many datagrams as an endpoint
 /// can have slots (`EndpointTables::tx_slots`), whatever the control ring
-/// holds. With fewer the slots could come back more slowly than the data
-/// leaves. The operations let a backend take them in batches of 64.
+/// holds, so that the driver never makes them come back more slowly than the
+/// data leaves. The operations let a backend take them in batches of 64. The
+/// halves of `io_uring` and AF_XDP take one such batch in a call so far
+/// (karyos#1628).
 const COMPLETION_BUDGET: Budget = Budget::new(4096, 1 << 28, 64);
 
 use super::repair::{NakOutcome as NakIntake, RepairConfig};
@@ -10621,6 +10623,16 @@ impl<T: StreamTerms> SenderRole<T> {
         self.cycle = self.cycle.checked_add(1).ok_or(overflow.clone())?;
         self.prune(halves);
         self.note_moves(halves);
+        // Before anything is closed or sent: a close is judged by whether its
+        // frames are still in flight, and a send finds the slots that the
+        // device gave back.
+        let mut work = 0u32;
+        for (_, half) in halves.iter_mut() {
+            if let Half::Tx(tx) = half {
+                let done = self.poll_completions(tx);
+                work = work.checked_add(done).ok_or(overflow.clone())?;
+            }
+        }
         let mut unrecorded = 0u64;
         for outbound in &mut self.publications {
             unrecorded = unrecorded.saturating_add(outbound.drain_retired(&mut self.closing));
@@ -10634,15 +10646,6 @@ impl<T: StreamTerms> SenderRole<T> {
         self.naks_this_cycle = 0;
         // Bindings past their lifetime go even when nothing arrives.
         self.expire_bindings(now);
-        let mut work = 0u32;
-        // Before the receive and flush steps, which then find the slots that
-        // the device gave back.
-        for (_, half) in halves.iter_mut() {
-            if let Half::Tx(tx) = half {
-                let done = self.poll_completions(tx);
-                work = work.checked_add(done).ok_or(overflow.clone())?;
-            }
-        }
         let mut control_spent = 0u32;
         for _ in 0..self.budget {
             let Ok(Some(item)) = self.from_receiver.try_take() else {

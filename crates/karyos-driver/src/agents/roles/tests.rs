@@ -7805,6 +7805,9 @@ mod invariants;
 /// close (karyos#1483).
 mod trusted_guard_close;
 
+/// The completions come before everything that closes or sends (karyos#1588).
+mod completion_order;
+
 /// Sockets complete a datagram in its flush, so an idle sender finds no work.
 #[test]
 fn idle_sender_poll_completions_reports_zero_work_on_sockets() {
