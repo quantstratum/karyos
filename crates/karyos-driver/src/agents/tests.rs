@@ -661,6 +661,7 @@ fn every_agent_cell_carries_the_counter_its_label_names() {
         bindings_reserved: 33,
         challenges_unbound: 34,
         sm_boot_changed: 35,
+        sends_failed_late: 36,
         ..roles::SenderCounters::default()
     };
     let registrations = crate::sessions::register::RegistrationCounters {
@@ -723,6 +724,7 @@ fn every_agent_cell_carries_the_counter_its_label_names() {
         ("receiver bindings reserved", 33),
         ("challenges unbound", 34),
         ("status messages refused boot changed", 35),
+        ("network late send failures", 36),
         ("sender counters overflowed", 1),
     ];
     let values = sender_values(&sender, &registrations);
