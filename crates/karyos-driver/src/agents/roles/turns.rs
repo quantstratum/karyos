@@ -67,19 +67,11 @@ struct Turn {
     claims: [Claim; MAX_ROUTES],
     /// Whether it was the first to send on an endpoint this cycle.
     first: bool,
+    /// The most often it was passed over on one of its endpoints, as of the
+    /// last cycle with sends.
+    passed: u32,
     /// Its place among those with the same claim.
     rank: usize,
-}
-
-impl Turn {
-    /// The most often it was passed over on one of its endpoints.
-    fn passed(&self) -> u32 {
-        self.claims
-            .iter()
-            .map(|claim| claim.passed)
-            .max()
-            .unwrap_or(0)
-    }
 }
 
 /// The order in which the sender serves its publications' first sends.
@@ -112,6 +104,7 @@ impl Turns {
                 index,
                 claims: [Claim::default(); MAX_ROUTES],
                 first: false,
+                passed: 0,
                 rank: 0,
             });
         }
@@ -144,7 +137,9 @@ impl Turns {
             return;
         }
         let count = self.order.len();
+        let mut front_sent = false;
         for (place, turn) in self.order.iter_mut().enumerate() {
+            turn.passed = 0;
             for (claim, endpoint) in turn.claims.iter_mut().zip(serves(turn.index)) {
                 let Some(endpoint) = endpoint else {
                     *claim = Claim::default();
@@ -168,17 +163,24 @@ impl Turns {
                         ..*claim
                     },
                 };
+                turn.passed = turn.passed.max(claim.passed);
             }
             // With the same claim, those that had a turn go last.
             let behind = if std::mem::take(&mut turn.first) {
+                front_sent |= place == 0;
                 count
             } else {
                 0
             };
             turn.rank = place.saturating_add(behind);
         }
+        // The sort alone gives the order. On one endpoint this leaves it
+        // nothing to do, which it finds in one pass.
+        if front_sent {
+            self.order.rotate_left(1);
+        }
         self.order
-            .sort_unstable_by_key(|turn| (Reverse(turn.passed()), turn.rank));
+            .sort_unstable_by_key(|turn| (Reverse(turn.passed), turn.rank));
     }
 }
 
@@ -326,6 +328,24 @@ mod tests {
             turns.sent(1, serves(&[1]));
             turns.end(|_| serves(&[1]));
         }
+    }
+
+    /// The claim on the endpoint where it waited longest counts, not all of
+    /// them together: else more paths would give more turns.
+    #[test]
+    fn the_largest_claim_counts_and_not_the_sum() {
+        let on: [&[u32]; 3] = [&[1, 2], &[1], &[3]];
+        let mut turns = Turns::new(8, 4);
+        turns.begin(3);
+        for (turn, passed) in turns.order.iter_mut().zip([[2, 2], [3, 0], [0, 0]]) {
+            for (claim, passed) in turn.claims.iter_mut().zip(passed) {
+                claim.passed = passed;
+            }
+        }
+        turns.sent(2, serves(&[3]));
+        turns.end(|index| serves(on[index]));
+        let order = [0, 1, 2].map(|place| turns.at(place).unwrap());
+        assert_eq!(order, [1, 0, 2]);
     }
 
     /// Every publication is served once in each cycle, whatever was added
