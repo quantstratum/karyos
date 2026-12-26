@@ -3,8 +3,6 @@
 //! The driver over a backend that is not the default one (ADR-0145 step 5,
 //! karyos#1566): the operating system's sockets behind seats and halves of its
 //! own, and the halves are not `Send`.
-//!
-//! Left for karyos#1588: a backend that finishes work without traffic.
 
 use super::*;
 use crate::agents::tests::any_backend::{Call, Device, Local};
@@ -281,6 +279,32 @@ fn an_add_waits_for_a_failing_endpoint_to_go() {
     assert_ne!(next.endpoint(), first.endpoint());
 }
 
+/// An add that finds no free queue in the backend fails for good, also at an
+/// address that closed a moment ago, where an address in use is retryable.
+#[test]
+fn an_add_without_a_free_queue_is_final() {
+    let mut device = Arc::default();
+    let (mut driver, endpoint) = over_device(|backend| device = Arc::clone(&backend.device));
+    let there = SocketAddr::new(LOOPBACK, 4001);
+    let net = driver.net.as_mut().unwrap();
+    net.release_send_endpoint(endpoint);
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints.is_empty()
+    });
+    let in_use = OpenError::Os {
+        operation: "bind",
+        errno: karyos_io::sockets::ops::Errno::ADDRINUSE.raw(),
+    };
+    for (error, answer) in [
+        (OpenError::NoCapacity, DriverError::NetworkEndpoint),
+        (in_use, DriverError::NetworkBusy),
+    ] {
+        device.lock().unwrap().busy = Some((Call::Open, Err(error)));
+        let refused = driver.add_network_subscription(11, &channel(there, true));
+        assert_eq!(refused.unwrap_err(), answer, "{error:?}");
+    }
+}
+
 /// A half that stays out past the bound, of an endpoint that had failed before,
 /// has one record of its own beside the one with the first error.
 #[test]
@@ -467,6 +491,31 @@ fn a_reset_that_waits_for_the_device_is_no_work() {
     });
 }
 
+/// A TX half has work of its own and nothing is sent: an idle driver lets it do
+/// that work, in every mode.
+#[test]
+fn an_idle_driver_lets_a_half_do_its_work() {
+    for mode in MODES {
+        let backend = Local::new();
+        let device = Arc::clone(&backend.device);
+        let clock = Box::new(SystemClock::new());
+        let mut driver = EmbeddedDriver::with_backend(config(mode), clock, backend).unwrap();
+        let there = channel(SocketAddr::new(LOOPBACK, 4001), true);
+        let endpoint = driver
+            .add_network_subscription(10, &there)
+            .unwrap()
+            .endpoint();
+        pump(&mut [&mut driver], |drivers| {
+            let net = drivers[0].net.as_ref().unwrap();
+            net.endpoints.is_active(endpoint)
+        });
+        for _ in 0..3 {
+            device.lock().unwrap().works = true;
+            pump(&mut [&mut driver], |_| !device.lock().unwrap().works);
+        }
+    }
+}
+
 /// The records of `driver`'s error log.
 fn records<B: Backend>(driver: &EmbeddedDriver<HeapTerms, B>) -> Vec<(u32, [u64; 2], String)> {
     let mut found = Vec::new();
@@ -491,6 +540,42 @@ fn a_reset_in_shared_mode_keeps_a_bound_of_zero() {
         let net = drivers[0].net.as_ref().unwrap();
         assert_eq!(net.endpoints_failed(), 0);
         net.reopened() == 1 && net.endpoints.is_active(endpoint)
+    });
+}
+
+/// The calls that the endpoint table owes come before the removals that waited
+/// for room: a retirement takes the one slot that the agent made.
+#[test]
+fn a_retirement_goes_before_the_removals_that_wait() {
+    let mut config = config(ThreadingMode::Shared);
+    let agents = &mut config.network.as_mut().unwrap().agents;
+    (agents.command_capacity, agents.command_budget) = (2, 1);
+    let mut driver =
+        EmbeddedDriver::with_backend(config, Box::new(SystemClock::new()), Local::new()).unwrap();
+    let held = [(10, 4001), (11, 4002), (12, 4002)].map(|(stream, port)| {
+        let there = channel(SocketAddr::new(LOOPBACK, port), true);
+        let held = driver.add_network_subscription(stream, &there).unwrap();
+        pump(&mut [&mut driver], |drivers| {
+            let net = drivers[0].net.as_ref().unwrap();
+            net.endpoints.is_active(held.endpoint())
+        });
+        for _ in 0..8 {
+            let _ = driver.do_work().unwrap();
+        }
+        held
+    });
+    let net = driver.net.as_mut().unwrap();
+    net.remove_subscription_later(held[0]);
+    assert_eq!(net.fill_receiver_ring(), 1);
+    net.remove_subscription_later(held[1]);
+    net.remove_subscription_later(held[2]);
+    assert_eq!(net.pending_unsubscribes(), 2);
+    let _ = driver.do_work().unwrap();
+    let net = driver.net.as_ref().unwrap();
+    assert!(!net.endpoints.is_active(held[0].endpoint()), "called back");
+    assert_eq!(net.pending_unsubscribes(), 2, "they come after it");
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints.is_empty()
     });
 }
 

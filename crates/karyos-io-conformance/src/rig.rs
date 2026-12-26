@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A driver over the backend under test, for the cases that need one.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use karyos_client::HeapTerms;
+use karyos_driver::agents::{AgentKind, ThreadingMode};
+use karyos_driver::diagnostics::ErrorCode;
+use karyos_driver::net::{NetworkConfig, NetworkShutdown, NetworkSubscription};
+use karyos_driver::{DriverConfig, DriverError, EmbeddedDriver, SystemClock};
+use karyos_io::backend::driver::Backend;
+use karyos_protocol::channel::{Destination, Interface, Security, UdpConfig};
+
+use crate::harness::{Fault, Harness, Need};
+use crate::step::step;
+use crate::suite::{Body, Case, InMode};
+use crate::watched::{Seen, Watched};
+
+const MODES: [(ThreadingMode, &str); 3] = [
+    (ThreadingMode::Shared, "shared"),
+    (ThreadingMode::Dedicated, "dedicated"),
+    (ThreadingMode::SharedNetwork, "shared_network"),
+];
+
+pub(crate) const STREAM: i32 = 10;
+
+/// The case `name` in each threading mode.
+pub(crate) fn each_mode<H>(
+    name: &str,
+    needs: &[Need],
+    run: InMode<H>,
+) -> impl Iterator<Item = Case<H>> {
+    MODES
+        .map(|(mode, called)| Case {
+            name: format!("{name}/{called}"),
+            needs: needs.to_vec(),
+            run: Body::Driver(mode, run),
+        })
+        .into_iter()
+}
+
+pub(crate) type Driver<B> = EmbeddedDriver<HeapTerms, Watched<B>>;
+type Shutdown<B> = NetworkShutdown<HeapTerms, Watched<B>>;
+
+/// Causes `fault`, or says that the harness did not.
+pub(crate) fn cause<H: Harness>(harness: &mut H, fault: Fault) -> Result<(), String> {
+    harness
+        .cause(fault)
+        .map_err(|error| format!("the harness did not cause \"{fault}\": {error}"))
+}
+
+/// A wait that failed. The drop of a driver can wait too, before anybody gets
+/// the error, so it is the last step.
+pub(crate) fn failed(error: String) -> Result<(), String> {
+    step(&error);
+    Err(error)
+}
+
+/// A driver over one of the two backends of a harness.
+pub(crate) struct Rig<B: Backend> {
+    pub(crate) driver: Driver<B>,
+    pub(crate) seen: Arc<Seen>,
+    address: IpAddr,
+    limit: Duration,
+}
+
+impl<B: Backend> Rig<B> {
+    /// A driver without an endpoint, which has polled its backend. `bound` is
+    /// the detach bound of a backend that has none.
+    pub(crate) fn new(
+        backend: B,
+        address: IpAddr,
+        limit: Duration,
+        threading: ThreadingMode,
+        bound: Option<Duration>,
+    ) -> Result<Self, String> {
+        let config = DriverConfig {
+            network: Some(NetworkConfig {
+                threading,
+                ..NetworkConfig::default()
+            }),
+            ..DriverConfig::default()
+        };
+        let (backend, seen) = Watched::new(backend, bound);
+        let driver = EmbeddedDriver::with_backend(config, Box::new(SystemClock::new()), backend)
+            .map_err(|error| format!("the driver does not start: {error}"))?;
+        let mut rig = Self {
+            driver,
+            seen,
+            address,
+            limit,
+        };
+        rig.until("the driver polls its backend", |rig, _| {
+            rig.seen.polls() > 1
+        })?;
+        Ok(rig)
+    }
+
+    /// A subscription at `port` of the harness's address; 0 is any port.
+    pub(crate) fn subscribe(
+        &mut self,
+        stream: i32,
+        port: u16,
+    ) -> Result<NetworkSubscription, DriverError> {
+        let address = self.address;
+        self.driver
+            .add_network_subscription(stream, &channel(address, SocketAddr::new(address, port)))
+    }
+
+    pub(crate) fn unsubscribe(&mut self, subscription: NetworkSubscription) -> Result<(), String> {
+        match self.driver.remove_network_subscription(subscription) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("the driver does not know its subscription".to_owned()),
+            Err(error) => Err(format!("the subscription does not go: {error}")),
+        }
+    }
+
+    /// An endpoint beside the one of [`receiver`].
+    pub(crate) fn second_endpoint(&mut self) -> Result<(), String> {
+        let _ = self.beside(STREAM, STREAM + 1)?;
+        self.halves(4)
+    }
+
+    /// A subscription to `stream` with an endpoint beside the one of `first`:
+    /// subscriptions that leave the port open share one, so this names the
+    /// ports above it until one is free.
+    pub(crate) fn beside(
+        &mut self,
+        first: i32,
+        stream: i32,
+    ) -> Result<NetworkSubscription, String> {
+        let first = self
+            .driver
+            .network_subscription_address(first)
+            .ok_or("the first endpoint has no address")?;
+        let mut refused = "no port is left above the first one".to_owned();
+        for port in (first.port()..=u16::MAX).skip(1).take(64) {
+            match self.subscribe(stream, port) {
+                Ok(subscription) => return Ok(subscription),
+                Err(error) => refused = error.to_string(),
+            }
+        }
+        Err(format!("no second endpoint: {refused}"))
+    }
+
+    pub(crate) const fn address(&self) -> IpAddr {
+        self.address
+    }
+
+    pub(crate) const fn limit(&self) -> Duration {
+        self.limit
+    }
+
+    /// Waits until the agents have opened `count` halves.
+    pub(crate) fn halves(&mut self, count: u64) -> Result<(), String> {
+        self.until("the agents open their halves", |rig, _| {
+            rig.seen.halves() >= count
+        })
+    }
+
+    /// Fails the TX half of an endpoint, and waits until the driver has seen
+    /// it and asks the backend to reset the endpoint.
+    pub(crate) fn fail_a_half<H: Harness>(&mut self, harness: &mut H) -> Result<(), String> {
+        cause(harness, Fault::HalfFails(AgentKind::Sender))?;
+        self.until(
+            "the driver resets an endpoint whose half failed",
+            |rig, _| rig.records(ErrorCode::EndpointHalfFailed) > 0 && rig.seen.resets() > 0,
+        )
+    }
+
+    /// Makes the receiver agent fail, and waits until the driver says so.
+    pub(crate) fn fail_the_receiver<H: Harness>(&mut self, harness: &mut H) -> Result<(), String> {
+        cause(harness, Fault::AgentFails(AgentKind::Receiver))?;
+        self.until("the driver sees the agent that failed", |_, result| {
+            matches!(result, Err(DriverError::NetworkAgent { .. }))
+        })
+    }
+
+    /// How many records of `code` the error log has.
+    pub(crate) fn records(&self, code: ErrorCode) -> usize {
+        let mut found = 0_usize;
+        let _ = self.driver.error_log().scan(&mut 0, |record| {
+            if record.code == code as u32 {
+                found = found.saturating_add(1);
+            }
+        });
+        found
+    }
+
+    /// Duty cycles until `done`, which also gets the result of each one. An
+    /// agent that failed does not end this, and any other error does.
+    pub(crate) fn until(
+        &mut self,
+        what: &str,
+        mut done: impl FnMut(&Self, &Result<u32, DriverError>) -> bool,
+    ) -> Result<(), String> {
+        let (began, limit) = (Instant::now(), self.limit);
+        step(what);
+        loop {
+            let result = self.driver.do_work();
+            if done(self, &result) {
+                return Ok(());
+            }
+            match result {
+                Ok(_) | Err(DriverError::NetworkAgent { .. }) => {}
+                Err(error) => return failed(format!("\"{error}\" came before this: {what}")),
+            }
+            if began.elapsed() >= limit {
+                return failed(format!("it did not come to this within {limit:?}: {what}"));
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    /// The driver says once that its backend has ended, logs it once and is in
+    /// its terminal state, in which it still runs.
+    pub(crate) fn ends(&mut self) -> Result<(), String> {
+        self.until("the end of the last port ends the driver", |_, result| {
+            *result == Err(DriverError::BackendEnded)
+        })?;
+        if !self.driver.is_terminal() {
+            return Err("the driver is not in its terminal state".to_owned());
+        }
+        for _ in 0..5 {
+            if self.driver.do_work() == Err(DriverError::BackendEnded) {
+                return Err("the driver said twice that its backend ended".to_owned());
+            }
+        }
+        match self.records(ErrorCode::BackendEnded) {
+            1 => Ok(()),
+            logged => Err(format!("{logged} records of the end, not 1")),
+        }
+    }
+
+    /// Closes the driver, whose endpoints all retire.
+    pub(crate) fn retires(self) -> Result<(), String> {
+        let (shutdown, _) = self.close()?;
+        let clean = shutdown.agents_stopped
+            && shutdown.failures.is_empty()
+            && shutdown.endpoints_retired > 0
+            && shutdown.endpoints_dropped == 0;
+        if clean {
+            Ok(())
+        } else {
+            Err(format!("the driver did not close cleanly: {shutdown:?}"))
+        }
+    }
+
+    /// A reset or a retirement past its bound was asked again first.
+    pub(crate) fn waited(&self) -> Result<(), String> {
+        waited(&self.seen)
+    }
+
+    pub(crate) fn close(mut self) -> Result<(Shutdown<B>, Arc<Seen>), String> {
+        step("the stop of the driver");
+        let shutdown = self
+            .driver
+            .close_network()
+            .ok_or("the driver had no network to close")?;
+        Ok((shutdown, self.seen))
+    }
+}
+
+/// A reliable unicast channel to `to` over the interface with the address
+/// `local`.
+pub(crate) fn channel(local: IpAddr, to: SocketAddr) -> UdpConfig {
+    UdpConfig {
+        retransmit_window: None,
+        nak_control: Vec::new(),
+        linger: None,
+        path_skew: None,
+        destination: Destination::Unicast(to),
+        interface: Some(Interface::Address(local)),
+        paths: Vec::new(),
+        reliable: true,
+        flow_control: None,
+        security: Security::Trusted,
+        etf: None,
+    }
+}
+
+/// The backend says that it waits before it says that its bound has passed.
+pub(crate) fn waited(seen: &Seen) -> Result<(), String> {
+    if seen.waits() == 0 {
+        return Err("the bound passed without a wait: no step answered NotYet".to_owned());
+    }
+    Ok(())
+}
+
+/// A driver over the backend under test.
+pub(crate) fn rig<H: Harness>(
+    harness: &mut H,
+    mode: ThreadingMode,
+) -> Result<Rig<H::Backend>, String> {
+    let backend = harness.backend()?;
+    Rig::new(backend, harness.address(), harness.limit(), mode, None)
+}
+
+/// A driver over the peer.
+pub(crate) fn peer<H: Harness>(
+    harness: &mut H,
+    mode: ThreadingMode,
+) -> Result<Rig<H::Peer>, String> {
+    let backend = harness.peer()?;
+    Rig::new(backend, harness.peer_address(), harness.limit(), mode, None)
+}
+
+/// [`rig`] with a subscription, and both halves of its endpoint open.
+pub(crate) fn receiver<H: Harness>(
+    harness: &mut H,
+    mode: ThreadingMode,
+) -> Result<(Rig<H::Backend>, NetworkSubscription), String> {
+    let mut rig = rig(harness, mode)?;
+    let subscription = rig
+        .subscribe(STREAM, 0)
+        .map_err(|error| format!("no endpoint: {error}"))?;
+    rig.halves(2)?;
+    Ok((rig, subscription))
+}

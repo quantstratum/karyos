@@ -213,6 +213,7 @@ serves it from `do_work`; a client process attaches with
 | `karyos-agent` | Per-host management agent, API v1, Prometheus exporter (`karyos-agent`, `karyos-exporter`) | Implemented; attach is Linux only |
 | `karyos-otlp` | OTLP export of the agent's metrics | Implemented |
 | `karyos-control` | The agent's API v1 relayed over mutual TLS 1.3 | Implemented |
+| `karyos-io-conformance` | The conformance suite of the network backend contract, with a backend in memory to test it | Internal; unstable until R-CORE-26 |
 | `karyos-feed` | A/B arbitration of external exchange feeds, pure and with no dependency | The arbiter; the feed adapters are `karyos-sbe`'s |
 | `karyos-sbe` | SBE 1.0 framing and feed adapters, through IronSBE | Implemented |
 | `karyos-sim` | Deterministic simulator | The data path scenarios and the Raft evaluation harness; no backend ring models |

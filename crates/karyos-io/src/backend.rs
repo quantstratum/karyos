@@ -773,7 +773,10 @@ pub enum TxItemOutcome {
     },
     /// Exposure unproven. The item leaves its queue, is never retried and
     /// its slot is quarantined until reset. Sockets produce it only after a
-    /// kernel result outside its documented range.
+    /// kernel result outside its documented range. A reset or a retirement
+    /// reports it for a submitted item whose release was never seen, unless
+    /// the device goes on and can still send it
+    /// ([`Backend::reset`](driver::Backend::reset)).
     Unknown,
 }
 
@@ -790,7 +793,9 @@ pub enum Release {
 /// Why an item is still pending after a flush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingCause {
-    /// The gate denied the exposure.
+    /// The gate denied the exposure. Also allowed for a candidate behind the
+    /// ones that a permit covers, as [`NotAttempted`](Self::NotAttempted) is: a
+    /// caller does not tell the two apart there.
     GateDenied,
     /// The kernel had no room (`EAGAIN`).
     WouldBlock,
@@ -801,7 +806,8 @@ pub enum PendingCause {
     /// `sendmmsg` accepted earlier items of the call and lost this item's
     /// error; the item was attempted and not accepted.
     ErrorLost,
-    /// Behind the first unaccepted item; not attempted in this call.
+    /// Behind the first unaccepted item, or behind the ones that a permit
+    /// covers; not attempted in this call.
     NotAttempted,
     /// A stale ICMP error was returned instead of a send.
     PeerError,
@@ -968,6 +974,18 @@ pub trait TxBackend {
 
     /// Reports completion events within `budget`. Copied sockets report
     /// none (decision O-10).
+    ///
+    /// The driver calls this once in each duty cycle for each transmit half
+    /// that it holds, before it sends, and also when it has nothing to send
+    /// (karyos#1588). So a backend may do bounded work of its own here: the
+    /// budget has at least two datagrams and two operations, one of them for
+    /// that work beside a completion.
+    ///
+    /// Events and [`Spent::datagrams`] count as work of the driver's cycle;
+    /// [`Spent::ops`] and [`Spent::bytes`] do not, since asking a device that
+    /// has nothing is no reason to stay awake. After a cycle without work the
+    /// driver can sleep, as long as its idle strategy allows, before it calls
+    /// again.
     fn poll_completions<H: CompletionHandler>(
         &mut self,
         budget: Budget,
@@ -1445,12 +1463,17 @@ pub enum OpenError {
     /// one that sees this has a fault of its own.
     #[error("the endpoint's halves are not joined")]
     HalvesNotJoined,
+    /// Unstable until R-CORE-26. The backend has no free queue or port left for
+    /// another endpoint, or holds as many endpoints as it can. The driver takes
+    /// it as final: an add fails, and is not called retryable.
+    #[error("the backend has no room for another endpoint")]
+    NoCapacity,
 }
 
 impl OpenError {
-    /// Whether the address to bind is in use (`EADDRINUSE`): the only error
-    /// after which the same `reopen` can succeed a little later
-    /// (karyos#1573).
+    /// Unstable until R-CORE-26. Whether the address to bind is in use
+    /// (`EADDRINUSE`): the only error after which the same `reopen` can succeed
+    /// a little later (karyos#1573).
     #[must_use]
     pub fn address_in_use(&self) -> bool {
         matches!(self, Self::Os { errno, .. }
