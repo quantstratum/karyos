@@ -174,6 +174,14 @@ fn suite_runs_on(library: [u32; 3]) -> bool {
 /// A loopback UDP port no socket holds now, picked below every ephemeral
 /// range (Linux 32768 to 60999, macOS 49152 to 65535), so no bind to port
 /// 0 can take it before the driver binds it (karyos#520). As karyos-driver's
+/// A lock serialising port-pick and `Command::spawn` (karyos#1595): a
+/// child process holds a copy of every socket open at the time of
+/// `fork` until its `exec`. Holding this lock across port-pick and
+/// spawn means no other child can inherit the picked port's socket,
+/// because the socket is not open yet when spawn runs.
+#[cfg(target_os = "linux")]
+static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `test_ports`: a process starts at its own offset and walks the range,
 /// skipping ports it cannot bind.
 fn test_port() -> u16 {
@@ -4487,9 +4495,21 @@ mod archive_host {
     /// timeout set to `liveness` when given.
     #[cfg(target_os = "linux")]
     pub(crate) fn provide_with(name: &str, liveness: Option<&str>) -> Option<Provided> {
-        let karyosd = linux::Karyosd::start_with(name, liveness);
+        // Hold the spawn lock around the daemon spawn: no other test can be
+        // picking a port while this spawn is in its fork-exec window, so no
+        // open port socket can be inherited by the new child (karyos#1595).
+        let karyosd = {
+            let _guard = super::SPAWN_LOCK.lock().unwrap();
+            linux::Karyosd::start_with(name, liveness)
+        };
+        // Wait for the daemon outside the lock so other tests can proceed.
         let (client, recording, end) = karyosd.seed();
-        let port = super::test_port();
+        // Hold the lock again around the port-pick: no other test can be
+        // spawning a child while the picked port's socket is briefly open.
+        let port = {
+            let _guard = super::SPAWN_LOCK.lock().unwrap();
+            super::test_port()
+        };
         Some(Provided {
             client,
             recording,
