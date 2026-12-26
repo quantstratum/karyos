@@ -96,7 +96,9 @@
 //! `agents::SENDER_CELLS`, then `status messages refused boot changed` (a
 //! required receiver that restarted, karyos#1605) and `network late send
 //! failures` (datagrams, data too, that a device took and then did not send,
-//! karyos#1588; always 0 over sockets), ending with `sender counters
+//! karyos#1588; always 0 over sockets) and `network repair queues lost` (repair
+//! queues that only a reset of their endpoint brings back, which the sender asks
+//! for, karyos#1667), ending with `sender counters
 //! overflowed`, a gauge that is 1 once a sender or registration count saturated
 //! (karyos#977). Receiver: `datagrams received`, `datagrams dropped by backend`,
 //! `invalid frames received`, `status messages sent`, `images retired at

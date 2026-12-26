@@ -453,6 +453,9 @@ pub struct OutboundCounters {
     /// Faulted destination queues that refused their retry: the control
     /// path resets the endpoint for a required one (MD-12).
     pub retries_refused: u64,
+    /// Repair queues, of any route or destination, that only a reset of
+    /// their endpoint brings back: it is asked for (karyos#1667).
+    pub repair_queues_lost: u64,
     /// Removed destinations retired: their queues and route closed and
     /// their slot freed (karyos#630, design 3.7).
     pub destinations_retired: u64,
@@ -1408,6 +1411,11 @@ impl<T: StreamTerms> Outbound<T> {
         self.repair.as_deref()
     }
 
+    /// See [`OutboundCounters::repair_queues_lost`].
+    pub(crate) fn repair_queues_lost(&self) -> u64 {
+        self.counters.repair_queues_lost
+    }
+
     /// Gives its repair path the publication's fresh identity (ADR-0114
     /// section 10 step 3).
     pub(crate) fn set_repair_identity(&mut self, identity: Identity) {
@@ -1553,6 +1561,7 @@ impl<T: StreamTerms> Outbound<T> {
         let Some(repair) = self.repair.as_deref_mut() else {
             return 0;
         };
+        let lost_before = repair.counts().queues_lost;
         let report = repair.serve_guarded(
             routes,
             &mut self.readers,
@@ -1561,6 +1570,19 @@ impl<T: StreamTerms> Outbound<T> {
             now,
             (self.auth.sealer(), self.guard.as_deref_mut()),
         );
+        // A repair queue that only a reset brings back asks for the reset of
+        // its own endpoint, as a lane's queue does (karyos#1667).
+        let lost = repair.counts().queues_lost.saturating_sub(lost_before);
+        self.counters.bump(|c| &mut c.repair_queues_lost, lost);
+        for (route, lent) in routes.iter().enumerate() {
+            if lent.is_none() || !repair.queue_lost(route) {
+                continue;
+            }
+            match self.routed.as_deref_mut() {
+                Some(routed) => routed.repair_lost(route),
+                None => self.needs_reset = true,
+            }
+        }
         let frames = report
             .lanes
             .iter()
@@ -2599,8 +2621,9 @@ impl<T: StreamTerms> Outbound<T> {
     }
 
     /// Whether the endpoint needs a reset before this publication can send
-    /// again (a send fault that cannot be retried, an invariant, or an item
-    /// of unknown exposure). A new endpoint epoch clears it.
+    /// or repair again (a send fault that cannot be retried, an invariant, or
+    /// an item of unknown exposure, a repair too). A new endpoint epoch
+    /// clears it.
     /// Over redundant paths, whether any route's endpoint needs one.
     #[must_use]
     pub fn needs_reset(&self) -> bool {

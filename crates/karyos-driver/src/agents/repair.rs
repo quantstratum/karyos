@@ -23,7 +23,10 @@
 //!   queue and submitted alone (RC-13 allows the staged copy). The repair
 //!   queue is opened with the lane queues, outside the lane sender, so a
 //!   repair never touches the data DRR. A head still pending after its
-//!   flush is cancelled: it was not submitted.
+//!   flush is cancelled: it was not submitted. When only a reset of the
+//!   endpoint brings the queue back, the path keeps that until it gets the
+//!   queue of the next epoch, and the publication asks for the reset
+//!   (karyos#1667).
 //! - **ERRs.** Step 8 refusals go through admission's ERR linger, as an
 //!   admission refusal does, and wait in a bounded list for the sender
 //!   agent, which sends each to its requester's bound source; a full list
@@ -41,7 +44,7 @@ use std::num::NonZeroU16;
 
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
-    ClaimError, Commit, Exposure, FlushRequest, GateDecision, PendingCause, SenderGate,
+    ClaimError, Commit, Exposure, FlushRequest, GateDecision, PendingCause, QueueError, SenderGate,
     SenderToken, TxFrame, TxItemOutcome, TxOptions, TxQueueId, TxReport,
 };
 use karyos_io::lanes::routes::MAX_ROUTES;
@@ -179,6 +182,9 @@ pub struct RepairCounts {
     /// Bytes a catch-up could not repair, being below the retention floor:
     /// lost for the destination, as a NAK for them would be.
     pub catch_up_lost: u64,
+    /// Repair queues that only a reset of their endpoint brings back, each
+    /// once per queue (karyos#1667).
+    pub queues_lost: u64,
     /// An increment did not apply (sticky).
     pub overflowed: bool,
 }
@@ -264,6 +270,9 @@ pub struct RepairPath {
     /// The repair queue of each route's current endpoint epoch; one path
     /// uses route 0.
     queues: [Option<TxQueueId>; MAX_ROUTES],
+    /// The routes whose repair queue only a reset of their endpoint brings
+    /// back: its next queue clears it.
+    lost: [bool; MAX_ROUTES],
     /// What each route counted.
     route_counts: [RouteRepairCounts; MAX_ROUTES],
     /// The absorption of NAK copies across routes; empty on one path.
@@ -328,6 +337,7 @@ impl RepairPath {
                 staged: None,
             }),
             queues: [None; MAX_ROUTES],
+            lost: [false; MAX_ROUTES],
             route_counts: [RouteRepairCounts::default(); MAX_ROUTES],
             absorb: Absorb::new(0, 0),
             replies: Vec::with_capacity(config.replies),
@@ -382,6 +392,12 @@ impl RepairPath {
     #[must_use]
     pub fn queue_on(&self, route: usize) -> Option<TxQueueId> {
         self.queues.get(route).copied().flatten()
+    }
+
+    /// Whether only a reset of `route`'s endpoint brings its repair queue
+    /// back (karyos#1667).
+    pub(crate) fn queue_lost(&self, route: usize) -> bool {
+        self.lost.get(route) == Some(&true)
     }
 
     /// What `route` counted; `None` past [`MAX_ROUTES`].
@@ -478,6 +494,9 @@ impl RepairPath {
     pub fn reopened_route(&mut self, route: usize, queue: Option<TxQueueId>) {
         if let Some(slot) = self.queues.get_mut(route) {
             *slot = queue;
+        }
+        if let Some(lost) = self.lost.get_mut(route) {
+            *lost = false;
         }
         if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
             scratch.staged = None;
@@ -671,6 +690,7 @@ impl RepairPath {
             routes,
             seal,
             queues: self.queues,
+            lost: &mut self.lost,
             route_counts: &mut self.route_counts,
             scratch: &self.scratch,
             report: &mut self.report,
@@ -870,6 +890,8 @@ struct SubmitView<'a, 'b, 'g, X: TxHalf> {
     /// An authenticated publication's sealer.
     seal: Option<&'a mut (dyn DatagramSeal + 'static)>,
     queues: [Option<TxQueueId>; MAX_ROUTES],
+    /// See [`RepairPath::queue_lost`].
+    lost: &'a mut [bool; MAX_ROUTES],
     route_counts: &'a mut [RouteRepairCounts; MAX_ROUTES],
     scratch: &'a RefCell<Scratch>,
     report: &'a mut TxReport,
@@ -1047,6 +1069,21 @@ fn submit_on<X: TxHalf>(
     }
 }
 
+/// Whether only a reset brings `queue` back, after a submission on it with
+/// `outcome`. An item of unknown exposure faults its queue for good. Otherwise
+/// the backend says so: a queue can fault after its flush, and one whose slot
+/// is held until the reset only looks full. A queue that is full, stale or of
+/// an endpoint that is not active is not lost.
+fn is_lost<X: TxHalf>(tx: &mut X, queue: TxQueueId, outcome: Submit) -> bool {
+    match outcome {
+        Submit::Submitted => false,
+        Submit::Uncertain => true,
+        Submit::NotSubmitted | Submit::NoRoom | Submit::Broken => {
+            tx.retry_queue(queue) == Err(QueueError::NeedsReset)
+        }
+    }
+}
+
 /// The absorption key of `nak`: its receiver and exact interval.
 fn copy_key(nak: &Nak) -> CopyKey {
     CopyKey {
@@ -1143,6 +1180,13 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
                 first.as_mut(),
                 (self.report, self.counts, &mut refused),
             );
+            if let Some(lost) = self.lost.get_mut(index)
+                && !*lost
+                && is_lost(tx, queue, outcome)
+            {
+                *lost = true;
+                self.counts.bump(|c| &mut c.queues_lost);
+            }
             if let Some(counts) = self.route_counts.get_mut(index) {
                 match outcome {
                     Submit::Submitted => counts.bump(|c| &mut c.submitted),

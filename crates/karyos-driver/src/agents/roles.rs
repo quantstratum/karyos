@@ -699,6 +699,9 @@ pub struct SenderCounters {
     /// Datagrams of any kind, data too, that a backend took and later
     /// reported as not sent. Sockets report none.
     pub sends_failed_late: u64,
+    /// Repair queues that only a reset of their endpoint brings back, which
+    /// the sender asks for (karyos#1667).
+    pub repair_queues_lost: u64,
     /// Controls for an endpoint whose TX half the sender does not hold.
     pub no_endpoint: u64,
     /// Answers the session table refused (see its counters).
@@ -734,9 +737,9 @@ pub struct SenderCounters {
     /// SMs from a further source of a bound receiver refused: its binding
     /// has `MAX_ADOPTIONS` adoptions already. They leave no state.
     pub bindings_adoption_refused: u64,
-    /// Publications whose endpoint needs a reset before they can send again
-    /// (a gauge, recomputed each cycle); each asks the endpoint table for
-    /// it (`AgentEvent::ResetRequested`).
+    /// Publications whose endpoint needs a reset before they can send or
+    /// repair again (a gauge, recomputed each cycle); each asks the endpoint
+    /// table for it (`AgentEvent::ResetRequested`).
     pub needs_reset: u64,
     /// Unconfirmed bindings evicted to make room for a new answer.
     pub bindings_evicted: u64,
@@ -12246,6 +12249,7 @@ impl<T: StreamTerms> SenderRole<T> {
             if !outbound.repairs() || !established(&self.sessions, outbound) {
                 continue;
             }
+            let lost_before = outbound.repair_queues_lost();
             let routed = outbound.is_routed();
             let served = if routed {
                 // Every live route carries every repair (RP-11).
@@ -12273,6 +12277,11 @@ impl<T: StreamTerms> SenderRole<T> {
                 return Err(AgentError::CountOverflow(AgentKind::Sender));
             };
             submitted = total;
+            let lost = outbound.repair_queues_lost().checked_sub(lost_before);
+            match lost.and_then(|lost| self.counters.repair_queues_lost.checked_add(lost)) {
+                Some(total) => self.counters.repair_queues_lost = total,
+                None => self.counters.overflowed = true,
+            }
             if served > 0 {
                 for endpoint in outbound.route_endpoints() {
                     self.short_room.other(endpoint);
