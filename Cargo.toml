@@ -5,6 +5,7 @@ resolver = "3"
 members = [
     "crates/karyos-sys",
     "crates/karyos-io",
+    "crates/karyos-io-conformance",
     "crates/karyos-protocol",
     "crates/karyos-codec",
     "crates/karyos-codec-derive",
@@ -34,6 +35,7 @@ exclude = ["bpf/karyos-xdp"]
 default-members = [
     "crates/karyos-sys",
     "crates/karyos-io",
+    "crates/karyos-io-conformance",
     "crates/karyos-protocol",
     "crates/karyos-codec",
     "crates/karyos-codec-derive",

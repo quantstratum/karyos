@@ -201,13 +201,14 @@ pub struct NetworkStreamDefaults {
     /// `AgentConfig::path_heartbeat_interval`: a lane not drained to its
     /// seal by then (a seal never positioned, a faulted reader, a closed
     /// flow-control window, a blocked socket or a detached route) sends no
-    /// EOS, the removal is counted (`removals_undrained`, or
-    /// `removals_guard_closed` for a lane its guard closed) and the session
-    /// is reported drained anyway. The removal ends at the later of `start +
-    /// linger` and the latest first EOS plus `linger`, so at worst at
-    /// `start + max(linger, interval) + linger`. A linger of 0 still lets a
-    /// tail drain within one interval: it sends one EOS on each lane
-    /// drained by then, then frees; a lost EOS then falls back to the
+    /// EOS, the removal is counted (`removals_undrained`,
+    /// `removals_eos_unsent` for a drained lane whose EOS did not leave to a
+    /// destination or path, or `removals_guard_closed` for a lane its guard
+    /// closed) and the session is reported drained anyway. The removal ends
+    /// at the later of `start + linger` and the latest first EOS plus
+    /// `linger`, so at worst at `start + max(linger, interval) + linger`. A
+    /// linger of 0 still lets a tail drain within one interval: it sends one
+    /// EOS on each lane drained by then, then frees; a lost EOS then falls back to the
     /// receivers' liveness timeout. While a removal lingers, its stream key
     /// stays in use: re-adding it is refused with `DuplicateStream` until
     /// the removal ends, at worst `max(linger, interval) + linger` after it
@@ -4055,32 +4056,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 return Err(DriverError::NetworkAgent { agent });
             }
         };
-        // Unsubscriptions the full ring refused earlier.
-        // (None in steady state: nothing is taken or freed then.)
-        // Retried in place, keeping the preallocated buffer.
-        let mut index = 0;
-        while let Some(&subscription) = self.pending_unsubscribe.get(index) {
-            if self.remove_subscription(subscription).is_ok() {
-                self.pending_unsubscribe.swap_remove(index);
-            } else {
-                // Below the buffer's length, which fits in usize.
-                let Some(next) = index.checked_add(1) else {
-                    break;
-                };
-                index = next;
-            }
-        }
-        // Removals the full ring refused earlier.
-        let mut stale = Stale {
-            queue: &mut self.stale_aliases,
-            overflows: &mut self.stale_overflows,
-        };
-        post_removals(
-            &self.links,
-            &mut self.publications,
-            &mut stale,
-            self.publication_linger,
-        );
+        // The endpoint table before the removals below: the calls that it owes
+        // the agents take the room that they have just made. With agents on
+        // their own threads the commands of clients can still come before.
         // Answers about endpoints go to the table, which also serves the
         // sender's reset requests at the network clock (W-f); publication
         // answers update the publications.
@@ -4231,6 +4209,32 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let (endpoints, links) = (&mut self.endpoints, &self.links);
         self.send_endpoints
             .retain(|entry| entry.users > 0 || endpoints.retire(links, entry.endpoint).is_err());
+        // Unsubscriptions the full ring refused earlier.
+        // (None in steady state: nothing is taken or freed then.)
+        // Retried in place, keeping the preallocated buffer.
+        let mut index = 0;
+        while let Some(&subscription) = self.pending_unsubscribe.get(index) {
+            if self.remove_subscription(subscription).is_ok() {
+                self.pending_unsubscribe.swap_remove(index);
+            } else {
+                // Below the buffer's length, which fits in usize.
+                let Some(next) = index.checked_add(1) else {
+                    break;
+                };
+                index = next;
+            }
+        }
+        // Removals the full ring refused earlier.
+        let mut stale = Stale {
+            queue: &mut self.stale_aliases,
+            overflows: &mut self.stale_overflows,
+        };
+        post_removals(
+            &self.links,
+            &mut self.publications,
+            &mut stale,
+            self.publication_linger,
+        );
         // Unexposed images' terms are prepared here; exposed ones are
         // streams the conductor drives.
         for image in &mut self.net_images {

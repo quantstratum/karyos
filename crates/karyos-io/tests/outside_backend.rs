@@ -26,21 +26,23 @@ use karyos_io::backend::driver::{
     TxHalf,
 };
 use karyos_io::backend::{
-    Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
-    ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler,
-    CompletionOutcome, EtfQueue, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision,
-    InstanceId, OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason,
-    RouteError, RouteId, RxBackend, RxDatagram, RxDrop, RxHandler, RxOutcome, RxStop, SenderGate,
-    SenderToken, Spent, SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxFrame,
-    TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    Authority, BackendEpoch, BackendFailure, BorrowRejected, Budget, CancelOutcome,
+    CapabilityState, ClaimError, ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected,
+    CompletionHandler, CompletionOutcome, EtfQueue, Exposure, FlushOutcome, FlushRequest,
+    FlushStop, GateDecision, InstanceId, OpenError, PathId, PendingCause, QueueError, Reason,
+    Release, ReturnReason, RouteError, RouteId, RxBackend, RxDatagram, RxDrop, RxHandler,
+    RxOutcome, RxStop, SenderGate, SenderToken, Spent, SubmissionId, TX_REPORT_CAPACITY, TxBackend,
+    TxEntry, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::lanes::routes::{RoutedLaneSender, RoutedStaged, Routes};
 use karyos_io::lanes::{LaneGate, LaneSender, Left, SenderReport, Staged};
 use karyos_io::sockets::SocketsBackend;
 use karyos_io::sockets::backend::Sockets;
 use karyos_io::sockets::endpoint::{EtfDrainError, SocketsConfig};
-use karyos_io::sockets::ops::Errno;
+use karyos_io::sockets::errqueue::ErrEntry;
+use karyos_io::sockets::ops::{Errno, RecvResult, SharedRecv};
 use karyos_protocol::lanes::drr;
+use karyos_sys::log_buffer::ReadLease;
 
 const MAX_DATAGRAM: u16 = 256;
 const LOCAL: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 4001);
@@ -1089,4 +1091,165 @@ fn during_a_wait_for_the_link_every_other_call_goes_on() {
     assert_eq!(flush(&mut tx, queue, 1, &mut report), FlushStop::Exposed);
     assert_eq!(poll(&mut rx, &mut seen).delivered, 1);
     assert_eq!(TxHalf::capabilities(&tx).epoch, epoch);
+}
+
+/// A half around another one that writes every method of its traits, those with a
+/// default too: each type in a signature has a public name.
+struct Through<H>(H);
+
+impl<H: TxHalf> TxBackend for Through<H> {
+    type Frame<'a>
+        = H::Frame<'a>
+    where
+        Self: 'a;
+
+    fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<H::Frame<'_>, ClaimError> {
+        self.0.claim_tx(queue, len)
+    }
+
+    fn flush<G: SenderGate>(
+        &mut self,
+        request: FlushRequest,
+        gate: &mut G,
+        report: &mut TxReport,
+    ) -> FlushOutcome {
+        self.0.flush(request, gate, report)
+    }
+
+    fn poll_completions<C: CompletionHandler>(
+        &mut self,
+        budget: Budget,
+        handler: &mut C,
+    ) -> CompletionOutcome {
+        self.0.poll_completions(budget, handler)
+    }
+
+    fn cancel_pending(
+        &mut self,
+        queue: TxQueueId,
+        report: &mut TxReport,
+    ) -> Result<CancelOutcome, QueueError> {
+        self.0.cancel_pending(queue, report)
+    }
+
+    fn submit_borrowed(
+        &mut self,
+        queue: TxQueueId,
+        lease: ReadLease,
+        token: SenderToken,
+        options: TxOptions,
+    ) -> Result<TxTicket, BorrowRejected> {
+        self.0.submit_borrowed(queue, lease, token, options)
+    }
+}
+
+impl<H: TxHalf> TxHalf for Through<H> {
+    fn capabilities(&self) -> &CapabilitySnapshot {
+        self.0.capabilities()
+    }
+
+    fn failure(&self) -> Option<BackendFailure> {
+        self.0.failure()
+    }
+
+    fn add_route(&mut self, destination: SocketAddr) -> Result<RouteId, RouteError> {
+        self.0.add_route(destination)
+    }
+
+    fn remove_route(&mut self, route: RouteId) -> Result<(), RouteError> {
+        self.0.remove_route(route)
+    }
+
+    fn open_queue(&mut self, config: TxQueueConfig) -> Result<TxQueueId, QueueError> {
+        self.0.open_queue(config)
+    }
+
+    fn close_queue(
+        &mut self,
+        queue: TxQueueId,
+        report: &mut TxReport,
+    ) -> Result<CancelOutcome, QueueError> {
+        self.0.close_queue(queue, report)
+    }
+
+    fn retry_queue(&mut self, queue: TxQueueId) -> Result<(), QueueError> {
+        self.0.retry_queue(queue)
+    }
+
+    /// An answer of its own: a queue without a report.
+    fn drain_etf(
+        &mut self,
+        _queue: TxQueueId,
+        _out: &mut [ErrEntry],
+    ) -> Result<usize, EtfDrainError> {
+        Ok(0)
+    }
+
+    fn tai_now_ns(&mut self) -> Option<u64> {
+        Some(7)
+    }
+}
+
+impl<H: RxHalf> RxBackend for Through<H> {
+    fn poll_rx<R: RxHandler>(&mut self, budget: Budget, handler: &mut R) -> RxOutcome {
+        self.0.poll_rx(budget, handler)
+    }
+}
+
+impl<H: RxHalf> RxHalf for Through<H> {
+    fn capabilities(&self) -> &CapabilitySnapshot {
+        self.0.capabilities()
+    }
+
+    fn failure(&self) -> Option<BackendFailure> {
+        self.0.failure()
+    }
+
+    fn max_datagram(&self) -> u16 {
+        self.0.max_datagram()
+    }
+
+    fn share_recv(&self) -> Result<Box<dyn SharedRecv>, Errno> {
+        Ok(Box::new(Broken))
+    }
+
+    fn shared_recv_failed(&mut self, errno: Errno) {
+        self.0.shared_recv_failed(errno);
+    }
+}
+
+/// A receive handle whose every receive fails.
+struct Broken;
+
+impl SharedRecv for Broken {
+    fn recv_batch(
+        &mut self,
+        _slab: &mut [u8],
+        _stride: usize,
+        results: &mut [RecvResult],
+    ) -> usize {
+        let Some(first) = results.first_mut() else {
+            return 0;
+        };
+        *first = RecvResult::Error(Errno::NOSYS);
+        1
+    }
+}
+
+#[test]
+fn an_outside_half_can_write_every_method() {
+    let (tx, rx) = halves();
+    let (mut tx, rx) = (Through(tx), Through(rx));
+    let queue = open_queue(&mut tx, LOCAL);
+    let _ = send(&mut tx, queue, 1, b"through");
+    let mut report = TxReport::new();
+    assert_eq!(flush(&mut tx, queue, 1, &mut report), FlushStop::Exposed);
+    assert_eq!(tx.drain_etf(queue, &mut []), Ok(0));
+    assert_eq!(tx.tai_now_ns(), Some(7));
+    let mut results = [RecvResult::Error(Errno::ADDRINUSE)];
+    let received = rx
+        .share_recv()
+        .unwrap()
+        .recv_batch(&mut [], 1, &mut results);
+    assert_eq!((received, results[0]), (1, RecvResult::Error(Errno::NOSYS)));
 }

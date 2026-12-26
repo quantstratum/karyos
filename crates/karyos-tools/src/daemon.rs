@@ -130,8 +130,8 @@ pub const EXIT_TERMINAL: u8 = 4;
 pub enum StartError {
     /// IPC mode, and so the daemon, exists only on Linux.
     Unsupported,
-    /// The options name another I/O backend than the one that
-    /// [`Daemon::start`] runs.
+    /// Unstable until R-CORE-26. The options name another I/O backend than the
+    /// one that [`Daemon::start`] runs.
     Backend {
         /// The backend that the options name (`[io] backend`,
         /// `--io-backend`).

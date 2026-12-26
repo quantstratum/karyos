@@ -561,6 +561,9 @@ pub struct Outbound<T: StreamTerms = HeapTerms> {
     /// On one path, when it last submitted DATA or a PATH_HB: its PATH_HB
     /// is due `path_heartbeat_interval` later (RP-3, karyos#859).
     path_sent: Option<u64>,
+    /// The endpoints on which its first sends submitted DATA, or its removal
+    /// an EOS, since the last [`Outbound::take_first_sends`] (karyos#1619).
+    first_sends: FirstSends,
     /// Its removal linger, once removing (driver-network-agents.md §7).
     removal: Option<Box<removal::Removal>>,
     /// A timed publication's schedule ([`Outbound::set_timed`]).
@@ -863,6 +866,7 @@ impl<T: StreamTerms> Outbound<T> {
             limit_state: None,
             limit_unreported: None,
             path_sent: None,
+            first_sends: [None; MAX_ROUTES],
             removal: None,
             timed: None,
             etf: None,
@@ -1473,9 +1477,10 @@ impl<T: StreamTerms> Outbound<T> {
             .unwrap_or(0)
     }
 
-    /// Serves its repairs on `tx` within `budget`, which it spends, at
-    /// `now`; returns the heads submitted. Step 8 ERRs wait for
-    /// [`Outbound::drain_repair_replies`].
+    /// Serves its repairs on `tx` within `budget`, which it spends, at `now`;
+    /// returns the heads submitted. Step 8 ERRs wait for
+    /// [`Outbound::drain_repair_replies`]. `X`, the TX half, is unstable until
+    /// R-CORE-26.
     pub fn serve_repair<X: TxHalf>(
         &mut self,
         tx: &mut X,
@@ -2174,11 +2179,11 @@ impl<T: StreamTerms> Outbound<T> {
         self.timed.as_deref().map(|timed| timed.state.counts())
     }
 
-    /// One cycle: stage what each lane has committed, serve the lanes
-    /// within `budget`, and move each reader's registered position.
-    /// `consumption` gives, per lane, the least position every bound
-    /// receiver consumed: a reliable lane's restart position follows it
-    /// (it bounds nothing). Returns the work done.
+    /// One cycle: stage what each lane has committed, serve the lanes within
+    /// `budget`, and move each reader's registered position. `consumption`
+    /// gives, per lane, the least position every bound receiver consumed: a
+    /// reliable lane's restart position follows it (it bounds nothing). Returns
+    /// the work done. `X`, the TX half, is unstable until R-CORE-26.
     ///
     /// # Errors
     ///
@@ -2295,11 +2300,21 @@ impl<T: StreamTerms> Outbound<T> {
                 // does its path's PATH_HB.
                 *idle = Some(now);
                 self.path_sent = Some(now);
+                if let Some(slot) = self.first_sends.first_mut() {
+                    *slot = Some(self.endpoint);
+                }
             }
         }
         self.advance_registered(consumption);
         self.release_acknowledged();
         Ok(work)
+    }
+
+    /// The endpoints on which its first sends submitted DATA, or its removal
+    /// an EOS, since the last call: whose turn the sender ends there
+    /// (karyos#1619).
+    pub(crate) fn take_first_sends(&mut self) -> FirstSends {
+        std::mem::replace(&mut self.first_sends, [None; MAX_ROUTES])
     }
 
     /// A timed message of `lane` whose last fragment never reached the
@@ -3361,6 +3376,10 @@ const _: () = assert!(
 /// The endpoints that refused a route or a queue for their limit, each
 /// with the epoch it refused in.
 pub(crate) type Limited = [Option<(EndpointId, BackendEpoch)>; MAX_ROUTES];
+
+/// The endpoints on which a publication submitted DATA or an EOS
+/// ([`Outbound::take_first_sends`]), one per route.
+pub(crate) type FirstSends = [Option<EndpointId>; MAX_ROUTES];
 
 /// The endpoint limit a queue refusal names (karyos#859).
 pub(super) const fn endpoint_limit(
