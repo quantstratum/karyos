@@ -19,6 +19,8 @@ use karyos_io::backend::{
     RouteError, RouteId, SenderGate, SenderToken, TxBackend, TxOptions, TxQueueConfig, TxQueueId,
     TxReport, TxTicket,
 };
+use karyos_io::sockets::endpoint::EtfDrainError;
+use karyos_io::sockets::errqueue::ErrEntry;
 use karyos_sys::log_buffer::ReadLease;
 
 /// What the driver asked, counted.
@@ -246,8 +248,7 @@ impl<S: Seat<Half: TxHalf>> Seat for WatchedTxSeat<S> {
 }
 
 /// An open TX half. Every method goes to the half under test, also those with a
-/// default, but for `drain_etf`: no other crate can name its error, and the
-/// suite opens no timed queue.
+/// default.
 #[derive(Debug)]
 pub(crate) struct WatchedTx<H> {
     half: H,
@@ -341,6 +342,18 @@ impl<H: TxHalf> TxHalf for WatchedTx<H> {
 
     fn retry_queue(&mut self, queue: TxQueueId) -> Result<(), QueueError> {
         self.half.retry_queue(queue)
+    }
+
+    fn drain_etf(
+        &mut self,
+        queue: TxQueueId,
+        out: &mut [ErrEntry],
+    ) -> Result<usize, EtfDrainError> {
+        self.half.drain_etf(queue, out)
+    }
+
+    fn tai_now_ns(&mut self) -> Option<u64> {
+        self.half.tai_now_ns()
     }
 }
 
