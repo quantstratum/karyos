@@ -753,6 +753,32 @@ fn a_returned_head_is_dropped_and_the_next_one_served() {
     assert_eq!(gate.last_left, Some((0, fake::ticket(2), Left::Submitted)));
 }
 
+/// A flush that returns a head because its caller or its endpoint took it back
+/// reports it so to the gate, and not as lost on the way (karyos#1634).
+#[test]
+fn a_head_that_was_taken_back_is_returned_and_not_dropped() {
+    use crate::backend::ReturnReason;
+
+    for reason in [
+        ReturnReason::Cancelled,
+        ReturnReason::QueueClosed,
+        ReturnReason::Reset,
+    ] {
+        let returned = TxItemOutcome::Returned { reason };
+        let submitted = TxItemOutcome::Submitted {
+            release: crate::backend::Release::AtSubmission,
+        };
+        let (mut sender, mut backend) = faked(vec![
+            (Some((returned, fake::ticket(0))), FlushStop::Exposed),
+            (Some((submitted, fake::ticket(2))), FlushStop::Exposed),
+        ]);
+        let mut gate = Gate::default();
+        let report = serve_faked_with(&mut sender, &mut backend, &mut gate);
+        assert_eq!(report.drr.lanes[0].served_bytes, 64, "{reason:?}");
+        assert_eq!(gate.left, [1, 1, 0, 0], "{reason:?}");
+    }
+}
+
 /// R-CORE-44: a backend that resolves neighbours itself returns a frame
 /// whose next hop is unresolved, or whose neighbour table is full, with
 /// that reason: the entry comes back intact (its ticket, token and
