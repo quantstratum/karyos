@@ -1803,7 +1803,9 @@ impl GuardGate {
 
     /// The TX half of `route` is gone, and the sender forgets its copies of
     /// `lane` ([`RoutedLaneSender::forget`]). One that was exposed and has no
-    /// result may have been sent: its charge stays, and a repair of it is free.
+    /// result may have been sent, so its charge stays. It may as well not have
+    /// been, as when the socket was full, so a repair of it is a first exposure:
+    /// the gate checks it, and charges it again.
     /// None of them is in flight any more, nor one of unknown exposure: without
     /// the half nothing exposes them again, as after a reopen.
     pub(crate) fn route_away(&mut self, lane: usize, route: usize) {
@@ -1814,8 +1816,7 @@ impl GuardGate {
             if !entry.exposed {
                 continue;
             }
-            let GateHead { start, end, .. } = entry.head;
-            state.frontier.unsent.take(start, end);
+            let end = entry.head.end;
             if let Some(charge) = state
                 .charges
                 .iter_mut()

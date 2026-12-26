@@ -3523,11 +3523,12 @@ fn unknown_rig() -> (
     (outbound, log, halves, away, (seen_a, rx_b), word)
 }
 
-/// karyos#1663 with karyos#1635: what an away path held pays the rate once.
-/// Never exposed, its repair pays. Exposed without a result or of unknown
-/// exposure, it may have left: its charge stays and the repair is free.
+/// karyos#1663 with karyos#1635: what an away path held pays the rate. Never
+/// exposed, its repair pays. Of unknown exposure, its charge stays and the
+/// repair is free. Exposed without a result, its charge stays, and the repair
+/// is checked and charged as a first exposure.
 #[test]
-fn what_an_away_path_held_pays_the_rate_once() {
+fn what_an_away_path_held_pays_the_rate() {
     for (exposed, unknown) in [(false, false), (true, false), (false, true)] {
         let (mut outbound, _log, mut halves, away, (seen_a, _rx), _word) = if unknown {
             unknown_rig()
@@ -3546,9 +3547,50 @@ fn what_an_away_path_held_pays_the_rate_once() {
         );
         assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
         assert_eq!(repair_second(&mut outbound, &mut halves, 4), 1);
-        assert_eq!(paid(&outbound), 2, "exposed {exposed}, unknown {unknown}");
+        let all = 2 + u64::from(exposed);
+        assert_eq!(paid(&outbound), all, "exposed {exposed}, unknown {unknown}");
         assert_eq!(seen_a.lock().unwrap().last().unwrap()[40], 1);
         halves.push(away);
+    }
+}
+
+/// karyos#1663: a copy that the socket refused was exposed and never left. Its
+/// path goes away and the lease expires after the round of repairs began: a
+/// repair of it would be its first exposure, so it is checked at that moment and
+/// does not go, as for one that was never exposed.
+#[test]
+fn a_repair_of_what_an_away_path_held_needs_the_lease() {
+    use karyos_sys::guard_lease::{LeaseCell, LeaseState};
+
+    for exposed in [false, true] {
+        for (cutoff, repairs) in [(1_000, 1), (10, 0)] {
+            let (mut outbound, _log, mut halves, away, (seen_a, _rx), _word) =
+                away_rig(exposed, None);
+            let _ = outbound.serve_routes(&mut halves, BUDGET, None, 3).unwrap();
+            assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
+            let lease = Arc::new(LeaseCell::new());
+            lease.write(&karyos_sys::sync::AtomicU64::new(0), |_, state| {
+                let (cutoff, latched) = (Some(cutoff), false);
+                (
+                    LeaseState {
+                        cutoff,
+                        latched,
+                        ..state
+                    },
+                    (),
+                )
+            });
+            let gate = outbound.guard_gate_mut().unwrap();
+            gate.set_lease(Some(lease), 50);
+            gate.set_lease_clock(|| 100);
+            let before = seen_a.lock().unwrap().len();
+            let case = format!("exposed {exposed}, cutoff {cutoff}");
+            let served = repair_second(&mut outbound, &mut halves, 9);
+            assert_eq!(served, repairs, "{case}");
+            let sent = seen_a.lock().unwrap().len() - before;
+            assert_eq!(sent, usize::try_from(repairs).unwrap(), "{case}");
+            halves.push(away);
+        }
     }
 }
 
@@ -3718,8 +3760,8 @@ fn a_removal_with_every_path_away_is_not_a_clean_end() {
 }
 
 /// karyos#1663: the last token paid for a copy that was exposed without a
-/// result on a path whose endpoint failed for good. It is spent once: the
-/// repair is free, and the bucket fills again with time.
+/// result on a path whose endpoint failed for good. It is spent and not held:
+/// the bucket fills again with time, for the repair and for first sends.
 #[test]
 fn an_exposed_copy_of_an_away_path_takes_no_capacity_for_good() {
     let (mut outbound, mut log, mut halves, [observer_a, _], [seen_a, _], _rx) = abandon_rig();
@@ -3735,13 +3777,18 @@ fn an_exposed_copy_of_an_away_path_takes_no_capacity_for_good() {
     let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
     assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
     let _ = outbound.nak_on(&first_nak(), MEMBER, (0, true), 3);
-    let mut budget = crate::repair::scheduler::RepairBudget::default();
-    let repaired = outbound.serve_repair_routes(&mut halves, &mut budget, 3);
-    assert_eq!((repaired, tokens(&outbound)), (1, Some(0)), "with no token");
-    // Each second pays for one first send.
+    for (now, repairs) in [(3, 0), (SECOND + 3, 1)] {
+        let mut budget = crate::repair::scheduler::RepairBudget::default();
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+        let repaired = outbound.serve_repair_routes(&mut halves, &mut budget, now);
+        assert_eq!((repaired, tokens(&outbound)), (repairs, Some(0)));
+    }
+    // Each later second pays for one first send.
     commit(&mut log, 1, 3);
     for second in 1..4 {
-        let now = second * SECOND + 4;
+        let now = (second + 1) * SECOND + 4;
         let _ = outbound
             .serve_routes(&mut halves, BUDGET, None, now)
             .unwrap();
