@@ -1042,12 +1042,16 @@ fn check_private_dir(path: &std::path::Path) -> Result<(), SysError> {
     Ok(())
 }
 
-/// Whether `metadata` is a socket of this uid with mode `0600`.
+/// Whether `metadata` is a socket of this uid, with any mode.
 fn owned_socket(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    metadata.file_type().is_socket()
-        && metadata.uid() == own_uid()
-        && metadata.mode() & 0o777 == 0o600
+    metadata.file_type().is_socket() && metadata.uid() == own_uid()
+}
+
+/// Whether `metadata` is a socket of this uid with mode `0600`.
+fn private_socket(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    owned_socket(metadata) && metadata.mode() & 0o777 == 0o600
 }
 
 fn io_error(operation: &'static str) -> impl Fn(std::io::Error) -> SysError {
@@ -1082,17 +1086,37 @@ fn seqpacket(flags: SocketFlags) -> Result<OwnedFd, SysError> {
 /// the directory is created with mode `0700` if absent and must otherwise
 /// be a private directory of this uid; the socket, `0600`, non-blocking
 /// and close-on-exec, listens with `backlog`. A socket file of a live
-/// driver is never replaced; one that refuses connections is stale and
-/// removed first.
+/// driver is never replaced; a socket of this uid that refuses connections
+/// is stale, whatever its mode, and removed first.
+///
+/// A client that looks meanwhile finds no socket, one that refuses it, or
+/// the driver; the socket has its mode from the moment it is at its path
+/// (karyos#1626). Starts in the same directory take turns by a `flock` of
+/// the directory, held only during this call, so one of them gets the
+/// socket and the others find a live driver. The kernel ends the lock of a
+/// driver that dies, and what such a driver leaves is a stale socket at
+/// most. Nothing else may keep a `flock` of this directory, for example a
+/// wrapper that runs the driver under `flock <dir>`: no start gets past it.
 ///
 /// # Errors
 ///
-/// Returns [`SysError::Protocol`] for a directory that is not private or a
-/// socket of a live driver, [`SysError::SocketPath`] when the socket's
-/// path in `dir` is longer than a socket address holds
-/// ([`SOCKET_PATH_MAX`]), and [`SysError::Os`] when a call fails.
+/// Returns [`SysError::Protocol`] for a directory that is not private, a
+/// socket of a live driver, or a directory that something else keeps locked
+/// for longer than [`crate::spawn_window::LOCK_SPAWN_WINDOW`],
+/// [`SysError::SocketPath`] when the socket's path in `dir` is longer than a
+/// socket address holds ([`SOCKET_PATH_MAX`]), and [`SysError::Os`] when a
+/// call fails.
 pub fn listen(dir: &std::path::Path, backlog: i32) -> Result<OwnedFd, SysError> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    listen_with(dir, backlog, || {})
+}
+
+/// [`listen`], which calls `bound` between the bind and the listen.
+fn listen_with(
+    dir: &std::path::Path,
+    backlog: i32,
+    bound: impl FnOnce(),
+) -> Result<OwnedFd, SysError> {
+    use std::os::unix::fs::DirBuilderExt;
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1101,38 +1125,115 @@ pub fn listen(dir: &std::path::Path, backlog: i32) -> Result<OwnedFd, SysError> 
     check_private_dir(dir)?;
     let path = dir.join(SOCKET_NAME);
     let address = unix_address(&path)?;
-    match std::fs::symlink_metadata(&path) {
+    let lock = lock_dir(dir).map_err(|error| {
+        // If a driver lives, that is what the caller must know.
+        let lives = std::fs::symlink_metadata(&path).is_ok_and(|found| owned_socket(&found))
+            && has_listener(&address) == Ok(true);
+        if lives { LIVE_DRIVER } else { error }
+    })?;
+    let listener = remove_stale(&path, &address)
+        .and_then(|()| bind_private(&path, &address))
+        .and_then(|listener| {
+            bound();
+            rustix::net::listen(&listener, backlog).map_err(os("listen"))?;
+            Ok(listener)
+        });
+    // Not left to the close: a child that another thread has just spawned
+    // shares the descriptor until its exec, and would keep the lock.
+    let _ = rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock);
+    listener
+}
+
+/// Takes the `flock` of `dir` that one start at a time holds.
+fn lock_dir(dir: &std::path::Path) -> Result<OwnedFd, SysError> {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let lock = rustix::fs::open(dir, flags, Mode::empty()).map_err(os("open(dir)"))?;
+    crate::spawn_window::retry_held(
+        || rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive),
+        |errno| {
+            matches!(
+                *errno,
+                rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR
+            )
+        },
+    )
+    .map_err(|errno| match errno {
+        rustix::io::Errno::WOULDBLOCK => SysError::Protocol {
+            reason: "something else keeps the socket directory locked",
+        },
+        errno => os("flock(dir)")(errno),
+    })?;
+    Ok(lock)
+}
+
+/// Why a start ends that finds a driver at work.
+const LIVE_DRIVER: SysError = SysError::Protocol {
+    reason: "a live driver holds the socket",
+};
+
+/// Whether somebody listens on the socket at `address`.
+fn has_listener(address: &rustix::net::SocketAddrUnix) -> Result<bool, SysError> {
+    // Non-blocking: a live driver with a full backlog answers `EAGAIN` at
+    // once instead of blocking the start.
+    let probe = seqpacket(SocketFlags::CLOEXEC | SocketFlags::NONBLOCK)?;
+    match rustix::net::connect(&probe, address) {
+        Ok(()) | Err(rustix::io::Errno::AGAIN) => Ok(true),
+        Err(rustix::io::Errno::CONNREFUSED) => Ok(false),
+        Err(errno) => Err(os("connect(probe)")(errno)),
+    }
+}
+
+/// Removes the socket at `path` if nobody listens on it any more. The
+/// caller holds the lock of the directory: without it the socket could be
+/// one that another start has bound and does not listen on yet.
+fn remove_stale(
+    path: &std::path::Path,
+    address: &rustix::net::SocketAddrUnix,
+) -> Result<(), SysError> {
+    match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(io_error("stat(socket)")(error)),
         Ok(metadata) => {
-            // Only a socket of this uid with the driver's mode is ever
-            // replaced; anything else at the path is left alone.
+            // Only a socket of this uid is ever replaced; anything else at
+            // the path is left alone. The mode does not count: a driver
+            // from before karyos#1626 could die before it had set it.
             if !owned_socket(&metadata) {
                 return Err(SysError::Protocol {
                     reason: "the socket path holds something other than a driver socket",
                 });
             }
-            // A non-blocking probe: a live driver with a full backlog
-            // answers `EAGAIN` at once instead of blocking the start.
-            let probe = seqpacket(SocketFlags::CLOEXEC | SocketFlags::NONBLOCK)?;
-            match rustix::net::connect(&probe, &address) {
-                Ok(()) | Err(rustix::io::Errno::AGAIN) => {
-                    return Err(SysError::Protocol {
-                        reason: "a live driver holds the socket",
-                    });
-                }
-                Err(rustix::io::Errno::CONNREFUSED) => {
-                    std::fs::remove_file(&path).map_err(io_error("unlink(socket)"))?;
-                }
-                Err(errno) => return Err(os("connect(probe)")(errno)),
+            if has_listener(address)? {
+                return Err(LIVE_DRIVER);
             }
+            std::fs::remove_file(path).map_err(io_error("unlink(socket)"))?;
         }
     }
+    Ok(())
+}
+
+/// A socket bound at `path` with mode `0600`, which does not listen yet.
+///
+/// Linux gives the file that `bind` makes the mode of the socket less the
+/// umask (`unix_bind_bsd` in `net/unix/af_unix.c`), so the mode is set on
+/// the socket first and the file never has another one. That is what the
+/// kernel does, and we found no documentation that promises it. On a kernel
+/// that does otherwise, the `chmod` after the bind still gives the mode, only
+/// a moment later.
+fn bind_private(
+    path: &std::path::Path,
+    address: &rustix::net::SocketAddrUnix,
+) -> Result<OwnedFd, SysError> {
+    use std::os::unix::fs::PermissionsExt;
     let listener = seqpacket(SocketFlags::CLOEXEC | SocketFlags::NONBLOCK)?;
-    rustix::net::bind(&listener, &address).map_err(os("bind"))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+    let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+    // An error here is no reason to end the start, as the `chmod` follows.
+    let _ = rustix::fs::fchmod(&listener, mode);
+    rustix::net::bind(&listener, address).map_err(os("bind"))?;
+    // On Linux it changes something only under a umask that takes the owner's
+    // own bits.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(io_error("chmod(socket)"))?;
-    rustix::net::listen(&listener, backlog).map_err(os("listen"))?;
     Ok(listener)
 }
 
@@ -1228,7 +1329,7 @@ pub fn connect(dir: &std::path::Path, timeout: core::time::Duration) -> Result<O
     // no address holds, and "no such socket" would hide why (karyos#1421).
     let address = unix_address(&path)?;
     let metadata = std::fs::symlink_metadata(&path).map_err(io_error("stat(socket)"))?;
-    if !owned_socket(&metadata) {
+    if !private_socket(&metadata) {
         return Err(SysError::Protocol {
             reason: "the admission socket is not a socket of this uid with mode 0600",
         });
@@ -1922,6 +2023,205 @@ mod tests {
         };
         drop(connect(&dir, core::time::Duration::from_secs(1)).unwrap());
         assert!(accept(again.as_fd()).unwrap().is_some());
+    }
+
+    /// `listen`, tried again while a child that another test spawns holds a
+    /// copy of a listener that this test has closed.
+    fn listen_again(dir: &std::path::Path) -> OwnedFd {
+        let start = std::time::Instant::now();
+        loop {
+            match listen(dir, 64) {
+                Ok(listener) => return listener,
+                Err(error) => assert!(start.elapsed().as_secs() < 5, "{error:?}"),
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// karyos#1626: the socket has its mode as soon as it is at its path,
+    /// without the `chmod` that comes after.
+    #[test]
+    fn a_bound_socket_has_its_mode_before_anything_changes_the_file() {
+        use std::os::unix::fs::MetadataExt;
+        let path = private_dir().join(SOCKET_NAME);
+        let socket = seqpacket(SocketFlags::CLOEXEC).unwrap();
+        rustix::fs::fchmod(&socket, rustix::fs::Mode::from_raw_mode(0o600)).unwrap();
+        rustix::net::bind(&socket, &unix_address(&path).unwrap()).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    }
+
+    /// karyos#1626: a client that tries all the time while drivers start and
+    /// go finds no socket, one that refuses, or a driver.
+    #[test]
+    fn a_client_that_tries_during_a_start_never_sees_a_wrong_mode() {
+        use std::sync::atomic::AtomicBool;
+        let dir = private_dir();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let clients: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut connected = 0_u32;
+                        while !done.load(Ordering::Relaxed) {
+                            match connect(&dir, core::time::Duration::from_secs(5)) {
+                                Ok(_) => connected += 1,
+                                Err(SysError::Os { errno, .. })
+                                    if errno == rustix::io::Errno::NOENT.raw_os_error()
+                                        || errno
+                                            == rustix::io::Errno::CONNREFUSED.raw_os_error() => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        Ok(connected)
+                    })
+                })
+                .collect();
+            for _ in 0..500 {
+                let listener = listen_again(&dir);
+                for _ in 0..8 {
+                    while accept(listener.as_fd()).unwrap().is_some() {}
+                    std::thread::yield_now();
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            let connected: u32 = clients
+                .into_iter()
+                .map(|client| client.join().unwrap().unwrap())
+                .sum();
+            assert!(connected > 0, "no client ever met a driver");
+        });
+    }
+
+    /// karyos#1626: of several starts at the same time one gets the socket,
+    /// with and without a stale one, and clients reach that one.
+    #[test]
+    fn starts_at_the_same_time_end_with_one_driver() {
+        for _ in 0..200 {
+            let dir = private_dir();
+            for _ in 0..2 {
+                let ready = std::sync::Barrier::new(4);
+                let started: Vec<_> = std::thread::scope(|scope| {
+                    let starts: Vec<_> = (0..4)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                ready.wait();
+                                listen(&dir, 8)
+                            })
+                        })
+                        .collect();
+                    starts
+                        .into_iter()
+                        .map(|start| start.join().unwrap())
+                        .collect()
+                });
+                let mut drivers = Vec::new();
+                for start in started {
+                    match start {
+                        Ok(listener) => drivers.push(listener),
+                        Err(error) => assert_eq!(
+                            error,
+                            SysError::Protocol {
+                                reason: "a live driver holds the socket"
+                            }
+                        ),
+                    }
+                }
+                assert_eq!(drivers.len(), 1);
+                let _client = connect(&dir, core::time::Duration::from_secs(1)).unwrap();
+                assert!(accept(drivers[0].as_fd()).unwrap().is_some());
+                drop(drivers);
+                // The next round finds the stale socket, once no child of
+                // another test holds a copy of the listener any more.
+                drop(listen_again(&dir));
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// karyos#1626: a start works after a driver that died at any point of
+    /// its own start, also one from before the socket had its mode at once.
+    #[test]
+    fn a_start_works_after_a_driver_that_died_at_any_point_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir();
+        let path = dir.join(SOCKET_NAME);
+        let address = unix_address(&path).unwrap();
+        let works = || {
+            let listener = listen_again(&dir);
+            drop(connect(&dir, core::time::Duration::from_secs(1)).unwrap());
+            assert!(accept(listener.as_fd()).unwrap().is_some());
+        };
+        // With the lock, before and after the stale socket is removed.
+        drop(lock_dir(&dir).unwrap());
+        works();
+        drop(lock_dir(&dir).unwrap());
+        remove_stale(&path, &address).unwrap();
+        works();
+        // After the bind, with this mode and with those that a umask of
+        // `0022` and of `0` gave before.
+        for mode in [0o600, 0o755, 0o777] {
+            let _ = std::fs::remove_file(&path);
+            drop(bind_private(&path, &address).unwrap());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            works();
+        }
+        // After the listen, with the lock.
+        let lock = lock_dir(&dir).unwrap();
+        remove_stale(&path, &address).unwrap();
+        let listener = bind_private(&path, &address).unwrap();
+        rustix::net::listen(&listener, 8).unwrap();
+        drop((listener, lock));
+        works();
+    }
+
+    /// karyos#1626: a start waits for another one that is in the middle, and
+    /// does not take its socket for a stale one. It gives up after a bound.
+    #[test]
+    fn a_start_never_removes_the_socket_of_one_in_the_middle() {
+        let dir = private_dir();
+        let path = dir.join(SOCKET_NAME);
+        let lock = lock_dir(&dir).unwrap();
+        let bound = bind_private(&path, &unix_address(&path).unwrap()).unwrap();
+        assert_eq!(
+            listen(&dir, 8).unwrap_err(),
+            SysError::Protocol {
+                reason: "something else keeps the socket directory locked"
+            }
+        );
+        rustix::net::listen(&bound, 8).unwrap();
+        drop(lock);
+        drop(connect(&dir, core::time::Duration::from_secs(1)).unwrap());
+        assert!(accept(bound.as_fd()).unwrap().is_some());
+    }
+
+    /// karyos#1626: a start has the lock from before its bind until it
+    /// listens, so a second one waits and then finds a live driver.
+    #[test]
+    fn a_second_start_waits_until_the_first_one_listens() {
+        let dir = private_dir();
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = listen_with(&dir, 8, || {
+                scope.spawn(|| ended.send(listen(&dir, 8)).unwrap());
+                let early = end.recv_timeout(core::time::Duration::from_millis(200));
+                assert!(early.is_err(), "the second start did not wait");
+            })
+            .unwrap();
+            let second = end.recv_timeout(core::time::Duration::from_secs(10));
+            assert_eq!(second.unwrap().unwrap_err(), LIVE_DRIVER);
+            drop(connect(&dir, core::time::Duration::from_secs(1)).unwrap());
+            assert!(accept(first.as_fd()).unwrap().is_some());
+        });
+    }
+
+    /// karyos#1626: a start that does not get the lock still says that a
+    /// driver lives, if one does.
+    #[test]
+    fn a_live_driver_is_named_also_when_the_directory_stays_locked() {
+        let dir = private_dir();
+        let _listener = listen(&dir, 8).unwrap();
+        let _lock = lock_dir(&dir).unwrap();
+        assert_eq!(listen(&dir, 8).unwrap_err(), LIVE_DRIVER);
     }
 
     #[test]
