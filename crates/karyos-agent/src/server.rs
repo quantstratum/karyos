@@ -739,7 +739,7 @@ impl Server {
         let lock = lock_dir(&config.dir).map_err(|error| {
             // If an agent lives, that is what the caller must know.
             let lives = std::fs::symlink_metadata(&path).is_ok_and(|found| owned_socket(&found))
-                && UnixStream::connect(&path).is_ok();
+                && matches!(karyos_sys::ipc::stream_has_listener(&path), Ok(true));
             if lives {
                 ServeError::Live(path.clone())
             } else {
@@ -781,16 +781,16 @@ impl Server {
                         "the API socket path holds something other than an API socket",
                     ));
                 }
-                match UnixStream::connect(&path) {
-                    Ok(_) => return Err(ServeError::Live(path)),
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                        match std::fs::remove_file(&path) {
-                            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                                return Err(error.into());
-                            }
-                            _ => {}
+                // Never waits: an agent that does not accept, and whose queue
+                // is full, lives too (karyos#1640).
+                match karyos_sys::ipc::stream_has_listener(&path) {
+                    Ok(true) => return Err(ServeError::Live(path)),
+                    Ok(false) => match std::fs::remove_file(&path) {
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(error.into());
                         }
-                    }
+                        _ => {}
+                    },
                     // An agent that ended since then removed it, here or
                     // after the connect: it does that without the lock.
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

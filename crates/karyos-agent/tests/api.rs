@@ -593,6 +593,36 @@ fn a_start_waits_for_the_lock_of_the_directory() {
     });
 }
 
+/// karyos#1640: an agent that does not accept, and whose queue is full, is
+/// named by a start at once, and also by one that does not get the lock of
+/// the directory. Neither waits for it.
+#[test]
+fn a_start_names_an_agent_whose_queue_is_full() {
+    let _serial = serial();
+    let dir = dir("full-queue");
+    let live = Server::bind(ApiConfig::new(dir.clone(), vec![(own(), Role::Viewer)])).unwrap();
+    // The queue holds one connection more than the kernel's limit, to which
+    // the standard library's backlog is cut. A closed one keeps its place.
+    let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+    for _ in 0..=limit.trim().parse::<u32>().unwrap() {
+        drop(UnixStream::connect(live.path()).unwrap());
+    }
+    // Not joined: without the fix it never ends.
+    let start = || {
+        let (ended, end) = std::sync::mpsc::channel();
+        let config = ApiConfig::new(dir.clone(), vec![(own(), Role::Viewer)]);
+        let _ = std::thread::spawn(move || ended.send(Server::bind(config)));
+        end.recv_timeout(Duration::from_secs(10))
+    };
+    let free = start();
+    assert!(matches!(free, Ok(Err(ServeError::Live(_)))), "{free:?}");
+    let lock = std::fs::File::open(&dir).unwrap();
+    lock.lock().unwrap();
+    let locked = start();
+    assert!(matches!(locked, Ok(Err(ServeError::Live(_)))), "{locked:?}");
+    assert!(live.path().exists());
+}
+
 /// karyos#1629: whatever its mode, only a socket of this uid is replaced: a
 /// file, a symbolic link, also one to a stale socket, and a socket of
 /// another uid stay as they are. The last needs root, as in the Docker

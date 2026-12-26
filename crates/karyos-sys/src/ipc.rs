@@ -1175,13 +1175,37 @@ const LIVE_DRIVER: SysError = SysError::Protocol {
 
 /// Whether somebody listens on the socket at `address`.
 fn has_listener(address: &rustix::net::SocketAddrUnix) -> Result<bool, SysError> {
-    // Non-blocking: a live driver with a full backlog answers `EAGAIN` at
-    // once instead of blocking the start.
     let probe = seqpacket(SocketFlags::CLOEXEC | SocketFlags::NONBLOCK)?;
-    match rustix::net::connect(&probe, address) {
+    probe_listener(&probe, address).map_err(os("connect(probe)"))
+}
+
+/// Whether somebody listens on the stream socket at `path`. Never waits.
+///
+/// For the start of `karyos-agent` only (karyos#1640), and not part of the
+/// public API: it can change or go without notice.
+///
+/// # Errors
+///
+/// The operating system's error, of kind
+/// [`NotFound`](std::io::ErrorKind::NotFound) when nothing is at `path`.
+#[doc(hidden)]
+pub fn stream_has_listener(path: &std::path::Path) -> std::io::Result<bool> {
+    let address = rustix::net::SocketAddrUnix::new(path)?;
+    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+    let probe = rustix::net::socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+    Ok(probe_listener(&probe, &address)?)
+}
+
+/// Connects `probe`, which must not block: a live process with a full
+/// backlog then answers `EAGAIN` at once instead of blocking the start.
+fn probe_listener(
+    probe: &OwnedFd,
+    address: &rustix::net::SocketAddrUnix,
+) -> Result<bool, rustix::io::Errno> {
+    match rustix::net::connect(probe, address) {
         Ok(()) | Err(rustix::io::Errno::AGAIN) => Ok(true),
         Err(rustix::io::Errno::CONNREFUSED) => Ok(false),
-        Err(errno) => Err(os("connect(probe)")(errno)),
+        Err(errno) => Err(errno),
     }
 }
 
