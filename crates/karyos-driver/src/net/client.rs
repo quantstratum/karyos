@@ -131,6 +131,10 @@ fn refusal(error: &DriverError) -> ErrorCode {
 /// The detail word of a network operation's refusal: the request's own
 /// (its stream id), except for `StreamTooLarge`, whose detail is the
 /// lane's bytes, as the C driver path carries them (karyos#824).
+/// `NetworkBusy` marks the stream id with `4 << 56` in the top byte
+/// (karyos#1578): a caller that checks the top byte can tell a transient
+/// busy from a port that another program holds, while a caller that only
+/// reads the code sees no change.
 fn refusal_detail(error: &DriverError, detail: u64) -> u64 {
     match error {
         DriverError::StreamTooLarge { bytes, .. } => *bytes,
@@ -139,6 +143,7 @@ fn refusal_detail(error: &DriverError, detail: u64) -> u64 {
             capacity,
             needed,
         } => limit.detail(*capacity, *needed),
+        DriverError::NetworkBusy => (4u64 << 56) | detail,
         _ => detail,
     }
 }

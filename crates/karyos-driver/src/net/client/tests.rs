@@ -2820,3 +2820,83 @@ fn concurrent_ipc_lane_mismatch_consumes_no_registration() {
         );
     }
 }
+
+/// karyos#1578: a subscription refused while its endpoint address is still
+/// closing after a remove carries `4 << 56 | stream_id` in the detail word so
+/// the caller can distinguish a transient busy from a port held by another
+/// program.  The subscriber binds to the fixed port in the URI, so a second add
+/// on the same URI during linger hits `retiring_at` and returns `NetworkBusy`.
+#[test]
+fn network_busy_detail_marks_the_top_byte() {
+    let stream_id = 10i32;
+    let mut driver = driver();
+    let _ = driver
+        .add_stream(crate::net::e2e_config(stream_id))
+        .unwrap();
+    let mut client = driver.connect().unwrap();
+    let p = port();
+    let uri = format!("karyos:udp?endpoint=127.0.0.1:{p}");
+
+    // Grant the subscription so its endpoint is live.
+    let seq = client
+        .add_network_subscription(&uri, stream_id, SubscriberRole::Optional)
+        .unwrap();
+    let Outcome::NetworkSubscription { registration, .. } = complete(&mut driver, &mut client, seq)
+    else {
+        panic!("not granted");
+    };
+
+    // Remove it; the endpoint's socket lingers at the bind address until the
+    // retirement finishes.  During that window a new add on the same URI hits
+    // `retiring_at` and returns `NetworkBusy`, which `refusal_detail` encodes
+    // as `4 << 56 | stream_id` (karyos#1578).
+    let remove_seq = client.remove_network_subscription(registration).unwrap();
+    complete(&mut driver, &mut client, remove_seq);
+
+    let mut saw_busy = false;
+    for _ in 0..50_000 {
+        // Queue the next add before running work so remove and add sit
+        // back-to-back; the driver processes them in order.
+        let next_seq = client
+            .add_network_subscription(&uri, stream_id, SubscriberRole::Optional)
+            .unwrap();
+        match complete(&mut driver, &mut client, next_seq) {
+            Outcome::Refused {
+                code: ErrorCode::ResourcesUnavailable,
+                detail,
+            } => {
+                // Top byte must be the NetworkBusy discriminant (4, karyos#1578).
+                assert_eq!(detail >> 56, 4, "NetworkBusy top byte must be 4");
+                // Low 32 bits carry the refused stream id.
+                let low32 = u32::try_from(detail & u64::from(u32::MAX))
+                    .unwrap_or_else(|_| unreachable!("low-32 fits u32"));
+                assert_eq!(
+                    low32,
+                    u32::try_from(stream_id).expect("stream_id fits u32"),
+                    "low 32 bits must be stream id"
+                );
+                // The ClientError helper must agree.
+                assert!(
+                    karyos_client::ClientError::Refused {
+                        code: ErrorCode::ResourcesUnavailable,
+                        detail,
+                    }
+                    .is_network_busy()
+                );
+                saw_busy = true;
+            }
+            Outcome::NetworkSubscription {
+                registration: r, ..
+            } => {
+                // Endpoint retired; remove and stop.
+                let _ = client.remove_network_subscription(r);
+                break;
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert!(
+        saw_busy,
+        "never observed NetworkBusy during endpoint linger"
+    );
+}
