@@ -784,10 +784,15 @@ impl Server {
                 match UnixStream::connect(&path) {
                     Ok(_) => return Err(ServeError::Live(path)),
                     Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                        std::fs::remove_file(&path)?;
+                        match std::fs::remove_file(&path) {
+                            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                                return Err(error.into());
+                            }
+                            _ => {}
+                        }
                     }
-                    // An agent that ended since then removed it: it does
-                    // that without the lock.
+                    // An agent that ended since then removed it, here or
+                    // after the connect: it does that without the lock.
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
