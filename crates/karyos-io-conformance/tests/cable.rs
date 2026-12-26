@@ -29,6 +29,8 @@ struct Bench {
     alone: bool,
     /// Has room for one endpoint only.
     single: bool,
+    /// Both ends are like a port.
+    port: bool,
     /// Says that it causes the faults of the link, and does nothing.
     idle: bool,
 }
@@ -43,6 +45,7 @@ impl Bench {
             other: None,
             alone: false,
             single: false,
+            port: false,
             idle: false,
         }
     }
@@ -60,7 +63,10 @@ impl Harness for Bench {
     type Peer = Cable;
 
     fn backend(&mut self) -> Result<Cable, String> {
-        let (cable, other) = Cable::pair(BOUND);
+        let (mut cable, mut other) = Cable::pair(BOUND);
+        if self.port {
+            (cable, other) = (cable.like_a_port(), other.like_a_port());
+        }
         self.other = Some(other);
         self.handle = Some(cable.handle());
         Ok(match self.defect {
@@ -134,8 +140,26 @@ fn every_case_passes_over_the_cable() {
     assert_eq!(report.not_run(), 3, "{report}");
 }
 
+/// A right backend of another kind passes too. Its driver has to ask the halves
+/// for their completions (karyos#1588), so only the cases without a driver run.
+#[test]
+fn a_device_like_a_port_passes() {
+    let mut suite = Suite::new(|| Bench {
+        port: true,
+        ..Bench::new()
+    });
+    let names: Vec<_> = suite.names().map(str::to_owned).collect();
+    let results = names
+        .iter()
+        .filter(|name| !name.contains('/'))
+        .map(|name| suite.run_one(name).unwrap())
+        .collect();
+    let report = Report { results };
+    assert!(report.is_good() && report.not_run() == 0, "{report}");
+}
+
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 46] = [
+const DEFECTS: [(Defect, &[&str]); 53] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -148,6 +172,8 @@ const DEFECTS: [(Defect, &[&str]); 46] = [
             "halves_outlive_their_endpoint",
             "late_half_keeps_its_address",
             "late_seat_keeps_its_address",
+            // The second endpoint takes the address of the peer.
+            "halves_do_not_send_what_a_retirement_returned",
         ],
     ),
     (Defect::SlotLost, &["halves_refuse_bad_claims_and_commits"]),
@@ -178,8 +204,29 @@ const DEFECTS: [(Defect, &[&str]); 46] = [
         &["halves_expose_what_the_gate_permits"],
     ),
     (Defect::PollsOn, &["halves_stay_within_their_budgets"]),
-    (Defect::CountsOneMore, &["halves_stay_within_their_budgets"]),
-    (Defect::SpendsOneMore, &["halves_stay_within_their_budgets"]),
+    (Defect::IgnoresBytes, &["halves_stay_within_their_budgets"]),
+    (Defect::SpendsNothing, &["halves_stay_within_their_budgets"]),
+    (
+        Defect::CountsOffered,
+        &[
+            "halves_expose_what_the_gate_permits",
+            "halves_wait_for_the_link",
+        ],
+    ),
+    (
+        Defect::CountsOneMore,
+        &[
+            "halves_stay_within_their_budgets",
+            "halves_expose_what_the_gate_permits",
+        ],
+    ),
+    (
+        Defect::SpendsOneMore,
+        &[
+            "halves_stay_within_their_budgets",
+            "halves_expose_what_the_gate_permits",
+        ],
+    ),
     (
         Defect::IgnoresCount,
         &[
@@ -241,6 +288,22 @@ const DEFECTS: [(Defect, &[&str]); 46] = [
             // The new endpoint sends nothing either.
             "halves_do_not_send_what_a_retirement_returned",
         ],
+    ),
+    (
+        Defect::EmptiesOthers(End::Reset),
+        &["halves_go_on_while_another_endpoint_ends"],
+    ),
+    (
+        Defect::EmptiesOthers(End::Retirement),
+        &["halves_go_on_while_another_endpoint_ends"],
+    ),
+    (
+        Defect::ThrowsAway,
+        &["halves_go_on_while_another_endpoint_ends"],
+    ),
+    (
+        Defect::FreesOthers,
+        &["halves_go_on_while_another_endpoint_ends"],
     ),
     (
         Defect::LosesItsShare,

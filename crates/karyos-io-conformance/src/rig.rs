@@ -118,18 +118,28 @@ impl<B: Backend> Rig<B> {
         }
     }
 
-    /// An endpoint beside the one of [`receiver`]:
+    /// An endpoint beside the one of [`receiver`].
+    pub(crate) fn second_endpoint(&mut self) -> Result<(), String> {
+        let _ = self.beside(STREAM, STREAM + 1)?;
+        self.halves(4)
+    }
+
+    /// A subscription to `stream` with an endpoint beside the one of `first`:
     /// subscriptions that leave the port open share one, so this names the
     /// ports above it until one is free.
-    pub(crate) fn second_endpoint(&mut self) -> Result<(), String> {
+    pub(crate) fn beside(
+        &mut self,
+        first: i32,
+        stream: i32,
+    ) -> Result<NetworkSubscription, String> {
         let first = self
             .driver
-            .network_subscription_address(STREAM)
+            .network_subscription_address(first)
             .ok_or("the first endpoint has no address")?;
         let mut refused = "no port is left above the first one".to_owned();
         for port in (first.port()..=u16::MAX).skip(1).take(64) {
-            match self.subscribe(STREAM + 1, port) {
-                Ok(_) => return self.halves(4),
+            match self.subscribe(stream, port) {
+                Ok(subscription) => return Ok(subscription),
                 Err(error) => refused = error.to_string(),
             }
         }

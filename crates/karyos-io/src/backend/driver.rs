@@ -62,6 +62,14 @@ use crate::sockets::ops::{Errno, SharedRecv};
 /// runs. It may drop a seat that was not opened, or what a seat gave back,
 /// on any thread. A backend keeps, and never reuses, what it cannot prove to
 /// be free.
+///
+/// **What is free again.** The address of an endpoint is refused while a half
+/// of it is open. Once both halves are closed or dropped, with or without a
+/// retirement, and the backend has evidence that the device has nothing of the
+/// endpoint any more, the address and the endpoint's share of the backend are
+/// free again. The backend can find that evidence in later calls, also in those
+/// of another endpoint and its open halves, so both can stay taken while nobody
+/// makes such calls. When the device never gives the evidence, they stay taken.
 pub trait Backend: 'static {
     /// What the conductor keeps of one endpoint.
     type Endpoint: 'static;

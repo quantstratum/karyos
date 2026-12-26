@@ -15,7 +15,7 @@ use karyos_driver::agents::ThreadingMode;
 use karyos_driver::diagnostics::ErrorCode;
 use karyos_io::backend::driver::Backend;
 
-use crate::harness::Harness;
+use crate::harness::{Harness, Need};
 use crate::rig::{Rig, STREAM, each_mode, failed};
 use crate::step::step;
 use crate::suite::{Body, Case};
@@ -25,21 +25,34 @@ use crate::watched::At;
 const BOUND: Duration = Duration::from_millis(50);
 
 pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
-    each_mode("late_half_keeps_its_address", &[], half)
-        .chain(each_mode("late_seat_keeps_its_address", &[], seat))
+    each_mode("late_half_keeps_its_address", &[Need::TwoEndpoints], half)
+        .chain(each_mode(
+            "late_seat_keeps_its_address",
+            &[Need::TwoEndpoints],
+            seat,
+        ))
         .filter(|case| !matches!(case.run, Body::Driver(ThreadingMode::Shared, _)))
         .collect()
 }
 
+/// The stream of an endpoint that stays open: a backend can find out that the
+/// device has nothing more of the one that was given up only in calls of another.
+const OTHER: i32 = STREAM + 1;
+
 fn late_rig<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Result<Rig<H::Backend>, String> {
     let backend = harness.backend()?;
-    Rig::new(
+    let mut rig = Rig::new(
         backend,
         harness.address(),
         harness.limit(),
         mode,
         Some(BOUND),
-    )
+    )?;
+    let _ = rig
+        .subscribe(OTHER, 0)
+        .map_err(|error| format!("no endpoint: {error}"))?;
+    rig.halves(2)?;
+    Ok(rig)
 }
 
 fn address<B: Backend>(rig: &Rig<B>) -> Result<SocketAddr, String> {
@@ -88,10 +101,8 @@ fn opens_at_last<B: Backend>(rig: &mut Rig<B>, port: u16) -> Result<(), String> 
 
 fn half<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Result<(), String> {
     let mut rig = late_rig(harness, mode)?;
-    let subscription = rig
-        .subscribe(STREAM, 0)
-        .map_err(|error| format!("no endpoint: {error}"))?;
-    rig.halves(2)?;
+    let subscription = rig.beside(OTHER, STREAM)?;
+    rig.halves(4)?;
     let port = address(&rig)?.port();
     let hold = rig.seen.hold(At::Half);
     rig.until("the agent is held in a call", |_, _| hold.holds())?;
@@ -102,7 +113,7 @@ fn half<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Result<(), String> 
     }
     drop(hold);
     opens_at_last(&mut rig, port)?;
-    rig.halves(4)?;
+    rig.halves(6)?;
     rig.retires()
 }
 
@@ -111,9 +122,7 @@ fn half<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Result<(), String> 
 fn seat<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Result<(), String> {
     let mut rig = late_rig(harness, mode)?;
     let hold = rig.seen.hold(At::Seat);
-    let subscription = rig
-        .subscribe(STREAM, 0)
-        .map_err(|error| format!("no endpoint: {error}"))?;
+    let subscription = rig.beside(OTHER, STREAM)?;
     let port = address(&rig)?.port();
     rig.until("the agent is held in a call", |_, _| hold.holds())?;
     rig.unsubscribe(subscription)?;
@@ -123,8 +132,8 @@ fn seat<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Result<(), String> 
     if !early {
         opens_at_last(&mut rig, port)?;
     }
-    rig.until("the agents take every seat", |rig, _| rig.seen.seats() >= 4)?;
-    if early && rig.seen.halves() > 3 {
+    rig.until("the agents take every seat", |rig, _| rig.seen.seats() >= 6)?;
+    if early && rig.seen.halves() > 5 {
         return Err("a late seat opened at an address that a new endpoint has".to_owned());
     }
     rig.retires()

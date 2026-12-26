@@ -98,6 +98,13 @@ pub enum Defect {
     /// After this step of one endpoint, a reset or a retirement, no other one
     /// sends any more.
     StopsOthers(End),
+    /// This step of one endpoint throws away what waits for the others.
+    EmptiesOthers(End),
+    /// A poll of one endpoint throws away what waits for the others.
+    ThrowsAway,
+    /// After a reset or a retirement of one endpoint the addresses of the others
+    /// open again.
+    FreesOthers,
     /// An endpoint loses its share of the device with its reset.
     LosesItsShare,
     /// An endpoint opens again without a reset.
@@ -120,6 +127,12 @@ pub enum Defect {
     LeavesWork,
     /// A poll takes no notice of its budget of operations.
     PollsOn,
+    /// A poll takes no notice of its budget of bytes.
+    IgnoresBytes,
+    /// A poll says that it spent nothing.
+    SpendsNothing,
+    /// A flush counts all that it offered, also what stayed or came back.
+    CountsOffered,
     /// A flush counts one datagram more than it submitted.
     CountsOneMore,
     /// A flush says that it spent one datagram more than it submitted.
@@ -170,6 +183,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Inbox {
     local: SocketAddr,
     waiting: Mutex<VecDeque<(SocketAddr, Vec<u8>)>>,
+    /// How far an end like a port knows the peer.
+    peer: Mutex<Peer>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Peer {
+    #[default]
+    Unknown,
+    /// A datagram had nowhere to go.
+    Wanted,
+    Asked,
+    Known,
 }
 
 /// The endpoints of both ends by address. One is in use as long as its
@@ -195,6 +220,7 @@ impl Wire {
         let inbox = Arc::new(Inbox {
             local: free,
             waiting: Mutex::default(),
+            peer: Mutex::default(),
         });
         let _ = bound.insert(free, Arc::downgrade(&inbox));
         Ok(inbox)
@@ -230,6 +256,12 @@ struct Device {
     full: bool,
     /// The [`Cable`] was dropped.
     gone: bool,
+    /// Behaves as [`Cable::like_a_port`] says.
+    port: bool,
+    /// The endpoints that opened, with their inboxes.
+    opened: Vec<(InstanceId, Weak<Inbox>)>,
+    /// What a port has not seen to be free yet.
+    unproven: Vec<(InstanceId, Arc<Inbox>)>,
     /// Addresses that open again whoever has them, for a defect.
     dropped: Vec<SocketAddr>,
     /// The endpoints that were dropped.
@@ -247,6 +279,17 @@ struct Device {
     ended: Option<End>,
     /// What the device never gave back.
     kept: Vec<Arc<Inbox>>,
+}
+
+impl Device {
+    /// The inboxes of every other endpoint than `instance`.
+    fn others(&self, instance: InstanceId) -> Vec<Arc<Inbox>> {
+        self.opened
+            .iter()
+            .filter(|(of, _)| *of != instance)
+            .filter_map(|(_, inbox)| inbox.upgrade())
+            .collect()
+    }
 }
 
 impl fmt::Debug for Device {
@@ -371,6 +414,25 @@ impl Cable {
         self
     }
 
+    /// This end as another kind of device, one port with a queue that its
+    /// endpoints share. All of it is right:
+    ///
+    /// - It has room for two endpoints.
+    /// - Each one asks for its peer first, in [`TxBackend::poll_completions`],
+    ///   and gets the answer in its next poll for datagrams. What it sends before
+    ///   that is lost.
+    /// - Slots come back only in [`TxBackend::poll_completions`].
+    /// - A reset and a retirement report the last datagrams that were submitted as
+    ///   [`TxItemOutcome::Unknown`].
+    /// - An endpoint that is gone leaves its address and its room only once another
+    ///   one was asked for its completions.
+    /// - A poll gives each datagram that its budget has room for.
+    #[must_use]
+    pub fn like_a_port(self) -> Self {
+        lock(&self.device.0).port = true;
+        self
+    }
+
     /// The handle of this end.
     #[must_use]
     pub fn handle(&self) -> Handle {
@@ -444,6 +506,14 @@ impl Cable {
             if device.defect == Some(Defect::StopsOthers(why)) {
                 device.alone = Some(endpoint.instance);
             }
+            for other in device.others(endpoint.instance) {
+                if device.defect == Some(Defect::EmptiesOthers(why)) {
+                    lock(&other.waiting).clear();
+                }
+                if device.defect == Some(Defect::FreesOthers) {
+                    device.dropped.push(other.local);
+                }
+            }
             return Ok(Progress::Done);
         }
         let now = device.now;
@@ -495,6 +565,10 @@ impl Drop for Endpoint {
             device.dropped.push(self.inbox.local);
         }
         device.past.push(self.instance);
+        if device.port {
+            let inbox = Arc::clone(&self.inbox);
+            device.unproven.push((self.instance, inbox));
+        }
         // What the device did not give back stays in use.
         if device.held {
             device.kept.push(Arc::clone(&self.inbox));
@@ -578,6 +652,10 @@ impl Backend for Cable {
                     errno: EIO,
                 });
             }
+            device.opened.retain(|(_, inbox)| inbox.strong_count() > 0);
+            if device.port && device.opened.len() >= 2 {
+                return Err(OpenError::NoCapacity);
+            }
             device.dropped.contains(&request.local)
         };
         let shared = forgotten || request.local.port() != 0 && self.has(Defect::SharedAddress);
@@ -585,6 +663,7 @@ impl Backend for Cable {
         {
             let mut device = lock(&self.device.0);
             device.endpoints = device.endpoints.saturating_add(1);
+            device.opened.push((instance, Arc::downgrade(&inbox)));
         }
         let endpoint = Endpoint {
             inbox,
@@ -642,8 +721,11 @@ impl Backend for Cable {
         // The old halves are gone, so only the endpoint uses its address.
         if request.local != endpoint.inbox.local {
             endpoint.inbox = self.wire.bind(request.local, false)?;
+            let place = (endpoint.instance, Arc::downgrade(&endpoint.inbox));
+            lock(&self.device.0).opened.push(place);
         }
         lock(&endpoint.inbox.waiting).clear();
+        *lock(&endpoint.inbox.peer) = Peer::Unknown;
         endpoint.epoch = endpoint.epoch.next()?;
         endpoint.request = *request;
         endpoint.unsent = None;
@@ -811,6 +893,8 @@ impl Seat for TxSeat {
             claims: 0,
             carried: 0,
             late: Vec::new(),
+            used: Vec::new(),
+            last: None,
         })
     }
 
@@ -833,6 +917,11 @@ impl Seat for TxSeat {
             .map(|(destination, item)| (destination, item.bytes.clone()))
             .collect();
         let reason = ReturnReason::Reset;
+        let port = lock(&half.common.place.device.0).port;
+        let unproven = half.last.filter(|_| port).map(|entry| TxEntry {
+            outcome: TxItemOutcome::Unknown,
+            ..entry
+        });
         let told = !half.common.place.device.has(Defect::ForgetsUnsent);
         Left {
             of: half.common.of(),
@@ -843,6 +932,7 @@ impl Seat for TxSeat {
                 .filter(|_| told)
                 .flat_map(|queue| &queue.pending)
                 .map(|item| item.entry(TxItemOutcome::Returned { reason }))
+                .chain(unproven)
                 .collect(),
         }
     }
@@ -912,6 +1002,10 @@ pub struct Tx {
     carried: u64,
     /// What [`Defect::LeavesLate`] sends with the next flush.
     late: Vec<(SocketAddr, Vec<u8>)>,
+    /// Slots of a port that wait for a poll of the completions.
+    used: Vec<u32>,
+    /// The last datagram that was submitted.
+    last: Option<TxEntry>,
 }
 
 impl Tx {
@@ -1120,6 +1214,9 @@ impl TxBackend for Tx {
             for item in queue.pending.drain(..offered) {
                 let entry = item.entry(TxItemOutcome::Returned { reason });
                 let _ = writer.push(entry);
+                if device.has(Defect::CountsOffered) {
+                    outcome.submitted = outcome.submitted.saturating_add(1);
+                }
                 self.free.push(entry.ticket.id().slot());
                 if device.has(Defect::LeavesLate) {
                     self.late.push((queue.destination, item.bytes));
@@ -1175,6 +1272,7 @@ impl TxBackend for Tx {
         };
         // The report has room for every candidate: at most its capacity.
         let tires = device.has(Defect::Tires);
+        let port = lock(&device.0).port;
         let mut leaving = Vec::with_capacity(permitted);
         for item in queue.pending.drain(..permitted) {
             let entry = item.entry(TxItemOutcome::Submitted {
@@ -1183,7 +1281,12 @@ impl TxBackend for Tx {
             let _ = writer.push(entry);
             outcome.submitted = outcome.submitted.saturating_add(1);
             outcome.bytes = outcome.bytes.saturating_add(u32::from(entry.len));
-            self.free.push(entry.ticket.id().slot());
+            if port {
+                self.used.push(entry.ticket.id().slot());
+            } else {
+                self.free.push(entry.ticket.id().slot());
+            }
+            self.last = Some(entry);
             self.carried = self.carried.saturating_add(1);
             if !tires || self.carried <= 1_000 {
                 leaving.push(item.bytes);
@@ -1207,6 +1310,15 @@ impl TxBackend for Tx {
         if device.has(Defect::LastFirst) {
             leaving.reverse();
         }
+        if port && !leaving.is_empty() {
+            let mut peer = lock(&self.common.place.inbox.peer);
+            if *peer != Peer::Known {
+                leaving.clear();
+            }
+            if *peer == Peer::Unknown {
+                *peer = Peer::Wanted;
+            }
+        }
         let alone = lock(&device.0).alone;
         if alone.is_some_and(|instance| instance != self.common.place.snapshot.instance) {
             leaving.clear();
@@ -1223,6 +1335,9 @@ impl TxBackend for Tx {
             bytes: u64::from(outcome.bytes),
             ops: 1,
         };
+        if device.has(Defect::CountsOffered) {
+            outcome.submitted = u16::try_from(offered).unwrap_or(u16::MAX);
+        }
         if device.has(Defect::CountsOneMore) {
             outcome.submitted = outcome.submitted.saturating_add(1);
         }
@@ -1239,6 +1354,14 @@ impl TxBackend for Tx {
     ) -> CompletionOutcome {
         let mut device = lock(&self.common.place.device.0);
         let mut outcome = CompletionOutcome::default();
+        self.free.append(&mut self.used);
+        let instance = self.common.place.snapshot.instance;
+        device.unproven.retain(|(of, _)| *of == instance);
+        let mut peer = lock(&self.common.place.inbox.peer);
+        if *peer == Peer::Wanted {
+            *peer = Peer::Asked;
+        }
+        drop(peer);
         if device.work && device.defect != Some(Defect::LeavesWork) {
             device.work = false;
             outcome.spent.ops = 1;
@@ -1359,15 +1482,38 @@ impl RxBackend for Rx {
             outcome.stop = RxStop::Failed(failure);
             return outcome;
         }
+        let inbox = &self.0.place.inbox;
+        let device = &self.0.place.device;
+        let mut peer = lock(&inbox.peer);
+        if *peer == Peer::Asked {
+            *peer = Peer::Known;
+        }
+        drop(peer);
+        if device.has(Defect::ThrowsAway) {
+            for other in lock(&device.0).others(self.0.place.snapshot.instance) {
+                lock(&other.waiting).clear();
+            }
+        }
         // A receive happens only with room for the longest datagram, so the
-        // payload never exceeds the budget.
-        let on = self.0.place.device.has(Defect::PollsOn);
+        // payload never exceeds the budget. A port knows the lengths.
+        let on = device.has(Defect::PollsOn);
+        let any = device.has(Defect::IgnoresBytes);
+        let port = lock(&device.0).port;
         while outcome.spent.datagrams < budget.datagrams()
             && (on || outcome.spent.ops < budget.ops())
-            && budget.bytes().saturating_sub(outcome.spent.bytes) >= u64::from(MAX_DATAGRAM)
         {
+            let room = budget.bytes().saturating_sub(outcome.spent.bytes);
+            if !any && !port && room < u64::from(MAX_DATAGRAM) {
+                break;
+            }
             outcome.spent.ops = outcome.spent.ops.saturating_add(1);
-            let next = lock(&self.0.place.inbox.waiting).pop_front();
+            let mut waiting = lock(&inbox.waiting);
+            let longer = |bytes: &Vec<u8>| u64::try_from(bytes.len()).is_ok_and(|len| len > room);
+            if port && waiting.front().is_some_and(|(_, bytes)| longer(bytes)) {
+                break;
+            }
+            let next = waiting.pop_front();
+            drop(waiting);
             let Some((source, bytes)) = next else {
                 outcome.stop = RxStop::WouldBlock;
                 break;
@@ -1386,6 +1532,9 @@ impl RxBackend for Rx {
                 outcome.stop = RxStop::HandlerStopped;
                 break;
             }
+        }
+        if device.has(Defect::SpendsNothing) {
+            outcome.spent = Spent::default();
         }
         outcome
     }

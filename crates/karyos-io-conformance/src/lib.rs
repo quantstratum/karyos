@@ -24,7 +24,10 @@
 //! - a commit of a frame that was claimed before the link went down;
 //! - `share_recv` and `shared_recv_failed`;
 //! - `submit_borrowed`, and a queue with the timed route;
-//! - frames in flight at a close, and what a reset says of them;
+//! - frames in flight at a close: that a reset names one of them is no failure,
+//!   and neither is that it names none;
+//! - that the address of an endpoint is free again over a backend with room for
+//!   one endpoint only, since it can need another one to find that out;
 //! - a backend that finishes work without traffic: its case is in the list, and
 //!   is [`Outcome::NotRun`] until the driver asks an idle half for its
 //!   completions (karyos#1588).
