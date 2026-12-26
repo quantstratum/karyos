@@ -33,6 +33,11 @@ struct Bench {
     port: bool,
     /// Says that it causes the faults of the link, and does nothing.
     idle: bool,
+    /// How long a reset or a retirement may wait.
+    bound: Duration,
+    /// The thread of the sender stands still for longer than the bound before a
+    /// half fails. In Shared mode that is the thread of the driver.
+    late: bool,
 }
 
 impl Bench {
@@ -47,6 +52,8 @@ impl Bench {
             single: false,
             port: false,
             idle: false,
+            bound: BOUND,
+            late: false,
         }
     }
 
@@ -63,7 +70,7 @@ impl Harness for Bench {
     type Peer = Cable;
 
     fn backend(&mut self) -> Result<Cable, String> {
-        let (mut cable, mut other) = Cable::pair(BOUND);
+        let (mut cable, mut other) = Cable::pair(self.bound);
         if self.port {
             (cable, other) = (cable.like_a_port(), other.like_a_port());
         }
@@ -120,6 +127,11 @@ impl Harness for Bench {
                 Ok(())
             }
             Fault::LinkDown | Fault::LinkUp if self.idle => Ok(()),
+            Fault::HalfFails(agent) if self.late => {
+                let pause = self.bound + Duration::from_millis(100);
+                handle.trap(agent, move || std::thread::sleep(pause));
+                handle.cause(fault)
+            }
             other => handle.cause(other),
         }
     }
@@ -508,6 +520,49 @@ fn every_case_can_fail() {
         let case = case_of(name);
         let breaks = DEFECTS.iter().any(|(_, broken)| broken.contains(&case));
         assert!(breaks, "{name}");
+    }
+}
+
+/// A driver that stands still for longer than the bound of the device, just before
+/// the first call of a reset, finds the device as it was.
+#[test]
+fn a_late_driver_does_not_use_up_the_bound() {
+    let mut suite = Suite::new(|| Bench {
+        late: true,
+        limit: Duration::from_secs(60),
+        ..Bench::new()
+    });
+    for name in [
+        "driver_goes_on_after_a_reset_that_waits/shared",
+        "end_with_a_reset_past_its_bound/shared",
+    ] {
+        let outcome = suite.run_one(name).unwrap().outcome;
+        assert!(matches!(outcome, Outcome::Passed), "{name}: {outcome:?}");
+    }
+}
+
+/// The backend ends in the cycle of the first reset, for which the case waits. The
+/// driver says so once, and the case fails with that, not at its limit.
+#[test]
+fn an_end_beside_a_reset_is_not_lost() {
+    let mut suite = Suite::new(|| Bench {
+        bound: Duration::ZERO,
+        limit: Duration::from_secs(60),
+        ..Bench::new()
+    });
+    for mode in ["shared", "dedicated", "shared_network"] {
+        for (case, why) in [
+            (
+                "driver_goes_on_after_a_reset_that_waits",
+                "nothing left to serve\" came before this",
+            ),
+            ("end_with_a_reset_past_its_bound", "without a wait"),
+        ] {
+            let name = format!("{case}/{mode}");
+            let outcome = suite.run_one(&name).unwrap().outcome;
+            let told = matches!(&outcome, Outcome::Failed(error) if error.contains(why));
+            assert!(told, "{name}: {outcome:?}");
+        }
     }
 }
 

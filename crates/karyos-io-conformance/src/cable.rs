@@ -262,14 +262,20 @@ impl Wire {
     }
 }
 
+/// The most that one poll adds to the clock of a device, in nanoseconds.
+const MAX_STEP: u64 = 10_000_000;
+
 /// What a test runs on the thread of an agent, which it makes fail.
 type Trap = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 struct Device {
     defect: Option<Defect>,
-    /// The driver clock of the last [`Backend::poll`].
+    /// The clock of the device: the driver clock from one [`Backend::poll`] to
+    /// the next, of which each one counts for [`MAX_STEP`] at most.
     now: u64,
+    /// The driver clock of the last [`Backend::poll`].
+    polled: u64,
     /// No memory comes back.
     held: bool,
     link_down: bool,
@@ -448,7 +454,9 @@ pub struct Cable {
 
 impl Cable {
     /// The two ends of a new cable, whose devices give their memory back
-    /// within `bound` or never.
+    /// within `bound` or never. A driver that is late for its next
+    /// [`Backend::poll`] uses up 10 ms of the bound at most: the device did not
+    /// wait then, its host did.
     #[must_use]
     pub fn pair(bound: Duration) -> (Self, Self) {
         let wire = Arc::new(Wire::default());
@@ -847,8 +855,10 @@ impl Backend for Cable {
         let stands = device.defect == Some(Defect::ClockOfTheHalves)
             && device.halves == 0
             && !device.trapped;
+        let step = now.saturating_sub(device.polled).min(MAX_STEP);
+        device.polled = now;
         if !stands {
-            device.now = now;
+            device.now = device.now.saturating_add(step);
         }
         let now = device.now;
         if let Some((began, why)) = device.waits

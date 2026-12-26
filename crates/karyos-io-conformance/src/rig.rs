@@ -65,6 +65,9 @@ pub(crate) struct Rig<B: Backend> {
     pub(crate) seen: Arc<Seen>,
     address: IpAddr,
     limit: Duration,
+    /// The error of a duty cycle in which something else was waited for: the
+    /// driver tells it once, so the next cycle that is asked for gives it.
+    untold: Option<DriverError>,
 }
 
 impl<B: Backend> Rig<B> {
@@ -92,6 +95,7 @@ impl<B: Backend> Rig<B> {
             seen,
             address,
             limit,
+            untold: None,
         };
         rig.until("the driver polls its backend", |rig, _| {
             rig.seen.polls() > 1
@@ -190,8 +194,17 @@ impl<B: Backend> Rig<B> {
         found
     }
 
+    /// One duty cycle, or the error that an earlier one has left.
+    pub(crate) fn work(&mut self) -> Result<u32, DriverError> {
+        match self.untold.take() {
+            Some(error) => Err(error),
+            None => self.driver.do_work(),
+        }
+    }
+
     /// Duty cycles until `done`, which also gets the result of each one. An
-    /// agent that failed does not end this, and any other error does.
+    /// agent that failed does not end this, and any other error does. One that
+    /// comes in the cycle of `done` is kept for the next [`work`](Self::work).
     pub(crate) fn until(
         &mut self,
         what: &str,
@@ -200,8 +213,11 @@ impl<B: Backend> Rig<B> {
         let (began, limit) = (Instant::now(), self.limit);
         step(what);
         loop {
-            let result = self.driver.do_work();
+            let result = self.work();
             if done(self, &result) {
+                self.untold = result
+                    .err()
+                    .filter(|error| !matches!(error, DriverError::NetworkAgent { .. }));
                 return Ok(());
             }
             match result {
@@ -221,6 +237,7 @@ impl<B: Backend> Rig<B> {
         self.until("the end of the last port ends the driver", |_, result| {
             *result == Err(DriverError::BackendEnded)
         })?;
+        self.untold = None;
         if !self.driver.is_terminal() {
             return Err("the driver is not in its terminal state".to_owned());
         }
@@ -237,6 +254,9 @@ impl<B: Backend> Rig<B> {
 
     /// Closes the driver, whose endpoints all retire.
     pub(crate) fn retires(self) -> Result<(), String> {
+        if let Some(error) = &self.untold {
+            return Err(format!("a duty cycle failed: {error}"));
+        }
         let (shutdown, _) = self.close()?;
         let clean = shutdown.agents_stopped
             && shutdown.failures.is_empty()
