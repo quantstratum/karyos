@@ -235,8 +235,8 @@ impl Busy {
         self.rig.halves.push((EndpointId(2), Half::tx(tx)));
     }
 
-    /// Adds a publication over both paths.
-    fn add_over_two_paths(&mut self, session_id: i32) {
+    /// Adds a publication over both paths, on the given endpoints.
+    fn add_over_two_paths(&mut self, session_id: i32, on: [u32; 2]) {
         let source = SocketAddr::from(RECEIVER_SOURCE);
         let (replies, _keep) = ring::<AgentEvent<Os>>(NonZeroUsize::new(1).unwrap());
         let alias = Alias {
@@ -245,10 +245,10 @@ impl Busy {
         };
         let publication = Publication {
             alias,
-            ..super::publication(EndpointId(1))
+            ..super::publication(EndpointId(on[0]))
         };
         let (outbound, log) = outbound_routed(
-            &[(EndpointId(1), source), (EndpointId(2), source)],
+            &on.map(|endpoint| (EndpointId(endpoint), source)),
             alias,
             publication.term,
             1,
@@ -269,7 +269,7 @@ impl Busy {
         answer.alias = alias;
         self.rig
             .sender
-            .bind(EndpointId(1), source, &answer, None, 0);
+            .bind(EndpointId(on[0]), source, &answer, None, 0);
         self.rig._logs.push(log);
         self.aliases.push(alias);
     }
@@ -282,7 +282,7 @@ fn publications_over_two_paths_share_a_full_send_buffer() {
     let mut busy = Busy::new(0);
     busy.open_second(ScriptedSocket::new());
     for session_id in 100..103 {
-        busy.add_over_two_paths(session_id);
+        busy.add_over_two_paths(session_id, [1, 2]);
     }
     for _ in 0..150 {
         busy.cycle(4);
@@ -293,16 +293,21 @@ fn publications_over_two_paths_share_a_full_send_buffer() {
 
 /// karyos#1619: a publication over two paths, one with room and one whose
 /// buffer another publication fills, gets its turns on the full one too,
-/// whichever of the two is served first.
+/// whichever of the two is served first and whichever path is the full one.
 #[test]
 fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
-    for two_paths_first in [false, true] {
+    for (two_paths_first, on) in [
+        (false, [1, 2]),
+        (true, [1, 2]),
+        (false, [2, 1]),
+        (true, [2, 1]),
+    ] {
         let mut busy = Busy::new(1);
         let socket = ScriptedSocket::new();
         let (observer, second) = (socket.observer(), Arc::new(Mutex::new(Taken::default())));
         record(&observer, &second);
         busy.open_second(socket);
-        busy.add_over_two_paths(200);
+        busy.add_over_two_paths(200, on);
         if two_paths_first {
             busy.rig.sender.publications.swap(0, 1);
         }
@@ -313,9 +318,9 @@ fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
             // One datagram per cycle for the two paths, and always more
             // than the room for the other publication.
             let left = second.lock().unwrap().sessions.len();
-            for (at, sent, waiting) in [
-                (0, busy.sent(one), busy.sent(one) + 5),
-                (1, busy.sent(two).max(left), cycle),
+            for (at, endpoint, sent, waiting) in [
+                (0, 1, busy.sent(one), busy.sent(one) + 5),
+                (1, on[0], busy.sent(two).max(left), cycle),
             ] {
                 let frames = |count| u64::try_from(count).unwrap() * FRAME;
                 let mut status = super::sm_status([7, 8], frames(sent));
@@ -323,7 +328,7 @@ fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
                 let source = SocketAddr::from(RECEIVER_SOURCE);
                 busy.rig
                     .sender
-                    .status(EndpointId(1), source, &status, busy.now);
+                    .status(EndpointId(endpoint), source, &status, busy.now);
                 let log = &mut busy.rig._logs[at];
                 let _ = log.conductors[0].duty_cycle().unwrap();
                 while log.conductors[0].head().unwrap() < frames(waiting) {
@@ -354,7 +359,9 @@ fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
         assert!(busy.sent(two) >= 290, "{} on the full path", busy.sent(two));
         assert!(longest <= 2, "{longest} cycles without a turn");
         assert_eq!(second.lock().unwrap().sessions.len(), 600);
-        assert_eq!(busy.sent(one) + busy.sent(two), 2400);
+        // The second one's announcement can have one place.
+        let data = busy.sent(one) + busy.sent(two);
+        assert!((2399..=2400).contains(&data), "{data}");
     }
 }
 
