@@ -460,7 +460,8 @@ fn a_catch_up_ends_every_lane_of_a_route_together() {
 }
 
 /// karyos#1625: a copy that the gate denies, or whose send is interrupted, is
-/// tried once in a catch-up, and the other lanes go on.
+/// tried once in a catch-up, and the other lanes go on. It takes nothing from
+/// the bytes of the budget: they fit the three copies that leave.
 #[test]
 fn a_refused_catch_up_copy_waits_for_the_next_call() {
     for interrupted in [false, true] {
@@ -483,7 +484,11 @@ fn a_refused_catch_up_copy_waits_for_the_next_call() {
             ..Gate::default()
         };
         let Fixture { routes, sender, .. } = &mut f;
-        let done = sender.catch_up(&mut Lent(routes), &mut gate, CATCH_UP);
+        let budget = Budget {
+            bytes: 300,
+            ..CATCH_UP
+        };
+        let done = sender.catch_up(&mut Lent(routes), &mut gate, budget);
         assert_eq!((done.submitted, gate.exposures), (3, 4));
         assert_eq!(
             (sender.pending(0, 1), sender.pending(1, 1)),
