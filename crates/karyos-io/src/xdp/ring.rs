@@ -462,6 +462,10 @@ impl XskOps for OsXsk {
         self.tx.producer().store(self.tx.local, Ordering::Release);
     }
 
+    fn tx_waiting(&mut self) -> u32 {
+        self.tx.size.saturating_sub(self.tx.free())
+    }
+
     fn tx_needs_wakeup(&mut self) -> bool {
         self.tx.needs_wakeup()
     }
