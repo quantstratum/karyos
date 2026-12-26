@@ -213,6 +213,44 @@ pub trait Backend: 'static {
     fn isolates_paths(&self) -> bool {
         false
     }
+
+    /// Unstable until R-CORE-26. Whether this backend owns `address` as a
+    /// local interface address. With `false`, the default, paired-paths
+    /// admission refuses a non-unspecified source address.
+    #[must_use]
+    fn owns_address(&self, address: std::net::IpAddr) -> bool {
+        let _ = address;
+        false
+    }
+
+    /// Unstable until R-CORE-26. The name of the interface owning
+    /// `address`, or, when `address` is unspecified, the interface of the
+    /// route to `target`. `None`, the default, when it cannot be resolved.
+    #[must_use]
+    fn path_interface(
+        &self,
+        address: std::net::Ipv4Addr,
+        target: std::net::Ipv4Addr,
+    ) -> Option<String> {
+        let _ = (address, target);
+        None
+    }
+
+    /// Unstable until R-CORE-26. Whether this backend supports ETF
+    /// scheduled transmission (`SO_TXTIME` or equivalent). With `false`,
+    /// the default, ETF declarations are refused as unavailable.
+    #[must_use]
+    fn etf_supported(&self) -> bool {
+        false
+    }
+
+    /// Unstable until R-CORE-26. The interface index of `address`, for ETF
+    /// queue admission. `None`, the default, when no interface owns it.
+    #[must_use]
+    fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
+        let _ = address;
+        None
+    }
 }
 
 /// Unstable until R-CORE-26. The place of one half: it travels to the

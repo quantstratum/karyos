@@ -69,8 +69,16 @@ use karyos_sys::log_buffer::Role;
 /// path cannot be resolved where the isolation is real (Linux). The same
 /// address given twice shares one endpoint and is skipped as before.
 /// Runs on the control path, so it may allocate.
-pub(super) fn paths_on_distinct_interfaces(channel: &UdpConfig) -> Result<(), DriverError> {
-    paths_on_distinct_interfaces_with(channel, karyos_io::sockets::path_interface::path_interface)
+pub(super) fn paths_on_distinct_interfaces(
+    channel: &UdpConfig,
+    backend: &impl karyos_io::backend::driver::Backend,
+) -> Result<(), DriverError> {
+    if !backend.isolates_paths() {
+        return Ok(());
+    }
+    paths_on_distinct_interfaces_with(channel, |address, target| {
+        backend.path_interface(address, target)
+    })
 }
 
 /// [`paths_on_distinct_interfaces`] with the resolver given (tests).
@@ -78,7 +86,7 @@ pub(super) fn paths_on_distinct_interfaces_with(
     channel: &UdpConfig,
     resolve: impl Fn(Ipv4Addr, Ipv4Addr) -> Option<String>,
 ) -> Result<(), DriverError> {
-    if channel.paths.len() < 2 || !cfg!(target_os = "linux") {
+    if channel.paths.len() < 2 {
         return Ok(());
     }
     // Another destination, or an IPv6 group, is refused by the routes.
@@ -141,11 +149,16 @@ pub(super) fn path_refusal<B: Backend>(channel: &UdpConfig, error: DriverError) 
 /// unverifiable: there is no IPv6 route lookup here. Linux only, where
 /// paths are served; elsewhere they are refused before this. Runs on the
 /// control path, so it may allocate.
-pub(super) fn paired_paths_on_distinct_interfaces(channel: &UdpConfig) -> Result<(), DriverError> {
-    paired_paths_on_distinct_interfaces_with(
-        channel,
-        karyos_io::sockets::path_interface::path_interface,
-    )
+pub(super) fn paired_paths_on_distinct_interfaces(
+    channel: &UdpConfig,
+    backend: &impl karyos_io::backend::driver::Backend,
+) -> Result<(), DriverError> {
+    if !backend.isolates_paths() {
+        return Ok(());
+    }
+    paired_paths_on_distinct_interfaces_with(channel, |address, target| {
+        backend.path_interface(address, target)
+    })
 }
 
 /// [`paired_paths_on_distinct_interfaces`] with the resolver given
@@ -159,9 +172,6 @@ pub(super) fn paired_paths_on_distinct_interfaces_with(
     let Destination::PairedPaths { endpoints } = &channel.destination else {
         return Ok(());
     };
-    if !cfg!(target_os = "linux") {
-        return Ok(());
-    }
     let mut egresses: Vec<String> = Vec::with_capacity(channel.paths.len());
     for (path, endpoint) in channel.paths.iter().zip(endpoints) {
         let (Interface::Address(IpAddr::V4(address)), IpAddr::V4(to)) = (path, endpoint.ip())
@@ -783,7 +793,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             net.count_paths_refused();
             return Err(DriverError::UnsupportedChannel);
         }
-        if let Err(error) = paths_on_distinct_interfaces(channel) {
+        if let Err(error) = paths_on_distinct_interfaces(channel, net.backend()) {
             net.count_paths_refused();
             return Err(path_refusal::<B>(channel, error));
         }

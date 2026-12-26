@@ -540,6 +540,10 @@ impl SocketOps for LinuxSocket {
         true
     }
 
+    fn etf_supported() -> bool {
+        true
+    }
+
     fn send(&mut self, route: &RouteAddr, datagrams: &[&[u8]]) -> SendResult {
         self.send_counted(route, datagrams).result
     }
