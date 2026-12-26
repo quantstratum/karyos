@@ -914,3 +914,124 @@ fn an_etf_queue_is_an_unavailable_capability() {
         })
     );
 }
+
+#[test]
+fn poll_completions_drains_more_than_reap_batch_within_budget() {
+    let slots = 160u16;
+    let mut cfg = config();
+    cfg.tx_slots = nz(slots);
+    cfg.max_batch = nz(64);
+    let ring = ScriptedRing::new(slots, LEN, 256);
+    let mut tx = UringTx::open(cfg, instance(), ring, CapabilityState::NotRequested)
+        .expect("open 160-slot tx");
+    let route = tx.add_route(destination()).expect("add route");
+    let queue = tx
+        .open_queue(TxQueueConfig {
+            authority: Authority::new(NonZeroU64::MIN),
+            route,
+            max_pending: nz(slots),
+            etf: None,
+        })
+        .expect("open queue");
+
+    for cycle in 0..4u8 {
+        let mut tickets = Vec::with_capacity(128);
+        for i in 0..128u16 {
+            let mut frame = tx.claim_tx(queue, 16).expect("claim");
+            frame.bytes_mut().fill(cycle);
+            let ticket = frame
+                .commit(Commit {
+                    len: 16,
+                    token: SenderToken::new(u64::from(i)),
+                    options: crate::backend::TxOptions::none(),
+                })
+                .map_err(|rejected| rejected.error)
+                .expect("commit");
+            tickets.push(ticket);
+        }
+        let mut report = TxReport::new();
+        for _ in 0..2 {
+            let flushed = tx.flush(
+                FlushRequest {
+                    queue,
+                    max_datagrams: nz(64),
+                    max_bytes: u32::MAX,
+                },
+                &mut Permit,
+                &mut report,
+            );
+            assert_eq!(flushed.submitted, 64);
+            drain(&mut report);
+        }
+
+        for ticket in &tickets {
+            assert!(tx.ring_mut().complete_slot(slot_of(*ticket), 16));
+        }
+
+        let mut events = Events::default();
+        let outcome = tx.poll_completions(Budget::new(128, u64::MAX, 8), &mut events);
+        assert_eq!(outcome.spent.datagrams, 128);
+        assert_eq!(outcome.events, 256);
+        assert_eq!(tx.submitted(), 0);
+    }
+}
+
+#[test]
+fn poll_completions_stops_at_smaller_budget_above_reap_batch() {
+    let slots = 160u16;
+    let mut cfg = config();
+    cfg.tx_slots = nz(slots);
+    cfg.max_batch = nz(64);
+    let ring = ScriptedRing::new(slots, LEN, 256);
+    let mut tx = UringTx::open(cfg, instance(), ring, CapabilityState::NotRequested)
+        .expect("open 160-slot tx");
+    let route = tx.add_route(destination()).expect("add route");
+    let queue = tx
+        .open_queue(TxQueueConfig {
+            authority: Authority::new(NonZeroU64::MIN),
+            route,
+            max_pending: nz(slots),
+            etf: None,
+        })
+        .expect("open queue");
+
+    let mut tickets = Vec::with_capacity(128);
+    for i in 0..128u16 {
+        let mut frame = tx.claim_tx(queue, 16).expect("claim");
+        frame.bytes_mut().fill(1);
+        let ticket = frame
+            .commit(Commit {
+                len: 16,
+                token: SenderToken::new(u64::from(i)),
+                options: crate::backend::TxOptions::none(),
+            })
+            .map_err(|rejected| rejected.error)
+            .expect("commit");
+        tickets.push(ticket);
+    }
+    let mut report = TxReport::new();
+    for _ in 0..2 {
+        tx.flush(
+            FlushRequest {
+                queue,
+                max_datagrams: nz(64),
+                max_bytes: u32::MAX,
+            },
+            &mut Permit,
+            &mut report,
+        );
+        drain(&mut report);
+    }
+    for ticket in &tickets {
+        assert!(tx.ring_mut().complete_slot(slot_of(*ticket), 16));
+    }
+
+    let mut events = Events::default();
+    let first = tx.poll_completions(Budget::new(80, u64::MAX, 8), &mut events);
+    assert_eq!(first.spent.datagrams, 80);
+    assert_eq!(tx.submitted(), 48);
+
+    let second = tx.poll_completions(Budget::new(80, u64::MAX, 8), &mut events);
+    assert_eq!(second.spent.datagrams, 48);
+    assert_eq!(tx.submitted(), 0);
+}
