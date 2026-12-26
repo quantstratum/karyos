@@ -1292,6 +1292,7 @@ fn entry(first: u32, stream_id: i32, later: &[u32]) -> crate::net::NetSubscripti
         solicit: None,
         solicit_v6: false,
         solicit_retry: None,
+        solicit_backoff: None,
         later: paths,
         later_routes: [None; crate::net::LATER_PATHS],
         later_controls: [None; crate::net::LATER_PATHS],

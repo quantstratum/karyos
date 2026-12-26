@@ -608,6 +608,9 @@ struct NetSubscription {
     solicit_v6: bool,
     /// Pending replacement state after `solicit` failed for good (karyos#1569).
     solicit_retry: Option<SolicitRetry>,
+    /// Backoff `(pause_ns, active_since_ns)` carried across replacements
+    /// until the replacement has stayed active for `SOLICIT_RETRY_MAX_NS`.
+    solicit_backoff: Option<(u64, u64)>,
     /// The receiver identity every handle of this key shares (MC-1).
     identity: Option<crate::membership::ReceiverIdentity>,
     /// The conflated lane and the view's table configuration every handle
@@ -2054,6 +2057,7 @@ impl<T: StreamTerms> Network<T> {
             solicit,
             solicit_v6: bind.is_ipv6(),
             solicit_retry: None,
+            solicit_backoff: None,
             identity,
             conflated,
             register_at,
@@ -4143,17 +4147,30 @@ impl<T: StreamTerms> Network<T> {
                 !gone
             });
             for entry in &mut self.subscriptions {
+                if entry.solicit.is_some()
+                    && let Some((_, active_since)) = entry.solicit_backoff
+                    && karyos_sys::host_clock::age_ns(now, active_since) >= SOLICIT_RETRY_MAX_NS
+                {
+                    entry.solicit_backoff = None;
+                }
                 if let Some(solicit) = entry.solicit
                     && self
                         .failed_endpoints
                         .iter()
                         .any(|held| held.endpoint == solicit)
                 {
+                    let pause_ns = entry.solicit_backoff.take().map_or(
+                        SOLICIT_RETRY_INITIAL_NS,
+                        |(prev, _)| {
+                            prev.checked_mul(2)
+                                .map_or(SOLICIT_RETRY_MAX_NS, |next| next.min(SOLICIT_RETRY_MAX_NS))
+                        },
+                    );
                     entry.solicit = None;
                     entry.solicit_retry = Some(SolicitRetry {
                         clear_pending: true,
-                        last_try_at: None,
-                        pause_ns: SOLICIT_RETRY_INITIAL_NS,
+                        last_try_at: Some(now),
+                        pause_ns,
                     });
                 }
             }
@@ -4229,21 +4246,24 @@ impl<T: StreamTerms> Network<T> {
                 }
                 all_posted
             };
-            let next_retry = if let Some(new_ep) = replacement {
+            let (next_retry, next_backoff) = if let Some(new_ep) = replacement {
                 if post_for(Some(new_ep)) {
-                    None
+                    (None, Some((retry.pause_ns, now)))
                 } else {
-                    Some(retry)
+                    (Some(retry), None)
                 }
             } else {
                 if retry.clear_pending && post_for(None) {
                     retry.clear_pending = false;
                 }
-                Some(retry)
+                (Some(retry), None)
             };
             if let Some(entry) = self.subscriptions.get_mut(index) {
                 entry.solicit = replacement;
                 entry.solicit_retry = next_retry;
+                if next_backoff.is_some() {
+                    entry.solicit_backoff = next_backoff;
+                }
             }
         }
         // A send endpoint no publication holds any more retires; one not
