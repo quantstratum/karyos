@@ -661,7 +661,78 @@ fn export_page(records: u64) -> crate::api::ExportPage {
         unknown_records: 3,
         unreadable_records: 0,
         network_journals_refused: crate::api::RefusedReads::default(),
+        dimensions: crate::api::ExportDimensions::default(),
     }
+}
+
+#[test]
+fn trace_export_includes_dimensions_and_record_sampling() {
+    use karyos_trace::{
+        ObservedTime, Point, PublicationId, PublishSampling, Sampling, SamplingClass, TraceIds,
+        TraceRecord,
+    };
+    use std::num::NonZeroU32;
+
+    let page = export_page(0);
+    let json = trace_export(&page);
+    assert!(json.contains("\"dimensions\":{\"backend\":{\"unavailable\":\"not_exported\"},\"backend_mode\":{\"unavailable\":\"not_exported\"},\"protection_class\":{\"unavailable\":\"not_exported\"}}"));
+
+    let mut rec = TraceRecord {
+        point: Point::Publish,
+        publication: PublicationId {
+            driver: [1, 2],
+            registration: 3,
+            stream_id: 1,
+            session_id: 1,
+            incarnation: 4,
+        },
+        lane: 0,
+        position: 64,
+        ids: TraceIds {
+            trace_id: [1, 0],
+            span_id: 2,
+            parent_span_id: 0,
+            message_id: 1,
+        },
+        observed: ObservedTime {
+            time: 100,
+            clock: 1,
+            epoch: 1,
+            uncertainty: 0,
+        },
+        subscriber: None,
+        packet: None,
+        network: None,
+        root: true,
+    };
+    let s1 = PublishSampling::new(
+        Sampling::Sampled(NonZeroU32::new(4).unwrap()),
+        SamplingClass::RootSelected,
+    )
+    .unwrap();
+    let s2 = PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap();
+    let r1 = crate::api::ExportRecord {
+        seq: 1,
+        journal: 1,
+        sequence: 1,
+        payload: rec.encode_publish_with_sampling(s1).unwrap().to_vec(),
+    };
+    rec.position = 128;
+    let r2 = crate::api::ExportRecord {
+        seq: 2,
+        journal: 1,
+        sequence: 2,
+        payload: rec.encode_publish_with_sampling(s2).unwrap().to_vec(),
+    };
+    let r_v4 = crate::api::ExportRecord {
+        seq: 3,
+        journal: 1,
+        sequence: 3,
+        payload: rec.encode().unwrap().to_vec(),
+    };
+    assert_eq!(r1.sampling().unwrap(), Some(s1));
+    assert_eq!(r2.sampling().unwrap(), Some(s2));
+    assert_eq!(r_v4.sampling().unwrap(), None);
 }
 
 /// R-CORE-13: a page states its loss first, then whole records, `next`,
@@ -679,7 +750,7 @@ fn an_export_page_is_encoded_whole() {
         "{whole}"
     );
     assert!(
-        whole.ends_with(r#""next":8,"head":8,"journals":[{"journal":10,"table":"unknown"}],"points":[],"unknown_records":3,"unreadable_records":0,"network_journals_refused":{"attach":null,"before":0,"after":0}}"#),
+        whole.ends_with(r#""next":8,"head":8,"journals":[{"journal":10,"table":"unknown"}],"points":[],"unknown_records":3,"unreadable_records":0,"network_journals_refused":{"attach":null,"before":0,"after":0},"dimensions":{"backend":{"unavailable":"not_exported"},"backend_mode":{"unavailable":"not_exported"},"protection_class":{"unavailable":"not_exported"}}}"#),
         "{whole}"
     );
     assert_eq!(whole.matches(r#"{"seq":"#).count(), 3);
@@ -820,6 +891,7 @@ fn the_largest_record_and_journal_encode_within_their_bounds() {
             before: u64::MAX,
             after: u64::MAX,
         },
+        dimensions: crate::api::ExportDimensions::default(),
     };
     // One record and one journal, the most a reply holds past the bound.
     let one = crate::api::ExportPage {
@@ -966,7 +1038,7 @@ fn an_export_page_states_the_refused_network_journals() {
     };
     assert!(
         trace_export(&page).ends_with(
-            r#""unreadable_records":0,"network_journals_refused":{"attach":null,"before":2,"after":3}}"#
+            r#""unreadable_records":0,"network_journals_refused":{"attach":null,"before":2,"after":3},"dimensions":{"backend":{"unavailable":"not_exported"},"backend_mode":{"unavailable":"not_exported"},"protection_class":{"unavailable":"not_exported"}}}"#
         ),
         "{}",
         trace_export(&page)
