@@ -35,7 +35,8 @@
 //!   from the first one that finds the half out. An answer that arrived is
 //!   served before the bound. It also holds while the agent has no room for the
 //!   call, or has not answered the seat of an endpoint that has to come back;
-//!   the call then follows when there is room, and starts the count again.
+//!   the call then follows as soon as it can. The count starts again when the
+//!   agent answers its `Attach` or makes room: it works then.
 //!   A seat of an endpoint that stays has no bound. Without that bound, as over
 //!   sockets, the table waits. An endpoint that was failing already keeps its
 //!   first error, and [`EndpointEvent::HalfOverdue`] reports the bound.
@@ -386,9 +387,9 @@ struct Entry<B: Backend> {
     /// A retirement could not start since the last poll. Its caller asks again
     /// every cycle for as long as it wants it.
     retire_refused: bool,
-    /// How long an agent has kept it from the reset or the retirement that it
-    /// waits for.
-    wanted: Called,
+    /// How long the sender and the receiver agent have each kept it from the
+    /// reset or the retirement that it waits for.
+    wanted: [Called; 2],
 }
 
 /// The first interval between two requested resets of an endpoint (ns).
@@ -815,7 +816,7 @@ impl<B: Backend> Endpoints<B> {
                     waiting: None,
                     refused_at: None,
                     retire_refused: false,
-                    wanted: Called::default(),
+                    wanted: [Called::default(); 2],
                     state: State::Failing {
                         error: EndpointError::Agent(error.clone()),
                         sender: Fate::Out,
@@ -841,7 +842,7 @@ impl<B: Backend> Endpoints<B> {
             waiting: None,
             refused_at: None,
             retire_refused: false,
-            wanted: Called::default(),
+            wanted: [Called::default(); 2],
         });
         Ok(id)
     }
@@ -1291,9 +1292,17 @@ impl<B: Backend> Endpoints<B> {
             (
                 event,
                 State::Failing {
-                    sender, receiver, ..
+                    sender,
+                    receiver,
+                    called,
+                    ..
                 },
             ) => {
+                // The agent works: it gets the whole bound for the call, which
+                // is in the ring behind its `Attach`. Only its half is out.
+                if matches!(event, AgentEvent::Attached { .. }) {
+                    *called = Called::default();
+                }
                 // Any half in the answer is dropped here, closing it.
                 if matches!(
                     event,
@@ -1378,7 +1387,7 @@ impl<B: Backend> Endpoints<B> {
                     },
                 };
                 entry.state = State::Active;
-                entry.wanted = Called::default();
+                entry.wanted = [Called::default(); 2];
                 on_event(event);
             }
             State::Detaching {
@@ -1502,28 +1511,29 @@ impl<B: Backend> Endpoints<B> {
             && entry
                 .last_reset
                 .is_none_or(|at| elapsed(at, now, entry.backoff));
-        let full = || {
-            [AgentKind::Sender, AgentKind::Receiver]
-                .into_iter()
-                .find(|agent| matches!(link_of(links, *agent).prepare(), Err(AgentError::Busy(_))))
-        };
-        let late = match &entry.state {
-            _ if !(retire || reset) => None,
+        let full = |agent| matches!(link_of(links, agent).prepare(), Err(AgentError::Busy(_)));
+        let agents = [AgentKind::Sender, AgentKind::Receiver];
+        let keeps = match &entry.state {
+            _ if !(retire || reset) => [false; 2],
             State::Attaching {
-                sender: Answer::Pending,
-                ..
-            } => Some(AgentKind::Sender),
-            State::Attaching { .. } => Some(AgentKind::Receiver),
-            State::Active | State::Reopened { .. } => full(),
-            _ => None,
+                sender, receiver, ..
+            } => [sender, receiver].map(|answer| matches!(answer, Answer::Pending)),
+            State::Active | State::Reopened { .. } => agents.map(full),
+            _ => [false; 2],
         };
-        let Some(agent) = late else {
-            entry.wanted = Called::default();
-            return;
-        };
-        if !entry.wanted.expired(now, bound) {
-            return;
+        // Each agent has its own count, which ends when it answers or makes room:
+        // it works then, and the other one may only now be late.
+        let mut late = None;
+        for ((agent, keeps), wanted) in agents.into_iter().zip(keeps).zip(&mut entry.wanted) {
+            if !keeps {
+                *wanted = Called::default();
+            } else if wanted.expired(now, bound) {
+                late = late.or(Some(agent));
+            }
         }
+        let Some(agent) = late else {
+            return;
+        };
         // The seats of a reopened one are still here and go with it.
         if !matches!(entry.state, State::Reopened { .. }) {
             let id = entry.id;

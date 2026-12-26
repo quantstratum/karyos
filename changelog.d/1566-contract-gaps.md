@@ -12,8 +12,11 @@
   what a backend reports of the frames that were in flight at a close: only those
   whose release it has not seen, as `Unknown`. A reset may leave such a frame out
   while the device goes on and can still send it. (#1566)
+- The text of `PendingCause` allows both `GateDenied` and `NotAttempted` for an
+  item behind the ones that a permit covers. (#1566)
 - `Backend::detach_bound` also holds while an agent has no room for the call, or
   has not opened its seat, of an endpoint that is failing or that has to be reset
   or retired. Before, such an endpoint waited without a bound, and a backend could
   not learn that its last one had ended. The late half is called back as soon as
-  there is room; until then no other endpoint opens. (#1566)
+  there is room; until then no other endpoint opens. The bound begins again when
+  the agent opens its seat or makes room, since it works then. (#1566)

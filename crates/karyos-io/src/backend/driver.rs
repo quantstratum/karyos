@@ -195,9 +195,11 @@ pub trait Backend: 'static {
     /// Shared mode the agents have run by then, so zero suits that mode alone.
     ///
     /// The time also counts while the agent has no room for the call, or has not
-    /// opened its seat yet. Once there is room and the call is out, the count
-    /// starts again, so the wait can be twice the bound. An agent that is only
-    /// slow to open a seat, of an endpoint that nobody wants back, has no bound.
+    /// opened its seat yet. It starts again when the agent has opened the seat,
+    /// or has made room for the call: such an agent works, and has the whole
+    /// bound for the next step. One that hangs fails the endpoint one bound after
+    /// the last such sign. An agent that is only slow to open a seat, of an
+    /// endpoint that nobody wants back, has no bound.
     ///
     /// After the bound the driver drops the endpoint, while its agent can still
     /// use the half or open the seat. It calls the half back as soon as it can,
