@@ -35,7 +35,10 @@
 //!   from the first one that finds the half out. An answer that arrived is
 //!   served before the bound. It also holds while the agent has no room for the
 //!   call, or has not answered the seat of an endpoint that has to come back;
-//!   the call then follows when there is room, and starts the count again.
+//!   the call then follows as soon as it can. The count starts again when the
+//!   agent answers its `Attach`, makes room, or took a command from a ring
+//!   that is full again: it works then. A reset that an agent asked for counts
+//!   until no agent is in its way, also when it is not asked for again.
 //!   A seat of an endpoint that stays has no bound. Without that bound, as over
 //!   sockets, the table waits. An endpoint that was failing already keeps its
 //!   first error, and [`EndpointEvent::HalfOverdue`] reports the bound.
@@ -246,9 +249,22 @@ struct Called {
     /// The time from the first of those polls to the last (ns): a clock that
     /// steps back adds nothing, and one that jumps ahead counts.
     waited: u64,
+    /// The commands that the agent had taken at the last poll that found no
+    /// room for the call; `None` when no poll did.
+    taken: Option<u64>,
 }
 
 impl Called {
+    /// The agent has no room for the call and has taken `taken` commands so far.
+    /// One that took any since the last such poll works, although its ring is
+    /// full again, so the count starts again.
+    fn no_room(&mut self, taken: u64) {
+        if self.taken.is_some_and(|before| before != taken) {
+            *self = Self::default();
+        }
+        self.taken = Some(taken);
+    }
+
     /// Whether a half that is still out at `now` is past `bound`. Never at the
     /// first poll, also with a bound of zero: its agent may not have run since
     /// the call.
@@ -386,9 +402,13 @@ struct Entry<B: Backend> {
     /// A retirement could not start since the last poll. Its caller asks again
     /// every cycle for as long as it wants it.
     retire_refused: bool,
-    /// How long an agent has kept it from the reset or the retirement that it
-    /// waits for.
-    wanted: Called,
+    /// An agent asked for a reset that could not start because an agent was in
+    /// the way. It stands until no agent is: the one that asked may be the one
+    /// that hangs, and never ask again.
+    reset_refused: bool,
+    /// How long the sender and the receiver agent have each kept it from the
+    /// reset or the retirement that it waits for.
+    wanted: [Called; 2],
 }
 
 /// The first interval between two requested resets of an endpoint (ns).
@@ -815,7 +835,8 @@ impl<B: Backend> Endpoints<B> {
                     waiting: None,
                     refused_at: None,
                     retire_refused: false,
-                    wanted: Called::default(),
+                    reset_refused: false,
+                    wanted: [Called::default(); 2],
                     state: State::Failing {
                         error: EndpointError::Agent(error.clone()),
                         sender: Fate::Out,
@@ -841,7 +862,8 @@ impl<B: Backend> Endpoints<B> {
             waiting: None,
             refused_at: None,
             retire_refused: false,
-            wanted: Called::default(),
+            reset_refused: false,
+            wanted: [Called::default(); 2],
         });
         Ok(id)
     }
@@ -957,6 +979,9 @@ impl<B: Backend> Endpoints<B> {
             receiver: receiver_gone,
             called: Called::default(),
         };
+        // The wait for the call is over, and is no part of a later one.
+        entry.wanted = [Called::default(); 2];
+        entry.reset_refused = false;
         Ok(())
     }
 
@@ -976,6 +1001,8 @@ impl<B: Backend> Endpoints<B> {
             self.vacated.clear();
         }
         self.polled = now;
+        // Before anything else takes the room that an agent made.
+        self.call_back_gone(links);
         for link in [&links.sender, &links.receiver] {
             while let Some(event) = link.take_event() {
                 if let AgentEvent::ResetRequested { endpoint, standing } = event {
@@ -1152,7 +1179,16 @@ impl<B: Backend> Endpoints<B> {
                     }
                     entry.waiting = Some(epoch);
                 }
-                None => self.counters.bump(|c| &mut c.requests_ignored),
+                None => {
+                    if matches!(entry.state, State::Attaching { .. })
+                        && entry
+                            .last_reset
+                            .is_none_or(|at| elapsed(at, now, entry.backoff))
+                    {
+                        entry.reset_refused = true;
+                    }
+                    self.counters.bump(|c| &mut c.requests_ignored);
+                }
             }
             return;
         }
@@ -1215,7 +1251,12 @@ impl<B: Backend> Endpoints<B> {
                     }
                     // An ordinary one is counted, and leaves a kept standing
                     // request as it is; its owner asks again.
-                    (None, _) => self.counters.bump(|c| &mut c.resets_refused),
+                    (None, entry) => {
+                        if busy && let Some(entry) = entry {
+                            entry.reset_refused = true;
+                        }
+                        self.counters.bump(|c| &mut c.resets_refused);
+                    }
                 }
             }
         }
@@ -1291,9 +1332,17 @@ impl<B: Backend> Endpoints<B> {
             (
                 event,
                 State::Failing {
-                    sender, receiver, ..
+                    sender,
+                    receiver,
+                    called,
+                    ..
                 },
             ) => {
+                // The agent works: it gets the whole bound for the call, which
+                // is in the ring behind its `Attach`. Only its half is out.
+                if matches!(event, AgentEvent::Attached { .. }) {
+                    *called = Called::default();
+                }
                 // Any half in the answer is dropped here, closing it.
                 if matches!(
                     event,
@@ -1378,7 +1427,7 @@ impl<B: Backend> Endpoints<B> {
                     },
                 };
                 entry.state = State::Active;
-                entry.wanted = Called::default();
+                entry.wanted = [Called::default(); 2];
                 on_event(event);
             }
             State::Detaching {
@@ -1428,6 +1477,7 @@ impl<B: Backend> Endpoints<B> {
                     let link = link_of(links, agent);
                     // No room yet: tried again on the next poll.
                     let Ok(prepared) = link.prepare() else {
+                        called.no_room(link.commands_taken());
                         continue;
                     };
                     *fate = match link.commit(prepared, |reply| AgentCommand::Detach {
@@ -1498,32 +1548,44 @@ impl<B: Backend> Endpoints<B> {
         };
         let retire = std::mem::take(&mut entry.retire_refused);
         // Within its interval a reset waits for the clock, not for an agent.
-        let reset = entry.waiting.is_some()
-            && entry
-                .last_reset
-                .is_none_or(|at| elapsed(at, now, entry.backoff));
-        let full = || {
-            [AgentKind::Sender, AgentKind::Receiver]
-                .into_iter()
-                .find(|agent| matches!(link_of(links, *agent).prepare(), Err(AgentError::Busy(_))))
-        };
-        let late = match &entry.state {
-            _ if !(retire || reset) => None,
+        let reset = entry.reset_refused
+            || entry.waiting.is_some()
+                && entry
+                    .last_reset
+                    .is_none_or(|at| elapsed(at, now, entry.backoff));
+        let full = |agent| matches!(link_of(links, agent).prepare(), Err(AgentError::Busy(_)));
+        let agents = [AgentKind::Sender, AgentKind::Receiver];
+        let keeps = match &entry.state {
+            _ if !(retire || reset) => [false; 2],
             State::Attaching {
-                sender: Answer::Pending,
-                ..
-            } => Some(AgentKind::Sender),
-            State::Attaching { .. } => Some(AgentKind::Receiver),
-            State::Active | State::Reopened { .. } => full(),
-            _ => None,
+                sender, receiver, ..
+            } => [sender, receiver].map(|answer| matches!(answer, Answer::Pending)),
+            State::Active | State::Reopened { .. } => agents.map(full),
+            _ => [false; 2],
         };
-        let Some(agent) = late else {
-            entry.wanted = Called::default();
-            return;
-        };
-        if !entry.wanted.expired(now, bound) {
-            return;
+        entry.reset_refused &= keeps != [false; 2];
+        let attaching = matches!(entry.state, State::Attaching { .. });
+        // Each agent has its own count, which ends when it answers or makes room,
+        // and starts again when it took a command although its ring is full: it
+        // works then, and the other one may only now be late.
+        let mut late = None;
+        for ((agent, keeps), wanted) in agents.into_iter().zip(keeps).zip(&mut entry.wanted) {
+            if !keeps {
+                *wanted = Called::default();
+                continue;
+            }
+            // An agent that only owes its answer has no such sign: it can serve
+            // others while the seat does not open.
+            if !attaching {
+                wanted.no_room(link_of(links, agent).commands_taken());
+            }
+            if wanted.expired(now, bound) {
+                late = late.or(Some(agent));
+            }
         }
+        let Some(agent) = late else {
+            return;
+        };
         // The seats of a reopened one are still here and go with it.
         if !matches!(entry.state, State::Reopened { .. }) {
             let id = entry.id;
@@ -1776,6 +1838,8 @@ impl<B: Backend> Endpoints<B> {
         else {
             return;
         };
+        // Both agents made room, so the wait for their answers is a new one.
+        entry.wanted = [Called::default(); 2];
         let id = entry.id;
         if let Err(error) = links
             .sender

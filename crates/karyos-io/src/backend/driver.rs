@@ -136,6 +136,10 @@ pub trait Backend: 'static {
     /// again, with the same request or another one. The endpoint stays
     /// joined and closed meanwhile, and the failed call takes no epoch.
     ///
+    /// An endpoint keeps its share of the backend, such as its queues, from its
+    /// open to its end, also during a reset. So a reopen does not answer
+    /// [`OpenError::NoCapacity`] for what the endpoint had before.
+    ///
     /// # Errors
     ///
     /// Returns [`OpenError::Retired`] when an endpoint of this backend never
@@ -195,9 +199,13 @@ pub trait Backend: 'static {
     /// Shared mode the agents have run by then, so zero suits that mode alone.
     ///
     /// The time also counts while the agent has no room for the call, or has not
-    /// opened its seat yet. Once there is room and the call is out, the count
-    /// starts again, so the wait can be twice the bound. An agent that is only
-    /// slow to open a seat, of an endpoint that nobody wants back, has no bound.
+    /// opened its seat yet. It starts again when the agent has opened the seat,
+    /// or, while there is no room for the call, has taken a command, also when
+    /// others have filled its queue again: such an agent works, and has the whole
+    /// bound for the next step. One that hangs fails the endpoint one bound after
+    /// the last such sign. An agent that is only slow to open a seat, of an
+    /// endpoint that nobody wants back, has no bound. A reset that an agent asked
+    /// for counts as wanted until no agent is in its way.
     ///
     /// After the bound the driver drops the endpoint, while its agent can still
     /// use the half or open the seat. It calls the half back as soon as it can,

@@ -38,6 +38,15 @@
 //!   interface.
 //! - IPv6 multicast hop limit: no `IPV6_MULTICAST_HOPS` setter; only the
 //!   macOS default of 1 (`IPV6_DEFAULT_MULTICAST_HOPS`) is accepted.
+//! - Close-on-exec: macOS has no `SOCK_CLOEXEC`, so `UdpSocket::bind`
+//!   calls `socket` and then `ioctl(FIOCLEX)` as two separate system
+//!   calls. A thread that forks and execs a child process between those
+//!   two calls gives the child a copy of the socket. The child holds the
+//!   copy until it exits, keeping the port in use for that time. The
+//!   wait after a removal (karyos#1573) lasts one second; a child can
+//!   live for hours. The driver cannot stop other threads from starting
+//!   processes (karyos#1581). Linux is not affected: every socket is
+//!   created with `SOCK_CLOEXEC`.
 //!
 //! The data calls neither allocate nor block: the socket is nonblocking
 //! from creation, and `std` builds the C socket address on the stack.

@@ -686,6 +686,10 @@ pub struct SenderCounters {
     /// SMs from a bound receiver whose lane count or receiver id does not
     /// match, ignored.
     pub sm_mismatch: u64,
+    /// SMs of a required receiver refused for another boot id than the one
+    /// that joined: it restarted, and only a new incarnation takes it
+    /// (owner decision M4; karyos#1605).
+    pub sm_boot_changed: u64,
     /// Answered receivers not recorded: the binding table was full of
     /// confirmed bindings.
     pub bindings_full: u64,
@@ -12171,6 +12175,9 @@ impl<T: StreamTerms> SenderRole<T> {
             && let Err(reason) = membership.would_accept(&key, status, now)
         {
             membership.count_rejected(reason);
+            if reason == crate::membership::StatusRejected::BootChanged {
+                self.count(|c| &mut c.sm_boot_changed);
+            }
             return (None, false);
         }
         let index = match found {
