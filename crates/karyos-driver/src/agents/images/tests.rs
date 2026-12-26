@@ -5980,9 +5980,8 @@ type Reader = (
 
 /// The two-path rig with path A2 holding `withheld` datagrams alone (path A
 /// skipped them) when it leaves before sending them: no path sends them.
-/// Then four more messages (100 to 103) go on path A. Returns the image's
-/// lane 0 reader, attached before any message.
-fn abandoned_rig(reliable: bool, withheld: u32) -> (Rig, SlotRef, Reader) {
+/// Returns the image's lane 0 reader, attached before any message.
+fn abandoned_tail(reliable: bool, withheld: u32) -> (Rig, SlotRef, Reader) {
     use karyos_sys::log_buffer::{AppendOptions, Role};
 
     let setup = Setup {
@@ -6013,7 +6012,15 @@ fn abandoned_rig(reliable: bool, withheld: u32) -> (Rig, SlotRef, Reader) {
         .unwrap();
     assert_eq!(counters.exits, 1);
     assert_eq!(counters.copies_abandoned, u64::from(withheld));
-    // Later data on path A shows the receivers the gap.
+    (rig, slot, reader)
+}
+
+/// [`abandoned_tail`], and then four more messages (100 to 103) on path A,
+/// which show the receivers the gap.
+fn abandoned_rig(reliable: bool, withheld: u32) -> (Rig, SlotRef, Reader) {
+    use karyos_sys::log_buffer::AppendOptions;
+
+    let (mut rig, slot, reader) = abandoned_tail(reliable, withheld);
     for i in 0..4u8 {
         let log = rig.log.as_mut().unwrap();
         let _ = log.publications[0]
@@ -6056,6 +6063,58 @@ fn an_abandoned_copy_is_repaired_on_a_reliable_channel() {
     assert!(counters.repaired >= 1, "{counters:?}");
     assert!(rig.agents.sender.role.counters().naks >= 1);
     assert!(rig.agents.sender.role.counters().repairs >= 1);
+}
+
+/// karyos#1661, end to end: nothing follows the datagram that the leaving
+/// path held alone. A heartbeat shows the gap. On a reliable channel the
+/// message arrives by a repair. On an unreliable one it is lost. The image
+/// lives in both and gets the next message.
+#[test]
+fn an_abandoned_last_message_does_not_end_the_image() {
+    use karyos_sys::log_buffer::AppendOptions;
+
+    for reliable in [true, false] {
+        let (mut rig, slot, mut reader) = abandoned_tail(reliable, 1);
+        let mut seen = Vec::new();
+        for _ in 0..1_000 {
+            rig.round(true);
+            while let Some(message) = poll_message(&mut reader.1) {
+                seen.push(message[0]);
+            }
+        }
+        assert_eq!(seen, vec![0; usize::from(reliable)], "reliable {reliable}");
+        assert!(rig.agents.receiver.role.loss_counters(slot).is_some());
+        assert_eq!(rig.events.len(), 1, "{:?}", rig.events);
+        let _ = rig.log.as_mut().unwrap().publications[0]
+            .append(&[1; 900], AppendOptions::default())
+            .unwrap();
+        assert_eq!(read_messages(&mut rig, &mut reader, 1), [1]);
+    }
+}
+
+/// karyos#1661, end to end: a publication that is removed right after its
+/// last message was abandoned. The lane drains, its EOS goes, and the message
+/// arrives during the linger.
+#[test]
+fn a_removal_repairs_an_abandoned_last_message() {
+    let (mut rig, _slot, mut reader) = abandoned_tail(true, 1);
+    let log = rig.log.as_mut().unwrap();
+    log.publications.remove(0);
+    log.conductors[0].seal().unwrap();
+    let publisher = rig.publisher;
+    rig.links
+        .sender
+        .post(|reply| AgentCommand::RemovePublication {
+            reply,
+            endpoint: publisher,
+            alias: alias(),
+            registration: identity().registration_id,
+            linger: 500 * MS,
+        })
+        .unwrap();
+    assert_eq!(read_messages(&mut rig, &mut reader, 1), [0]);
+    let counters = rig.agents.sender.role.counters();
+    assert!(counters.eos_sent >= 1, "{counters:?}");
 }
 
 /// rp-w6, RP-11, end to end: a datagram lost on both paths is NAKed on

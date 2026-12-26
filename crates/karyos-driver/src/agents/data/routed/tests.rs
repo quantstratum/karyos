@@ -2393,11 +2393,13 @@ fn waiting_rig(
                     .unwrap();
             }
         });
-    // Lane 1's repair can be asked for once a later datagram of it left.
+    // Lane 1's first datagram is below its frontier already, given back when
+    // B left (karyos#1661): only a later one that is sent moves it further.
+    assert_eq!(outbound.submitted_high(1), Some(FRAME));
     let _ = log.publications[1]
         .append(&[99; 1000], AppendOptions::default())
         .unwrap();
-    while outbound.submitted_high(1) == Some(0) {
+    while outbound.submitted_high(1) == Some(FRAME) {
         now += SECOND;
         let _ = outbound
             .serve_routes(&mut halves, BUDGET, None, now)
@@ -2926,4 +2928,322 @@ fn a_refused_repair_gives_the_others_of_its_lane_their_turn() {
     }
     let _ = outbound.serve_repair_routes(&mut halves, &mut RepairBudget::default(), 2000);
     assert_eq!(failed(&outbound), 1);
+}
+
+/// Guards `outbound` under `rate`; the guard's word.
+fn guarded(
+    outbound: &mut Outbound,
+    rate: Option<karyos_sys::rate_limit::RatePolicy>,
+) -> Arc<karyos_client::HeapWords> {
+    use karyos_sys::sync::Ordering;
+
+    let word = Arc::new(karyos_client::HeapWords::zeroed(1));
+    word.words()[0].store(karyos_sys::guard::created(), Ordering::Release);
+    assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
+    let spec = GuardSpec {
+        lease: None,
+        handoff_bound: 0,
+        word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
+        cell: Arc::new(karyos_sys::applied_epoch::AppliedEpoch::new()),
+        epoch: 2,
+        empty_since: None,
+        rate,
+        reserve: None,
+        policy: None,
+        frontier: Default::default(),
+    };
+    outbound.guard(spec, 0).unwrap();
+    word
+}
+
+/// Paths A and B, whose sockets take nothing yet, and a reliable
+/// publication of one lane on both, which can repair.
+#[allow(clippy::type_complexity, reason = "a test's parts")]
+fn abandon_rig() -> (
+    Box<Outbound>,
+    TestLog,
+    Vec<(EndpointId, Half<Scripted>)>,
+    [ScriptedSocket; 2],
+    [Seen; 2],
+    SocketsRx<ScriptedSocket>,
+) {
+    let (a, observer_a, seen_a) = path(1, 0);
+    let (b, observer_b, seen_b, rx_b) = path_rx(2, 0);
+    let routes = [
+        (EndpointId(1), SocketAddr::from(([127, 0, 0, 1], 41_000))),
+        (EndpointId(2), SocketAddr::from(([127, 0, 0, 2], 41_000))),
+    ];
+    let (mut outbound, log) = outbound_routed(&routes, ALIAS, TERM, 1, true);
+    let config = crate::agents::repair::RepairConfig::default();
+    outbound
+        .enable_repair(&config, TERM.term_length, repair_identity())
+        .unwrap();
+    let observers = [observer_a, observer_b];
+    (outbound, log, vec![a, b], observers, [seen_a, seen_b], rx_b)
+}
+
+/// karyos#1661: the last datagram of a lane, which the only path that held it
+/// gave back as it left, is below the sent frontier: a repair can send it. It
+/// counts as abandoned and not as sent.
+#[test]
+fn an_abandoned_tail_is_below_the_sent_frontier() {
+    let (mut outbound, mut log, mut halves, [observer_a, _], [seen_a, seen_b], _rx) = abandon_rig();
+    commit(&mut log, 0, 1);
+    outbound.withhold_route(0, 1);
+    outbound.leave_before_serve(1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+    assert!(seen_a.lock().unwrap().is_empty() && seen_b.lock().unwrap().is_empty());
+    assert_eq!(outbound.submitted_high(0), Some(FRAME));
+    assert_eq!(outbound.path_counters(1).unwrap().copies_abandoned, 1);
+    assert_eq!(outbound.counters().submitted, 0);
+    let _ = outbound.nak_on(&first_nak(), MEMBER, (0, true), 2);
+    sent(&observer_a, 1);
+    let mut budget = crate::repair::scheduler::RepairBudget::default();
+    assert_eq!(outbound.serve_repair_routes(&mut halves, &mut budget, 2), 1);
+    assert_eq!(seen_a.lock().unwrap().len(), 1);
+}
+
+/// karyos#1661: the frontier never passes a datagram that a path still holds,
+/// whether it is before the abandoned one or after it.
+#[test]
+fn an_abandoned_copy_does_not_carry_the_frontier_past_a_held_one() {
+    for abandoned_first in [false, true] {
+        let (mut outbound, mut log, mut halves, [observer_a, _], _seen, _rx) = abandon_rig();
+        // A takes one of the two datagrams, B both.
+        for index in 0..2 {
+            if abandoned_first == (index == 0) {
+                outbound.withhold_route(0, 1);
+            }
+            commit(&mut log, index, 1);
+            let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+        }
+        assert_eq!(outbound.routed_pending(0, 0), 1);
+        assert_eq!(outbound.routed_pending(0, 1), 2);
+        outbound.leave_before_serve(1);
+        for now in 2..5 {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+            let high = if abandoned_first { FRAME } else { 0 };
+            assert_eq!(outbound.submitted_high(0), Some(high), "A holds its copy");
+        }
+        sent(&observer_a, 1);
+        let _ = outbound.serve_routes(&mut halves, BUDGET, None, 5).unwrap();
+        assert_eq!(outbound.routed_pending(0, 0), 0);
+        assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
+    }
+}
+
+/// karyos#1661: a copy that a slow path still holds of a datagram another path
+/// sent does not keep the frontier below a later abandoned one.
+#[test]
+fn a_late_copy_does_not_hold_the_frontier_below_an_abandoned_one() {
+    let (mut outbound, mut log, mut halves, [_, observer_b], _seen, _rx) = abandon_rig();
+    sent(&observer_b, 1);
+    commit(&mut log, 0, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+    assert_eq!(outbound.submitted_high(0), Some(FRAME), "B sent it");
+    outbound.withhold_route(0, 1);
+    outbound.leave_before_serve(1);
+    commit(&mut log, 1, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+    assert_eq!(outbound.routed_pending(0, 0), 1, "A holds its copy");
+    assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
+}
+
+/// karyos#1661: a lane that reads again after a reset has abandoned nothing,
+/// also when a path leaves before it took the datagram again.
+#[test]
+fn a_lane_that_reads_again_has_abandoned_nothing() {
+    let (mut outbound, mut log, mut halves, [observer_a, _], [seen_a, _], rx_b) = abandon_rig();
+    outbound.withhold_route(0, 1);
+    commit(&mut log, 0, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+    let _rx_b = reset(&mut halves, 1, rx_b);
+    // No path has room for it yet.
+    outbound.withhold_route(0, 1);
+    outbound.withhold_route(1, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+    assert_eq!(outbound.readers()[0].position(), 0, "it reads again");
+    assert_eq!(outbound.submitted_high(0), Some(0));
+    outbound.leave_before_serve(1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 3).unwrap();
+    assert_eq!(outbound.submitted_high(0), Some(0));
+    outbound.withhold_route(0, 0);
+    sent(&observer_a, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 4).unwrap();
+    assert_eq!(seen_a.lock().unwrap().len(), 1);
+    assert_eq!(outbound.submitted_high(0), Some(FRAME));
+}
+
+/// karyos#1661: a path leaves with all its lanes, so the stall of one lane
+/// abandons the tail of a quiet one, whose frontier passes it too.
+#[test]
+fn the_tail_of_a_quiet_lane_is_abandoned_with_the_path() {
+    let (a, observer_a, _seen_a) = path(1, 0);
+    let (b, _observer_b, _seen_b) = path(2, 1_000);
+    sent(&observer_a, 64);
+    let routes = [
+        (EndpointId(1), SocketAddr::from(([127, 0, 0, 1], 41_000))),
+        (EndpointId(2), SocketAddr::from(([127, 0, 0, 2], 41_000))),
+    ];
+    let (mut outbound, mut log) = outbound_routed(&routes, ALIAS, TERM, 2, false);
+    outbound.set_path_policy(policy());
+    for publication in &mut log.publications {
+        let _ = publication
+            .append(&[0; 1000], AppendOptions::default())
+            .unwrap();
+    }
+    // Only B is there for the first datagram of each lane.
+    let mut halves = vec![b];
+    let _ = outbound
+        .serve_routes(&mut halves, BUDGET, None, 10)
+        .unwrap();
+    halves.insert(0, a);
+    commit(&mut log, 1, 2);
+    let mut highs = Vec::new();
+    for now in [20, 900_000, 1_000_100, 1_000_200] {
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+        highs.push((outbound.submitted_high(0), outbound.submitted_high(1)));
+    }
+    assert_eq!(outbound.path_counters(1).unwrap().copies_abandoned, 2);
+    assert_eq!(highs[1], (Some(0), Some(0)), "B holds them");
+    assert_eq!(highs[3], (Some(3 * FRAME), Some(FRAME)));
+}
+
+/// karyos#1661: the reset of the only path that holds a reliable lane's tail
+/// sends it again. While another path holds a copy the lane reads nothing
+/// again, and a repair can send what only the reset path held.
+#[test]
+fn a_reset_leaves_no_tail_above_the_frontier() {
+    for other_holds in [false, true] {
+        let (mut outbound, mut log, mut halves, [observer_a, observer_b], [seen_a, _], rx_b) =
+            abandon_rig();
+        if other_holds {
+            commit(&mut log, 0, 1);
+            let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+        }
+        outbound.withhold_route(0, 1);
+        commit(&mut log, 1, 1);
+        let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+        assert_eq!(outbound.routed_pending(0, 0), usize::from(other_holds));
+        let before = seen_a.lock().unwrap().len();
+        let _rx_b = reset(&mut halves, 1, rx_b);
+        let _ = outbound.serve_routes(&mut halves, BUDGET, None, 3).unwrap();
+        assert_eq!(outbound.submitted_high(0), Some(0), "nothing left yet");
+        sent(&observer_a, 8);
+        sent(&observer_b, 8);
+        let tried = seen_a.lock().unwrap().len();
+        for now in 4..8 {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+        }
+        let end = if other_holds { 2 * FRAME } else { FRAME };
+        assert_eq!(outbound.submitted_high(0), Some(end));
+        let first: Vec<u8> = seen_a.lock().unwrap()[tried..]
+            .iter()
+            .map(|datagram| datagram[40])
+            .collect();
+        assert_eq!(first, [u8::from(!other_holds)], "{before} before");
+        if other_holds {
+            let mut nak = first_nak();
+            nak.range.start = FRAME;
+            let _ = outbound.nak_on(&nak, MEMBER, (0, true), 9);
+            let mut budget = crate::repair::scheduler::RepairBudget::default();
+            assert_eq!(outbound.serve_repair_routes(&mut halves, &mut budget, 9), 1);
+            assert_eq!(seen_a.lock().unwrap().last().unwrap()[40], 1);
+        }
+    }
+}
+
+/// karyos#1661 with karyos#1635: the repair of an abandoned tail is its first
+/// exposure, so it waits for the rate and pays it, once.
+#[test]
+fn the_repair_of_an_abandoned_tail_pays_the_rate() {
+    let (mut outbound, mut log, mut halves, [observer_a, observer_b], [seen_a, _], _rx) =
+        abandon_rig();
+    let _word = guarded(&mut outbound, Some(message_rate(1)));
+    sent(&observer_a, 8);
+    sent(&observer_b, 8);
+    commit(&mut log, 0, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+    let tokens = |outbound: &Outbound| outbound.guard_gate().unwrap().message_tokens();
+    assert_eq!(tokens(&outbound), Some(0), "the first datagram took it");
+    outbound.withhold_route(0, 1);
+    outbound.leave_before_serve(1);
+    commit(&mut log, 1, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+    assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
+    let guard = outbound.guard_gate().unwrap();
+    assert_eq!(guard.unsent(0, FRAME, 2 * FRAME), Some((FRAME, 2 * FRAME)));
+    let mut nak = first_nak();
+    nak.range.start = FRAME;
+    let _ = outbound.nak_on(&nak, MEMBER, (0, true), 3);
+    let mut repair = |outbound: &mut Outbound, now| {
+        let mut budget = crate::repair::scheduler::RepairBudget::default();
+        outbound.serve_repair_routes(&mut halves, &mut budget, now)
+    };
+    assert_eq!(repair(&mut outbound, 4), 0, "no token");
+    assert_eq!(repair(&mut outbound, 2 * SECOND), 1);
+    assert_eq!(tokens(&outbound), Some(0), "it paid");
+    assert_eq!(seen_a.lock().unwrap().len(), 2);
+    // Asked for once more it is a repair like any other, and free.
+    let _ = outbound.nak_on(&nak, MEMBER, (0, true), 2 * SECOND + 500_000_000);
+    assert_eq!(repair(&mut outbound, 2 * SECOND + 500_000_000), 1);
+}
+
+/// karyos#1661: what a path gives back on a lane that its guard aborts stays
+/// above the frontier: nothing sends it any more.
+#[test]
+fn a_guards_abort_does_not_move_the_frontier() {
+    for close_first in [false, true] {
+        let (mut outbound, mut log, mut halves, _observers, _seen, _rx) = abandon_rig();
+        let word = guarded(&mut outbound, None);
+        outbound.withhold_route(0, 1);
+        commit(&mut log, 0, 1);
+        let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+        assert_eq!(outbound.routed_pending(0, 1), 1);
+        let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
+        if close_first {
+            let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+        }
+        outbound.leave_before_serve(1);
+        for now in 3..6 {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+        }
+        assert_eq!(outbound.routed_pending(0, 1), 0);
+        assert_eq!(outbound.submitted_high(0), Some(0), "first {close_first}");
+    }
+}
+
+/// karyos#1661: a lane whose last datagram was abandoned drains to its seal
+/// and sends its EOS, and the linger still repairs the datagram.
+#[test]
+fn an_abandoned_tail_does_not_hold_the_eos() {
+    let (mut outbound, mut log, mut halves, [observer_a, _], [seen_a, _], _rx) = abandon_rig();
+    outbound.withhold_route(0, 1);
+    outbound.leave_before_serve(1);
+    commit(&mut log, 0, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+    log.publications.clear();
+    log.conductors[0].seal().unwrap();
+    let _ = log.conductors[0].duty_cycle().unwrap();
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+    sent(&observer_a, 8);
+    outbound.begin_removal(1, 1_000, 100);
+    let step = outbound.serve_removal_routes(&mut halves, 10);
+    assert_eq!((step.sent, step.gave_up), (1, false), "{step:?}");
+    let _ = outbound.nak_on(&first_nak(), MEMBER, (0, true), 20);
+    let mut budget = crate::repair::scheduler::RepairBudget::default();
+    assert_eq!(
+        outbound.serve_repair_routes(&mut halves, &mut budget, 20),
+        1
+    );
+    let lengths: Vec<usize> = seen_a.lock().unwrap().iter().map(Vec::len).collect();
+    assert_eq!(lengths, [32, 1032], "the EOS, then the repair");
 }
