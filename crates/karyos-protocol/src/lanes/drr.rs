@@ -20,7 +20,10 @@
 //!    before any credit (owner decision P3: budget exhaustion suspends the
 //!    visit and keeps the deficit). A lane with nothing eligible loses its
 //!    unused deficit, which the report counts as forfeited, and the cursor
-//!    advances without crediting it.
+//!    advances without crediting it. A lane whose head is held by an
+//!    admission rate limit (`Probe::Held`) keeps its deficit and visit:
+//!    the cursor advances with no forfeit and no credit reset, and the lane
+//!    is recorded as waiting if none waits already (karyos#1644).
 //! 3. An eligible visit not yet credited receives the lane's quantum once,
 //!    with a checked sum; a visit resumed by a later call is not credited
 //!    again.
@@ -285,7 +288,9 @@ pub struct Drr {
     config: DrrConfig,
     deficit: [u64; MAX_LANES],
     cursor: usize,
-    credited: bool,
+    credited: [bool; MAX_LANES],
+    /// A lane whose head the rate limiter is holding; persists across calls.
+    waiting: Option<usize>,
     #[cfg(test)]
     pub(crate) faults: Faults,
 }
@@ -298,7 +303,8 @@ impl Drr {
             config,
             deficit: [0; MAX_LANES],
             cursor: 0,
-            credited: false,
+            credited: [false; MAX_LANES],
+            waiting: None,
             #[cfg(test)]
             faults: Faults::default(),
         }
@@ -327,7 +333,7 @@ impl Drr {
     /// Whether the visit under the cursor has received its quantum.
     #[must_use]
     pub fn in_visit(&self) -> bool {
-        self.credited
+        self.credited[self.cursor]
     }
 
     /// Serves `source` within `budget`, resuming the round where the last
@@ -365,8 +371,6 @@ impl Drr {
         // Consecutive lanes found with nothing eligible: a full pass of
         // them ends the call.
         let mut ineligible = 0;
-        let mut first_held: Option<usize> = None;
-        let mut just_served: Option<usize> = None;
         loop {
             // No budget left: suspend before any probe (step 1).
             let Some(left) = work.checked_sub(1) else {
@@ -384,7 +388,6 @@ impl Drr {
             let overflow = DrrError::Overflow { lane };
             match source.probe(lane) {
                 Probe::Ineligible => {
-                    just_served = None;
                     let lost = self.deficit.get(lane).copied().unwrap_or(0);
                     let entry = report.lanes.get_mut(lane).ok_or(overflow)?;
                     entry.forfeited = entry.forfeited.checked_add(lost).ok_or(overflow)?;
@@ -394,33 +397,38 @@ impl Drr {
                     self.advance(report)?;
                     ineligible += 1;
                     if ineligible >= self.config.lanes {
-                        if let Some(held) = first_held {
-                            self.cursor = held;
-                        }
                         return Ok(Stop::Idle);
                     }
                 }
                 Probe::Held => {
-                    if just_served != Some(lane) {
-                        first_held.get_or_insert(lane);
+                    // Keep the deficit and the visit (rules 2–3): the head
+                    // is waiting for the rate bucket; nothing is forfeited.
+                    if self.waiting.is_none() {
+                        self.waiting = Some(lane);
                     }
-                    just_served = None;
-                    let lost = self.deficit.get(lane).copied().unwrap_or(0);
-                    let entry = report.lanes.get_mut(lane).ok_or(overflow)?;
-                    entry.forfeited = entry.forfeited.checked_add(lost).ok_or(overflow)?;
-                    if let Some(deficit) = self.deficit.get_mut(lane) {
-                        *deficit = 0;
-                    }
-                    self.advance(report)?;
+                    self.advance_held(report)?;
                     ineligible += 1;
                     if ineligible >= self.config.lanes {
-                        if let Some(held) = first_held {
-                            self.cursor = held;
-                        }
                         return Ok(Stop::Idle);
                     }
                 }
                 Probe::Eligible { charge } => {
+                    // Rule 4: while another lane waits for rate tokens, only
+                    // heads already covered by the existing deficit may go.
+                    if let Some(w) = self.waiting {
+                        if w != lane {
+                            let current = self.deficit.get(lane).copied().unwrap_or(0);
+                            if charge > current {
+                                // Would need a quantum (new tokens): hold it.
+                                self.advance_held(report)?;
+                                ineligible += 1;
+                                if ineligible >= self.config.lanes {
+                                    return Ok(Stop::Idle);
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     ineligible = 0;
                     if charge == 0 || charge > self.config.max_charge {
                         return Err(DrrError::InvalidCharge {
@@ -435,14 +443,14 @@ impl Drr {
                         return Ok(Stop::BytesLimited { lane, charge });
                     }
                     let deficit = self.deficit.get(lane).copied().unwrap_or(0);
-                    let deficit = if self.credited {
+                    let deficit = if self.credited[lane] {
                         deficit
                     } else {
                         let quantum = self.config.quantum(lane).ok_or(overflow)?;
                         let credited = deficit.checked_add(quantum).ok_or(overflow)?;
                         let entry = report.lanes.get_mut(lane).ok_or(overflow)?;
                         entry.credits = entry.credits.checked_add(1).ok_or(overflow)?;
-                        self.credited = true;
+                        self.credited[lane] = true;
                         credited
                     };
                     if let Some(slot) = self.deficit.get_mut(lane) {
@@ -457,7 +465,12 @@ impl Drr {
                     let entry = report.lanes.get_mut(lane).ok_or(overflow)?;
                     match source.serve(lane) {
                         Service::Served => {
-                            just_served = Some(lane);
+                            if self.waiting == Some(lane) {
+                                // The wait is over; other lanes may take
+                                // tokens again.
+                                self.waiting = None;
+                                ineligible = 0;
+                            }
                             let served_bytes =
                                 entry.served_bytes.checked_add(charge).ok_or(overflow)?;
                             let served_frames =
@@ -502,7 +515,27 @@ impl Drr {
     /// wrapping completes a round.
     fn advance(&mut self, report: &mut Report) -> Result<(), DrrError> {
         let lane = self.cursor;
-        self.credited = false;
+        if self.waiting == Some(lane) {
+            self.waiting = None;
+        }
+        self.credited[lane] = false;
+        match lane.checked_add(1).filter(|next| *next < self.config.lanes) {
+            Some(next) => self.cursor = next,
+            None => {
+                report.rounds = report
+                    .rounds
+                    .checked_add(1)
+                    .ok_or(DrrError::Overflow { lane })?;
+                self.cursor = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the cursor without ending the visit: the lane is rate-held and
+    /// its deficit and credit state are preserved for when it is served.
+    fn advance_held(&mut self, report: &mut Report) -> Result<(), DrrError> {
+        let lane = self.cursor;
         match lane.checked_add(1).filter(|next| *next < self.config.lanes) {
             Some(next) => self.cursor = next,
             None => {
@@ -519,11 +552,11 @@ impl Drr {
     #[cfg(test)]
     fn inject_call_faults(&mut self) {
         if self.faults.credit_on_resume {
-            self.credited = false;
+            self.credited[self.cursor] = false;
         }
         if self.faults.restart_cursor {
             self.cursor = 0;
-            self.credited = false;
+            self.credited = [false; MAX_LANES];
         }
     }
 

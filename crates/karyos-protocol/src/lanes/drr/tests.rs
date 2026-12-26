@@ -757,3 +757,151 @@ fn a_saturated_lane_three_is_served_every_open_round() {
         .0
     );
 }
+
+/// A model that can return `Probe::Held` for specific lanes on demand.
+#[derive(Debug, Default)]
+struct HeldModel {
+    inner: Model,
+    /// Lanes that return `Probe::Held` instead of their natural probe.
+    held: [bool; MAX_LANES],
+}
+
+impl HeldModel {
+    fn with(queues: &[&[u64]]) -> Self {
+        Self {
+            inner: Model::with(queues),
+            held: [false; MAX_LANES],
+        }
+    }
+
+    fn set_held(&mut self, lane: usize, held: bool) {
+        self.held[lane] = held;
+    }
+}
+
+impl LaneSource for HeldModel {
+    fn probe(&mut self, lane: usize) -> Probe {
+        if self.held[lane] {
+            return Probe::Held;
+        }
+        self.inner.probe(lane)
+    }
+
+    fn serve(&mut self, lane: usize) -> Service {
+        self.inner.serve(lane)
+    }
+}
+
+/// A held lane keeps its deficit (rule 2) and the cursor advances without
+/// resetting the credit (rule 3).
+#[test]
+fn a_held_lane_keeps_deficit_and_visit() {
+    // Lane 0: saturated with charge 100; quantum 1000.
+    // Lane 1: one head of 200; held on the first call then freed.
+    let mut drr = drr(&[1000, 1000], 500);
+    let mut src = HeldModel::with(&[&[], &[200]]);
+    src.inner.saturate[0] = Some(100);
+
+    // First call: lane 0 runs; lane 1 is held.
+    src.set_held(1, true);
+    let r = drr.run(
+        Budget {
+            work: 20,
+            bytes: u64::MAX,
+        },
+        &mut src,
+    );
+    assert_eq!(r.lanes[1].forfeited, 0, "held lane must not forfeit");
+    assert!(
+        r.lanes[0].served_frames > 0,
+        "lane 0 served while lane 1 held"
+    );
+
+    // The hold cleared waiting=Some(1); next call lane 1 is freed.
+    src.set_held(1, false);
+    let r2 = drr.run(
+        Budget {
+            work: 20,
+            bytes: u64::MAX,
+        },
+        &mut src,
+    );
+    assert_eq!(r2.lanes[1].served_frames, 1, "lane 1 served after hold");
+    assert_eq!(
+        r2.lanes[1].credits, 1,
+        "lane 1 gets its quantum on the freed visit"
+    );
+}
+
+/// While lane 0 is waiting, lane 1 may not draw a new quantum (rule 4).
+#[test]
+fn a_waiting_lane_blocks_other_lanes_from_taking_quantum() {
+    // Quantum 1000, max_charge 100.
+    // Lane 0: one head of 100 — will be held on the second call.
+    // Lane 1: one head of 100 — blocked by the hold (no existing deficit).
+    let mut drr = drr(&[1000, 1000], 100);
+    let mut src = HeldModel::with(&[&[100], &[100]]);
+
+    // First call: both lanes run freely.
+    let r = drr.run(ALL, &mut src);
+    assert_eq!(r.lanes[0].credits, 1);
+    assert_eq!(r.lanes[1].credits, 1);
+    assert_eq!(r.lanes[0].served_frames, 1);
+    assert_eq!(r.lanes[1].served_frames, 1);
+
+    // Refill for the second call.
+    src.inner.queues[0].push_back(100);
+    src.inner.queues[1].push_back(100);
+
+    // After the first call the cursor is at lane 1.  Hold lane 1 so it
+    // becomes the waiting lane on the second call before lane 0 is probed.
+    // Lane 0 has deficit=0; its head needs a quantum, but lane 1 is
+    // waiting — it is held by the DRR and gets no credit.
+    src.set_held(1, true);
+    let r2 = drr.run(ALL, &mut src);
+    assert_eq!(r2.lanes[1].forfeited, 0, "waiting lane must not forfeit");
+    assert_eq!(
+        r2.lanes[0].credits, 0,
+        "no new quantum while waiting lane is set"
+    );
+    assert_eq!(
+        r2.lanes[0].served_frames, 0,
+        "lane 0 blocked: needs quantum"
+    );
+}
+
+/// With unequal quanta and unequal charges, proportional fairness holds
+/// once the waiting lane is released.
+#[test]
+fn unequal_lanes_reach_proportional_service() {
+    // Lane 0: quantum 100 (low priority).
+    // Lane 1: quantum 400 (high priority).
+    // Both always saturated with charge 1.
+    let mut drr = drr(&[100, 400], 100);
+    let mut src = Model::default();
+    src.saturate[0] = Some(1);
+    src.saturate[1] = Some(1);
+    // Refill both.
+    for i in 0..8 {
+        src.queues[i % 2].push_back(1);
+    }
+
+    let mut totals = Totals::default();
+    for _ in 0..50 {
+        totals.add(&drr.run(
+            Budget {
+                work: 20,
+                bytes: u64::MAX,
+            },
+            &mut src,
+        ));
+    }
+    // Lane 1 should serve roughly 4× what lane 0 served.
+    let ratio = totals.frames[1] as f64 / totals.frames[0].max(1) as f64;
+    assert!(
+        ratio > 2.5 && ratio < 6.0,
+        "expected ~4:1 ratio, got {ratio:.2} ({}/{}) ",
+        totals.frames[1],
+        totals.frames[0]
+    );
+}

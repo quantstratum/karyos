@@ -9,6 +9,10 @@ release may break APIs, wire formats and shared-memory layouts.
 
 ## [Unreleased]
 
+### Changed
+
+- `Probe::Held` in the DRR no longer forfeits a lane's deficit: the head is waiting for the admission rate bucket to refill, so the visit is preserved and the cursor advances with no forfeit and no credit reset. A held lane is recorded as the waiting lane if none waits already; while it waits, other lanes may serve only heads already covered by their existing deficit and may not draw a new quantum, so the rate bucket is not consumed until the waiting lane's head has been paid (karyos#1644). The `karyos-protocol` crate (`Drr`) is the only consumer of `Probe::Held`; the behaviour of `karyos-io` and `karyos-driver` changes with it.
+
 ## [0.1.0-alpha.9]: 2026-12-22
 
 ### Added
