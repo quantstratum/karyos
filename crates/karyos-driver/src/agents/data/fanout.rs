@@ -216,6 +216,9 @@ struct TargetLane {
     /// matches no staged ticket, as the reopen cleared them, so it never
     /// records one.
     hole: Option<(u64, u64)>,
+    /// Where heads that left since the `hole` began ended, in order: a frame
+    /// starts there. At most [`HOLE_ENDS`], spread over it.
+    hole_ends: VecDeque<u64>,
     /// A catch-up range waiting for a job in the destination's share.
     catch_up: Option<(u64, u64)>,
     /// The catch-up job now serving part of that range, if any.
@@ -228,6 +231,9 @@ struct TargetLane {
     /// A head was submitted this cycle.
     submitted: bool,
 }
+
+/// The ends a lane keeps inside its hole.
+const HOLE_ENDS: usize = 16;
 
 impl TargetLane {
     /// A staged head ending at `next` left `how`: a submitted one raises
@@ -251,15 +257,37 @@ impl TargetLane {
                 *to = next.max(*to);
             }
         }
+        if self.hole.is_some() {
+            if self.hole_ends.len() >= HOLE_ENDS {
+                // The one with the least around it goes, so the others still
+                // span the hole.
+                let around = |at: usize| {
+                    let before = at.checked_sub(1).and_then(|at| self.hole_ends.get(at));
+                    let after = self.hole_ends.get(at.saturating_add(1)).unwrap_or(&next);
+                    after.saturating_sub(before.copied().unwrap_or(0))
+                };
+                if let Some(at) = (0..self.hole_ends.len()).min_by_key(|at| around(*at)) {
+                    self.hole_ends.remove(at);
+                }
+            }
+            self.hole_ends.push_back(next);
+        }
     }
 
     /// The destination consumed the lane below `consumed`, which the `hole`
-    /// no longer covers: repairs filled it there.
+    /// no longer covers: repairs filled it there. It begins at the last head
+    /// that ended there.
     fn consumed(&mut self, consumed: u64) {
-        self.hole = self
-            .hole
-            .filter(|(_, to)| consumed < *to)
-            .map(|(from, to)| (from.max(consumed), to));
+        while let Some(end) = self.hole_ends.front().copied()
+            && end <= consumed
+        {
+            self.hole_ends.pop_front();
+            self.hole = self.hole.map(|(from, to)| (from.max(end), to));
+        }
+        self.hole = self.hole.filter(|(from, to)| consumed < *to && from < to);
+        if self.hole.is_none() {
+            self.hole_ends.clear();
+        }
     }
 
     /// After an endpoint reset with the readers at `position`: what this
@@ -268,6 +296,7 @@ impl TargetLane {
     /// waiting (MD-20, karyos#802). Nothing when it has it all.
     fn catch_up_after_reset(&mut self, position: u64) {
         let start = self.hole.take().map_or(self.high, |(from, _)| from);
+        self.hole_ends.clear();
         let from = self
             .catch_up
             .map_or(start, |(pending, _)| pending.min(start));
@@ -394,6 +423,7 @@ impl Target {
                     sent: *join,
                     unsent: false,
                     hole: None,
+                    hole_ends: VecDeque::with_capacity(HOLE_ENDS),
                     catch_up: None,
                     catch_up_job: None,
                     catch_up_to: 0,
@@ -2951,6 +2981,7 @@ mod tests {
             sent: high,
             unsent: false,
             hole: None,
+            hole_ends: VecDeque::new(),
             catch_up: None,
             catch_up_job: None,
             catch_up_to: 0,
@@ -3020,15 +3051,37 @@ mod tests {
         assert_eq!(lane.hole, Some((2_000, 4_000)));
         lane.consumed(1_000);
         assert_eq!(lane.hole, Some((2_000, 4_000)));
+        lane.consumed(2_500);
+        assert_eq!(lane.hole, Some((2_000, 4_000)));
         lane.consumed(3_000);
+        assert_eq!(lane.hole, Some((3_000, 4_000)));
+        lane.consumed(3_500);
         assert_eq!(lane.hole, Some((3_000, 4_000)));
         lane.consumed(4_000);
         assert_eq!(lane.hole, None);
+        assert!(lane.hole_ends.is_empty());
         // The next one begins anew.
         lane.left(6_000, Left::Returned);
         lane.left(7_000, Left::Submitted);
         lane.catch_up_after_reset(7_000);
         assert_eq!(lane.catch_up, Some((5_000, 7_000)));
+        assert!(lane.hole_ends.is_empty());
+
+        // Of a long one the ends are kept further apart.
+        let mut lane = lane_at(0);
+        for end in 1..=100 {
+            lane.left(end * 100, Left::Returned);
+            assert!(lane.hole_ends.len() <= HOLE_ENDS);
+        }
+        lane.consumed(9_950);
+        assert_eq!(lane.hole, Some((9_900, 10_000)));
+        let mut lane = lane_at(0);
+        for end in 1..=100 {
+            lane.left(end * 100, Left::Returned);
+        }
+        lane.consumed(5_050);
+        let (from, _) = lane.hole.unwrap();
+        assert!((3_000..=5_000).contains(&from) && from % 100 == 0, "{from}");
     }
 
     /// karyos#890 review: an outcome of a head staged before a reset that

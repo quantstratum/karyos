@@ -95,6 +95,8 @@ struct Net {
     guard: Option<GuardHandle>,
     /// How each image ended.
     ends: Vec<Option<Terminal>>,
+    /// The receiver that stands still, if one does.
+    still: Option<usize>,
 }
 
 /// What decides when a head of the publication may leave.
@@ -227,13 +229,18 @@ impl Net {
             sent: 0,
             guard,
             ends: vec![None; count],
+            still: None,
         }
     }
 
     /// One duty cycle of every driver; each message arrives once, in order.
     fn cycle(&mut self) {
         let _ = self.from.do_work().unwrap();
-        for ((driver, _, reader, seen), end) in self.to.iter_mut().zip(&mut self.ends) {
+        let ends = self.ends.iter_mut().enumerate();
+        for ((driver, _, reader, seen), (at, end)) in self.to.iter_mut().zip(ends) {
+            if self.still == Some(at) {
+                continue;
+            }
             let _ = driver.do_work().unwrap();
             let poll = reader.poll(
                 |bytes, _, _| {
@@ -493,6 +500,36 @@ fn a_tail_lost_in_a_wait_arrives() {
         let after = sent_to(&net);
         assert!(before.is_disjoint(&after), "{before:?} {after:?}");
         assert_eq!(before.len() + after.len(), 4 * count, "{staged}");
+    }
+}
+
+/// karyos#1634: a reset soon after a wait, with the receivers at different
+/// positions, ends no image: each one gets what it lacks.
+#[test]
+fn a_reset_soon_after_a_wait_ends_no_image() {
+    // The datagrams that leave before the link goes down, the messages, and
+    // the cycles up to the reset.
+    let waits = [(9, 3, 140), (4, 2, 170), (10, 4, 110), (6, 2, 200)];
+    for still in 0..4 {
+        for (after, messages, cycles) in waits {
+            let mut net = Net::new(3, &[]);
+            net.carry(4);
+            for cycles in [cycles / 2, cycles] {
+                net.still = Some(still);
+                net.handle.down_after(after);
+                net.offer(messages);
+                net.cycles(20);
+                net.handle.down_after(u32::MAX);
+                net.link_up();
+                net.cycles(cycles);
+            }
+            net.still = None;
+            net.handle
+                .cause(Fault::HalfFails(AgentKind::Sender))
+                .unwrap();
+            net.arrives();
+            assert_eq!(net.ends, [None; 3]);
+        }
     }
 }
 
