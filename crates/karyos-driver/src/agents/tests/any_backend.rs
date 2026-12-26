@@ -1274,6 +1274,73 @@ fn an_endpoint_that_cannot_be_called_back_fails_at_the_bound() {
     }
 }
 
+/// A command that the agent took shows that it works, also when others filled its
+/// ring again before the table looked: the driver posts some before it polls.
+/// One that hangs then has the bound from that look on.
+#[test]
+fn a_ring_that_is_filled_again_starts_the_bound_again() {
+    for call in [Call::Reset, Call::Retire] {
+        for (busy, _) in AGENTS {
+            for (bound, held_up) in [(BOUND, 100), (Duration::ZERO, 0)] {
+                let what = format!("{call:?} {busy:?} {bound:?}");
+                let mut backend = Local::new();
+                backend.detach_bound = Some(bound);
+                let mut rig = Rig::with(backend, small());
+                let (id, _observer) = rig.open();
+                assert_eq!(rig.next(), EndpointEvent::Opened(id));
+                fill(&rig, busy);
+                want(&mut rig, call, id, true);
+                assert_eq!(rig.poll(0), [], "{what}");
+                for round in 1..=2 {
+                    rig.work(busy);
+                    fill(&rig, busy);
+                    want(&mut rig, call, id, false);
+                    assert_eq!(rig.poll(round * held_up), [], "{what} {round}");
+                }
+                want(&mut rig, call, id, false);
+                let failed = EndpointEvent::Failed {
+                    endpoint: id,
+                    error: EndpointError::DetachBound { agent: busy, bound },
+                };
+                assert_eq!(rig.poll(3 * held_up), [failed], "{what}");
+            }
+        }
+    }
+}
+
+/// The same for the other half of an endpoint that is failing.
+#[test]
+fn a_ring_that_is_filled_again_starts_the_bound_of_a_failing_endpoint_again() {
+    for (refuses, late) in AGENTS {
+        for (bound, held_up) in [(BOUND, 100), (Duration::ZERO, 0)] {
+            let mut backend = Local::new();
+            backend.detach_bound = Some(bound);
+            backend.refuse = Some(refuses);
+            let mut rig = Rig::with(backend, small());
+            let (id, _observer) = rig.open();
+            rig.work(refuses);
+            rig.work(late);
+            fill(&rig, late);
+            assert_eq!(rig.poll(0), []);
+            for round in 1..=2 {
+                rig.work(late);
+                fill(&rig, late);
+                assert_eq!(rig.poll(round * held_up), [], "{late:?} {bound:?}");
+            }
+            let overdue = EndpointEvent::HalfOverdue {
+                endpoint: id,
+                agent: late,
+                bound,
+            };
+            let failed = EndpointEvent::Failed {
+                endpoint: id,
+                error: EndpointError::Open(REFUSED),
+            };
+            assert_eq!(rig.poll(3 * held_up), [overdue, failed], "{late:?}");
+        }
+    }
+}
+
 /// An endpoint that nobody wants back has no bound, however long an agent takes
 /// for its `Attach` or its ring is full. A wish that ends takes its count with
 /// it.

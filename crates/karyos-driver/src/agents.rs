@@ -2783,6 +2783,13 @@ impl<B: Backend, T: StreamTerms> AgentLink<B, T> {
         self.events.try_post(event).is_ok()
     }
 
+    /// How many commands the agent has taken so far, modulo 2^64: a change shows
+    /// that it works, also when the ring is full again.
+    #[must_use]
+    fn commands_taken(&self) -> u64 {
+        self.commands.taken()
+    }
+
     /// Takes the agent's oldest event.
     #[must_use]
     pub fn take_event(&self) -> Option<AgentEvent<B, T>> {

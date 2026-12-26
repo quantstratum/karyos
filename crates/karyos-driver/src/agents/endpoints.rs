@@ -36,7 +36,8 @@
 //!   served before the bound. It also holds while the agent has no room for the
 //!   call, or has not answered the seat of an endpoint that has to come back;
 //!   the call then follows as soon as it can. The count starts again when the
-//!   agent answers its `Attach` or makes room: it works then.
+//!   agent answers its `Attach`, makes room, or took a command from a ring
+//!   that is full again: it works then.
 //!   A seat of an endpoint that stays has no bound. Without that bound, as over
 //!   sockets, the table waits. An endpoint that was failing already keeps its
 //!   first error, and [`EndpointEvent::HalfOverdue`] reports the bound.
@@ -247,9 +248,22 @@ struct Called {
     /// The time from the first of those polls to the last (ns): a clock that
     /// steps back adds nothing, and one that jumps ahead counts.
     waited: u64,
+    /// The commands that the agent had taken at the last poll that found no
+    /// room for the call; `None` when no poll did.
+    taken: Option<u64>,
 }
 
 impl Called {
+    /// The agent has no room for the call and has taken `taken` commands so far.
+    /// One that took any since the last such poll works, although its ring is
+    /// full again, so the count starts again.
+    fn no_room(&mut self, taken: u64) {
+        if self.taken.is_some_and(|before| before != taken) {
+            *self = Self::default();
+        }
+        self.taken = Some(taken);
+    }
+
     /// Whether a half that is still out at `now` is past `bound`. Never at the
     /// first poll, also with a bound of zero: its agent may not have run since
     /// the call.
@@ -1437,6 +1451,7 @@ impl<B: Backend> Endpoints<B> {
                     let link = link_of(links, agent);
                     // No room yet: tried again on the next poll.
                     let Ok(prepared) = link.prepare() else {
+                        called.no_room(link.commands_taken());
                         continue;
                     };
                     *fate = match link.commit(prepared, |reply| AgentCommand::Detach {
@@ -1521,13 +1536,22 @@ impl<B: Backend> Endpoints<B> {
             State::Active | State::Reopened { .. } => agents.map(full),
             _ => [false; 2],
         };
-        // Each agent has its own count, which ends when it answers or makes room:
-        // it works then, and the other one may only now be late.
+        let attaching = matches!(entry.state, State::Attaching { .. });
+        // Each agent has its own count, which ends when it answers or makes room,
+        // and starts again when it took a command although its ring is full: it
+        // works then, and the other one may only now be late.
         let mut late = None;
         for ((agent, keeps), wanted) in agents.into_iter().zip(keeps).zip(&mut entry.wanted) {
             if !keeps {
                 *wanted = Called::default();
-            } else if wanted.expired(now, bound) {
+                continue;
+            }
+            // An agent that only owes its answer has no such sign: it can serve
+            // others while the seat does not open.
+            if !attaching {
+                wanted.no_room(link_of(links, agent).commands_taken());
+            }
+            if wanted.expired(now, bound) {
                 late = late.or(Some(agent));
             }
         }

@@ -196,7 +196,8 @@ pub trait Backend: 'static {
     ///
     /// The time also counts while the agent has no room for the call, or has not
     /// opened its seat yet. It starts again when the agent has opened the seat,
-    /// or has made room for the call: such an agent works, and has the whole
+    /// or, while there is no room for the call, has taken a command, also when
+    /// others have filled its queue again: such an agent works, and has the whole
     /// bound for the next step. One that hangs fails the endpoint one bound after
     /// the last such sign. An agent that is only slow to open a seat, of an
     /// endpoint that nobody wants back, has no bound.

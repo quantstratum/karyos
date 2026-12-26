@@ -19,4 +19,5 @@
   or retired. Before, such an endpoint waited without a bound, and a backend could
   not learn that its last one had ended. The late half is called back as soon as
   there is room; until then no other endpoint opens. The bound begins again when
-  the agent opens its seat or makes room, since it works then. (#1566)
+  the agent opens its seat, or takes a command while its queue has no room for the
+  call, since it works then. (#1566)
