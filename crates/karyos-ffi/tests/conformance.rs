@@ -179,6 +179,7 @@ fn suite_runs_on(library: [u32; 3]) -> bool {
 /// `fork` until its `exec`. Holding this lock across port-pick and
 /// spawn means no other child can inherit the picked port's socket,
 /// because the socket is not open yet when spawn runs.
+#[cfg(target_os = "linux")]
 static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `test_ports`: a process starts at its own offset and walks the range,
