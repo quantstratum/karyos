@@ -5,8 +5,8 @@
   it got its tokens back though it may have left; and a reliable lane that
   read it again after a reset, or a repair of it, could pay a second time.
   What a lane reads again after a reset takes no tokens now if it was paid
-  for. One reset sends at most the retransmit window again without
-  tokens, or what a required receiver that lags further has not consumed.
+  for. What one reset sends again without tokens is at most what the
+  publication still keeps for its receivers.
   At least a second lies between two resets that the driver makes on its own.
   After a reset a lane may pack its messages into other datagrams: one that
   holds a message that was paid for and one that was not pays for both.
