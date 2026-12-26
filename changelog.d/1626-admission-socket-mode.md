@@ -10,4 +10,6 @@
   directory at the same time now take turns by a lock of the directory, so
   neither can remove the socket of the other; before, both could start and
   clients reached only one of them. A start waits up to one second for that
-  lock and then fails. (#1626)
+  lock and then fails. So nothing else may keep a `flock` of the socket
+  directory: a driver started as `flock <dir> karyosd --dir <dir>`, which
+  worked before, is now refused. Lock another file instead. (#1626)
