@@ -5338,8 +5338,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // What ended registrations owned goes with them (W5b).
         self.reconcile_network_owned();
         // Their publications' admission states, when they changed
-        // (karyos#637).
+        // (karyos#637), and subscription endpoint failures (karyos#1571).
         self.send_network_admissions();
+        self.send_subscription_endpoint_failures();
         self.free_retired_streams();
         let mut work = self.serve_commands();
         let mut first_error = None;
@@ -6940,11 +6941,19 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         {
             let (endpoint, error) = (failed.endpoint.0, &failed.error);
             let message = match failed.held {
-                Some((bind, users)) => format!(
-                    "network endpoint {endpoint} failed for good: {error}; opened for {bind}, users \
-                     {users}: remove and add them again"
+                Some((bind, local, users)) if bind == local => format!(
+                    "network endpoint {endpoint} failed for good: {error}; opened for {bind}, \
+                     users {users}: remove and add them again"
                 ),
-                None => format!("network endpoint {endpoint} failed while it retired: {error}"),
+                Some((_, local, users)) => format!(
+                    "network endpoint {endpoint} failed for good: {error}; opened for {local}, \
+                     users {users}: remove and add them again"
+                ),
+                // The endpoint failed while retiring with no users left; it
+                // was no longer held by any publication or subscription.
+                None => {
+                    format!("network endpoint {endpoint} failed while retiring: {error}")
+                }
             };
             self.diagnostics.error(
                 &mut self.counters,

@@ -548,6 +548,10 @@ pub(crate) enum ReincarnationPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SendEndpoint {
     bind: SocketAddr,
+    /// The address the OS actually bound (may differ from `bind` when `bind`
+    /// uses port 0): stored at open so the error log can show it after the
+    /// endpoint fails and leaves the table (karyos#1571).
+    local: SocketAddr,
     multicast: Option<MulticastConfig>,
     /// What it is for: a data endpoint and the SOLICIT endpoint of one
     /// address are never shared (plan 169), so a publication with no
@@ -818,10 +822,10 @@ pub(crate) struct FailedEndpoint {
     pub(crate) endpoint: EndpointId,
     /// Why it failed.
     pub(crate) error: crate::agents::endpoints::EndpointError,
-    /// The address it was opened for and how many holds publications and
-    /// subscriptions had on it; `None` when it failed while it retired,
-    /// with none left, or at the close.
-    pub(crate) held: Option<(SocketAddr, usize)>,
+    /// The address it was opened for, the address the OS actually bound, and
+    /// how many holds publications and subscriptions had on it; `None` when
+    /// it failed while retiring with none left, or at the close.
+    pub(crate) held: Option<(SocketAddr, SocketAddr, usize)>,
 }
 
 /// A half of an endpoint that stopped on a failure, for the conductor's error
@@ -1748,8 +1752,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
             (DriverError::NetworkEndpoint, errno)
         })?;
+        // `local_address` is available immediately after a successful open.
+        let local = self.endpoints.local_address(endpoint).unwrap_or(bind);
         self.send_endpoints.push(SendEndpoint {
             bind,
+            local,
             multicast,
             purpose,
             endpoint,
@@ -3076,6 +3083,19 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .unwrap_or_default()
     }
 
+    /// Whether the endpoint of every path of `subscription` has failed for
+    /// good (karyos#1571): if so the subscription receives nothing more and
+    /// must be removed and added again to recover.
+    pub(crate) fn subscription_endpoint_failed(&self, subscription: &NetworkSubscription) -> bool {
+        let entry = self.subscriptions.iter().find(|entry| {
+            entry.endpoint == subscription.endpoint && entry.stream_id == subscription.stream_id
+        });
+        let Some(entry) = entry else { return false };
+        core::iter::once(entry.endpoint)
+            .chain(entry.later.into_iter().flatten())
+            .all(|ep| self.endpoints.local_address(ep).is_none())
+    }
+
     /// The configured identity the receiver holds for each path endpoint
     /// of the subscription to `stream_id`, the first path first (tests,
     /// Shared mode only).
@@ -3795,6 +3815,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .publications
             .iter()
             .find(|entry| entry.registration == registration)?;
+        // When every path's endpoint failed for good the publication is
+        // permanently stalled; report that directly so a client over IPC can
+        // tell "slow" from "failed" (karyos#1571). Guard on Active so a
+        // Refused publication (whose paths never opened) is not misreported.
+        if entry.state == NetworkPublicationState::Active
+            && entry
+                .paths()
+                .all(|path| self.endpoints.local_address(path).is_none())
+        {
+            return Some(karyos_protocol::cnc::NetworkAdmission::EndpointFailed);
+        }
         karyos_protocol::cnc::NetworkAdmission::from_code(u64::from(
             entry.admission.load(std::sync::atomic::Ordering::Relaxed),
         ))
@@ -4199,7 +4230,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 let failure = failed.iter_mut().find(|held| held.endpoint == row.endpoint);
                 let gone = failure.is_some();
                 if let Some(failure) = failure {
-                    failure.held = Some((row.bind, row.users));
+                    failure.held = Some((row.bind, row.local, row.users));
                 }
                 !gone
             });

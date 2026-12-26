@@ -800,6 +800,9 @@ pub trait Connection: sealed::Sealed {
     ) -> Option<karyos_protocol::cnc::NetworkAdmission>;
 
     #[doc(hidden)]
+    fn network_subscription_endpoint_failed(&self, registration: u64) -> bool;
+
+    #[doc(hidden)]
     fn add_network_publication_with_roles(
         &mut self,
         uri: &str,
@@ -987,6 +990,10 @@ impl Connection for ClientConductor {
         registration: u64,
     ) -> Option<karyos_protocol::cnc::NetworkAdmission> {
         ClientConductor::network_admission(self, registration)
+    }
+
+    fn network_subscription_endpoint_failed(&self, registration: u64) -> bool {
+        ClientConductor::network_subscription_endpoint_failed(self, registration)
     }
 
     fn add_network_publication_with_roles(
@@ -1195,6 +1202,10 @@ impl Connection for crate::ipc::RemoteClient {
         registration: u64,
     ) -> Option<karyos_protocol::cnc::NetworkAdmission> {
         crate::ipc::RemoteClient::network_admission(self, registration)
+    }
+
+    fn network_subscription_endpoint_failed(&self, registration: u64) -> bool {
+        crate::ipc::RemoteClient::network_subscription_endpoint_failed(self, registration)
     }
 
     fn add_network_publication_with_roles(
@@ -2299,13 +2310,15 @@ impl<C: Connection> Client<C> {
     /// The admission state of `publication`, a network publication of
     /// this client, as its sender last observed it (owner item 7,
     /// karyos#637): `Open`; `NotJoined` while a configured required
-    /// receiver has not joined; `LostRequired` once one is lost. `None`
-    /// until the driver reports it, for a publication that is not a
+    /// receiver has not joined; `LostRequired` once one is lost;
+    /// `EndpointFailed` when every path's endpoint failed for good
+    /// (karyos#1571): remove and add the publication again to recover.
+    /// `None` until the driver reports it, for a publication that is not a
     /// network one, and after this client lapped the driver's broadcast
     /// until the state is sent again. It is the last state observed, not a
     /// list of transitions. Offers keep the existing outcome mapping:
-    /// under `NotJoined` and `LostRequired` the sender stages nothing, so
-    /// the publication fills its window and offers answer
+    /// under `NotJoined`, `LostRequired` and `EndpointFailed` the sender
+    /// stages nothing, so the publication fills its window and offers answer
     /// `OfferError::BackPressured`, never a terminal outcome.
     #[must_use]
     pub fn network_admission(
@@ -2323,6 +2336,16 @@ impl<C: Connection> Client<C> {
         registration: u64,
     ) -> Option<karyos_protocol::cnc::NetworkAdmission> {
         self.connection.network_admission(registration)
+    }
+
+    /// Whether the driver reported that the network subscription whose grant
+    /// is `registration` has failed for good (karyos#1571): `true` once the
+    /// driver broadcasts `SubscriptionEndpointFailed` and the client polled
+    /// it; `false` before that.
+    #[must_use]
+    pub fn network_subscription_endpoint_failed_of(&self, registration: u64) -> bool {
+        self.connection
+            .network_subscription_endpoint_failed(registration)
     }
 
     /// A concurrent publication of `stream_id` on the `karyos:ipc` channel

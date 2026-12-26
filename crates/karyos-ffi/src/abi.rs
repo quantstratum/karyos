@@ -2065,8 +2065,10 @@ pub unsafe extern "C" fn karyos_client_add_subscription_as(
     })
 }
 
-/// `KARYOS_ADMISSION_UNKNOWN`: no admission state reported yet, or a
-/// publication that is not a network one (karyos#637).
+/// `KARYOS_ADMISSION_UNKNOWN`: no admission state reported yet, a
+/// publication that is not a network one (karyos#637), or (alpha.9+)
+/// a publication whose every endpoint failed for good (karyos#1571);
+/// a dedicated `KARYOS_ADMISSION_ENDPOINT_FAILED` constant is planned.
 pub(crate) const ADMISSION_UNKNOWN: u32 = 0;
 /// `KARYOS_ADMISSION_OPEN`.
 pub(crate) const ADMISSION_OPEN: u32 = 1;

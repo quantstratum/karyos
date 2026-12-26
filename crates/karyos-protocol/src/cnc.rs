@@ -331,8 +331,9 @@
 //! | `0xC5` | `Fenced` | stream and session | registration | | | |
 //! | `0xC6` | `ImageAvailable` | stream and session | network subscription registration | image registration (nonzero) | source family, port and scope (see below) | source address, high word |
 //! | `0xC7` | `ImageUnavailable` | stream and session | network subscription registration | image registration (nonzero) | | |
-//! | `0xC8` | `PublicationAdmission` | stream and session | network publication registration | admission: 1 open, 2 not joined, 3 lost required | | |
+//! | `0xC8` | `PublicationAdmission` | stream and session | network publication registration | admission: 1 open, 2 not joined, 3 lost required, 4 endpoint failed | | |
 //! | `0xC9` | `ImageJoinLoss` | parent network subscription registration (nonzero) | image registration (nonzero) | lane: below 4 | from: the lane's join | to: where the reader started, above `from` |
+//! | `0xCA` | `SubscriptionEndpointFailed` | stream and session | network subscription registration | | | |
 //!
 //! `ImageAvailable` continues after its five words with word 5, the
 //! source address's low word. Its source in words 3 to 5 has exactly
@@ -478,6 +479,7 @@ const IMAGE_AVAILABLE: u32 = 0xC6;
 const IMAGE_UNAVAILABLE: u32 = 0xC7;
 const PUBLICATION_ADMISSION: u32 = 0xC8;
 const IMAGE_JOIN_LOSS: u32 = 0xC9;
+const SUBSCRIPTION_ENDPOINT_FAILED: u32 = 0xCA;
 
 const ALLOW_UNCONNECTED: u64 = 1;
 /// `AddNetworkPublication`'s flag for a concurrent handle (M11).
@@ -1619,16 +1621,22 @@ pub enum NetworkAdmission {
     /// A required receiver is lost: admission stops for the incarnation
     /// (owner decision M5).
     LostRequired,
+    /// The endpoint of every path the publication has failed for good
+    /// (karyos#1571): it sends nothing more and its offers answer
+    /// `BackPressured` until it is removed and added again, which opens a
+    /// new endpoint. Remove the publication and add it again to recover.
+    EndpointFailed,
 }
 
 impl NetworkAdmission {
-    /// The wire code: 1, 2, 3; 0 is no state reported yet.
+    /// The wire code: 1, 2, 3, 4; 0 is no state reported yet.
     #[must_use]
     pub const fn code(self) -> u64 {
         match self {
             Self::Open => 1,
             Self::NotJoined => 2,
             Self::LostRequired => 3,
+            Self::EndpointFailed => 4,
         }
     }
 
@@ -1640,6 +1648,7 @@ impl NetworkAdmission {
             1 => Some(Self::Open),
             2 => Some(Self::NotJoined),
             3 => Some(Self::LostRequired),
+            4 => Some(Self::EndpointFailed),
             _ => None,
         }
     }
@@ -3648,6 +3657,16 @@ pub enum Event {
         /// The state.
         admission: NetworkAdmission,
     },
+    /// The endpoint of every path of a network subscription has failed for
+    /// good (karyos#1571): it receives nothing more. Remove the subscription
+    /// and add it again to recover.
+    SubscriptionEndpointFailed {
+        /// The subscription's stream and session (the first image's stream,
+        /// since the subscription owns no stream of its own).
+        stream: StreamKey,
+        /// The network subscription's registration.
+        registration: u64,
+    },
     /// A remote publication's image is a stream of the driver under its
     /// alias `stream`, for the network subscription `registration` (W5),
     /// named by its aggregate registration `image` and its `source`
@@ -3700,6 +3719,7 @@ impl Event {
             Self::SuccessorReady { .. } => SUCCESSOR_READY,
             Self::Fenced { .. } => FENCED,
             Self::PublicationAdmission { .. } => PUBLICATION_ADMISSION,
+            Self::SubscriptionEndpointFailed { .. } => SUBSCRIPTION_ENDPOINT_FAILED,
             Self::ImageAvailable { .. } => IMAGE_AVAILABLE,
             Self::ImageUnavailable { .. } => IMAGE_UNAVAILABLE,
             Self::ImageJoinLoss { .. } => IMAGE_JOIN_LOSS,
@@ -3774,6 +3794,10 @@ impl Event {
                 registration,
                 admission,
             } => write_words(&[stream_word(stream), registration, admission.code()], out),
+            Self::SubscriptionEndpointFailed {
+                stream,
+                registration,
+            } => write_words(&[stream_word(stream), registration], out),
             Self::ImageAvailable {
                 stream,
                 registration,
@@ -3870,6 +3894,13 @@ impl Event {
                     registration,
                     admission: NetworkAdmission::from_code(admission)
                         .ok_or(CncError::Reserved { type_id })?,
+                })
+            }
+            SUBSCRIPTION_ENDPOINT_FAILED => {
+                let [stream, registration] = read_words::<2>(type_id, bytes)?;
+                Ok(Self::SubscriptionEndpointFailed {
+                    stream: stream_from(stream),
+                    registration,
                 })
             }
             IMAGE_AVAILABLE => {
@@ -3983,7 +4014,7 @@ mod tests {
                 Err(CncError::UnknownType { type_id })
             );
         }
-        for type_id in [IMAGE_JOIN_LOSS + 1, NETWORK_SUBSCRIPTION_READY] {
+        for type_id in [SUBSCRIPTION_ENDPOINT_FAILED + 1, NETWORK_SUBSCRIPTION_READY] {
             assert_eq!(
                 Event::decode(type_id, &bytes),
                 Err(CncError::UnknownType { type_id })
@@ -4319,6 +4350,7 @@ mod tests {
             (NetworkAdmission::Open, 1),
             (NetworkAdmission::NotJoined, 2),
             (NetworkAdmission::LostRequired, 3),
+            (NetworkAdmission::EndpointFailed, 4),
         ] {
             let event = Event::PublicationAdmission {
                 stream,
@@ -4332,7 +4364,7 @@ mod tests {
             assert_eq!(Event::decode(0xC8, &out[..length]), Ok(event));
             assert_eq!(NetworkAdmission::from_code(code), Some(admission));
         }
-        for code in [0u64, 4, u64::MAX] {
+        for code in [0u64, 5, u64::MAX] {
             let mut bytes = Vec::new();
             for word in [10 | 3 << 32, 7, code] {
                 bytes.extend_from_slice(&u64::to_le_bytes(word));
@@ -4344,6 +4376,29 @@ mod tests {
         }
         assert!(matches!(
             Event::decode(0xC8, &[0; 16]),
+            Err(CncError::WrongLength { .. })
+        ));
+    }
+
+    /// karyos#1571: `SubscriptionEndpointFailed` (0xCA) is two words: the
+    /// stream key and the subscription registration, and round-trips cleanly.
+    #[test]
+    fn subscription_endpoint_failed_round_trips() {
+        let stream = StreamKey {
+            stream_id: 20,
+            session_id: 5,
+        };
+        let event = Event::SubscriptionEndpointFailed {
+            stream,
+            registration: 9,
+        };
+        let mut out = [0u8; MAX_EVENT_LENGTH];
+        let length = event.encode(&mut out).unwrap();
+        assert_eq!(command_words(&out[..length]), [20 | 5 << 32, 9]);
+        assert_eq!(event.type_id(), 0xCA);
+        assert_eq!(Event::decode(0xCA, &out[..length]), Ok(event));
+        assert!(matches!(
+            Event::decode(0xCA, &[0; 8]),
             Err(CncError::WrongLength { .. })
         ));
     }
@@ -7256,6 +7311,8 @@ mod properties {
                     (IMAGE_AVAILABLE, IMAGE_AVAILABLE_WORDS),
                     (IMAGE_UNAVAILABLE, 3),
                     (IMAGE_JOIN_LOSS, 5),
+                    (PUBLICATION_ADMISSION, 3),
+                    (SUBSCRIPTION_ENDPOINT_FAILED, 2),
                 ],
             ),
         ) {
