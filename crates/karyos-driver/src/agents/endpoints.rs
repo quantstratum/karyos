@@ -110,11 +110,13 @@ pub enum EndpointError {
     /// past the bound of the backend ([`EndpointError::DetachBound`]).
     #[error("the {0:?} agent refused a half")]
     Refused(AgentKind),
-    /// A half that was called back gave nothing back: its agent is gone.
+    /// Unstable until R-CORE-26. A half that was called back gave nothing
+    /// back: its agent is gone.
     #[error("a half of the endpoint gave nothing back")]
     HalfMissing,
-    /// An agent did not give a half back within the bound of the backend
-    /// ([`Backend::detach_bound`]). The half can still be open.
+    /// Unstable until R-CORE-26. An agent did not give a half back within the
+    /// bound of the backend ([`Backend::detach_bound`]). The half can still be
+    /// open.
     #[error("the {agent:?} agent did not give its half back within {} ms", bound.as_millis())]
     DetachBound {
         /// The agent. The sender when both halves are out.
@@ -122,14 +124,17 @@ pub enum EndpointError {
         /// The bound.
         bound: Duration,
     },
-    /// The backend did not join the halves handed back (a broken invariant).
+    /// Unstable until R-CORE-26. The backend did not join the halves handed
+    /// back (a broken invariant).
     #[error("the endpoint's halves did not join: {0}")]
     Join(OpenError),
-    /// The backend could not finish a reset or a retirement, for example
-    /// within its own bound ([`OpenError::BoundExpired`]).
+    /// Unstable until R-CORE-26. The backend could not finish a reset or a
+    /// retirement, for example within its own bound
+    /// ([`OpenError::BoundExpired`]).
     #[error("the endpoint did not drain: {0}")]
     Drain(OpenError),
-    /// A reset or a retirement returned more items than an endpoint can hold.
+    /// Unstable until R-CORE-26. A reset or a retirement returned more items
+    /// than an endpoint can hold.
     #[error(
         "the endpoint still returned items after {} calls in one cycle",
         MAX_DRAIN_CALLS
