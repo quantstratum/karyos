@@ -260,6 +260,7 @@ fn greet<S: Backend, R: Backend>(from: &mut Side<S>, to: &mut Side<R>) -> Done {
         if began.elapsed() >= from.limit {
             return Err(format!("no datagram arrives within {:?}", from.limit));
         }
+        has_slot(from, to, queue)?;
         let _ = send(&mut from.tx, queue, 0, GREETING)?;
         let _ = flush(&mut from.tx, queue, 1, &mut report);
         from.sent.extend(submitted(&mut report));
@@ -290,12 +291,32 @@ fn submitted(report: &mut TxReport) -> impl Iterator<Item = TxTicket> {
 
 const GREETING: &[u8] = b"greeting";
 
+/// Waits until `from` has a free slot. A new endpoint can begin without one, until
+/// a receiver has taken what an older one sent.
+fn has_slot<S: Backend, R: Backend>(
+    from: &mut Side<S>,
+    to: &mut Side<R>,
+    queue: TxQueueId,
+) -> Done {
+    let began = Instant::now();
+    while from.tx.claim_tx(queue, 1).err() == Some(ClaimError::PoolExhausted) {
+        if began.elapsed() >= from.limit {
+            return Err(format!("no slot is free within {:?}", from.limit));
+        }
+        from.drive()?;
+        to.drive()?;
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    Ok(())
+}
+
 /// What arrives before a last datagram, which this sends now.
 fn before_the_last<S: Backend, R: Backend>(
     from: &mut Side<S>,
     to: &mut Side<R>,
 ) -> Result<Vec<Arrived>, String> {
     let (route, queue) = open_queue_of(&mut from.tx, to.local, 1)?;
+    has_slot(from, to, queue)?;
     let _ = send(&mut from.tx, queue, u64::MAX, LAST)?;
     let mut report = TxReport::new();
     same(

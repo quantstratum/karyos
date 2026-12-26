@@ -66,17 +66,20 @@ use crate::sockets::ops::{Errno, SharedRecv};
 /// **What is free again.** An endpoint keeps its address and its share of the
 /// backend from its open to its end, also during a reset. Only a reopen can find
 /// that the address was lost meanwhile: a backend over sockets closes its own.
-/// An endpoint has ended once the driver retired or dropped it and each of its
-/// halves was closed or dropped. A seat that was dropped, or that no longer
-/// opens, counts as such a half. Then:
+/// An endpoint has ended once the driver retired or dropped it, each of its
+/// halves was closed or dropped, and each handle of [`RxHalf::share_recv`] was
+/// dropped. A seat that was dropped, or that no longer opens, counts as a closed
+/// half. Then:
 ///
 /// - The address is free again, at the latest after the next
 ///   [`poll`](Self::poll). It does not wait for the device.
 /// - The share is free again as far as the backend has evidence that the device
 ///   has nothing of the endpoint any more. That evidence can come in later calls,
 ///   also in those of other endpoints and their halves, a send of theirs
-///   included. So a new endpoint can begin with fewer free slots than it asked
-///   for, but with at least one, and gets the others as it sends. What the
+///   included. So [`open`](Self::open) can answer [`OpenError::NoCapacity`], or
+///   a new endpoint begins with fewer free slots than it asked for, and gets the
+///   others as it sends or as a receiver on the device takes the frames. A device
+///   that frees frames only at a later send leaves it at least one. What the
 ///   backend never gets evidence for stays taken.
 pub trait Backend: 'static {
     /// What the conductor keeps of one endpoint.

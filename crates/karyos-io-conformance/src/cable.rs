@@ -452,9 +452,10 @@ impl Cable {
     /// - Slots come back only in [`TxBackend::poll_completions`].
     /// - A reset and a retirement report the last datagrams that were submitted as
     ///   [`TxItemOutcome::Unknown`].
-    /// - An endpoint that is gone leaves its address at once. A new one begins with
-    ///   one free slot until some endpoint has sent, and gets the others in
-    ///   [`TxBackend::poll_completions`].
+    /// - An endpoint that is gone leaves its address at once. A new one begins
+    ///   without a free slot. It gets the first one in
+    ///   [`TxBackend::poll_completions`], and the others there once some endpoint
+    ///   has sent.
     /// - A poll gives each datagram that its budget has room for.
     #[must_use]
     pub fn like_a_port(self) -> Self {
@@ -586,7 +587,7 @@ pub struct Endpoint {
     stage: Stage,
     /// When the reset or the retirement began.
     began: Option<u64>,
-    /// Begins with one free slot.
+    /// Begins without a free slot.
     short: bool,
     device: Handle,
 }
@@ -919,7 +920,7 @@ pub struct TxSeat {
     place: Place,
     wire: Arc<Wire>,
     request: EndpointRequest,
-    /// Begins with one free slot.
+    /// Begins without a free slot.
     short: bool,
 }
 
@@ -942,8 +943,11 @@ impl Seat for TxSeat {
 
     fn open(self) -> Result<Tx, OpenError> {
         let mut free: Vec<_> = (0..u32::from(self.request.tx_slots.get())).rev().collect();
-        let begins = if self.short { 1 } else { free.len() };
-        let missing = free.split_off(begins.min(free.len()));
+        let missing = if self.short {
+            std::mem::take(&mut free)
+        } else {
+            Vec::new()
+        };
         Ok(Tx {
             common: Common::new(self.place),
             wire: self.wire,
@@ -1432,6 +1436,8 @@ impl TxBackend for Tx {
         self.free.append(&mut self.used);
         if !device.unproven {
             self.free.append(&mut self.missing);
+        } else if self.free.is_empty() {
+            self.free.extend(self.missing.pop());
         }
         device.called(self.common.place.snapshot.instance);
         let mut peer = lock(&self.common.place.inbox.peer);
