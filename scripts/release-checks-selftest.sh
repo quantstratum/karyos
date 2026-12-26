@@ -552,7 +552,7 @@ ext_notices() {
 expect ok "notices for a package of another workspace without system libraries" "" ext_notices
 if ! grep -qxF -- "Third-party notices of other-bin" "$work/notices/ext-out" \
     || ! grep -qxF -- "plain 1.0.0" "$work/notices/ext-out" \
-    || grep -qF -- "Dynamic library " "$work/notices/ext-out"; then
+    || grep -qF -- "Libraries linked dynamically" "$work/notices/ext-out"; then
     echo "FAIL: external workspace notices content mismatch" >&2
     failures=$((failures + 1))
 fi
