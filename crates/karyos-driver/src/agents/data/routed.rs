@@ -33,7 +33,7 @@ use karyos_io::backend::{
 use karyos_io::lanes::routes::{MAX_ROUTES, RoutedLaneSender, RoutedStaged, Routes};
 use karyos_io::lanes::{LaneGate, Left, Staged};
 use karyos_protocol::lanes::drr::{Budget, DrrConfig};
-use karyos_sys::log_buffer::{ReadError, ReadOrigin, ReadOutcome};
+use karyos_sys::log_buffer::{ReadError, ReadOutcome};
 
 use super::super::repair::RouteRepairCounts;
 use super::super::{AgentError, AgentKind, EndpointId, Half, TxOf};
@@ -41,6 +41,7 @@ use super::heartbeat::HeaderSent;
 use super::removal::{EosSent, RemovalStep, bit};
 use super::{
     Limit, Outbound, OutboundError, STAGED_PER_LANE, TxDemand, align_frame, messages_started,
+    read_payable,
 };
 use crate::guard_gate::{GateHead, GuardGate};
 use crate::repair::scheduler::RepairBudget;
@@ -284,6 +285,8 @@ pub(super) struct RoutedTrack {
     staged: [VecDeque<(TxTicket, u64, u64)>; MAX_ROUTES],
     /// The highest position a submitted copy reached, this call.
     submitted: Option<u64>,
+    /// The highest position a dropped copy reached ([`Left::Dropped`]).
+    dropped: u64,
     /// A copy left out of staging order, this call.
     mismatched: bool,
     /// Per route: a copy left with an unproven exposure; only that route's
@@ -292,7 +295,8 @@ pub(super) struct RoutedTrack {
     /// Per route: a copy was submitted this call.
     sent: [bool; MAX_ROUTES],
     /// Per route: its frontier `sent_p`, the position past the last frame
-    /// it submitted or skipped (a skipped frame counts as passed, RP-8).
+    /// it submitted, dropped or skipped (a skipped frame counts as passed,
+    /// RP-8).
     sent_p: [u64; MAX_ROUTES],
     /// Per route: since when the lane sent nothing on it, neither DATA nor
     /// a heartbeat, and held nothing for it (SPEC §6; #842).
@@ -460,6 +464,7 @@ impl Routed {
                 .map(|_| RoutedTrack {
                     staged: std::array::from_fn(|_| VecDeque::with_capacity(bound)),
                     submitted: None,
+                    dropped: 0,
                     mismatched: false,
                     unknown: [false; MAX_ROUTES],
                     sent: [false; MAX_ROUTES],
@@ -686,6 +691,14 @@ impl LaneGate for RoutedGate<'_> {
             (Some((route, _)), Left::Unknown) => {
                 if let Some(unknown) = track.unknown.get_mut(route) {
                     *unknown = true;
+                }
+            }
+            // Lost on the way: a repair sends it on every path, and this
+            // one has passed it.
+            (Some((route, next)), Left::Dropped) => {
+                track.dropped = track.dropped.max(next);
+                if let Some(frontier) = track.sent_p.get_mut(route) {
+                    *frontier = (*frontier).max(next);
                 }
             }
             (Some(_), Left::Returned) => {}
@@ -1591,8 +1604,8 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 break;
             };
             // Unused frames are dropped, which frees their slots.
-            let (len, next, record) = match reader.read_committed(from, ReadOrigin::Cursor, scratch)
-            {
+            let burst = guard.as_deref().and_then(GuardGate::message_burst);
+            let (len, next, record) = match read_payable(reader, from, scratch, burst) {
                 Ok(ReadOutcome::Copied { len, next }) => (len, next, false),
                 Ok(ReadOutcome::Canonical { next, .. }) => (32, next, true),
                 Ok(ReadOutcome::Pending) | Err(ReadError::Retry) => break,
@@ -2049,6 +2062,11 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         for (lane, routed_track) in routed.tracks.iter_mut().enumerate() {
             if std::mem::take(&mut routed_track.mismatched) {
                 self.counters.bump(|c| &mut c.mismatched, 1);
+            }
+            // A dropped copy moves the frontier too, and is not a datagram
+            // sent (karyos#1634).
+            if let Some(track) = self.tracks.get_mut(lane) {
+                track.high = track.high.max(routed_track.dropped);
             }
             let Some(submitted) = routed_track.submitted.take() else {
                 continue;

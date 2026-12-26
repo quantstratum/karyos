@@ -35,8 +35,8 @@ struct Gate {
     deny_first: u32,
     deny_from: Option<u32>,
     exposures: u32,
-    /// Copies reported gone, by kind (submitted, returned, unknown).
-    left: [u32; 3],
+    /// Copies reported gone, by kind (submitted, returned, unknown, dropped).
+    left: [u32; 4],
 }
 
 impl SenderGate for Gate {
@@ -66,6 +66,7 @@ impl LaneGate for Gate {
             Left::Submitted => 0,
             Left::Returned => 1,
             Left::Unknown => 2,
+            Left::Dropped => 3,
         };
         self.left[kind] += 1;
     }
@@ -518,7 +519,7 @@ fn a_close_before_the_first_exposure_stops_every_route() {
     assert_eq!(f.routes[0].socket.send_calls(), 0);
     assert_eq!(f.routes[1].socket.send_calls(), 0);
     assert_eq!(f.sender.drr().deficit(0), deficit);
-    assert_eq!(gate.left, [0, 0, 0]);
+    assert_eq!(gate.left, [0, 0, 0, 0]);
 }
 
 /// A route that skipped a datagram (no room to stage it) holds a later
@@ -549,7 +550,7 @@ fn a_cancel_returns_every_routes_copies() {
     let mut gate = Gate::default();
     let Fixture { routes, sender, .. } = &mut f;
     sender.cancel(&mut Lent(routes), 0, &mut gate).unwrap();
-    assert_eq!(gate.left, [0, 4, 0]);
+    assert_eq!(gate.left, [0, 4, 0, 0]);
     assert_eq!(
         (f.sender.pending(0, 0), f.sender.pending(0, 1)),
         (Some(0), Some(0))
@@ -770,7 +771,7 @@ fn a_cancel_covers_every_route() {
     let result = sender.cancel(&mut Lent(&mut routes[..2]), 0, &mut gate);
     assert_eq!(result, Err(QueueError::UnknownQueue));
     assert_eq!(f.sender.pending(0, 1), Some(0));
-    assert_eq!(gate.left, [0, 1, 0]);
+    assert_eq!(gate.left, [0, 1, 0, 0]);
     assert_eq!(f.sender.pending(0, 2), Some(1));
     assert_eq!(f.sender.counters(2).unwrap().uncancelled, 1);
     assert_eq!(f.sender.counters(1).unwrap().uncancelled, 0);
@@ -793,7 +794,7 @@ fn a_close_between_routes_stops_the_later_route() {
     assert_eq!(served(&report, 1), [100]);
     assert_eq!(f.routes[1].socket.send_calls(), 0);
     assert_eq!(f.sender.pending(0, 1), Some(1));
-    assert_eq!(gate.left, [1, 0, 0]);
+    assert_eq!(gate.left, [1, 0, 0, 0]);
     let Fixture { routes, sender, .. } = &mut f;
     assert_eq!(
         sender
@@ -1205,7 +1206,7 @@ fn a_left_route_holds_no_head_back() {
     sender
         .cancel_route(&mut Lent(routes), 0, &mut gate)
         .unwrap();
-    assert_eq!(gate.left, [0, 2, 0]);
+    assert_eq!(gate.left, [0, 2, 0, 0]);
     assert_eq!(f.sender.pending(0, 0), Some(0));
     // Back in the live set, it flushes again.
     f.sender.set_live(0, true);
@@ -1228,7 +1229,7 @@ fn cancel_route_leaves_the_other_routes() {
     sender
         .cancel_route(&mut Lent(routes), 1, &mut gate)
         .unwrap();
-    assert_eq!(gate.left, [0, 2, 0]);
+    assert_eq!(gate.left, [0, 2, 0, 0]);
     assert_eq!(
         (f.sender.pending(0, 1), f.sender.pending(1, 1)),
         (Some(0), Some(0))
@@ -1568,4 +1569,61 @@ fn a_blocked_route_keeps_lane_fairness() {
     sender
         .cancel_route(&mut Lent(routes), 1, &mut gate)
         .unwrap();
+}
+
+/// karyos#1634: a copy that the flush of a catch-up gives back is lost on the
+/// way, as one of a serve is, and the next one goes in the same call.
+#[test]
+fn a_catch_up_copy_given_back_by_its_flush_is_dropped() {
+    use crate::backend::Release;
+    use crate::lanes::tests::fake::{self, Fake, Reply};
+
+    let outcome =
+        |outcome, slot| -> Reply { (Some((outcome, fake::ticket(slot))), FlushStop::Exposed) };
+    let submitted = TxItemOutcome::Submitted {
+        release: Release::AtSubmission,
+    };
+    let blocked = TxItemOutcome::Pending {
+        cause: PendingCause::WouldBlock,
+    };
+    for (reason, left) in [
+        (ReturnReason::LinkDown, [3, 0, 0, 1]),
+        (ReturnReason::Cancelled, [3, 1, 0, 0]),
+    ] {
+        let config = DrrConfig::new(&[200], 100).unwrap();
+        let queues = [fake::queue(0)];
+        let mut sender = RoutedLaneSender::new(config, &[&queues, &queues], 4).unwrap();
+        for (route, slot, position) in [(0, 0, 0), (1, 2, 0), (0, 1, 64), (1, 3, 64)] {
+            let staged = Staged {
+                ticket: fake::ticket(slot),
+                charge: 64,
+                len: 50,
+            };
+            sender
+                .staged(0, route, RoutedStaged { staged, position })
+                .unwrap();
+        }
+        let returned = TxItemOutcome::Returned { reason };
+        let mut routes = Faked(vec![
+            Fake {
+                replies: vec![outcome(submitted, 0), outcome(submitted, 1)].into(),
+                flushes: 0,
+            },
+            Fake {
+                replies: vec![
+                    outcome(blocked, 2),
+                    outcome(returned, 2),
+                    outcome(submitted, 3),
+                ]
+                .into(),
+                flushes: 0,
+            },
+        ]);
+        let mut gate = Gate::default();
+        let _ = sender.serve(&mut routes, &mut gate, CATCH_UP);
+        assert_eq!(gate.left, [2, 0, 0, 0]);
+        let done = sender.catch_up(&mut routes, &mut gate, CATCH_UP);
+        assert_eq!((done.submitted, gate.left), (1, left), "{reason:?}");
+        assert_eq!(sender.pending(0, 1), Some(0));
+    }
 }

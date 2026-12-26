@@ -268,6 +268,10 @@ impl LaneGate for DataGate<'_> {
             Some((ticket, next, _)) if ticket == staged.ticket => {
                 match how {
                     Left::Submitted => track.submitted = Some(next),
+                    Left::Dropped => {
+                        track.high = track.high.max(next);
+                        track.unsent = true;
+                    }
                     Left::Returned | Left::Unknown => track.unsent = true,
                 }
                 left_at = Some(next);
@@ -275,14 +279,14 @@ impl LaneGate for DataGate<'_> {
             _ => track.mismatched = true,
         }
         // A timed message's last fragment left (ScheduleConsumer::
-        // message_left): sent or maybe sent, at the position its message
-        // ends, which a reliable lane releases once acknowledged; returned
-        // unsent, which an unreliable lane never sends again.
-        let sent = matches!(how, Left::Submitted | Left::Unknown);
+        // message_left): sent, maybe sent or lost on the way, at the position
+        // its message ends, which a reliable lane releases once acknowledged;
+        // returned unsent, which an unreliable lane never sends again.
+        let sent = how != Left::Returned;
         track.started = !ends && (sent || track.started);
         if ends {
             match (how, left_at) {
-                (Left::Submitted | Left::Unknown, Some(end))
+                (Left::Submitted | Left::Unknown | Left::Dropped, Some(end))
                     if track.left_ends.len() < track.left_ends.capacity() =>
                 {
                     track.left_ends.push_back(end);
@@ -310,11 +314,12 @@ struct LaneTrack {
     staged: VecDeque<(TxTicket, u64, SealStamp)>,
     /// The position the last submitted head reached, this call.
     submitted: Option<u64>,
-    /// The highest position any submitted head reached: a reliable lane's
-    /// registered position follows the receivers' consumption up to it,
-    /// also in cycles that submit nothing.
+    /// The highest position any head reached that was submitted, or dropped
+    /// at its flush ([`Left::Dropped`]), which a repair sends (karyos#1634): a
+    /// reliable lane's registered position follows the receivers' consumption
+    /// up to it, also in cycles that submit nothing.
     high: u64,
-    /// A head was returned or of unknown exposure, this call.
+    /// A head was returned, dropped or of unknown exposure, this call.
     unsent: bool,
     /// A head left out of staging order, this call.
     mismatched: bool,
@@ -381,7 +386,7 @@ pub struct OutboundCounters {
     pub bytes: u64,
     /// Datagrams the backend submitted.
     pub submitted: u64,
-    /// Calls in which a head was returned or of unknown exposure.
+    /// Calls in which a head was returned, dropped or of unknown exposure.
     pub unsent: u64,
     /// Calls in which a head left out of staging order: a broken
     /// invariant, counted.
@@ -671,10 +676,44 @@ fn data_frame(bytes: &[u8], position: u64) -> LaneFrame {
     }
 }
 
+/// Reads the lane at its cursor `from` into `out`, no more than a guard's
+/// rate pays for at once: a datagram that starts more messages than `burst`
+/// would wait for good. No message is empty, so the frame that starts one
+/// takes at least 64 bytes, which bounds the messages by the bytes; the first
+/// frame goes whole.
+fn read_payable<T: StreamTerms>(
+    reader: &mut LaneReader<T>,
+    from: u64,
+    out: &mut [u8],
+    burst: Option<u64>,
+) -> Result<ReadOutcome, ReadError> {
+    let bound = burst
+        .and_then(|burst| usize::try_from(burst).ok())
+        .and_then(|burst| burst.checked_mul(64))
+        .filter(|bound| *bound < out.len());
+    if let Some(few) = bound.and_then(|bound| out.get_mut(..bound)) {
+        match reader.read_committed(from, ReadOrigin::Cursor, few) {
+            Err(ReadError::TooSmall { needed }) => {
+                let room = needed.min(out.len());
+                let first = out.get_mut(..room).unwrap_or_default();
+                return reader.read_committed(from, ReadOrigin::Cursor, first);
+            }
+            read => return read,
+        }
+    }
+    reader.read_committed(from, ReadOrigin::Cursor, out)
+}
+
 /// The messages a datagram of whole frames starts: its DATA frames with the
 /// begin flag. A malformed header ends the count (the read validated every
 /// frame, so it does not happen).
 fn messages_started(bytes: &[u8]) -> u64 {
+    messages_within(bytes, u64::MAX).0
+}
+
+/// [`messages_started`] by the leading frames that start at most `most`
+/// messages, and where those frames end.
+pub(super) fn messages_within(bytes: &[u8], most: u64) -> (u64, usize) {
     use karyos_sys::frame::{FrameType, Word0};
 
     let mut count = 0u64;
@@ -697,6 +736,9 @@ fn messages_started(bytes: &[u8]) -> u64 {
         };
         let data = FrameType::try_from_code(word.frame_type_code()) == Ok(FrameType::Data);
         if data && word.flags().begin() {
+            if count == most {
+                break;
+            }
             // At most one per 32 bytes of the datagram.
             let Some(next) = count.checked_add(1) else {
                 break;
@@ -708,7 +750,7 @@ fn messages_started(bytes: &[u8]) -> u64 {
         };
         at = next;
     }
-    count
+    (count, at)
 }
 
 /// Why an outbound publication was refused.
@@ -1071,6 +1113,9 @@ impl<T: StreamTerms> Outbound<T> {
             )?,
         };
         let mut gate = gate;
+        for (lane, reader) in self.readers.iter().enumerate() {
+            gate.start_at(lane, reader.position());
+        }
         gate.set_lease(spec.lease, spec.handoff_bound);
         if let Some(since) = spec.empty_since {
             gate.empty_bucket_since(since, now);
@@ -1486,6 +1531,7 @@ impl<T: StreamTerms> Outbound<T> {
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.set_now(now);
             guard.between_gates();
+            guard.begin_repairs();
             for (lane, closed) in closed.iter_mut().enumerate() {
                 // A managed guard's lease holds repairs back as it holds
                 // first sends (karyos#683).
@@ -1500,13 +1546,13 @@ impl<T: StreamTerms> Outbound<T> {
         let Some(repair) = self.repair.as_deref_mut() else {
             return 0;
         };
-        let report = repair.serve_routes(
+        let report = repair.serve_guarded(
             routes,
             &mut self.readers,
             (&sent_high, &closed),
             budget,
             now,
-            self.auth.sealer(),
+            (self.auth.sealer(), self.guard.as_deref_mut()),
         );
         let frames = report
             .lanes
@@ -2450,8 +2496,12 @@ impl<T: StreamTerms> Outbound<T> {
                 let _ = reader.hold_at(held);
             }
             // With no bound receiver the restart stays at the hold.
-            if let Some(consumed) = consumption.and_then(|positions| positions.get(lane)) {
+            let consumed = consumption.and_then(|positions| positions.get(lane));
+            if let Some(consumed) = consumed {
                 let _ = reader.restart_at(*consumed);
+            }
+            if let Some(guard) = self.guard.as_deref_mut() {
+                guard.consumed(lane, consumed.map_or(0, |at| *at).max(reader.floor()));
             }
         }
     }
@@ -2742,7 +2792,14 @@ impl<T: StreamTerms> Outbound<T> {
             let Some(out) = frame.bytes_mut().get_mut(..cap) else {
                 break;
             };
-            let (len, next, record) = match reader.read_committed(from, ReadOrigin::Cursor, out) {
+            // One frame starts one message at most: a timed lane needs no
+            // bound.
+            let burst = self
+                .guard
+                .as_deref()
+                .filter(|_| !timed)
+                .and_then(GuardGate::message_burst);
+            let (len, next, record) = match read_payable(reader, from, out, burst) {
                 Ok(ReadOutcome::Copied { len, next }) => (len, next, None),
                 Ok(ReadOutcome::Canonical { next, record }) => (32, next, Some(record)),
                 // Dropping the unused frame frees its slot.
