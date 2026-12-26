@@ -1338,8 +1338,10 @@ fn others_go_on_meanwhile<H: Harness>(harness: &mut H) -> Done {
     goes_on(&mut here, &mut there, "is reset")
 }
 
-/// A reopen at an address in use is refused as that and takes no epoch: the
-/// endpoint opens at its own address in the next one, also after two of them.
+/// A reopen at the address of another endpoint is refused, as in use or, by a
+/// backend that never moves an endpoint, as no address for this one. It takes no
+/// epoch: the endpoint opens at its own address in the next one, also after two of
+/// them.
 fn reopen_in_use<H: Harness>(harness: &mut H) -> Done {
     let mut side = here(harness)?;
     let other = second(&mut side.backend, side.local)?;
@@ -1365,9 +1367,10 @@ fn reopen_in_use<H: Harness>(harness: &mut H) -> Done {
     for _ in 0..2 {
         match backend.reopen(&mut endpoint, &EndpointRequest::new(other.local)) {
             Err(error) if error.address_in_use() => {}
+            Err(OpenError::InvalidConfig { field: "local", .. }) => {}
             Err(error) => {
                 return Err(format!(
-                    "a reopen at an address in use is refused as \"{error}\""
+                    "a reopen at the address of another endpoint is refused as \"{error}\""
                 ));
             }
             Ok(_) => return Err("a reopen took an address in use".to_owned()),

@@ -477,6 +477,8 @@ impl Cable {
     ///   [`TxBackend::poll_completions`], and the others there once some endpoint
     ///   has sent.
     /// - A poll gives each datagram that its budget has room for.
+    /// - It never moves an endpoint: a reopen at another address is refused as
+    ///   [`OpenError::InvalidConfig`], whether that one is in use or not.
     #[must_use]
     pub fn like_a_port(self) -> Self {
         lock(&self.device.0).port = true;
@@ -784,6 +786,12 @@ impl Backend for Cable {
         }
         // The old halves are gone, so only the endpoint uses its address.
         if request.local != endpoint.inbox.local {
+            if lock(&self.device.0).port {
+                return Err(OpenError::InvalidConfig {
+                    field: "local",
+                    value: u64::from(request.local.port()),
+                });
+            }
             let bound = self.wire.bind(request.local, false);
             if bound.is_err() && self.has(Defect::ReopenTakesEpoch) {
                 endpoint.epoch = endpoint.epoch.next()?;
