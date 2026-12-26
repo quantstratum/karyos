@@ -2310,13 +2310,15 @@ impl<C: Connection> Client<C> {
     /// The admission state of `publication`, a network publication of
     /// this client, as its sender last observed it (owner item 7,
     /// karyos#637): `Open`; `NotJoined` while a configured required
-    /// receiver has not joined; `LostRequired` once one is lost. `None`
-    /// until the driver reports it, for a publication that is not a
+    /// receiver has not joined; `LostRequired` once one is lost;
+    /// `EndpointFailed` when every path's endpoint failed for good
+    /// (karyos#1571) — remove and add the publication again to recover.
+    /// `None` until the driver reports it, for a publication that is not a
     /// network one, and after this client lapped the driver's broadcast
     /// until the state is sent again. It is the last state observed, not a
     /// list of transitions. Offers keep the existing outcome mapping:
-    /// under `NotJoined` and `LostRequired` the sender stages nothing, so
-    /// the publication fills its window and offers answer
+    /// under `NotJoined`, `LostRequired` and `EndpointFailed` the sender
+    /// stages nothing, so the publication fills its window and offers answer
     /// `OfferError::BackPressured`, never a terminal outcome.
     #[must_use]
     pub fn network_admission(

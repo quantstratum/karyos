@@ -824,7 +824,7 @@ pub(crate) struct FailedEndpoint {
     pub(crate) error: crate::agents::endpoints::EndpointError,
     /// The address it was opened for, the address the OS actually bound, and
     /// how many holds publications and subscriptions had on it; `None` when
-    /// it failed while it retired, with none left.
+    /// it failed while retiring with none left, or at the close.
     pub(crate) held: Option<(SocketAddr, SocketAddr, usize)>,
 }
 
@@ -3087,10 +3087,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// good (karyos#1571): if so the subscription receives nothing more and
     /// must be removed and added again to recover.
     pub(crate) fn subscription_endpoint_failed(&self, subscription: &NetworkSubscription) -> bool {
-        let entry = self
-            .subscriptions
-            .iter()
-            .find(|entry| entry.endpoint == subscription.endpoint);
+        let entry = self.subscriptions.iter().find(|entry| {
+            entry.endpoint == subscription.endpoint && entry.stream_id == subscription.stream_id
+        });
         let Some(entry) = entry else { return false };
         core::iter::once(entry.endpoint)
             .chain(entry.later.into_iter().flatten())
@@ -3818,10 +3817,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .find(|entry| entry.registration == registration)?;
         // When every path's endpoint failed for good the publication is
         // permanently stalled; report that directly so a client over IPC can
-        // tell "slow" from "failed" (karyos#1571).
-        if entry
-            .paths()
-            .all(|path| self.endpoints.local_address(path).is_none())
+        // tell "slow" from "failed" (karyos#1571). Guard on Active so a
+        // Refused publication (whose paths never opened) is not misreported.
+        if entry.state == NetworkPublicationState::Active
+            && entry
+                .paths()
+                .all(|path| self.endpoints.local_address(path).is_none())
         {
             return Some(karyos_protocol::cnc::NetworkAdmission::EndpointFailed);
         }

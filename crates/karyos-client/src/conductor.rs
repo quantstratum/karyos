@@ -1059,6 +1059,8 @@ impl<T: TermBytes> ClientConductor<T> {
         &mut self,
         registration: u64,
     ) -> Result<u64, ConductorError> {
+        self.subscription_endpoint_failures
+            .retain(|&r| r != registration);
         self.submit(Kind::Remove, None, |sequence| Command::RemoveSubscription {
             sequence,
             registration,

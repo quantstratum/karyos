@@ -333,6 +333,7 @@
 //! | `0xC7` | `ImageUnavailable` | stream and session | network subscription registration | image registration (nonzero) | | |
 //! | `0xC8` | `PublicationAdmission` | stream and session | network publication registration | admission: 1 open, 2 not joined, 3 lost required | | |
 //! | `0xC9` | `ImageJoinLoss` | parent network subscription registration (nonzero) | image registration (nonzero) | lane: below 4 | from: the lane's join | to: where the reader started, above `from` |
+//! | `0xCA` | `SubscriptionEndpointFailed` | stream and session | network subscription registration | | | |
 //!
 //! `ImageAvailable` continues after its five words with word 5, the
 //! source address's low word. Its source in words 3 to 5 has exactly
@@ -7286,6 +7287,8 @@ mod properties {
                     (IMAGE_AVAILABLE, IMAGE_AVAILABLE_WORDS),
                     (IMAGE_UNAVAILABLE, 3),
                     (IMAGE_JOIN_LOSS, 5),
+                    (PUBLICATION_ADMISSION, 3),
+                    (SUBSCRIPTION_ENDPOINT_FAILED, 2),
                 ],
             ),
         ) {

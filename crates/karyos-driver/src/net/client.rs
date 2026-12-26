@@ -608,16 +608,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             if !failed {
                 continue;
             }
-            // Build a stream key: subscription's stream_id, with session_id
-            // from one of its received images (0 if none yet).
-            let session_id = self
-                .streams
-                .iter()
-                .find(|s| s.stream_id == handle.stream_id() && !s.retiring)
-                .map_or(0, |s| s.session_id);
             let stream = karyos_protocol::cnc::StreamKey {
                 stream_id: handle.stream_id(),
-                session_id,
+                session_id: 0,
             };
             let event = karyos_protocol::cnc::Event::SubscriptionEndpointFailed {
                 stream,
@@ -646,6 +639,34 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 self.send_admission(index, handle, owned.registration, false);
             }
         }
+    }
+
+    /// Re-sends a `SubscriptionEndpointFailed` event for `client`'s
+    /// subscription `registration` before the answer to a `QueryCutover`,
+    /// so a client that lapped the broadcast buffer re-learns the failure
+    /// (karyos#1571).
+    pub(crate) fn resend_subscription_endpoint_failure(&mut self, client: u64, registration: u64) {
+        let found = self.net_owned.iter().position(|owned| {
+            owned.client == client
+                && owned.registration == registration
+                && owned.endpoint_failed_sent
+                && matches!(owned.owned, Owned::Subscription { .. })
+        });
+        let Some(index) = found else { return };
+        let Some(Owned::Subscription { handle, .. }) =
+            self.net_owned.get(index).map(|owned| owned.owned)
+        else {
+            return;
+        };
+        let stream = karyos_protocol::cnc::StreamKey {
+            stream_id: handle.stream_id(),
+            session_id: 0,
+        };
+        let event = karyos_protocol::cnc::Event::SubscriptionEndpointFailed {
+            stream,
+            registration,
+        };
+        let _ = self.try_emit(&event);
     }
 
     /// Sends again the admission state of `client`'s network publication

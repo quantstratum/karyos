@@ -6952,7 +6952,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 // The endpoint failed while retiring with no users left; it
                 // was no longer held by any publication or subscription.
                 None => {
-                    format!("network endpoint {endpoint} failed while retiring (no users): {error}")
+                    format!("network endpoint {endpoint} failed while retiring: {error}")
                 }
             };
             self.diagnostics.error(

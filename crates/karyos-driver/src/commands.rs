@@ -1514,6 +1514,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 // A lapped client resynchronizes a network publication's
                 // admission state too, before the answer (karyos#637).
                 self.resend_network_admission(client, registration);
+                // And a subscription's endpoint failure (karyos#1571).
+                self.resend_subscription_endpoint_failure(client, registration);
                 match self.query_cutover(client, registration) {
                     Some(state) => Response::CutoverState {
                         request,
