@@ -481,10 +481,8 @@ mod kernel {
         std::env::var_os("KARYOS_XDP_REQUIRED").is_some()
     }
 
-    #[test]
-    fn a_datagram_loops_through_the_copy_mode_backend_and_teardown_releases_the_umem() {
-        let _umem = umem_lock();
-        let ifindex = rustix::net::netdevice::name_to_index(
+    fn lo() -> u32 {
+        rustix::net::netdevice::name_to_index(
             rustix::net::socket(
                 rustix::net::AddressFamily::INET,
                 rustix::net::SocketType::DGRAM,
@@ -493,22 +491,51 @@ mod kernel {
             .unwrap(),
             "lo",
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A socket on queue 0 of `lo`, or `None`, reported as a skip, where
+    /// AF_XDP is missing and not required. The kernel gives a queue back in
+    /// deferred work after the socket on it is closed
+    /// (`xp_release_deferred`), so a bind right after another test's teardown
+    /// can answer `EBUSY` for some milliseconds: it is tried again, for that
+    /// error only and two seconds at most.
+    fn open_lo(tx_frames: u16) -> Option<OsXsk> {
+        let sizes = XskSizes {
+            frame_len: FRAME,
+            tx_frames,
+            rx_frames: RX,
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match OsXsk::open(lo(), 0, sizes) {
+                Ok(xsk) => return Some(xsk),
+                Err(crate::backend::OpenError::Os {
+                    operation: "xsk_bind",
+                    errno: 16,
+                }) if Instant::now() < deadline => {
+                    // The UMEM of a failed try is given back in deferred work
+                    // too: tries without a pause run into the memlock limit.
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => {
+                    assert!(!required(), "AF_XDP is required here: {error}");
+                    crate::test_skip::skipped("xdp", format_args!("AF_XDP unavailable: {error}"));
+                    return None;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_datagram_loops_through_the_copy_mode_backend_and_teardown_releases_the_umem() {
+        let _umem = umem_lock();
+        let ifindex = lo();
         let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 47_001));
         // The port reservation socket of design 7.6.
         let reservation = UdpSocket::bind(local).unwrap();
-        let sizes = XskSizes {
-            frame_len: FRAME,
-            tx_frames: TX,
-            rx_frames: RX,
-        };
-        let xsk = match OsXsk::open(ifindex, 0, sizes) {
-            Ok(xsk) => xsk,
-            Err(error) if !required() => {
-                crate::test_skip::skipped("xdp", format_args!("AF_XDP unavailable: {error}"));
-                return;
-            }
-            Err(error) => panic!("open: {error}"),
+        let Some(xsk) = open_lo(TX) else {
+            return;
         };
         let mut attachment = match XdpAttachment::attach(ifindex, AttachMode::Generic, &[local]) {
             Ok(attachment) => attachment,
@@ -808,28 +835,8 @@ mod kernel {
     #[test]
     fn a_poll_takes_what_the_flushes_left_in_the_ring() {
         let _umem = umem_lock();
-        let lo = rustix::net::netdevice::name_to_index(
-            rustix::net::socket(
-                rustix::net::AddressFamily::INET,
-                rustix::net::SocketType::DGRAM,
-                None,
-            )
-            .unwrap(),
-            "lo",
-        )
-        .unwrap();
-        let sizes = XskSizes {
-            frame_len: FRAME,
-            tx_frames: 256,
-            rx_frames: RX,
-        };
-        let xsk = match OsXsk::open(lo, 0, sizes) {
-            Ok(xsk) => xsk,
-            Err(error) => {
-                assert!(!required(), "AF_XDP is required here: {error}");
-                crate::test_skip::skipped("xdp", format_args!("AF_XDP unavailable: {error}"));
-                return;
-            }
+        let Some(xsk) = open_lo(256) else {
+            return;
         };
         let to = SocketAddr::from((Ipv4Addr::LOCALHOST, 47_004));
         let mut f = wide_fixture(xsk, to, [0; 6], to, [0; 6], 256);
