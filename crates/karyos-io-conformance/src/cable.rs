@@ -289,6 +289,8 @@ struct Device {
     past: Vec<InstanceId>,
     /// The endpoint of each half that was opened.
     seated: Vec<InstanceId>,
+    /// The calls of [`TxBackend::poll_completions`] of each endpoint.
+    completions: Vec<(InstanceId, u64)>,
     /// The only endpoint that still sends, for [`Defect::StopsOthers`].
     alone: Option<InstanceId>,
     failing: Option<AgentKind>,
@@ -317,6 +319,14 @@ impl Device {
     /// A call of the endpoint `instance` gives back what waited for one.
     fn called(&mut self, instance: InstanceId) {
         self.waiting.retain(|(of, _)| *of == instance);
+    }
+
+    /// The TX half of the endpoint `instance` was asked for its completions.
+    fn asked(&mut self, instance: InstanceId) {
+        match self.completions.iter_mut().find(|(of, _)| *of == instance) {
+            Some((_, calls)) => *calls = calls.saturating_add(1),
+            None => self.completions.push((instance, 1)),
+        }
     }
 }
 
@@ -387,6 +397,16 @@ impl Handle {
     #[must_use]
     pub fn work_done(&self) -> bool {
         !lock(&self.0).work
+    }
+
+    /// How often each TX half was asked for its completions
+    /// ([`TxBackend::poll_completions`]), in the order of the first call. A half
+    /// that was never asked is not there, and one that is gone keeps its count.
+    /// Unstable until R-CORE-26.
+    #[must_use]
+    pub fn completion_polls(&self) -> Vec<u64> {
+        let device = lock(&self.0);
+        device.completions.iter().map(|(_, calls)| *calls).collect()
     }
 
     fn has(&self, defect: Defect) -> bool {
@@ -1432,6 +1452,7 @@ impl TxBackend for Tx {
         _handler: &mut H,
     ) -> CompletionOutcome {
         let mut device = lock(&self.common.place.device.0);
+        device.asked(self.common.place.snapshot.instance);
         let mut outcome = CompletionOutcome::default();
         self.free.append(&mut self.used);
         if !device.unproven {
