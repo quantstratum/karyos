@@ -1,11 +1,10 @@
-### Fixed
+### Changed
 
-- After the publisher's endpoint moves to a new ephemeral port, registered
-  receivers (dynamic registration) are not announced to, because the publisher's
-  listed-destination logic does not cover them. The receiver detects the
-  silence once its image loses liveness (`image_liveness_timeout`, 10 s by
-  default) and re-registers at the control address, which does not move,
-  receiving a fresh ANNOUNCE with the new data address and binding it.
-  The gap is at most `image_liveness_timeout`. A new test covers this path
+- Document that a dynamic publication binds its `control` address as a fixed
+  port (rejecting `interface`) and cannot move to an ephemeral port on reset;
+  if a registrant ever faces publisher silence, it detects the silence once
+  its image loses liveness (`image_liveness_timeout`, 10 s by default) and
+  re-registers at `control`, so the gap is at least `image_liveness_timeout`.
+  A new test covers this silence and re-registration path
   (`a_registered_receiver_re_registers_after_a_port_move`).
   `add_dynamic_network_subscription` documents the behaviour (karyos#1598).
