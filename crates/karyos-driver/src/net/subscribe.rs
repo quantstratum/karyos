@@ -73,6 +73,9 @@ pub(super) fn paths_on_distinct_interfaces(
     channel: &UdpConfig,
     backend: &impl karyos_io::backend::driver::Backend,
 ) -> Result<(), DriverError> {
+    if !backend.isolates_paths() {
+        return Ok(());
+    }
     paths_on_distinct_interfaces_with(channel, |address, target| {
         backend.path_interface(address, target)
     })
@@ -150,6 +153,9 @@ pub(super) fn paired_paths_on_distinct_interfaces(
     channel: &UdpConfig,
     backend: &impl karyos_io::backend::driver::Backend,
 ) -> Result<(), DriverError> {
+    if !backend.isolates_paths() {
+        return Ok(());
+    }
     paired_paths_on_distinct_interfaces_with(channel, |address, target| {
         backend.path_interface(address, target)
     })

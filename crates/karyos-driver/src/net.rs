@@ -2328,7 +2328,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     }
 
     /// The backend holding this network's endpoints.
-    pub(crate) fn backend(&self) -> &NetBackend {
+    pub(crate) fn backend(&self) -> &B {
         self.endpoints.backend()
     }
 
