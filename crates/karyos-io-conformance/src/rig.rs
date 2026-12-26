@@ -254,9 +254,6 @@ impl<B: Backend> Rig<B> {
 
     /// Closes the driver, whose endpoints all retire.
     pub(crate) fn retires(self) -> Result<(), String> {
-        if let Some(error) = &self.untold {
-            return Err(format!("a duty cycle failed: {error}"));
-        }
         let (shutdown, _) = self.close()?;
         let clean = shutdown.agents_stopped
             && shutdown.failures.is_empty()
@@ -274,7 +271,11 @@ impl<B: Backend> Rig<B> {
         waited(&self.seen)
     }
 
+    /// Closes the driver, unless an error is left that nobody was told.
     pub(crate) fn close(mut self) -> Result<(Shutdown<B>, Arc<Seen>), String> {
+        if let Some(error) = &self.untold {
+            return Err(format!("a duty cycle failed: {error}"));
+        }
         step("the stop of the driver");
         let shutdown = self
             .driver
@@ -339,4 +340,36 @@ pub(crate) fn receiver<H: Harness>(
         .map_err(|error| format!("no endpoint: {error}"))?;
     rig.halves(2)?;
     Ok((rig, subscription))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cable::Cable;
+
+    /// The backend ends in the cycle of another wait, and nothing asks for one more
+    /// cycle: the close tells it. After [`Rig::ends`] there is nothing to tell.
+    #[test]
+    fn a_close_tells_the_error_that_is_left() -> Result<(), String> {
+        for (mode, called) in MODES {
+            for expected in [false, true] {
+                let (cable, _other) = Cable::pair(Duration::from_secs(1));
+                let handle = cable.handle();
+                let limit = Duration::from_secs(60);
+                let mut rig = Rig::new(cable, Cable::address(), limit, mode, None)?;
+                handle.cause(Fault::PortEnds)?;
+                rig.until("a cycle fails", |_, result| result.is_err())?;
+                if expected {
+                    rig.ends()?;
+                }
+                let told = rig.close().err();
+                let left = told
+                    .as_ref()
+                    .is_some_and(|error| error.contains("nothing left to serve"));
+                assert_eq!(left, !expected, "{called}: {told:?}");
+                assert_eq!(told.is_none(), expected, "{called}: {told:?}");
+            }
+        }
+        Ok(())
+    }
 }
