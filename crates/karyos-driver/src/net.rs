@@ -591,6 +591,21 @@ pub(crate) type KeyOptions = (
     Option<u64>,
 );
 
+/// Pending replacement state after a multicast `solicit` endpoint failed
+/// for good (karyos#1569).
+#[derive(Debug, Clone, Copy)]
+struct SolicitRetry {
+    /// Whether `SetSolicitEndpoint(None)` still needs to be posted once.
+    clear_pending: bool,
+    /// Driver clock (ns) of the last failed `hold_solicit_endpoint` attempt.
+    last_try_at: Option<u64>,
+    /// Pause (ns) before the next attempt, doubling from 10 ms to 1 s.
+    pause_ns: u64,
+}
+
+const SOLICIT_RETRY_INITIAL_NS: u64 = 10_000_000;
+const SOLICIT_RETRY_MAX_NS: u64 = 1_000_000_000;
+
 /// A network subscription of this driver (W3): the receiver holds one
 /// entry per endpoint and stream, so the handles of one key are counted
 /// (#283 P2).
@@ -606,6 +621,11 @@ struct NetSubscription {
     /// The driver's unicast control endpoint of the key's family, held by
     /// a multicast key: its SOLICITs leave from there (plan 164).
     solicit: Option<EndpointId>,
+    /// Address family of `solicit` (`true` for IPv6), kept in case the
+    /// primary data endpoint also failed for good (karyos#1569).
+    solicit_v6: bool,
+    /// Pending replacement state after `solicit` failed for good (karyos#1569).
+    solicit_retry: Option<SolicitRetry>,
     /// The receiver identity every handle of this key shares (MC-1).
     identity: Option<crate::membership::ReceiverIdentity>,
     /// The conflated lane and the view's table configuration every handle
@@ -2109,6 +2129,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             reliable,
             control: control.map(|(control, _)| control),
             solicit,
+            solicit_v6: bind.is_ipv6(),
+            solicit_retry: None,
             identity,
             conflated,
             register_at,
@@ -2497,6 +2519,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .filter_map(|endpoint| self.endpoints.local_address(endpoint))
     }
 
+    /// Tests: the `EndpointId` of the unicast SOLICIT control endpoint, if
+    /// any multicast subscription holds one.
+    #[cfg(test)]
+    pub(crate) fn solicit_endpoint_id(&self) -> Option<EndpointId> {
+        self.subscriptions.iter().find_map(|entry| entry.solicit)
+    }
+
     /// Tests: the address a new endpoint for `bind` binds: a port of
     /// [`crate::test_ports`] for an IPv4 loopback data endpoint on port 0
     /// once [`Self::pin_data_ports`] was called, `bind` otherwise.
@@ -2580,9 +2609,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.endpoints.take_occupied()
     }
 
-    /// Tests: makes every later control endpoint creation fail (its e2e
-    /// case is Linux only).
-    #[cfg(all(test, target_os = "linux"))]
+    /// Tests: makes every later control endpoint creation fail.
+    #[cfg(test)]
     pub(crate) fn fail_control_endpoint(&mut self) {
         self.fail_control_endpoint = true;
     }
@@ -4226,6 +4254,109 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 }
                 !gone
             });
+            for entry in &mut self.subscriptions {
+                if let Some(solicit) = entry.solicit
+                    && self
+                        .failed_endpoints
+                        .iter()
+                        .any(|held| held.endpoint == solicit)
+                {
+                    entry.solicit = None;
+                    entry.solicit_retry = Some(SolicitRetry {
+                        clear_pending: true,
+                        last_try_at: None,
+                        pause_ns: SOLICIT_RETRY_INITIAL_NS,
+                    });
+                }
+            }
+        }
+        // Reopen any failed multicast SOLICIT control endpoint (with a
+        // doubling pause when opening fails) and update the receiver's
+        // `solicit_from` mapping once per change (karyos#1569).
+        for index in 0..self.subscriptions.len() {
+            let Some((endpoint, stream_id, later, current_solicit, solicit_v6, mut retry)) =
+                self.subscriptions.get(index).and_then(|entry| {
+                    entry.solicit_retry.map(|retry| {
+                        (
+                            entry.endpoint,
+                            entry.stream_id,
+                            entry.later,
+                            entry.solicit,
+                            entry.solicit_v6,
+                            retry,
+                        )
+                    })
+                })
+            else {
+                continue;
+            };
+            let mut replacement = current_solicit;
+            if replacement.is_none() {
+                let due = retry
+                    .last_try_at
+                    .is_none_or(|last| karyos_sys::host_clock::age_ns(now, last) >= retry.pause_ns);
+                if due {
+                    let bind = if solicit_v6 {
+                        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+                    } else {
+                        SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+                    };
+                    replacement = self.hold_solicit_endpoint(bind);
+                    if replacement.is_some() {
+                        retry.clear_pending = false;
+                    } else {
+                        retry.last_try_at = Some(now);
+                        retry.pause_ns = retry
+                            .pause_ns
+                            .checked_mul(2)
+                            .map_or(SOLICIT_RETRY_MAX_NS, |next| next.min(SOLICIT_RETRY_MAX_NS));
+                    }
+                }
+            }
+            let post_for = |solicit_from| {
+                let mut all_posted = self
+                    .links
+                    .receiver
+                    .post(|reply| AgentCommand::SetSolicitEndpoint {
+                        reply,
+                        endpoint,
+                        stream_id,
+                        solicit_from,
+                    })
+                    .is_ok();
+                for later_ep in later.into_iter().flatten() {
+                    if self
+                        .links
+                        .receiver
+                        .post(|reply| AgentCommand::SetSolicitEndpoint {
+                            reply,
+                            endpoint: later_ep,
+                            stream_id,
+                            solicit_from,
+                        })
+                        .is_err()
+                    {
+                        all_posted = false;
+                    }
+                }
+                all_posted
+            };
+            let next_retry = if let Some(new_ep) = replacement {
+                if post_for(Some(new_ep)) {
+                    None
+                } else {
+                    Some(retry)
+                }
+            } else {
+                if retry.clear_pending && post_for(None) {
+                    retry.clear_pending = false;
+                }
+                Some(retry)
+            };
+            if let Some(entry) = self.subscriptions.get_mut(index) {
+                entry.solicit = replacement;
+                entry.solicit_retry = next_retry;
+            }
         }
         // A send endpoint no publication holds any more retires; one not
         // active yet is tried again next cycle.
