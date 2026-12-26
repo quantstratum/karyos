@@ -1187,6 +1187,29 @@ impl ReceiverEnc {
         Some(answer)
     }
 
+    /// An encrypted ANNOUNCE of `identity` is being decided from now on, until
+    /// [`Self::end_announce_for_test`] (tests).
+    #[cfg(test)]
+    pub(super) fn announce_for_test(
+        &mut self,
+        endpoint: EndpointId,
+        alias: Alias,
+        identity: &Identity,
+    ) {
+        self.announcing = Some((endpoint, alias, publication_of(identity)));
+    }
+
+    /// Ends [`Self::announce_for_test`] (tests).
+    #[cfg(test)]
+    pub(super) fn end_announce_for_test(&mut self) {
+        self.announcing = None;
+    }
+
+    /// Whether the ANNOUNCE being decided is an encrypted one.
+    pub(super) fn is_announcing(&self) -> bool {
+        self.announcing.is_some()
+    }
+
     /// The ANNOUNCE being decided for `alias` on `endpoint`, of
     /// `identity`, accepted by the session handler (it challenges): its
     /// publication is noted as verified (H8-26). Nothing for a plain one.

@@ -531,6 +531,10 @@ pub struct Endpoints<B: Backend> {
     /// Tests: the sockets [`Endpoints::occupy_on_reset`] bound, held.
     #[cfg(test)]
     occupied: Vec<std::net::UdpSocket>,
+    /// Tests: the port a moved endpoint gets next, as if the kernel chose it;
+    /// 0 leaves the choice to the kernel.
+    #[cfg(test)]
+    next_port: u16,
     /// Tests: runs when the table is dropped.
     #[cfg(test)]
     pub(crate) on_drop: Option<super::test_backend::OnDrop>,
@@ -589,6 +593,8 @@ impl<B: Backend> Endpoints<B> {
             #[cfg(test)]
             occupied: Vec::new(),
             #[cfg(test)]
+            next_port: 0,
+            #[cfg(test)]
             on_drop: None,
         }
     }
@@ -619,6 +625,13 @@ impl<B: Backend> Endpoints<B> {
     #[cfg(test)]
     pub fn occupy_on_reset(&mut self) {
         self.occupy_on_reset = true;
+    }
+
+    /// Tests: every later move of an endpoint takes it to `port`, as if the
+    /// kernel chose that one; 0 leaves the choice to the kernel.
+    #[cfg(test)]
+    pub fn move_to(&mut self, port: u16) {
+        self.next_port = port;
     }
 
     /// Tests: the sockets that took reset endpoints' addresses, handed
@@ -1716,6 +1729,8 @@ impl<B: Backend> Endpoints<B> {
             Err(error) if movable && error.address_in_use() => {
                 moved = true;
                 request.local.set_port(0);
+                #[cfg(test)]
+                request.local.set_port(self.next_port);
                 self.backend.reopen(&mut entry.endpoint, &request)
             }
             Err(error) if error.address_in_use() => {

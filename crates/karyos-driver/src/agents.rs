@@ -2193,6 +2193,17 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
         self.role.session_counters()
     }
 
+    /// When the path from `source` for `alias` last had fresh evidence, and
+    /// the path counters (tests).
+    #[cfg(test)]
+    pub(crate) fn path_state(
+        &self,
+        source: std::net::SocketAddr,
+        alias: karyos_protocol::network::Alias,
+    ) -> (Option<u64>, crate::sessions::paths::PathCounters) {
+        self.role.path_state(source, alias)
+    }
+
     /// How often each reason made the receive sessions ignore a control
     /// (tests).
     #[cfg(test)]

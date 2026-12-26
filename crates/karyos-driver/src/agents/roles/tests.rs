@@ -2165,6 +2165,97 @@ fn rttm_probes_measure_bound_paths() {
     );
 }
 
+/// karyos#1639: a SETUP from a silent path is challenged and its answer renews
+/// the path, on unicast and, from the control endpoint, on multicast. An
+/// encrypted SETUP asks for no challenge: its answer would resynchronise the
+/// keys of the image and not come to its paths.
+#[test]
+fn a_silent_path_is_challenged_again_unless_it_is_encrypted() {
+    use karyos_protocol::network::{ChallengeBlock, SetupAnnounce, SetupAnswer};
+
+    use crate::sessions::NonceSource;
+    use crate::sessions::receive::{AnnounceOutcome, AnswerOutcome, ReadyOutcome};
+
+    struct One;
+    impl NonceSource for One {
+        fn nonce(&mut self) -> Option<[u64; 2]> {
+            Some([1, 1])
+        }
+    }
+
+    for multicast in [false, true] {
+        let (_sender, mut role) = receiver_with(AgentConfig::default());
+        let (mut image, _) = installed_image();
+        let (key, identity) = (image.key, image.identity);
+        let term = TermParams {
+            term_length: 65_536,
+            initial_term_id: 9,
+            mtu: 1408,
+        };
+        let announce = SetupAnnounce {
+            alias: key.alias,
+            identity,
+            term,
+            lane_count: 1,
+        };
+        let receiver_boot_id = role.sessions.boot_id();
+        let answer_for = |nonce| SetupAnswer {
+            alias: key.alias,
+            identity,
+            term,
+            challenge: ChallengeBlock {
+                receiver_boot_id,
+                nonce,
+            },
+            joins: Lanes::new(&[0]).unwrap(),
+        };
+        let AnnounceOutcome::Challenge(_) = role.sessions.announce(key, &announce, 0, &mut One)
+        else {
+            panic!("expected a challenge");
+        };
+        let AnswerOutcome::CreateImage { slot, .. } =
+            role.sessions.answer(key, &answer_for([1, 1]), 1, || true)
+        else {
+            panic!("expected an image");
+        };
+        let ReadyOutcome::Installed(slot) = role.sessions.image_ready(slot, 2) else {
+            panic!("expected an installed image");
+        };
+        image.slot = slot;
+        role.images.push(image);
+        role.subscriptions
+            .push((key.endpoint, key.alias.stream_id, 65_536, true, multicast));
+        let control = EndpointId(key.endpoint.0 + 1);
+        if multicast {
+            role.solicit_from
+                .push((key.endpoint, key.alias.stream_id, control));
+        }
+        let (events, _link) = event_ring();
+        let setup = Control::SetupAnnounce(announce);
+
+        intake(&mut role, &events, 900_000_000).control(key.source, setup);
+        assert!(role.posted_challenges.is_empty(), "not silent yet");
+        role.enc
+            .announce_for_test(key.endpoint, key.alias, &identity);
+        intake(&mut role, &events, 1_500_000_000).control(key.source, setup);
+        assert!(role.posted_challenges.is_empty(), "encrypted");
+        role.enc.end_announce_for_test();
+        intake(&mut role, &events, 1_500_000_000).control(key.source, setup);
+        let (from, Control::Challenge(challenge)) = role.posted_challenges.pop().unwrap() else {
+            panic!("expected a challenge");
+        };
+        assert_eq!(from, if multicast { control } else { key.endpoint });
+        intake(&mut role, &events, 1_500_000_001).control(
+            key.source,
+            Control::SetupAnswer(answer_for(challenge.challenge.nonce)),
+        );
+        let paths = role.sessions.paths();
+        assert_eq!(paths.last_fresh(key), Some(1_500_000_001));
+        assert_eq!((paths.live(slot), paths.counters().renewed), (1, 1));
+        assert_eq!(role.counters().paths_bound, 0, "no new path");
+    }
+}
+
 /// karyos#1610: evicting a silent path when `max_paths` are full (both via
 /// ANNOUNCE and via SOLICIT) reports the loss to `ReceiverRole::mark_path_lost`
 /// so the path's RTT state is rebound.
