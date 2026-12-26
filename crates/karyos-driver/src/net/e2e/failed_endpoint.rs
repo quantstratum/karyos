@@ -693,16 +693,16 @@ fn a_publication_that_lost_one_of_two_paths_goes_on_with_the_other() {
 /// receiver so existing subscriptions keep sending SOLICITs and receive.
 #[test]
 fn a_multicast_subscription_replaces_a_failed_solicit_endpoint() {
-    use karyos_protocol::channel::{Destination, Interface};
+    use karyos_protocol::channel::Destination;
     use std::net::Ipv4Addr;
 
     let group_ip = Ipv4Addr::new(239, 255, 0, 169);
-    let multicast_ok = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+    let multicast_ok = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
         .and_then(|rx| {
-            rx.join_multicast_v4(&group_ip, &Ipv4Addr::LOCALHOST)?;
+            rx.join_multicast_v4(&group_ip, &Ipv4Addr::UNSPECIFIED)?;
             rx.set_read_timeout(Some(Duration::from_millis(200)))?;
             let port = rx.local_addr()?.port();
-            let tx = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
+            let tx = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
             tx.send_to(b"probe", SocketAddr::new(IpAddr::V4(group_ip), port))?;
             let mut buf = [0u8; 8];
             Ok(matches!(rx.recv(&mut buf), Ok(5) if &buf[..5] == b"probe"))
@@ -713,7 +713,7 @@ fn a_multicast_subscription_replaces_a_failed_solicit_endpoint() {
         let group = SocketAddr::new(IpAddr::V4(group_ip), free_port());
         let mut mc = channel(group, true);
         mc.destination = Destination::Multicast { group, ttl: None };
-        mc.interface = Some(Interface::Address(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        mc.interface = None;
 
         let _sub = b.add_network_subscription(30, &mc).unwrap();
         let mut old_solicit = None;
@@ -772,4 +772,56 @@ fn a_multicast_subscription_replaces_a_failed_solicit_endpoint() {
             );
         }
     }
+}
+
+/// karyos#1569: when reopening a failed SOLICIT control endpoint fails, the
+/// driver spaces its retries with a doubling pause instead of trying on
+/// every duty cycle.
+#[test]
+fn a_failed_solicit_endpoint_spaces_its_reopen_tries() {
+    use karyos_protocol::channel::Destination;
+    use std::net::Ipv4Addr;
+    use std::time::Instant;
+
+    let mut b = driver(ThreadingMode::Shared);
+    let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 170)), free_port());
+    let mut mc = channel(group, true);
+    mc.destination = Destination::Multicast { group, ttl: None };
+    mc.interface = Some(Interface::Address(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+    let _sub = b.add_network_subscription(31, &mc).unwrap();
+    let mut old_solicit = None;
+    pump(&mut [&mut b], |drivers| {
+        let net = drivers[0].net.as_mut().unwrap();
+        let Some(ep) = net.solicit_endpoint_id() else {
+            return false;
+        };
+        let (endpoints, _) = net.endpoints_mut();
+        if endpoints.is_active(ep) {
+            old_solicit = Some(ep);
+            true
+        } else {
+            false
+        }
+    });
+    let old_solicit = old_solicit.unwrap();
+
+    b.net.as_mut().unwrap().occupy_ports_on_reset();
+    b.net.as_mut().unwrap().fail_control_endpoint();
+    let (endpoints, links) = b.net.as_mut().unwrap().endpoints_mut();
+    endpoints.reset(links, old_solicit).unwrap();
+    wait_failed(&mut [&mut b]);
+
+    let start = Instant::now();
+    let mut cycles = 0u64;
+    while start.elapsed() < Duration::from_millis(120) {
+        let _ = b.do_work().unwrap();
+        cycles += 1;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let tries = b.net.as_ref().unwrap().solicit_endpoint_failures();
+    assert!(
+        (1..=6).contains(&tries) && tries < cycles / 4,
+        "expected spaced retries (10ms doubling), got {tries} tries in {cycles} cycles"
+    );
 }
