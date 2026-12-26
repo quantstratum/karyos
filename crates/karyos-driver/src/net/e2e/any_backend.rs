@@ -3,8 +3,6 @@
 //! The driver over a backend that is not the default one (ADR-0145 step 5,
 //! karyos#1566): the operating system's sockets behind seats and halves of its
 //! own, and the halves are not `Send`.
-//!
-//! Left for karyos#1588: a backend that finishes work without traffic.
 
 use super::*;
 use crate::agents::tests::any_backend::{Call, Device, Local};
@@ -491,6 +489,31 @@ fn a_reset_that_waits_for_the_device_is_no_work() {
         let net = drivers[0].net.as_ref().unwrap();
         net.reopened() == 1 && net.endpoints.is_active(endpoint)
     });
+}
+
+/// A TX half has work of its own and nothing is sent: an idle driver lets it do
+/// that work, in every mode.
+#[test]
+fn an_idle_driver_lets_a_half_do_its_work() {
+    for mode in MODES {
+        let backend = Local::new();
+        let device = Arc::clone(&backend.device);
+        let clock = Box::new(SystemClock::new());
+        let mut driver = EmbeddedDriver::with_backend(config(mode), clock, backend).unwrap();
+        let there = channel(SocketAddr::new(LOOPBACK, 4001), true);
+        let endpoint = driver
+            .add_network_subscription(10, &there)
+            .unwrap()
+            .endpoint();
+        pump(&mut [&mut driver], |drivers| {
+            let net = drivers[0].net.as_ref().unwrap();
+            net.endpoints.is_active(endpoint)
+        });
+        for _ in 0..3 {
+            device.lock().unwrap().works = true;
+            pump(&mut [&mut driver], |_| !device.lock().unwrap().works);
+        }
+    }
 }
 
 /// The records of `driver`'s error log.

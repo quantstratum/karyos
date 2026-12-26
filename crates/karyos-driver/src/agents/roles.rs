@@ -67,7 +67,9 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use karyos_io::backend::driver::{Backend, RxHalf, TxHalf};
-use karyos_io::backend::{Budget, RxBackend, RxDatagram, RxDrop, RxHandler};
+use karyos_io::backend::{
+    BackendEpoch, Budget, CompletionHandler, RxBackend, RxDatagram, RxDrop, RxHandler, TxEvent,
+};
 use karyos_io::lanes::routes::MAX_ROUTES;
 use karyos_protocol::frame::{FRAME_ALIGNMENT, Lane};
 use karyos_protocol::network::{
@@ -96,6 +98,13 @@ const DATA_BUDGET: karyos_protocol::lanes::drr::Budget = karyos_protocol::lanes:
     work: 64,
     bytes: 1 << 20,
 };
+
+/// What one TX half may complete in a cycle: as many datagrams as an endpoint
+/// can have slots (`EndpointTables::tx_slots`), whatever the control ring
+/// holds. With fewer the slots could come back more slowly than the data
+/// leaves. The operations let a backend take them in batches of 64.
+const COMPLETION_BUDGET: Budget = Budget::new(4096, 1 << 28, 64);
+
 use super::repair::{NakOutcome as NakIntake, RepairConfig};
 use super::ring::{self, Reservation, RingReceiver, RingSender};
 use super::{AgentCommand, AgentConfig, AgentError, AgentEvent, AgentKind, EndpointId, Half};
@@ -674,6 +683,9 @@ pub struct SenderCounters {
     pub removals_unestablished: u64,
     /// Controls not sent (encoding, route, queue or kernel).
     pub send_failures: u64,
+    /// Datagrams of any kind, data too, that a backend took and later
+    /// reported as not sent. Sockets report none.
+    pub sends_failed_late: u64,
     /// Controls for an endpoint whose TX half the sender does not hold.
     pub no_endpoint: u64,
     /// Answers the session table refused (see its counters).
@@ -10578,8 +10590,23 @@ impl<T: StreamTerms> SenderRole<T> {
         Some((outbound.destination_on(endpoint)?, outbound.joins()?))
     }
 
-    /// One cycle: the controls the receiver handed over, then the
-    /// announcements due.
+    /// Asks one held TX half for its completions, also when nothing was sent
+    /// (karyos#1588). Returns the work done: a call that got nothing is none,
+    /// even if the backend had to ask its device, so an idle agent sleeps.
+    fn poll_completions<H: TxHalf>(&mut self, tx: &mut H) -> u32 {
+        let mut seen = Completions {
+            epoch: tx.capabilities().epoch,
+            failed: 0,
+        };
+        let outcome = tx.poll_completions(COMPLETION_BUDGET, &mut seen);
+        for _ in 0..seen.failed {
+            self.count(|c| &mut c.sends_failed_late);
+        }
+        outcome.events.max(outcome.spent.datagrams)
+    }
+
+    /// One cycle: the completions of every held TX half, the controls the
+    /// receiver handed over, then the announcements due.
     ///
     /// # Errors
     ///
@@ -10608,6 +10635,14 @@ impl<T: StreamTerms> SenderRole<T> {
         // Bindings past their lifetime go even when nothing arrives.
         self.expire_bindings(now);
         let mut work = 0u32;
+        // Before the receive and flush steps, which then find the slots that
+        // the device gave back.
+        for (_, half) in halves.iter_mut() {
+            if let Half::Tx(tx) = half {
+                let done = self.poll_completions(tx);
+                work = work.checked_add(done).ok_or(overflow.clone())?;
+            }
+        }
         let mut control_spent = 0u32;
         for _ in 0..self.budget {
             let Ok(Some(item)) = self.from_receiver.try_take() else {
@@ -13396,6 +13431,31 @@ pub(crate) fn image_skip_config(paths: &PathConfig, reliable: bool) -> SkipConfi
             SkipConfig::reliable()
         } else {
             SkipConfig::unreliable()
+        }
+    }
+}
+
+/// Takes the completions of one TX half in one call.
+struct Completions {
+    /// The half's epoch: what an older one reports changes nothing.
+    epoch: BackendEpoch,
+    /// Datagrams that the device did not send.
+    failed: u32,
+}
+
+impl CompletionHandler for Completions {
+    fn event(&mut self, event: TxEvent) {
+        match event {
+            TxEvent::SendResult {
+                id, result: Err(_), ..
+            } if id.epoch() == self.epoch => self.failed = self.failed.saturating_add(1),
+            // The backend has its slot back, and the driver keeps nothing of a
+            // datagram after its flush. It asks for no transmit timestamps.
+            TxEvent::Released { .. }
+            | TxEvent::SendResult { .. }
+            | TxEvent::Timestamp { .. }
+            | TxEvent::ObservationLost { .. }
+            | TxEvent::Unmatched { .. } => {}
         }
     }
 }
