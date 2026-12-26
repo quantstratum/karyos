@@ -840,16 +840,16 @@ fn an_unsent_reply_keeps_the_destinations_route() {
 /// destination goes out on the same queue without opening a new one.
 #[test]
 fn a_control_returned_link_down_keeps_its_queue_and_route() {
+    use karyos_io::backend::InstanceId;
     use karyos_io::backend::driver::{CapabilitySnapshot, TxHalf};
     use karyos_io::backend::{
         BackendFailure, Budget, CancelOutcome, CompletionHandler, CompletionOutcome, FlushOutcome,
-        FlushRequest, QueueError, ReturnReason, RouteError, RouteId, SenderGate,
-        TxItemOutcome, TxQueueConfig, TxQueueId, TxReport,
+        FlushRequest, QueueError, ReturnReason, RouteError, RouteId, SenderGate, TxItemOutcome,
+        TxQueueConfig, TxQueueId, TxReport,
     };
     use karyos_io::sockets::endpoint::SocketsEndpoint;
-    use karyos_io::sockets::scripted::ScriptedSocket;
     use karyos_io::sockets::ops::SendResult;
-    use karyos_io::backend::InstanceId;
+    use karyos_io::sockets::scripted::ScriptedSocket;
 
     use super::super::control::{ControlRoutes, ControlSendError};
 
@@ -944,17 +944,31 @@ fn a_control_returned_link_down_keeps_its_queue_and_route() {
     }
 
     let socket = ScriptedSocket::new();
-    socket.push_send(SendResult::Sent { sent: 1, error: None });
-    socket.push_send(SendResult::Sent { sent: 1, error: None });
-    socket.push_send(SendResult::Sent { sent: 1, error: None });
+    socket.push_send(SendResult::Sent {
+        sent: 1,
+        error: None,
+    });
+    socket.push_send(SendResult::Sent {
+        sent: 1,
+        error: None,
+    });
+    socket.push_send(SendResult::Sent {
+        sent: 1,
+        error: None,
+    });
     let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
     let (tx, _rx) = endpoint.split().unwrap();
-    let mut tx = InjectLinkDown { inner: tx, active: false };
+    let mut tx = InjectLinkDown {
+        inner: tx,
+        active: false,
+    };
 
     let mut routes = ControlRoutes::new(4);
     let destination = SocketAddr::from(([127, 0, 0, 1], 43_001));
 
-    routes.send(&mut tx, destination, &challenge_with(1)).unwrap();
+    routes
+        .send(&mut tx, destination, &challenge_with(1))
+        .unwrap();
     let before = routes.entries();
 
     tx.active = true;
@@ -964,7 +978,9 @@ fn a_control_returned_link_down_keeps_its_queue_and_route() {
     assert_eq!(routes.entries(), before, "no entry evicted on link-down");
 
     tx.active = false;
-    routes.send(&mut tx, destination, &challenge_with(3)).unwrap();
+    routes
+        .send(&mut tx, destination, &challenge_with(3))
+        .unwrap();
     assert_eq!(routes.cached(), [destination]);
     assert_eq!(routes.entries(), before, "still one entry after recovery");
 }
