@@ -26,8 +26,8 @@ use karyos_protocol::lanes::drr::{
 };
 
 use crate::backend::{
-    BackendFailure, FlushRequest, FlushStop, PendingCause, QueueError, SenderGate, TxBackend,
-    TxItemOutcome, TxQueueId, TxReport, TxTicket,
+    BackendFailure, FlushRequest, FlushStop, PendingCause, QueueError, ReturnReason, SenderGate,
+    TxBackend, TxItemOutcome, TxQueueId, TxReport, TxTicket,
 };
 
 /// The driver's gate for a lane sender: the exposure-time
@@ -68,10 +68,29 @@ pub trait LaneGate: SenderGate {
 pub enum Left {
     /// The backend submitted it.
     Submitted,
-    /// It left without exposure.
+    /// It left without exposure, taken back by its caller or its endpoint: a
+    /// cancel, a close or a reset.
     Returned,
     /// Its exposure is unproven: it may have been sent.
     Unknown,
+    /// A flush returned it without exposure, and its queue stays open: the
+    /// link was down, or the next hop was not resolved. For the stream it is
+    /// a datagram lost on the way.
+    Dropped,
+}
+
+impl Left {
+    /// How a head left that a flush returned for `reason`.
+    const fn returned(reason: ReturnReason) -> Self {
+        match reason {
+            ReturnReason::LinkDown
+            | ReturnReason::NeighbourUnresolved
+            | ReturnReason::NeighbourTableFull => Self::Dropped,
+            ReturnReason::Cancelled | ReturnReason::QueueClosed | ReturnReason::Reset => {
+                Self::Returned
+            }
+        }
+    }
 }
 
 /// One datagram committed to a lane's queue and not yet reported.
@@ -503,10 +522,10 @@ impl<B: TxBackend, G: LaneGate> LaneSource for Source<'_, B, G> {
                 self.gate.left(lane, head, Left::Submitted);
                 Service::Served
             }
-            TxItemOutcome::Returned { .. } => {
+            TxItemOutcome::Returned { reason } => {
                 // The item left its queue without exposure: not service.
                 entry.staged.pop_front();
-                self.gate.left(lane, head, Left::Returned);
+                self.gate.left(lane, head, Left::returned(reason));
                 Service::NotServed
             }
             TxItemOutcome::Unknown => {

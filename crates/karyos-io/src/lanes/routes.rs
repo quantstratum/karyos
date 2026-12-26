@@ -64,8 +64,8 @@ use karyos_protocol::lanes::drr::{
 
 use super::{LaneGate, Left, SenderFailure, SenderReport, StageError, Staged};
 use crate::backend::{
-    BackendFailure, FlushRequest, FlushStop, PendingCause, QueueError, TxBackend, TxItemOutcome,
-    TxQueueId, TxReport,
+    BackendFailure, FlushRequest, FlushStop, PendingCause, QueueError, ReturnReason, TxBackend,
+    TxItemOutcome, TxQueueId, TxReport,
 };
 
 /// The most routes of one sender: the channel URI allows four paths.
@@ -767,10 +767,10 @@ impl RoutedLaneSender {
                                 count_submitted(counters, head.staged.len);
                             }
                         }
-                        Flushed::Returned => {
+                        Flushed::Returned(reason) => {
                             again = true;
                             queue.staged.pop_front();
-                            gate.left(lane, head.staged, Left::Returned);
+                            gate.left(lane, head.staged, Left::returned(reason));
                             if let Some(route) = blocked.get_mut(index) {
                                 *route = false;
                             }
@@ -888,7 +888,8 @@ impl Failure {
 /// What one flush of one copy did.
 enum Flushed {
     Submitted,
-    Returned,
+    /// Returned without exposure, for this reason.
+    Returned(ReturnReason),
     Unknown,
     /// The gate denied it at exposure.
     Denied,
@@ -943,7 +944,7 @@ fn flush_one<B: TxBackend, G: LaneGate>(
     }
     match item.outcome {
         TxItemOutcome::Submitted { .. } => Flushed::Submitted,
-        TxItemOutcome::Returned { .. } => Flushed::Returned,
+        TxItemOutcome::Returned { reason } => Flushed::Returned(reason),
         TxItemOutcome::Unknown => Flushed::Unknown,
         TxItemOutcome::Pending { cause } => match cause {
             PendingCause::GateDenied => Flushed::Denied,
@@ -1053,9 +1054,9 @@ impl<R: Routes, G: LaneGate> LaneSource for Source<'_, R, G> {
                     }
                     served = true;
                 }
-                Flushed::Returned => {
+                Flushed::Returned(reason) => {
                     queue.staged.pop_front();
-                    self.gate.left(lane, head.staged, Left::Returned);
+                    self.gate.left(lane, head.staged, Left::returned(reason));
                     if let Some(route) = self.blocked.get_mut(index) {
                         *route = false;
                     }

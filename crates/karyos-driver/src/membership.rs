@@ -660,6 +660,16 @@ impl Membership {
             .copied()
     }
 
+    /// The last accepted consumption of `lane` of the live active member bound
+    /// to `source` at `now`: a destination has everything below it.
+    #[must_use]
+    pub(crate) fn consumed_at(&self, source: SocketAddr, lane: Lane, now: u64) -> Option<u64> {
+        self.member_at(source, now)?
+            .consumption
+            .get(usize::from(lane.get()))
+            .copied()
+    }
+
     /// Whether the live active member bound to `source` at `now` bounds
     /// the strategy edge: every member under `min`, none under `max`, and
     /// the group's under `tagged` (design 4.5: such a destination bounds

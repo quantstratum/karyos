@@ -419,8 +419,8 @@ impl<T: StreamTerms> Outbound<T> {
     }
 
     /// The seal of `lane` once its first sends reached it: the seal is
-    /// positioned, every frame below it was submitted and nothing is
-    /// staged or pending.
+    /// positioned, every frame below it was submitted, or dropped for a
+    /// repair to send, and nothing is staged or pending.
     fn drained_seal(&self, lane: usize) -> Option<u64> {
         let seal = self.readers.get(lane)?.seal_position()?;
         let track = self.tracks.get(lane)?;

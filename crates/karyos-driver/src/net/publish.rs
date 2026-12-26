@@ -552,11 +552,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ///
     /// Under cancel-on-deadline (G7, ADR-0109 point 8) a head whose time
     /// plus its tolerance passes before it is exposed, or on the `etf`
-    /// route a datagram the qdisc dropped, aborts the lane's incarnation:
-    /// the sender sends nothing more of it and reports it, and the
-    /// conductor seals it with `SealReason::DeadlineMissed`. A drop whose
-    /// report the kernel lost is not seen, so it is repaired or a gap, not
-    /// an abort.
+    /// route a datagram the qdisc dropped, aborts the lane's incarnation. So
+    /// does a datagram that is due while the backend waits for its link or
+    /// has not resolved the next hop, which can be the first one to a new
+    /// destination; the sockets backend does neither. The sender
+    /// sends nothing more of it and reports it, and the conductor seals it
+    /// with `SealReason::DeadlineMissed`. A drop whose report the kernel lost
+    /// is not seen, so it is repaired or a gap, not an abort.
     ///
     /// # Errors
     ///

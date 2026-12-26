@@ -520,6 +520,62 @@ fn an_exposed_head_never_misses() {
     assert!(!f.gate.deadline_missed(0));
 }
 
+/// karyos#1634: a head dropped at its flush could only go late. Under
+/// cancel-on-deadline the lane aborts at once, before its deadline; the inner
+/// gate hears that the head came back, so no repair sends it. A head that
+/// waits for no time does not abort the lane.
+#[test]
+fn a_dropped_head_is_a_missed_deadline() {
+    for (time, policy, missed) in [
+        (Some(NOW), cancel(), true),
+        (None, cancel(), false),
+        (Some(NOW), LatePolicy::default(), false),
+    ] {
+        let mut state = TimedState::new(&[policy], usize::from(BOUND), NOW);
+        let mut inner = Heard::default();
+        let mut f = Fixture::with_policy(1, None, policy);
+        let token = f.stage(0, time);
+        let ticket = f.last_ticket.unwrap();
+        let mut view = state.view(&mut inner);
+        view.stage(0, token, ticket, time, |_| Ok::<(), ()>(()))
+            .unwrap();
+        let staged = Staged {
+            ticket,
+            charge: u64::from(FRAME),
+            len: FRAME,
+        };
+        view.left(0, staged, Left::Dropped);
+        assert_eq!(state.deadline_missed(0), missed);
+        assert_eq!(state.counts().deadline_aborts, u64::from(missed));
+        let heard = if missed {
+            Left::Returned
+        } else {
+            Left::Dropped
+        };
+        assert_eq!(inner.0, [heard]);
+    }
+}
+
+/// How each head left, as an inner gate hears it.
+#[derive(Default)]
+struct Heard(Vec<Left>);
+
+impl SenderGate for Heard {
+    fn check(&mut self, _: &Exposure<'_>) -> GateDecision {
+        GateDecision::Deny
+    }
+}
+
+impl LaneGate for Heard {
+    fn admits(&mut self, _: usize) -> bool {
+        true
+    }
+
+    fn left(&mut self, _: usize, _: Staged, how: Left) {
+        self.0.push(how);
+    }
+}
+
 /// ACS 15455: the inner guard gate is not told of a deadline abort; its
 /// work in flight, which the close acknowledgement reads, is unchanged.
 #[test]

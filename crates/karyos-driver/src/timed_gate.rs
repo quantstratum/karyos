@@ -576,11 +576,12 @@ impl TimedState {
         forgotten
     }
 
-    /// Aborts `lane` for a missed deadline seen outside the gate (an `etf`
-    /// drop under cancel-on-deadline, ADR-0109 point 8): as a miss before
-    /// exposure, for good, counted once; a lane already missed, or one its
-    /// inner gate aborts (`inner_aborting`), changes nothing. Returns
-    /// whether it aborted the lane now.
+    /// Aborts `lane` for a missed deadline that no clock showed (an `etf`
+    /// drop, or a head dropped at its flush, under cancel-on-deadline,
+    /// ADR-0109 point 8): as a miss before exposure, for good, counted once;
+    /// a lane already missed, or one its inner gate aborts
+    /// (`inner_aborting`), changes nothing. Returns whether it aborted the
+    /// lane now.
     pub fn miss(&mut self, lane: usize, inner_aborting: bool) -> bool {
         let Some(state) = self.lanes.get_mut(lane) else {
             return false;
@@ -835,6 +836,21 @@ impl<G: LaneGate> LaneGate for TimedView<'_, G> {
     }
 
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
+        // Lost at its flush, it could only go late, as a repair: under
+        // cancel-on-deadline a miss (ADR-0109 point 8). The inner gate takes
+        // it back like the lane's other heads, so that no repair sends it.
+        let timed = self
+            .state
+            .lanes
+            .get(lane)
+            .and_then(|state| state.heads.front())
+            .is_some_and(|head| head.ticket == staged.ticket && head.time.is_some());
+        let how =
+            if how == Left::Dropped && timed && self.state.miss(lane, self.inner.aborting(lane)) {
+                Left::Returned
+            } else {
+                how
+            };
         let Some(state) = self.state.lanes.get_mut(lane) else {
             bump(
                 &mut self.state.counts.faults,
@@ -904,7 +920,7 @@ impl<G: LaneGate> LaneGate for TimedView<'_, G> {
                 time: Some(_),
                 ends: true,
                 ..
-            }) if how == Left::Returned
+            }) if matches!(how, Left::Returned | Left::Dropped)
                 && (!self.state.resends_returned || self.inner.aborting(lane)) =>
             {
                 bump(
