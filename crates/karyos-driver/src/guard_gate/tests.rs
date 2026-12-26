@@ -2046,3 +2046,46 @@ fn what_may_have_left_is_paid_for_and_still_checked() {
         assert_eq!(named(&f.gate), (false, false), "{how:?}");
     }
 }
+
+/// karyos#1664: a staged copy and a repair of the same datagram. Whichever of
+/// the two paid, a copy that is exposed after the repair is still checked: a
+/// closed guard denies it. Its tokens come back if it returns and no repair
+/// left, and stay once one may have.
+#[test]
+fn a_copy_that_a_repair_overtook_is_still_checked() {
+    let frame = u64::from(FRAME);
+    for charged in [false, true] {
+        for repaired in [None, Some(false), Some(true)] {
+            let case = format!("charged {charged}, repaired {repaired:?}");
+            let mut f = Fixture::new(1, Some(rate(1, 2)));
+            let (token, _, staged) = f.stage(0);
+            if charged {
+                assert_eq!(check(&mut f.gate, 0, &[token]), permit(1), "{case}");
+            }
+            let owes = f.gate.unpaid(0, 0, frame).is_some();
+            assert_eq!(owes, !charged, "{case}");
+            if let Some(left) = repaired {
+                f.gate.repaired(0, (0, frame), left);
+                assert_eq!(check(&mut f.gate, 0, &[token]), permit(1), "{case}");
+            }
+            // Only the copy's own payment is seen here: no repair is charged.
+            let taken = u64::from(charged);
+            assert_eq!(f.gate.message_tokens(), Some(2 - taken), "{case}");
+            f.gate.left(0, staged, Left::Returned);
+            let kept = if repaired.is_some() { taken } else { 0 };
+            assert_eq!(f.gate.message_tokens(), Some(2 - kept), "{case}");
+
+            let mut f = Fixture::new(1, Some(rate(1, 2)));
+            let (token, _, _) = f.stage(0);
+            if charged {
+                assert_eq!(check(&mut f.gate, 0, &[token]), permit(1), "{case}");
+            }
+            if let Some(left) = repaired {
+                f.gate.repaired(0, (0, frame), left);
+            }
+            close(&f.word);
+            let denied = check(&mut f.gate, 0, &[token]);
+            assert_eq!(denied, GateDecision::Deny, "{case}");
+        }
+    }
+}
