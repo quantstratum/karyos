@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Two drivers, one over the backend under test and one over the peer.
-//!
-//! Left for karyos#1588: a backend that finishes work without traffic, whose
-//! completions no agent polls for yet.
 
 use std::time::{Duration, Instant};
 
@@ -11,7 +8,7 @@ use karyos_client::aggregate::AggregateSubscription;
 use karyos_client::{ClientPublication, HeapTerms, OfferOutcome};
 use karyos_driver::agents::{AgentKind, ThreadingMode};
 use karyos_driver::diagnostics::ErrorCode;
-use karyos_driver::{AggregateConfig, LossPolicy, StreamConfig};
+use karyos_driver::{AggregateConfig, DriverError, LossPolicy, StreamConfig};
 use karyos_io::backend::driver::Backend;
 use karyos_protocol::lanes::drr::Budget;
 use karyos_sys::frame::Lane;
@@ -20,7 +17,7 @@ use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
 use karyos_sys::term::TermId;
 
 use crate::harness::{Fault, Harness, Need};
-use crate::rig::{Rig, STREAM, cause, channel, each_mode, failed, peer, rig};
+use crate::rig::{Rig, STREAM, cause, channel, each_mode, failed, peer, receiver, rig};
 use crate::step::step;
 use crate::suite::Case;
 
@@ -40,7 +37,7 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
     const UP: Need = Need::Fault(Fault::LinkUp);
     each_mode(
         "driver_exchanges_in_both_directions",
-        &[Need::Peer],
+        &[Need::Peer, Need::TwoEndpoints],
         exchanges,
     )
     .chain(each_mode(
@@ -52,6 +49,16 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         "driver_waits_for_the_link_without_a_reset",
         &[Need::Peer, DOWN, UP],
         waits_for_the_link,
+    ))
+    .chain(each_mode(
+        "driver_goes_on_without_room_for_another_endpoint",
+        &[Need::Peer, Need::Fault(Fault::NoRoom)],
+        goes_on_without_room,
+    ))
+    .chain(each_mode(
+        "driver_lets_an_idle_half_work",
+        &[Need::Issue(1588), Need::Fault(Fault::WorkWaits)],
+        idle_half_works,
     ))
     .collect()
 }
@@ -128,6 +135,20 @@ impl Flow {
                 Ok(_) => break,
                 Err(error) => return Err(format!("message {} is refused: {error}", self.sent)),
             }
+        }
+        Ok(())
+    }
+
+    /// Nothing more has arrived.
+    fn stands(&mut self) -> Result<(), String> {
+        let mut came = false;
+        let budget = Budget {
+            work: 1,
+            bytes: 1 << 22,
+        };
+        let _ = self.reader.poll(|_, _, _| came = true, budget);
+        if came {
+            return Err("a message arrived without a link".to_owned());
         }
         Ok(())
     }
@@ -214,20 +235,6 @@ fn config(stream_id: i32) -> Result<AggregateConfig, String> {
     })
 }
 
-/// Closes the driver under test, whose endpoints all retire.
-fn close<B: Backend>(rig: Rig<B>) -> Result<(), String> {
-    let (shutdown, _) = rig.close()?;
-    let clean = shutdown.agents_stopped
-        && shutdown.failures.is_empty()
-        && shutdown.endpoints_retired > 0
-        && shutdown.endpoints_dropped == 0;
-    if clean {
-        Ok(())
-    } else {
-        Err(format!("the driver did not close cleanly: {shutdown:?}"))
-    }
-}
-
 fn exchanges<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Result<(), String> {
     let mut here = rig(harness, mode)?;
     let mut there = peer(harness, mode)?;
@@ -238,7 +245,7 @@ fn exchanges<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Result<(), Str
     back.carry(&mut there, &mut here, MANY)
         .map_err(|error| format!("from the peer: {error}"))?;
     drop((out, back));
-    close(here)
+    here.retires()
 }
 
 fn goes_on_after_a_reset<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Result<(), String> {
@@ -261,7 +268,7 @@ fn goes_on_after_a_reset<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Re
     flow.carry(&mut here, &mut there, FEW)
         .map_err(|error| format!("after the reset: {error}"))?;
     drop(flow);
-    close(here)
+    here.retires()
 }
 
 /// The driver asks for no reset while the backend waits for its link, and what
@@ -273,12 +280,29 @@ fn waits_for_the_link<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Resul
     flow.carry(&mut here, &mut there, FEW)?;
 
     cause(harness, Fault::LinkDown)?;
-    // Datagrams for the backend to refuse.
+    // Datagrams for the backend to refuse. Everything before them has arrived,
+    // so one that comes now was sent without a link.
     flow.offer(flow.seen.saturating_add(FEW))?;
+    step("the backend refuses to send without a link");
+    let began = Instant::now();
+    while here.seen.refused() == 0 {
+        cycle(&mut here, &mut there)?;
+        flow.stands()?;
+        pause(
+            began,
+            here.limit(),
+            "the backend refuses to send without a link",
+        )?;
+    }
     let polls = here.seen.polls();
     here.until("the driver runs without a link", |rig, _| {
         rig.seen.polls() > polls.saturating_add(100)
     })?;
+    let _ = there
+        .driver
+        .do_work()
+        .map_err(|error| format!("a duty cycle failed: {error}"))?;
+    flow.stands()?;
     cause(harness, Fault::LinkUp)?;
     flow.carry(&mut here, &mut there, FEW)
         .map_err(|error| format!("after the link came back: {error}"))?;
@@ -286,5 +310,45 @@ fn waits_for_the_link<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Resul
         return Err("the driver reset an endpoint that only waited for its link".to_owned());
     }
     drop(flow);
-    close(here)
+    here.retires()
+}
+
+/// An add that finds no free queue fails for good, and says so. The endpoint
+/// that is open works on.
+fn goes_on_without_room<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Result<(), String> {
+    let mut here = rig(harness, mode)?;
+    let mut there = peer(harness, mode)?;
+    let mut flow = Flow::new(&mut here, &mut there, STREAM)?;
+    flow.carry(&mut here, &mut there, FEW)?;
+
+    // Without a port the add would share the endpoint that is open.
+    let port = there
+        .driver
+        .network_subscription_address(STREAM)
+        .ok_or("the peer has no address")?
+        .port();
+    let port = port.checked_add(1).unwrap_or(port - 1);
+    cause(harness, Fault::NoRoom)?;
+    match here.subscribe(STREAM + 1, port) {
+        Err(DriverError::NetworkEndpoint) if here.seen.full() > 0 => {}
+        Err(error) => {
+            return Err(format!(
+                "an open without a free queue is not NoCapacity: the add failed as \"{error}\""
+            ));
+        }
+        Ok(_) => return Err("an endpoint opened without a free queue".to_owned()),
+    }
+    flow.carry(&mut here, &mut there, FEW)
+        .map_err(|error| format!("after an add without a free queue: {error}"))?;
+    drop(flow);
+    here.retires()
+}
+
+/// The driver asks a TX half for its completions also when it has nothing to
+/// send: the endpoint of a subscription without a publisher sends nothing.
+fn idle_half_works<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Result<(), String> {
+    let (mut rig, _) = receiver(harness, mode)?;
+    cause(harness, Fault::WorkWaits)?;
+    rig.until("an idle TX half does its work", |_, _| harness.work_done())?;
+    rig.retires()
 }

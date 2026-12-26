@@ -68,12 +68,14 @@ pub(crate) struct Rig<B: Backend> {
 }
 
 impl<B: Backend> Rig<B> {
-    /// A driver without an endpoint, which has polled its backend.
+    /// A driver without an endpoint, which has polled its backend. `bound` is
+    /// the detach bound of a backend that has none.
     pub(crate) fn new(
         backend: B,
         address: IpAddr,
         limit: Duration,
         threading: ThreadingMode,
+        bound: Option<Duration>,
     ) -> Result<Self, String> {
         let config = DriverConfig {
             network: Some(NetworkConfig {
@@ -82,7 +84,7 @@ impl<B: Backend> Rig<B> {
             }),
             ..DriverConfig::default()
         };
-        let (backend, seen) = Watched::new(backend);
+        let (backend, seen) = Watched::new(backend, bound);
         let driver = EmbeddedDriver::with_backend(config, Box::new(SystemClock::new()), backend)
             .map_err(|error| format!("the driver does not start: {error}"))?;
         let mut rig = Self {
@@ -223,6 +225,25 @@ impl<B: Backend> Rig<B> {
         }
     }
 
+    /// Closes the driver, whose endpoints all retire.
+    pub(crate) fn retires(self) -> Result<(), String> {
+        let (shutdown, _) = self.close()?;
+        let clean = shutdown.agents_stopped
+            && shutdown.failures.is_empty()
+            && shutdown.endpoints_retired > 0
+            && shutdown.endpoints_dropped == 0;
+        if clean {
+            Ok(())
+        } else {
+            Err(format!("the driver did not close cleanly: {shutdown:?}"))
+        }
+    }
+
+    /// A reset or a retirement past its bound was asked again first.
+    pub(crate) fn waited(&self) -> Result<(), String> {
+        waited(&self.seen)
+    }
+
     pub(crate) fn close(mut self) -> Result<(Shutdown<B>, Arc<Seen>), String> {
         step("the stop of the driver");
         let shutdown = self
@@ -251,13 +272,21 @@ pub(crate) fn channel(local: IpAddr, to: SocketAddr) -> UdpConfig {
     }
 }
 
+/// The backend says that it waits before it says that its bound has passed.
+pub(crate) fn waited(seen: &Seen) -> Result<(), String> {
+    if seen.waits() == 0 {
+        return Err("the bound passed without a wait: no step answered NotYet".to_owned());
+    }
+    Ok(())
+}
+
 /// A driver over the backend under test.
 pub(crate) fn rig<H: Harness>(
     harness: &mut H,
     mode: ThreadingMode,
 ) -> Result<Rig<H::Backend>, String> {
     let backend = harness.backend()?;
-    Rig::new(backend, harness.address(), harness.limit(), mode)
+    Rig::new(backend, harness.address(), harness.limit(), mode, None)
 }
 
 /// A driver over the peer.
@@ -266,7 +295,7 @@ pub(crate) fn peer<H: Harness>(
     mode: ThreadingMode,
 ) -> Result<Rig<H::Peer>, String> {
     let backend = harness.peer()?;
-    Rig::new(backend, harness.peer_address(), harness.limit(), mode)
+    Rig::new(backend, harness.peer_address(), harness.limit(), mode, None)
 }
 
 /// [`rig`] with a subscription, and both halves of its endpoint open.

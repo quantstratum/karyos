@@ -16,6 +16,19 @@
 //! not have is [`Outcome::NotRun`], with the [`Need`] and the reason, and never
 //! passes.
 //!
+//! These parts of the contract have no case yet:
+//!
+//! - a reopen that finds its address in use and is tried again;
+//! - that `failure` of a half stays the first one;
+//! - a report that is not empty when a call gets it;
+//! - a commit of a frame that was claimed before the link went down;
+//! - `share_recv` and `shared_recv_failed`;
+//! - `submit_borrowed`, and a queue with the timed route;
+//! - frames in flight at a close, and what a reset says of them;
+//! - a backend that finishes work without traffic: its case is in the list, and
+//!   is [`Outcome::NotRun`] until the driver asks an idle half for its
+//!   completions (karyos#1588).
+//!
 //! [`cable::Cable`] is a backend in memory without any socket, over which
 //! the suite tests itself.
 //!
@@ -27,6 +40,7 @@ mod carry;
 mod ends;
 mod halves;
 mod harness;
+mod late;
 mod rig;
 mod step;
 mod suite;

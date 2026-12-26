@@ -27,6 +27,10 @@ struct Bench {
     handle: Option<Handle>,
     other: Option<Cable>,
     alone: bool,
+    /// Has room for one endpoint only.
+    single: bool,
+    /// Says that it causes the faults of the link, and does nothing.
+    idle: bool,
 }
 
 impl Bench {
@@ -38,6 +42,8 @@ impl Bench {
             handle: None,
             other: None,
             alone: false,
+            single: false,
+            idle: false,
         }
     }
 
@@ -74,6 +80,13 @@ impl Harness for Bench {
         Ok(())
     }
 
+    fn opens_two(&self) -> Result<(), String> {
+        if self.single {
+            return Err("one endpoint at a time".to_owned());
+        }
+        Ok(())
+    }
+
     fn peer_address(&self) -> IpAddr {
         Cable::address()
     }
@@ -100,8 +113,13 @@ impl Harness for Bench {
                 handle.trap(agent, || panic!("the trap of the test"));
                 Ok(())
             }
+            Fault::LinkDown | Fault::LinkUp if self.idle => Ok(()),
             other => handle.cause(other),
         }
+    }
+
+    fn work_done(&self) -> bool {
+        self.handle.as_ref().is_some_and(Handle::work_done)
     }
 }
 
@@ -109,55 +127,155 @@ impl Harness for Bench {
 fn every_case_passes_over_the_cable() {
     let report = Suite::new(Bench::new).run();
     assert!(report.is_good(), "{report}");
-    assert_eq!(report.passed(), report.results.len(), "{report}");
+    for result in &report.results {
+        let not_yet = case_of(&result.name) == NOT_YET;
+        assert_eq!(result.outcome == Outcome::Passed, !not_yet, "{report}");
+    }
+    assert_eq!(report.not_run(), 3, "{report}");
 }
 
-/// Each defect, and the case that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &str); 19] = [
+/// Each defect, and the cases that it breaks, in every threading mode.
+const DEFECTS: [(Defect, &[&str]); 37] = [
+    (
+        Defect::WrongLimit,
+        &["halves_have_the_identity_and_the_address"],
+    ),
     (
         Defect::SharedAddress,
-        "halves_have_the_identity_and_the_address",
+        &[
+            "halves_refuse_an_address_in_use",
+            "halves_outlive_their_endpoint",
+            "late_half_keeps_its_address",
+            "late_seat_keeps_its_address",
+        ],
     ),
-    (Defect::SlotLost, "halves_refuse_bad_claims_and_commits"),
-    (Defect::LostInReport, "halves_return_what_they_did_not_send"),
-    (Defect::LastFirst, "halves_carry_in_order"),
-    (Defect::BrokenGate, "halves_expose_what_the_gate_permits"),
-    (Defect::PollsOn, "halves_stay_within_their_budgets"),
-    (Defect::ForgetsUnsent, "halves_open_again_after_a_reset"),
-    (Defect::AsksWithoutLink, "halves_wait_for_the_link"),
-    (Defect::Tires, "driver_exchanges_in_both_directions"),
+    (Defect::SlotLost, &["halves_refuse_bad_claims_and_commits"]),
+    (
+        Defect::LostInReport,
+        &["halves_return_what_they_did_not_send"],
+    ),
+    (
+        Defect::LastFirst,
+        &["halves_carry_in_order", "halves_stay_within_their_budgets"],
+    ),
+    (Defect::BrokenGate, &["halves_expose_what_the_gate_permits"]),
+    (
+        Defect::SendsDenied,
+        &["halves_expose_what_the_gate_permits"],
+    ),
+    (Defect::SendsAll, &["halves_expose_what_the_gate_permits"]),
+    (
+        Defect::WrongTokens,
+        &["halves_expose_what_the_gate_permits"],
+    ),
+    (
+        Defect::WrongAuthority,
+        &["halves_expose_what_the_gate_permits"],
+    ),
+    (Defect::PollsOn, &["halves_stay_within_their_budgets"]),
+    (
+        Defect::IgnoresCount,
+        &[
+            "halves_stay_within_their_budgets",
+            "halves_wait_for_the_link",
+        ],
+    ),
+    (
+        Defect::SendsCancelled,
+        &[
+            "halves_do_not_send_what_came_back",
+            "halves_wait_for_the_link",
+        ],
+    ),
+    (
+        Defect::ForgetsUnsent,
+        &[
+            "halves_open_again_after_a_reset",
+            "halves_wait_for_their_memory",
+            "halves_return_what_a_retirement_finds",
+        ],
+    ),
+    (Defect::SendsOnClose, &["halves_open_again_after_a_reset"]),
+    (Defect::OldEpoch, &["halves_open_again_after_a_reset"]),
+    (
+        Defect::ReopensAtOnce,
+        &[
+            "halves_open_again_after_a_reset",
+            "halves_wait_for_their_memory",
+        ],
+    ),
+    (
+        Defect::RetireLoses,
+        &["halves_return_what_a_retirement_finds"],
+    ),
+    (Defect::JoinsAny, &["halves_join_only_their_own_endpoint"]),
+    (
+        Defect::ForgetsOldHalves,
+        &[
+            "halves_outlive_their_endpoint",
+            "late_half_keeps_its_address",
+            "late_seat_keeps_its_address",
+        ],
+    ),
+    (Defect::NeedsTheBackend, &["seats_outlive_the_backend"]),
+    (Defect::AsksWithoutLink, &["halves_wait_for_the_link"]),
+    (Defect::LeavesLate, &["halves_wait_for_the_link"]),
+    (Defect::Tires, &["driver_exchanges_in_both_directions"]),
     (
         Defect::EndlessWait,
-        "driver_goes_on_after_a_reset_that_waits",
+        &[
+            "driver_goes_on_after_a_reset_that_waits",
+            "halves_wait_for_their_memory",
+        ],
     ),
     (
         Defect::FailsWithLink,
-        "driver_waits_for_the_link_without_a_reset",
+        &["driver_waits_for_the_link_without_a_reset"],
     ),
-    (Defect::SilentEnd(End::Unused), "end_without_an_endpoint"),
-    (Defect::SilentEnd(End::Used), "end_while_receiving"),
-    (Defect::SilentEnd(End::Open), "end_with_a_failed_open"),
+    (
+        Defect::HidesNoRoom,
+        &["driver_goes_on_without_room_for_another_endpoint"],
+    ),
+    (
+        Defect::Impatient,
+        &[
+            "halves_wait_for_their_memory",
+            "driver_goes_on_after_a_reset_that_waits",
+            "end_with_a_reset_past_its_bound",
+            "end_with_a_retirement_past_its_bound",
+            "end_with_a_reset_that_an_agent_left",
+            "stop_over_a_backend_that_never_finishes",
+        ],
+    ),
+    (Defect::SilentEnd(End::Unused), &["end_without_an_endpoint"]),
+    (Defect::SilentEnd(End::Used), &["end_while_receiving"]),
+    (Defect::SilentEnd(End::Open), &["end_with_a_failed_open"]),
     (
         Defect::SilentEnd(End::Reset),
-        "end_with_a_reset_past_its_bound",
+        &["end_with_a_reset_past_its_bound"],
     ),
     (
         Defect::SilentEnd(End::Retirement),
-        "end_with_a_retirement_past_its_bound",
+        &["end_with_a_retirement_past_its_bound"],
     ),
     (
         Defect::SilentEnd(End::AfterAgent),
-        "end_after_an_agent_failed",
+        &["end_after_an_agent_failed"],
     ),
     (
         Defect::SilentEnd(End::ResetAfterAgent),
-        "end_with_a_reset_that_an_agent_left",
+        &["end_with_a_reset_that_an_agent_left"],
     ),
     (
         Defect::ClockOfTheHalves,
-        "stop_over_a_backend_that_never_finishes",
+        &["stop_over_a_backend_that_never_finishes"],
     ),
+    // Its case is not run before the driver can do it.
+    (Defect::LeavesWork, &[]),
 ];
+
+/// The case that waits for a driver which does not exist yet.
+const NOT_YET: &str = "driver_lets_an_idle_half_work";
 
 /// The name of a case without its threading mode.
 fn case_of(name: &str) -> &str {
@@ -171,9 +289,9 @@ fn can_break(defect: Defect, name: &str) -> bool {
 }
 
 /// Every case over an end with `defect`. Some defects show only at the limit, so
-/// it is short for the case that `defect` breaks. The others have to pass on a
-/// loaded host too.
-fn run_with(defect: Defect, broken: &str) -> Report {
+/// it is short for the cases that must fail. It is long for those that must
+/// pass, on a loaded host too: they end long before it.
+fn run_with(defect: Defect, broken: &[&str]) -> Report {
     let limit = Cell::new(Duration::ZERO);
     let mut suite = Suite::new(|| Bench {
         limit: limit.get(),
@@ -181,7 +299,7 @@ fn run_with(defect: Defect, broken: &str) -> Report {
     });
     let names: Vec<_> = suite.names().map(str::to_owned).collect();
     let run = |name: &String| {
-        let short = case_of(name) == broken || can_break(defect, name);
+        let short = broken.contains(&case_of(name)) || can_break(defect, name);
         limit.set(Duration::from_secs(if short { 5 } else { 60 }));
         suite.run_one(name).unwrap()
     };
@@ -201,15 +319,17 @@ fn each_defect_fails_its_case_and_no_other() {
             })
             .map(|(defect, broken, run)| (defect, broken, run.join().unwrap()))
     });
+    let mut wrong = Vec::new();
     for (defect, broken, report) in reports {
         for result in &report.results {
             let case = case_of(&result.name);
             let failed = matches!(result.outcome, Outcome::Failed(_));
-            if !can_break(defect, case) {
-                assert_eq!(failed, case == broken, "{defect:?}\n{report}");
+            if !can_break(defect, case) && failed != broken.contains(&case) {
+                wrong.push(format!("{defect:?}: {result:?}"));
             }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Every case has a defect of its own in [`DEFECTS`].
@@ -218,7 +338,24 @@ fn every_case_can_fail() {
     let suite = Suite::new(Bench::new);
     for name in suite.names() {
         let case = case_of(name);
-        assert!(DEFECTS.iter().any(|(_, broken)| *broken == case), "{name}");
+        let breaks = DEFECTS.iter().any(|(_, broken)| broken.contains(&case));
+        assert!(breaks || case == NOT_YET, "{name}");
+    }
+}
+
+/// A harness that causes nothing is seen, and does not pass: the link was never
+/// down.
+#[test]
+fn a_link_that_stays_up_is_seen() {
+    let mut suite = Suite::new(|| Bench {
+        idle: true,
+        limit: Duration::from_secs(5),
+        ..Bench::new()
+    });
+    let names: Vec<_> = suite.names().map(str::to_owned).collect();
+    for name in names.iter().filter(|name| name.contains("the_link")) {
+        let outcome = suite.run_one(name).unwrap().outcome;
+        assert!(matches!(outcome, Outcome::Failed(_)), "{name}: {outcome:?}");
     }
 }
 
@@ -245,6 +382,27 @@ fn a_result_says_what_was_missing() {
     let alone = suite.run_one("halves_carry_in_order").unwrap();
     let (lacks, reason) = (Need::Peer, "nobody at the other end".to_owned());
     assert_eq!(alone.outcome, Outcome::NotRun { lacks, reason });
+
+    let mut suite = Suite::new(|| Bench {
+        single: true,
+        ..Bench::new()
+    });
+    let single = suite.run_one("halves_refuse_an_address_in_use").unwrap();
+    let (lacks, reason) = (Need::TwoEndpoints, "one endpoint at a time".to_owned());
+    assert_eq!(single.outcome, Outcome::NotRun { lacks, reason });
+
+    let idle = suite
+        .run_one("driver_lets_an_idle_half_work/shared")
+        .unwrap();
+    assert_eq!(
+        Report {
+            results: vec![idle]
+        }
+        .to_string(),
+        "NOT RUN  driver_lets_an_idle_half_work/shared: needs \"karyos#1588\": \
+         the driver does not do this yet\n\
+         1 cases: 0 passed, 0 failed, 1 not run; NOTHING PASSED"
+    );
 
     let report = Report {
         results: vec![result],

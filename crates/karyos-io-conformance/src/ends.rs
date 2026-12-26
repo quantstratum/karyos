@@ -9,7 +9,7 @@ use karyos_driver::diagnostics::ErrorCode;
 use karyos_io::backend::driver::Backend;
 
 use crate::harness::{Fault, Harness, Need};
-use crate::rig::{Rig, STREAM, cause, each_mode, receiver, rig};
+use crate::rig::{Rig, STREAM, cause, each_mode, receiver, rig, waited};
 use crate::suite::Case;
 
 pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
@@ -26,12 +26,12 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         ))
         .chain(each_mode(
             "end_with_a_reset_past_its_bound",
-            &[HELD, HALF],
+            &[Need::TwoEndpoints, HELD, HALF],
             reset_past_its_bound,
         ))
         .chain(each_mode(
             "end_with_a_retirement_past_its_bound",
-            &[HELD],
+            &[Need::TwoEndpoints, HELD],
             retirement_past_its_bound,
         ))
         .chain(each_mode(
@@ -41,7 +41,7 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         ))
         .chain(each_mode(
             "end_with_a_reset_that_an_agent_left",
-            &[HELD, HALF, AGENT],
+            &[Need::TwoEndpoints, HELD, HALF, AGENT],
             reset_that_an_agent_left,
         ))
         .chain(each_mode(
@@ -103,6 +103,7 @@ fn ends_with_its_endpoint<B: Backend>(mut rig: Rig<B>) -> Result<(), String> {
     rig.until("the endpoint fails for good", |rig, _| {
         rig.records(ErrorCode::EndpointFailed) > 0
     })?;
+    rig.waited()?;
     rig.close().map(|_| ())
 }
 
@@ -128,6 +129,7 @@ fn reset_that_an_agent_left<H: Harness>(
     rig.fail_a_half(harness)?;
     rig.fail_the_receiver(harness)?;
     rig.ends()?;
+    rig.waited()?;
     rig.close().map(|_| ())
 }
 
@@ -138,6 +140,7 @@ fn stop_that_waits<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Result<(
     if seen.retirements() == 0 {
         return Err("the stop did not ask the backend to retire its endpoint".to_owned());
     }
+    waited(&seen)?;
     match (shutdown.endpoints_retired, shutdown.endpoints_dropped) {
         (0, 1) if shutdown.agents_stopped => Ok(()),
         _ => Err(format!(

@@ -56,7 +56,9 @@ fn the_sockets_pass_what_needs_no_fault() {
     assert!(report.is_good(), "{report}");
     let passed = |name: &str| {
         name.starts_with("driver_exchanges")
-            || (name.starts_with("halves_") && name != "halves_wait_for_the_link")
+            || name.starts_with("late_")
+            || name.starts_with("seats_")
+            || (name.starts_with("halves_") && !name.starts_with("halves_wait_for"))
     };
     for result in &report.results {
         let wanted = passed(&result.name);
