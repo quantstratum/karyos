@@ -5676,7 +5676,7 @@ fn a_left_route_with_its_half_away_bounds_nothing() {
 
     let interval = AgentConfig::default().sender_heartbeat_interval;
     let (mut sender, mut log, mut halves, frames, _data, rx_two) =
-        routed_lane(&[SendResult::Error(Errno::AGAIN)]);
+        routed_lane(&[SendResult::Error(Errno::AGAIN); 2]);
     for byte in [2, 3] {
         let _ = log.publications[0]
             .append(&[byte; 1000], AppendOptions::default())
@@ -5753,7 +5753,7 @@ fn a_route_whose_half_is_away_bounds_nothing() {
 
     let interval = AgentConfig::default().sender_heartbeat_interval;
     let (mut sender, mut log, mut halves, frames, _data, _rx_two) =
-        routed_lane(&[SendResult::Error(Errno::AGAIN)]);
+        routed_lane(&[SendResult::Error(Errno::AGAIN); 2]);
     for byte in [2, 3] {
         let _ = log.publications[0]
             .append(&[byte; 1000], AppendOptions::default())
@@ -5804,7 +5804,7 @@ fn a_route_back_in_a_new_epoch_but_not_reopened_bounds_nothing() {
 
     let interval = AgentConfig::default().sender_heartbeat_interval;
     let (mut sender, mut log, mut halves, frames, _data, rx_two) =
-        routed_lane(&[SendResult::Error(Errno::AGAIN)]);
+        routed_lane(&[SendResult::Error(Errno::AGAIN); 2]);
     for byte in [2, 3] {
         let _ = log.publications[0]
             .append(&[byte; 1000], AppendOptions::default())

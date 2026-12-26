@@ -91,7 +91,10 @@ use super::control::{
 };
 use super::data::Outbound;
 
-/// The data DRR's budget per publication and cycle: probes and bytes.
+/// The data DRR's budget per publication and cycle: probes and bytes. A
+/// publication over several paths has it once more on each of them, for the
+/// copies of a path that fell behind. Those are at most what the path holds:
+/// eight per lane.
 const DATA_BUDGET: karyos_protocol::lanes::drr::Budget = karyos_protocol::lanes::drr::Budget {
     work: 64,
     bytes: 1 << 20,

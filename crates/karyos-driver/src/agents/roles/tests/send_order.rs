@@ -300,17 +300,78 @@ fn publications_over_two_paths_share_a_full_send_buffer() {
     assert!(least > 0 && most - least <= 4, "{least} to {most}");
 }
 
-/// karyos#1619: a publication over two paths, one with room and one whose
-/// buffer another publication fills, gets its turns on the full one too,
-/// whichever of the two is served first and whichever path is the full one.
+/// karyos#1625: a path with room only in every second or third cycle sends all
+/// that one with room in every cycle does, and stays in use.
+#[test]
+fn a_path_with_room_now_and_then_keeps_up() {
+    for (gap, on) in [(2, [1, 2]), (2, [2, 1]), (3, [1, 2]), (3, [2, 1])] {
+        let mut busy = Busy::new(0);
+        let socket = ScriptedSocket::new();
+        let (observer, second) = (socket.observer(), Arc::new(Mutex::new(Taken::default())));
+        record(&observer, &second);
+        busy.open_second(socket);
+        busy.add_over_two_paths(200, on);
+        let alias = busy.aliases[0];
+        let mut left = 0;
+        for cycle in 1..=600 {
+            busy.now += 1_000;
+            let sent = busy.sent(alias).max(second.lock().unwrap().sessions.len());
+            let frames = |count| u64::try_from(count).unwrap() * FRAME;
+            let mut status = super::sm_status([7, 8], frames(sent));
+            status.alias = alias;
+            let source = SocketAddr::from(RECEIVER_SOURCE);
+            busy.rig
+                .sender
+                .status(EndpointId(on[0]), source, &status, busy.now);
+            let log = &mut busy.rig._logs[0];
+            let _ = log.conductors[0].duty_cycle().unwrap();
+            while log.conductors[0].head().unwrap() < frames(cycle) {
+                let _ = log.publications[0]
+                    .append(&PAYLOAD, AppendOptions::default())
+                    .unwrap();
+            }
+            // Just what the cycles since the last turn published. What a turn
+            // left, as at the end of a term, is still there in the next cycle.
+            if cycle % gap == 0 {
+                busy.rig.script(gap - busy.rig.observer.remaining_sends());
+            }
+            busy.taken.lock().unwrap().room = busy.rig.observer.remaining_sends();
+            second.lock().unwrap().room = 4;
+            for _ in observer.remaining_sends()..4 {
+                observer.push_send(SendResult::Sent {
+                    sent: 1,
+                    error: None,
+                });
+            }
+            busy.rig.cycle(busy.now);
+            left += usize::from(busy.rig.observer.remaining_sends() > 0);
+        }
+        let (there, all) = (busy.sent(alias), second.lock().unwrap().sessions.len());
+        assert!(all >= 580 && there + 4 >= all, "{there} of {all}, {gap}");
+        assert!(left <= 30, "{left} cycles with room left, {gap}");
+        for path in [0, 1] {
+            let state = busy.rig.sender.publications[0].route_state(path);
+            assert_eq!(state, Some((false, false)), "{gap}");
+        }
+    }
+}
+
+/// karyos#1619, karyos#1625: a publication over two paths, one with room and
+/// one whose buffer another publication fills, gets its turns on the full one
+/// too, whichever of the two is served first and whichever path is the full
+/// one. There it sends what it publishes, up to half of the room, and the path
+/// stays in use.
 #[test]
 fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
-    for (two_paths_first, on) in [
+    for (two_paths_first, on, each) in [
         (false, [1, 2]),
         (true, [1, 2]),
         (false, [2, 1]),
         (true, [2, 1]),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|(first, on)| [1, 2, 4].map(|each| (first, on, each)))
+    {
         let mut busy = Busy::new(1);
         let socket = ScriptedSocket::new();
         let (observer, second) = (socket.observer(), Arc::new(Mutex::new(Taken::default())));
@@ -324,12 +385,12 @@ fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
         let (mut waited, mut longest) = (0, 0);
         for cycle in 1..=600 {
             busy.now += 1_000;
-            // One datagram per cycle for the two paths, and always more
+            // `each` datagrams per cycle for the two paths, and always more
             // than the room for the other publication.
             let left = second.lock().unwrap().sessions.len();
             for (at, endpoint, sent, waiting) in [
                 (0, 1, busy.sent(one), busy.sent(one) + 5),
-                (1, on[0], busy.sent(two).max(left), cycle),
+                (1, on[0], busy.sent(two).max(left), cycle * each),
             ] {
                 let frames = |count| u64::try_from(count).unwrap() * FRAME;
                 let mut status = super::sm_status([7, 8], frames(sent));
@@ -364,11 +425,23 @@ fn a_publication_keeps_its_share_of_a_path_that_another_one_fills() {
             };
             longest = longest.max(waited);
         }
-        // A path that fell behind sends one datagram in a turn.
-        assert!(busy.sent(two) >= 290, "{} on the full path", busy.sent(two));
+        // Half of the room at most: 4 in every second cycle.
+        let share = (600 * each).min(1200);
+        let there = busy.sent(two);
+        assert!(
+            (share - 8..=share + 8).contains(&there),
+            "{there} of {share}"
+        );
+        let both = &busy.rig.sender.publications[usize::from(!two_paths_first)];
+        for path in [0, 1] {
+            assert_eq!(both.route_state(path), Some((false, false)), "{each}");
+        }
         assert!(longest <= 2, "{longest} cycles without a turn");
-        assert_eq!(second.lock().unwrap().sessions.len(), 600);
-        // The second one's announcement can have one place.
+        // A PATH_HB of the second one's first cycle can have one place on
+        // each path. At 4 a cycle the other path has no room to make good
+        // for a cycle that this cost.
+        let data = second.lock().unwrap().sessions.len();
+        assert!((600 * each - 4..=600 * each).contains(&data), "{data}");
         let data = busy.sent(one) + busy.sent(two);
         assert!((2399..=2400).contains(&data), "{data}");
     }

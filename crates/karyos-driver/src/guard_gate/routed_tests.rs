@@ -28,6 +28,11 @@ use super::*;
 
 /// Datagrams each lane queue may hold.
 const BOUND: u16 = 4;
+/// Room for every copy that a route can hold here.
+const CATCH_UP: Budget = Budget {
+    work: 64,
+    bytes: 1 << 20,
+};
 /// A datagram here: 64 bytes, charged 64.
 const FRAME: u16 = 64;
 /// The largest datagram and DRR charge here.
@@ -237,7 +242,7 @@ impl Fixture {
             gate,
             ..
         } = self;
-        sender.catch_up(&mut Lent(routes), gate).submitted
+        sender.catch_up(&mut Lent(routes), gate, CATCH_UP).submitted
     }
 
     fn cancel(&mut self) {

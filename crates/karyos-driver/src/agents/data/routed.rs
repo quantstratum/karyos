@@ -1779,7 +1779,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             );
         }
         let report = routed.sender.serve(&mut lent, &mut gate, budget);
-        let caught = routed.sender.catch_up(&mut lent, &mut gate);
+        let caught = routed.sender.catch_up(&mut lent, &mut gate, budget);
         // RP-8, after this cycle's flushes: a lagging path leaves the live
         // set, while another live path remains; its never-exposed copies
         // come back through the gate (the guard's ring settles), and those

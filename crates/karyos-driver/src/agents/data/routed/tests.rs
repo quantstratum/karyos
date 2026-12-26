@@ -409,17 +409,20 @@ fn copies_leaving_out_of_order_across_routes_keep_the_frontier() {
     let (a, observer_a, _seen_a) = path(1, 0);
     let (b, observer_b, seen_b) = path(2, 1);
     sent(&observer_a, 16);
-    sent(&observer_b, 16);
+    sent(&observer_b, 1);
     let mut halves = vec![a, b];
     let (mut outbound, _log) = routed(2);
-    // One call: B blocks in serve, A sends both, B catches up the first.
+    // One call: B blocks in serve, A sends both, B catches up the first and
+    // blocks again.
     let _ = outbound.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
-    assert_eq!(seen_b.lock().unwrap().len(), 1);
+    assert_eq!(outbound.routed_sender().unwrap().pending(0, 1), Some(1));
     assert_eq!(outbound.sent_high(0), Some(2 * FRAME));
+    seen_b.lock().unwrap().clear();
+    sent(&observer_b, 16);
     for _ in 0..4 {
         let _ = outbound.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
     }
-    assert_eq!(seen_b.lock().unwrap().len(), 2);
+    assert_eq!(seen_b.lock().unwrap().len(), 1);
     assert_eq!(outbound.sent_high(0), Some(2 * FRAME));
     assert_eq!(outbound.counters().mismatched, 0);
 }
