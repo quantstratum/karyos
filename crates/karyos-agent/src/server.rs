@@ -7,8 +7,11 @@
 //!
 //! - **Where.** `agent.sock` ([`SOCKET_NAME`]) in the API directory, which
 //!   is created with mode `0700` or must already be a private directory of
-//!   this uid; the socket has mode `0600`. A stale socket (one that
-//!   refuses connections) is replaced; a live agent's never is.
+//!   this uid; the socket has mode `0600`. A stale socket of this uid (one
+//!   that refuses connections) is replaced, whatever its mode; a live
+//!   agent's never is. Starts in one directory take turns by a `flock` of
+//!   it, held only during the start (karyos#1629), so nothing else may keep
+//!   one, for example a wrapper that runs the agent under `flock DIR`.
 //! - **Who.** The peer's uid (`SO_PEERCRED`) is looked up in the role
 //!   table; a uid not in it is answered `not authorized`. Every role may
 //!   read; the roles bound the guard operations (M10b, item 2 interim:
@@ -697,9 +700,12 @@ impl Server {
     /// # Errors
     ///
     /// [`ServeError`] for a directory that is not private, a live agent's
-    /// socket, or a call that fails.
+    /// socket, or a call that fails; [`ServeError::Io`] of kind
+    /// [`WouldBlock`](std::io::ErrorKind::WouldBlock) for a directory that
+    /// something else keeps locked for longer than
+    /// [`LOCK_SPAWN_WINDOW`](karyos_sys::spawn_window::LOCK_SPAWN_WINDOW).
     pub fn bind(config: ApiConfig) -> Result<Self, ServeError> {
-        use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
         // Relay id 0 is the local socket's in the journal and in the
         // answers: a relay under it would be served as the local peer
         // (karyos#726), so it is refused before anything changes, as the
@@ -728,18 +734,46 @@ impl Server {
                 "the API directory is not a private directory of this uid",
             ));
         }
+        let path = config.dir.join(SOCKET_NAME);
+        let lock = lock_dir(&config.dir).map_err(|error| {
+            // If an agent lives, that is what the caller must know.
+            let lives = std::fs::symlink_metadata(&path).is_ok_and(|found| owned_socket(&found))
+                && UnixStream::connect(&path).is_ok();
+            if lives {
+                ServeError::Live(path.clone())
+            } else {
+                error.into()
+            }
+        })?;
+        let server = Self::bind_locked(config, path, dir_mode, socket_mode);
+        // Not left to the close: a child that another thread has just
+        // spawned shares the descriptor until its exec, and would keep the
+        // lock.
+        let _ = lock.unlock();
+        server
+    }
+
+    /// [`Server::bind`] in a directory that is private and whose lock the
+    /// caller holds. Without the lock, the socket found here could be one
+    /// that another start has bound and does not listen on yet, or has just
+    /// put in the place of the stale one.
+    fn bind_locked(
+        config: ApiConfig,
+        path: PathBuf,
+        dir_mode: u32,
+        socket_mode: u32,
+    ) -> Result<Self, ServeError> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         // A live agent's socket is never taken over, and its directory never
         // touched: this run binds the socket first, so a second agent that
         // starts and fails changes nothing of the first's.
-        let path = config.dir.join(SOCKET_NAME);
         match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
             Ok(metadata) => {
-                if !metadata.file_type().is_socket()
-                    || metadata.uid() != uid
-                    || !matches!(metadata.mode() & 0o777, 0o600 | 0o660)
-                {
+                // The mode does not count: an agent that died between the
+                // bind and the chmod below left that of its umask.
+                if !owned_socket(&metadata) {
                     return Err(ServeError::NotPrivate(
                         "the API socket path holds something other than an API socket",
                     ));
@@ -753,7 +787,8 @@ impl Server {
                 }
             }
         }
-        // Binding fails if another agent bound it meanwhile.
+        // Fails if something that does not take the lock, such as an agent
+        // from before karyos#1629, bound it meanwhile.
         let listener = UnixListener::bind(&path)?;
         // From here the socket is this run's. Close its mode, then bring
         // the directory to this run's setting: the group before the mode
@@ -1277,6 +1312,35 @@ fn write_within(stream: &mut UnixStream, reply: &[u8], deadline: Duration) -> bo
     // Written whole: served, even if the last write ended past the
     // deadline.
     stream.flush().is_ok()
+}
+
+/// Whether `metadata` is a socket of this uid, with any mode.
+fn owned_socket(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    metadata.file_type().is_socket() && metadata.uid() == karyos_sys::ipc::own_uid()
+}
+
+/// Takes the `flock` of `dir` that one start at a time holds. The kernel
+/// ends it when its holder dies.
+fn lock_dir(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::fs::TryLockError;
+    use std::io::{Error, ErrorKind};
+    let lock = std::fs::File::open(dir)?;
+    karyos_sys::spawn_window::retry_held(
+        || lock.try_lock(),
+        |refusal| match refusal {
+            TryLockError::WouldBlock => true,
+            TryLockError::Error(error) => error.kind() == ErrorKind::Interrupted,
+        },
+    )
+    .map_err(|refusal| match refusal {
+        TryLockError::WouldBlock => Error::new(
+            ErrorKind::WouldBlock,
+            "something else keeps the API directory locked",
+        ),
+        TryLockError::Error(error) => error,
+    })?;
+    Ok(lock)
 }
 
 impl Drop for Server {
