@@ -60,7 +60,7 @@ use crate::repair::absorb::{Absorb, AbsorbCounts, CopyKey};
 use crate::repair::admission::{Admission, AdmissionError, Admitted, NakContext, Requester};
 use crate::repair::jobs::{Domain, JobKey, JobRef, Jobs, JobsConfig, JobsError, Joined};
 use crate::repair::scheduler::{
-    Head, RepairBudget, RepairRead, RepairReadError, RepairSubmit, Scheduler, Submit,
+    Head, RepairBudget, RepairRead, RepairReadError, RepairSubmit, Scheduler, Submit, Waiting,
 };
 use crate::wire_enc::DatagramSeal;
 
@@ -641,7 +641,7 @@ impl RepairPath {
     /// exposure on each route, and pays its rate once (karyos#1635). One that
     /// the rate cannot pay for waits with its cursor, and so do the lane's
     /// other jobs in the same unsent range, and the first sends of every
-    /// lane; other repairs go on.
+    /// lane, until it leaves or ends; other repairs go on.
     pub(crate) fn serve_guarded<X: TxHalf, T: StreamTerms>(
         &mut self,
         routes: &mut [Option<&mut X>],
@@ -696,6 +696,11 @@ impl RepairPath {
             .and_then(|bytes| budget.bytes.checked_sub(bytes))
             .unwrap_or(0);
         budget.loads = read.loads;
+        // A call that its budget or backpressure ended may not have come to
+        // a repair that waits: its wait goes on.
+        if let Some(guard) = guard.into_inner() {
+            guard.end_repairs(self.jobs.any_unpaid());
+        }
         report
     }
 
@@ -857,8 +862,8 @@ impl<T: StreamTerms> RepairRead for ReadView<'_, '_, T> {
 /// The repair queues and the ERR list of one call.
 struct SubmitView<'a, 'b, 'g, X: TxHalf> {
     guard: &'a RefCell<Option<&'g mut GuardGate>>,
-    /// Where a submission leaves the range that waits for the rate.
-    waiting: &'a Cell<Option<(u64, u64)>>,
+    /// Where a submission says why its datagram was not sent.
+    waiting: &'a Cell<Option<Waiting>>,
     /// The live routes' TX halves, by route.
     routes: &'a mut [Option<&'b mut X>],
     /// An authenticated publication's sealer.
@@ -944,15 +949,16 @@ fn cancel<X: TxHalf>(
 
 /// Copies `bytes` into `queue` on `tx`, sealed under `seal` when the
 /// publication is authenticated, and submits it: one route's submission of
-/// a repair datagram.
+/// a repair datagram. `refused` is set when it was not the moment that kept
+/// it back (the gate, no room, an interrupted call, a link that is down): it
+/// may never leave as it is.
 fn submit_on<X: TxHalf>(
     tx: &mut X,
     queue: TxQueueId,
     bytes: &[u8],
     seal: Option<&mut (dyn DatagramSeal + 'static)>,
     first: Option<&mut FirstExposure<'_>>,
-    report: &mut TxReport,
-    counts: &mut RepairCounts,
+    (report, counts, refused): (&mut TxReport, &mut RepairCounts, &mut bool),
 ) -> Submit {
     let frames = bytes.len();
     // A sealer at its usage limit sends nothing; the job keeps its cursor.
@@ -976,7 +982,10 @@ fn submit_on<X: TxHalf>(
     let len = match seal {
         Some(seal) => match seal.seal_datagram(frame.bytes_mut(), frames) {
             Some(len) => len,
-            None => return Submit::NotSubmitted,
+            None => {
+                *refused = true;
+                return Submit::NotSubmitted;
+            }
         },
         None => frames,
     };
@@ -988,6 +997,7 @@ fn submit_on<X: TxHalf>(
         })
         .is_err()
     {
+        *refused = true;
         return Submit::NotSubmitted;
     }
     let _ = tx.flush(
@@ -1010,6 +1020,13 @@ fn submit_on<X: TxHalf>(
         // Not taken now: cancelled, so no stale repair waits; the job keeps
         // its cursor. A queue left faulted is retried.
         Some(TxItemOutcome::Pending { cause }) => {
+            *refused |= !matches!(
+                cause,
+                PendingCause::GateDenied
+                    | PendingCause::WouldBlock
+                    | PendingCause::NoBuffers
+                    | PendingCause::Interrupted
+            );
             if !cancel(tx, queue, report, counts) {
                 return Submit::Broken;
             }
@@ -1075,7 +1092,8 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
             && let Some(range) = guard.unsent(index, from, head.next())
         {
             if !guard.can_note(index, from, head.next()) {
-                self.waiting.set(from.checked_add(1).map(|end| (from, end)));
+                self.waiting
+                    .set(from.checked_add(1).map(|end| Waiting::Gate((from, end))));
                 return Submit::NotSubmitted;
             }
             // A canonical record starts no message, as in a first send.
@@ -1085,7 +1103,7 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
             };
             let cost = (u64::try_from(len).unwrap_or(u64::MAX), messages);
             if !guard.affords_repair(cost.0, cost.1) {
-                self.waiting.set(Some(range));
+                self.waiting.set(Some(Waiting::Rate(range)));
                 return Submit::NotSubmitted;
             }
             first = Some(FirstExposure {
@@ -1096,6 +1114,7 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
             });
         }
         let mut best: Option<Submit> = None;
+        let mut refused = false;
         for (index, tx) in self.routes.iter_mut().enumerate() {
             let queue = self.queues.get(index).copied().flatten();
             let (Some(tx), Some(queue)) = (tx.as_deref_mut(), queue) else {
@@ -1113,8 +1132,7 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
                 bytes,
                 self.seal.as_deref_mut(),
                 first.as_mut(),
-                self.report,
-                self.counts,
+                (self.report, self.counts, &mut refused),
             );
             if let Some(counts) = self.route_counts.get_mut(index) {
                 match outcome {
@@ -1139,8 +1157,10 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
                 first.guard.refund_repair(first.cost.0, first.cost.1);
             }
         }
-        if outcome == Submit::Submitted {
-            self.counts.bump(|c| &mut c.submitted);
+        match outcome {
+            Submit::Submitted => self.counts.bump(|c| &mut c.submitted),
+            Submit::NotSubmitted if refused => self.waiting.set(Some(Waiting::Refused)),
+            _ => {}
         }
         outcome
     }

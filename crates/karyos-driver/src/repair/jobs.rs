@@ -205,6 +205,9 @@ struct Job {
     /// It waits for the rate of its guard: passed over until the next call
     /// of the scheduler.
     waits: bool,
+    /// The rate could not pay for its next head when it was last asked for,
+    /// and nothing of the job left since.
+    unpaid: bool,
 }
 
 /// A linger entry: the key of a job done at `since`.
@@ -405,6 +408,7 @@ impl Jobs {
             cursor: key.start,
             order,
             waits: false,
+            unpaid: false,
         });
         let generation = slot.generation;
         // At its end the order stays: later jobs tie, served by slot, and
@@ -469,6 +473,7 @@ impl Jobs {
             cursor: key.start,
             order,
             waits: false,
+            unpaid: false,
         });
         let generation = slot.generation;
         match order.checked_add(1) {
@@ -515,7 +520,36 @@ impl Jobs {
         }
     }
 
-    /// No job waits any more.
+    /// The rate could not pay for `job`'s next head.
+    pub(super) fn unpaid(&mut self, job: JobRef) {
+        if let Some(job) = self.job_mut(job) {
+            job.unpaid = true;
+        }
+    }
+
+    /// No job counts as waiting for the rate until it is asked for again.
+    /// `None`: the repair queue is broken, so none can leave. A `lane`: a
+    /// job of it was refused, and holds up those that this call did not come
+    /// to.
+    pub(super) fn forget_unpaid(&mut self, lane: Option<u8>) {
+        for job in self.slots.iter_mut().filter_map(|slot| slot.job.as_mut()) {
+            if lane.is_none_or(|lane| job.key.lane == lane && !job.waits) {
+                job.unpaid = false;
+            }
+        }
+    }
+
+    /// Whether a pending job waits for the rate, whether or not the last call
+    /// of the scheduler came to it. One that left, ended or was cancelled
+    /// does not.
+    pub(crate) fn any_unpaid(&self) -> bool {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.job.as_ref())
+            .any(|job| job.unpaid)
+    }
+
+    /// No job is passed over any more.
     pub(super) fn end_waits(&mut self) {
         for job in self.slots.iter_mut().filter_map(|slot| slot.job.as_mut()) {
             job.waits = false;
@@ -574,6 +608,7 @@ impl Jobs {
             return;
         };
         job.cursor = job.cursor.max(through.min(end));
+        job.unpaid = false;
         if job.key.domain == Domain::CatchUp {
             let (lane, cursor) = (job.key.lane, job.cursor);
             self.note_catch_up(lane, cursor);

@@ -222,6 +222,20 @@ impl Default for RepairBudget {
     }
 }
 
+/// Why a submission answered [`Submit::NotSubmitted`], if not for the moment
+/// alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waiting {
+    /// The guard cannot note it yet: the lane's jobs in this range wait.
+    Gate((u64, u64)),
+    /// The rate cannot pay for it: the lane's jobs in this range wait, and
+    /// so do first sends.
+    Rate((u64, u64)),
+    /// A path refused it as it is, for example as too large: it may never
+    /// leave.
+    Refused,
+}
+
 /// One incarnation's repair scheduler.
 #[derive(Debug)]
 pub struct Scheduler {
@@ -248,8 +262,8 @@ struct Source<'a, R, S> {
     /// Lanes held for the rest of the call after a known failed
     /// submission: the job is kept for the next call.
     held: [bool; karyos_protocol::lanes::drr::MAX_LANES],
-    /// What the last submission left waiting for the rate of its guard.
-    waiting: &'a Cell<Option<(u64, u64)>>,
+    /// Why the last submission sent nothing.
+    waiting: &'a Cell<Option<Waiting>>,
     /// A job waited in this call.
     waited: bool,
     /// The largest valid charge.
@@ -389,11 +403,18 @@ impl<R: RepairRead, S: RepairSubmit> LaneSource for Source<'_, R, S> {
                 Service::Served
             }
             Submit::NotSubmitted => {
-                if let Some(range) = self.waiting.take() {
+                let waiting = self.waiting.take();
+                if let Some(Waiting::Gate(range) | Waiting::Rate(range)) = waiting {
                     self.jobs.wait(selected.job, range);
                     self.waited = true;
                 } else if let Some(held) = self.held.get_mut(lane) {
                     *held = true;
+                }
+                match waiting {
+                    Some(Waiting::Rate(_)) => self.jobs.unpaid(selected.job),
+                    // The lane's jobs may not be asked for any more.
+                    Some(Waiting::Refused) => self.jobs.forget_unpaid(Some(lane_id)),
+                    _ => {}
                 }
                 Service::NotServed
             }
@@ -403,7 +424,10 @@ impl<R: RepairRead, S: RepairSubmit> LaneSource for Source<'_, R, S> {
                 Service::Uncertain
             }
             Submit::NoRoom => Service::Backpressure,
-            Submit::Broken => Service::Halt,
+            Submit::Broken => {
+                self.jobs.forget_unpaid(None);
+                Service::Halt
+            }
         }
     }
 }
@@ -445,13 +469,15 @@ impl Scheduler {
 
     /// [`Scheduler::serve`] of a guarded publication: a submission that its
     /// rate cannot pay for answers [`Submit::NotSubmitted`] and leaves the
-    /// range it touched in `waiting`. The jobs of the lane in that range
-    /// wait for the next call, and the others go on.
+    /// range it touched in `waiting` ([`Waiting`]). The jobs of the lane in that range
+    /// wait for the next call, and the others go on. Whether a job waits for
+    /// the rate outlives the call ([`Jobs::any_unpaid`]): a call may end
+    /// before it comes to that job again.
     pub(crate) fn serve_waiting<R: RepairRead, S: RepairSubmit>(
         &mut self,
         jobs: &mut Jobs,
         budget: RepairBudget,
-        (read, submit, waiting): (&mut R, &mut S, &Cell<Option<(u64, u64)>>),
+        (read, submit, waiting): (&mut R, &mut S, &Cell<Option<Waiting>>),
         now: u64,
     ) -> Report {
         let mut source = Source {
