@@ -825,7 +825,7 @@ pub(crate) struct FailedEndpoint {
 }
 
 /// A half of an endpoint that stopped on a failure, for the conductor's error
-/// log (karyos#1572). The endpoint table resets the endpoint.
+/// log (karyos#1572).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FailedHalf {
     /// The endpoint.
@@ -836,6 +836,31 @@ pub(crate) struct FailedHalf {
     pub(crate) local: SocketAddr,
     /// Why it stopped.
     pub(crate) failure: karyos_io::backend::BackendFailure,
+    /// Whether the endpoint table resets the endpoint: no longer once an
+    /// agent has failed, or at the close (karyos#1585).
+    pub(crate) resets: bool,
+}
+
+impl FailedHalf {
+    /// The failed half that `event` reports, if it does.
+    fn of(event: &crate::agents::endpoints::EndpointEvent, resets: bool) -> Option<Self> {
+        let crate::agents::endpoints::EndpointEvent::HalfFailed {
+            endpoint,
+            agent,
+            local,
+            failure,
+        } = *event
+        else {
+            return None;
+        };
+        Some(Self {
+            endpoint,
+            agent,
+            local,
+            failure,
+            resets,
+        })
+    }
 }
 
 /// A half of an endpoint that was failing already and did not come back within
@@ -4035,6 +4060,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// The part of [`Self::duty`] before the backend's.
     fn cycle(&mut self, now: u64, lanes: &mut LaneSource<'_>) -> Result<u32, DriverError> {
         if let Some(agent) = self.failed {
+            // The other agent can run on, on its own thread.
+            self.read_failed_halves();
             return Err(DriverError::NetworkAgent { agent });
         }
         self.wire_duty();
@@ -4070,7 +4097,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 // reads FAILED with Acquire, after its gate's last store.
                 let gates_stopped = match &self.agents {
                     Agents::Threads(runner) => runner.failed().contains(&AgentKind::Sender),
-                    Agents::Shared(_) => {
+                    Agents::Shared(agents) => {
+                        agents.last_reports(&mut self.shared_halves);
                         // Both give their halves back now, as on a shared
                         // runner thread (ADR-0145 rule 4).
                         self.returned_halves = self.shared_halves.take_halves();
@@ -4080,6 +4108,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 };
                 self.failed = Some(agent);
                 self.failure_unlogged = true;
+                self.read_failed_halves();
                 self.release_guard_senders(gates_stopped);
                 self.end_reincarnations();
                 return Err(DriverError::NetworkAgent { agent });
@@ -4126,20 +4155,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 ) {
                     reopened = reopened.and_then(|count| count.checked_add(1));
                 }
-                if let crate::agents::endpoints::EndpointEvent::HalfFailed {
-                    endpoint,
-                    agent,
-                    local,
-                    failure,
-                } = event
-                {
-                    failed_halves.push(FailedHalf {
-                        endpoint,
-                        agent,
-                        local,
-                        failure,
-                    });
-                }
+                failed_halves.extend(FailedHalf::of(&event, true));
                 if let crate::agents::endpoints::EndpointEvent::HalfOverdue {
                     endpoint,
                     agent,
@@ -4293,6 +4309,16 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .ok_or(overflow)
     }
 
+    /// Reads the failed halves that the agents have reported, once one of
+    /// them has failed: the endpoint table is polled no more. The report can
+    /// name the cause of that failure (karyos#1585).
+    fn read_failed_halves(&mut self) {
+        let failed_halves = &mut self.failed_halves;
+        self.endpoints.read_failed_halves(&self.links, |event| {
+            failed_halves.extend(FailedHalf::of(&event, false));
+        });
+    }
+
     /// Stops the agents, reclaims every endpoint and drains the image
     /// table at the network clock's reading (control path; at most once,
     /// later calls report nothing). It waits for the backend to finish the
@@ -4325,6 +4351,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     }) {
                         shutdown.failures.push(error);
                     }
+                    agents.last_reports(&mut self.shared_halves);
                 }
                 stopped_halves = core::mem::take(&mut self.returned_halves);
                 stopped_halves.extend(self.shared_halves.take_halves());
@@ -4343,7 +4370,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             self.cells.extend(agents.take_cells());
             shutdown.agents_stopped = agents.is_stopped();
             let failed = &mut self.failed_endpoints;
+            let failed_halves = &mut self.failed_halves;
             let on_event = |event| {
+                failed_halves.extend(FailedHalf::of(&event, false));
                 if let crate::agents::endpoints::EndpointEvent::Failed { endpoint, error } = event {
                     failed.push(FailedEndpoint {
                         endpoint,
@@ -4355,6 +4384,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             shutdown.endpoints_retired =
                 self.endpoints
                     .reclaim(&self.links, agents, stopped_halves, self.clock, on_event);
+        } else {
+            // An agent that did not stop in time: nothing is reclaimed.
+            self.read_failed_halves();
         }
         // At most the open ones retired.
         if let Some(dropped) = open.checked_sub(shutdown.endpoints_retired) {
@@ -4715,6 +4747,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     #[cfg(test)]
     pub(crate) fn send_endpoints(&self) -> usize {
         self.send_endpoints.len()
+    }
+
+    /// The agents whose thread has failed, without a cycle (tests).
+    #[cfg(test)]
+    pub(crate) fn failed_threads(&self) -> Vec<AgentKind> {
+        match &self.agents {
+            Agents::Threads(runner) => runner.failed(),
+            Agents::Shared(_) | Agents::Closed => Vec::new(),
+        }
     }
 
     /// The links, for tests that talk to the agents directly.

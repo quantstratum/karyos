@@ -6815,6 +6815,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         for cell in net.take_cells() {
             self.counters.free(cell);
         }
+        self.record_failed_halves();
         self.record_failed_endpoints();
         self.capabilities.close(&mut self.counters);
         // The closed network released every tracked guard sender: none of
@@ -6863,9 +6864,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 crate::agents::AgentKind::Sender => ("sending", 1),
                 crate::agents::AgentKind::Receiver => ("receiving", 2),
             };
+            let then = if failed.resets {
+                "resets the endpoint"
+            } else {
+                "no longer resets the endpoint"
+            };
             let message = format!(
-                "the {half} half of network endpoint {endpoint} at {} stopped: {}; the driver \
-                 resets the endpoint",
+                "the {half} half of network endpoint {endpoint} at {} stopped: {}; the driver {then}",
                 failed.local, failed.failure
             );
             self.diagnostics.error(
