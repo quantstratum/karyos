@@ -1785,6 +1785,35 @@ fn sm_status(boot_id: [u64; 2], consumption: u64) -> karyos_protocol::network::S
     }
 }
 
+/// karyos#1605: `sm_boot_changed` counts the SMs of a restarted required
+/// receiver, not those that the membership refuses for another reason.
+#[test]
+fn an_sm_refused_for_another_reason_is_no_restart() {
+    use crate::membership::{Membership, MembershipConfig, Roles};
+
+    let mut sender = sm_sender();
+    sender.publications[0].attach_membership(Box::new(
+        Membership::new(
+            MembershipConfig::new(1, 1408, 32_768),
+            identity(),
+            alias(),
+            &Roles::default(),
+            0,
+        )
+        .unwrap(),
+    ));
+    let endpoint = EndpointId(1);
+    let receiver: SocketAddr = "10.0.0.9:5000".parse().unwrap();
+    sender.bind(endpoint, receiver, &sm_answer([7, 8], 0), None, 0);
+    sender.status(endpoint, receiver, &sm_status([7, 8], 0), 1);
+    // Nothing was sent, so this consumption is beyond it.
+    sender.status(endpoint, receiver, &sm_status([7, 8], 8192), 2);
+    let membership = *sender.publications[0].membership_mut().unwrap().counters();
+    assert_eq!((membership.joins, membership.beyond), (1, 1));
+    assert_eq!(membership.boot_changed, 0);
+    assert_eq!(sender.counters().sm_boot_changed, 0);
+}
+
 #[test]
 fn a_rebind_never_moves_a_reliable_position_back() {
     let mut sender = sm_sender();
