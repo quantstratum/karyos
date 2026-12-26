@@ -42,8 +42,12 @@ const _: () = assert!(
 pub(super) enum HeaderSent {
     /// Submitted.
     Submitted,
-    /// The socket had no room for it.
-    NoRoom,
+    /// The socket is full: it takes no other frame now either.
+    Full,
+    /// This one did not leave, but the next try can succeed, and another one
+    /// could leave now: a lack of buffers, an interrupted call, or a peer's
+    /// error that was reported instead of a send.
+    Later,
     /// Not sent for another reason.
     NotSent,
 }
@@ -241,7 +245,10 @@ impl<T: StreamTerms> Outbound<T> {
         }
         match flushed.stop {
             _ if submitted => HeaderSent::Submitted,
-            FlushStop::WouldBlock | FlushStop::NoBuffers => HeaderSent::NoRoom,
+            FlushStop::WouldBlock => HeaderSent::Full,
+            FlushStop::NoBuffers | FlushStop::Interrupted | FlushStop::PeerError => {
+                HeaderSent::Later
+            }
             _ => HeaderSent::NotSent,
         }
     }

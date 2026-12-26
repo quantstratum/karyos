@@ -667,8 +667,9 @@ pub struct SenderCounters {
     /// drained anyway. A lane its closed guard stopped is not counted here.
     pub removals_undrained: u64,
     /// Removals with a lane drained to its seal whose EOS did not leave by
-    /// the drain bound, for example because the socket had no room: its
-    /// receivers' images end at their liveness timeout (karyos#1622).
+    /// the drain bound, or not to each destination and on each path before
+    /// the removal ended, for example because the socket had no room: the
+    /// images of those receivers end at their liveness timeout (karyos#1622).
     pub removals_eos_unsent: u64,
     /// Removals with a guarded lane whose guard closed: it sent no EOS
     /// (GC-6), whether it drained or was given up at the drain bound.

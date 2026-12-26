@@ -2115,11 +2115,11 @@ impl<T: StreamTerms> Outbound<T> {
             |outbound, lane, seal, wanted| {
                 let Some(tx) = tx.as_deref_mut() else {
                     return EosSent::Tried {
-                        submitted: false,
+                        submitted: 0,
                         missed: wanted,
                     };
                 };
-                let (mut submitted, mut missed) = (false, 0);
+                let (mut submitted, mut missed, mut full) = (0, 0, false);
                 let count = outbound
                     .fanout
                     .as_deref()
@@ -2134,23 +2134,26 @@ impl<T: StreamTerms> Outbound<T> {
                         .filter(|target| target.removed.is_none())
                         .and_then(|target| target.queues.get(lane).copied());
                     if let Some(queue) = queue {
-                        // They share the socket: after one without room, the
-                        // others are not tried.
-                        let sent = if missed == 0 {
+                        // They share the socket: once it is full, the others
+                        // are not tried.
+                        let sent = if full {
+                            HeaderSent::Full
+                        } else {
                             outbound.with_target_auth(at, |outbound| {
                                 outbound.write_heartbeat_on(tx, queue, lane, seal, true)
                             })
-                        } else {
-                            HeaderSent::NoRoom
                         };
+                        full |= sent == HeaderSent::Full;
                         match sent {
-                            HeaderSent::Submitted => submitted = true,
-                            HeaderSent::NoRoom => missed |= bit(at),
+                            HeaderSent::Submitted => submitted |= bit(at),
+                            HeaderSent::Full | HeaderSent::Later => missed |= bit(at),
                             HeaderSent::NotSent => {}
                         }
                     }
                 }
-                if submitted && let Some(first) = outbound.first_sends.first_mut() {
+                if submitted != 0
+                    && let Some(first) = outbound.first_sends.first_mut()
+                {
                     *first = Some(outbound.endpoint);
                 }
                 EosSent::Tried { submitted, missed }

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use karyos_io::backend::InstanceId;
 use karyos_io::sockets::endpoint::SocketsEndpoint;
-use karyos_io::sockets::ops::SendResult;
+use karyos_io::sockets::ops::{Errno, SendResult};
 use karyos_io::sockets::scripted::ScriptedSocket;
 use karyos_protocol::network::{Alias, Datagram, classify};
 use karyos_sys::log_buffer::AppendOptions;
@@ -216,15 +216,20 @@ impl Busy {
             self.cycle(4);
         }
         for at in 0..count {
-            let log = &mut self.rig._logs[at];
-            log.publications.clear();
-            log.conductors[0].seal().unwrap();
-            let _ = log.conductors[0].duty_cycle().unwrap();
-            let removed = &mut self.rig.sender.publications[at];
-            let reader = &removed.readers()[0];
-            assert_eq!(reader.seal_position(), Some(reader.position()), "drained");
-            removed.begin_removal(1, linger, interval);
+            self.remove_drained(at, linger, interval);
         }
+    }
+
+    /// Removes publication `at`, all of whose data has left.
+    fn remove_drained(&mut self, at: usize, linger: u64, interval: u64) {
+        let log = &mut self.rig._logs[at];
+        log.publications.clear();
+        log.conductors[0].seal().unwrap();
+        let _ = log.conductors[0].duty_cycle().unwrap();
+        let removed = &mut self.rig.sender.publications[at];
+        let reader = &removed.readers()[0];
+        assert_eq!(reader.seal_position(), Some(reader.position()), "drained");
+        removed.begin_removal(1, linger, interval);
     }
 
     /// The EOS frames of publication `at`, all of them behind its data.
@@ -679,6 +684,68 @@ fn a_removed_publication_ends_its_stream_at_each_destination() {
         assert!(
             *least > 0 && most - least <= 1,
             "{linger}, {interval}: {counts:?}"
+        );
+        assert_eq!(busy.given_up(), (0, 0));
+    }
+}
+
+/// karyos#1622: a path that never had room for the EOS is counted, once,
+/// although the other path got it. One that got it, and then had no room for a
+/// repeat, is not.
+#[test]
+fn an_eos_that_never_left_on_one_path_is_counted() {
+    for (linger, before) in [(LINGER, 0), (0, 0), (LINGER, 5)] {
+        let mut busy = over_two_paths(2);
+        busy.fill_second_path(1);
+        busy.remove(1, linger, INTERVAL);
+        busy.other.as_mut().unwrap().1 = 1;
+        for _ in 0..before {
+            busy.step(4);
+        }
+        busy.other.as_mut().unwrap().1 = 0;
+        for _ in 0..120 {
+            busy.step(4);
+        }
+        assert_eq!(
+            busy.rig.sender.publications[0].drained_unreported(),
+            Some(1)
+        );
+        let eos = busy.eos(0);
+        assert!(eos.iter().any(|eos| eos.path == 0), "{eos:?}");
+        assert_eq!(eos.iter().any(|eos| eos.path == 1), before > 0, "{eos:?}");
+        assert_eq!(busy.given_up(), (u64::from(before == 0), 0));
+    }
+}
+
+/// karyos#1622: a destination whose EOS did not leave for a reason that ends
+/// gets it at the next try, without a linger too. Only a full socket keeps the
+/// others from being tried in the same cycle.
+#[test]
+fn an_eos_that_failed_for_now_is_tried_again() {
+    let destinations = [9, 10, 11].map(|host| SocketAddr::from(([10, 0, 0, host], 5000)));
+    for (error, tried) in [
+        (Errno::AGAIN, [9, 10, 10, 11]),
+        (Errno::NOBUFS, [9, 10, 11, 10]),
+        (Errno::INTR, [9, 10, 11, 10]),
+        (Errno::CONNREFUSED, [9, 10, 11, 10]),
+    ] {
+        let mut busy = with_destinations(1, &destinations);
+        busy.remove_drained(0, 0, INTERVAL);
+        busy.rig.script(1);
+        busy.rig.observer.push_send(SendResult::Error(error));
+        busy.rig.script(8);
+        busy.taken.lock().unwrap().room[0] = 8;
+        for _ in 0..3 {
+            busy.now += 1_000;
+            busy.rig.cycle(busy.now);
+        }
+        let to: Vec<_> = busy.eos(0).iter().map(|eos| eos.to).collect();
+        let tried = tried.map(|host| SocketAddr::from(([10, 0, 0, host], 5000)));
+        assert_eq!(to, tried, "{error:?}");
+        assert!(
+            busy.rig.sender.publications[0]
+                .drained_unreported()
+                .is_some()
         );
         assert_eq!(busy.given_up(), (0, 0));
     }

@@ -20,7 +20,8 @@
 //! turn (`roles/turns.rs`), so an EOS is not left behind the first sends of
 //! all others (karyos#1622). With several destinations or paths, one that had
 //! no room gets its EOS at the next turn, and does not wait for the repeat,
-//! at which the first ones could take the room again.
+//! at which the first ones could take the room again. The same holds after an
+//! interrupted call and after a peer's error that was reported instead.
 //!
 //! **Bound.** One timer, `linger` from the removal's start (its first duty),
 //! bounds the drain: a lane may never drain (its receivers gone, so the
@@ -28,7 +29,9 @@
 //! receiver), and the removal never waits for it. A lane not drained by
 //! `start + max(linger, interval)` sends no EOS and is given up, counted
 //! once per removal (`removals_undrained`), and so is a drained lane whose
-//! EOS did not leave by then (`removals_eos_unsent`); the bound is never below one
+//! EOS did not leave by then (`removals_eos_unsent`, which also counts a
+//! removal that ends before each destination and path that was tried got
+//! one); the bound is never below one
 //! EOS interval, so a zero linger still lets the tail drain within one
 //! cadence. The removal ends once every lane sent its EOS or was given up,
 //! at the later of `start + linger` and the latest first EOS plus
@@ -74,14 +77,17 @@ pub(crate) struct Removal {
     eos: [Option<LaneEos>; 4],
     /// The removal's first duty, from which `linger` bounds the drain.
     start: Option<u64>,
-    /// Per lane, the destinations or paths, a bit each by index, that had
-    /// no room for the EOS when others got it.
+    /// Per lane, the destinations or paths, a bit each by index, that did
+    /// not get the EOS when others got it, and are tried again.
     pub(super) missed: [u64; 4],
+    /// Per lane, those that got one, a bit each by index.
+    reached: [u64; 4],
     /// Per lane, given up at the bound: it sends no EOS.
     abandoned: [bool; 4],
     /// Whether an undrained lane was given up, so the removal counts once.
     undrained: bool,
-    /// Whether a drained lane was given up, so the removal counts once.
+    /// Whether a drained lane was given up, or a destination or path of one
+    /// got no EOS, so the removal counts once.
     unsent: bool,
     /// Whether a lane's closed guard withheld its EOS, so the removal
     /// counts once.
@@ -96,8 +102,8 @@ impl Removal {
     /// The destination at `index` left the list: those behind it move up.
     pub(super) fn target_removed(&mut self, index: usize) {
         let below = bit(index).wrapping_sub(1);
-        for missed in &mut self.missed {
-            *missed = (*missed & below) | ((*missed >> 1) & !below);
+        for marks in self.missed.iter_mut().chain(&mut self.reached) {
+            *marks = (*marks & below) | ((*marks >> 1) & !below);
         }
     }
 }
@@ -112,8 +118,9 @@ pub(crate) struct RemovalStep {
     /// A lane was given up undrained at the bound, for the first time in
     /// this removal.
     pub(crate) gave_up: bool,
-    /// A drained lane was given up at the bound, its EOS not sent, for the
-    /// first time in this removal.
+    /// A drained lane was given up at the bound, its EOS not sent, or the
+    /// removal ended before one of the destinations or paths that were tried
+    /// got it, for the first time in this removal.
     pub(crate) unsent: bool,
     /// A lane's closed guard withheld its EOS (it drained, or was given up
     /// at the bound), for the first time in this removal.
@@ -138,10 +145,11 @@ const _: () = assert!(
 pub(super) enum EosSent {
     /// Tried on the destinations or paths asked for.
     Tried {
-        /// Whether one submitted it. If none did, it is tried again at the
-        /// next cycle.
-        submitted: bool,
-        /// Those that had no room, a bit each by index.
+        /// Those that submitted it, a bit each by index. If none did, it is
+        /// tried again at the next cycle.
+        submitted: u64,
+        /// Those that did not now, but can at the next try, a bit each by
+        /// index.
         missed: u64,
     },
     /// The lane's guard closed: no EOS leaves it, and its linger runs as
@@ -161,6 +169,7 @@ impl<T: StreamTerms> Outbound<T> {
                 eos: [None; 4],
                 start: None,
                 missed: [0; 4],
+                reached: [0; 4],
                 abandoned: [false; 4],
                 undrained: false,
                 unsent: false,
@@ -195,7 +204,7 @@ impl<T: StreamTerms> Outbound<T> {
             |outbound, lane, seal, _| match tx.as_deref_mut() {
                 Some(tx) => outbound.send_eos(tx, lane, seal),
                 None => EosSent::Tried {
-                    submitted: false,
+                    submitted: 0,
                     missed: 0,
                 },
             },
@@ -275,19 +284,19 @@ impl<T: StreamTerms> Outbound<T> {
             let mut sent = send(self, lane, seal, if whole { u64::MAX } else { missed });
             // One path without room does not stop the repeats on another.
             if let EosSent::Tried {
-                submitted: false,
+                submitted: 0,
                 missed: left,
             } = sent
                 && due
                 && !whole
                 && let EosSent::Tried {
-                    submitted: true,
+                    submitted: submitted @ 1..,
                     missed: more,
                 } = send(self, lane, seal, !missed)
             {
                 whole = true;
                 sent = EosSent::Tried {
-                    submitted: true,
+                    submitted,
                     missed: left | more,
                 };
             }
@@ -296,10 +305,15 @@ impl<T: StreamTerms> Outbound<T> {
             };
             let left = match sent {
                 EosSent::Tried { submitted, missed } => {
-                    if submitted && let Some(next) = step.sent.checked_add(1) {
+                    if submitted != 0
+                        && let Some(next) = step.sent.checked_add(1)
+                    {
                         step.sent = next;
                     }
-                    whole &= submitted;
+                    if let Some(reached) = removal.reached.get_mut(lane) {
+                        *reached |= submitted;
+                    }
+                    whole &= submitted != 0;
                     missed
                 }
                 EosSent::Closed => {
@@ -342,6 +356,14 @@ impl<T: StreamTerms> Outbound<T> {
         let missed = age < bound && removal.missed.iter().any(|missed| *missed != 0);
         // A lane given up was resolved at the drain bound, past `linger`.
         removal.drained |= resolved && age >= linger && lingered && !missed;
+        let never = removal
+            .missed
+            .iter()
+            .zip(&removal.reached)
+            .any(|(missed, reached)| missed & !reached != 0);
+        if removal.drained && never {
+            step.unsent |= !std::mem::replace(&mut removal.unsent, true);
+        }
         step.drained = removal.drained;
         step
     }
@@ -402,7 +424,7 @@ impl<T: StreamTerms> Outbound<T> {
         }
         // Not submitted, it stays due as a whole.
         EosSent::Tried {
-            submitted,
+            submitted: u64::from(submitted),
             missed: 0,
         }
     }
@@ -430,6 +452,7 @@ mod tests {
             eos: [None; 4],
             start: None,
             missed: [missed; 4],
+            reached: [missed; 4],
             abandoned: [false; 4],
             undrained: false,
             unsent: false,
@@ -440,6 +463,7 @@ mod tests {
         let after = |missed, index| {
             let mut removal = removal(missed);
             removal.target_removed(index);
+            assert_eq!(removal.reached, removal.missed);
             removal.missed
         };
         assert_eq!(after(0b1101, 0), [0b110; 4]);
