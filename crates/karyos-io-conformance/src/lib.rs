@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The conformance suite of the network backend contract
+//! ([`karyos_io::backend::driver::Backend`]; `quantstratum-docs:
+//! karyos/adr/0145-a-driver-and-daemon-over-one-backend-type.md`;
+//! karyos#1566), with public items of the other crates only.
+//!
+//! The user of the suite gives a [`Harness`]: it makes the backend, names
+//! the addresses, says which faults it can cause, and sets the limit of every
+//! wait. [`Suite::run`] runs every case; [`Suite::names`] and
+//! [`Suite::run_one`] let each case have a process of its own, for a backend
+//! that starts only once in a process: no case makes a second one. Its peer is
+//! then a backend of another type, or [`Harness::reaches_peer`] says why there is
+//! none. The suite writes nothing to standard output. A case never panics: it
+//! gives an [`Outcome`]. One that needs a fault or a peer which the harness does
+//! not have is [`Outcome::NotRun`], with the [`Need`] and the reason, and never
+//! passes.
+//!
+//! These parts of the contract have no case yet:
+//!
+//! - that `failure` of a half stays the first one;
+//! - a report that is not empty when a call gets it;
+//! - a commit of a frame that was claimed before the link went down;
+//! - `share_recv` and `shared_recv_failed`;
+//! - `submit_borrowed`, and a queue with the timed route;
+//! - frames in flight at a close: that a reset names one of them is no failure,
+//!   and neither is that it names none;
+//! - that there is room for a new endpoint after a refused join, or after the end
+//!   of the only one: without another endpoint the backend can lack the evidence
+//!   for it, so these cases look at the address alone.
+//!
+//! [`cable::Cable`] is a backend in memory without any socket, over which
+//! the suite tests itself.
+//!
+//! Internal to the Karyos workspace, unstable until R-CORE-26, and not
+//! published.
+
+pub mod cable;
+mod carry;
+mod ends;
+mod halves;
+mod harness;
+mod late;
+mod rig;
+mod step;
+mod suite;
+mod watched;
+
+pub use harness::{Fault, Harness, Need};
+pub use suite::{CaseResult, Outcome, Report, Suite, UnknownCase};

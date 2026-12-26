@@ -85,8 +85,8 @@ fn states(snapshot: &CapabilitySnapshot) -> [CapabilityState; 11] {
 }
 
 /// The gauges of `snapshot`, in [`LABELS`] order. Platform 1 is Linux, 2
-/// macOS; copy mode 1 is staged; queue assignment 1 is kernel selected;
-/// observation points has bit 0 for send return and bit 1 for receive
+/// macOS; copy mode 1 is staged; queue assignment 1 is kernel selected, 2
+/// backend assigned; observation points has bit 0 for send return and bit 1 for receive
 /// return; a buffer's bytes are 0 when the platform does not report them.
 fn values(snapshot: &CapabilitySnapshot) -> [u64; LABELS.len()] {
     let [
@@ -113,6 +113,7 @@ fn values(snapshot: &CapabilitySnapshot) -> [u64; LABELS.len()] {
         },
         match snapshot.queue_assignment {
             QueueAssignment::KernelSelected => 1,
+            QueueAssignment::BackendAssigned => 2,
         },
         u64::from(snapshot.max_datagram),
         u64::from(snapshot.observation_points.send_return)

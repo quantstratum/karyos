@@ -4056,32 +4056,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 return Err(DriverError::NetworkAgent { agent });
             }
         };
-        // Unsubscriptions the full ring refused earlier.
-        // (None in steady state: nothing is taken or freed then.)
-        // Retried in place, keeping the preallocated buffer.
-        let mut index = 0;
-        while let Some(&subscription) = self.pending_unsubscribe.get(index) {
-            if self.remove_subscription(subscription).is_ok() {
-                self.pending_unsubscribe.swap_remove(index);
-            } else {
-                // Below the buffer's length, which fits in usize.
-                let Some(next) = index.checked_add(1) else {
-                    break;
-                };
-                index = next;
-            }
-        }
-        // Removals the full ring refused earlier.
-        let mut stale = Stale {
-            queue: &mut self.stale_aliases,
-            overflows: &mut self.stale_overflows,
-        };
-        post_removals(
-            &self.links,
-            &mut self.publications,
-            &mut stale,
-            self.publication_linger,
-        );
+        // The endpoint table before the removals below: the calls that it owes
+        // the agents take the room that they have just made. With agents on
+        // their own threads the commands of clients can still come before.
         // Answers about endpoints go to the table, which also serves the
         // sender's reset requests at the network clock (W-f); publication
         // answers update the publications.
@@ -4232,6 +4209,32 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let (endpoints, links) = (&mut self.endpoints, &self.links);
         self.send_endpoints
             .retain(|entry| entry.users > 0 || endpoints.retire(links, entry.endpoint).is_err());
+        // Unsubscriptions the full ring refused earlier.
+        // (None in steady state: nothing is taken or freed then.)
+        // Retried in place, keeping the preallocated buffer.
+        let mut index = 0;
+        while let Some(&subscription) = self.pending_unsubscribe.get(index) {
+            if self.remove_subscription(subscription).is_ok() {
+                self.pending_unsubscribe.swap_remove(index);
+            } else {
+                // Below the buffer's length, which fits in usize.
+                let Some(next) = index.checked_add(1) else {
+                    break;
+                };
+                index = next;
+            }
+        }
+        // Removals the full ring refused earlier.
+        let mut stale = Stale {
+            queue: &mut self.stale_aliases,
+            overflows: &mut self.stale_overflows,
+        };
+        post_removals(
+            &self.links,
+            &mut self.publications,
+            &mut stale,
+            self.publication_linger,
+        );
         // Unexposed images' terms are prepared here; exposed ones are
         // streams the conductor drives.
         for image in &mut self.net_images {

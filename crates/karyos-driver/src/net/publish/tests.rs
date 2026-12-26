@@ -615,7 +615,7 @@ fn a_key_still_being_removed_is_refused_until_it_is_gone() {
 
 /// A publication the sender refuses (its table full) releases its endpoint
 /// and leaves its alias stale, so the receiver forgets it; re-adding the
-/// key before that removal is posted drops it from the queue.
+/// key while that removal waits for room drops it from the queue.
 #[test]
 fn a_refused_publication_releases_its_endpoint_and_alias() {
     use karyos_protocol::network::{Alias, Identity, TermParams};
@@ -693,8 +693,16 @@ fn a_refused_publication_releases_its_endpoint_and_alias() {
         1,
         "the refusal released its endpoint"
     );
-    assert_eq!(net.stale_queued(), 1, "its alias is stale");
-    // Re-adding the key before the stale alias is posted supersedes it.
+    assert_eq!(net.stale_queued(), 0, "the removal of its alias is posted");
+    let entry = net
+        .publications
+        .iter()
+        .find(|entry| entry.state == NetworkPublicationState::Refused)
+        .unwrap();
+    let stale = (entry.endpoint, entry.alias);
+    // As a full ring leaves it. Re-adding the key before the stale alias is
+    // posted supersedes it.
+    driver.net.as_mut().unwrap().stale_aliases.push(stale);
     driver.remove_aggregate(&refused).unwrap();
     driver.free_retired_streams();
     assert_eq!(driver.network_publication_state(&refused), None);

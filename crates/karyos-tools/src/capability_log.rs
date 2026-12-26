@@ -94,6 +94,7 @@ fn shown_value(label: &str, raw: u64) -> String {
         ("capability platform", 2) => "macos",
         ("capability copy mode", 1) => "staged",
         ("capability queue assignment", 1) => "kernel_selected",
+        ("capability queue assignment", 2) => "backend_assigned",
         _ => return raw.to_string(),
     };
     named.to_owned()
@@ -188,6 +189,14 @@ mod tests {
                 line(&gauges(&all)).contains(&format!("{named}=")),
                 "{label}"
             );
+        }
+    }
+
+    /// Both ways to assign queues are named; an unknown one shows its number.
+    #[test]
+    fn a_queue_assignment_is_named() {
+        for (raw, shown) in [(1, "kernel_selected"), (2, "backend_assigned"), (3, "3")] {
+            assert_eq!(shown_value("capability queue assignment", raw), shown);
         }
     }
 
