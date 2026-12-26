@@ -3582,3 +3582,260 @@ fn lanes_of_an_away_path(before: u8) {
     assert_eq!(beats(&seen_a, 0), positions);
     halves.push(away);
 }
+
+/// karyos#1663: B holds the second datagram alone and is away, and the
+/// frontier passed it. Then B is open again before any repair: the lane reads
+/// it again and B holds it once more, with no room to send it. Or A goes away
+/// too. The frontier never goes back, so a NAK for it is not refused.
+#[test]
+fn the_frontier_never_goes_back_behind_what_it_passed() {
+    for rate in [None, Some(message_rate(1))] {
+        frontier_stays_above(rate);
+    }
+}
+
+fn frontier_stays_above(rate: Option<karyos_sys::rate_limit::RatePolicy>) {
+    let (mut outbound, _log, mut halves, away, (seen_a, rx_b), _word) = away_rig(false, rate);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 3).unwrap();
+    assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
+    let a = halves.pop().unwrap();
+    for now in 4..6 {
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+        assert_eq!(outbound.submitted_high(0), Some(2 * FRAME), "both away");
+    }
+    halves.extend([a, away]);
+    let _rx_b = reset(&mut halves, 1, rx_b);
+    // A skips both again, and B's socket has no room.
+    outbound.withhold_route(0, 2);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 7).unwrap();
+    assert_eq!(outbound.routed_pending(0, 1), 2, "B holds them again");
+    assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
+    // Under the rate the repair waits for its token.
+    if rate.is_some() {
+        assert_eq!(repair_second(&mut outbound, &mut halves, 8), 0);
+    }
+    let later = 2 * SECOND;
+    assert_eq!(repair_second(&mut outbound, &mut halves, later), 1);
+    assert_eq!(seen_a.lock().unwrap().last().unwrap()[40], 1);
+}
+
+/// karyos#1663: A goes away first and B, which holds the second datagram, after
+/// it. As soon as A is open again the frontier passes the datagram, with no
+/// new data and with B still away.
+#[test]
+fn a_path_that_is_back_takes_over_what_an_away_path_held() {
+    let (mut outbound, _log, mut halves, away, _seen, _word) = away_rig(false, None);
+    let a = halves.pop().unwrap();
+    halves.push(away);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 3).unwrap();
+    let away = halves.pop().unwrap();
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 4).unwrap();
+    assert_eq!(outbound.submitted_high(0), Some(FRAME));
+    halves.push(a);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 5).unwrap();
+    assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
+    assert_eq!(repair_second(&mut outbound, &mut halves, 6), 1);
+    halves.push(away);
+}
+
+/// karyos#1663: B goes away, the frontier passes what it held, and A goes away
+/// before it repaired that. With no path back the removal of the lane is not a
+/// clean end: it sends no EOS and says so at its bound. With A back before, the
+/// EOS and the repair go.
+#[test]
+fn a_removal_with_every_path_away_is_not_a_clean_end() {
+    for back in [false, true] {
+        let (mut outbound, mut log, mut halves, away, (seen_a, _rx), _word) = away_rig(false, None);
+        log.publications.clear();
+        log.conductors[0].seal().unwrap();
+        let _ = log.conductors[0].duty_cycle().unwrap();
+        let _ = outbound.serve_routes(&mut halves, BUDGET, None, 3).unwrap();
+        assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
+        let a = halves.pop().unwrap();
+        outbound.begin_removal(1, 1_000, 100);
+        for now in [10, 500] {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+            let step = outbound.serve_removal_routes(&mut halves, now);
+            assert_eq!((step.sent, step.drained), (0, false), "{step:?}");
+        }
+        halves.push(a);
+        if back {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, 600)
+                .unwrap();
+            let step = outbound.serve_removal_routes(&mut halves, 600);
+            assert_eq!((step.sent, step.unsent), (1, false), "{step:?}");
+            assert_eq!(repair_second(&mut outbound, &mut halves, 601), 1);
+            assert_eq!(seen_a.lock().unwrap().last().unwrap()[40], 1);
+        } else {
+            let a = halves.pop().unwrap();
+            let step = outbound.serve_removal_routes(&mut halves, 1_011);
+            assert_eq!((step.sent, step.unsent), (0, true), "{step:?}");
+            assert!(step.drained, "it ends all the same");
+            halves.push(a);
+        }
+        halves.push(away);
+    }
+}
+
+/// karyos#1663: the last token paid for a copy that was exposed without a
+/// result on a path whose endpoint failed for good. It is spent once: the
+/// repair is free, and the bucket fills again with time.
+#[test]
+fn an_exposed_copy_of_an_away_path_takes_no_capacity_for_good() {
+    let (mut outbound, mut log, mut halves, [observer_a, _], [seen_a, _], _rx) = abandon_rig();
+    let _word = guarded(&mut outbound, Some(message_rate(1)));
+    let tokens = |outbound: &Outbound| outbound.guard_gate().unwrap().message_tokens();
+    outbound.withhold_route(0, 1);
+    commit(&mut log, 0, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+    assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(1));
+    assert_eq!(tokens(&outbound), Some(0));
+    sent(&observer_a, 64);
+    let away = halves.pop().unwrap();
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+    assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
+    let _ = outbound.nak_on(&first_nak(), MEMBER, (0, true), 3);
+    let mut budget = crate::repair::scheduler::RepairBudget::default();
+    let repaired = outbound.serve_repair_routes(&mut halves, &mut budget, 3);
+    assert_eq!((repaired, tokens(&outbound)), (1, Some(0)), "with no token");
+    // Each second pays for one first send.
+    commit(&mut log, 1, 3);
+    for second in 1..4 {
+        let now = second * SECOND + 4;
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+        let sends = 1 + usize::try_from(second).unwrap();
+        assert_eq!(seen_a.lock().unwrap().len(), sends);
+        assert_eq!(tokens(&outbound), Some(0));
+    }
+    halves.push(away);
+}
+
+/// karyos#1663: B is open again long after, when the retention gave back what
+/// it held: the lane reads nothing below its floor, consumed or not.
+#[test]
+fn a_late_reopen_reads_nothing_below_the_floor() {
+    for consumed in [false, true] {
+        let (mut outbound, mut log, mut halves, [observer_a, observer_b], [_, seen_b], rx_b) = {
+            let (a, observer_a, seen_a) = path(1, 0);
+            let (b, observer_b, seen_b, rx_b) = path_rx(2, 0);
+            let routes = [
+                (EndpointId(1), SocketAddr::from(([127, 0, 0, 1], 41_000))),
+                (EndpointId(2), SocketAddr::from(([127, 0, 0, 2], 41_000))),
+            ];
+            let (mut outbound, log) = outbound_routed(&routes, ALIAS, TERM, 1, true);
+            let config = crate::agents::repair::RepairConfig {
+                retransmit_window: Some(4 * 1056),
+                ..crate::agents::repair::RepairConfig::default()
+            };
+            outbound
+                .enable_repair(&config, TERM.term_length, repair_identity())
+                .unwrap();
+            let observers = [observer_a, observer_b];
+            (outbound, log, vec![a, b], observers, [seen_a, seen_b], rx_b)
+        };
+        let _word = guarded(&mut outbound, None);
+        outbound.withhold_route(0, 1);
+        commit(&mut log, 0, 1);
+        let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+        assert_eq!(outbound.routed_pending(0, 1), 1);
+        sent(&observer_a, 64);
+        let away = halves.pop().unwrap();
+        let mut now = 2;
+        for index in 1..13 {
+            commit(&mut log, index, 1);
+            let positions = [outbound.submitted_high(0).unwrap()];
+            let consumption = consumed.then_some(&positions[..]);
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, consumption, now)
+                .unwrap();
+            let _ = log.conductors[0].duty_cycle().unwrap();
+            now += 1;
+        }
+        seen_b.lock().unwrap().clear();
+        let floor = outbound.readers()[0].floor();
+        assert!(floor > FRAME, "the first is given back: {floor}");
+        halves.push(away);
+        let _rx_b = reset(&mut halves, 1, rx_b);
+        sent(&observer_b, 64);
+        for _ in 0..6 {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+            now += 1;
+        }
+        let first = seen_b.lock().unwrap().iter().map(|sent| sent[40]).min();
+        assert!(first.is_none_or(|first| u64::from(first) * FRAME >= floor));
+        assert_eq!(outbound.counters().read_errors, 0);
+        assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
+        assert_eq!(outbound.submitted_high(0), Some(13 * FRAME));
+    }
+}
+
+/// karyos#1663: B is open again while its publication lingers, after the EOS
+/// went. What is read again goes out, the EOS is repeated, and nothing stays in
+/// flight at the end.
+#[test]
+fn a_late_reopen_during_the_linger_leaves_nothing_in_flight() {
+    let (mut outbound, mut log, mut halves, away, (seen_a, rx_b), _word) = away_rig(true, None);
+    log.publications.clear();
+    log.conductors[0].seal().unwrap();
+    let _ = log.conductors[0].duty_cycle().unwrap();
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 3).unwrap();
+    outbound.begin_removal(1, 1_000, 100);
+    assert_eq!(outbound.serve_removal_routes(&mut halves, 4).sent, 1);
+    halves.push(away);
+    let _rx_b = reset(&mut halves, 1, rx_b);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 5).unwrap();
+    assert!(outbound.routed_pending(0, 1) > 0, "read again");
+    // B's socket has no room; it is away again and the linger ends.
+    let away = halves.pop().unwrap();
+    let before = seen_a.lock().unwrap().len();
+    for now in [6, 200, 1_100] {
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+        let _ = outbound.serve_removal_routes(&mut halves, now);
+    }
+    assert!(!beats(&seen_a, before).is_empty(), "the EOS is repeated");
+    assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
+    assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
+    assert!(outbound.serve_removal_routes(&mut halves, 1_101).drained);
+    halves.push(away);
+}
+
+/// karyos#1663: on a lane that its guard aborted the frontier stays, whatever
+/// path goes or comes back, and nothing is sent.
+#[test]
+fn after_an_abort_no_path_moves_the_frontier() {
+    let (mut outbound, _log, mut halves, away, (seen_a, rx_b), word) = away_rig(false, None);
+    let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
+    let before = seen_a.lock().unwrap().len();
+    let mut now = 3;
+    let mut check = |outbound: &mut Outbound, halves: &mut Vec<_>| {
+        for _ in 0..3 {
+            let _ = outbound.serve_routes(halves, BUDGET, None, now).unwrap();
+            now += 1;
+            assert_eq!(outbound.submitted_high(0), Some(FRAME));
+            assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
+        }
+    };
+    check(&mut outbound, &mut halves);
+    halves.push(away);
+    let _rx_b = reset(&mut halves, 1, rx_b);
+    check(&mut outbound, &mut halves);
+    let a = halves.remove(0);
+    check(&mut outbound, &mut halves);
+    let b = halves.pop().unwrap();
+    check(&mut outbound, &mut halves);
+    halves.push(a);
+    check(&mut outbound, &mut halves);
+    assert_eq!(seen_a.lock().unwrap().len(), before);
+    halves.push(b);
+}
