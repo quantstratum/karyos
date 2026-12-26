@@ -466,7 +466,7 @@ fn a_held_lane_does_not_starve_another() {
     f.accept(4);
     let report = f.serve(0);
     assert_eq!((served(&report, 0), served(&report, 1)), (64, 128));
-    assert!(report.drr.lanes[0].forfeited > 0, "{report:?}");
+    assert_eq!(report.drr.lanes[0].forfeited, 0, "held lane keeps deficit: {report:?}");
     assert_eq!(f.gate.last_submitted(lane(0)), small);
     assert_eq!(f.gate.last_submitted(lane(1)), other);
     assert!(f.gate.counts().rate_held > 0);

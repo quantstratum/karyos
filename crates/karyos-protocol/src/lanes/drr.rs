@@ -371,6 +371,10 @@ impl Drr {
         // Consecutive lanes found with nothing eligible: a full pass of
         // them ends the call.
         let mut ineligible = 0;
+        // The last lane that successfully served a frame this call; used at
+        // Stop::Idle to rotate the cursor past it so other lanes get the
+        // first probe on the next call (rate-fairness, karyos#1644).
+        let mut last_served: Option<usize> = None;
         loop {
             // No budget left: suspend before any probe (step 1).
             let Some(left) = work.checked_sub(1) else {
@@ -397,6 +401,15 @@ impl Drr {
                     self.advance(report)?;
                     ineligible += 1;
                     if ineligible >= self.config.lanes {
+                        if let Some(last) = last_served {
+                            self.cursor = match last
+                                .checked_add(1)
+                                .filter(|n| *n < self.config.lanes)
+                            {
+                                Some(next) => next,
+                                None => 0,
+                            };
+                        }
                         return Ok(Stop::Idle);
                     }
                 }
@@ -409,26 +422,19 @@ impl Drr {
                     self.advance_held(report)?;
                     ineligible += 1;
                     if ineligible >= self.config.lanes {
+                        if let Some(last) = last_served {
+                            self.cursor = match last
+                                .checked_add(1)
+                                .filter(|n| *n < self.config.lanes)
+                            {
+                                Some(next) => next,
+                                None => 0,
+                            };
+                        }
                         return Ok(Stop::Idle);
                     }
                 }
                 Probe::Eligible { charge } => {
-                    // Rule 4: while another lane waits for rate tokens, only
-                    // heads already covered by the existing deficit may go.
-                    if let Some(w) = self.waiting {
-                        if w != lane {
-                            let current = self.deficit.get(lane).copied().unwrap_or(0);
-                            if charge > current {
-                                // Would need a quantum (new tokens): hold it.
-                                self.advance_held(report)?;
-                                ineligible += 1;
-                                if ineligible >= self.config.lanes {
-                                    return Ok(Stop::Idle);
-                                }
-                                continue;
-                            }
-                        }
-                    }
                     ineligible = 0;
                     if charge == 0 || charge > self.config.max_charge {
                         return Err(DrrError::InvalidCharge {
@@ -467,10 +473,12 @@ impl Drr {
                         Service::Served => {
                             if self.waiting == Some(lane) {
                                 // The wait is over; other lanes may take
-                                // tokens again.
+                                // tokens again (rule 6: ineligible count
+                                // restarts from this probe).
                                 self.waiting = None;
                                 ineligible = 0;
                             }
+                            last_served = Some(lane);
                             let served_bytes =
                                 entry.served_bytes.checked_add(charge).ok_or(overflow)?;
                             let served_frames =

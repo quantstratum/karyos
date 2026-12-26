@@ -833,12 +833,15 @@ fn a_held_lane_keeps_deficit_and_visit() {
     );
 }
 
-/// While lane 0 is waiting, lane 1 may not draw a new quantum (rule 4).
+/// While a lane is held (waiting), other lanes in the DRR are still served
+/// normally: the DRR itself does not block quanta (the gate handles rate
+/// blocking).  The DRR waiting state only ensures the ineligible counter
+/// resets when the waiting lane is finally served (rule 6, karyos#1644).
 #[test]
-fn a_waiting_lane_blocks_other_lanes_from_taking_quantum() {
+fn a_waiting_lane_does_not_block_other_lanes_in_the_drr() {
     // Quantum 1000, max_charge 100.
     // Lane 0: one head of 100 — will be held on the second call.
-    // Lane 1: one head of 100 — blocked by the hold (no existing deficit).
+    // Lane 1: one head of 100.
     let mut drr = drr(&[1000, 1000], 100);
     let mut src = HeldModel::with(&[&[100], &[100]]);
 
@@ -846,28 +849,18 @@ fn a_waiting_lane_blocks_other_lanes_from_taking_quantum() {
     let r = drr.run(ALL, &mut src);
     assert_eq!(r.lanes[0].credits, 1);
     assert_eq!(r.lanes[1].credits, 1);
-    assert_eq!(r.lanes[0].served_frames, 1);
-    assert_eq!(r.lanes[1].served_frames, 1);
 
-    // Refill for the second call.
+    // Refill both lanes and hold lane 1 for the second call.
     src.inner.queues[0].push_back(100);
     src.inner.queues[1].push_back(100);
-
-    // After the first call the cursor is at lane 1.  Hold lane 1 so it
-    // becomes the waiting lane on the second call before lane 0 is probed.
-    // Lane 0 has deficit=0; its head needs a quantum, but lane 1 is
-    // waiting — it is held by the DRR and gets no credit.
     src.set_held(1, true);
+
+    // Second call: lane 1 is held (waiting).  The DRR advances past it
+    // without forfeiting.  Lane 0 gets its quantum and serves normally.
     let r2 = drr.run(ALL, &mut src);
     assert_eq!(r2.lanes[1].forfeited, 0, "waiting lane must not forfeit");
-    assert_eq!(
-        r2.lanes[0].credits, 0,
-        "no new quantum while waiting lane is set"
-    );
-    assert_eq!(
-        r2.lanes[0].served_frames, 0,
-        "lane 0 blocked: needs quantum"
-    );
+    assert_eq!(r2.lanes[0].credits, 1, "lane 0 still gets its quantum");
+    assert_eq!(r2.lanes[0].served_frames, 1, "lane 0 served while lane 1 held");
 }
 
 /// With unequal quanta and unequal charges, proportional fairness holds
