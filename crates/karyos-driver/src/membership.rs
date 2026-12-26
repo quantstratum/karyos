@@ -35,7 +35,10 @@
 //!   differs from the receiver's configured tag (0 when none) is rejected
 //!   whole (MC-2). The required set is fixed for the incarnation (owner
 //!   decision M4): a required receiver has one membership, and a second
-//!   boot id is refused.
+//!   boot id is refused. A receiver required by its id is compared with
+//!   every entry of that id; one required by its endpoint only with the
+//!   boot that joined there, since the ids of receivers without a
+//!   configured one repeat between drivers (karyos#1605).
 //! - **Credit** (MC-5). A member's first SM is its join: it fixes each
 //!   lane's window, which must lie in `min_window..=max_window`. A later SM
 //!   with another window, a lower consumption (stale), a consumption above
@@ -524,8 +527,10 @@ pub struct Membership {
     /// endpoint (MD-11, MD-17; karyos#630): a member whose binding source
     /// is one of them is required.
     required_sources: Vec<SocketAddr>,
-    /// Whether each required destination has joined (parallel).
-    required_sources_joined: Vec<bool>,
+    /// The boot id that joined at each required destination (parallel):
+    /// kept for the incarnation, also once its member or binding is gone,
+    /// so that a restart there is refused (karyos#1605).
+    required_sources_joined: Vec<Option<[u64; 2]>>,
     /// Whether each one's missing join was counted (parallel).
     required_sources_reported: Vec<bool>,
     tags: Vec<(u64, u64)>,
@@ -633,7 +638,7 @@ impl Membership {
     /// like configured required receiver ids.
     pub fn set_required_sources(&mut self, sources: &[SocketAddr]) {
         self.required_sources = sources.to_vec();
-        self.required_sources_joined = vec![false; sources.len()];
+        self.required_sources_joined = vec![None; sources.len()];
         self.required_sources_reported = vec![false; sources.len()];
     }
 
@@ -809,7 +814,7 @@ impl Membership {
                 }
             }
         }
-        if required && self.other_boot(receiver).is_some() {
+        if self.restarted(receiver, key.source) {
             return Err(self.reject(StatusRejected::BootChanged));
         }
         let pending = self
@@ -920,11 +925,11 @@ impl Membership {
                 _ => found = None,
             }
         }
-        if found.is_none() && required && self.other_boot(sm.receiver).is_some() {
-            return Err(StatusRejected::BootChanged);
-        }
         let joining =
             found.is_none_or(|slot| self.entry(slot).is_some_and(|e| e.state == State::Pending));
+        if joining && self.restarted(sm.receiver, key.source) {
+            return Err(StatusRejected::BootChanged);
+        }
         let current = found.and_then(|slot| self.entry(slot));
         let lanes = usize::from(self.config.lane_count);
         for (lane, status) in sm.lanes.as_slice().iter().enumerate().take(lanes) {
@@ -1110,11 +1115,11 @@ impl Membership {
                 _ => found = None,
             }
         }
-        if found.is_none() && required && self.other_boot(sm.receiver).is_some() {
-            return Err(StatusRejected::BootChanged);
-        }
         let joining =
             found.is_none_or(|slot| self.entry(slot).is_some_and(|e| e.state == State::Pending));
+        if joining && self.restarted(sm.receiver, source) {
+            return Err(StatusRejected::BootChanged);
+        }
         let current = found.and_then(|slot| self.entry(slot)).copied();
 
         let lanes = usize::from(self.config.lane_count);
@@ -1217,7 +1222,7 @@ impl Membership {
             if let Some(at) = self.required_sources.iter().position(|r| *r == source)
                 && let Some(joined) = self.required_sources_joined.get_mut(at)
             {
-                *joined = true;
+                *joined = Some(sm.receiver.receiver_boot_id);
             }
             self.event(MemberEvent::Joined {
                 member,
@@ -1325,7 +1330,7 @@ impl Membership {
         if self.lost(now) {
             Admission::LostRequired
         } else if self.required_joined.iter().all(|joined| *joined)
-            && self.required_sources_joined.iter().all(|joined| *joined)
+            && self.required_sources_joined.iter().all(Option::is_some)
         {
             Admission::Open
         } else {
@@ -1391,8 +1396,7 @@ impl Membership {
                 let joined = self
                     .required_sources_joined
                     .get(at)
-                    .copied()
-                    .unwrap_or(true);
+                    .is_none_or(Option::is_some);
                 let reported = self
                     .required_sources_reported
                     .get(at)
@@ -1671,6 +1675,22 @@ impl Membership {
         self.entries
             .iter()
             .position(|e| e.state != State::Free && e.receiver == receiver)
+    }
+
+    /// Whether `receiver` at `source` is a second boot of a required
+    /// receiver: one required by its id with an entry of another boot, or
+    /// one at a required destination where another boot joined. Another
+    /// destination's receiver of the same id does not count there
+    /// (karyos#1605).
+    fn restarted(&self, receiver: Receiver, source: SocketAddr) -> bool {
+        let by_id = self.is_required(receiver.receiver_id) && self.other_boot(receiver).is_some();
+        by_id
+            || self
+                .required_sources
+                .iter()
+                .position(|required| *required == source)
+                .and_then(|at| self.required_sources_joined.get(at).copied().flatten())
+                .is_some_and(|boot| boot != receiver.receiver_boot_id)
     }
 
     /// An entry of `receiver`'s id with another boot id.

@@ -349,6 +349,11 @@ pub enum ControlSendError {
     Claim,
     /// The kernel did not take it.
     Unsent,
+    /// The send buffer had no room for it, nor for any other.
+    NoRoom,
+    /// The kernel had no buffers for it (`ENOBUFS`). That can be so for one
+    /// destination alone.
+    NoBuffers,
     /// Its exposure is unknown: the backend reported a result outside its
     /// documented range (it may have left).
     Uncertain,
@@ -931,13 +936,13 @@ impl ControlRoutes {
         }
     }
 
-    /// The sender's duty at `now`: closes again the entries evicted with
-    /// frames in flight (each cycle, however many controls it sends). One
-    /// that closes leaves the cache; a close error, or
-    /// [`CONTROL_CLOSE_TIMEOUT`] in flight from the first duty that found
-    /// it so, counts as a failed close; otherwise it keeps its place. Then
-    /// the controls waiting go, in order. A half of another epoch dropped
-    /// them all in its reset.
+    /// The sender's duty at `now`: closes again the entries evicted with frames
+    /// in flight (each cycle, however many controls it sends). One that closes
+    /// leaves the cache; a close error, or [`CONTROL_CLOSE_TIMEOUT`] in flight
+    /// from the first duty that found it so, counts as a failed close;
+    /// otherwise it keeps its place. Then the controls waiting go, in order. A
+    /// half of another epoch dropped them all in its reset. `X`, the TX half,
+    /// is unstable until R-CORE-26.
     pub fn close_lingering<X: TxHalf>(&mut self, tx: &mut X, now: u64) {
         if self.epoch != Some(tx.capabilities().epoch) {
             self.entries.clear();
@@ -1224,7 +1229,7 @@ impl ControlRoutes {
     ///
     /// The controls waiting go first, so none to the same destination is
     /// overtaken: a receiver never sees a control before the ANNOUNCE it
-    /// refers to (#847).
+    /// refers to (#847). `X`, the TX half, is unstable until R-CORE-26.
     ///
     /// # Errors
     ///
@@ -1244,11 +1249,12 @@ impl ControlRoutes {
         self.send_now(tx, address, control, false)
     }
 
-    /// [`ControlRoutes::send`] of a reply to a REGISTER or to a
-    /// registrant's first SM: its route, when it opens one, is transient
-    /// (karyos#977). Transient routes hold at most half the cache, at
-    /// least one, and make room only by evicting the least recently used
-    /// transient route; with none to evict the reply is refused `Blocked`.
+    /// [`ControlRoutes::send`] of a reply to a REGISTER or to a registrant's
+    /// first SM: its route, when it opens one, is transient (karyos#977).
+    /// Transient routes hold at most half the cache, at least one, and make
+    /// room only by evicting the least recently used transient route; with none
+    /// to evict the reply is refused `Blocked`. `X`, the TX half, is unstable
+    /// until R-CORE-26.
     ///
     /// # Errors
     ///
@@ -1266,11 +1272,11 @@ impl ControlRoutes {
         self.send_now(tx, address, control, true)
     }
 
-    /// [`ControlRoutes::send`], except that a control refused because
-    /// every cached route is closing waits, in order behind those already
-    /// waiting, and goes at the next send or duty (#838): every
-    /// destination gets it. `Ok(false)` when it waits; one past the
-    /// waiting queue's room is dropped and counted, `Blocked`.
+    /// [`ControlRoutes::send`], except that a control refused because every
+    /// cached route is closing waits, in order behind those already waiting,
+    /// and goes at the next send or duty (#838): every destination gets it.
+    /// `Ok(false)` when it waits; one past the waiting queue's room is dropped
+    /// and counted, `Blocked`. `X`, the TX half, is unstable until R-CORE-26.
     ///
     /// # Errors
     ///
@@ -1311,13 +1317,13 @@ impl ControlRoutes {
         }
     }
 
-    /// [`ControlRoutes::send`] of a control on an authenticated channel:
-    /// sealed by `seal` in the domain its kind belongs to (ADR-0086
-    /// section 7a), encoded and sealed afresh at the send, so every
-    /// transmission takes a fresh envelope sequence. A sealed control never
-    /// waits for a later cycle; while another control to `address` waits
-    /// it is refused `Blocked`, and one that cannot be sealed is refused
-    /// `Encode` without anything being queued.
+    /// [`ControlRoutes::send`] of a control on an authenticated channel: sealed
+    /// by `seal` in the domain its kind belongs to (ADR-0086 section 7a),
+    /// encoded and sealed afresh at the send, so every transmission takes a
+    /// fresh envelope sequence. A sealed control never waits for a later cycle;
+    /// while another control to `address` waits it is refused `Blocked`, and
+    /// one that cannot be sealed is refused `Encode` without anything being
+    /// queued. `X`, the TX half, is unstable until R-CORE-26.
     ///
     /// # Errors
     ///
@@ -1373,8 +1379,9 @@ impl ControlRoutes {
         self.send_bytes(tx, address, encoded, transient)
     }
 
-    /// Sends prepared datagram bytes to `address`: a control sealed or
-    /// signed by its owner, never encoded here.
+    /// Sends prepared datagram bytes to `address`: a control sealed or signed
+    /// by its owner, never encoded here. `X`, the TX half, is unstable until
+    /// R-CORE-26.
     ///
     /// # Errors
     ///
@@ -1449,8 +1456,18 @@ impl ControlRoutes {
             FlushStop::Faulted(_) | FlushStop::Queue(_) | FlushStop::Failed(_)
         );
         let (mut sent, mut unknown) = (false, false);
+        let mut waits = None;
         while let Some(entry) = self.report.pop_front() {
             sent |= matches!(entry.outcome, TxItemOutcome::Submitted { .. });
+            match entry.outcome {
+                TxItemOutcome::Pending {
+                    cause: PendingCause::WouldBlock,
+                } => waits = Some(ControlSendError::NoRoom),
+                TxItemOutcome::Pending {
+                    cause: PendingCause::NoBuffers,
+                } => waits = Some(ControlSendError::NoBuffers),
+                _ => {}
+            }
             unknown |= matches!(entry.outcome, TxItemOutcome::Unknown);
             faulted |= matches!(
                 entry.outcome,
@@ -1474,7 +1491,7 @@ impl ControlRoutes {
         Err(if unknown {
             ControlSendError::Uncertain
         } else {
-            ControlSendError::Unsent
+            waits.unwrap_or(ControlSendError::Unsent)
         })
     }
 }

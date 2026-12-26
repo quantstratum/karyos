@@ -43,8 +43,10 @@
 //!   ([`RoutedLaneSender::take_failures`]), and the other routes go on.
 //! - **Catching up.** A route behind the debited position (its copy was
 //!   kept pending while another route submitted) flushes its older copies
-//!   in [`RoutedLaneSender::catch_up`], one per route and lane per call,
-//!   which debits nothing.
+//!   in [`RoutedLaneSender::catch_up`], which debits nothing. The lanes take
+//!   turns, one copy each, and a call has its own budget for each route: a
+//!   route that seldom finds room, as when another sender shares its socket,
+//!   would else fall further behind with every turn (karyos#1625).
 //! - **One route.** With one route the sender takes the same DRR steps as
 //!   [`super::LaneSender`] and reports the same failures: the tests run
 //!   both side by side.
@@ -149,6 +151,8 @@ struct RouteLane {
     control: bool,
     /// Ineligible for the rest of the current call.
     paused: bool,
+    /// Out of the rounds of the current [`RoutedLaneSender::catch_up`].
+    waits: bool,
 }
 
 impl RouteLane {
@@ -294,6 +298,7 @@ impl RoutedLaneSender {
                         suspended: false,
                         control: false,
                         paused: false,
+                        waits: false,
                     })
                     .collect(),
                 bound,
@@ -671,12 +676,23 @@ impl RoutedLaneSender {
         first.map_or(Ok(()), Err)
     }
 
-    /// Flushes, on each route, at most one copy of each lane at or below
-    /// the position another route already debited (a route that fell
-    /// behind). It debits nothing and asks `gate` at each exposure. A route
-    /// that would block or is inactive takes no more flushes in the call;
-    /// a failure stops it.
-    pub fn catch_up<R: Routes, G: LaneGate>(&mut self, routes: &mut R, gate: &mut G) -> CatchUp {
+    /// Flushes, on each route, copies at or below the position another route
+    /// already debited (a route that fell behind), in rounds of one copy of
+    /// each lane. On one route it makes at most `budget.work` attempts, and
+    /// none that takes its submitted charges past `budget.bytes`. It debits
+    /// nothing and asks `gate` at each exposure. A route that would block or is
+    /// inactive takes no more flushes in the call; a failure stops it. A lane
+    /// whose copy was denied or interrupted there waits for the next call.
+    ///
+    /// Nothing is staged during the call, so a route sends at most what its
+    /// queues hold: the bound given to [`Self::new`] on each lane. Each call
+    /// begins at the first lane.
+    pub fn catch_up<R: Routes, G: LaneGate>(
+        &mut self,
+        routes: &mut R,
+        gate: &mut G,
+        budget: Budget,
+    ) -> CatchUp {
         let Self {
             lanes,
             report,
@@ -693,77 +709,104 @@ impl RoutedLaneSender {
         for (out, live) in out.iter_mut().zip(&*live) {
             *out |= !*live;
         }
-        for (lane, entry) in lanes.iter_mut().enumerate() {
-            let Some(debited) = entry.debited else {
-                continue;
-            };
-            for ((index, queue), out) in entry.routes.iter_mut().enumerate().zip(&mut out) {
-                if *out || queue.suspended || queue.control {
-                    continue;
-                }
-                let Some(head) = queue.staged.front().copied() else {
-                    continue;
-                };
-                if head.position > debited {
-                    continue;
-                }
-                let Some(backend) = routes.route(index) else {
+        for queue in lanes.iter_mut().flat_map(|lane| &mut lane.routes) {
+            queue.waits = false;
+        }
+        let mut left = [budget; MAX_ROUTES];
+        // Another round only after one in which a copy left.
+        let mut again = true;
+        while std::mem::take(&mut again) {
+            for (lane, entry) in lanes.iter_mut().enumerate() {
+                let Some(debited) = entry.debited else {
                     continue;
                 };
-                gate.flushing(lane);
-                match flush_one(backend, gate, report, queue.queue, head) {
-                    Flushed::Submitted => {
-                        queue.staged.pop_front();
-                        gate.left(lane, head.staged, Left::Submitted);
-                        if let Some(route) = blocked.get_mut(index) {
-                            *route = false;
-                        }
-                        // At most one copy per route and lane: no overflow.
-                        if let Some(next) = done.submitted.checked_add(1) {
-                            done.submitted = next;
-                        }
-                        if let Some(counters) = counters.get_mut(index) {
-                            bump(&mut counters.late, &mut counters.overflowed);
-                            count_submitted(counters, head.staged.len);
-                        }
+                for (((index, queue), out), left) in entry
+                    .routes
+                    .iter_mut()
+                    .enumerate()
+                    .zip(&mut out)
+                    .zip(&mut left)
+                {
+                    if *out || queue.suspended || queue.control || queue.waits {
+                        continue;
                     }
-                    Flushed::Returned => {
-                        queue.staged.pop_front();
-                        gate.left(lane, head.staged, Left::Returned);
-                        if let Some(route) = blocked.get_mut(index) {
-                            *route = false;
-                        }
+                    let Some(head) = queue.staged.front().copied() else {
+                        continue;
+                    };
+                    if head.position > debited {
+                        continue;
                     }
-                    Flushed::Unknown => {
-                        queue.staged.pop_front();
-                        queue.suspended = true;
-                        gate.left(lane, head.staged, Left::Unknown);
-                        if let Some(route) = blocked.get_mut(index) {
-                            *route = false;
-                        }
-                    }
-                    // Tried again on the next call.
-                    Flushed::Denied => {}
-                    // The socket answered without blocking.
-                    Flushed::Again => {
-                        if let Some(route) = blocked.get_mut(index) {
-                            *route = false;
-                        }
-                    }
-                    Flushed::Blocked | Flushed::Inactive => {
+                    let (Some(work), Some(bytes)) = (
+                        left.work.checked_sub(1),
+                        left.bytes.checked_sub(head.staged.charge),
+                    ) else {
+                        // The lanes of a route end together, so none gets ahead.
                         *out = true;
-                        if let Some(route) = blocked.get_mut(index) {
-                            *route = true;
+                        continue;
+                    };
+                    let Some(backend) = routes.route(index) else {
+                        continue;
+                    };
+                    left.work = work;
+                    gate.flushing(lane);
+                    match flush_one(backend, gate, report, queue.queue, head) {
+                        Flushed::Submitted => {
+                            left.bytes = bytes;
+                            again = true;
+                            queue.staged.pop_front();
+                            gate.left(lane, head.staged, Left::Submitted);
+                            if let Some(route) = blocked.get_mut(index) {
+                                *route = false;
+                            }
+                            // At most the budget of each route.
+                            if let Some(next) = done.submitted.checked_add(1) {
+                                done.submitted = next;
+                            }
+                            if let Some(counters) = counters.get_mut(index) {
+                                bump(&mut counters.late, &mut counters.overflowed);
+                                count_submitted(counters, head.staged.len);
+                            }
                         }
-                    }
-                    Flushed::Hold => queue.control = true,
-                    Flushed::Fail(failure) if several => {
-                        keep(failures, index, failure.at(lane));
-                        *out = true;
-                    }
-                    Flushed::Fail(failure) => {
-                        done.failure = Some(failure.at(lane));
-                        return done;
+                        Flushed::Returned => {
+                            again = true;
+                            queue.staged.pop_front();
+                            gate.left(lane, head.staged, Left::Returned);
+                            if let Some(route) = blocked.get_mut(index) {
+                                *route = false;
+                            }
+                        }
+                        Flushed::Unknown => {
+                            queue.staged.pop_front();
+                            queue.suspended = true;
+                            gate.left(lane, head.staged, Left::Unknown);
+                            if let Some(route) = blocked.get_mut(index) {
+                                *route = false;
+                            }
+                        }
+                        // Tried again on the next call.
+                        Flushed::Denied => queue.waits = true,
+                        // The socket answered without blocking.
+                        Flushed::Again => {
+                            queue.waits = true;
+                            if let Some(route) = blocked.get_mut(index) {
+                                *route = false;
+                            }
+                        }
+                        Flushed::Blocked | Flushed::Inactive => {
+                            *out = true;
+                            if let Some(route) = blocked.get_mut(index) {
+                                *route = true;
+                            }
+                        }
+                        Flushed::Hold => queue.control = true,
+                        Flushed::Fail(failure) if several => {
+                            keep(failures, index, failure.at(lane));
+                            *out = true;
+                        }
+                        Flushed::Fail(failure) => {
+                            done.failure = Some(failure.at(lane));
+                            return done;
+                        }
                     }
                 }
             }

@@ -907,53 +907,81 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
             let (kicked, _) = self.kick();
             outcome.spent.ops = u32::from(kicked);
         }
-        let max = usize::try_from(budget.datagrams())
-            .unwrap_or(REAP)
-            .min(REAP);
+        let mut remaining = usize::try_from(budget.datagrams()).unwrap_or(usize::MAX);
         let mut completions = [Completion::EMPTY; REAP];
-        let reaped = self.xsk.as_mut().map_or(0, |xsk| {
-            xsk.reap_completions(completions.get_mut(..max).unwrap_or_default())
-        });
-        for completion in completions.iter().take(reaped) {
-            outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
-            let frame = match *completion {
-                Completion::Released { frame } => frame,
-                Completion::Invalid { .. } => {
-                    self.completion_invariant();
-                    continue;
+        while remaining > 0 {
+            let take = remaining.min(REAP);
+            let reaped = self.xsk.as_mut().map_or(0, |xsk| {
+                xsk.reap_completions(completions.get_mut(..take).unwrap_or_default())
+            });
+            for completion in completions.iter().take(reaped) {
+                #[allow(
+                    clippy::manual_saturating_arithmetic,
+                    reason = "clamps at u32::MAX on counter saturation"
+                )]
+                {
+                    outcome.spent.datagrams =
+                        outcome.spent.datagrams.checked_add(1).unwrap_or(u32::MAX);
                 }
-            };
-            let slot = u32::from(frame);
-            let Some(meta) = self.slots.get(usize::from(frame)).copied() else {
-                self.completion_invariant();
-                continue;
-            };
-            match meta.phase {
-                Phase::Submitted => {}
-                // Kernel ownership ended, but the release evidence was
-                // invalidated earlier: no release is inferred.
-                Phase::Quarantined | Phase::Reported => continue,
-                Phase::Free | Phase::Claimed | Phase::Pending => {
+                let frame = match *completion {
+                    Completion::Released { frame } => frame,
+                    Completion::Invalid { .. } => {
+                        self.completion_invariant();
+                        continue;
+                    }
+                };
+                let slot = u32::from(frame);
+                let Some(meta) = self.slots.get(usize::from(frame)).copied() else {
                     self.completion_invariant();
                     continue;
+                };
+                match meta.phase {
+                    Phase::Submitted => {}
+                    // Kernel ownership ended, but the release evidence was
+                    // invalidated earlier: no release is inferred.
+                    Phase::Quarantined | Phase::Reported => continue,
+                    Phase::Free | Phase::Claimed | Phase::Pending => {
+                        self.completion_invariant();
+                        continue;
+                    }
+                }
+                let (Some(id), Some(queue)) = (self.id(slot, meta), meta.queue) else {
+                    continue;
+                };
+                handler.event(TxEvent::Released {
+                    id,
+                    token: meta.token,
+                });
+                #[allow(
+                    clippy::manual_saturating_arithmetic,
+                    reason = "clamps at u32::MAX on counter saturation"
+                )]
+                {
+                    outcome.events = outcome.events.checked_add(1).unwrap_or(u32::MAX);
+                }
+                if let Some(slot_meta) = self.slots.get_mut(usize::from(frame)) {
+                    *slot_meta = SlotMeta {
+                        generation: meta.generation,
+                        ..FREE_META
+                    };
+                }
+                if !self.ledger.release_pending(queue, slot) {
+                    self.broken();
                 }
             }
-            let (Some(id), Some(queue)) = (self.id(slot, meta), meta.queue) else {
-                continue;
-            };
-            handler.event(TxEvent::Released {
-                id,
-                token: meta.token,
-            });
-            outcome.events = outcome.events.saturating_add(1);
-            if let Some(slot_meta) = self.slots.get_mut(usize::from(frame)) {
-                *slot_meta = SlotMeta {
-                    generation: meta.generation,
-                    ..FREE_META
+            #[allow(
+                clippy::implicit_saturating_sub,
+                reason = "bounded remaining datagrams subtraction"
+            )]
+            {
+                remaining = if remaining >= reaped {
+                    remaining - reaped
+                } else {
+                    0
                 };
             }
-            if !self.ledger.release_pending(queue, slot) {
-                self.broken();
+            if reaped < take {
+                break;
             }
         }
         outcome

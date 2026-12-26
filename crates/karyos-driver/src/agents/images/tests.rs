@@ -4744,6 +4744,49 @@ fn a_faulted_founding_route_naks_on_the_later_path_only() {
     assert_eq!(rig.agents.receiver.role.founding_naks(), founding);
 }
 
+/// karyos#1639: a path whose route is faulted takes no NAK copies. Its renewal
+/// clears that at once, without a reset of its endpoint, and the next loss is
+/// NAKed on it again.
+#[test]
+fn a_renewed_path_gets_nak_copies_again() {
+    use karyos_sys::log_buffer::AppendOptions;
+
+    let setup = Setup {
+        reliable: true,
+        repairs: false,
+        ..Setup::default()
+    };
+    let (mut rig, _) = Rig::new(setup.again());
+    let slot = established(&mut rig);
+    let b2 = rig.second_path(&setup, announce(setup.term_length), None);
+    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+    // The publisher sends to the first path alone: the second one is silent.
+    for _ in 0..12 {
+        rig.now += 100 * MS;
+        rig.round(true);
+    }
+    assert_eq!(rig.agents.receiver.role.live_paths(slot), 2);
+    rig.agents.receiver.role.fault_route(slot, 1);
+    rig.reannounce(b2, announce(setup.term_length));
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let paths = rig.agents.receiver.role.path_state(source, alias()).1;
+    assert_eq!(paths.renewed, 1);
+    assert!(!rig.agents.receiver.role.route_faulted(slot, 1));
+    let copies = rig.agents.receiver.counters().nak_copies;
+    // The idle heartbeat of each lane can come first: at least one of these
+    // three has a payload.
+    rig.agents.receiver.role.drop_data(&[1, 2, 3]);
+    for i in 0..4u8 {
+        let log = rig.log.as_mut().unwrap();
+        let _ = log.publications[0]
+            .append(&[i; 900], AppendOptions::default())
+            .unwrap();
+    }
+    rig.until(true, |rig| {
+        rig.agents.receiver.counters().nak_copies > copies
+    });
+}
+
 /// #315 review P3: with the founding subscription gone and the later
 /// route faulted, no copy can go. The NAK is not counted as sent; it
 /// stays due.
@@ -4784,14 +4827,19 @@ fn a_nak_with_no_copy_posted_is_not_counted() {
 /// T10 (contract-traceability-phase-2.md, "Challenge lifecycle"): a SETUP
 /// replayed through the liveness timeout neither keeps the image alive nor
 /// blocks a rebind. With the publication silent (its guard closed), the
-/// old ANNOUNCE delivered again every second is dropped and counted while
-/// the image is bound, the image still retires at `image_liveness_timeout`,
-/// the replays after that meet the quarantine (counted, no challenge), and
-/// a new incarnation binds a new image through its own challenge.
+/// old ANNOUNCE delivered again every second is counted while the image is
+/// bound. On this trusted channel it is answered with a challenge once its
+/// path is silent for `path_evict_silent` (karyos#1639), which nobody answers
+/// and which so renews nothing. Nobody is challenged before that limit, nor
+/// ever for an ANSWER or an ANNOUNCE that does not match the image. The image
+/// still retires at `image_liveness_timeout`, the replays after that meet the
+/// quarantine (dropped, no challenge), and a new incarnation binds a new image
+/// through its own challenge.
 #[test]
 fn a_replayed_setup_neither_keeps_the_image_nor_blocks_a_rebind() {
     use std::sync::Arc;
 
+    use karyos_protocol::network::{ChallengeBlock, Control, SetupAnswer};
     use karyos_sys::applied_epoch::AppliedEpoch;
     use karyos_sys::sync::Ordering;
 
@@ -4820,35 +4868,57 @@ fn a_replayed_setup_neither_keeps_the_image_nor_blocks_a_rebind() {
         rig.round(true);
     }
     let source = rig.endpoints.local_address(rig.publisher).unwrap();
-    let challenges = rig.agents.receiver.role.session_counters().challenges;
-    let dropped = rig.agents.receiver.role.session_counters().dropped;
+    // The challenges handed out, however often for one key.
+    let challenges = |rig: &Rig| {
+        let counters = rig.agents.receiver.role.session_counters();
+        counters.challenges + counters.challenges_replaced + counters.challenge_resends
+    };
     // Each replay is counted as it is handled, read around it: the real
     // sockets of the rig may deliver other dropped control frames at any
     // round under host load, so a total over the run is not exact
     // (karyos#1067).
-    let replay = |rig: &mut Rig| {
+    let inject = |rig: &mut Rig, control: Control| {
+        let asked = challenges(rig);
         let receiver = &mut rig.agents.receiver;
         let before = receiver.role.session_counters().dropped;
-        receiver.role.inject_control(
-            &receiver.sessions,
-            b,
-            source,
-            karyos_protocol::network::Control::SetupAnnounce(announce(65_536)),
-            rig.now,
-        );
-        assert_eq!(
-            receiver.role.session_counters().dropped,
-            before + 1,
-            "every replay counted"
-        );
+        receiver
+            .role
+            .inject_control(&receiver.sessions, b, source, control, rig.now);
+        let dropped = receiver.role.session_counters().dropped - before;
+        let asked = challenges(rig) - asked;
+        assert_eq!(dropped + asked, 1, "every replay counted");
+        asked
     };
+    let receiver_boot_id = rig.agents.receiver.role.boot_id();
+    let replay = |rig: &mut Rig| {
+        let answer = Control::SetupAnswer(SetupAnswer {
+            alias: alias(),
+            identity: identity(),
+            term: term(65_536),
+            challenge: ChallengeBlock {
+                receiver_boot_id,
+                nonce: [0xDEAD, 0xBEEF],
+            },
+            joins: Lanes::new(&[0, 0]).unwrap(),
+        });
+        assert_eq!(inject(rig, answer), 0, "an old ANSWER");
+        let mut other = announce(65_536);
+        other.lane_count += 1;
+        assert_eq!(inject(rig, Control::SetupAnnounce(other)), 0, "other lanes");
+        let last = rig.agents.receiver.role.path_state(source, alias()).0;
+        let silent = last.is_some_and(|last| rig.now - last >= 1_000 * MS);
+        let asked = inject(rig, Control::SetupAnnounce(announce(65_536)));
+        assert!(silent || asked == 0, "only for a silent path that is bound");
+        asked
+    };
+    rig.now += 500 * MS;
+    assert_eq!(replay(&mut rig), 0, "before the limit");
     // One replay a second, through the liveness timeout and past it.
-    let mut replays = 0u64;
+    let mut asked = 0u64;
     let mut retired_after = None;
     for second in 1..=12u64 {
         rig.now += 1_000 * MS;
-        replay(&mut rig);
-        replays += 1;
+        asked += replay(&mut rig);
         rig.round(true);
         if retired_after.is_none() && !rig.agents.receiver.role.has_image(slot) {
             retired_after = Some(second);
@@ -4857,12 +4927,10 @@ fn a_replayed_setup_neither_keeps_the_image_nor_blocks_a_rebind() {
     let retired_after = retired_after.expect("the replays kept the image alive");
     assert!(retired_after <= 11, "retired after {retired_after} s");
     assert_eq!(rig.agents.receiver.counters().images_retired, 1);
-    let sessions = rig.agents.receiver.role.session_counters();
-    assert!(
-        sessions.dropped >= dropped + replays,
-        "every replay counted"
-    );
-    assert_eq!(sessions.challenges, challenges, "no replay challenged");
+    assert!(asked > 0, "a silent path is challenged");
+    let paths = rig.agents.receiver.role.path_state(source, alias()).1;
+    assert_eq!(paths.renewed, 0, "no replay renewed the path");
+    let before = challenges(&rig);
     // A new incarnation binds a new image.
     let installed = rig
         .events
@@ -4886,10 +4954,7 @@ fn a_replayed_setup_neither_keeps_the_image_nor_blocks_a_rebind() {
             .count()
             == installed + 1
     });
-    assert_eq!(
-        rig.agents.receiver.role.session_counters().challenges,
-        challenges + 1
-    );
+    assert_eq!(challenges(&rig), before + 1);
 }
 
 /// Plan item 7 (contract-traceability-phase-2.md, "Challenge lifecycle";

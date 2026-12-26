@@ -31,7 +31,11 @@
 //! liveness never refreshes the image. At the timeout the binding is
 //! removed and counted ([`PathBindings::timers`]); the image stays while
 //! another binding is live, and a path loss creates no tombstone. A path
-//! that comes back completes a fresh challenge and is reconciled again.
+//! that comes back completes a fresh challenge and is reconciled again. So
+//! does one that is still bound but silent for `path_evict_silent`: its
+//! publisher may have left it and come back (karyos#1639). Until that
+//! challenge is answered nothing about the binding changes
+//! (`PathBindings::renew`).
 //!
 //! The table is preallocated, `max_images` rows of `max_paths` bindings;
 //! the data calls do not allocate. Every deadline is an elapsed time from
@@ -61,6 +65,11 @@ pub struct PathBindingsConfig {
     /// A binding with no fresh evidence for this long is lost, in
     /// nanoseconds (default: the image liveness timeout).
     pub path_liveness_timeout: u64,
+    /// A binding with no fresh evidence for this long may give its place
+    /// to a new address of the same image when `max_paths` are full, in
+    /// nanoseconds (default 1 s, 10 `PATH_HB`s of 100 ms). A SETUP from the
+    /// address of such a binding is challenged again.
+    pub path_evict_silent: u64,
 }
 
 /// Why a table could not be built.
@@ -99,6 +108,8 @@ pub struct PathCounters {
     pub refused_parameters: u64,
     /// Later paths refused because the image had no free path.
     pub refused_full: u64,
+    /// Silent bindings renewed by a fresh challenge.
+    pub renewed: u64,
     /// Bindings lost at the liveness timeout.
     pub lost: u64,
     /// PATH_HB that refreshed a binding.
@@ -251,6 +262,31 @@ impl PathBindings {
         joins: Lanes<u64>,
         now: u64,
     ) -> Result<usize, PathRefusal> {
+        self.offer_later_with(slot, key, identity, term, joins, now, |_, _, _| {})
+    }
+
+    /// Like [`PathBindings::offer_later`], reporting any silent binding
+    /// evicted to make room to `lost` as image, path and key, just as
+    /// [`PathBindings::timers`] does.
+    ///
+    /// # Errors
+    ///
+    /// See [`PathRefusal`]; the image is unchanged and no binding is made.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the later path's identity, term, joins and loss callback"
+    )]
+    pub fn offer_later_with(
+        &mut self,
+        slot: SlotRef,
+        key: PathKey,
+        identity: Identity,
+        term: TermParams,
+        joins: Lanes<u64>,
+        now: u64,
+        mut lost: impl FnMut(SlotRef, usize, PathKey),
+    ) -> Result<usize, PathRefusal> {
+        let evict_silent = self.config.path_evict_silent;
         let Some(row) = self.row_mut(slot) else {
             return Err(PathRefusal::UnknownImage);
         };
@@ -266,32 +302,96 @@ impl PathBindings {
         } else {
             None
         };
-        let free = row.paths.iter().position(Option::is_none);
-        match (refusal, free) {
-            (Some(refusal), _) => {
-                match refusal {
-                    PathRefusal::Identity => self.counters.bump(|c| &mut c.refused_identity),
-                    PathRefusal::Parameters => self.counters.bump(|c| &mut c.refused_parameters),
-                    _ => {}
-                }
-                Err(refusal)
+        if let Some(refusal) = refusal {
+            match refusal {
+                PathRefusal::Identity => self.counters.bump(|c| &mut c.refused_identity),
+                PathRefusal::Parameters => self.counters.bump(|c| &mut c.refused_parameters),
+                _ => {}
             }
-            (None, None) => {
-                self.counters.bump(|c| &mut c.refused_full);
-                Err(PathRefusal::Full)
-            }
-            (None, Some(index)) => {
-                if let Some(binding) = row.paths.get_mut(index) {
-                    *binding = Some(Binding {
-                        key,
-                        joins,
-                        last_fresh: now,
-                    });
-                }
-                self.counters.bump(|c| &mut c.bound);
-                Ok(index)
-            }
+            return Err(refusal);
         }
+        let target = match row.paths.iter().position(Option::is_none) {
+            Some(index) => Some((index, None)),
+            None => Self::evictable_index(row, now, evict_silent).map(|index| {
+                let evicted = row.paths.get_mut(index).and_then(Option::take);
+                (index, evicted)
+            }),
+        };
+        let Some((index, evicted)) = target else {
+            self.counters.bump(|c| &mut c.refused_full);
+            return Err(PathRefusal::Full);
+        };
+        if let Some(old) = evicted {
+            lost(image.slot, index, old.key);
+        }
+        if let Some(binding) = row.paths.get_mut(index) {
+            *binding = Some(Binding {
+                key,
+                joins,
+                last_fresh: now,
+            });
+        }
+        if evicted.is_some() {
+            self.counters.bump(|c| &mut c.lost);
+        }
+        self.counters.bump(|c| &mut c.bound);
+        Ok(index)
+    }
+
+    /// The image `key` is bound to, if that image has exactly this identity,
+    /// these term parameters and `lanes` lanes, and the binding had no fresh
+    /// evidence for `path_evict_silent` at `now`: a challenge may renew it.
+    #[must_use]
+    pub(crate) fn renewable(
+        &self,
+        key: PathKey,
+        identity: Identity,
+        term: TermParams,
+        lanes: u8,
+        now: u64,
+    ) -> Option<SlotRef> {
+        let (slot, path) = self.lookup(key)?;
+        let row = self.row(slot)?;
+        let image = row.image?;
+        let bound = (*row.paths.get(path)?)?;
+        let same = image.identity == identity && image.term == term && image.lanes == lanes;
+        let silent = age_ns(now, bound.last_fresh) >= self.config.path_evict_silent;
+        (same && silent).then_some(slot)
+    }
+
+    /// The binding of `key` to the image at `slot` completed a fresh
+    /// challenge at `now`, with `joins` (RP-1): it keeps its place and is
+    /// live again, its joins recorded and never applied. The caller has
+    /// checked the answer against the image. Returns the path index, or
+    /// `None` if the key is not bound to that image any more.
+    pub(crate) fn renew(
+        &mut self,
+        slot: SlotRef,
+        key: PathKey,
+        joins: Lanes<u64>,
+        now: u64,
+    ) -> Option<usize> {
+        let paths = &mut self.row_mut(slot)?.paths;
+        let (path, bound) = paths.iter_mut().enumerate().find_map(|(path, binding)| {
+            let bound = binding.as_mut().filter(|bound| bound.key == key)?;
+            Some((path, bound))
+        })?;
+        bound.joins = joins;
+        bound.last_fresh = now;
+        self.counters.bump(|c| &mut c.renewed);
+        Some(path)
+    }
+
+    fn evictable_index(row: &Row, now: u64, evict_silent: u64) -> Option<usize> {
+        row.paths
+            .iter()
+            .enumerate()
+            .filter_map(|(index, binding)| {
+                binding.map(|bound| (index, age_ns(now, bound.last_fresh)))
+            })
+            .filter(|&(_, age)| age >= evict_silent)
+            .max_by_key(|&(_, age)| age)
+            .map(|(index, _)| index)
     }
 
     /// Fresh evidence on `path` of the image at `slot` (RP-2): its
@@ -348,6 +448,16 @@ impl PathBindings {
             .map(|binding| binding.key)
     }
 
+    /// When `key` last had fresh evidence, if it is bound (tests).
+    #[cfg(test)]
+    pub(crate) fn last_fresh(&self, key: PathKey) -> Option<u64> {
+        let bindings = self.rows.iter().flat_map(|row| row.paths.iter().flatten());
+        bindings
+            .filter(|bound| bound.key == key)
+            .map(|bound| bound.last_fresh)
+            .next()
+    }
+
     /// The join points a path's answer stated (statistics only).
     #[must_use]
     pub fn joins(&self, slot: SlotRef, path: usize) -> Option<Lanes<u64>> {
@@ -366,6 +476,18 @@ impl PathBindings {
         let image = row.image?;
         let free = row.paths.iter().any(Option::is_none);
         Some((image.identity, image.term, image.lanes, free))
+    }
+
+    /// The identity, term parameters and lane count of the image at
+    /// `slot`, and whether a new path can be bound at `now` (either a free
+    /// place or a place silent for at least `path_evict_silent`).
+    #[must_use]
+    pub fn image_room(&self, slot: SlotRef, now: u64) -> Option<(Identity, TermParams, u8, bool)> {
+        let row = self.row(slot)?;
+        let image = row.image?;
+        let room = row.paths.iter().any(Option::is_none)
+            || Self::evictable_index(row, now, self.config.path_evict_silent).is_some();
+        Some((image.identity, image.term, image.lanes, room))
     }
 
     /// Live bindings of the image at `slot`.

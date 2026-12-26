@@ -539,3 +539,69 @@ fn a_head_of_the_largest_charge_is_served() {
     assert_eq!(scheduler.counts().invalid_heads, 0);
     assert_eq!(wire.submitted, [(0, 0)]);
 }
+
+/// Answers as a guard whose rate cannot pay for what lies in `unpaid`.
+struct Unpaid<'a> {
+    wire: Wire,
+    lane: u8,
+    unpaid: (u64, u64),
+    waiting: &'a Cell<Option<(u64, u64)>>,
+}
+
+impl RepairSubmit for Unpaid<'_> {
+    fn submit(&mut self, lane: u8, job: JobRef, from: u64, head: Head) -> Submit {
+        let (start, end) = self.unpaid;
+        if lane == self.lane && from < end && start < head.next() {
+            self.wire.attempts += 1;
+            self.waiting.set(Some(self.unpaid));
+            return Submit::NotSubmitted;
+        }
+        self.wire.submit(lane, job, from, head)
+    }
+
+    fn reply(
+        &mut self,
+        key: &JobKey,
+        requesters: &[Receiver],
+        routes: &[usize],
+        reason: NakReplyReason,
+    ) {
+        self.wire.reply(key, requesters, routes, reason);
+    }
+}
+
+/// karyos#1635: a job that waits for the rate keeps its cursor and holds up
+/// neither what its lane has outside the range nor another lane. The jobs
+/// that would begin in the range are not even read in that call, and go
+/// before the others in the next one.
+#[test]
+fn a_job_that_waits_for_the_rate_holds_up_no_other() {
+    let mut log = Log::default().data(0, 0, 256, 8).data(1, 0, 256, 8);
+    let waiting = Cell::new(None);
+    let mut submit = Unpaid {
+        wire: Wire::default(),
+        lane: 0,
+        unpaid: (256, 1024),
+        waiting: &waiting,
+    };
+    let mut jobs = new_jobs();
+    let mut scheduler = new_scheduler(2);
+    let partly = job(&mut jobs, 1, 0, 0, 512);
+    let inside = job(&mut jobs, 1, 0, 768, 256);
+    let across = job(&mut jobs, 1, 0, 0, 768);
+    let outside = job(&mut jobs, 1, 0, 1024, 256);
+    let other = job(&mut jobs, 1, 1, 256, 256);
+    let budget = RepairBudget::default();
+    let _ = scheduler.serve_waiting(&mut jobs, budget, (&mut log, &mut submit, &waiting), 0);
+    assert_eq!(submit.wire.submitted, [(0, 0), (0, 0), (0, 1024), (1, 256)]);
+    assert_eq!(submit.wire.attempts, 6, "`inside` is not read");
+    assert!(jobs.current(partly) && jobs.current(inside) && jobs.current(across));
+    assert!(!jobs.current(outside) && !jobs.current(other));
+    assert_eq!(jobs.next_for_lane(0).unwrap().cursor, 256);
+    submit.unpaid = (0, 0);
+    let _ = scheduler.serve_waiting(&mut jobs, budget, (&mut log, &mut submit, &waiting), 0);
+    assert_eq!(
+        submit.wire.submitted[4..],
+        [(0, 256), (0, 256), (0, 512), (0, 768)]
+    );
+}

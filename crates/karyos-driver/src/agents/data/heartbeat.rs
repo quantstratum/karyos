@@ -20,8 +20,8 @@ use std::num::NonZeroU16;
 
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
-    Commit, Exposure, FlushRequest, GateDecision, SenderGate, SenderToken, TxFrame, TxItemOutcome,
-    TxOptions, TxQueueId,
+    Commit, Exposure, FlushRequest, FlushStop, GateDecision, SenderGate, SenderToken, TxFrame,
+    TxItemOutcome, TxOptions, TxQueueId,
 };
 use karyos_io::lanes::LaneGate;
 use karyos_protocol::frame::{Flags, FrameType, HEADER_LENGTH, Lane, Word0};
@@ -36,6 +36,21 @@ const _: () = assert!(
     HEADER_LENGTH == 32,
     "a header-only frame is the 32-byte header"
 );
+
+/// What became of a header-only frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeaderSent {
+    /// Submitted.
+    Submitted,
+    /// The socket is full: it takes no other frame now either.
+    Full,
+    /// This one did not leave, but the next try can succeed, and another one
+    /// could leave now: a lack of buffers, an interrupted call, or a peer's
+    /// error that was reported instead of a send.
+    Later,
+    /// Not sent for another reason.
+    NotSent,
+}
 
 /// The gate of a header-only frame: one frame, always permitted (a lane
 /// whose guard does not admit it sends none, checked before the frame is
@@ -127,7 +142,7 @@ impl<T: StreamTerms> Outbound<T> {
         let Some(queue) = self.queues.get(lane).copied() else {
             return false;
         };
-        self.write_heartbeat_on(tx, queue, lane, position, eos)
+        self.write_heartbeat_on(tx, queue, lane, position, eos) == HeaderSent::Submitted
     }
 
     /// [`Outbound::write_heartbeat`] on `queue`, a queue of `tx`: the
@@ -139,9 +154,9 @@ impl<T: StreamTerms> Outbound<T> {
         lane: usize,
         position: u64,
         eos: bool,
-    ) -> bool {
+    ) -> HeaderSent {
         let Some(reader) = self.readers.get(lane) else {
-            return false;
+            return HeaderSent::NotSent;
         };
         let config = reader.subscription().buffer().config();
         let term_length = u64::from(config.term_length.get());
@@ -151,16 +166,16 @@ impl<T: StreamTerms> Outbound<T> {
             .zip(position.checked_rem(term_length))
             .and_then(|(count, offset)| Some((count, i32::try_from(offset).ok()?)))
         else {
-            return false;
+            return HeaderSent::NotSent;
         };
         let Ok(lane_id) = u8::try_from(lane)
             .map_err(drop)
             .and_then(|lane| Lane::try_new(lane).map_err(drop))
         else {
-            return false;
+            return HeaderSent::NotSent;
         };
         let Ok(length) = i32::try_from(HEADER_LENGTH) else {
-            return false;
+            return HeaderSent::NotSent;
         };
         let header = HEADER;
         let mut bytes = [0u8; HEADER];
@@ -170,7 +185,7 @@ impl<T: StreamTerms> Outbound<T> {
             FrameType::Data,
         );
         let Ok(count) = TermCount::try_new(count) else {
-            return false;
+            return HeaderSent::NotSent;
         };
         let term_id = config.initial_term_id.advanced_by(count).get();
         for (at, field) in [
@@ -188,17 +203,17 @@ impl<T: StreamTerms> Outbound<T> {
         // a fresh envelope sequence; without a session key none leaves.
         // Nor does one leave an admission-pending publication.
         if !self.auth_ready() || self.admission_pending() {
-            return false;
+            return HeaderSent::NotSent;
         }
         let Ok(mut frame) = tx.claim_tx(queue, header + self.auth.envelope()) else {
-            return false;
+            return HeaderSent::NotSent;
         };
         let Some(target) = frame.bytes_mut().get_mut(..header) else {
-            return false;
+            return HeaderSent::NotSent;
         };
         target.copy_from_slice(&bytes);
         let Some(len) = self.auth.seal(frame.bytes_mut(), header) else {
-            return false;
+            return HeaderSent::NotSent;
         };
         if frame
             .commit(Commit {
@@ -208,9 +223,9 @@ impl<T: StreamTerms> Outbound<T> {
             })
             .is_err()
         {
-            return false;
+            return HeaderSent::NotSent;
         }
-        let _ = tx.flush(
+        let flushed = tx.flush(
             FlushRequest {
                 queue,
                 max_datagrams: NonZeroU16::MIN,
@@ -228,6 +243,13 @@ impl<T: StreamTerms> Outbound<T> {
             let _ = tx.cancel_pending(queue, &mut self.report);
             while self.report.pop_front().is_some() {}
         }
-        submitted
+        match flushed.stop {
+            _ if submitted => HeaderSent::Submitted,
+            FlushStop::WouldBlock => HeaderSent::Full,
+            FlushStop::NoBuffers | FlushStop::Interrupted | FlushStop::PeerError => {
+                HeaderSent::Later
+            }
+            _ => HeaderSent::NotSent,
+        }
     }
 }

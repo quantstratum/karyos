@@ -15,8 +15,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use karyos_tools::args::{self, Command, LogLevel};
-use karyos_tools::daemon::{self, Daemon, EXIT_STARTUP};
+use karyos_tools::args::{self, Command, LogLevel, Options};
+use karyos_tools::daemon::{self, EXIT_STARTUP};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 
 fn main() -> ExitCode {
@@ -49,10 +49,14 @@ fn main() -> ExitCode {
             return fail(&format_args!("signal handler registration failed: {error}"));
         }
     }
-    let daemon = match Daemon::start(&options) {
-        Ok(daemon) => daemon,
-        Err(error) => return fail(&error),
-    };
+    match daemon::run_karyosd(&options, &stop, install_log) {
+        Ok(shutdown) => ExitCode::from(shutdown.code()),
+        Err(error) => fail(&error),
+    }
+}
+
+/// Installs the log subscriber, once the driver has started.
+fn install_log(options: &Options) -> Result<(), String> {
     let level = match options.log_level {
         LogLevel::Error => tracing::Level::ERROR,
         LogLevel::Warn => tracing::Level::WARN,
@@ -60,15 +64,11 @@ fn main() -> ExitCode {
         LogLevel::Debug => tracing::Level::DEBUG,
         LogLevel::Trace => tracing::Level::TRACE,
     };
-    let installed = tracing_subscriber::fmt()
+    tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_max_level(level)
-        .try_init();
-    if let Err(error) = installed {
-        return fail(&format_args!("log subscriber installation failed: {error}"));
-    }
-    daemon.log_started(&options);
-    ExitCode::from(daemon.run(&stop).code())
+        .try_init()
+        .map_err(|error| format!("log subscriber installation failed: {error}"))
 }
 
 /// Prints the single startup error line and returns status 2.

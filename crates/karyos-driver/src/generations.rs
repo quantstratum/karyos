@@ -15,6 +15,7 @@
 use std::sync::{Arc, Weak};
 
 use karyos_client::{GenerationLink, LinkStatus, Successor};
+use karyos_io::backend::driver::Backend;
 use karyos_sys::error::SysError;
 use karyos_sys::log_buffer::{
     Conductor, DEFAULT_CORRUPT_RETRIES, LogBuffer, LogBufferConfig, Role, SealState, SenderRead,
@@ -455,7 +456,7 @@ pub(crate) struct PreparedCutover<T: StreamTerms> {
     config: LogBufferConfig,
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Replaces the stream's mapping with a successor of another term length
     /// or slot count (SPEC.md §4 mapping generations;
     /// `quantstratum-docs: karyos/design/mapping-generations.md`). Control path: creates the

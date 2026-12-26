@@ -561,6 +561,9 @@ pub struct Outbound<T: StreamTerms = HeapTerms> {
     /// On one path, when it last submitted DATA or a PATH_HB: its PATH_HB
     /// is due `path_heartbeat_interval` later (RP-3, karyos#859).
     path_sent: Option<u64>,
+    /// The endpoints on which its first sends submitted DATA, or its removal
+    /// an EOS, since the last [`Outbound::take_first_sends`] (karyos#1619).
+    first_sends: FirstSends,
     /// Its removal linger, once removing (driver-network-agents.md §7).
     removal: Option<Box<removal::Removal>>,
     /// A timed publication's schedule ([`Outbound::set_timed`]).
@@ -668,10 +671,44 @@ fn data_frame(bytes: &[u8], position: u64) -> LaneFrame {
     }
 }
 
+/// Reads the lane at its cursor `from` into `out`, no more than a guard's
+/// rate pays for at once: a datagram that starts more messages than `burst`
+/// would wait for good. No message is empty, so the frame that starts one
+/// takes at least 64 bytes, which bounds the messages by the bytes; the first
+/// frame goes whole.
+fn read_payable<T: StreamTerms>(
+    reader: &mut LaneReader<T>,
+    from: u64,
+    out: &mut [u8],
+    burst: Option<u64>,
+) -> Result<ReadOutcome, ReadError> {
+    let bound = burst
+        .and_then(|burst| usize::try_from(burst).ok())
+        .and_then(|burst| burst.checked_mul(64))
+        .filter(|bound| *bound < out.len());
+    if let Some(few) = bound.and_then(|bound| out.get_mut(..bound)) {
+        match reader.read_committed(from, ReadOrigin::Cursor, few) {
+            Err(ReadError::TooSmall { needed }) => {
+                let room = needed.min(out.len());
+                let first = out.get_mut(..room).unwrap_or_default();
+                return reader.read_committed(from, ReadOrigin::Cursor, first);
+            }
+            read => return read,
+        }
+    }
+    reader.read_committed(from, ReadOrigin::Cursor, out)
+}
+
 /// The messages a datagram of whole frames starts: its DATA frames with the
 /// begin flag. A malformed header ends the count (the read validated every
 /// frame, so it does not happen).
 fn messages_started(bytes: &[u8]) -> u64 {
+    messages_within(bytes, u64::MAX).0
+}
+
+/// [`messages_started`] by the leading frames that start at most `most`
+/// messages, and where those frames end.
+pub(super) fn messages_within(bytes: &[u8], most: u64) -> (u64, usize) {
     use karyos_sys::frame::{FrameType, Word0};
 
     let mut count = 0u64;
@@ -694,6 +731,9 @@ fn messages_started(bytes: &[u8]) -> u64 {
         };
         let data = FrameType::try_from_code(word.frame_type_code()) == Ok(FrameType::Data);
         if data && word.flags().begin() {
+            if count == most {
+                break;
+            }
             // At most one per 32 bytes of the datagram.
             let Some(next) = count.checked_add(1) else {
                 break;
@@ -705,7 +745,7 @@ fn messages_started(bytes: &[u8]) -> u64 {
         };
         at = next;
     }
-    count
+    (count, at)
 }
 
 /// Why an outbound publication was refused.
@@ -826,6 +866,7 @@ impl<T: StreamTerms> Outbound<T> {
             limit_state: None,
             limit_unreported: None,
             path_sent: None,
+            first_sends: [None; MAX_ROUTES],
             removal: None,
             timed: None,
             etf: None,
@@ -1067,6 +1108,9 @@ impl<T: StreamTerms> Outbound<T> {
             )?,
         };
         let mut gate = gate;
+        for (lane, reader) in self.readers.iter().enumerate() {
+            gate.start_at(lane, reader.position());
+        }
         gate.set_lease(spec.lease, spec.handoff_bound);
         if let Some(since) = spec.empty_since {
             gate.empty_bucket_since(since, now);
@@ -1433,9 +1477,10 @@ impl<T: StreamTerms> Outbound<T> {
             .unwrap_or(0)
     }
 
-    /// Serves its repairs on `tx` within `budget`, which it spends, at
-    /// `now`; returns the heads submitted. Step 8 ERRs wait for
-    /// [`Outbound::drain_repair_replies`].
+    /// Serves its repairs on `tx` within `budget`, which it spends, at `now`;
+    /// returns the heads submitted. Step 8 ERRs wait for
+    /// [`Outbound::drain_repair_replies`]. `X`, the TX half, is unstable until
+    /// R-CORE-26.
     pub fn serve_repair<X: TxHalf>(
         &mut self,
         tx: &mut X,
@@ -1481,6 +1526,7 @@ impl<T: StreamTerms> Outbound<T> {
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.set_now(now);
             guard.between_gates();
+            guard.begin_repairs();
             for (lane, closed) in closed.iter_mut().enumerate() {
                 // A managed guard's lease holds repairs back as it holds
                 // first sends (karyos#683).
@@ -1495,13 +1541,13 @@ impl<T: StreamTerms> Outbound<T> {
         let Some(repair) = self.repair.as_deref_mut() else {
             return 0;
         };
-        let report = repair.serve_routes(
+        let report = repair.serve_guarded(
             routes,
             &mut self.readers,
             (&sent_high, &closed),
             budget,
             now,
-            self.auth.sealer(),
+            (self.auth.sealer(), self.guard.as_deref_mut()),
         );
         let frames = report
             .lanes
@@ -2133,11 +2179,11 @@ impl<T: StreamTerms> Outbound<T> {
         self.timed.as_deref().map(|timed| timed.state.counts())
     }
 
-    /// One cycle: stage what each lane has committed, serve the lanes
-    /// within `budget`, and move each reader's registered position.
-    /// `consumption` gives, per lane, the least position every bound
-    /// receiver consumed: a reliable lane's restart position follows it
-    /// (it bounds nothing). Returns the work done.
+    /// One cycle: stage what each lane has committed, serve the lanes within
+    /// `budget`, and move each reader's registered position. `consumption`
+    /// gives, per lane, the least position every bound receiver consumed: a
+    /// reliable lane's restart position follows it (it bounds nothing). Returns
+    /// the work done. `X`, the TX half, is unstable until R-CORE-26.
     ///
     /// # Errors
     ///
@@ -2254,11 +2300,21 @@ impl<T: StreamTerms> Outbound<T> {
                 // does its path's PATH_HB.
                 *idle = Some(now);
                 self.path_sent = Some(now);
+                if let Some(slot) = self.first_sends.first_mut() {
+                    *slot = Some(self.endpoint);
+                }
             }
         }
         self.advance_registered(consumption);
         self.release_acknowledged();
         Ok(work)
+    }
+
+    /// The endpoints on which its first sends submitted DATA, or its removal
+    /// an EOS, since the last call: whose turn the sender ends there
+    /// (karyos#1619).
+    pub(crate) fn take_first_sends(&mut self) -> FirstSends {
+        std::mem::replace(&mut self.first_sends, [None; MAX_ROUTES])
     }
 
     /// A timed message of `lane` whose last fragment never reached the
@@ -2426,13 +2482,21 @@ impl<T: StreamTerms> Outbound<T> {
             // The hold only grows (`SenderRead::hold_at`); below the
             // window's first bytes it stays at the publication's start,
             // where it was admitted.
-            if let Some(held) = retransmit_window.and_then(|window| submitted.checked_sub(window)) {
+            let held = retransmit_window.and_then(|window| match self.fanout.as_deref() {
+                Some(fanout) => fanout.hold(lane, submitted, window),
+                None => submitted.checked_sub(window),
+            });
+            if let Some(held) = held {
                 let held = retention.map_or(held, |retained| held.min(retained));
                 let _ = reader.hold_at(held);
             }
             // With no bound receiver the restart stays at the hold.
-            if let Some(consumed) = consumption.and_then(|positions| positions.get(lane)) {
+            let consumed = consumption.and_then(|positions| positions.get(lane));
+            if let Some(consumed) = consumed {
                 let _ = reader.restart_at(*consumed);
+            }
+            if let Some(guard) = self.guard.as_deref_mut() {
+                guard.consumed(lane, consumed.map_or(0, |at| *at).max(reader.floor()));
             }
         }
     }
@@ -2528,6 +2592,20 @@ impl<T: StreamTerms> Outbound<T> {
                 .routed
                 .as_deref()
                 .is_some_and(|routed| routed.routes_needing_reset().next().is_some())
+    }
+
+    /// For a publication not served: its `endpoint` is held in `epoch`, so a
+    /// reset it needed in the earlier epoch it is open in is done. Serving
+    /// it would open it in the new one and end the need there; until a
+    /// receiver answers it would ask for another reset, and each one
+    /// interrupts the answer (karyos#1594). A need of `epoch` itself stays.
+    pub(crate) fn reset_done(&mut self, endpoint: EndpointId, epoch: BackendEpoch) {
+        if let Some(routed) = self.routed.as_deref_mut() {
+            routed.reset_done(endpoint, epoch);
+        } else if self.endpoint == endpoint && self.opened.is_some_and(|opened| opened != epoch) {
+            self.needs_reset = false;
+            self.reset_requested = None;
+        }
     }
 
     /// Posts, through `post` (which says whether the request was posted),
@@ -2709,7 +2787,14 @@ impl<T: StreamTerms> Outbound<T> {
             let Some(out) = frame.bytes_mut().get_mut(..cap) else {
                 break;
             };
-            let (len, next, record) = match reader.read_committed(from, ReadOrigin::Cursor, out) {
+            // One frame starts one message at most: a timed lane needs no
+            // bound.
+            let burst = self
+                .guard
+                .as_deref()
+                .filter(|_| !timed)
+                .and_then(GuardGate::message_burst);
+            let (len, next, record) = match read_payable(reader, from, out, burst) {
                 Ok(ReadOutcome::Copied { len, next }) => (len, next, None),
                 Ok(ReadOutcome::Canonical { next, record }) => (32, next, Some(record)),
                 // Dropping the unused frame frees its slot.
@@ -3291,6 +3376,10 @@ const _: () = assert!(
 /// The endpoints that refused a route or a queue for their limit, each
 /// with the epoch it refused in.
 pub(crate) type Limited = [Option<(EndpointId, BackendEpoch)>; MAX_ROUTES];
+
+/// The endpoints on which a publication submitted DATA or an EOS
+/// ([`Outbound::take_first_sends`]), one per route.
+pub(crate) type FirstSends = [Option<EndpointId>; MAX_ROUTES];
 
 /// The endpoint limit a queue refusal names (karyos#859).
 pub(super) const fn endpoint_limit(

@@ -10,8 +10,15 @@ use karyos_client::ClientPublication;
 use karyos_io::sockets::ops::Errno;
 
 use super::*;
-use crate::agents::{AgentCommand, EndpointId};
-use crate::net::NetworkPublicationState;
+use crate::agents::ring;
+use crate::agents::{
+    AgentCommand, AgentEvent, AgentKind, AgentLink, BLOCK_ARMED, BLOCK_ENTERED, BLOCK_RELEASED,
+    EndpointId,
+};
+use crate::diagnostics::ErrorCode;
+use crate::net::{DefaultBackend, NetworkPublicationState};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const MODES: [ThreadingMode; 3] = [
     ThreadingMode::Shared,
@@ -185,6 +192,287 @@ fn every_endpoint_of_a_multicast_subscription_comes_back() {
         assert_eq!(b.net.as_ref().unwrap().endpoints_failed(), 0, "{mode:?}");
         delivers(&mut [&mut a, &mut b], &mut lane, &mut reader, 2000);
         assert_eq!(records(&b).len(), endpoints.len(), "{mode:?}");
+    }
+}
+
+/// How an agent fails.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Error,
+    Panic,
+}
+
+const ENDS: [End; 2] = [End::Error, End::Panic];
+
+type Link = AgentLink<DefaultBackend, HeapTerms>;
+
+/// Makes the agent of `link` fail when it takes this command.
+fn break_agent(link: &Link, end: End) {
+    let broken = match end {
+        // A reply slot of another ring: the answer breaks an invariant.
+        End::Error => {
+            let (foreign, _) =
+                ring::ring::<AgentEvent<DefaultBackend>>(core::num::NonZeroUsize::MIN);
+            let reply = foreign.reserve().unwrap();
+            link.post(|_reply| AgentCommand::Ping { reply, token: 0 })
+        }
+        End::Panic => link.post(|_reply| AgentCommand::Panic),
+    };
+    broken.unwrap();
+}
+
+/// Waits for what another thread does, without a cycle of any driver.
+fn wait(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::yield_now();
+    }
+}
+
+/// Holds an agent on its own thread in its next cycle, until the gate opens.
+fn hold(link: &Link) -> Arc<AtomicU8> {
+    let gate = Arc::new(AtomicU8::new(BLOCK_ARMED));
+    link.post(|_reply| AgentCommand::Block(Arc::clone(&gate)))
+        .unwrap();
+    wait("the agent is held", || {
+        gate.load(Ordering::Acquire) == BLOCK_ENTERED
+    });
+    gate
+}
+
+/// A driver with one endpoint in use, whose agents serve `budget` commands
+/// in a cycle.
+fn subscriber(mode: ThreadingMode, budget: u32) -> (EmbeddedDriver, EndpointId, SocketAddr) {
+    let agents = AgentConfig {
+        command_budget: budget,
+        ..AgentConfig::default()
+    };
+    subscriber_with(mode, agents)
+}
+
+/// [`subscriber`] with the settings `agents`.
+fn subscriber_with(
+    mode: ThreadingMode,
+    agents: AgentConfig,
+) -> (EmbeddedDriver, EndpointId, SocketAddr) {
+    let mut driver = driver_with(mode, agents);
+    let _ = driver
+        .add_network_subscription(10, &channel(ANY_PORT, true))
+        .unwrap();
+    let endpoint = only_endpoint(&mut driver);
+    pump(&mut [&mut driver], |drivers| {
+        let (table, _) = drivers[0].net.as_mut().unwrap().endpoints_mut();
+        table.is_active(endpoint)
+    });
+    let address = bound(&driver, 10);
+    (driver, endpoint, address)
+}
+
+/// The codes and keys of the error log.
+fn codes(driver: &EmbeddedDriver) -> Vec<(u32, [u64; 2])> {
+    let mut found = Vec::new();
+    let _ = driver.error_log().scan(&mut 0, |record| {
+        found.push((record.code, record.key));
+    });
+    found
+}
+
+/// Waits until the receiver of `driver` has failed on its own thread. The
+/// conductor reads nothing meanwhile: it would still promise a reset.
+fn wait_receiver_failed(driver: &EmbeddedDriver) {
+    let net = driver.net.as_ref().unwrap();
+    wait("the receiver has failed", || {
+        net.failed_threads().contains(&AgentKind::Receiver)
+    });
+}
+
+/// Runs `driver` until it says that `agent` failed, then a few cycles more.
+fn run_until_failed(driver: &mut EmbeddedDriver, agent: AgentKind) {
+    let failed = Err(DriverError::NetworkAgent { agent });
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let worked = driver.do_work();
+        if worked == failed {
+            break;
+        }
+        assert!(worked.is_ok(), "{worked:?}");
+        assert!(std::time::Instant::now() < deadline, "no agent failed");
+        std::thread::yield_now();
+    }
+    for _ in 0..3 {
+        assert_eq!(driver.do_work(), failed);
+    }
+}
+
+/// The error log has the failed receiving half of `endpoint` and then the
+/// failure of `agent`, once each, and does not promise a reset.
+fn assert_both(
+    driver: &EmbeddedDriver,
+    endpoint: EndpointId,
+    address: SocketAddr,
+    agent: AgentKind,
+    case: &str,
+) {
+    let agent = if agent == AgentKind::Sender { 1 } else { 2 };
+    let expected = [
+        (
+            ErrorCode::EndpointHalfFailed as u32,
+            [u64::from(endpoint.0), 2],
+        ),
+        (ErrorCode::NetworkAgentFailed as u32, [agent, 0]),
+    ];
+    assert_eq!(codes(driver), expected, "{case}");
+    let message = &records(driver)[0].1;
+    for part in ["receiving half", &address.to_string(), "recv", "no longer"] {
+        assert!(message.contains(part), "{case}: {part}: {message}");
+    }
+}
+
+/// A half fails and its agent fails later in the same cycle, by an error or a
+/// panic, before it gets to its reports: the error log has both (karyos#1585).
+#[test]
+fn a_half_and_its_agent_that_fail_in_one_cycle_are_both_in_the_error_log() {
+    for mode in MODES {
+        for end in ENDS {
+            let case = format!("{mode:?} {end:?}");
+            let (mut driver, endpoint, address) = subscriber(mode, 8);
+            let receiver = &driver.net.as_ref().unwrap().links().receiver;
+            // Both commands are there before the agent looks for more.
+            let gate = (mode != ThreadingMode::Shared).then(|| hold(receiver));
+            fail_receive(&driver, endpoint);
+            break_agent(receiver, end);
+            if let Some(gate) = gate {
+                gate.store(BLOCK_RELEASED, Ordering::Release);
+                wait_receiver_failed(&driver);
+            }
+            run_until_failed(&mut driver, AgentKind::Receiver);
+            assert_both(&driver, endpoint, address, AgentKind::Receiver, &case);
+        }
+    }
+}
+
+/// The report of a half was posted, and an agent failed before the conductor
+/// read it: the error log has both (karyos#1585). On the thread of the
+/// conductor only the agent that runs second can fail in between.
+#[test]
+fn a_report_posted_before_an_agent_failed_is_in_the_error_log() {
+    for mode in MODES {
+        for end in ENDS {
+            let case = format!("{mode:?} {end:?}");
+            let shared = mode == ThreadingMode::Shared;
+            let budget = if shared { 8 } else { 1 };
+            let (mut driver, endpoint, address) = subscriber(mode, budget);
+            let links = driver.net.as_ref().unwrap().links();
+            fail_receive(&driver, endpoint);
+            let agent = if shared {
+                break_agent(&links.sender, end);
+                AgentKind::Sender
+            } else {
+                // One command in a cycle: it is held in a later cycle than
+                // that of the failure, so the report is posted.
+                let gate = hold(&links.receiver);
+                break_agent(&links.receiver, end);
+                gate.store(BLOCK_RELEASED, Ordering::Release);
+                wait_receiver_failed(&driver);
+                AgentKind::Receiver
+            };
+            run_until_failed(&mut driver, agent);
+            assert_both(&driver, endpoint, address, agent, &case);
+        }
+    }
+}
+
+/// The other agent runs on after a failure, on its own thread: a half of its
+/// own that fails then is in the error log too (karyos#1585).
+#[test]
+fn a_half_that_fails_after_the_other_agent_is_in_the_error_log() {
+    let (mut driver, endpoint, _) = subscriber(ThreadingMode::Dedicated, 8);
+    let links = driver.net.as_ref().unwrap().links();
+    break_agent(&links.sender, End::Panic);
+    run_until_failed(&mut driver, AgentKind::Sender);
+    assert!(records(&driver).is_empty());
+    fail_receive(&driver, endpoint);
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while records(&driver).is_empty() {
+        assert!(driver.do_work().is_err());
+        assert!(std::time::Instant::now() < deadline, "no record");
+        std::thread::yield_now();
+    }
+    let records = records(&driver);
+    assert_eq!(records[0].0, [u64::from(endpoint.0), 2]);
+    assert!(records[0].1.contains("no longer"), "{records:?}");
+}
+
+/// The close reads the reports that no cycle has read (karyos#1585).
+#[test]
+fn a_close_records_the_failed_halves_that_were_still_unread() {
+    for mode in [ThreadingMode::Dedicated, ThreadingMode::SharedNetwork] {
+        let (mut driver, endpoint, _) = subscriber(mode, 1);
+        let receiver = &driver.net.as_ref().unwrap().links().receiver;
+        fail_receive(&driver, endpoint);
+        hold(receiver).store(BLOCK_RELEASED, Ordering::Release);
+        assert!(records(&driver).is_empty(), "{mode:?}");
+        let shutdown = driver.close_network().unwrap();
+        assert!(shutdown.agents_stopped && shutdown.failures.is_empty());
+        let records = records(&driver);
+        assert_eq!(records.len(), 1, "{mode:?}: {records:?}");
+        assert_eq!(records[0].0, [u64::from(endpoint.0), 2], "{mode:?}");
+        assert!(records[0].1.contains("no longer"), "{records:?}");
+    }
+}
+
+/// So does a close that an agent does not stop for in time.
+#[test]
+fn a_close_with_a_late_agent_records_the_failed_halves_too() {
+    let agents = AgentConfig {
+        command_budget: 1,
+        stop_timeout: Duration::from_millis(1),
+        ..AgentConfig::default()
+    };
+    for mode in [ThreadingMode::Dedicated, ThreadingMode::SharedNetwork] {
+        let (mut driver, endpoint, _) = subscriber_with(mode, agents);
+        let receiver = &driver.net.as_ref().unwrap().links().receiver;
+        fail_receive(&driver, endpoint);
+        let gate = hold(receiver);
+        let shutdown = driver.close_network().unwrap();
+        gate.store(BLOCK_RELEASED, Ordering::Release);
+        assert!(!shutdown.late.is_empty(), "{mode:?}");
+        assert_eq!(records(&driver).len(), 1, "{mode:?}");
+    }
+}
+
+/// Reading the reports after an agent has failed allocates nothing, in every
+/// mode.
+#[test]
+fn a_cycle_that_reads_a_report_after_a_failure_allocates_nothing() {
+    use karyos_sys::alloc_count::count;
+
+    for mode in MODES {
+        let (mut driver, endpoint, _) = subscriber(mode, 8);
+        let links = driver.net.as_ref().unwrap().links();
+        break_agent(&links.receiver, End::Panic);
+        run_until_failed(&mut driver, AgentKind::Receiver);
+        let net = driver.net.as_mut().unwrap();
+        let (table, links) = net.endpoints_mut();
+        let epoch = table
+            .capabilities()
+            .find_map(|(id, held)| (id == endpoint).then_some(held.epoch))
+            .unwrap();
+        assert!(links.receiver.post_event(AgentEvent::HalfFailed {
+            agent: AgentKind::Receiver,
+            endpoint,
+            epoch,
+            failure: karyos_io::backend::BackendFailure::Os {
+                operation: "recv",
+                errno: 103,
+            },
+        }));
+        let mut lanes = crate::agents::images::LaneSource::heap();
+        let (worked, made) = count(|| net.duty(&mut lanes));
+        assert!(worked.is_err(), "{mode:?}");
+        assert_eq!(made, 0, "{mode:?}");
+        assert!(net.pop_failed_half().is_some(), "{mode:?}");
     }
 }
 

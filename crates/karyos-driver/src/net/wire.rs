@@ -22,6 +22,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::channel::{
     AuthenticatedChannel, ChannelAuthority, EncryptedChannel, Security,
 };
@@ -1731,7 +1732,7 @@ fn serves(file: &KeyFile, authority_id: u64, guard_id: u64) -> bool {
     }
 }
 
-impl<T: crate::embedded::StreamTerms> crate::embedded::EmbeddedDriver<T> {
+impl<T: crate::embedded::StreamTerms, B: Backend> crate::embedded::EmbeddedDriver<T, B> {
     /// Starts the driver's one wire key store at driver start (karyos#648;
     /// design wire-key-files.md sections 2.1 and 2.4): over the key
     /// directory `keys` and the state directory `state`, each a checked
