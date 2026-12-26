@@ -1959,3 +1959,31 @@ fn a_head_of_more_messages_than_a_lowered_burst_pays_in_parts() {
 
 /// Lanes that the rate holds, always busy (karyos#1644).
 mod held;
+
+/// karyos#1663: as many heads as the burst were exposed without a result on a
+/// route whose half is gone for good. None is in flight any more, and their
+/// tokens are spent, not held: the bucket is full again with time.
+#[test]
+fn the_exposed_heads_of_an_away_route_hold_no_tokens() {
+    for burst in [1_u8, 3] {
+        let tokens = u64::from(burst);
+        let mut f = Fixture::new(usize::from(burst), Some(rate(1, tokens)));
+        let heads: Vec<_> = (0..usize::from(burst))
+            .map(|index| {
+                let (token, _, staged) = f.stage(index);
+                assert_eq!(check(&mut f.gate, index, &[token]), permit(1));
+                staged
+            })
+            .collect();
+        assert_eq!(f.gate.message_tokens(), Some(0));
+        assert_eq!(f.gate.in_flight(), Some(tokens));
+        for (index, staged) in heads.into_iter().enumerate() {
+            f.gate.route_away(index, 0);
+            f.gate.left(index, staged, Left::Returned);
+        }
+        assert_eq!(f.gate.message_tokens(), Some(0), "none comes back");
+        assert_eq!(f.gate.in_flight(), Some(0));
+        f.gate.set_now(tokens * SECOND);
+        assert_eq!(f.gate.message_tokens(), Some(tokens), "all with time");
+    }
+}

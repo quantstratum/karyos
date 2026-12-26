@@ -1801,6 +1801,36 @@ impl GuardGate {
         }
     }
 
+    /// The TX half of `route` is gone, and the sender forgets its copies of
+    /// `lane` ([`RoutedLaneSender::forget`]). One that was exposed and has no
+    /// result may have been sent, so its charge stays. It may as well not have
+    /// been, as when the socket was full, so a repair of it is a first exposure:
+    /// the gate checks it, and charges it again.
+    /// None of them is in flight any more, nor one of unknown exposure: without
+    /// the half nothing exposes them again, as after a reopen.
+    pub(crate) fn route_away(&mut self, lane: usize, route: usize) {
+        let Some(state) = self.lanes.get_mut(lane) else {
+            return;
+        };
+        for entry in state.heads.get(route).into_iter().flatten() {
+            if !entry.exposed {
+                continue;
+            }
+            let end = entry.head.end;
+            if let Some(charge) = state
+                .charges
+                .iter_mut()
+                .find(|charge| charge.head.end == end)
+            {
+                charge.sent = true;
+                charge.maybe_sent = true;
+            }
+        }
+        if let Some(unknown) = state.unknown.get_mut(route) {
+            *unknown = 0;
+        }
+    }
+
     /// The most messages one datagram may start and still be paid for at
     /// once: the burst. `None` without a rate.
     pub(crate) fn message_burst(&self) -> Option<u64> {

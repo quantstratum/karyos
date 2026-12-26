@@ -6117,6 +6117,80 @@ fn a_removal_repairs_an_abandoned_last_message() {
     assert!(counters.eos_sent >= 1, "{counters:?}");
 }
 
+/// karyos#1663, end to end: the only path that holds the last message has its
+/// endpoint reset while another socket has its port, for `taken` ms or for
+/// good. The other path's heartbeat announces the message and a repair on that
+/// path sends it, unless the reset ended before. The image lives and gets it
+/// once, without the port.
+#[test]
+fn a_long_reset_of_the_path_that_holds_the_last_message_keeps_the_image() {
+    use karyos_sys::log_buffer::{AppendOptions, Role};
+    use karyos_sys::rate_limit::{Rate, RatePolicy};
+
+    for taken in [Some(0), Some(80), Some(100), Some(900), None] {
+        // The rate holds the second message for up to 20 ms, so that it is
+        // still held when the reset starts.
+        let (_word, mut spec) = open_guard_spec();
+        spec.rate = Some(RatePolicy {
+            messages: Rate {
+                per_second: 50,
+                burst: 1,
+            },
+            bytes: None,
+        });
+        let (mut rig, [_, a2], _) = Rig::routed(Setup {
+            reliable: true,
+            guard: Some(spec),
+            ..Setup::default()
+        });
+        let slot = established(&mut rig);
+        rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+        let mut reader = image_subscriber(&rig, slot, 0, Role::Optional);
+        let append = |rig: &mut Rig, byte: u8| {
+            let _ = rig.log.as_mut().unwrap().publications[0]
+                .append(&[byte; 900], AppendOptions::default())
+                .unwrap();
+        };
+        append(&mut rig, 0);
+        for _ in 0..5 {
+            rig.round(true);
+        }
+        let outbound = rig.agents.sender.role.publication_mut(0).unwrap();
+        outbound.withhold_route(0, 1);
+        append(&mut rig, 1);
+        rig.round(true);
+        let outbound = rig.agents.sender.role.publication_mut(0).unwrap();
+        assert_eq!(outbound.routed_pending(0, 0), 0);
+        assert_eq!(outbound.routed_pending(0, 1), 1, "only A2 holds it");
+        assert_eq!(outbound.submitted_high(0), Some(960));
+
+        rig.endpoints.occupy_on_reset();
+        rig.endpoints.reset(&rig.links, a2).unwrap();
+        let start = rig.now;
+        let mut seen = Vec::new();
+        let mut freed = false;
+        while rig.now - start < (taken.unwrap_or(1_000) + 300) * MS {
+            rig.round(true);
+            if !freed && taken.is_some_and(|taken| rig.now - start >= taken * MS) {
+                freed = !rig.endpoints.take_occupied().is_empty();
+            }
+            while let Some(message) = poll_message(&mut reader.1) {
+                let late = message[0] == 1 && rig.now - start > 150 * MS;
+                assert!(!late, "taken {taken:?}: it waited for the port");
+                seen.push(message[0]);
+            }
+        }
+        assert_eq!(freed, taken.is_some(), "the reset found its port taken");
+        assert_eq!(rig.endpoints.is_active(a2), freed, "taken {taken:?}");
+        assert_eq!(seen, [0, 1], "taken {taken:?}");
+        assert!(rig.agents.receiver.role.loss_counters(slot).is_some());
+        assert_eq!(rig.events.len(), 1, "taken {taken:?}: {:?}", rig.events);
+        let repairs = rig.agents.sender.role.counters().repairs;
+        let waits = taken.is_none_or(|taken| taken > 100);
+        assert!(repairs > 0 || !waits, "taken {taken:?}");
+    }
+}
+
 /// rp-w6, RP-11, end to end: a datagram lost on both paths is NAKed on
 /// both paths; the sender absorbs the second copy, repairs once,
 /// on both paths, and the subscriber reads every message once, in order.

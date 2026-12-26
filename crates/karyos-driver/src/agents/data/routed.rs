@@ -222,10 +222,61 @@ fn leave<R: Routes>(
         }
     }
     // A path whose TX half is not lent this cycle (its endpoint resetting)
-    // cannot cancel: its copies stay recorded, counted `uncancelled`, until
-    // its reopen drops them through the guard gate (`reopen_route`) and
-    // settles the ring; a close acknowledgement waits for that reopen.
+    // cannot cancel: its copies are counted `uncancelled`, and
+    // [`settle_away`] drops them through the guard gate.
     sender.cancel_route(lent, index, gate).is_err()
+}
+
+/// Settles what the routes in `away` hold: their TX half is not at the epoch
+/// they opened in, so they send none of it any more. It comes back only in a
+/// new epoch, without the old copies, or never. Their endpoints may have failed
+/// for good, and nobody tells the sender, so nothing may wait for their reopen:
+/// not a receiver that lacks the copies, not a guard's close and not the
+/// outcome of a message (karyos#1663). A lane whose guard aborted it only drops
+/// them. Another one does so once a path `can_send` a repair of them: they are
+/// abandoned then, as those of a path that left. Without such a path they wait
+/// for the first one. Returns whether it settled any copy.
+fn settle_away(
+    sender: &mut RoutedLaneSender,
+    routes: &mut [RouteSlot],
+    (away, can_send): ([bool; MAX_ROUTES], bool),
+    lanes: usize,
+    gate: &mut RoutedGate<'_>,
+) -> bool {
+    let mut settled = false;
+    for (index, slot) in routes.iter_mut().enumerate() {
+        if away.get(index) != Some(&true) {
+            continue;
+        }
+        for lane in 0..lanes {
+            let aborting = gate.aborting(lane);
+            if !can_send && !aborting {
+                continue;
+            }
+            // Those of a path that left were counted as it did.
+            if !aborting && !slot.left {
+                let alone = u64::try_from(sender.exclusive(lane, index)).ok();
+                match alone.and_then(|alone| slot.counters.copies_abandoned.checked_add(alone)) {
+                    Some(total) => slot.counters.copies_abandoned = total,
+                    None => slot.counters.overflowed = true,
+                }
+            }
+            if let Some(guard) = gate.guard.as_deref_mut() {
+                guard.route_away(lane, index);
+            }
+            if sender.forget(lane, index, gate) > 0 {
+                slot.forgotten = true;
+                settled = true;
+            }
+            if let Some(track) = gate.tracks.get_mut(lane) {
+                if let Some(copies) = track.staged.get_mut(index) {
+                    copies.clear();
+                }
+                track.abandon(index);
+            }
+        }
+    }
+    settled
 }
 
 /// Adds one to a path count, or records the overflow.
@@ -251,6 +302,9 @@ pub(super) struct RouteSlot {
     /// failure of its half, an item of unknown exposure, or a fault its
     /// queue refused to retry. Its new epoch clears it.
     needs_reset: bool,
+    /// Its copies were forgotten while its half was away ([`settle_away`]):
+    /// its queues may still hold them, so only a new epoch opens it again.
+    forgotten: bool,
     /// The sender cycle of the last reset request posted for it.
     reset_requested: Option<u64>,
     /// When it last submitted DATA or a PATH_HB was posted on it.
@@ -363,9 +417,12 @@ fn held(routed: &Routed, lane: usize, route: usize) -> usize {
 /// position: sending or not, live, or returning (it stages before its
 /// first submit, RP-9). A route whose TX half is not held at the epoch it
 /// opened in does not: its copies go only with that half, which a reset
-/// replaces with a new epoch's (dropping them), or never gives back. A heartbeat so never
-/// announces a position a held copy would still bring, and still reveals
-/// what lies below it. The bound reads each copy's own position, never a
+/// replaces with a new epoch's (dropping them), or never gives back. They are
+/// abandoned once another route can send ([`settle_away`], karyos#1663), and
+/// until then the sent frontier bounds the heartbeat too
+/// ([`Outbound::serve_routed_heartbeats`]). A
+/// heartbeat so never announces a position a held copy would still bring,
+/// and still reveals what lies below it. The bound reads each copy's own position, never a
 /// route's frontier, so nothing stale reaches it. While a route holds a
 /// copy for long (its socket full, its endpoint in a reset), a tail lost
 /// above that copy is revealed only once the copy goes: the copy may
@@ -486,6 +543,7 @@ impl Routed {
                     opened: None,
                     route: None,
                     needs_reset: false,
+                    forgotten: false,
                     reset_requested: None,
                     last_sent: None,
                     open_tried: None,
@@ -1182,8 +1240,8 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
     }
 
     /// The seal of `lane` once its first sends reached it on the `sending`
-    /// routes: the seal is positioned, every frame below it was submitted,
-    /// and none of those routes holds a copy of the lane.
+    /// routes: the seal is positioned, every frame below it was submitted or
+    /// left for a repair to send, and none of those routes holds a copy of the lane.
     fn routed_drained_seal(&self, lane: usize, sending: &[bool; MAX_ROUTES]) -> Option<u64> {
         let routed = self.routed.as_deref()?;
         let reader = self.readers.get(lane)?;
@@ -1199,6 +1257,28 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                     && track.staged.get(route).is_none_or(VecDeque::is_empty)
             });
         (idle && high >= seal && reader.position() >= seal).then_some(seal)
+    }
+
+    /// The routes that were opened and whose TX half is not here at that
+    /// epoch, and whether another route can send now.
+    fn away_routes<B: Backend>(
+        &self,
+        halves: &[(EndpointId, Half<B>)],
+    ) -> ([bool; MAX_ROUTES], bool) {
+        let mut away = [false; MAX_ROUTES];
+        let mut can_send = false;
+        let Some(routed) = self.routed.as_deref() else {
+            return (away, can_send);
+        };
+        for (index, (away, slot)) in away.iter_mut().zip(&routed.routes).enumerate() {
+            let epoch = halves.iter().find_map(|(held, half)| match half {
+                Half::Tx(tx) if *held == slot.endpoint => Some(tx.capabilities().epoch),
+                _ => None,
+            });
+            *away = slot.opened.is_some() && slot.opened != epoch;
+            can_send |= epoch.is_some_and(|epoch| routed.repair_live(index, epoch));
+        }
+        (away, can_send)
     }
 
     /// The routes that can send now, by route: those whose endpoint's TX
@@ -1229,7 +1309,8 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
     /// karyos#834): a lane sends a header-only DATA frame on each route
     /// that can send and was idle for `interval` ([`idle_routes`]), at its
     /// next position, or at the first copy of it any route still holds
-    /// when that is lower, as a single-path lane does on its one. PATH_HB
+    /// or at the sent frontier when one of those is lower, as a single-path
+    /// lane does on its one. PATH_HB
     /// still keeps each path's binding live (RP-3); this frame is what tells an image where the lane stands, so
     /// a tail lost on every path shows. None while the publication is
     /// removed (its EOS replaces them). Returns the frames submitted.
@@ -1272,7 +1353,13 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             else {
                 break;
             };
-            let position = bound.map_or(position, |bound| position.min(bound));
+            // Nor past the sent frontier: above it a NAK is refused as
+            // invalid, and a reliable image closes after some of those
+            // (karyos#1663).
+            let high = self.tracks.get(lane).map_or(position, |track| track.high);
+            let position = bound
+                .map_or(position, |bound| position.min(bound))
+                .min(high);
             if !due.contains(&true)
                 || self
                     .guard
@@ -1418,6 +1505,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             };
             let epoch = tx.capabilities().epoch;
             if slot.opened == Some(epoch) {
+                slot.needs_reset |= slot.forgotten;
                 open = true;
                 continue;
             }
@@ -1549,6 +1637,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             slot.opened = Some(epoch);
             slot.route = Some(route);
             slot.needs_reset = false;
+            slot.forgotten = false;
             slot.reset_requested = None;
             open = true;
         }
@@ -1833,10 +1922,30 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
     ) -> Result<u32, AgentError> {
         let overflow = AgentError::CountOverflow(AgentKind::Sender);
         if !self.open_routes(halves, now) {
-            // No route this cycle, but a guard close still applies.
+            // No route this cycle, but a guard close still applies, and
+            // waits for no route.
             self.guard_tick(now);
+            let (away, _) = self.away_routes(halves);
+            if let Some(routed) = self.routed.as_deref_mut() {
+                let mut gate = RoutedGate {
+                    tracks: &mut routed.tracks,
+                    held: false,
+                    guard: self.guard.as_deref_mut(),
+                };
+                let lanes = self.readers.len();
+                if settle_away(
+                    &mut routed.sender,
+                    &mut routed.routes,
+                    (away, false),
+                    lanes,
+                    &mut gate,
+                ) {
+                    self.guard_tick(now);
+                }
+            }
             return Ok(0);
         }
+        let (away, can_send) = self.away_routes(halves);
         let (limits, held) = self.limits(now);
         let mut work = 0u32;
         for lane in 0..self.readers.len() {
@@ -1873,6 +1982,13 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 &mut gate,
             );
         }
+        let _ = settle_away(
+            &mut routed.sender,
+            &mut routed.routes,
+            (away, can_send),
+            self.readers.len(),
+            &mut gate,
+        );
         let report = routed.sender.serve(&mut lent, &mut gate, budget);
         let caught = routed.sender.catch_up(&mut lent, &mut gate, budget);
         // RP-8, after this cycle's flushes: a lagging path leaves the live
@@ -1996,43 +2112,21 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         if let Some(guard) = gate.guard.as_deref_mut() {
             guard.between_gates();
         }
-        let mut cancelled = false;
+        // A route that is away cannot cancel: its copies are forgotten, so the
+        // close does not wait for its reopen (ACS 17049) and `cancel` counts
+        // none `uncancelled`.
+        let mut cancelled = settle_away(
+            &mut routed.sender,
+            &mut routed.routes,
+            (away, false),
+            self.readers.len(),
+            &mut gate,
+        );
         for lane in 0..self.readers.len() {
             let pending = (0..MAX_ROUTES)
                 .filter_map(|route| routed.sender.pending(lane, route))
                 .any(|held| held > 0);
             if !gate.aborting(lane) || !pending {
-                continue;
-            }
-            // A detached route cannot cancel, and may never come back: its
-            // copies are forgotten first, so the close does not wait for its
-            // reopen (ACS 17049) and `cancel` counts none `uncancelled`. Its
-            // queue still holds them, so it comes back only through a reset,
-            // whose reopen replaces the queue.
-            for (index, slot) in routed.routes.iter_mut().enumerate() {
-                let held = routed
-                    .sender
-                    .pending(lane, index)
-                    .is_some_and(|held| held > 0);
-                if !held || lent.route(index).is_some() {
-                    continue;
-                }
-                if routed.sender.forget(lane, index, &mut gate) > 0 {
-                    slot.needs_reset = true;
-                    cancelled = true;
-                }
-                if let Some(copies) = gate
-                    .tracks
-                    .get_mut(lane)
-                    .and_then(|track| track.staged.get_mut(index))
-                {
-                    copies.clear();
-                }
-            }
-            let pending = (0..MAX_ROUTES)
-                .filter_map(|route| routed.sender.pending(lane, route))
-                .any(|held| held > 0);
-            if !pending {
                 continue;
             }
             match routed.sender.cancel(&mut lent, lane, &mut gate) {
