@@ -95,6 +95,11 @@ fn build_tool(bin: &str, features: &[&str]) -> PathBuf {
         let built = target.join(profile.file_name().unwrap()).join(bin);
         let private = private_tool_dir().join(bin);
         std::fs::create_dir_all(private_tool_dir()).unwrap();
+        // Hold SPAWN_LOCK so no concurrent spawn inherits the source or
+        // destination file descriptor opened by the copy (karyos#1595).
+        let _guard = SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::fs::copy(&built, &private).unwrap();
         private
     });
@@ -4615,9 +4620,7 @@ mod archive_host {
                 std::fs::create_dir_all(&archive).unwrap();
                 std::fs::create_dir_all(&dir).unwrap();
                 // A private directory, as karyosd's admission requires.
-                std::process::Command::new("chmod")
-                    .args(["700", dir.to_str().unwrap()])
-                    .status()
+                std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
                     .unwrap();
                 let log = root.join("karyosd.log");
                 let out = std::fs::File::create(&log).unwrap();
@@ -4885,10 +4888,8 @@ mod archive_host {
                     return;
                 }
                 let pid = child.id().to_string();
-                let _ = super::super::spawn_child(
-                    Command::new("kill").args(["-TERM", &pid]),
-                )
-                .and_then(|mut c| c.wait());
+                let _ = super::super::spawn_child(Command::new("kill").args(["-TERM", &pid]))
+                    .and_then(|mut c| c.wait());
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(10) {
                     if matches!(child.try_wait(), Ok(Some(_))) {
