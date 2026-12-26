@@ -1205,16 +1205,14 @@ fn a_silent_receiver_is_removed_and_registers_again() {
     drop(b);
 }
 
-/// A registered receiver whose publisher moves to a new ephemeral port
-/// waits for its image to lose liveness, then re-registers at the control
-/// address, which did not move (karyos#1598).
+/// A registered receiver whose publisher stops sending waits for its image to
+/// lose liveness, then re-registers at the control address (karyos#1598).
 ///
-/// A registrant is not in the publisher's listed destinations, so the
-/// publisher does not announce to it after the move: the receiver detects
-/// the silence on its own and re-registers once `image_liveness_timeout`
-/// elapses (10 s by default; shortened here so the test runs in < 2 s).
+/// The receiver detects the silence on its own and re-registers once
+/// `image_liveness_timeout` elapses (10 s by default; shortened here so the
+/// test runs in < 2 s), then receives data again.
 #[test]
-fn a_registered_receiver_re_registers_after_a_port_move() {
+fn a_registered_receiver_re_registers_after_publisher_silence() {
     let quick = AgentConfig {
         image_liveness_timeout: 500_000_000,
         sender_heartbeat_interval: 100_000_000,
