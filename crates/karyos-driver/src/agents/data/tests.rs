@@ -2471,3 +2471,55 @@ fn retained_encrypted_data_never_leaves_after_a_withdrawal() {
     assert_eq!(path.sender.pending(0), Some(0));
     assert!(path.counters().seal_obsolete > 0);
 }
+
+/// karyos#1634: a head dropped at its flush moves the lane's frontier, so that
+/// repairs reach it and a removal can drain, and its timed message holds its
+/// entry until it is acknowledged. It is not a datagram sent; one taken back
+/// does none of this.
+#[test]
+fn a_dropped_head_is_lost_on_the_way_and_not_sent() {
+    use karyos_io::backend::{BackendEpoch, SubmissionId, TxTicket};
+    use karyos_io::lanes::{LaneGate, Left, Staged};
+
+    let alias = Alias {
+        session_id: 5,
+        stream_id: 6,
+    };
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let destination = SocketAddr::from(([127, 0, 0, 1], 41_000));
+    let ticket = TxTicket::new(SubmissionId::new(
+        InstanceId::FIRST,
+        BackendEpoch::FIRST,
+        1,
+        std::num::NonZeroU64::MIN,
+    ));
+    let staged = Staged {
+        ticket,
+        charge: 64,
+        len: 64,
+    };
+    for (how, high, ended) in [(Left::Dropped, 64, 1), (Left::Returned, 0, 0)] {
+        let (mut path, _log) = outbound(EndpointId(1), alias, destination, term, 1, false);
+        let track = &mut path.tracks[0];
+        track
+            .staged
+            .push_back((ticket, 64, super::SealStamp::default()));
+        track.ends.push_back(true);
+        let mut gate = super::DataGate {
+            lanes: &mut path.tracks,
+            held: false,
+            guard: None,
+            seal: None,
+            flushing: None,
+        };
+        gate.left(0, staged, how);
+        let track = &path.tracks[0];
+        assert_eq!((track.high, track.submitted), (high, None), "{how:?}");
+        assert!(track.unsent && !track.mismatched);
+        assert_eq!(track.left_ends.len(), ended, "{how:?}");
+    }
+}

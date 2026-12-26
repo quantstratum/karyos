@@ -26,9 +26,9 @@ const BOUND: u16 = 4;
 struct Gate {
     closed: [bool; 4],
     deny_exposure: bool,
-    /// Heads reported gone, by kind (submitted, returned, unknown), without
+    /// Heads reported gone, by kind (submitted, returned, unknown, dropped), without
     /// allocating, and the last one.
-    left: [u32; 3],
+    left: [u32; 4],
     last_left: Option<(usize, TxTicket, Left)>,
     /// Lanes announced as flushed, by lane, without allocating.
     flushing: [u32; 4],
@@ -60,6 +60,7 @@ impl LaneGate for Gate {
             Left::Submitted => 0,
             Left::Returned => 1,
             Left::Unknown => 2,
+            Left::Dropped => 3,
         };
         self.left[kind] += 1;
         self.last_left = Some((lane, staged.ticket, how));
@@ -286,7 +287,7 @@ fn an_unproven_exposure_suspends_its_lane_and_spends_budget() {
     f.accept(1);
     let mut gate = Gate::default();
     let report = f.serve(&mut gate, 1000);
-    assert_eq!(gate.left, [1, 0, 1], "lane 1 submitted, lane 0 unknown");
+    assert_eq!(gate.left, [1, 0, 1, 0], "lane 1 submitted, lane 0 unknown");
     assert_eq!(report.drr.lanes[0].uncertain_bytes, 64);
     assert_eq!(served(&report), [0, 64]);
     assert_eq!(f.sender.suspended(0), Some(true));
@@ -519,7 +520,7 @@ fn cancel_returns_a_lanes_staged_items_through_the_gate() {
     assert_eq!(f.sender.pending(0), Some(2));
     f.sender.cancel(&mut f.tx, 0, &mut gate).unwrap();
     assert_eq!(f.sender.pending(0), Some(0));
-    assert_eq!(gate.left, [0, 2, 0]);
+    assert_eq!(gate.left, [0, 2, 0, 0]);
     assert_eq!(gate.last_left, Some((0, second, Left::Returned)));
     assert_ne!(first, second);
     assert_eq!(f.sender.pending(1), Some(1), "another lane is untouched");
@@ -748,7 +749,7 @@ fn a_returned_head_is_dropped_and_the_next_one_served() {
     // The gate hears of each flush before it and of each head that left,
     // as it left.
     assert_eq!(gate.flushing, [2, 1, 0, 0]);
-    assert_eq!(gate.left, [1, 1, 0]);
+    assert_eq!(gate.left, [1, 1, 0, 0]);
     assert_eq!(gate.last_left, Some((0, fake::ticket(2), Left::Submitted)));
 }
 
@@ -764,6 +765,7 @@ fn a_head_returned_for_its_neighbour_is_dropped_and_the_next_one_served() {
     for reason in [
         crate::backend::ReturnReason::NeighbourUnresolved,
         crate::backend::ReturnReason::NeighbourTableFull,
+        crate::backend::ReturnReason::LinkDown,
     ] {
         let (mut sender, mut backend) = faked(vec![
             (
@@ -777,7 +779,7 @@ fn a_head_returned_for_its_neighbour_is_dropped_and_the_next_one_served() {
         assert_eq!(report.drr.lanes[0].served_bytes, 64, "{reason:?}");
         assert_eq!(report.drr.lanes[0].failed, 1, "{reason:?}");
         assert_eq!(sender.pending(0), Some(0), "{reason:?}");
-        assert_eq!(gate.left, [1, 1, 0], "{reason:?}");
+        assert_eq!(gate.left, [1, 0, 0, 1], "{reason:?}");
     }
     // The report entry a backend writes carries the frame back whole.
     let mut report = TxReport::new();

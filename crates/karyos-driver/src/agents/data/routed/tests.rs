@@ -2205,3 +2205,45 @@ fn a_late_first_exposure_as_a_repair_is_a_breach() {
     assert_eq!(served, 1);
     assert!(outbound.guard_gate().unwrap().breached());
 }
+
+/// karyos#1634: a copy dropped at its flush moves the lane's frontier and its
+/// path's, and is no datagram sent; the lane's frontier shows it after the
+/// cycle.
+#[test]
+fn a_dropped_copy_moves_the_frontier_and_is_not_sent() {
+    use karyos_io::backend::{BackendEpoch, SubmissionId, TxTicket};
+    use karyos_io::lanes::{LaneGate, Left, Staged};
+
+    let ((founding, first, _), (other, second, _)) = (path(1, 0), path(2, 0));
+    let mut halves = [founding, other];
+    let routes = [
+        (EndpointId(1), "127.0.0.1:41001".parse().unwrap()),
+        (EndpointId(2), "127.0.0.1:41002".parse().unwrap()),
+    ];
+    let (mut outbound, _log) = outbound_routed(&routes, ALIAS, TERM, 1, false);
+    let ticket = TxTicket::new(SubmissionId::new(
+        InstanceId::FIRST,
+        BackendEpoch::FIRST,
+        1,
+        std::num::NonZeroU64::MIN,
+    ));
+    let staged = Staged {
+        ticket,
+        charge: 64,
+        len: 64,
+    };
+    let routed = outbound.routed.as_deref_mut().unwrap();
+    routed.tracks[0].staged[1].push_back((ticket, 0, 64));
+    let mut gate = super::RoutedGate {
+        tracks: &mut routed.tracks,
+        held: false,
+        guard: None,
+    };
+    gate.left(0, staged, Left::Dropped);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
+    assert_eq!(outbound.sent_high(0), Some(64));
+    assert_eq!(outbound.route_frontier(0, 0), Some(0));
+    assert_eq!(outbound.route_frontier(0, 1), Some(64));
+    assert_eq!(outbound.counters().submitted, 0);
+    drop((first, second));
+}

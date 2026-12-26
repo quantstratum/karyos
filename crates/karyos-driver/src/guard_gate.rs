@@ -1816,8 +1816,9 @@ impl LaneGate for GuardGate {
                     Fate::MaybeSent,
                 )
             }
-            // It left without exposure: not a send.
-            Left::Returned => settle(
+            // It left without exposure: not a send. A repair may expose it
+            // first, through this gate ([`GuardGate::check_repair`]).
+            Left::Returned | Left::Dropped => settle(
                 &mut self.limiter,
                 charges,
                 entry.head.end,

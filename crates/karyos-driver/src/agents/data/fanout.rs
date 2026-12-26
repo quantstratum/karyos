@@ -201,8 +201,11 @@ struct TargetLane {
     /// publication, the provenance of its seal (H8 R5-03), per staged
     /// datagram.
     staged: VecDeque<(TxTicket, u64, super::SealStamp)>,
-    /// The highest position a submitted head reached.
+    /// The highest position a head reached that was submitted, or dropped at
+    /// its flush ([`Left::Dropped`]).
     high: u64,
+    /// The highest position a submitted head reached.
+    sent: u64,
     /// A head was returned unsent or of unknown exposure.
     unsent: bool,
     /// Where the first head returned unsent began (its `high` then), and
@@ -228,13 +231,19 @@ struct TargetLane {
 
 impl TargetLane {
     /// A staged head ending at `next` left `how`: a submitted one raises
-    /// `high`; one returned unsent begins the lane's `hole` at `high`, or
-    /// extends it (MD-20, karyos#802).
+    /// `high`, and so does a dropped one, which this destination's repairs
+    /// send (karyos#1634); one returned unsent begins the lane's `hole` at
+    /// `high`, or extends it (MD-20, karyos#802).
     fn left(&mut self, next: u64, how: Left) {
         match how {
             Left::Submitted => {
                 self.high = self.high.max(next);
+                self.sent = self.sent.max(next);
                 self.submitted = true;
+            }
+            Left::Dropped => {
+                self.high = self.high.max(next);
+                self.unsent = true;
             }
             Left::Returned | Left::Unknown => {
                 self.unsent = true;
@@ -382,6 +391,7 @@ impl Target {
                 .map(|join| TargetLane {
                     staged: VecDeque::with_capacity(bound),
                     high: *join,
+                    sent: *join,
                     unsent: false,
                     hole: None,
                     catch_up: None,
@@ -1765,10 +1775,17 @@ impl<T: StreamTerms> Outbound<T> {
             if let (Some(sent), Some(track)) = (sent, self.tracks.get_mut(lane))
                 && sent > track.high
             {
+                // Nothing was sent when each target dropped it.
+                let submitted = self.fanout.as_deref().is_some_and(|fanout| {
+                    let lanes = fanout.targets.iter().filter_map(|one| one.lanes.get(lane));
+                    lanes.map(|one| one.sent).any(|sent| sent > track.high)
+                });
                 track.high = sent;
-                self.counters.bump(|c| &mut c.submitted, 1);
-                if let Some(idle) = self.idle_since.get_mut(lane) {
-                    *idle = Some(now);
+                if submitted {
+                    self.counters.bump(|c| &mut c.submitted, 1);
+                    if let Some(idle) = self.idle_since.get_mut(lane) {
+                        *idle = Some(now);
+                    }
                 }
             }
         }
@@ -2931,6 +2948,7 @@ mod tests {
         TargetLane {
             staged: VecDeque::new(),
             high,
+            sent: high,
             unsent: false,
             hole: None,
             catch_up: None,
@@ -2976,6 +2994,19 @@ mod tests {
         holed.catch_up_after_reset(7_000);
         assert_eq!(holed.catch_up, Some((2_000, 7_000)));
         assert_eq!(holed.catch_up_to, 7_000);
+    }
+
+    /// karyos#1634: a dropped head moves the destination's own frontier, below
+    /// which its repairs are served, leaves no hole, and is not one it sent.
+    #[test]
+    fn a_dropped_head_moves_the_frontier_and_is_not_sent() {
+        let mut lane = lane_at(2_000);
+        lane.left(3_000, Left::Dropped);
+        assert_eq!((lane.high, lane.sent, lane.hole), (3_000, 2_000, None));
+        assert!(lane.unsent && !lane.submitted);
+        lane.left(4_000, Left::Submitted);
+        lane.left(5_000, Left::Dropped);
+        assert_eq!((lane.high, lane.sent, lane.hole), (5_000, 4_000, None));
     }
 
     /// karyos#1631: what a destination consumed leaves its hole, so a later
@@ -3352,6 +3383,25 @@ mod tests {
             .set_destinations(max, &[first], &[], Some(true))
             .unwrap();
         outbound
+    }
+
+    /// karyos#1634: what every destination dropped moves the publication's
+    /// frontier and is no datagram sent; what one of them sent is.
+    #[test]
+    fn a_datagram_that_every_destination_dropped_is_not_counted_as_sent() {
+        let mut outbound = fanned("127.0.0.1:7001".parse().unwrap());
+        let mut tx = roomy_tx();
+        for (next, how, sent) in [(64, Left::Dropped, 0), (128, Left::Submitted, 1)] {
+            let fanout = outbound.fanout.as_deref_mut().unwrap();
+            fanout.targets[0].lanes[0].left(next, how);
+            let budget = Budget {
+                work: 8,
+                bytes: 65_536,
+            };
+            let _ = outbound.serve_fanout(&mut tx, budget, None, 0).unwrap();
+            assert_eq!(outbound.tracks[0].high, next);
+            assert_eq!(outbound.counters().submitted, sent);
+        }
     }
 
     /// A protected target's gate lets a staged head reach the backend only
