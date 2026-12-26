@@ -25,7 +25,6 @@ use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
 use karyos_sys::term::TermId;
 use karyos_sys::term_bytes::HeapTerms;
 
-use crate::agents::test_backend::Os;
 use crate::agents::{AgentConfig, ThreadingMode};
 use crate::embedded::{
     AggregateConfig, AggregateHandle, DriverConfig, EmbeddedDriver, StreamConfig, StreamTerms,
@@ -1705,7 +1704,9 @@ fn two_lanes_deliver_in_order_on_either_kind() {
 }
 
 /// The shared agents of `driver`.
-fn shared(driver: &mut EmbeddedDriver) -> &mut crate::agents::NetworkAgents<Os> {
+fn shared<B: Backend>(
+    driver: &mut EmbeddedDriver<HeapTerms, B>,
+) -> &mut crate::agents::NetworkAgents<B> {
     match &mut driver.net.as_mut().unwrap().agents {
         super::Agents::Shared(agents) => agents,
         _ => panic!("not shared"),

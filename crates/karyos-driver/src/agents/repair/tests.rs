@@ -9,6 +9,7 @@
 )]
 
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 
 use karyos_io::backend::{InstanceId, TxReport};
@@ -27,6 +28,8 @@ use super::super::data::testing::{TestLog, outbound};
 use super::{NakOutcome, RepairConfig};
 use crate::repair::admission::Requester;
 use crate::repair::scheduler::RepairBudget;
+
+mod lost_queue;
 
 /// The aligned length of one 1000-byte message's frame.
 const FRAME: u64 = 1056;
@@ -413,6 +416,7 @@ fn an_unsent_repair_is_cancelled_and_retried() {
     // The blocked attempt and the retry offered the same frame.
     assert_eq!(all.last(), first.first());
     assert_eq!(rig.path.repair().unwrap().counts().submitted, 1);
+    assert!(!rig.path.needs_reset(), "the socket was full");
     rig.finish();
 }
 
@@ -655,6 +659,7 @@ fn a_close_at_the_system_call_stops_a_pending_repair_and_a_refused_admission() {
         2 * FRAME,
         "the last position submitted under the old epoch"
     );
+    assert!(!rig.path.needs_reset(), "a closed gate");
     rig.finish();
 }
 
@@ -730,6 +735,7 @@ fn a_close_between_cycles_holds_the_next_repairs() {
     assert_eq!(rig.repair(&mut RepairBudget::default(), 2), 0);
     assert_eq!(rig.datagrams().len(), sent, "no repair after the close");
     assert_eq!(cell.try_read().unwrap().epoch, 3);
+    assert!(!rig.path.needs_reset(), "a closed gate");
     rig.finish();
 }
 

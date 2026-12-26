@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A repair queue that only a reset of its endpoint brings back (karyos#1667):
+//! the publication asks for that reset, on that endpoint alone, and repairs go
+//! on after it.
+
+use karyos_io::backend::driver::TxHalf;
+use karyos_io::backend::{Authority, TxQueueConfig};
+use karyos_protocol::network::{LaneStatus, Lanes, StatusMessage};
+
+use super::*;
+use crate::agents::Half;
+use crate::agents::data::testing::outbound_routed;
+use crate::agents::tests::any_backend::{Local, RepairFault};
+use crate::membership::{Membership, MembershipConfig, Roles, SmKey};
+
+const TERM: TermParams = TermParams {
+    term_length: 65_536,
+    initial_term_id: 9,
+    mtu: 1408,
+};
+
+/// The faults that only a reset clears.
+const FAULTS: [RepairFault; 3] = [
+    RepairFault::Unknown,
+    RepairFault::Later,
+    RepairFault::LaterHeld,
+];
+
+/// Long enough for a done job's linger, and for a path to come back.
+const LATER: u64 = 100_000_000;
+
+/// The shape of the publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    OnePath,
+    TwoPaths,
+    /// Two destinations of one endpoint.
+    Destinations,
+}
+
+const SHAPES: [Shape; 3] = [Shape::OnePath, Shape::TwoPaths, Shape::Destinations];
+
+/// One endpoint of the publication.
+struct Path {
+    backend: Local,
+    rx: Option<SocketsRx<ScriptedSocket>>,
+    /// What its socket sent, in datagrams.
+    sent: Arc<Mutex<usize>>,
+}
+
+/// A reliable publication of one lane that sent one message.
+struct LostRig {
+    outbound: Box<Outbound>,
+    log: TestLog,
+    halves: Vec<(EndpointId, Half<Local>)>,
+    paths: Vec<Path>,
+    now: u64,
+}
+
+fn destination(index: u8) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, index + 1], 41_000))
+}
+
+/// Room for two destinations, each with a lane queue and a repair queue.
+fn config() -> SocketsConfig {
+    let mut config = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    config.max_queues = NonZeroU16::new(4).unwrap();
+    config
+}
+
+/// A live member at each destination.
+fn members() -> Box<Membership> {
+    let config = MembershipConfig::new(1, 1408, 32_768);
+    let mut members = Membership::new(config, identity(), alias(), &Roles::default(), 0).unwrap();
+    for index in 0..2 {
+        let receiver = Receiver {
+            receiver_boot_id: [7, 8],
+            receiver_id: u64::from(index) + 1,
+        };
+        let key = SmKey {
+            endpoint: EndpointId(1),
+            alias: alias(),
+            source: destination(index),
+            identity: identity(),
+            receiver,
+        };
+        let status = StatusMessage {
+            alias: alias(),
+            identity: identity(),
+            receiver,
+            group_tag: 0,
+            lanes: Lanes::new(&[LaneStatus {
+                consumption: 0,
+                window: 32_768,
+            }])
+            .unwrap(),
+        };
+        let _ = members.status(&key, &status, 0);
+    }
+    Box::new(members)
+}
+
+impl LostRig {
+    fn new(shape: Shape) -> Self {
+        let count: u8 = if shape == Shape::TwoPaths { 2 } else { 1 };
+        let (mut outbound, log) = if shape == Shape::TwoPaths {
+            let routes = [
+                (EndpointId(1), destination(0)),
+                (EndpointId(2), destination(1)),
+            ];
+            outbound_routed(&routes, alias(), TERM, 1, true)
+        } else {
+            outbound(EndpointId(1), alias(), destination(0), TERM, 1, true)
+        };
+        if shape == Shape::Destinations {
+            let destinations = [destination(0), destination(1)];
+            outbound
+                .set_destinations(2, &destinations, &[], Some(true))
+                .unwrap();
+            outbound.attach_membership(members());
+        }
+        outbound
+            .enable_repair(&RepairConfig::default(), TERM.term_length, identity())
+            .unwrap();
+        let (mut halves, mut paths) = (Vec::new(), Vec::new());
+        let mut instance = InstanceId::FIRST;
+        for index in 0..count {
+            let socket = ScriptedSocket::new();
+            let observer = socket.observer();
+            let sent = Arc::new(Mutex::new(0));
+            let record = Arc::clone(&sent);
+            observer.set_send_hook(Box::new(move |_, datagrams| {
+                *record.lock().unwrap() += datagrams.len();
+            }));
+            for _ in 0..64 {
+                observer.push_send(SendResult::Sent {
+                    sent: 1,
+                    error: None,
+                });
+            }
+            let endpoint = SocketsEndpoint::open(&config(), instance, socket).unwrap();
+            let (tx, rx) = endpoint.split().unwrap();
+            let backend = Local::new();
+            halves.push((EndpointId(u32::from(index) + 1), backend.tx_half(tx)));
+            paths.push(Path {
+                backend,
+                rx: Some(rx),
+                sent,
+            });
+            instance = instance.next().unwrap();
+        }
+        let mut rig = Self {
+            outbound,
+            log,
+            halves,
+            paths,
+            now: 1,
+        };
+        let _ = rig.log.publications[0]
+            .append(&[1; 1000], AppendOptions::default())
+            .unwrap();
+        rig.serve();
+        rig
+    }
+
+    /// The first sends of a cycle, which also open what is not open.
+    fn serve(&mut self) {
+        for _ in 0..2 {
+            let _ = if self.outbound.is_routed() {
+                self.outbound
+                    .serve_routes(&mut self.halves, BUDGET, None, self.now)
+                    .unwrap()
+            } else {
+                let Half::Tx(tx) = &mut self.halves[0].1 else {
+                    panic!("a TX half");
+                };
+                self.outbound.serve(tx, BUDGET, None, self.now).unwrap()
+            };
+        }
+    }
+
+    /// A NAK for the message from the receiver at `destination(from)`, once
+    /// an earlier job of it has ended, and a round of repairs. Returns the
+    /// datagrams that each endpoint sent for it.
+    fn repair(&mut self, from: u8) -> Vec<usize> {
+        self.now += LATER;
+        let before: Vec<usize> = self.sent();
+        let nak = Nak {
+            alias: alias(),
+            identity: identity(),
+            receiver: Receiver {
+                receiver_boot_id: [7, 8],
+                receiver_id: u64::from(from) + 1,
+            },
+            range: NakRange {
+                lane: Lane::ZERO,
+                length: 1056,
+                start: 0,
+            },
+        };
+        let queued = self
+            .outbound
+            .nak_at(destination(from), &nak, MEMBER, (0, true), self.now);
+        assert_eq!(queued, NakOutcome::Queued);
+        self.round();
+        let after = self.sent().into_iter().zip(before);
+        after.map(|(after, before)| after - before).collect()
+    }
+
+    /// A round of repairs.
+    fn round(&mut self) {
+        let mut budget = RepairBudget::default();
+        let _ = if self.outbound.is_routed() {
+            self.outbound
+                .serve_repair_routes(&mut self.halves, &mut budget, self.now)
+        } else {
+            let Half::Tx(tx) = &mut self.halves[0].1 else {
+                panic!("a TX half");
+            };
+            self.outbound.serve_repair(tx, &mut budget, self.now)
+        };
+    }
+
+    fn sent(&self) -> Vec<usize> {
+        let sent = self.paths.iter().map(|path| *path.sent.lock().unwrap());
+        sent.collect()
+    }
+
+    /// What the next repair on the first endpoint meets.
+    fn fault(&self, fault: RepairFault) {
+        self.paths[0].backend.device.lock().unwrap().repair_fault = Some(fault);
+    }
+
+    /// The endpoints that it asks to reset in `cycle`.
+    fn asked(&mut self, cycle: u64) -> Vec<EndpointId> {
+        let mut asked = Vec::new();
+        let _ = self.outbound.post_reset_requests(cycle, |endpoint| {
+            asked.push(endpoint);
+            true
+        });
+        asked
+    }
+
+    /// Resets the first endpoint.
+    fn reset(&mut self) {
+        let (id, tx) = self.halves.remove(0);
+        let path = &mut self.paths[0];
+        let rx = path.rx.take().unwrap();
+        let (tx, rx) = path.backend.reset_halves(tx, rx, &config());
+        path.rx = Some(rx);
+        self.halves.insert(0, (id, tx));
+    }
+}
+
+/// Whatever the shape of the publication: once a repair queue needs a reset, at
+/// once for an item of unknown exposure and at the next repair for a fault that
+/// came after the flush, exactly its endpoint is asked to reset, counted once.
+/// The next NAK after the reset is served there.
+#[test]
+fn a_lost_repair_queue_asks_for_the_reset_of_its_endpoint() {
+    for shape in SHAPES {
+        for fault in FAULTS {
+            let mut rig = LostRig::new(shape);
+            let what = format!("{shape:?} {fault:?}");
+            assert_eq!(rig.repair(0)[0], 1, "{what}");
+            assert!(!rig.outbound.needs_reset(), "{what}");
+
+            rig.fault(fault);
+            let later = usize::from(fault != RepairFault::Unknown);
+            assert_eq!(rig.repair(0)[0], later, "{what}");
+            if later == 1 {
+                assert!(!rig.outbound.needs_reset(), "{what}: not known yet");
+                assert_eq!(rig.repair(0)[0], 0, "{what}");
+            }
+            assert!(rig.outbound.needs_reset(), "{what}");
+            assert_eq!(rig.asked(0), [EndpointId(1)], "{what}");
+            // The request keeps its spacing, and the queue counts once.
+            for _ in 0..3 {
+                rig.round();
+            }
+            assert_eq!(rig.asked(1), [], "{what}");
+            assert_eq!(rig.outbound.repair_queues_lost(), 1, "{what}");
+
+            rig.reset();
+            rig.now += LATER;
+            rig.serve();
+            assert!(!rig.outbound.needs_reset(), "{what}");
+            assert_eq!(rig.repair(0)[0], 1, "{what}: served again");
+            assert!(!rig.outbound.needs_reset(), "{what}");
+            assert_eq!(rig.outbound.repair_queues_lost(), 1, "{what}");
+        }
+    }
+}
+
+/// A repair queue whose only frame is still in flight is full, not lost: no
+/// reset is asked for.
+#[test]
+fn a_full_repair_queue_asks_for_no_reset() {
+    for shape in SHAPES {
+        let mut rig = LostRig::new(shape);
+        rig.fault(RepairFault::Busy);
+        assert_eq!(rig.repair(0)[0], 1, "{shape:?}");
+        assert_eq!(rig.repair(0)[0], 0, "{shape:?}: full");
+        assert!(!rig.outbound.needs_reset(), "{shape:?}");
+        assert_eq!(rig.outbound.repair_queues_lost(), 0, "{shape:?}");
+    }
+}
+
+/// A repair queue that the limit of its endpoint refuses asks for no reset, also
+/// when the one before it was lost: the reset it asked for is done.
+#[test]
+fn a_repair_queue_refused_for_a_limit_asks_for_no_reset() {
+    for shape in SHAPES {
+        let mut rig = LostRig::new(shape);
+        rig.fault(RepairFault::Unknown);
+        // The last to open, so the limit meets it.
+        let from = u8::from(shape == Shape::Destinations);
+        let _ = rig.repair(from);
+        assert_eq!(rig.asked(0), [EndpointId(1)], "{shape:?}");
+        rig.reset();
+        // Others hold all but one of the queues that it had.
+        let Half::Tx(tx) = &mut rig.halves[0].1 else {
+            panic!("a TX half");
+        };
+        let route = tx.add_route(destination(9)).unwrap();
+        let held = if shape == Shape::Destinations { 1 } else { 3 };
+        for _ in 0..held {
+            let _ = tx
+                .open_queue(TxQueueConfig {
+                    authority: Authority::FIRST,
+                    route,
+                    max_pending: NonZeroU16::new(2).unwrap(),
+                    etf: None,
+                })
+                .unwrap();
+        }
+        rig.now += LATER;
+        rig.serve();
+        assert!(rig.outbound.counters().queue_failures > 0, "{shape:?}");
+        for _ in 0..3 {
+            assert_eq!(rig.repair(from)[0], 0, "{shape:?}");
+        }
+        assert!(!rig.outbound.needs_reset(), "{shape:?}");
+        assert_eq!(rig.outbound.repair_queues_lost(), 1, "{shape:?}");
+    }
+}

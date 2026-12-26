@@ -5,7 +5,7 @@
 //! refuse to open and its resets and retirements can take several cycles.
 
 use std::net::SocketAddr;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU16, NonZeroU64};
 use std::rc::Rc;
 use std::thread::ThreadId;
 
@@ -14,13 +14,14 @@ use karyos_io::backend::driver::{
 };
 use karyos_io::backend::{
     BackendEpoch, Budget, CancelOutcome, ClaimError, CompletionHandler, CompletionOutcome,
-    FlushOutcome, FlushRequest, InstanceId, OpenError, QueueError, ReturnReason, RouteError,
-    RouteId, RxBackend, RxHandler, RxOutcome, SenderGate, SenderToken, Spent, SubmissionId,
-    TxBackend, TxEntry, TxEvent, TxItemOutcome, TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    FlushOutcome, FlushRequest, FlushStop, InstanceId, OpenError, QueueError, ReturnReason,
+    RouteError, RouteId, RxBackend, RxHandler, RxOutcome, SenderGate, SenderToken, Spent,
+    SubmissionId, TxBackend, TxEntry, TxEvent, TxItemOutcome, TxQueueConfig, TxQueueId, TxReport,
+    TxTicket,
 };
 use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::backend::{Sockets, SocketsHeld};
-use karyos_io::sockets::endpoint::{SocketsConfig, SocketsRx, SocketsTx};
+use karyos_io::sockets::endpoint::{SocketsConfig, SocketsEndpoint, SocketsRx, SocketsTx};
 use karyos_io::sockets::ops::{Errno, SocketOps};
 use karyos_io::sockets::scripted::default_probes;
 
@@ -77,9 +78,28 @@ const REFUSED: OpenError = OpenError::Os {
     errno: 5,
 };
 
+/// What happens to the next repair, on a queue of one frame. Every fault but
+/// `Busy` is one that only a reset clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepairFault {
+    /// It does not leave, and its exposure is unknown.
+    Unknown,
+    /// It leaves, and its queue faults after the flush, as a ring's can.
+    Later,
+    /// The same, and its frame is held until the reset: the queue looks full.
+    LaterHeld,
+    /// It leaves, and its frame stays in flight: the queue is only full.
+    Busy,
+}
+
 /// What a test tells the device behind a [`Local`].
 #[derive(Debug, Default)]
 pub(crate) struct Device {
+    /// What happens to the next repair.
+    pub(crate) repair_fault: Option<RepairFault>,
+    /// The repair queues, and those that a fault met.
+    pub(crate) repairs: Vec<(InstanceId, TxQueueId)>,
+    pub(crate) faulted: Vec<(InstanceId, TxQueueId, RepairFault)>,
     /// The call that answers [`Progress::NotYet`], or its error.
     pub(crate) busy: Option<(Call, Result<(), OpenError>)>,
     /// How often that call was made.
@@ -124,6 +144,13 @@ impl Device {
 
     pub(crate) fn joins(device: &Mutex<Self>) -> usize {
         device.lock().unwrap().joins
+    }
+
+    /// The fault that `queue` of `instance` met.
+    fn fault_of(&self, instance: InstanceId, queue: TxQueueId) -> Option<RepairFault> {
+        let mut faulted = self.faulted.iter();
+        let found = faulted.find(|(of, id, _)| (*of, *id) == (instance, queue));
+        found.map(|(_, _, fault)| *fault)
     }
 
     /// The answer to `call` of an endpoint, unless the sockets give it.
@@ -229,6 +256,27 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             device: Arc::clone(&self.device),
             calls: Rc::new(self.calls.clone()),
         })
+    }
+
+    /// Resets the endpoint of `tx` and `rx` and opens it again with `config`,
+    /// as the endpoint table does.
+    pub(crate) fn reset_halves(
+        &self,
+        tx: Half<Self>,
+        rx: SocketsRx<O>,
+        config: &SocketsConfig,
+    ) -> (Half<Self>, SocketsRx<O>) {
+        let Half::Tx(tx) = tx else {
+            panic!("a TX half");
+        };
+        let mut endpoint = SocketsEndpoint::join(*tx.half, rx).ok().unwrap();
+        let mut report = TxReport::new();
+        while endpoint.reset(&mut report).more {
+            while report.pop_front().is_some() {}
+        }
+        let _ = endpoint.reopen(config).unwrap();
+        let (tx, rx) = endpoint.split().unwrap();
+        (self.tx_half(tx), rx)
     }
 
     fn seats(&self, seats: Seats<Sockets<O>>) -> Seats<Self> {
@@ -422,6 +470,31 @@ impl<H: Side> Seat for LocalSeat<H> {
     }
 }
 
+impl<O: SocketOps + Send + 'static> LocalHalf<SocketsTx<O>> {
+    fn fault_of(&self, queue: TxQueueId) -> Option<RepairFault> {
+        let instance = self.half.capabilities().instance;
+        self.device.lock().unwrap().fault_of(instance, queue)
+    }
+
+    /// Only a reset clears what `queue` met.
+    fn needs_reset(&self, queue: TxQueueId) -> bool {
+        self.fault_of(queue)
+            .is_some_and(|fault| fault != RepairFault::Busy)
+    }
+
+    /// The fault that the next flush of `queue` meets, once.
+    fn next_fault(&self, queue: TxQueueId) -> Option<RepairFault> {
+        let instance = self.half.capabilities().instance;
+        let mut device = self.device.lock().unwrap();
+        if !device.repairs.contains(&(instance, queue)) {
+            return None;
+        }
+        let fault = device.repair_fault.take()?;
+        device.faulted.push((instance, queue, fault));
+        Some(fault)
+    }
+}
+
 impl<H: Side> LocalHalf<H> {
     fn used(&mut self) -> &mut H {
         self.calls.note(Call::Use(H::AGENT));
@@ -433,6 +506,12 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
     type Frame<'a> = <SocketsTx<O> as TxBackend>::Frame<'a>;
 
     fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Self::Frame<'_>, ClaimError> {
+        if self
+            .fault_of(queue)
+            .is_some_and(|fault| fault != RepairFault::Later)
+        {
+            return Err(ClaimError::QueueFull { max_pending: 1 });
+        }
         self.used().claim_tx(queue, len)
     }
 
@@ -443,6 +522,29 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
         report: &mut TxReport,
     ) -> FlushOutcome {
         self.device.lock().unwrap().order.push(Call::Flush);
+        let mut outcome = FlushOutcome {
+            submitted: 0,
+            bytes: 0,
+            spent: Spent::default(),
+            stop: FlushStop::Queue(QueueError::NeedsReset),
+        };
+        if self.needs_reset(request.queue) {
+            return outcome;
+        }
+        if self.next_fault(request.queue) == Some(RepairFault::Unknown) {
+            let mut taken = TxReport::new();
+            let _ = self
+                .used()
+                .cancel_pending(request.queue, &mut taken)
+                .unwrap();
+            let entry = TxEntry {
+                outcome: TxItemOutcome::Unknown,
+                ..taken.pop_front().unwrap()
+            };
+            report.writer().unwrap().push(entry).unwrap();
+            outcome.stop = FlushStop::Exposed;
+            return outcome;
+        }
         self.used().flush(request, gate, report)
     }
 
@@ -496,7 +598,12 @@ impl<O: SocketOps + Send + 'static> TxHalf for LocalHalf<SocketsTx<O>> {
     }
 
     fn open_queue(&mut self, config: TxQueueConfig) -> Result<TxQueueId, QueueError> {
-        self.used().open_queue(config)
+        let queue = self.used().open_queue(config)?;
+        if config.max_pending == NonZeroU16::MIN {
+            let instance = self.half.capabilities().instance;
+            self.device.lock().unwrap().repairs.push((instance, queue));
+        }
+        Ok(queue)
     }
 
     fn close_queue(
@@ -514,6 +621,9 @@ impl<O: SocketOps + Send + 'static> TxHalf for LocalHalf<SocketsTx<O>> {
     }
 
     fn retry_queue(&mut self, queue: TxQueueId) -> Result<(), QueueError> {
+        if self.needs_reset(queue) {
+            return Err(QueueError::NeedsReset);
+        }
         self.used().retry_queue(queue)
     }
 }

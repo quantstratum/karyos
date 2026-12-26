@@ -1809,13 +1809,14 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
 /// unsent replies, the bindings kept for required ids, the CHALLENGEs
 /// left unanswered, then the status messages of a restarted required
 /// receiver (karyos#1605), the datagrams that a device took and did not send
-/// (karyos#1588), and a gauge (0 or 1) for the sticky `overflowed`
+/// (karyos#1588), the repair queues that only a reset brings back
+/// (karyos#1667), and a gauge (0 or 1) for the sticky `overflowed`
 /// flag of either counter set. The two pending-table drop cells stay in place,
 /// though they can no longer grow: the bounds replace an entry since
 /// karyos#940 and never drop. The ids follow the order of the cells: a new
 /// one moves those after it by one, the gauge and [`RECEIVER_CELLS`] too, so
 /// a reader finds a cell by its label.
-pub(crate) const SENDER_CELLS: [&str; 37] = [
+pub(crate) const SENDER_CELLS: [&str; 38] = [
     "network controls sent",
     "network control send failures",
     "naks received",
@@ -1852,6 +1853,7 @@ pub(crate) const SENDER_CELLS: [&str; 37] = [
     "challenges unbound",
     "status messages refused boot changed",
     "network late send failures",
+    "network repair queues lost",
     "sender counters overflowed",
 ];
 
@@ -1999,6 +2001,7 @@ fn sender_values(
         counters.challenges_unbound,
         counters.sm_boot_changed,
         counters.sends_failed_late,
+        counters.repair_queues_lost,
         u64::from(counters.overflowed || registrations.overflowed),
     ]
 }
