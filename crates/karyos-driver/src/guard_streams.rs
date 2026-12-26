@@ -37,9 +37,12 @@
 //!   message by it: `Submitted` once a backend took every frame of it,
 //!   `Unknown` when it may have left whole unproven, and, once the gate
 //!   will decide nothing more, `Aborted` for what never left whole (its
-//!   last frame never left: a partial fragmented message is `Aborted`). A message not
-//!   decided yet waits, with everything after it, so records stay in
-//!   position order; `Ended` waits for the gate's final word too. A
+//!   last frame never left: a partial fragmented message is `Aborted`).
+//!   `Unknown` is also the record of a message that only a redundant path
+//!   whose endpoint is away held, once another path can send
+//!   (karyos#1663): a repair may still deliver it, and the record stays. A
+//!   message not decided yet waits, with everything after it, so records
+//!   stay in position order; `Ended` waits for the gate's final word too. A
 //!   message's reservation is therefore released at its network
 //!   submission, so the publisher holds at most `C_m` messages committed
 //!   and not yet sent.

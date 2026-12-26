@@ -13,3 +13,8 @@
 - What a path with a failed endpoint held no longer keeps the EOS of a removed
   lane, the effective close of a guard or the outcomes of a guarded publication
   waiting. (#1663)
+- The outcome of a message that only such a path held is now `Unknown` as soon
+  as another path can send, also in a short reset. Before, the outcome waited
+  for the path to come back. `Unknown` does not mean lost: on a reliable
+  channel a repair may still deliver the message, and its outcome stays
+  `Unknown`. (#1663)

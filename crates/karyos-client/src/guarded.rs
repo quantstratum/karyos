@@ -20,7 +20,11 @@
 //! - **Outcomes.** [`GuardBinding::poll_outcomes`] reads the driver's
 //!   outcome ring in sequence order and publishes the consumed count with
 //!   Release once each record's handler returns, before any admission that
-//!   relies on the slots it freed.
+//!   relies on the slots it freed. `Unknown` on a network publication does
+//!   not mean lost: the message may have been sent, or be sent later by a
+//!   repair. Over redundant paths a message that only a path being reset
+//!   held gets it as soon as another path can send, even in a short reset,
+//!   and the record does not change if a repair then delivers the message.
 
 use std::fmt;
 use std::sync::Arc;
