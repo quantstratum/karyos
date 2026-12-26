@@ -793,7 +793,9 @@ pub enum Release {
 /// Why an item is still pending after a flush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingCause {
-    /// The gate denied the exposure.
+    /// The gate denied the exposure. Also allowed for a candidate behind the
+    /// ones that a permit covers, as [`NotAttempted`](Self::NotAttempted) is: a
+    /// caller does not tell the two apart there.
     GateDenied,
     /// The kernel had no room (`EAGAIN`).
     WouldBlock,
@@ -804,7 +806,8 @@ pub enum PendingCause {
     /// `sendmmsg` accepted earlier items of the call and lost this item's
     /// error; the item was attempted and not accepted.
     ErrorLost,
-    /// Behind the first unaccepted item; not attempted in this call.
+    /// Behind the first unaccepted item, or behind the ones that a permit
+    /// covers; not attempted in this call.
     NotAttempted,
     /// A stale ICMP error was returned instead of a send.
     PeerError,
