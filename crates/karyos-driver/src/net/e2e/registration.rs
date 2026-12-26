@@ -1245,8 +1245,7 @@ fn a_registered_receiver_re_registers_after_a_port_move() {
     //    image of A loses liveness -- the same silence a registrant faces when
     //    the publisher moves to a new port and the registrant is not in the
     //    listed-destination table.
-    let gap_end =
-        std::time::Instant::now() + std::time::Duration::from_millis(600);
+    let gap_end = std::time::Instant::now() + std::time::Duration::from_millis(600);
     while std::time::Instant::now() < gap_end {
         let _ = b.do_work().unwrap();
         std::thread::sleep(std::time::Duration::from_micros(100));
