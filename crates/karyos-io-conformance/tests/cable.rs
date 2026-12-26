@@ -135,7 +135,7 @@ fn every_case_passes_over_the_cable() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 37] = [
+const DEFECTS: [(Defect, &[&str]); 46] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -143,6 +143,7 @@ const DEFECTS: [(Defect, &[&str]); 37] = [
     (
         Defect::SharedAddress,
         &[
+            "halves_go_on_while_another_endpoint_ends",
             "halves_refuse_an_address_in_use",
             "halves_outlive_their_endpoint",
             "late_half_keeps_its_address",
@@ -156,7 +157,11 @@ const DEFECTS: [(Defect, &[&str]); 37] = [
     ),
     (
         Defect::LastFirst,
-        &["halves_carry_in_order", "halves_stay_within_their_budgets"],
+        &[
+            "halves_carry_in_order",
+            "halves_stay_within_their_budgets",
+            "halves_go_on_while_another_endpoint_ends",
+        ],
     ),
     (Defect::BrokenGate, &["halves_expose_what_the_gate_permits"]),
     (
@@ -173,6 +178,8 @@ const DEFECTS: [(Defect, &[&str]); 37] = [
         &["halves_expose_what_the_gate_permits"],
     ),
     (Defect::PollsOn, &["halves_stay_within_their_budgets"]),
+    (Defect::CountsOneMore, &["halves_stay_within_their_budgets"]),
+    (Defect::SpendsOneMore, &["halves_stay_within_their_budgets"]),
     (
         Defect::IgnoresCount,
         &[
@@ -193,22 +200,56 @@ const DEFECTS: [(Defect, &[&str]); 37] = [
             "halves_open_again_after_a_reset",
             "halves_wait_for_their_memory",
             "halves_return_what_a_retirement_finds",
+            "halves_do_not_send_what_a_retirement_returned",
         ],
     ),
-    (Defect::SendsOnClose, &["halves_open_again_after_a_reset"]),
+    (
+        Defect::SendsOnClose,
+        &[
+            "halves_open_again_after_a_reset",
+            "halves_do_not_send_what_a_retirement_returned",
+        ],
+    ),
     (Defect::OldEpoch, &["halves_open_again_after_a_reset"]),
     (
         Defect::ReopensAtOnce,
         &[
+            "halves_open_again_without_room_for_another",
             "halves_open_again_after_a_reset",
             "halves_wait_for_their_memory",
         ],
     ),
     (
         Defect::RetireLoses,
-        &["halves_return_what_a_retirement_finds"],
+        &[
+            "halves_return_what_a_retirement_finds",
+            "halves_do_not_send_what_a_retirement_returned",
+        ],
+    ),
+    (
+        Defect::RetireSends,
+        &["halves_do_not_send_what_a_retirement_returned"],
+    ),
+    (
+        Defect::StopsOthers(End::Reset),
+        &["halves_go_on_while_another_endpoint_ends"],
+    ),
+    (
+        Defect::StopsOthers(End::Retirement),
+        &[
+            "halves_go_on_while_another_endpoint_ends",
+            // The new endpoint sends nothing either.
+            "halves_do_not_send_what_a_retirement_returned",
+        ],
+    ),
+    (
+        Defect::LosesItsShare,
+        &["halves_open_again_without_room_for_another"],
     ),
     (Defect::JoinsAny, &["halves_join_only_their_own_endpoint"]),
+    (Defect::JoinsAnyTx, &["halves_join_only_their_own_endpoint"]),
+    (Defect::RxForgetsAddress, &["halves_outlive_their_endpoint"]),
+    (Defect::LateHalfForgets, &["halves_outlive_their_endpoint"]),
     (
         Defect::ForgetsOldHalves,
         &[
@@ -234,7 +275,10 @@ const DEFECTS: [(Defect, &[&str]); 37] = [
     ),
     (
         Defect::HidesNoRoom,
-        &["driver_goes_on_without_room_for_another_endpoint"],
+        &[
+            "driver_goes_on_without_room_for_another_endpoint",
+            "halves_open_again_without_room_for_another",
+        ],
     ),
     (
         Defect::Impatient,

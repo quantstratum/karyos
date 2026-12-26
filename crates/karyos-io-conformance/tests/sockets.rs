@@ -58,7 +58,9 @@ fn the_sockets_pass_what_needs_no_fault() {
         name.starts_with("driver_exchanges")
             || name.starts_with("late_")
             || name.starts_with("seats_")
-            || (name.starts_with("halves_") && !name.starts_with("halves_wait_for"))
+            || (name.starts_with("halves_")
+                && !name.starts_with("halves_wait_for")
+                && name != "halves_open_again_without_room_for_another")
     };
     for result in &report.results {
         let wanted = passed(&result.name);

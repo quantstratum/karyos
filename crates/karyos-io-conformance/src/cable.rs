@@ -89,8 +89,17 @@ pub enum Defect {
     OldEpoch,
     /// The halves of two endpoints join.
     JoinsAny,
+    /// A join does not look at the TX half.
+    JoinsAnyTx,
     /// A retirement does not say what was not sent.
     RetireLoses,
+    /// The items that a retirement returns are sent all the same.
+    RetireSends,
+    /// After this step of one endpoint, a reset or a retirement, no other one
+    /// sends any more.
+    StopsOthers(End),
+    /// An endpoint loses its share of the device with its reset.
+    LosesItsShare,
     /// An endpoint opens again without a reset.
     ReopensAtOnce,
     /// A reset or a retirement past its bound never waited for it.
@@ -100,12 +109,21 @@ pub enum Defect {
     /// The address of an endpoint that was dropped opens again, also while a
     /// half of it is out.
     ForgetsOldHalves,
+    /// The RX half alone does not keep the address of an endpoint.
+    RxForgetsAddress,
+    /// A half that opens after its endpoint was dropped does not keep the
+    /// address.
+    LateHalfForgets,
     /// An open without a free queue gives another error.
     HidesNoRoom,
     /// The work that waits for the TX half is never done.
     LeavesWork,
     /// A poll takes no notice of its budget of operations.
     PollsOn,
+    /// A flush counts one datagram more than it submitted.
+    CountsOneMore,
+    /// A flush says that it spent one datagram more than it submitted.
+    SpendsOneMore,
     /// A closed TX half does not say what it did not send.
     ForgetsUnsent,
     /// A flush without a link asks the gate.
@@ -212,8 +230,12 @@ struct Device {
     full: bool,
     /// The [`Cable`] was dropped.
     gone: bool,
-    /// The addresses of the endpoints that were dropped.
+    /// Addresses that open again whoever has them, for a defect.
     dropped: Vec<SocketAddr>,
+    /// The endpoints that were dropped.
+    past: Vec<InstanceId>,
+    /// The only endpoint that still sends, for [`Defect::StopsOthers`].
+    alone: Option<InstanceId>,
     failing: Option<AgentKind>,
     trap: Option<(AgentKind, Trap)>,
     trapped: bool,
@@ -419,6 +441,9 @@ impl Cable {
         let waits =
             device.held || (endpoint.began.is_some() && device.defect == Some(Defect::EndlessWait));
         if !waits {
+            if device.defect == Some(Defect::StopsOthers(why)) {
+                device.alone = Some(endpoint.instance);
+            }
             return Ok(Progress::Done);
         }
         let now = device.now;
@@ -454,6 +479,8 @@ pub struct Endpoint {
     epoch: BackendEpoch,
     /// What the TX half left, once the halves are joined.
     unsent: Option<VecDeque<TxEntry>>,
+    /// What [`Defect::RetireSends`] sends.
+    leaks: Vec<(SocketAddr, Vec<u8>)>,
     stage: Stage,
     /// When the reset or the retirement began.
     began: Option<u64>,
@@ -467,6 +494,7 @@ impl Drop for Endpoint {
         if device.defect == Some(Defect::ForgetsOldHalves) {
             device.dropped.push(self.inbox.local);
         }
+        device.past.push(self.instance);
         // What the device did not give back stays in use.
         if device.held {
             device.kept.push(Arc::clone(&self.inbox));
@@ -564,6 +592,7 @@ impl Backend for Cable {
             instance,
             epoch: BackendEpoch::FIRST,
             unsent: None,
+            leaks: Vec::new(),
             stage: Stage::Joined,
             began: None,
             device: self.device.clone(),
@@ -579,10 +608,12 @@ impl Backend for Cable {
         rx: RxBack<Self>,
     ) -> Result<(), OpenError> {
         let mine = (endpoint.instance, endpoint.epoch);
-        if (tx.of != mine || rx != mine) && !self.has(Defect::JoinsAny) {
+        let refused = rx != mine || tx.of != mine && !self.has(Defect::JoinsAnyTx);
+        if refused && !self.has(Defect::JoinsAny) {
             return Err(OpenError::HalvesNotJoined);
         }
         endpoint.unsent = Some(tx.unsent);
+        endpoint.leaks = tx.leaks;
         endpoint.stage = Stage::Joined;
         Ok(())
     }
@@ -604,6 +635,9 @@ impl Backend for Cable {
         let ready = endpoint.stage == Stage::Reset || self.has(Defect::ReopensAtOnce);
         if !sent || !ready {
             return Err(OpenError::ResetIncomplete);
+        }
+        if self.has(Defect::LosesItsShare) && lock(&self.device.0).full {
+            return Err(OpenError::NoCapacity);
         }
         // The old halves are gone, so only the endpoint uses its address.
         if request.local != endpoint.inbox.local {
@@ -629,6 +663,11 @@ impl Backend for Cable {
             && let Some(unsent) = &mut endpoint.unsent
         {
             unsent.clear();
+        }
+        if self.has(Defect::RetireSends) {
+            for (destination, bytes) in endpoint.leaks.drain(..) {
+                self.wire.carry(endpoint.inbox.local, destination, bytes);
+            }
         }
         self.give_back(endpoint, report, End::Retirement)
     }
@@ -682,6 +721,11 @@ impl Common {
         {
             let mut device = lock(&place.device.0);
             device.halves = device.halves.saturating_add(1);
+            if device.defect == Some(Defect::LateHalfForgets)
+                && device.past.contains(&place.snapshot.instance)
+            {
+                device.dropped.push(place.inbox.local);
+            }
         }
         Self {
             place,
@@ -747,6 +791,8 @@ pub struct RxSeat(Place);
 pub struct Left {
     of: (InstanceId, BackendEpoch),
     unsent: VecDeque<TxEntry>,
+    /// What [`Defect::RetireSends`] sends.
+    leaks: Vec<(SocketAddr, Vec<u8>)>,
 }
 
 impl Seat for TxSeat {
@@ -775,10 +821,22 @@ impl Seat for TxSeat {
                 half.leak(queue);
             }
         }
+        if half.common.place.device.has(Defect::RxForgetsAddress) {
+            let local = half.common.place.inbox.local;
+            lock(&half.common.place.device.0).dropped.push(local);
+        }
+        let leaks = half
+            .queues
+            .iter()
+            .filter(|_| half.common.place.device.has(Defect::RetireSends))
+            .flat_map(|queue| queue.pending.iter().map(|item| (queue.destination, item)))
+            .map(|(destination, item)| (destination, item.bytes.clone()))
+            .collect();
         let reason = ReturnReason::Reset;
         let told = !half.common.place.device.has(Defect::ForgetsUnsent);
         Left {
             of: half.common.of(),
+            leaks,
             unsent: half
                 .queues
                 .iter()
@@ -1149,6 +1207,10 @@ impl TxBackend for Tx {
         if device.has(Defect::LastFirst) {
             leaving.reverse();
         }
+        let alone = lock(&device.0).alone;
+        if alone.is_some_and(|instance| instance != self.common.place.snapshot.instance) {
+            leaving.clear();
+        }
         for bytes in leaving {
             self.wire.carry(source, queue.destination, bytes);
         }
@@ -1161,6 +1223,12 @@ impl TxBackend for Tx {
             bytes: u64::from(outcome.bytes),
             ops: 1,
         };
+        if device.has(Defect::CountsOneMore) {
+            outcome.submitted = outcome.submitted.saturating_add(1);
+        }
+        if device.has(Defect::SpendsOneMore) {
+            outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
+        }
         outcome
     }
 

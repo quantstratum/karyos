@@ -26,7 +26,8 @@ pub enum Fault {
     MemoryHeld,
     /// No queue and no port is free for one more endpoint
     /// ([`OpenError::NoCapacity`](karyos_io::backend::OpenError::NoCapacity)),
-    /// from now on. The open ones work on.
+    /// from now on. The open ones work on, also through a reset: an endpoint
+    /// keeps its share of the backend until it ends.
     NoRoom,
     /// One half of one endpoint fails.
     HalfFails(AgentKind),
