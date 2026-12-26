@@ -1237,6 +1237,28 @@ fn two_aborts_without_buffers_at_one_receiver_pay_once_a_round() {
     assert_eq!(aborts.held(), 0);
 }
 
+/// karyos#1624: an abort that is tried again at once at one receiver, and lost
+/// another one to an older abort, waits for its next round: at once, that round
+/// would pay for the other one in each duty.
+#[test]
+fn an_abort_that_lost_one_of_two_receivers_waits() {
+    let mut aborts = Aborts::new(&[6666, 7001], 4);
+    aborts.another();
+    let none = Err(Errno::NOBUFS);
+    // The older one reaches 7001, the newer one nobody.
+    assert_eq!(
+        aborts.cycle(1_000, &[none, Ok(()), none, none]),
+        (vec![6666, 7001, 6666, 7001], (1, 0, 1))
+    );
+    for _ in 0..8 {
+        assert_eq!(
+            aborts.cycle(1_000, &[none; 2]),
+            (vec![6666, 7001], (1, 0, 1))
+        );
+    }
+    assert_eq!(aborts.held(), 0);
+}
+
 /// karyos#1624: the abort of a new incarnation pays for its frame, although an
 /// older one that is gone had paid at the same receiver.
 #[test]
