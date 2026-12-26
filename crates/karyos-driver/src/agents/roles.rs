@@ -93,7 +93,10 @@ use super::control::{
 };
 use super::data::Outbound;
 
-/// The data DRR's budget per publication and cycle: probes and bytes.
+/// The data DRR's budget per publication and cycle: probes and bytes. A
+/// publication over several paths has it once more on each of them, for the
+/// copies of a path that fell behind. Those are at most what the path holds:
+/// eight per lane.
 const DATA_BUDGET: karyos_protocol::lanes::drr::Budget = karyos_protocol::lanes::drr::Budget {
     work: 64,
     bytes: 1 << 20,
@@ -573,7 +576,9 @@ pub struct SenderCounters {
     /// Pending aborts past their deadline with no valid ACK: the session is
     /// reported interrupted and its incarnation retired.
     pub aborts_interrupted: u64,
-    /// Abort attempts that submitted nothing: backed off like a resend.
+    /// Abort attempts that submitted nothing: backed off like a resend. One
+    /// that found no room in the send buffer goes on in the next duty and is
+    /// not counted here.
     pub abort_send_failures: u64,
     /// Retirement reports the event ring refused: posted again next cycle.
     pub abort_reports_deferred: u64,
@@ -677,6 +682,11 @@ pub struct SenderCounters {
     /// removal's start: the lane sent no EOS and the session was reported
     /// drained anyway. A lane its closed guard stopped is not counted here.
     pub removals_undrained: u64,
+    /// Removals with a lane drained to its seal whose EOS did not leave by
+    /// the drain bound, or not to each destination and on each path before
+    /// the removal ended, for example because the socket had no room: the
+    /// images of those receivers end at their liveness timeout (karyos#1622).
+    pub removals_eos_unsent: u64,
     /// Removals with a guarded lane whose guard closed: it sent no EOS
     /// (GC-6), whether it drained or was given up at the drain bound.
     pub removals_guard_closed: u64,
@@ -884,6 +894,10 @@ struct ReceiverBinding {
     answered_at: u64,
     /// When it last sent an accepted SM: `None` while unconfirmed.
     last_sm: Option<u64>,
+    /// The incarnation whose SESSION_ABORT it missed for lack of buffers. The
+    /// frame has paid from the control budget of its guard, and is tried again
+    /// in each duty.
+    missed_abort: Option<Identity>,
 }
 
 /// Which binding an SM belongs to ([`SenderRole::sm_binding`]).
@@ -2230,6 +2244,11 @@ enum Sent {
     Submitted,
     /// It was not submitted.
     NotSubmitted,
+    /// It was not submitted: the send buffer had no room.
+    NoRoom,
+    /// It was not submitted: the kernel had no buffers for it, which can be
+    /// so for one destination alone.
+    NoBuffers,
     /// Its exposure is unknown.
     Uncertain,
 }
@@ -2342,6 +2361,10 @@ pub struct SenderRole<T: StreamTerms = HeapTerms> {
     naks_this_cycle: u32,
     /// The publication whose repairs run first next cycle.
     repair_cursor: usize,
+    /// The order of the publications' first sends.
+    turns: turns::Turns,
+    /// The endpoints with no room left for a PATH_HB or an abort.
+    short_room: ShortRoom,
     /// Step 8 ERRs drained this cycle, with their endpoint (allocated at
     /// creation).
     nak_replies: Vec<(EndpointId, NakReply)>,
@@ -2545,6 +2568,8 @@ pub(super) fn roles<T: StreamTerms>(
             repair: config.repair,
             naks_this_cycle: 0,
             repair_cursor: 0,
+            turns: turns::Turns::new(config.publications, config.max_endpoints),
+            short_room: ShortRoom::new(config.max_endpoints),
             nak_replies: Vec::with_capacity(config.repair.replies),
             clock: karyos_sys::host_clock::host_monotonic_ns,
             counters: SenderCounters::default(),
@@ -7232,6 +7257,15 @@ struct PendingAbort {
     cursor: usize,
     /// Whether the current round submitted to some receiver already.
     round_submitted: bool,
+    /// Whether the frame for the receiver at `cursor` has paid from the
+    /// control budget of its guard: it found no room in the send buffer.
+    paid: bool,
+    /// Whether a receiver missed the frame for lack of buffers
+    /// ([`ReceiverBinding::missed_abort`]).
+    missed: bool,
+    /// Whether the current round failed at a receiver in a way that is not
+    /// tried again in the next duty.
+    round_failed: bool,
 }
 
 /// The alias of a frame a sender authenticates in domain 1 that names an
@@ -8296,6 +8330,9 @@ impl<T: StreamTerms> SenderRole<T> {
                 acked: None,
                 cursor: 0,
                 round_submitted: false,
+                paid: false,
+                missed: false,
+                round_failed: false,
             });
         }
     }
@@ -9323,11 +9360,20 @@ impl<T: StreamTerms> SenderRole<T> {
                 slot.routes.clear();
             }
         }
+        self.short_room
+            .retain(|endpoint| halves.iter().any(|(held, _)| *held == endpoint));
     }
 
-    /// Sends `control` on `endpoint` to `destination`.
+    /// Whether a repair, a first send or a lane's heartbeat left on `endpoint`
+    /// in this cycle. Those of a publication over several paths count for all
+    /// of its endpoints, except first sends.
+    fn others_left(&self, endpoint: EndpointId) -> bool {
+        self.short_room.other_left(endpoint) || self.turns.took(endpoint)
+    }
+
     /// Sends a PATH_HB on each idle path of every established publication,
-    /// on one path or routed (karyos#859); returns the count submitted.
+    /// on one path or routed (karyos#859), where [`ShortRoom`] admits it in
+    /// this pass; returns the count submitted.
     fn path_heartbeats<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
@@ -9359,10 +9405,24 @@ impl<T: StreamTerms> SenderRole<T> {
                 });
             }
             for (endpoint, destination) in due.into_iter().flatten() {
-                if matches!(
-                    self.send_sender_control(halves, endpoint, destination, &control),
-                    Sent::Submitted
-                ) {
+                let others = self.others_left(endpoint);
+                if !self
+                    .short_room
+                    .admits(Kind::PathHeartbeat, endpoint, others)
+                {
+                    continue;
+                }
+                let sent = self.send_sender_control(halves, endpoint, destination, &control);
+                match sent {
+                    Sent::NoRoom => {
+                        self.short_room
+                            .found_full(Kind::PathHeartbeat, endpoint, others);
+                    }
+                    Sent::NoBuffers => self.short_room.note(Kind::PathHeartbeat, endpoint, others),
+                    _ => {}
+                }
+                if sent.submitted() {
+                    self.short_room.left(Kind::PathHeartbeat, endpoint);
                     if let Some(outbound) = self.publications.get_mut(index) {
                         outbound.path_heartbeat_sent(endpoint, destination, now);
                     }
@@ -9467,6 +9527,9 @@ impl<T: StreamTerms> SenderRole<T> {
             acked: None,
             cursor: 0,
             round_submitted: false,
+            paid: false,
+            missed: false,
+            round_failed: false,
         });
         true
     }
@@ -9623,7 +9686,13 @@ impl<T: StreamTerms> SenderRole<T> {
     /// deadline is the submission deadline, `abort_expiry` from the
     /// request, until the first send, and then G3's horizon, `abort_expiry`
     /// from the first send (H8 ABT-11). An attempt that submits nothing
-    /// backs off like a resend. Returns the attempts made.
+    /// backs off like a resend. One that finds no room in the send buffer
+    /// does not: it goes on at the same receiver in the next duty, or where
+    /// [`ShortRoom`] admits it. A receiver that the kernel had no buffers for
+    /// holds up nobody: the round goes on behind it, and it is tried again in
+    /// each duty. One where another pending abort is tried again like that
+    /// waits for the next round of this one. Returns the attempts made,
+    /// without those of a round that has receivers left.
     fn send_aborts<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
@@ -9645,7 +9714,9 @@ impl<T: StreamTerms> SenderRole<T> {
                 self.count(|c| &mut c.aborts_interrupted);
                 continue;
             }
-            if now < pending.next_at {
+            // The next round, or only those who missed the last one.
+            let round = now >= pending.next_at;
+            if !round && !pending.missed {
                 continue;
             }
             // Signed before a key change: sent again only while its
@@ -9679,21 +9750,27 @@ impl<T: StreamTerms> SenderRole<T> {
             let Some(pending) = self.aborts.get(at) else {
                 break;
             };
+            let (endpoint, others) = (pending.endpoint, self.others_left(pending.endpoint));
+            if !self.short_room.admits(Kind::Abort, endpoint, others) {
+                continue;
+            }
             if attempts >= allowance {
                 // Deferred to the next duty, never dropped.
                 self.count(|c| &mut c.aborts_deferred);
                 continue;
             }
             attempts += 1;
-            let (endpoint, alias, bytes, resend) = (
-                pending.endpoint,
-                pending.alias,
-                pending.bytes,
-                pending.first.is_some(),
-            );
-            let mut submitted = pending.round_submitted;
+            let (alias, bytes, resend) = (pending.alias, pending.bytes, pending.first.is_some());
+            let identity = pending.identity;
+            let from = if round { pending.cursor } else { 0 };
+            let mut submitted = round && pending.round_submitted;
+            let mut paid = round && pending.paid;
+            let mut missed = from > 0 && pending.missed;
+            let mut failed = round && pending.round_failed;
+            // Where the round goes on in a later duty, and whether for want
+            // of room.
             let mut held = None;
-            for index in pending.cursor..self.bindings.len() {
+            for index in from..self.bindings.len() {
                 let Some(binding) = self.bindings.get(index) else {
                     break;
                 };
@@ -9701,6 +9778,16 @@ impl<T: StreamTerms> SenderRole<T> {
                     continue;
                 }
                 let destination = binding.source();
+                let mark = binding.missed_abort;
+                let again = mark == Some(identity);
+                if !round && !again {
+                    continue;
+                }
+                // The first pass has one place for each endpoint.
+                if !self.short_room.admits(Kind::Abort, endpoint, others) {
+                    held = Some((index, true));
+                    break;
+                }
                 // Each frame pays from its guard's control budget, never
                 // the publication's (karyos#1021, R-CORE-21); past the
                 // reserve it waits for the control bucket's refill.
@@ -9708,6 +9795,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 let admission = self
                     .publications
                     .iter_mut()
+                    .filter(|_| !paid && !again)
                     .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
                     .map(|outbound| {
                         outbound.admit_control(
@@ -9717,36 +9805,89 @@ impl<T: StreamTerms> SenderRole<T> {
                         )
                     });
                 if admission == Some(crate::guard_gate::ControlAdmission::Held) {
-                    held = Some(index);
+                    held = Some((index, false));
                     break;
                 }
-                if self
-                    .send_raw(halves, endpoint, destination, bytes.get())
-                    .submitted()
-                {
+                let sent = self.send_raw(halves, endpoint, destination, bytes.get());
+                paid = sent == Sent::NoRoom;
+                if paid {
+                    self.short_room.found_full(Kind::Abort, endpoint, others);
+                    held = Some((index, true));
+                    break;
+                }
+                if sent.submitted() {
+                    self.short_room.left(Kind::Abort, endpoint);
                     submitted = true;
+                }
+                // A binding has one mark. Two aborts that took it from each
+                // other would both pay in each duty.
+                let without = sent == Sent::NoBuffers
+                    && (again
+                        || !self.aborts.iter().any(|pending| {
+                            (pending.endpoint, pending.alias, Some(pending.identity))
+                                == (endpoint, alias, mark)
+                                && pending.ended.is_none()
+                        }));
+                if without {
+                    self.short_room.note(Kind::Abort, endpoint, others);
+                    missed = true;
+                }
+                failed |= !sent.submitted() && !without;
+                if (without || again)
+                    && let Some(binding) = self.bindings.get_mut(index)
+                {
+                    binding.missed_abort = without.then_some(identity);
                 }
                 #[cfg(test)]
                 {
                     self.last_abort = Some((endpoint, destination, bytes));
                 }
             }
-            if let Some(index) = held {
-                // Held by the control reserve: the round resumes at this
+            if !round {
+                // Those who missed a round that was counted. The first
+                // submission of all begins the schedule below.
+                missed |= held.take().is_some();
+                if let Some(pending) = self.aborts.get_mut(at) {
+                    pending.missed = missed;
+                }
+                if !submitted {
+                    attempts -= 1;
+                }
+                if !submitted || resend {
+                    continue;
+                }
+            }
+            if let Some((index, full)) = held {
+                // Held by the control reserve, or without room in the send
+                // buffer (karyos#1624): the round resumes at this
                 // receiver at a later duty, never dropped, keeping its
                 // schedule; a held record takes no attempt slot from other
                 // publications' aborts (#1288 review).
                 if let Some(pending) = self.aborts.get_mut(at) {
                     pending.cursor = index;
                     pending.round_submitted = submitted;
+                    pending.paid = paid;
+                    pending.missed = missed;
+                    pending.round_failed = failed;
                 }
                 attempts -= 1;
-                self.count(|c| &mut c.aborts_held);
+                if !full {
+                    self.count(|c| &mut c.aborts_held);
+                }
                 continue;
             }
             if let Some(pending) = self.aborts.get_mut(at) {
                 pending.cursor = 0;
                 pending.round_submitted = false;
+                pending.paid = false;
+                pending.missed = missed;
+                pending.round_failed = false;
+            }
+            if missed && !submitted && !failed {
+                // Nobody got it, for lack of buffers alone: again in the next
+                // duty. A receiver that failed otherwise would pay each time.
+                attempts -= 1;
+                continue;
             }
             if submitted {
                 if resend {
@@ -9981,6 +10122,14 @@ impl<T: StreamTerms> SenderRole<T> {
             Err(ControlSendError::Uncertain) => {
                 self.count(|c| &mut c.send_failures);
                 Sent::Uncertain
+            }
+            Err(ControlSendError::NoRoom) => {
+                self.count(|c| &mut c.send_failures);
+                Sent::NoRoom
+            }
+            Err(ControlSendError::NoBuffers) => {
+                self.count(|c| &mut c.send_failures);
+                Sent::NoBuffers
             }
             Err(_) => {
                 self.count(|c| &mut c.send_failures);
@@ -10547,6 +10696,14 @@ impl<T: StreamTerms> SenderRole<T> {
                 self.count(|c| &mut c.send_failures);
                 Sent::Uncertain
             }
+            Err(ControlSendError::NoRoom) => {
+                self.count(|c| &mut c.send_failures);
+                Sent::NoRoom
+            }
+            Err(ControlSendError::NoBuffers) => {
+                self.count(|c| &mut c.send_failures);
+                Sent::NoBuffers
+            }
             // Every cached route closing: an ANNOUNCE waited above; any
             // other control is dropped and counted by kind (#849): SMs and
             // NAKs are sent again periodically, a SETUP answer is solicited
@@ -10747,7 +10904,7 @@ impl<T: StreamTerms> SenderRole<T> {
                         Sent::Submitted => guard.submitted(),
                         Sent::Uncertain => guard.uncertain(),
                         // Dropped unsettled: not submitted.
-                        Sent::NotSubmitted => drop(guard),
+                        Sent::NotSubmitted | Sent::NoRoom | Sent::NoBuffers => drop(guard),
                     }
                 }
                 ControlItem::Outgoing {
@@ -10926,6 +11083,21 @@ impl<T: StreamTerms> SenderRole<T> {
         }
         // Its capacity stays for the next cycle.
         self.due = due;
+        // A heartbeat and an abort for each endpoint where the last cycle had
+        // no room for them (karyos#1624). They are charged to the control
+        // budget, except the frame of an abort round that has receivers left:
+        // a round gives its attempt back until it is through.
+        if self.short_room.begin(Pass::First) {
+            let beats = self.path_heartbeats(halves, now);
+            control_spent = control_spent.saturating_add(beats);
+            let left = self.budget.saturating_sub(control_spent);
+            let aborts = self.send_aborts(halves, now, left);
+            control_spent = control_spent.saturating_add(aborts);
+            work = work
+                .checked_add(beats)
+                .and_then(|work| work.checked_add(aborts))
+                .ok_or(overflow.clone())?;
+        }
         // Repair, then first sends (reliable-transport.md, "Order in a
         // cycle"), each to its own budget.
         work = work
@@ -10933,7 +11105,11 @@ impl<T: StreamTerms> SenderRole<T> {
             .ok_or(overflow.clone())?;
         // First sends (§3.1 step 8), only after establishment (§4.3).
         let mut needing_reset = 0u64;
-        for index in 0..self.publications.len() {
+        self.turns.begin(self.publications.len());
+        for place in 0..self.publications.len() {
+            let Some(index) = self.turns.at(place) else {
+                break;
+            };
             let Some(outbound) = self.publications.get(index) else {
                 break;
             };
@@ -10954,6 +11130,7 @@ impl<T: StreamTerms> SenderRole<T> {
                         }
                     }
                 }
+                let _ = self.serve_removal(halves, place, now);
                 continue;
             }
             let consumption = self.consumption(outbound);
@@ -10972,11 +11149,17 @@ impl<T: StreamTerms> SenderRole<T> {
                     now,
                 )?;
                 work = work.checked_add(served).ok_or(overflow.clone())?;
+                self.turns.sent(place, outbound.take_first_sends());
                 // An idle lane's heartbeat on every live path (SPEC §6,
                 // karyos#834).
                 let beats = outbound
                     .serve_routed_heartbeats(halves, now, self.sender_heartbeat_interval)
                     .ok_or(overflow.clone())?;
+                if beats > 0 {
+                    for endpoint in outbound.route_endpoints() {
+                        self.short_room.other(endpoint);
+                    }
+                }
                 work = work.checked_add(beats).ok_or(overflow.clone())?;
                 let needs_reset = outbound.needs_reset();
                 for _ in 0..beats {
@@ -10985,6 +11168,9 @@ impl<T: StreamTerms> SenderRole<T> {
                 if needs_reset {
                     needing_reset = needing_reset.checked_add(1).ok_or(overflow.clone())?;
                 }
+                work = work
+                    .checked_add(self.serve_removal(halves, place, now))
+                    .ok_or(overflow.clone())?;
                 continue;
             }
             let tx = halves.iter_mut().find_map(|(held, half)| match half {
@@ -10997,6 +11183,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 if let Some(outbound) = self.publications.get_mut(index) {
                     outbound.guard_tick(now);
                 }
+                let _ = self.serve_removal(halves, place, now);
                 continue;
             };
             let Some(outbound) = self.publications.get_mut(index) else {
@@ -11013,10 +11200,14 @@ impl<T: StreamTerms> SenderRole<T> {
                 self.trace.hook(),
             )?;
             work = work.checked_add(served).ok_or(overflow.clone())?;
+            self.turns.sent(place, outbound.take_first_sends());
             // An idle lane's heartbeat (SPEC §6), after its first sends.
             let beats = outbound
                 .serve_heartbeats(tx, now, self.sender_heartbeat_interval)
                 .ok_or(overflow.clone())?;
+            if beats > 0 {
+                self.short_room.other(endpoint);
+            }
             work = work.checked_add(beats).ok_or(overflow.clone())?;
             let needs_reset = outbound.needs_reset();
             for _ in 0..beats {
@@ -11025,7 +11216,20 @@ impl<T: StreamTerms> SenderRole<T> {
             if needs_reset {
                 needing_reset = needing_reset.checked_add(1).ok_or(overflow.clone())?;
             }
+            work = work
+                .checked_add(self.serve_removal(halves, place, now))
+                .ok_or(overflow.clone())?;
         }
+        let publications = &self.publications;
+        self.turns.end(|index| {
+            let mut endpoints = super::data::FirstSends::default();
+            if let Some(outbound) = publications.get(index) {
+                for (slot, endpoint) in endpoints.iter_mut().zip(outbound.route_endpoints()) {
+                    *slot = Some(endpoint);
+                }
+            }
+            endpoints
+        });
         self.counters.needs_reset = needing_reset;
         // Purge any queued SETUP ANNOUNCEs for publications whose guard close
         // became effective in this cycle before another control can drain them
@@ -11034,14 +11238,10 @@ impl<T: StreamTerms> SenderRole<T> {
         // An endpoint refused a route for its limit after a failed close:
         // its reset of the epoch.
         self.reset_limited();
-        // Removing publications: each lane drained to its seal sends its
-        // EOS, then the linger runs (driver-network-agents.md §7).
-        work = work
-            .checked_add(self.serve_removals(halves, now))
-            .ok_or(overflow.clone())?;
         // A routed publication's paths still idle after the first sends keep
         // their bindings live at the receivers with a PATH_HB, a heartbeat
         // of the control budget (RP-3).
+        let _ = self.short_room.begin(Pass::Last);
         let beats = self.path_heartbeats(halves, now);
         work = work.checked_add(beats).ok_or(overflow.clone())?;
         // Aborts last (design G3): heartbeats, then SETUP, then abort sends
@@ -11056,63 +11256,60 @@ impl<T: StreamTerms> SenderRole<T> {
         Ok(work)
     }
 
-    /// The EOS frames and linger of every removing publication at `now`;
-    /// returns the EOS frames submitted. One with no established receiver
-    /// drains nothing and ends at once.
-    fn serve_removals<B: Backend>(
+    /// The removal step of the publication at `place` of the turns, if it is
+    /// being removed: each lane drained to its seal sends its EOS, then the
+    /// linger runs (driver-network-agents.md §7). Returns the EOS frames
+    /// submitted; where one was the first to leave, its turn is over
+    /// (karyos#1622). A publication with no established receiver drains
+    /// nothing and ends at once.
+    fn serve_removal<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
+        place: usize,
         now: u64,
     ) -> u32 {
-        let mut sent = 0u32;
-        for index in 0..self.publications.len() {
-            let Some(outbound) = self.publications.get(index) else {
-                break;
-            };
-            if !outbound.removing() {
-                continue;
-            }
-            if !established(&self.sessions, outbound) {
-                if self
-                    .publications
-                    .get_mut(index)
-                    .is_some_and(|outbound| outbound.drain_now())
-                {
-                    self.count(|c| &mut c.removals_unestablished);
-                }
-                continue;
-            }
-            // A routed publication's EOS goes on every live path.
-            let step = if outbound.is_routed() {
-                let Some(outbound) = self.publications.get_mut(index) else {
-                    continue;
-                };
-                outbound.serve_removal_routes(halves, now)
-            } else {
-                let endpoint = outbound.endpoint();
-                // Without its TX half (an endpoint being reset) the drain bound
-                // still runs: nothing waits for the half to come back.
-                let tx = halves.iter_mut().find_map(|(held, half)| match half {
-                    Half::Tx(tx) if *held == endpoint => Some(tx),
-                    _ => None,
-                });
-                let Some(outbound) = self.publications.get_mut(index) else {
-                    continue;
-                };
-                outbound.serve_removal(tx, now)
-            };
-            sent = sent.checked_add(step.sent).unwrap_or(sent);
-            for _ in 0..step.sent {
-                self.count(|c| &mut c.eos_sent);
-            }
-            if step.gave_up {
-                self.count(|c| &mut c.removals_undrained);
-            }
-            if step.guard_closed {
-                self.count(|c| &mut c.removals_guard_closed);
-            }
+        let Some(index) = self.turns.at(place) else {
+            return 0;
+        };
+        let Some(outbound) = self.publications.get_mut(index) else {
+            return 0;
+        };
+        if !outbound.removing() {
+            return 0;
         }
-        sent
+        if !established(&self.sessions, outbound) {
+            if outbound.drain_now() {
+                self.count(|c| &mut c.removals_unestablished);
+            }
+            return 0;
+        }
+        // A routed publication's EOS goes on every live path.
+        let step = if outbound.is_routed() {
+            outbound.serve_removal_routes(halves, now)
+        } else {
+            let endpoint = outbound.endpoint();
+            // Without its TX half (an endpoint being reset) the drain bound
+            // still runs: nothing waits for the half to come back.
+            let tx = halves.iter_mut().find_map(|(held, half)| match half {
+                Half::Tx(tx) if *held == endpoint => Some(tx),
+                _ => None,
+            });
+            outbound.serve_removal(tx, now)
+        };
+        self.turns.sent(place, outbound.take_first_sends());
+        for _ in 0..step.sent {
+            self.count(|c| &mut c.eos_sent);
+        }
+        if step.gave_up {
+            self.count(|c| &mut c.removals_undrained);
+        }
+        if step.unsent {
+            self.count(|c| &mut c.removals_eos_unsent);
+        }
+        if step.guard_closed {
+            self.count(|c| &mut c.removals_guard_closed);
+        }
+        step.sent
     }
 
     /// Asks for the reset of each endpoint a publication needs reset on,
@@ -11436,6 +11633,7 @@ impl<T: StreamTerms> SenderRole<T> {
             joins: answer.joins,
             answered_at: now,
             last_sm: None,
+            missed_abort: None,
         });
     }
 
@@ -12046,6 +12244,11 @@ impl<T: StreamTerms> SenderRole<T> {
                 return Err(AgentError::CountOverflow(AgentKind::Sender));
             };
             submitted = total;
+            if served > 0 {
+                for endpoint in outbound.route_endpoints() {
+                    self.short_room.other(endpoint);
+                }
+            }
             let capacity = replies.capacity();
             let mut dropped: Option<u64> = Some(0);
             outbound.drain_repair_replies_on(|reply, endpoint| {
@@ -13260,6 +13463,7 @@ impl<T: StreamTerms> SenderRole<T> {
             former: None,
             lanes: None,
             last_sm: None,
+            missed_abort: None,
             ..parent
         });
         self.count(|c| &mut c.bindings_adopted);
@@ -13476,6 +13680,10 @@ pub(crate) mod publish_auth;
 pub(crate) mod publish_enc;
 pub(crate) mod receive_auth;
 pub(crate) mod receive_enc;
+mod short_room;
+mod turns;
+
+use short_room::{Kind, Pass, ShortRoom};
 
 pub use bind_auth::AuthBinding;
 pub(crate) use bind_auth::{Binding, BoundAuthority};

@@ -21,6 +21,11 @@ use crate::sockets::scripted::ScriptedSocket;
 
 /// Copies each lane queue may hold.
 const BOUND: u16 = 4;
+/// Room for every copy that a route can hold here.
+const CATCH_UP: Budget = Budget {
+    work: 64,
+    bytes: 1 << 20,
+};
 
 /// A gate that permits every candidate unless it denies exposures: all of
 /// them, the first `deny_first`, or every one from `deny_from` on.
@@ -342,13 +347,157 @@ fn a_blocked_route_catches_up_without_a_second_debit() {
     f.routes[0].accept(1);
     let mut gate = Gate::default();
     let Fixture { routes, sender, .. } = &mut f;
-    assert_eq!(sender.catch_up(&mut Lent(routes), &mut gate).submitted, 1);
+    assert_eq!(
+        sender
+            .catch_up(&mut Lent(routes), &mut gate, CATCH_UP)
+            .submitted,
+        1
+    );
     assert_eq!(f.sender.pending(0, 0), Some(0));
     assert_eq!(f.sender.drr().deficit(0), deficit);
     assert_eq!(f.sender.counters(0).unwrap().late, 1);
     // Nothing is left to debit: a later call serves nothing.
     let report = f.serve(&mut Gate::default(), 1000);
     assert_eq!(served(&report, 1), [0]);
+}
+
+/// karyos#1625: one call sends several copies of a route that fell behind, the
+/// lanes in turns, up to its budget in attempts and in charged bytes. The
+/// budget is each route's own.
+#[test]
+fn a_catch_up_sends_several_copies_within_its_budget() {
+    for (budget, sent, left) in [
+        (CATCH_UP, 8, [0, 0]),
+        (
+            Budget {
+                work: 5,
+                ..CATCH_UP
+            },
+            5,
+            [1, 2],
+        ),
+        (
+            Budget {
+                bytes: 599,
+                ..CATCH_UP
+            },
+            5,
+            [1, 2],
+        ),
+        (
+            Budget {
+                bytes: 600,
+                ..CATCH_UP
+            },
+            6,
+            [1, 1],
+        ),
+        (
+            Budget {
+                work: 0,
+                ..CATCH_UP
+            },
+            0,
+            [4, 4],
+        ),
+        (
+            Budget {
+                bytes: 99,
+                ..CATCH_UP
+            },
+            0,
+            [4, 4],
+        ),
+    ] {
+        let mut f = Fixture::new(&[1000, 1000], 100, 3);
+        for position in [0, 128, 256, 384] {
+            for lane in [0, 1] {
+                f.stage(lane, position, 100, 100, &[0, 1, 2]);
+            }
+        }
+        f.routes[0].accept(8);
+        let _ = f.serve(&mut Gate::default(), 10_000);
+        assert_eq!(
+            (f.sender.debited(0), f.sender.debited(1)),
+            (Some(384), Some(384))
+        );
+        let deficits = [0, 1].map(|lane| f.sender.drr().deficit(lane));
+        f.routes[1].accept(8);
+        f.routes[2].accept(8);
+        let Fixture { routes, sender, .. } = &mut f;
+        let done = sender.catch_up(&mut Lent(routes), &mut Gate::default(), budget);
+        assert_eq!(done.submitted, 2 * sent, "{budget:?}");
+        for route in [1, 2] {
+            let pending = [0, 1].map(|lane| f.sender.pending(lane, route).unwrap());
+            assert_eq!(pending, left, "{budget:?} on route {route}");
+            assert_eq!(f.sender.counters(route).unwrap().late, u64::from(sent));
+        }
+        assert_eq!([0, 1].map(|lane| f.sender.drr().deficit(lane)), deficits);
+    }
+}
+
+/// karyos#1625: the lanes of a route end together at its budget: one whose
+/// copies are smaller does not get ahead.
+#[test]
+fn a_catch_up_ends_every_lane_of_a_route_together() {
+    let mut f = Fixture::new(&[1000, 1000], 100, 2);
+    for position in [0, 128] {
+        f.stage(0, position, 100, 100, &[0, 1]);
+        f.stage(1, position, 10, 10, &[0, 1]);
+    }
+    f.routes[0].accept(4);
+    let _ = f.serve(&mut Gate::default(), 10_000);
+    f.routes[1].accept(4);
+    let budget = Budget {
+        bytes: 150,
+        ..CATCH_UP
+    };
+    let Fixture { routes, sender, .. } = &mut f;
+    // The second copy of lane 1 would still fit.
+    let done = sender.catch_up(&mut Lent(routes), &mut Gate::default(), budget);
+    assert_eq!(done.submitted, 2);
+    let pending = [0, 1].map(|lane| sender.pending(lane, 1).unwrap());
+    assert_eq!(pending, [1, 1]);
+}
+
+/// karyos#1625: a copy that the gate denies, or whose send is interrupted, is
+/// tried once in a catch-up, and the other lanes go on. It takes nothing from
+/// the bytes of the budget: they fit the three copies that leave.
+#[test]
+fn a_refused_catch_up_copy_waits_for_the_next_call() {
+    for interrupted in [false, true] {
+        let mut f = Fixture::new(&[1000, 1000], 100, 2);
+        for position in [0, 128, 256] {
+            for lane in [0, 1] {
+                f.stage(lane, position, 100, 100, &[0, 1]);
+            }
+        }
+        f.routes[0].accept(6);
+        let _ = f.serve(&mut Gate::default(), 10_000);
+        if interrupted {
+            f.routes[1]
+                .socket
+                .push_send(SendResult::Error(crate::sockets::ops::Errno::INTR));
+        }
+        f.routes[1].accept(6);
+        let mut gate = Gate {
+            deny_first: u32::from(!interrupted),
+            ..Gate::default()
+        };
+        let Fixture { routes, sender, .. } = &mut f;
+        let budget = Budget {
+            bytes: 300,
+            ..CATCH_UP
+        };
+        let done = sender.catch_up(&mut Lent(routes), &mut gate, budget);
+        assert_eq!((done.submitted, gate.exposures), (3, 4));
+        assert_eq!(
+            (sender.pending(0, 1), sender.pending(1, 1)),
+            (Some(3), Some(0))
+        );
+        let done = sender.catch_up(&mut Lent(routes), &mut gate, CATCH_UP);
+        assert_eq!(done.submitted, 3);
+    }
 }
 
 /// #301 guard at every route's exposure: a close that lands between the
@@ -475,7 +624,12 @@ fn a_head_at_no_routes_front_leaves_the_lane_ineligible() {
     f.routes[0].accept(2);
     let mut gate = Gate::default();
     let Fixture { routes, sender, .. } = &mut f;
-    assert_eq!(sender.catch_up(&mut Lent(routes), &mut gate).submitted, 1);
+    assert_eq!(
+        sender
+            .catch_up(&mut Lent(routes), &mut gate, CATCH_UP)
+            .submitted,
+        1
+    );
     let report = f.serve(&mut Gate::default(), 1000);
     assert_eq!(served(&report, 2), [100, 0]);
     assert_eq!(f.sender.debited(0), Some(128));
@@ -594,7 +748,12 @@ fn a_blocked_route_is_out_for_the_catch_up() {
     let calls = f.routes[0].socket.send_calls();
     let mut gate = Gate::default();
     let Fixture { routes, sender, .. } = &mut f;
-    assert_eq!(sender.catch_up(&mut Lent(routes), &mut gate).submitted, 0);
+    assert_eq!(
+        sender
+            .catch_up(&mut Lent(routes), &mut gate, CATCH_UP)
+            .submitted,
+        0
+    );
     assert_eq!(f.routes[0].socket.send_calls(), calls + 1);
 }
 
@@ -637,7 +796,12 @@ fn a_close_between_routes_stops_the_later_route() {
     assert_eq!(f.sender.pending(0, 1), Some(1));
     assert_eq!(gate.left, [1, 0, 0, 0]);
     let Fixture { routes, sender, .. } = &mut f;
-    assert_eq!(sender.catch_up(&mut Lent(routes), &mut gate).submitted, 0);
+    assert_eq!(
+        sender
+            .catch_up(&mut Lent(routes), &mut gate, CATCH_UP)
+            .submitted,
+        0
+    );
     assert_eq!(f.sender.pending(0, 1), Some(1));
 }
 
@@ -655,7 +819,12 @@ fn catch_up_never_sends_above_the_debited_position() {
     assert_eq!(served(&report, 1), [100]);
     let mut gate = Gate::default();
     let Fixture { routes, sender, .. } = &mut f;
-    assert_eq!(sender.catch_up(&mut Lent(routes), &mut gate).submitted, 0);
+    assert_eq!(
+        sender
+            .catch_up(&mut Lent(routes), &mut gate, CATCH_UP)
+            .submitted,
+        0
+    );
     assert_eq!(
         (f.sender.pending(0, 0), f.sender.pending(0, 1)),
         (Some(1), Some(1))
@@ -687,7 +856,7 @@ fn a_catch_up_failure_is_reported() {
         .push_send(SendResult::Error(crate::sockets::ops::Errno::BADF));
     let mut gate = Gate::default();
     let Fixture { routes, sender, .. } = &mut f;
-    let done = sender.catch_up(&mut Lent(routes), &mut gate);
+    let done = sender.catch_up(&mut Lent(routes), &mut gate, CATCH_UP);
     assert_eq!(done.submitted, 0);
     // One route of two: kept for its control path, not a stop.
     assert_eq!(done.failure, None);
@@ -991,7 +1160,7 @@ fn a_failed_route_is_flushed_once_per_call_and_keeps_its_first_failure() {
     assert_eq!(routes.0[0].flushes, 1, "out after its failure in serve");
     // Route 0 lags at the debited position on both lanes; it fails again on
     // lane 0 and takes no flush for lane 1.
-    let done = routed.catch_up(&mut routes, &mut Gate::default());
+    let done = routed.catch_up(&mut routes, &mut Gate::default(), CATCH_UP);
     assert_eq!(done, CatchUp::default());
     assert_eq!(routes.0[0].flushes, 2, "out after its failure in catch_up");
     let failures = routed.take_failures();
@@ -1179,12 +1348,17 @@ fn a_blocked_waiting_route_is_not_ready() {
     let _ = f.serve(&mut Gate::default(), 1000);
     let mut gate = Gate::default();
     let Fixture { routes, sender, .. } = &mut f;
-    let _ = sender.catch_up(&mut Lent(routes), &mut gate);
+    let _ = sender.catch_up(&mut Lent(routes), &mut gate, CATCH_UP);
     assert_eq!(f.sender.sole_holder(0), None, "no ready route waits");
     // Route 1 catches p0 up: ready, waiting with p256.
     f.routes[1].accept(1);
     let Fixture { routes, sender, .. } = &mut f;
-    assert_eq!(sender.catch_up(&mut Lent(routes), &mut gate).submitted, 1);
+    assert_eq!(
+        sender
+            .catch_up(&mut Lent(routes), &mut gate, CATCH_UP)
+            .submitted,
+        1
+    );
     assert_eq!(f.sender.sole_holder(0), Some(0));
     let Fixture { routes, sender, .. } = &mut f;
     sender
@@ -1328,7 +1502,12 @@ fn each_route_counts_what_it_submitted_and_the_drr_charges_once() {
     f.routes[1].accept(1);
     let mut gate = Gate::default();
     let Fixture { routes, sender, .. } = &mut f;
-    assert_eq!(sender.catch_up(&mut Lent(routes), &mut gate).submitted, 1);
+    assert_eq!(
+        sender
+            .catch_up(&mut Lent(routes), &mut gate, CATCH_UP)
+            .submitted,
+        1
+    );
     let counters = f.sender.counters(1).unwrap();
     // Late twice: its first copy went after route 0's in the same call.
     assert_eq!(

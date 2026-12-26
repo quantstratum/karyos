@@ -222,6 +222,15 @@ impl<O: SocketOps + Send + 'static> Local<O> {
         }
     }
 
+    /// The open TX half `tx` as one of this backend.
+    pub(crate) fn tx_half(&self, tx: SocketsTx<O>) -> Half<Self> {
+        Half::Tx(LocalHalf {
+            half: Box::new(tx),
+            device: Arc::clone(&self.device),
+            calls: Rc::new(self.calls.clone()),
+        })
+    }
+
     fn seats(&self, seats: Seats<Sockets<O>>) -> Seats<Self> {
         Seats {
             tx: LocalSeat {
