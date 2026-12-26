@@ -1158,6 +1158,30 @@ fn a_full_send_buffer_gets_the_kicks_that_its_completions_make_room_for() {
 }
 
 #[test]
+fn a_full_send_buffer_shows_over_polls_that_end_at_their_budget() {
+    let mut f = bounded_kernel(32);
+    f.endpoint.xsk_mut().unwrap().bound_send_buffer(64);
+    fill_ring(&mut f, 256);
+    // The ring needs eight kicks, and a poll may make three.
+    let kicks: Vec<u32> = (0..5).map(|_| poll_ops(&mut f, 3)).collect();
+    assert_eq!(kicks, [3, 3, 2, 1, 1]);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 192);
+}
+
+#[test]
+fn a_flush_adds_to_the_kicks_that_a_poll_left() {
+    let mut f = bounded_kernel(0);
+    fill_ring(&mut f, 64);
+    f.endpoint.xsk_mut().unwrap().take_per_kick(32);
+    assert_eq!(poll_ops(&mut f, 1), 1, "one of the two that the ring needs");
+    f.endpoint.xsk_mut().unwrap().take_per_kick(0);
+    fill_ring(&mut f, 64);
+    f.endpoint.xsk_mut().unwrap().take_per_kick(32);
+    assert_eq!(poll_ops(&mut f, 64), 3);
+    assert_eq!(f.endpoint.submitted(), 0);
+}
+
+#[test]
 fn the_end_of_the_ring_ends_the_wait_for_a_full_send_buffer() {
     let mut f = bounded_kernel(32);
     f.endpoint.xsk_mut().unwrap().bound_send_buffer(64);
