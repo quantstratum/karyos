@@ -525,6 +525,39 @@ fn of_agents_that_start_at_once_exactly_one_serves() {
     }
 }
 
+/// karyos#1629: an agent that ends removes its socket, and it does that
+/// without the lock. A start that meets it then finds the live agent or no
+/// socket: it never fails for a socket that is gone.
+#[test]
+fn a_start_while_the_agent_before_ends_finds_it_or_no_socket() {
+    let _serial = serial();
+    let dir = dir("handover");
+    let start = || Server::bind(ApiConfig::new(dir.clone(), vec![(own(), Role::Viewer)]));
+    let spin = |turns: u32| (0..turns).for_each(|_| std::hint::spin_loop());
+    for round in 0..4000u32 {
+        let old = start().unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let new = std::thread::scope(|scope| {
+            let new = scope.spawn(|| {
+                let _ = gate.wait();
+                spin(round % 40 * 10);
+                start()
+            });
+            let _ = gate.wait();
+            spin(round / 40 % 50 * 40);
+            drop(old);
+            new.join().unwrap()
+        });
+        match new {
+            Ok(server) => {
+                let _ = UnixStream::connect(server.path()).unwrap();
+            }
+            Err(ServeError::Live(_)) => {}
+            Err(error) => panic!("round {round}: {error:?}"),
+        }
+    }
+}
+
 /// karyos#1629: a start waits for another one that has the directory's
 /// lock. If the lock does not come, it fails, names the live agent if
 /// there is one, and leaves the socket alone.

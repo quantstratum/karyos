@@ -8,10 +8,11 @@
 //! - **Where.** `agent.sock` ([`SOCKET_NAME`]) in the API directory, which
 //!   is created with mode `0700` or must already be a private directory of
 //!   this uid; the socket has mode `0600`. A stale socket of this uid (one
-//!   that refuses connections) is replaced, whatever its mode; a live
-//!   agent's never is. Starts in one directory take turns by a `flock` of
-//!   it, held only during the start (karyos#1629), so nothing else may keep
-//!   one, for example a wrapper that runs the agent under `flock DIR`.
+//!   that refuses connections) is replaced, whatever its mode, if its
+//!   owner may write to it; a live agent's never is. Starts in one
+//!   directory take turns by a `flock` of it, held only during the start
+//!   (karyos#1629), so nothing else may keep one, for example a wrapper
+//!   that runs the agent under `flock DIR`.
 //! - **Who.** The peer's uid (`SO_PEERCRED`) is looked up in the role
 //!   table; a uid not in it is answered `not authorized`. Every role may
 //!   read; the roles bound the guard operations (M10b, item 2 interim:
@@ -771,8 +772,10 @@ impl Server {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
             Ok(metadata) => {
-                // The mode does not count: an agent that died between the
-                // bind and the chmod below left that of its umask.
+                // The mode is not checked: an agent that died between the
+                // bind and the chmod below left that of its umask. One that
+                // its owner may not write to still ends a start that is not
+                // root's, at the connect.
                 if !owned_socket(&metadata) {
                     return Err(ServeError::NotPrivate(
                         "the API socket path holds something other than an API socket",
@@ -783,6 +786,9 @@ impl Server {
                     Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
                         std::fs::remove_file(&path)?;
                     }
+                    // An agent that ended since then removed it: it does
+                    // that without the lock.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
             }
