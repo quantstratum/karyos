@@ -416,9 +416,9 @@ pub const RESET_BACKOFF_MIN: u64 = 1_000_000_000;
 /// The longest interval between two requested resets of an endpoint (ns).
 pub const RESET_BACKOFF_MAX: u64 = 60_000_000_000;
 
-/// How long a reset tries to bind the endpoint's own address again while it
-/// is in use, and how long after a retirement its address counts as still
-/// closing ([`Endpoints::vacated`]) (ns).
+/// Unstable until R-CORE-26. How long a reset tries to bind the endpoint's own
+/// address again while it is in use, and how long after a retirement its
+/// address counts as still closing ([`Endpoints::vacated`]) (ns).
 ///
 /// A closed socket can hold its port a little longer: a child process that
 /// the driver's process just started has a copy of it until its `exec`, and
@@ -490,7 +490,7 @@ impl EndpointCounters {
     }
 }
 
-/// The conductor's endpoint table.
+/// Unstable until R-CORE-26. The conductor's endpoint table.
 pub struct Endpoints<B: Backend> {
     entries: Vec<Entry<B>>,
     /// After the entries, so that it is dropped after the last endpoint.
@@ -678,14 +678,15 @@ impl<B: Backend> Endpoints<B> {
             .map(|entry| entry.local)
     }
 
-    /// Whether `bind`, a fixed port, belongs for a moment to an endpoint
-    /// that is retiring, being reset or waiting to reopen, so that a new one
-    /// there must wait. A retiring one keeps the address until both halves
-    /// come back (karyos#994) and the backend is done, and one that fails for
-    /// good until its halves are back. One that is being reset keeps it until
-    /// both agents hold the new halves: it opens there again, and while it
-    /// waits to reopen it has no socket, so a new endpoint would take its port
-    /// (karyos#1573). A port 0 bind never conflicts.
+    /// Unstable until R-CORE-26. Whether `bind`, a fixed port, belongs for a
+    /// moment to an endpoint that is retiring, being reset or waiting to
+    /// reopen, so that a new one there must wait. A retiring one keeps the
+    /// address until both halves come back (karyos#994) and the backend is
+    /// done, and one that fails for good until its halves are back. One that is
+    /// being reset keeps it until both agents hold the new halves: it opens
+    /// there again, and while it waits to reopen it has no socket, so a new
+    /// endpoint would take its port (karyos#1573). A port 0 bind never
+    /// conflicts.
     ///
     /// `multicast` is the group that the new endpoint joins, if any. Over a
     /// backend with isolated paths ([`Backend::isolates_paths`]) the endpoints
@@ -717,8 +718,8 @@ impl<B: Backend> Endpoints<B> {
             })
     }
 
-    /// Whether `endpoint` is failing for good: a half of it is still to come
-    /// back, and then it leaves the table.
+    /// Unstable until R-CORE-26. Whether `endpoint` is failing for good: a half
+    /// of it is still to come back, and then it leaves the table.
     #[must_use]
     pub fn is_failing(&self, endpoint: EndpointId) -> bool {
         self.entries
@@ -726,14 +727,13 @@ impl<B: Backend> Endpoints<B> {
             .any(|entry| entry.id == endpoint && matches!(entry.state, State::Failing { .. }))
     }
 
-    /// Whether an endpoint bound to `bind` retired less than
-    /// [`REOPEN_BOUND`] before `now` (driver clock, ns): its socket is
-    /// closed, but a copy of it can still hold the port, so a new endpoint
-    /// that finds the address in use may succeed a little later
-    /// (karyos#1573). A clock behind the retirement (stepped back) counts
-    /// as past it: the caller then gets the error of the open. The next
-    /// poll forgets the address, so it does not count again once the clock
-    /// has caught up.
+    /// Unstable until R-CORE-26. Whether an endpoint bound to `bind` retired
+    /// less than [`REOPEN_BOUND`] before `now` (driver clock, ns): its socket
+    /// is closed, but a copy of it can still hold the port, so a new endpoint
+    /// that finds the address in use may succeed a little later (karyos#1573).
+    /// A clock behind the retirement (stepped back) counts as past it: the
+    /// caller then gets the error of the open. The next poll forgets the
+    /// address, so it does not count again once the clock has caught up.
     #[must_use]
     pub fn vacated(&self, bind: std::net::SocketAddr, now: u64) -> bool {
         self.vacated

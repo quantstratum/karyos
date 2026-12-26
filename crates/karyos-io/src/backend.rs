@@ -1471,9 +1471,9 @@ pub enum OpenError {
 }
 
 impl OpenError {
-    /// Whether the address to bind is in use (`EADDRINUSE`): the only error
-    /// after which the same `reopen` can succeed a little later
-    /// (karyos#1573).
+    /// Unstable until R-CORE-26. Whether the address to bind is in use
+    /// (`EADDRINUSE`): the only error after which the same `reopen` can succeed
+    /// a little later (karyos#1573).
     #[must_use]
     pub fn address_in_use(&self) -> bool {
         matches!(self, Self::Os { errno, .. }

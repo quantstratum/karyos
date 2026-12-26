@@ -582,11 +582,12 @@ impl RepairPath {
         self.absorb.counts()
     }
 
-    /// Serves its pending jobs on `tx` within `budget`, which it spends
-    /// (bytes and word 0 loads), reading `readers` below each lane's NAK
-    /// bound in `sent_high`, at `now`. A lane in `closed` (its guard closed:
-    /// nothing more leaves the sender, GC-6) reads nothing: its jobs are
-    /// dropped, with no ERR. Returns the DRR report.
+    /// Serves its pending jobs on `tx` within `budget`, which it spends (bytes
+    /// and word 0 loads), reading `readers` below each lane's NAK bound in
+    /// `sent_high`, at `now`. A lane in `closed` (its guard closed: nothing
+    /// more leaves the sender, GC-6) reads nothing: its jobs are dropped, with
+    /// no ERR. Returns the DRR report. `X`, the TX half, is unstable until
+    /// R-CORE-26.
     pub fn serve<X: TxHalf, T: StreamTerms>(
         &mut self,
         tx: &mut X,
@@ -614,14 +615,14 @@ impl RepairPath {
 
     /// [`RepairPath::serve`] over the live routes of a routed publication
     /// (RP-11): `routes` holds, by route, the TX half of each live route
-    /// (`None` for one out of the live set or not open). Each repair
-    /// datagram is read once and submitted on every one of them, debited
-    /// once, at its first submission; a route that cannot take it skips
-    /// it, counted, and its receivers ask again by NAK. The job completes
-    /// once every live route has submitted or skipped each datagram. An
-    /// authenticated publication passes its `seal`: each copy is sealed in
-    /// its own TX frame, under a fresh envelope sequence (ADR-0086 section
-    /// 6), never on the shared read.
+    /// (`None` for one out of the live set or not open). Each repair datagram
+    /// is read once and submitted on every one of them, debited once, at its
+    /// first submission; a route that cannot take it skips it, counted, and its
+    /// receivers ask again by NAK. The job completes once every live route has
+    /// submitted or skipped each datagram. An authenticated publication passes
+    /// its `seal`: each copy is sealed in its own TX frame, under a fresh
+    /// envelope sequence (ADR-0086 section 6), never on the shared read. `X`,
+    /// the TX half, is unstable until R-CORE-26.
     pub fn serve_routes<X: TxHalf, T: StreamTerms>(
         &mut self,
         routes: &mut [Option<&mut X>],

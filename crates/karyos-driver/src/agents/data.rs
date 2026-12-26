@@ -1433,9 +1433,10 @@ impl<T: StreamTerms> Outbound<T> {
             .unwrap_or(0)
     }
 
-    /// Serves its repairs on `tx` within `budget`, which it spends, at
-    /// `now`; returns the heads submitted. Step 8 ERRs wait for
-    /// [`Outbound::drain_repair_replies`].
+    /// Serves its repairs on `tx` within `budget`, which it spends, at `now`;
+    /// returns the heads submitted. Step 8 ERRs wait for
+    /// [`Outbound::drain_repair_replies`]. `X`, the TX half, is unstable until
+    /// R-CORE-26.
     pub fn serve_repair<X: TxHalf>(
         &mut self,
         tx: &mut X,
@@ -2133,11 +2134,11 @@ impl<T: StreamTerms> Outbound<T> {
         self.timed.as_deref().map(|timed| timed.state.counts())
     }
 
-    /// One cycle: stage what each lane has committed, serve the lanes
-    /// within `budget`, and move each reader's registered position.
-    /// `consumption` gives, per lane, the least position every bound
-    /// receiver consumed: a reliable lane's restart position follows it
-    /// (it bounds nothing). Returns the work done.
+    /// One cycle: stage what each lane has committed, serve the lanes within
+    /// `budget`, and move each reader's registered position. `consumption`
+    /// gives, per lane, the least position every bound receiver consumed: a
+    /// reliable lane's restart position follows it (it bounds nothing). Returns
+    /// the work done. `X`, the TX half, is unstable until R-CORE-26.
     ///
     /// # Errors
     ///

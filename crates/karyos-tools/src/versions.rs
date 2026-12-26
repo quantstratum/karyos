@@ -83,9 +83,9 @@ pub fn current() -> Versions {
     current_with(&IoSchema::core())
 }
 
-/// [`current`] for a driver binary with backends of its own: a backend of
-/// [`BACKENDS`] is compiled when `schema` registers it, and one of another
-/// name is not listed.
+/// Unstable until R-CORE-26. [`current`] for a driver binary with backends of
+/// its own: a backend of [`BACKENDS`] is compiled when `schema` registers it,
+/// and one of another name is not listed.
 #[must_use]
 pub fn current_with(schema: &IoSchema) -> Versions {
     let registered = schema.names();
@@ -187,7 +187,8 @@ where
     intercept_with(args, &IoSchema::core())
 }
 
-/// [`intercept`] with the versions of [`current_with`].
+/// Unstable until R-CORE-26. [`intercept`] with the versions of
+/// [`current_with`].
 pub fn intercept_with<I, S>(args: I, schema: &IoSchema) -> Option<ExitCode>
 where
     I: IntoIterator<Item = S>,

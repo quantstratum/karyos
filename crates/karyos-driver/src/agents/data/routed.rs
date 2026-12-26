@@ -1028,10 +1028,11 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         self.tracks.get(lane).map(|track| track.high)
     }
 
-    /// Serves its repairs on every live route (RP-11): each route's TX
-    /// half in `halves` that is open at its epoch, not resetting and in the
-    /// live set, within `budget`, which it spends, at `now`. Returns the
-    /// heads submitted; 0 on one path (see [`Outbound::serve_repair`]).
+    /// Serves its repairs on every live route (RP-11): each route's TX half in
+    /// `halves` that is open at its epoch, not resetting and in the live set,
+    /// within `budget`, which it spends, at `now`. Returns the heads submitted;
+    /// 0 on one path (see [`Outbound::serve_repair`]). `B`, the backend of the
+    /// network, is unstable until R-CORE-26.
     pub fn serve_repair_routes<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
@@ -1713,8 +1714,9 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         Ok(staged)
     }
 
-    /// One cycle of a routed publication: as [`Outbound::serve`], over
-    /// every path's TX half in `halves` (module docs).
+    /// One cycle of a routed publication: as [`Outbound::serve`], over every
+    /// path's TX half in `halves` (module docs). `B`, the backend of the
+    /// network, is unstable until R-CORE-26.
     ///
     /// # Errors
     ///
