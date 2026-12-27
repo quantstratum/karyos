@@ -9,6 +9,747 @@ release may break APIs, wire formats and shared-memory layouts.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.10]: 2026-12-27
+
+### Added
+
+- The conformance suite tests a poll's handler above the C ABI: the ops
+  `subscription.poll_handler` and `cluster.poll_handler` take a handler that
+  keeps its items, polls its own object or fails, and six scenarios check
+  the inner poll's status, the failure that reaches the caller, what later
+  polls deliver, and the calling thread. A binding that ships a handler
+  offers `poll-handler` or `cluster-poll-handler`, and its manifest must
+  name `ships` for that feature, which the manifest's review checks. The
+  release gate takes one spelling of a driver's artifact digest and only
+  printable ASCII in its revision, so no driver counts twice (karyos#1475).
+
+- `karyos-archive`: `DeliveryOutcome::from_record` makes a delivery outcome
+  from the client's `OutcomeRecord`, so a `Port` outside the crate can
+  deliver outcomes into a session. A lane no stream has, a receiver on a
+  message kind and a lost count on a kind other than outcomes lost are each
+  refused with the new `DeliveryOutcomeError` (karyos#1553).
+
+- A conformance suite for network backends, `karyos-io-conformance` (step 8 of
+  ADR-0145), with a backend in memory over which it tests itself. It is internal
+  to the workspace, not published, and unstable until version 1.0 of the backend
+  contract is released (R-CORE-26). (#1566)
+- The text of `karyos_io::backend::driver::Backend` says when the address of an
+  endpoint and its share of the backend are free again. The address is free at
+  the latest after the next `Backend::poll` once the endpoint has ended. The
+  share waits for evidence that the device has nothing of the endpoint any more,
+  so a new endpoint can begin with fewer free slots than it asked for. (#1566)
+- The text of `karyos_io::backend::TxReport` says that the items of one queue
+  come back in the order of their commits, as they do over sockets. That of
+  `Backend::reopen` says which requests the driver makes: the address that the
+  endpoint had, or port 0 once that one was in use. (#1566)
+
+- The network driver of `karyos-driver` calls
+  `karyos_io::backend::driver::Backend::poll` once per duty cycle, also after a
+  network agent has failed (rule 9 of ADR-0145). When the backend answers that
+  nothing is left to serve, `do_work` returns the new
+  `DriverError::BackendEnded` once, the error log has a record with the new code
+  `BackendEnded` (16), and the driver is in its terminal state. Sockets never
+  answer that.
+- The driver's error log has a record with the new code `NetworkAgentFailed`
+  (15), once, when a network agent fails or panics, over any backend. (#1566)
+
+- `karyos_io::backend::OpenError` has the value `NoCapacity`: the backend has no
+  free queue or port left for another endpoint. The driver takes it as final, not
+  as `NetworkBusy`. `Backend::reopen` does not answer it for what the endpoint
+  had before its reset. Unstable until version 1.0 of the backend contract is
+  released (R-CORE-26). (#1566)
+- `QueueAssignment` has the value `BackendAssigned`, for a backend that gives its
+  endpoints their queues itself. The gauge `capability queue assignment` is 2
+  then, and `karyosd` logs `backend_assigned`. The enum is `#[non_exhaustive]`
+  since #1673, so a `match` on it needs a wildcard arm. Unstable until version
+  1.0 of the backend contract is released (R-CORE-26). (#1566)
+- The text of `Seat::close`, `Backend::reset` and `TxItemOutcome::Unknown` says
+  what a backend reports of the frames that were in flight at a close: only those
+  whose release it has not seen, as `Unknown`. A reset may leave such a frame out
+  while the device goes on and can still send it. (#1566)
+- The text of `PendingCause` allows both `GateDenied` and `NotAttempted` for an
+  item behind the ones that a permit covers. (#1566)
+- `Backend::detach_bound` also holds while an agent has no room for the call, or
+  has not opened its seat, of an endpoint that is failing or that has to be reset
+  or retired, so a backend learns that its last one has ended. The late half is called back as soon as
+  there is room; until then no other endpoint opens. The bound begins again when
+  the agent opens its seat, or takes a command while its queue has no room for the
+  call, since it works then. A reset that an agent asked for counts until no agent
+  is in its way. (#1566)
+
+- A binary can run the daemon of `karyos-tools` over a network backend of its
+  own (step 7 of ADR-0145): `Daemon::start_with` takes the options and a value
+  of any `karyos_io::backend::driver::Backend`, which does not have to be
+  `Send`. `Daemon`, `DaemonArchive`, `DaemonHost` and `DriverHost` have the
+  backend as a type parameter, whose default is the operating system's sockets,
+  and the functions of `Replications` and `Replicas` take a driver over any
+  backend: code that names no backend compiles and behaves as before. The type
+  parameter and `start_with` are unstable: a release may change them (R-CORE-26).
+- `versions::current_with` and `versions::intercept_with` of `karyos-tools`
+  report the backends that a given `IoSchema` registers, for a binary with
+  others than `karyosd`.
+- The sizing report says that the memory of a network backend that is not the
+  default one is not counted.
+- The daemon logs a duty cycle error also while its Archive stops, so the log
+  says why it ends when the backend ends then. (#1566)
+
+- The network driver of `karyos-driver` keeps to
+  `karyos_io::backend::driver::Backend::detach_bound` (rule 6 of ADR-0145): an
+  endpoint whose half its agent does not give back in that time fails for good
+  with the new `EndpointError::DetachBound`, and its address becomes free. One
+  that had failed before keeps its first error, and the driver's error log has a
+  record of its own for the late half, with the new code `EndpointHalfOverdue`
+  (17); `EndpointEvent::HalfOverdue` reports it to a caller of `Endpoints`. The
+  default, and the sockets backend, have no bound, so nothing changes for them.
+  (#1566)
+
+- An embedded driver can run its network over a backend of the caller (step 5 of
+  ADR-0145, #1566): `EmbeddedDriver::with_backend`, and on Linux
+  `EmbeddedDriver::with_ipc_backend`, take a value of any
+  `karyos_io::backend::driver::Backend`. `EmbeddedDriver` and
+  `NetworkShutdown` have the backend as a second type parameter, whose default,
+  `net::DefaultBackend`, is the operating system's sockets: code that names no
+  backend compiles and behaves as before. A driver over a backend whose halves
+  are not `Send` is not `Send` either. A backend given with a configuration
+  without a network is refused with `DriverError::BackendWithoutNetwork`. All
+  of this is unstable: a release may change it (R-CORE-26).
+- Redundant paths and `etf` declarations still need addresses that the
+  operating system knows, whatever the backend. Over a backend that is not the
+  default one, a channel refused for its paths names the first address that no
+  interface of the host has (`DriverError::UnknownInterface`). (#1566, #1603)
+
+- `karyos_io::backend::driver` has the traits `Backend` and `Seat`, with
+  `Seats`, `Progress` and `EndpointRequest`: how the driver opens, resets,
+  reopens and retires the endpoints of any backend, and hands each half to its
+  agent's thread without the half being `Send`.
+  `karyos_io::sockets::backend::Sockets` is the sockets backend behind them.
+  `OpenError` has two new values, `BoundExpired` and `HalvesNotJoined`. All
+  of it is unstable until version 1.0 of the backend contract is released
+  (R-CORE-26). (#1566)
+
+- `karyos_io::backend::driver` has the traits `TxHalf` and `RxHalf`: the calls
+  that the driver's agents make on the two halves of an endpoint beyond
+  `TxBackend` and `RxBackend`. The sockets halves implement them.
+  `SubmissionId::new`, `TxTicket::new`, `TxReport::writer`,
+  `ReportWriter::push` and `RxDatagram::new` are public, so a backend in
+  another crate can issue tickets, fill reports and lend datagrams.
+  `CapabilitySnapshot` and the types of its fields moved to that module and
+  stay available in `sockets::endpoint`. All of it is unstable until
+  version 1.0 of the backend contract is released (R-CORE-26). No behaviour changes. (#1566)
+
+- `ReturnReason::LinkDown`: a backend that keeps its endpoint open while the
+  link is down returns the items of a flush with it. `TxBackend` says what
+  such a wait means: a claim and a flush answer `NotActive`, every other call
+  goes on, and no reset is needed. The sockets backend does not wait for a
+  link, and nothing changes for it. (#1570)
+
+- The driver counter `endpoint reopens waited` counts the resets of a network
+  endpoint that found their own port in use and had to wait for it, once per
+  reset, whether the port was free in time or not. A wait that ends well leaves
+  no entry in the error log, so this is where an operator sees it. The
+  smallest `counters_capacity` that a driver accepts goes from 82 to 83.
+  (#1580)
+
+- An operator sees that a publisher moved to another port. A publisher on port 0
+  whose port another socket takes during a reset goes on at a new one, and a
+  receiver behind a firewall that knows only the old port is then lost later,
+  without a hint at the cause. The driver counter `endpoint ports moved` counts
+  each such move, and the error log has a record with the old and the new
+  address, with the new code `EndpointPortMoved` (18). The smallest
+  `counters_capacity` that a driver accepts goes from 83 to 84. For Rust
+  programs that drive the endpoint table themselves, `EndpointEvent` has the new
+  variant `Moved`: a `match` that names every variant no longer compiles until
+  it names this one too. (#1636)
+
+- `scripts/release-notices.py` writes and checks the third-party notices for a
+  package of another Cargo workspace that is built on the karyos crates, with
+  the reviewed tables of this repository: `--workspace`, `--package` and a free
+  name in `--artifact`, with `--features` and `--no-default-features` as for the
+  build. The file names the crates of that workspace, whose notices it does not
+  have. `--no-libraries` leaves out the section on shared libraries, for a
+  workspace that names those itself. A crate without a reviewed text is refused
+  there too. The notices of the artifacts of this repository do not change
+  (karyos#1643).
+
+- `karyos_tools::signals::stop_flag` registers `SIGTERM` and `SIGINT` and
+  gives the flag that `Daemon::run` takes, so a daemon built on
+  `karyos-tools` needs no signal handling of its own. Unstable, as
+  `Daemon::start_with` is. `karyosd` and `karyos-trace` use it and behave as
+  before (karyos#1670).
+
+- The contract of a network backend has a version of its own,
+  `karyos_io::backend::driver::SERVED_CONTRACT` (`ContractVersion`, `major.minor`),
+  now 1.0 and not released yet. `Backend` has the required constant `CONTRACT`: a
+  backend names there, in numbers, the version that it is written for. A core
+  serves a backend of the same major whose minor is not higher. A build that makes a
+  driver over a backend that does not fit fails, with a text that names both
+  versions; `cargo check` does not see it. The conformance suite compares the
+  backend under test and its peer in the same way, and its report names both
+  versions. `--versions` has the field `backend_contract` with the rule
+  `exact-major-min-minor` and with `released`, now `false`: until version 1.0 is
+  released the contract can change under the same number
+  (`SERVED_CONTRACT_RELEASED`). An older `karyos-tools compat` answers `not_covered`
+  for it, as for each field that it does not know. (#1673)
+
+- `scripts/frozen-backend` is a whole network backend outside the workspace, with
+  public items only, for version 1.0 of the backend contract. From the release of
+  that version on it changes only with a new major, so a gate that builds and runs
+  it shows that a backend of the same major still works. `make frozen-backend-check`
+  runs the conformance suite, a driver and, on Linux, a daemon over it, and is part
+  of `make pre-push`. It can also serve as an example. (#1673)
+
+- The conformance suite of the backend contract has a case for the release of an
+  item: one that a flush reported with `Release::AtSubmission` gets no
+  `TxEvent::Released`. The texts of both now say so. The meaning is the one that
+  `Release` had, so the version of the contract stays. (#1683)
+
+### Changed
+
+- `make miri` runs the `karyos-sys` log buffer tests in four shards, `miri-sys-log-buffer-1` to `miri-sys-log-buffer-4`, each its own CI job with a limit of 60 minutes; the single job took 163 to 358 minutes (karyos#1518). `make miri-sys-log-buffer` still runs all of them. The tests cost about 3.6 times less under Miri: `HeapWords::zeroed` fills its words in one step instead of one by one, which compiles to the same allocation and `memset` in a release build, the tests' payload patterns are built from one period of 256 bytes, and under Miri two tests of the receive owner run fewer rounds. A failed thread of a concurrent log buffer test now ends the test instead of leaving it to run until the job limit. `make miri-parts-check`, in `make pre-push` and CI, fails if a `karyos-sys` library test is in no part or if the CI matrix lacks a part.
+
+- The macOS CI job runs in a virtual machine on a Mac of the project, made for
+  one job and deleted after it, no longer on a GitHub-hosted runner. GitHub
+  cancels a job that waits too long for an arm64 Mac runner, which turned runs
+  of `main` red with nothing failed. On `main`, a newer merge replaces a
+  macOS job that is still pending. While that Mac is off the job waits, and
+  GitHub cancels it after 24 hours. (#1543)
+
+- Closing or merging a pull request cancels its CI run, which held the runners
+  that `main` needs. The push to `main` runs the same jobs on the merged
+  tree. (#1546)
+
+- `karyos-driver` agent threads now hold their endpoint halves in thread-local
+  `AgentHalves` / `NetworkHalves` tables rather than inside `AgentCore`, and
+  close and return the held halves on the agent thread when stopping or
+  failing (step 3 of ADR-0145, #1566). In `Shared` mode the driver takes the
+  halves out of both tables at once when an agent fails, not first at the close.
+  For callers of the agents: `do_work` of `SenderAgent`, `ReceiverAgent` and
+  `NetworkAgents` takes the table of halves, and always the same one for an
+  agent; `take_halves` of the two agents is gone, use that of the table or
+  `Stopped::halves`; `Endpoints::reclaim` takes the halves that the agents
+  gave back.
+
+- A network endpoint that retires, is being reset or fails for good makes an add
+  at its address wait only if both can be on the same interface: a multicast
+  group on another interface is not refused with `NetworkBusy`. This holds over a
+  backend that isolates paths (`Backend::isolates_paths`), such as the sockets of
+  Linux. Over any other one, such as the portable sockets, the add still waits.
+  The public `agents::endpoints::Endpoints::reserved` of `karyos-driver` takes the
+  multicast configuration of the add. (#1566)
+- An `etf` publication whose priority on the interface is held only by an
+  endpoint that fails for good or is about to retire is refused with
+  `NetworkBusy`, so the caller tries again, and not with `EtfPriorityShared`.
+  (#1566)
+
+- `Debug` of `EmbeddedDriver`, `NetworkShutdown`, `AgentRunner`, `StartError`,
+  `Stopped` and `LateAgent` of `karyos-driver` prints a short summary, not every
+  field, and asks nothing of the backend. (#1566)
+
+- The agents and the endpoint table of `karyos-driver` work over any
+  `karyos_io::backend::driver::Backend` (step 4 of ADR-0145, #1566). The network
+  driver runs over the operating system's sockets unless its caller gives it
+  another backend (`EmbeddedDriver::with_backend`). For callers of the
+  agents:
+  - The first type parameter of `NetworkAgents`, `AgentLinks`, `AgentRunner`,
+    `Endpoints` and the types around them is a `Backend`, such as
+    `Sockets<OsSocket>`, not a `SocketOps`.
+  - `Endpoints::new` takes the backend. `Endpoints::open` takes an
+    `EndpointRequest` and no socket.
+  - `AgentCommand::Attach` carries a `HalfSeat`, which the agent opens on its
+    own thread. `AgentEvent::Refused` has the error of a seat that did not open
+    instead of the half. `AgentEvent::Detached`, `Stopped::halves` and
+    `Endpoints::reclaim` carry a `HalfBack`, what a closed half gave back.
+  - `take_unread_halves` of the two agents is gone: `Endpoints::reclaim` drops
+    the seats that they did not read.
+  - `EndpointError::Split` is gone. A socket that cannot be duplicated gives
+    `EndpointError::Open`.
+- At a stop, an endpoint with a seat that no agent opened closes without a
+  retirement, so `NetworkShutdown::endpoints_retired` can be lower than before.
+  The new `NetworkShutdown::endpoints_dropped` counts it, and every other one
+  that did not retire, so the two make all that were open. The struct is
+  `#[non_exhaustive]` now, so code outside the crate cannot build it field by
+  field. Every descriptor still closes. An open that the backend refuses now
+  uses up an instance number. (#1566)
+
+- The public enum `agents::endpoints::EndpointError` of `karyos-driver` keeps
+  the reason of a backend: `Join` and `Drain` carry the `OpenError`, which the
+  driver's error log shows. The new `HalfMissing` stands for a half that gave
+  nothing back, and `Endless` for a reset or a retirement that returned more
+  items than an endpoint can hold. (#1566)
+
+- The network driver of `karyos-driver` asks a backend that answers
+  `Progress::NotYet` to a reset or a retirement again in the next duty cycle,
+  until it is done or gives an error (rule 5 of ADR-0145). The endpoint keeps its address meanwhile, and
+  waiting counts as no work. Sockets never answer it. (#1566)
+
+- While a network endpoint is being reset, a new publication or subscription on
+  its address that cannot share it is refused with `NetworkBusy`, so the caller
+  tries again. Before, it could get an address in use as a final error, although
+  the endpoint may be gone after the reset. One that can share the endpoint
+  still joins it. This also holds for sockets, for the short time of a reset.
+  (#1566)
+
+- The traits `TxHalf` and `RxHalf` of `karyos_io::backend::driver` have the
+  required method `failure`, with which the driver finds a half that stopped,
+  and `RxHalf` has another, `shared_recv_failed`, for an error that a handle of
+  `share_recv` received (ADR-0146 rule 12). A box of a half is a half, and the
+  seats of the sockets backend are boxes. `Seat::close` now says that such a
+  handle can still live when the half closes, and when the driver drops it. In
+  `karyos-driver`, the functions that send, such as `ControlRoutes::send`,
+  `Outbound::serve` and `RepairPath::serve_routes`, take any `TxHalf` instead of
+  `SocketsTx`. No behaviour changes, and the backend traits stay unstable until
+  version 1.0 of the contract is released (R-CORE-26). (#1566)
+
+- A stop of the network driver of `karyos-driver` waits for a backend that
+  answers `Progress::NotYet` (rule 10 of ADR-0145): once per millisecond it
+  polls the backend and asks every endpoint that is not done, until each one is
+  or fails. So `close_network`, and a drop of the driver, take as long as the
+  longest bound of the backend. The driver serves nothing meanwhile and its
+  heartbeat stands still. An endpoint that was being reset is dropped once its
+  reset is done. One that the backend cannot finish has a record in the error
+  log. Sockets are done at once.
+- For callers of the agents: `Endpoints::reclaim` takes the agents by value and
+  the driver clock. It drops the agents before the first retirement, so that no
+  receive shard still holds a socket then, also after an agent failed. An
+  endpoint that fails at the stop counts in `EndpointCounters::failed`. (#1566)
+
+- In the Rust API of the endpoint table (`karyos_driver::agents::endpoints`),
+  `Endpoints::retiring_at` is now `Endpoints::reserved`: it is also true for an
+  address whose endpoint waits for its port during a reset. `Endpoints::retire`
+  drops such an endpoint at once, without an `EndpointEvent::Retired`. (#1573)
+
+- `karyos_io::lanes::Left` has a new variant, `Dropped`: a flush gave the head
+  back because the link was down or the next hop was not resolved. A caller
+  that matches `Left` without a wildcard needs an arm for it. Such a head was
+  `Returned` before. (#1634)
+
+- The benchmark `r4_flood` reports what a poll costs by the number of datagrams
+  in it, up to p99.99 and the maximum, and the cost of one more datagram. The
+  time that the receiver waits for its receive shards or for verifiers is
+  measured apart and left out. The percentiles of the whole poll are gone: they
+  jumped between two levels from run to run, and a comparison of two builds
+  could show a loss or a gain that was not there. Each forged datagram now comes
+  at a random offset within its period, from a fixed seed that the report names;
+  the rate and the count stay the same. A median is given only for a number of
+  datagrams that at least 10 % of the polls with datagrams had. Over
+  receive shards the medians still differ between runs of one build, and the
+  report says to compare builds there only by the range over many runs. The new
+  figures are not comparable with the older ones (karyos#1637).
+
+- `karyos_protocol::lanes::drr` knows lanes that only a shared rate holds:
+  `Probe` gains `Payable` and `Held`, `Service` gains `Held`, and `Drr` gains
+  `waiting`. `LaneSource` gains `next_charge`, with a default, so that a visit
+  whose next head is above its deficit ends before the call budget is asked. In
+  `karyos-io`, `LaneGate::admits` no longer answers for the rate: the new
+  `LaneGate::rate` does, as a `HeadRate`, about the head the sender would send.
+  Its default is for a gate with no rate. A gate that has one must implement it,
+  and one that wraps another must pass it on. (#1644)
+
+- A backend can report a capability that the core has no field for, and a later
+  release can add capabilities without breaking a backend. These items of
+  `karyos_io::backend` are `#[non_exhaustive]` now. A `match` on one of the enums
+  needs a wildcard arm, and a struct is made with its constructor instead of a
+  literal; its fields can be set after that. Nothing changes for the sockets
+  backend. Unstable until version 1.0 of the backend contract is released
+  (R-CORE-26). (#1673)
+  - Enums: `Capability`, `CapabilityState`, `Reason`, `Platform`, `CopyMode`,
+    `QueueAssignment`, `InterfaceSel`, `ObservationPoint`, `ClockDomain`,
+    `BackendFailure`, `RxDropReason` and `EtfDrainError`; also `ErrEntry` and
+    `TxtimeCode` of `karyos_io::sockets::errqueue`.
+  - What a backend reports: `CapabilitySnapshot::new`, `ClockInfo::new`,
+    `Membership::new`, `Observation::new`, `RxDrop::new`,
+    `ObservationPoints::NONE` and `BufferSize::NOT_REQUESTED`.
+  - What a backend is given: `TxQueueConfig::new`, `EtfQueue::new` and
+    `MulticastConfig::new`.
+- `CapabilitySnapshot::set_state` gives the state of any capability.
+  `CapabilitySnapshot::state` now answers what was set for `PathMtu`, `UringRing`
+  and `XdpSocket`, which it always called `NotRequested`. These three have no
+  gauge, and a fallback of theirs is not counted. (#1673)
+
+### Fixed
+
+- Five concurrent log buffer tests could hang instead of failing when any
+  thread panicked. The three contract tests that pause a writer now keep
+  `resume_tx` inside the `thread::scope` closure so that a panic on the main
+  thread drops the sender and unblocks the writer. The region test now uses
+  `Team` so a panic of the writer ends the reader's `Pending` loop. The
+  observer test now sets a `poll_done` flag after `poll` returns so the
+  reclaimer does not spin for ever when `poll` returns before the copy hook
+  runs. (#1535)
+
+- `karyos-bench soak` and its smoke tests could fail while the run was healthy.
+  One slot quarantined by the exclusive publication's standing loan is now
+  accepted. More than one still fails, and so does one at the end of the run
+  that the loan does not explain. The baseline waits for a full
+  sampling pass, as the check at the end does. The tests that open files no
+  longer run while another test counts the descriptors of the process. (#1541)
+
+- `karyos-bench soak` could fail a healthy run with `drain_incomplete` when the
+  run ended on the padding of a term. The subscriber looked for its drain target
+  after a poll, so it could stop on a poll that ran before the padding was
+  written. It now looks before the poll, in both modes. (#1548)
+
+- The conformance suite's reference runner could fail
+  `op.poll.report.resumed` with `back_pressured` on a busy host. An offer
+  made before the embedded driver's next cycle met the limit of the last one,
+  and the runner did not try it again. It now retries `back_pressured` for up
+  to 10 s on every publication, serving its client, and `FORMAT.md` asks the
+  same of a binding's runner. No scenario and no library behaviour changes.
+  (#1551)
+
+- The `karyosd` test of what a kill leaves of a trace recording no longer
+  fails when the kill finds the recording sealed to its end, or its last
+  records not recorded yet. It kills the daemon only at a point where the
+  files hold an unsealed tail. `karyosd` itself is unchanged (#1552).
+
+- Every release archive now holds `THIRD-PARTY-NOTICES.txt`: the copyright
+  notices and licence texts of the crates and of the Rust standard library
+  inside it, those in comments of their source files too, and on Linux those of glibc and `libgcc_s`, which it links
+  dynamically. The archives carried only the licence of Karyos. A crate without
+  its licence text, or a shared library that nobody reviewed, stops the
+  release, and `make release-notices-check` finds it before. `scripts/verify-release.sh`
+  refuses an archive without the file or with a changed one, except the
+  archives of 0.1.0-alpha.4 to 0.1.0-alpha.9, which were published without it. (#1558)
+
+- `THIRD-PARTY-NOTICES.txt` of a release archive names the origin of code that
+  `aes`, `cmov`, `curve25519-dalek`, `libc`, `once_cell`, `rustix`, `sha2`, `tracing-subscriber`,
+  `typenum`, `winnow` and `zeroize` took from others without a copyright line
+  (`deps/notices/adapted.tsv`). A comment that says that code came from others
+  stops the release until a row for it is written or `deps/notices/remarks.tsv`
+  says why none is needed. `make release-notices-check` compares the notices of
+  the standard library with its sources. The script finds more forms of a notice
+  in the sources of a crate, keeps the terms that blank lines split from it, and
+  reads the tests, benchmarks and examples of a crate too.
+  `scripts/verify-release.sh` compares the file as bytes, so that blank lines at
+  the end and NUL bytes are refused. (#1559)
+
+- The `libkaryos release artifact` CI jobs now run `cargo fetch --locked`
+  before `make libkaryos-release-check` so `scripts/release-notices.py` can
+  run `cargo metadata --offline --locked` with all workspace packages in the
+  registry cache. (#1562)
+
+- `Daemon::start` of `karyos-tools` refuses options that name another I/O
+  backend than `sockets`, with the new `StartError::Backend`. Options read with
+  a schema that registers another backend could name it, and the daemon ran over
+  sockets without a word. A `match` on `StartError` without a wildcard arm has to
+  name the new variant. `karyosd` itself registers only sockets, so nothing
+  changes for it. (#1566)
+
+- An `AgentRunner` of `karyos-driver` that is dropped without a stop now asks
+  its agents to stop. Before, their threads ran on while the caller kept the
+  links, and nothing could join them. The drop does not wait: use
+  `AgentRunner::stop` for that. (#1566)
+
+- While a network endpoint failed for good but a half of it was still out, a new
+  publication or subscription on its address could get the dying endpoint, or an
+  address in use as a final error. It is now refused with `NetworkBusy`, and
+  succeeds once the failed endpoint has gone. Over sockets, a half that never
+  comes back keeps the address busy until the driver closes. Two adds do not
+  answer `NetworkBusy`: a later path of a subscription and a NAK control group at
+  such an address are left out for the life of the subscription, and counted as a
+  failed path and a failed join, until #1606 tries them again. (#1566)
+
+- After a network endpoint failed for good, for example because another socket
+  took its port during a reset, the driver gave the dead endpoint to the next
+  publication or subscription on the same address: it sent or received nothing,
+  without an error, until the driver restarted. The next one now opens a new
+  endpoint. A publication whose endpoints have all failed reads the new
+  `NetworkPublicationState::EndpointFailed`, and the driver's error log records
+  each failed endpoint with its reason (`EndpointFailed`, code 13). Publications
+  and subscriptions that used it must be removed and added again.
+  `NetworkPublicationState` is now `#[non_exhaustive]`, so a `match` on it in
+  another crate needs a wildcard arm. (#1567)
+
+- When the receiving half of a network endpoint failed, for example because an
+  administrator destroyed its socket (`ss -K` on Linux), the driver did not
+  notice: nothing arrived on that address any more, for a subscription or for a
+  publication's status messages, without an error, until the driver restarted.
+  The driver now resets the endpoint, whichever half receives the error, also
+  with receive shards (at most once per second, and less often while it fails
+  again), and records it in the error log (`EndpointHalfFailed`, code 14).
+  (#1572)
+
+- A reset of a network endpoint could lose it for good when the program started
+  another process at that moment: the child holds a copy of the closed socket
+  until its `exec`, so the port was still in use, and the driver took that as a
+  final failure. The driver now tries the port again for up to one second, and
+  the publications and subscriptions on the endpoint go on. A port that another
+  program really holds still ends in a failure, and the error log says how long
+  the driver tried. An endpoint that nobody needs any more while it waits is
+  gone at once. In the same way, adding a publication or subscription at an
+  address whose last one was removed less than a second ago is now refused with
+  the retryable `DriverError::NetworkBusy` while the port is still in use,
+  instead of `DriverError::NetworkEndpoint`. (#1573)
+
+- When a half of a network endpoint and a network agent failed at about the
+  same time, the error log could miss the failed half (`EndpointHalfFailed`),
+  which can name the cause of the agent's failure. The driver now records it
+  also when the agent fails in the same cycle, by an error or a panic, when the
+  report was not read yet, and when the network closes before it was read. The
+  record then says that the driver no longer resets the endpoint. (#1585)
+
+- The sender asks every transmit half that it holds for its completions, once
+  in each duty cycle and also when it has nothing to send. So a backend that
+  gets its buffers back only through a completion no longer runs out of them,
+  and work of its own on that half waits for no datagram. The call counts as
+  work only for what came back. The new driver counter `network late send
+  failures` counts the datagrams that a device took and did not send. Sockets
+  report neither (ADR-0145; karyos#1588).
+
+- A publication with several destinations went silent for good after its
+  publisher did not run for longer than `image_liveness_timeout` (default 10 s),
+  for example a suspended machine, or after another socket took its ephemeral
+  port during an endpoint reset. It did not announce itself again to the
+  destinations it already had. Now it does, and each gets the stream again. After
+  a move to a new port, a reliable destination that is required, or that the
+  others wait for (`fc=min`, or in the group of `fc=tagged`), also gets what it
+  missed if it answers before it times out. Any other reliable destination that
+  answers in time gets it while the publisher still has it, and is otherwise
+  removed and reported as slow. A destination that timed out, as after a pause
+  longer than `image_liveness_timeout`, goes on at the current position and does
+  not get all it missed. A publication, with one destination or several, no
+  longer asks for another reset while it waits for its receivers after one.
+  (#1594)
+
+- A publication with destinations required by endpoint sent nothing to any
+  destination, for 20 s or for good, when a required receiver joined after
+  another receiver with the same receiver id. Without a configured identity this
+  was the usual case, since the first image of every driver has the same id. A
+  required destination now compares a receiver only with the one that joined at
+  that endpoint before. A required receiver that restarts is still refused, and
+  the new driver counter `status messages refused boot changed` counts its status
+  messages. The documentation of `ReceiverIdentity` says that the default id is
+  not unique between drivers. (#1605)
+
+- Evict the longest-silent path binding when a publication's `max_paths` places are full and an address has been silent for at least `path_evict_silent` (1 s by default), reporting it as lost to its owner instead of refusing a moved publisher for `path_liveness_timeout` (#1610).
+
+- When the send buffer of a socket stayed full, the first publications of a
+  driver could take all the room that got free, and the later ones that send
+  from the same socket sent nothing for as long as it lasted. Now they take
+  turns: the publication that was passed over most often on one of its
+  sockets sends first. (#1619)
+
+- While other publications kept the send buffer of a socket full, a removed
+  publication could not send its end of stream frame, and its receivers kept
+  their images until the liveness timeout. Now it is sent in the publication's
+  turn, and each destination and path gets one: those that found no room come
+  before any repeat, and so do those whose send was interrupted or answered
+  with a peer's error. A removal with a frame that still did not leave when it
+  ended, on one of several paths too, is counted on its own
+  (`removals_eos_unsent`), no longer in `removals_undrained`. (#1622)
+
+- While publications kept the send buffer of a socket full, the sender's path
+  heartbeats and session aborts found no room there. An idle path could look
+  dead to its receivers, and an abort could end at its deadline without being
+  sent. Now those that found no room get a small place at the start of the next
+  cycle. An abort that finds no room goes on at the same receiver as soon as
+  there is some; it no longer waits twice as long after each try. A receiver
+  that the kernel has no buffers for (`ENOBUFS`) is tried again at once and
+  holds up no other one. (#1624)
+
+- A publication over several paths sent at most one datagram per lane and cycle
+  on a path that had fallen behind. On a socket whose send buffer another
+  publication kept full, the path fell further behind and was taken out of use.
+  Now it sends there all that it still holds, at most eight datagrams per lane
+  and cycle, as long as they find room. For that,
+  `RoutedLaneSender::catch_up` of `karyos-io` takes a budget as a new
+  parameter. (#1625)
+
+- The driver's admission socket has mode `0600` from the moment it appears.
+  Before, a client that came while the driver started could get "the admission
+  socket is not a socket of this uid with mode 0600", a final error, for a
+  socket that was only not ready yet. Such a client now finds no socket, one
+  that refuses the connection, or the driver. A start also works after a driver
+  that died before it had set the mode: a socket of the same user that nobody
+  listens on is replaced whatever its mode, as long as its owner may write to
+  it. Two drivers that start in the same
+  directory at the same time now take turns by a lock of the directory, so
+  neither can remove the socket of the other; before, both could start and
+  clients reached only one of them. A start waits up to one second for that
+  lock and then fails. So nothing else may keep a `flock` of the socket
+  directory: a driver started as `flock <dir> karyosd --dir <dir>`, which
+  worked before, is now refused. Lock another file instead. (#1626)
+
+- `UringTx::reap` and `XdpEndpoint::poll_completions` now loop in `REAP` (64) stack-buffered chunks up to `budget.datagrams()` instead of capping at a single 64-completion reap per poll cycle (karyos#1628).
+
+- `karyos-agent` starts after an agent that died during its own start. Before,
+  such an agent could leave a socket with the mode of the umask, and every later
+  start failed with "the API socket path holds something other than an API
+  socket" until somebody removed the file. A socket of the same user that nobody
+  listens on is now replaced, whatever its mode, as long as its owner may write
+  to it. Only an unusual umask such as `0277` leaves one that still has to be
+  removed by hand, unless the agent runs as root. A start also no longer fails
+  if the agent before it ends at that moment and removes its socket. Agents that
+  start in the same directory at the same time now take turns by a lock of the
+  directory, so one serves and the others name it; before, one could remove the
+  socket of another, which then served a socket that nobody could reach. A start
+  waits up to one second for that lock and then fails. So nothing else may keep a
+  `flock` of the API directory: an agent started as
+  `flock <dir> karyos-agent --api-dir <dir>`, which worked before, is now
+  refused. Lock another file instead. (#1629)
+
+- After a backend had waited for its link, a publication with several
+  destinations could send datagrams again at a later endpoint reset that its
+  receivers had long consumed. A control tried during the wait closed its queue
+  and its route, and the next one opened them again. Neither happens now. The
+  sockets backend does not wait for a link, and nothing changes for it. (#1631)
+
+- Over a backend that waits for its link or resolves its next hop, a datagram
+  that a flush gave back stayed unknown to the repair path. If it was the last
+  one of a stream, its receivers did not get it until something else was
+  published, and a removal did not end as drained. It now counts as a datagram
+  lost on the way, and a repair sends it, under the guard and the rate of a
+  first send. A timed lane without cancel-on-deadline sends it late. With
+  cancel-on-deadline the lane aborts with `DeadlineMissed`; this can happen for
+  the first datagram to a next hop that is not resolved yet. The sockets
+  backend gives no datagram back like this, and nothing changes for it.
+  (#1634)
+
+- A datagram that no first send of a guarded publication carried, and that
+  then left for the first time as a repair, is checked and charged as a first
+  send: the guard word and the lease at its exposure, and the rate. It went
+  out free of the rate before: over redundant paths when a path that alone
+  held it was reset or left the live set, and on any path when it could not
+  be sealed or queued. A repair that the rate cannot pay for waits, and the
+  first sends of every lane wait behind it, so that it gets its tokens; other
+  repairs go on. A repair of what was sent, as a first send or as a repair,
+  stays free (karyos#1635).
+
+- A guarded publication with a small message burst no longer stops for good
+  when several small messages wait at once, or when a reset reads again
+  messages that had left apart: a datagram never starts more messages than
+  the burst. A datagram that was ready before a policy lowered the burst below
+  its messages pays for them in parts, at the rate (karyos#1638).
+
+- A publisher on trusted channels that moves back to an earlier port no longer
+  waits up to 10 s for its destinations. A receiver that still holds that path,
+  but has had no sign of life from it for 1 s (`path_evict_silent`), answers a
+  SETUP ANNOUNCE of the same publication from there with a fresh challenge. Only
+  the complete answer renews the path. Authenticated and encrypted channels are
+  as before. (#1639)
+
+- A start of `karyos-agent` no longer waits without a bound when the agent that
+  already runs in its directory does not accept connections and its queue is
+  full. It now ends with the error that names the live agent. (#1640)
+
+- On a publication with several lanes and a rate, a lane whose datagrams cost
+  more tokens than those of another could stop for good: the cheaper lane took
+  each token as it came, whether a datagram cost more messages or more bytes. A
+  lane that the rate held also lost what was left of its share. Now the rate
+  waits for the lane whose turn it is, and no other lane takes tokens meanwhile;
+  datagrams that need none go on. A held lane keeps its share, so lanes that are
+  always busy get the rate by their quanta, in charged bytes. A small datagram
+  may therefore wait for a large one of another lane that came to its turn
+  first. (#1644)
+
+- The AF_XDP backend no longer falls behind when a cycle sends more datagrams than the kernel takes in the system calls of its flushes: `poll_completions` now wakes the kernel as often as the waiting frames need, within its budget of operations, instead of once. It makes no such call when no frame waits. An implementation of `XskOps` needs the new method `tx_waiting` (karyos#1653).
+
+- A repair that waits for the rate of its guarded publication keeps its wait
+  until it leaves or ends: a round of repairs that stopped before it came to
+  that repair, at its budget or for lack of room, ended the wait, and first
+  sends could take the tokens (karyos#1657).
+
+- A repair that a path refuses, for example as too large, and that no other
+  path sends no longer keeps the younger repairs of its lane from being sent:
+  it is tried again after them (karyos#1659).
+- A repair request that goes before a later one of the same receiver no
+  longer lets newer requests go before older ones of other receivers
+  (karyos#1659).
+
+- Over redundant paths, a datagram that only one path held was given back
+  unsent when that path left. If it was the last one of its lane, no repair
+  could send it, since it was above the sent frontier: its receivers' NAKs were
+  refused, and on a reliable channel they closed the image after
+  `range_invalid_limit` of them. The frontier now passes such a datagram, but
+  never one that a path which can send still holds (#1663 says what counts for a
+  path that cannot). A repair sends it, under the guard and the
+  rate of a first send, and a removed lane still sends its EOS. The same holds
+  for a datagram that only a path being reset held while another path still
+  holds an earlier one. (#1661)
+
+- Over redundant paths, while the endpoint of one path was reset or had failed
+  for good, the heartbeats of the other path could announce a datagram that no
+  path had sent. The receivers' NAKs for it were refused, and on a reliable
+  channel they closed the image after `range_invalid_limit` of them. For
+  example, this happened when the reset waited for a port that was still in
+  use. What such a path holds now counts as abandoned as soon as another path
+  can send: the heartbeat announces it and a repair on the other path sends it,
+  under the guard and the rate. A heartbeat never announces more than that. On
+  an unreliable channel there is no repair, so such a datagram is lost, as
+  before. (#1663)
+- What a path with a failed endpoint held no longer keeps the EOS of a removed
+  lane, the effective close of a guard or the outcomes of a guarded publication
+  waiting. (#1663)
+- The outcome of a message that only such a path held is now `Unknown` as soon
+  as another path can send, also in a short reset. Before, the outcome waited
+  for the path to come back. `Unknown` does not mean lost: on a reliable
+  channel a repair may still deliver the message, and its outcome stays
+  `Unknown`. (#1663)
+
+- A datagram of a guarded publication pays the rate once, in every order of
+  exposure, result, reset and repair. When a reset cut its first send short,
+  it got its tokens back though it may have left; and a reliable lane that
+  read it again after a reset, or a repair of it, could pay a second time.
+  What a lane reads again after a reset takes no tokens now if it was paid
+  for. What one reset sends again without tokens is at most what the
+  publication still keeps for its receivers.
+  At least a second lies between two resets that the driver makes on its own.
+  After a reset a lane may pack its messages into other datagrams: one that
+  holds a message that was paid for and one that was not pays for both.
+  (#1664)
+- A datagram that has not provably left is checked by the guard and the lease
+  at the moment it is sent again, also as a repair and also when the result of
+  its first send, or of a repair, was unknown. Such a repair passed only the
+  look at the guard and the lease that each round of repairs begins with.
+  (#1664)
+
+- The wake-ups of karyos#1653 are not repeated for nothing while the kernel's send buffer is full: `poll_completions` of the AF_XDP backend then wakes the kernel as often as the completions that came back make room for, and at least once, and not for every waiting frame in each call (karyos#1665).
+
+- A reliable publication goes on with its repairs after its repair queue
+  faults in a way that only a reset of the endpoint clears, for example after
+  a repair whose exposure the backend cannot prove. Before, it repaired
+  nothing more until something else reset the endpoint, so one datagram lost
+  after that could stop the stream. Now it asks for the reset itself, as it
+  does for a lane: over redundant paths of the endpoint of that path alone.
+  The new driver counter `network repair queues lost` counts these queues
+  (karyos#1667).
+
+- A lane goes on after faults that its backend reports late hold all its send
+  slots until a reset of the endpoint. Before, the lane could claim no slot, sent
+  nothing more, not even its heartbeat, and nothing asked for the reset. Now the
+  lane asks for it, on one path, over redundant paths for the endpoint of that
+  path alone, and toward several destinations, where an optional one is removed
+  after its limit of faults, as before. A control route with such a queue is
+  replaced. The sockets backend does not reach this state (karyos#1669).
+
+- Two tests of the admission socket could fail when another test started a
+  process at the same time: the child holds a copy of a closed
+  listener until its exec, so the next start finds a live driver. The tests now
+  wait until nobody listens. `listen` itself is unchanged. (#1675)
+
+- **Every release from 0.1.0-alpha.2 to 0.1.0-alpha.9 has this fault.** On a
+  network channel, one send error on an idle publication's heartbeat, for example
+  while the network is unreachable for a moment, stopped its heartbeats until the
+  publication sent new data, also when the network worked again. A receiver then
+  drops its image at the liveness timeout. The last frame of a removed
+  publication had the same fault: after one error the end of its stream never
+  left. No setting avoids it; before this release only new data on the lane
+  brings the heartbeats back. Now the heartbeats go on. Each error counts in
+  `send_faults`, and is tried again after a pause: an interval for a heartbeat,
+  an eighth of one for the last frame. Such frames carry no data, and their
+  errors do not count toward the limit that removes an optional destination:
+  only errors on data do, as before (#1677).
+
+- Two tests of a `karyos:ipc` stream with several lanes could lose a step that
+  they had asked their driver thread for. They then failed with no fault in the
+  driver, or passed without the reconfiguration that they test. The driver is
+  unchanged. (#1681)
+
+- The conformance suite of the backend contract finds a port for a second endpoint
+  also when the first one has port 65535 or one close to it. It searched only
+  above the first port, and such a case failed without a fault of the
+  backend. (#1686)
+
 ## [0.1.0-alpha.9]: 2026-12-22
 
 ### Added
