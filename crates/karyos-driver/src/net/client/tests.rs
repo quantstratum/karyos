@@ -991,6 +991,100 @@ fn a_lost_client_takes_its_network_resources_with_it() {
     panic!("the client's network resources outlived it");
 }
 
+/// karyos#1571: when a single-path subscription and a two-path subscription
+/// share only the first endpoint, failing that endpoint reads true for the
+/// single-path one (every endpoint failed) but false for the two-path one
+/// (the second endpoint is still alive). The order of addition does not matter.
+#[test]
+fn a_subscription_with_a_shared_endpoint_reads_false_while_the_other_endpoint_is_alive() {
+    use std::net::IpAddr;
+    // Paired-path subscriptions need two different interfaces; skip on hosts
+    // that only have the loopback.
+    fn second_address() -> Option<IpAddr> {
+        let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        socket
+            .connect((std::net::Ipv4Addr::new(192, 0, 2, 1), 9))
+            .ok()?;
+        let addr = socket.local_addr().ok()?.ip();
+        (!addr.is_loopback() && !addr.is_unspecified()).then_some(addr)
+    }
+    let Some(second) = second_address() else {
+        crate::test_ports::skipped(
+            "host",
+            "no non-loopback address for the second path of a paired subscription",
+        );
+        return;
+    };
+
+    let mut driver = fixed_port_driver();
+    // The standard UDP backend does not isolate paths; override for this test.
+    driver.net.as_mut().unwrap().assume_isolated_paths();
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+    let p1 = port();
+    let p2 = port();
+    let single_uri = format!("karyos:udp?endpoint=127.0.0.1:{p1}");
+    // Paired-path URI: first path on loopback (shared with single_uri),
+    // second path on the host's non-loopback address.
+    let paired_uri = format!(
+        "karyos:udp?paths={loopback}@{loopback}:{p1};{second}@{second}:{p2}"
+    );
+
+    // Add single-path first, then two-path.
+    let mut single_client = driver.connect().unwrap();
+    let mut paired_client = driver.connect().unwrap();
+    let mut outcomes = Vec::new();
+
+    let single_seq = single_client
+        .add_network_subscription(&single_uri, 10, karyos_protocol::cnc::SubscriberRole::Optional)
+        .unwrap();
+    let paired_seq = paired_client
+        .add_network_subscription(&paired_uri, 11, karyos_protocol::cnc::SubscriberRole::Optional)
+        .unwrap();
+
+    run(
+        &mut [&mut driver],
+        &mut [&mut single_client, &mut paired_client],
+        &mut outcomes,
+        |outcomes, _| {
+            [single_seq, paired_seq]
+                .iter()
+                .all(|seq| outcomes.iter().any(|(_, found, _)| found == seq))
+        },
+    );
+    let single_reg = match take_of(&mut outcomes, 0, single_seq) {
+        karyos_client::Outcome::NetworkSubscription { registration, .. } => registration,
+        other => panic!("expected NetworkSubscription, got {other:?}"),
+    };
+    let _paired_reg = match take_of(&mut outcomes, 1, paired_seq) {
+        karyos_client::Outcome::NetworkSubscription { registration, .. } => registration,
+        other => panic!("expected NetworkSubscription, got {other:?}"),
+    };
+
+    // Force p1 (the shared endpoint) to fail.
+    force_subscription_endpoint_failure(&mut driver, single_reg);
+
+    // After the failure broadcast, single reads true; paired reads false
+    // (its second endpoint at p2 is still alive).
+    run(
+        &mut [&mut driver],
+        &mut [&mut single_client, &mut paired_client],
+        &mut outcomes,
+        |_, clients| {
+            clients[0].network_subscription_endpoint_failed(single_reg)
+                && !clients[1].network_subscription_endpoint_failed(_paired_reg)
+        },
+    );
+    assert!(
+        single_client.network_subscription_endpoint_failed(single_reg),
+        "single-path sub: true (only endpoint failed)"
+    );
+    assert!(
+        !paired_client.network_subscription_endpoint_failed(_paired_reg),
+        "two-path sub: false (second endpoint still alive)"
+    );
+}
+
+
 /// W5b B5: a full receiver table refuses a client's network subscription
 /// at once, with `ResourcesUnavailable`.
 #[test]

@@ -3120,3 +3120,91 @@ fn schedule_stream_refuses_the_etf_route() {
         ))
     ));
 }
+
+/// karyos#1571: `publication_admission` does not return `EndpointFailed` for a
+/// publication in `Refused` state (whose paths never opened). The
+/// `state == Active` guard prevents misreporting slow or refused
+/// publications as failed.
+#[test]
+fn a_refused_publication_does_not_report_endpoint_failed_admission() {
+    use karyos_protocol::network::{Alias, Identity, TermParams};
+
+    let mut network = NetworkConfig {
+        threading: ThreadingMode::Shared,
+        ..NetworkConfig::default()
+    };
+    network.agents.publications = 2;
+    let mut driver = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(network),
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    let socket = receiver();
+    let destination = Destination::Unicast(socket.local_addr().unwrap());
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let foreign = Alias {
+        session_id: 99,
+        stream_id: 99,
+    };
+    let endpoint = crate::agents::EndpointId(999);
+    let (outbound, _log) = crate::agents::data::testing::outbound(
+        endpoint,
+        foreign,
+        socket.local_addr().unwrap(),
+        term,
+        1,
+        false,
+    );
+    // Fill one sender slot with a foreign publication the conductor does not track.
+    driver
+        .net
+        .as_ref()
+        .unwrap()
+        .links()
+        .sender
+        .post(|reply| crate::agents::AgentCommand::AddPublication {
+            reply,
+            publication: crate::sessions::send::Publication {
+                endpoint,
+                alias: foreign,
+                identity: Identity {
+                    driver_id: [0, 0],
+                    registration_id: 999,
+                    incarnation: 1,
+                },
+                term,
+                lane_count: 1,
+            },
+            outbound,
+            guard: None,
+            roles: None,
+        })
+        .unwrap();
+    // Add a publication through the conductor; the sender table is full (2 entries, 1 used).
+    let first = driver
+        .add_network_publication(aggregate(10, 1), &channel(destination.clone()))
+        .unwrap();
+    until(&mut driver, |driver| {
+        driver.network_publication_state(&first) == Some(NetworkPublicationState::Active)
+    });
+    // The sender table is now full: the second publication is refused.
+    let refused = driver
+        .add_network_publication(aggregate(11, 1), &channel(destination.clone()))
+        .unwrap();
+    until(&mut driver, |driver| {
+        driver.network_publication_state(&refused) == Some(NetworkPublicationState::Refused)
+    });
+    // A refused publication (paths never opened, local_address == None for all
+    // paths) must NOT report EndpointFailed: the state == Active guard applies.
+    let net = driver.net.as_ref().unwrap();
+    let admission = net.publication_admission(refused.registration());
+    assert_ne!(
+        admission,
+        Some(karyos_protocol::cnc::NetworkAdmission::EndpointFailed),
+        "refused publication must not report EndpointFailed"
+    );
+}

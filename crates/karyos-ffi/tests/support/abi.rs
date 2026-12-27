@@ -416,6 +416,10 @@ unsafe extern "C" {
         detail: *mut Detail,
     ) -> i32;
     fn karyos_publication_network_admission(publication: u64, admission: *mut u32) -> i32;
+    fn karyos_subscription_network_endpoint_failed(
+        subscription: u64,
+        failed: *mut u8,
+    ) -> i32;
     fn karyos_client_add_subscription_as(
         client: u64,
         uri: *const c_char,
@@ -942,6 +946,22 @@ pub fn publication_network_admission(publication: u64, null: bool) -> (i32, u32)
     // SAFETY: null or a live, aligned, writable `u32`.
     let status = unsafe { karyos_publication_network_admission(publication, out) };
     (status, admission)
+}
+
+/// `karyos_subscription_network_endpoint_failed`: the status and the value
+/// written, or `u8::MAX` where nothing was; with `null`, a null pointer
+/// (karyos#1571).
+pub fn subscription_network_endpoint_failed(subscription: u64, null: bool) -> (i32, u8) {
+    let mut failed = u8::MAX;
+    let out = if null {
+        core::ptr::null_mut()
+    } else {
+        &raw mut failed
+    };
+    // SAFETY: null or a live, aligned, writable `u8`.
+    let status =
+        unsafe { karyos_subscription_network_endpoint_failed(subscription, out) };
+    (status, failed)
 }
 
 /// `karyos_stream_options_init` with `stream_id` set: the status and the

@@ -74,7 +74,7 @@ What the alpha contains:
   none, and a product embeds the node in its own process.
 - **Management.** The local management agent (`karyos-agent`), its
   Prometheus exporter and the operator tools.
-- **C ABI.** `libkaryos` at ABI 0.1.10 with a conformance suite. The
+- **C ABI.** `libkaryos` at ABI 0.1.11 with a conformance suite. The
   language bindings are not part of this release.
 - **Building blocks:** a deterministic simulator and a benchmark harness.
 
@@ -217,7 +217,7 @@ serves it from `do_work`; a client process attaches with
 | `karyos-cluster` | Consensus, the Cluster node, service container, snapshots, replicated guards, standby | Implemented; a product's own process hosts the node, `karyosd` does not |
 | `karyos-cluster-sim` | Deterministic simulation of a Cluster | The public simulation surface |
 | `karyos` | Public facade | Re-exports the client API, with the clocks of timed publications (`karyos::schedule`); behind the `archive` and `cluster` features, off by default, the Archive's client (supported, as `karyos-archive`'s client surface is) and the Cluster's client (alpha, no compatibility promise yet); never the Archive's server side or the Cluster's node |
-| `karyos-ffi` | The C ABI, `libkaryos`; allowed `unsafe` in its boundary module `abi` only | ABI 0.1.10: clients, publications, subscriptions, the Archive's client and the Cluster client |
+| `karyos-ffi` | The C ABI, `libkaryos`; allowed `unsafe` in its boundary module `abi` only | ABI 0.1.11: clients, publications, subscriptions, the Archive's client and the Cluster client |
 | `karyos-tools` | `karyosd` and the operational binaries (`karyos-stat`, `karyos-errors`, `karyos-trace`, `karyos-catalog`, `karyos-replay`, `karyos-backup`, and `karyos-tools` with `probe`, `calibrate`, `compat`, `upgrade-evidence` and `replay diff`) | Implemented |
 | `karyos-agent` | Per-host management agent, API v1, Prometheus exporter (`karyos-agent`, `karyos-exporter`) | Implemented; attach is Linux only |
 | `karyos-otlp` | OTLP export of the agent's metrics | Implemented |
