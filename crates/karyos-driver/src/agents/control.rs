@@ -1442,9 +1442,10 @@ impl ControlRoutes {
                     .ok()
             });
         if claimed.is_none() {
-            // Nothing was queued: a protected route stays as it was, and so
-            // does any while the half is not active.
-            if !protected && !inactive {
+            // Nothing was queued: a protected route stays as it was, unless
+            // only a reset brings its queue back (karyos#1669), and so does any
+            // while the half is not active.
+            if !inactive && (!protected || super::only_reset_clears(tx, queue)) {
                 self.evict(tx, queue);
             }
             return Err(ControlSendError::Claim);

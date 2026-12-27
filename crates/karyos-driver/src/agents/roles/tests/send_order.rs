@@ -1489,11 +1489,12 @@ fn an_eos_that_failed_for_now_is_tried_again() {
     }
 }
 
-/// karyos#1622: a destination or path where the EOS failed for good never got
-/// it and is counted, once, also when the first try there found the socket
-/// full. One that got it, and where a repeat failed, is not.
+/// karyos#1622: a destination or path where every try of the EOS failed never
+/// got it and is counted, once, also when the first try there found the socket
+/// full. One that got it, and where a repeat failed, is not, nor is one that
+/// got it after a send error that passed (karyos#1677).
 #[test]
-fn an_eos_that_failed_for_good_is_counted() {
+fn an_eos_that_kept_failing_is_counted() {
     let sent = SendResult::Sent {
         sent: 1,
         error: None,
@@ -1505,11 +1506,32 @@ fn an_eos_that_failed_for_good_is_counted() {
     let later = SendResult::Error(Errno::NOBUFS);
     let destinations = [9, 10, 11].map(|host| SocketAddr::from(([10, 0, 0, host], 5000)));
     for (linger, interval, first, unsent, ends) in [
-        (0, INTERVAL, &[sent, denied, sent][..], 1, 1),
-        (0, INTERVAL, &[sent, full, denied, sent], 1, 2),
-        (0, INTERVAL, &[sent, denied, full, sent], 1, 2),
+        (0, INTERVAL, &[sent, denied, sent][..], 0, 3),
+        (0, INTERVAL, &[sent, full, denied, sent], 0, 4),
+        (0, INTERVAL, &[sent, denied, full, sent], 0, 3),
+        (
+            0,
+            INTERVAL,
+            &[&[sent, denied, sent][..], &[denied; 8]].concat(),
+            1,
+            11,
+        ),
+        (
+            0,
+            INTERVAL,
+            &[&[sent, full, denied, sent][..], &[denied; 8]].concat(),
+            1,
+            11,
+        ),
         (1_000, 1_000, &[sent, later, sent, denied], 1, 2),
-        (LINGER, INTERVAL, &[sent, denied, sent], 1, 101),
+        (LINGER, INTERVAL, &[sent, denied, sent], 0, 101),
+        (
+            LINGER,
+            INTERVAL,
+            &[&[sent, denied, sent][..], &[denied; 300]].concat(),
+            1,
+            101,
+        ),
         (
             LINGER,
             INTERVAL,
@@ -1537,7 +1559,6 @@ fn an_eos_that_failed_for_good_is_counted() {
             busy.rig.cycle(busy.now);
         }
         assert_eq!(busy.given_up(), (unsent, 0), "{linger}, {first:?}");
-        // It waits for nobody whose EOS failed for good.
         assert_eq!(cycles, ends, "{linger}, {first:?}");
     }
 
@@ -1547,11 +1568,12 @@ fn an_eos_that_failed_for_good_is_counted() {
     let (second, room) = busy.other.as_mut().unwrap();
     *room = 0;
     let second = second.observer();
-    second.push_send(denied);
-    for _ in 0..3 {
+    for _ in 0..16 {
+        second.push_send(denied);
+    }
+    for _ in 0..12 {
         busy.step(4);
     }
-    assert_eq!(second.remaining_sends(), 0);
     assert!(busy.eos(0).iter().any(|eos| eos.path == 0));
     assert_eq!(busy.given_up(), (1, 0));
 }

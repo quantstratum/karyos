@@ -1396,19 +1396,27 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                     Half::Tx(tx) if *held == endpoint => Some(tx),
                     _ => None,
                 });
-                if let Some(tx) = tx
-                    && self.write_heartbeat_on(tx, queue, lane, position, false)
-                        == HeaderSent::Submitted
-                {
+                let result = tx.map(|tx| self.write_heartbeat_on(tx, queue, lane, position, false));
+                if result == Some(HeaderSent::Lost) {
+                    self.route_lane_lost(index);
+                }
+                // An error that lasts is found by the path's next DATA, which
+                // takes it out of the live set (RP-8). Until then its
+                // heartbeats go on trying, an interval apart.
+                if result == Some(HeaderSent::Faulted) {
+                    self.counters.bump(|c| &mut c.send_faults, 1);
+                }
+                if result == Some(HeaderSent::Submitted) {
                     sent = sent.checked_add(1)?;
-                    if let Some(idle) = self
+                }
+                if matches!(result, Some(HeaderSent::Submitted | HeaderSent::Faulted))
+                    && let Some(idle) = self
                         .routed
                         .as_deref_mut()
                         .and_then(|routed| routed.tracks.get_mut(lane))
                         .and_then(|track| track.idle_since.get_mut(index))
-                    {
-                        *idle = Some(now);
-                    }
+                {
+                    *idle = Some(now);
                 }
             }
         }
@@ -1438,6 +1446,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             return EosSent::Tried {
                 submitted: 0,
                 missed: 0,
+                faulted: 0,
                 failed: 0,
             };
         };
@@ -1447,7 +1456,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 *slot = route.queues.get(lane).map(|queue| (route.endpoint, *queue));
             }
         }
-        let (mut submitted, mut missed, mut failed) = (0, 0, 0);
+        let (mut submitted, mut missed, mut faulted, mut failed) = (0, 0, 0, 0);
         for (index, slot) in queues.into_iter().enumerate() {
             let Some((endpoint, queue)) = slot else {
                 continue;
@@ -1465,6 +1474,14 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                         }
                     }
                     HeaderSent::Full | HeaderSent::Later => missed |= bit(index),
+                    HeaderSent::Faulted => {
+                        self.counters.bump(|c| &mut c.send_faults, 1);
+                        faulted |= bit(index);
+                    }
+                    HeaderSent::Lost => {
+                        self.route_lane_lost(index);
+                        failed |= bit(index);
+                    }
                     HeaderSent::NotSent => failed |= bit(index),
                 }
             }
@@ -1472,6 +1489,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         EosSent::Tried {
             submitted,
             missed,
+            faulted,
             failed,
         }
     }
@@ -1666,6 +1684,19 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         open
     }
 
+    /// A lane queue of route `index` is lost: only a reset of its endpoint
+    /// brings it back (karyos#1669).
+    fn route_lane_lost(&mut self, index: usize) {
+        if let Some(slot) = self
+            .routed
+            .as_deref_mut()
+            .and_then(|routed| routed.routes.get_mut(index))
+            && !std::mem::replace(&mut slot.needs_reset, true)
+        {
+            self.counters.bump(|c| &mut c.send_faults, 1);
+        }
+    }
+
     /// Stages `lane`'s committed frames on every route with room, each read
     /// once (module docs). Returns the datagrams read.
     fn stage_routes<B: Backend>(
@@ -1695,6 +1726,8 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         };
         let bound = usize::from(STAGED_PER_LANE);
         let mut staged = 0u32;
+        // The routes that refused a claim.
+        let mut refused = [false; MAX_ROUTES];
         loop {
             let from = reader.position();
             let fits = match limit {
@@ -1743,7 +1776,14 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 ) else {
                     continue;
                 };
-                *frame = tx.claim_tx(*queue, *mtu).ok();
+                match tx.claim_tx(*queue, *mtu) {
+                    Ok(claimed) => *frame = Some(claimed),
+                    Err(_) => {
+                        if let Some(refused) = refused.get_mut(route) {
+                            *refused = true;
+                        }
+                    }
+                }
             }
             if frames.iter().all(Option::is_none) {
                 break;
@@ -1908,6 +1948,27 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 1,
             );
             staged = staged.checked_add(1).ok_or(overflow.clone())?;
+        }
+        // With nothing staged on a route, no flush tells that the queue which
+        // refused a claim is lost, as on one path (karyos#1669). The lag rules
+        // would only take the path out and back, or, with one path left, wait.
+        for (held, half) in halves.iter_mut() {
+            let Half::Tx(tx) = half else {
+                continue;
+            };
+            let Some(route) = routed.routes.iter().position(|slot| slot.endpoint == *held) else {
+                continue;
+            };
+            if refused.get(route) != Some(&true) || routed.sender.pending(lane, route) != Some(0) {
+                continue;
+            }
+            if let Some(slot) = routed.routes.get_mut(route)
+                && let Some(queue) = slot.queues.get(lane)
+                && super::super::only_reset_clears(tx, *queue)
+            {
+                counters.bump(|c| &mut c.send_faults, 1);
+                slot.needs_reset = true;
+            }
         }
         Ok(staged)
     }
