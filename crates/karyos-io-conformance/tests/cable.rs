@@ -31,6 +31,8 @@ struct Bench {
     single: bool,
     /// Both ends are like a port.
     port: bool,
+    /// Both ends release the memory of a datagram after its flush.
+    later: bool,
     /// Says that it causes the faults of the link, and does nothing.
     idle: bool,
     /// How long a reset or a retirement may wait.
@@ -51,6 +53,7 @@ impl Bench {
             alone: false,
             single: false,
             port: false,
+            later: false,
             idle: false,
             bound: BOUND,
             late: false,
@@ -73,6 +76,9 @@ impl Harness for Bench {
         let (mut cable, mut other) = Cable::pair(self.bound);
         if self.port {
             (cable, other) = (cable.like_a_port(), other.like_a_port());
+        }
+        if self.later {
+            (cable, other) = (cable.releasing_later(), other.releasing_later());
         }
         self.other = Some(other);
         self.handle = Some(cable.handle());
@@ -159,6 +165,28 @@ fn a_device_like_a_port_passes() {
     assert!(report.is_good() && report.not_run() == 0, "{report}");
 }
 
+/// So does one that releases the memory of a datagram with a later event.
+#[test]
+fn a_device_that_releases_later_passes() {
+    let report = Suite::new(|| Bench {
+        later: true,
+        ..Bench::new()
+    })
+    .run();
+    assert!(report.is_good() && report.not_run() == 0, "{report}");
+}
+
+/// A second release of an item is seen, and the failure names the item.
+#[test]
+fn a_second_release_is_named() {
+    let mut suite = Suite::new(|| Bench::with(Defect::ReleasesAgain));
+    let name = "halves_release_what_they_sent_once";
+    let Outcome::Failed(error) = suite.run_one(name).unwrap().outcome else {
+        panic!("the defect is not seen");
+    };
+    assert!(error.starts_with("item 1 was released"), "{error}");
+}
+
 /// The order of the commits is also held over a device that always takes its lowest
 /// free slot.
 #[test]
@@ -173,7 +201,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 63] = [
+const DEFECTS: [(Defect, &[&str]); 64] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -234,6 +262,10 @@ const DEFECTS: [(Defect, &[&str]); 63] = [
     (Defect::PollsOn, &["halves_stay_within_their_budgets"]),
     (Defect::IgnoresBytes, &["halves_stay_within_their_budgets"]),
     (Defect::SpendsNothing, &["halves_stay_within_their_budgets"]),
+    (
+        Defect::ReleasesAgain,
+        &["halves_release_what_they_sent_once"],
+    ),
     (
         Defect::CountsOffered,
         &[

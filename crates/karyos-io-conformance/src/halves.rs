@@ -14,13 +14,14 @@ use karyos_io::backend::driver::{
 use karyos_io::backend::{
     Authority, BackendEpoch, Budget, CancelOutcome, ClaimError, Commit, CommitError,
     CompletionHandler, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, InstanceId,
-    OpenError, PendingCause, QueueError, ReturnReason, RouteError, RouteId, RxBackend, RxDatagram,
-    RxDrop, RxHandler, SenderGate, SenderToken, Spent, TX_REPORT_CAPACITY, TxBackend, TxEntry,
-    TxEvent, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    OpenError, PendingCause, QueueError, Release, ReturnReason, RouteError, RouteId, RxBackend,
+    RxDatagram, RxDrop, RxHandler, SenderGate, SenderToken, Spent, SubmissionId,
+    TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame, TxItemOutcome, TxOptions,
+    TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 
 use crate::harness::{Fault, Harness, Need};
-use crate::rig::cause;
+use crate::rig::{beside, cause};
 use crate::step::step;
 use crate::suite::{Body, Case};
 
@@ -51,6 +52,7 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         case("halves_carry_in_order", &[PEER], carry),
         case("halves_expose_what_the_gate_permits", &[PEER], permits),
         case("halves_stay_within_their_budgets", &[PEER], budgets),
+        case("halves_release_what_they_sent_once", &[PEER], releases),
         case("halves_do_not_send_what_came_back", &[PEER], came_back),
         case("halves_open_again_after_a_reset", &[PEER], reopens),
         case(
@@ -995,6 +997,69 @@ fn budgets<H: Harness>(harness: &mut H) -> Done {
     only(&mut there, &mut here, &[])
 }
 
+/// Hears whether an item of `done` is released once more.
+struct Releases {
+    /// The items whose storage was released with their submission.
+    done: Vec<SubmissionId>,
+    /// The first of them that an event names.
+    again: Option<(SubmissionId, SenderToken)>,
+}
+
+impl CompletionHandler for Releases {
+    fn event(&mut self, event: TxEvent) {
+        if let TxEvent::Released { id, token } = event
+            && self.done.contains(&id)
+        {
+            let _ = self.again.get_or_insert((id, token));
+        }
+    }
+}
+
+/// An item that a flush reported with [`Release::AtSubmission`] gets no
+/// [`TxEvent::Released`]: not until it arrived, and not in the next calls. An
+/// event after the last of these calls is not seen. For a backend that reports only
+/// [`Release::Deferred`] there is nothing to compare, and the case passes.
+fn releases<H: Harness>(harness: &mut H) -> Done {
+    /// Calls for the completions once everything arrived.
+    const MORE: u32 = 100;
+    let (mut here, mut there) = both(harness)?;
+    let (_, queue) = open_queue(&mut here.tx, there.local)?;
+    let items = queued(&mut here.tx, queue, 3)?;
+    let mut heard = Releases {
+        done: submit(&mut here, queue, &items)?
+            .iter()
+            .filter(|entry| {
+                let release = Release::AtSubmission;
+                entry.outcome == TxItemOutcome::Submitted { release }
+            })
+            .map(|entry| entry.ticket.id())
+            .collect(),
+        again: None,
+    };
+    step("the datagrams arrive");
+    let (began, mut more) = (Instant::now(), 0_u32);
+    while more < MORE {
+        // Not the poll of the side, which hears no event.
+        let _ = here.tx.poll_completions(PLENTY, &mut heard);
+        if let Some((id, token)) = heard.again {
+            return Err(format!(
+                "item {} was released at its submission, and an event releases it again: {id:?}",
+                token.get()
+            ));
+        }
+        let _ = here.rx.poll_rx(PLENTY, &mut here.came);
+        poll(&mut here.backend, here.began)?;
+        there.drive()?;
+        if there.came.0.len() >= items.len() {
+            more = more.saturating_add(1);
+        } else if began.elapsed() >= here.limit {
+            return Err(format!("no 3 datagrams arrive within {:?}", here.limit));
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    Ok(())
+}
+
 /// What a cancel and a close of a queue gave back never leaves.
 fn came_back<H: Harness>(harness: &mut H) -> Done {
     let (mut here, mut there) = both(harness)?;
@@ -1366,17 +1431,10 @@ fn ended<B: Backend>(side: Side<B>, items: &[Item]) -> Result<B, String> {
 /// A second endpoint beside the one at `local`. Its port is named, as for the
 /// second endpoint of the cases with a driver.
 fn second<B: Backend>(backend: &mut B, local: SocketAddr) -> Result<Opened<B>, String> {
-    let mut refused = "no port is left above the first one".to_owned();
-    (local.port()..=u16::MAX)
-        .skip(1)
-        .take(64)
-        .find_map(|port| {
-            let request = EndpointRequest::new(SocketAddr::new(local.ip(), port));
-            Opened::new(backend, &request, 2)
-                .map_err(|error| refused = error)
-                .ok()
-        })
-        .ok_or_else(|| format!("no second endpoint: {refused}"))
+    beside(local.port(), |port| {
+        let request = EndpointRequest::new(SocketAddr::new(local.ip(), port));
+        Opened::new(backend, &request, 2)
+    })
 }
 
 /// An endpoint sends and receives as before while the reset of another one of its
@@ -1592,6 +1650,15 @@ fn sends<S: Backend, R: Backend>(
 
 /// Submits the `items` of `queue`.
 fn leave<S: Backend>(from: &mut Side<S>, queue: TxQueueId, items: &[Item]) -> Done {
+    submit(from, queue, items).map(drop)
+}
+
+/// [`leave`], with the entries of the report.
+fn submit<S: Backend>(
+    from: &mut Side<S>,
+    queue: TxQueueId,
+    items: &[Item],
+) -> Result<Vec<TxEntry>, String> {
     let permit = u16::try_from(items.len()).unwrap_or(u16::MAX);
     let mut report = TxReport::new();
     same(
@@ -1599,9 +1666,11 @@ fn leave<S: Backend>(from: &mut Side<S>, queue: TxQueueId, items: &[Item]) -> Do
         &flush(&mut from.tx, queue, permit, &mut report),
         &FlushStop::Exposed,
     )?;
-    entries_are(&drain(&mut report), items, |outcome| {
+    let entries = drain(&mut report);
+    entries_are(&entries, items, |outcome| {
         matches!(outcome, TxItemOutcome::Submitted { .. })
-    })
+    })?;
+    Ok(entries)
 }
 
 /// The halves of two endpoints do not join, whichever of the two is the foreign
@@ -1871,4 +1940,33 @@ fn link<H: Harness>(harness: &mut H) -> Done {
     }
     only(&mut here, &mut there, &after)?;
     same("the epoch", &here.tx.capabilities().epoch, &epoch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cable::Cable;
+
+    /// The first endpoint has the last port, or the last but one while the last is
+    /// taken. A backend without room for a second one still says why.
+    #[test]
+    fn a_second_endpoint_opens_beside_the_last_port() -> Done {
+        for (first, taken) in [(u16::MAX, None), (u16::MAX - 1, Some(u16::MAX))] {
+            let at = |port| EndpointRequest::new(SocketAddr::new(Cable::address(), port));
+            let (mut cable, mut other) = Cable::pair(Duration::from_secs(1));
+            let _taken = taken
+                .map(|port| Opened::new(&mut other, &at(port), 1))
+                .transpose()?;
+            let one = Opened::new(&mut cable, &at(first), 1)?;
+            let two = second(&mut cable, one.local)?;
+            let below = first - 1;
+            assert_eq!((one.local.port(), two.local.port()), (first, below));
+
+            cable.handle().cause(Fault::NoRoom)?;
+            let refused = second(&mut cable, one.local).err();
+            let why = format!("no second endpoint: no endpoint: {}", OpenError::NoCapacity);
+            assert_eq!(refused, Some(why));
+        }
+        Ok(())
+    }
 }

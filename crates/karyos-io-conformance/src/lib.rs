@@ -23,6 +23,8 @@
 //! - a commit of a frame that was claimed before the link went down;
 //! - `share_recv` and `shared_recv_failed`;
 //! - `submit_borrowed`, and a queue with the timed route;
+//! - that an event releases each item which its flush reported with
+//!   `Release::Deferred`, and that only one does;
 //! - frames in flight at a close: that a reset names one of them is no failure,
 //!   and neither is that it names none;
 //! - that there is room for a new endpoint after a refused join, or after the end

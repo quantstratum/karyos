@@ -28,8 +28,8 @@ use karyos_io::backend::{
     CompletionOutcome, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, InstanceId,
     OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason, RouteError,
     RouteId, RxBackend, RxDatagram, RxHandler, RxOutcome, RxStop, SenderGate, SenderToken, Spent,
-    SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxFrame, TxItemOutcome, TxQueueConfig,
-    TxQueueId, TxReport, TxTicket,
+    SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame, TxItemOutcome,
+    TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::ops::Errno;
 
@@ -154,6 +154,8 @@ pub enum Defect {
     IgnoresBytes,
     /// A poll says that it spent nothing.
     SpendsNothing,
+    /// A poll of the completions releases again what a flush had released.
+    ReleasesAgain,
     /// A flush counts all that it offered, also what stayed or came back.
     CountsOffered,
     /// A flush counts one datagram more than it submitted.
@@ -296,6 +298,8 @@ struct Device {
     gone: bool,
     /// Behaves as [`Cable::like_a_port`] says.
     port: bool,
+    /// Behaves as [`Cable::releasing_later`] says.
+    later: bool,
     /// The endpoints that opened, with their inboxes.
     opened: Vec<(InstanceId, Weak<Inbox>)>,
     /// A port has not seen yet that an endpoint which is gone left it nothing.
@@ -563,6 +567,15 @@ impl Cable {
     #[must_use]
     pub fn like_a_port(self) -> Self {
         lock(&self.device.0).port = true;
+        self
+    }
+
+    /// This end as a device that holds the memory of a datagram after its flush,
+    /// which says [`Release::Deferred`]. A poll of the completions gives the slot
+    /// back and says so with [`TxEvent::Released`].
+    #[must_use]
+    pub fn releasing_later(self) -> Self {
+        lock(&self.device.0).later = true;
         self
     }
 
@@ -1062,6 +1075,7 @@ impl Seat for TxSeat {
             carried: 0,
             late: Vec::new(),
             used: Vec::new(),
+            released: Vec::new(),
             last: None,
         })
     }
@@ -1176,8 +1190,10 @@ pub struct Tx {
     carried: u64,
     /// What [`Defect::LeavesLate`] sends with the next flush.
     late: Vec<(SocketAddr, Vec<u8>)>,
-    /// Slots of a port that wait for a poll of the completions.
+    /// Slots that wait for a poll of the completions.
     used: Vec<u32>,
+    /// The items that the next polls of the completions name as released.
+    released: Vec<(SubmissionId, SenderToken)>,
     /// The last datagram that was submitted.
     last: Option<TxEntry>,
 }
@@ -1462,16 +1478,26 @@ impl TxBackend for Tx {
         };
         // The report has room for every candidate: at most its capacity.
         let tires = device.has(Defect::Tires);
-        let port = lock(&device.0).port;
+        let (port, later) = {
+            let device = lock(&device.0);
+            (device.port, device.later)
+        };
+        let release = if later {
+            Release::Deferred
+        } else {
+            Release::AtSubmission
+        };
+        let names = later || device.has(Defect::ReleasesAgain);
         let mut leaving = Vec::with_capacity(permitted);
         for item in queue.pending.drain(..permitted) {
-            let entry = item.entry(TxItemOutcome::Submitted {
-                release: Release::AtSubmission,
-            });
+            let entry = item.entry(TxItemOutcome::Submitted { release });
             let _ = writer.push(entry);
+            if names {
+                self.released.push((entry.ticket.id(), entry.token));
+            }
             outcome.submitted = outcome.submitted.saturating_add(1);
             outcome.bytes = outcome.bytes.saturating_add(u32::from(entry.len));
-            if port {
+            if port || later {
                 self.used.push(entry.ticket.id().slot());
             } else {
                 self.free.push(entry.ticket.id().slot());
@@ -1559,14 +1585,18 @@ impl TxBackend for Tx {
     fn poll_completions<H: CompletionHandler>(
         &mut self,
         budget: Budget,
-        _handler: &mut H,
+        handler: &mut H,
     ) -> CompletionOutcome {
+        let mut outcome = CompletionOutcome::default();
+        let most = usize::try_from(budget.datagrams()).unwrap_or(usize::MAX);
+        for (id, token) in self.released.drain(..most.min(self.released.len())) {
+            handler.event(TxEvent::Released { id, token });
+            outcome.events = outcome.events.saturating_add(1);
+        }
         let mut device = lock(&self.common.place.device.0);
         device.asked(self.common.place.snapshot.instance);
-        let mut outcome = CompletionOutcome::default();
         // Each slot that comes back is a datagram of which the driver hears.
-        let back = usize::try_from(budget.datagrams()).unwrap_or(usize::MAX);
-        let back = back.min(self.used.len());
+        let back = most.min(self.used.len());
         outcome.spent.datagrams = u32::try_from(back).unwrap_or(u32::MAX);
         self.free.extend(self.used.drain(..back));
         if !device.unproven {
