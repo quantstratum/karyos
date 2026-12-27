@@ -19,8 +19,10 @@ pub const SERVED_CONTRACT: ContractVersion = ContractVersion::new(1, 0);
 ///
 /// While it is `false`, the contract can change under the same number, also
 /// from one release of this crate to the next, and a backend that fits can fail
-/// to build. The release of version 1.0 makes it `true`. It is not part of the
-/// contract, and the comparison of the versions does not use it.
+/// to build. The release of version 1.0 makes it `true`. A change that raises
+/// [`SERVED_CONTRACT`] makes it `false` again, until that number is released.
+/// It is not part of the contract, and the comparison of the versions does not
+/// use it.
 pub const SERVED_CONTRACT_RELEASED: bool = false;
 
 /// Unstable until R-CORE-26. A version of the backend contract.
