@@ -12,7 +12,7 @@ deterministic simulator. The libraries' `unsafe` code is confined to
 (the crate table below; `karyos-ffi`'s tests also call its C ABI through
 `unsafe`), and the default build compiles no C.
 
-## Status: 0.1.0-alpha.9
+## Status: 0.1.0-alpha.10
 
 This is an early alpha for evaluation, not for production. APIs, wire
 formats, shared-memory layouts and the C ABI will change without notice.
@@ -27,16 +27,21 @@ for a driver in the consumer's own process, and not supported surface
 (karyos#1447). `karyos-feed` and `karyos-sbe`, published from
 0.1.0-alpha.9, are internal and unstable too, for external market data
 feeds, and not supported surface (karyos#1461). Depend on them by the
-exact pre-release, for example `karyos = "=0.1.0-alpha.9"`: a Cargo
+exact pre-release, for example `karyos = "=0.1.0-alpha.10"`: a Cargo
 pre-release does not match a plain `0.1` requirement. The `libkaryos` and
 `karyosd` archives for aarch64 and x86_64 Linux and aarch64 macOS, and the
 `karyos-agent` archives for the two Linux targets, are attached to the
-GitHub release of `v0.1.0-alpha.9`, each with a detached OpenPGP signature
+GitHub release of `v0.1.0-alpha.10`, each with a detached OpenPGP signature
 that `scripts/verify-release.sh` checks.
 
+Every release from 0.1.0-alpha.2 to 0.1.0-alpha.9 has a fault that this one
+corrects: after one send error an idle network publication sends no more
+heartbeats, and its receivers drop it (karyos#1677; release notes, "The idle
+heartbeat fault").
+
 A driver and its clients of 0.1.0-alpha.8 or earlier do not attach to
-those of this release over IPC: upgrade them together (release notes,
-"Upgrade order").
+those of this release over IPC: upgrade them together. Those of
+0.1.0-alpha.9 do (release notes, "Compatibility with 0.1.0-alpha.9").
 
 What the alpha contains:
 
@@ -89,10 +94,10 @@ a product or a language binding on the facade alone (karyos#1427).
 `karyos::cluster` is alpha, with no compatibility promise yet. Every other
 crate is internal and unstable in alpha, with no compatibility promise.
 
-The release notes list what is new since 0.1.0-alpha.8, what changes for
+The release notes list what is new since 0.1.0-alpha.9, what changes for
 an operator, the compatibility with it, the known limits and the evidence
 behind each claim:
-[RELEASE-NOTES-0.1.0-alpha.9.md](RELEASE-NOTES-0.1.0-alpha.9.md). The
+[RELEASE-NOTES-0.1.0-alpha.10.md](RELEASE-NOTES-0.1.0-alpha.10.md). The
 limits of each feature above are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Platforms
@@ -100,7 +105,7 @@ limits of each feature above are in [CHANGELOG.md](CHANGELOG.md).
 | Platform | What runs | Evidence for this alpha |
 | --- | --- | --- |
 | Linux, aarch64 | All alpha features, including cross-process IPC, the UDP transport, the Archive in `karyosd` and the conformance suite's Linux scenarios | Not run by this alpha's release gates; the conformance run on the released aarch64 Linux `libkaryos` archive is recorded after the tag (release notes, Evidence) |
-| Linux, x86_64 | All alpha features | The release gates that run in Docker (`rust:1.99`): the workspace tests with every feature, the immutable attribute's tests, Clippy, the netem tests, the conformance suite and the two-build wire compatibility gate against 0.1.0-alpha.8. The release notes, Evidence, give each result |
+| Linux, x86_64 | All alpha features | The release gates that run in Docker (`rust:1.99`): the workspace tests with every feature, the immutable attribute's tests, Clippy, the netem tests, the conformance suite and the two-build wire compatibility gate against 0.1.0-alpha.9. The release notes, Evidence, give each result |
 | macOS, arm64 | Embedded driver, the UDP transport and `libkaryos`; cross-process IPC and the Archive daemon are Linux only | The release gates that run on Apple silicon: `make pre-push`, the Loom models, Miri on `karyos-sys` and `karyos-ffi`, the simulator sweep and the `libkaryos` checks. The release notes, Evidence, give each result |
 
 Docker and virtual machines give functional evidence only. No latency or

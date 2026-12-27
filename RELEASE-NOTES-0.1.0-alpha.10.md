@@ -1,0 +1,326 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Karyos 0.1.0-alpha.10
+
+Prepared 2026-12-27; not published yet. It will be the eighth crates.io
+publication, of the same fourteen crates as 0.1.0-alpha.9.
+
+**Every release from 0.1.0-alpha.2 to 0.1.0-alpha.9 has a fault that this
+one corrects (karyos#1677).** On a network channel, one send error on the
+heartbeat of an idle publication stops its heartbeats, also when the network
+works again. A receiver then drops the image at its liveness timeout. A short
+network outage while a publication is idle is enough. See "The idle heartbeat
+fault".
+
+It changes no wire format, no file format and no C ABI. Its versions tuple
+(`--versions`) is that of 0.1.0-alpha.9:
+
+| Value | 0.1.0-alpha.9 | 0.1.0-alpha.10 |
+| --- | --- | --- |
+| Admission protocol | 8 | 8 |
+| C ABI | 0.1.10 | 0.1.10 |
+| Network frame | 1 | 1 |
+| Archive control | 1 | 1 |
+| Cluster log | 1 | 1 |
+| Group record | 2 | 2 |
+| Capture contract | 1 | 1 |
+| Archive durable formats | 1 | 1 |
+| Configuration | 1 | 1 |
+| Backend contract (new field) | none | 1.0, not released |
+
+What changes:
+- **A driver and a daemon over another network backend (karyos#1566,
+  ADR-0145).** `EmbeddedDriver::with_backend` and `Daemon::start_with` take
+  any `karyos_io::backend::driver::Backend`. The default is the operating
+  system's sockets, as before.
+- **The backend contract has a version, 1.0, which is not released
+  (karyos#1673, ADR-0147).** See "The backend contract".
+- **Failures of an endpoint are seen and repaired.** A failed receiving half
+  is reset (karyos#1572), a port in use for a moment does not end an endpoint
+  (karyos#1573), and a dead endpoint is not given to the next publication
+  (karyos#1567).
+- **A full send buffer is shared.** Publications take turns, and heartbeats,
+  aborts and the end of a stream find room (karyos#1619, karyos#1622,
+  karyos#1624, karyos#1625).
+- **Redundant paths, several destinations and guarded rates** go on after
+  resets that stopped or silenced them before (karyos#1594, karyos#1605,
+  karyos#1635, karyos#1638, karyos#1644, karyos#1661, karyos#1663,
+  karyos#1664, karyos#1667, karyos#1669).
+- **Every release archive has `THIRD-PARTY-NOTICES.txt`** (karyos#1558,
+  karyos#1559).
+
+## The idle heartbeat fault
+
+**Affected:** 0.1.0-alpha.2 to 0.1.0-alpha.9, every publication on a
+`karyos:udp` channel. IPC streams have no such heartbeat and are not affected.
+
+**What happens.** An idle publication sends a heartbeat each interval. When the
+send of one fails, for example with `ENETUNREACH`, `EHOSTUNREACH`, `ENETDOWN`
+or `EPERM`, its queue stays faulted and nothing clears it. No later heartbeat
+leaves until the publication sends new data on that lane. Without heartbeats a
+receiver drops its image at the liveness timeout. The last frame of a removed
+publication has the same fault: after one error the end of the stream never
+leaves, and the receiver keeps the image until its timeout.
+
+**What to do.** Upgrade the driver that publishes. No setting avoids the fault
+in an earlier release; there, new data on the lane brings the heartbeats back.
+
+**Now** the fault is cleared and counted in `send_faults`, and the frame is
+tried again after a pause.
+
+## The backend contract
+
+`karyosd --versions` of this release answers for `backend_contract`: version
+`1.0`, rule `exact-major-min-minor`, `"released":false`.
+
+**Version 1.0 is not released.** It can change under the same number, also in
+the next release. A network backend outside this repository pins the exact
+version: `karyos-io = "=0.1.0-alpha.10"`.
+
+**What a network backend must change since 0.1.0-alpha.9.** In 0.1.0-alpha.9 a
+complete backend could be written only inside `karyos-io`: the constructors of
+its tickets, reports and datagrams were private, and the driver took sockets
+alone. The signatures of the methods of `TxBackend` and `RxBackend` are the
+same. A backend now:
+1. implements `Backend`, a `Seat` for each half, `TxHalf` and `RxHalf` of
+   `karyos_io::backend::driver`, beside `TxBackend` and `RxBackend`;
+2. names the version that it is written for, in numbers:
+   `const CONTRACT: ContractVersion = ContractVersion::new(1, 0);`. A build
+   that makes a driver over a backend that does not fit fails; `cargo check`
+   does not see it;
+3. makes its tickets, reports and datagrams with `SubmissionId::new`,
+   `TxTicket::new`, `TxReport::writer`, `ReportWriter::push` and
+   `RxDatagram::new`, which are public now;
+4. makes `CapabilitySnapshot`, `ClockInfo`, `Membership`, `Observation`,
+   `RxDrop`, `TxQueueConfig`, `EtfQueue` and `MulticastConfig` with their
+   constructors, not with a literal, and has a wildcard arm in each `match` on
+   an enum that is `#[non_exhaustive]` now (`CHANGELOG.md`, karyos#1673, has
+   the list);
+5. keeps the rules that the documentation of these items states. The ones that
+   are new or were not written before:
+   - the items of one queue come back in the order of their commits;
+   - an item reported with `Release::AtSubmission` gets no
+     `TxEvent::Released`;
+   - `poll_completions` is called once in each duty cycle, also with nothing to
+     send;
+   - while the link is down, a claim and a flush answer `NotActive`, the items
+     of a flush return with `ReturnReason::LinkDown`, and every other call goes
+     on;
+   - `OpenError::NoCapacity` says that no queue or port is free, and
+     `Backend::poll` answers when nothing is left to serve;
+   - the address and the share of an ended endpoint are free again as
+     `Backend` says.
+
+`scripts/frozen-backend` in this repository is a whole backend with public
+items only, and can serve as an example. The conformance suite of the contract,
+`karyos-io-conformance`, is not published: it runs from a checkout of the tag.
+
+`EmbeddedDriver::with_backend`, `with_ipc_backend`, `Daemon::start_with` and
+`signals::stop_flag` are not part of the contract. They are unstable, and a
+release may change them.
+
+## Published crates
+
+In dependency order, which is also the order of the upload:
+1. `karyos-sys`
+2. `karyos-protocol`
+3. `karyos-trace`
+4. `karyos-codec`
+5. `karyos-codec-derive`
+6. `karyos-client`
+7. `karyos-io`
+8. `karyos-driver`
+9. `karyos-feed`
+10. `karyos-sbe`
+11. `karyos-archive`
+12. `karyos-cluster`
+13. `karyos-cluster-sim`
+14. `karyos`
+
+Depend on them by the exact pre-release, for example
+`karyos = "=0.1.0-alpha.10"`. A Cargo pre-release does not match a plain
+`0.1` requirement. Every other crate keeps `publish = false`.
+
+**A new build of `karyos-driver` 0.1.0-alpha.9 needs its lockfile.** The
+crates require each other as `0.1.0-alpha.N` and not as `=0.1.0-alpha.N`, but
+for the codec pair and `karyos-feed`. So once this release is on crates.io,
+Cargo resolves the dependencies of `karyos-driver = "=0.1.0-alpha.9"` to
+0.1.0-alpha.10 when there is no lockfile, and that does not compile: the driver
+uses parts of `karyos-io` that changed. Keep the `Cargo.lock`, or require
+`karyos-io`, `karyos-client`, `karyos-protocol` and `karyos-sys` at
+`=0.1.0-alpha.9` too, or move to this release. The other published crates of
+0.1.0-alpha.9 that depend on a Karyos crate compile over those of this one
+(Evidence); `karyos-sbe` requires `karyos-feed` exactly and was not tried.
+
+## Supported API
+
+The supported API is that of 0.1.0-alpha.9, with one addition:
+`karyos_archive`'s `DeliveryOutcome::from_record` makes a delivery outcome from
+the client's `OutcomeRecord` (karyos#1553). `karyos::embedded`,
+`karyos-driver`, `karyos-io`, `karyos-feed` and `karyos-sbe` are not supported
+surface.
+
+**Changes in crates that are not supported surface**, which can stop a build:
+- `karyos-driver`: `NetworkPublicationState` and `NetworkShutdown` are
+  `#[non_exhaustive]`, `EndpointEvent` has the new variants `HalfOverdue` and
+  `Moved`, and the agents and the endpoint table have a `Backend` as their
+  first type parameter.
+- `karyos-io`: `RoutedLaneSender::catch_up` takes a budget, `Left` has the
+  variant `Dropped`, `LaneGate` has `rate`, `XskOps` needs `tx_waiting`, and
+  the types of "The backend contract" are made with constructors.
+- `karyos-protocol`: `lanes::drr` has `Probe::Payable`, `Probe::Held` and
+  `Service::Held`.
+
+No check of source compatibility was run between the two releases.
+
+## What changes for an operator
+
+- **New records in the driver's error log:** `EndpointFailed` (13),
+  `EndpointHalfFailed` (14), `NetworkAgentFailed` (15), `BackendEnded` (16),
+  `EndpointHalfOverdue` (17) and `EndpointPortMoved` (18). 16 and 17 do not
+  occur over sockets.
+- **New driver counters:** `endpoint reopens waited`, `endpoint ports moved`,
+  `status messages refused boot changed`, `network late send failures` and
+  `network repair queues lost`. The smallest `counters_capacity` that a driver
+  accepts goes from 82 to 84; the default is 1024.
+- **`NetworkBusy` in more cases.** An add at an address whose endpoint is being
+  reset, fails or was just removed is refused with it and can be tried again,
+  where some gave a final error before (karyos#1566, karyos#1573).
+- **A lock of the directory at a start (karyos#1626, karyos#1629).** Two
+  `karyosd`, or two `karyos-agent`, that start in one directory take turns by a
+  `flock` of it. So `flock <dir> karyosd --dir <dir>`, which worked before, is
+  refused, and so is `flock <dir> karyos-agent --api-dir <dir>`: lock another
+  file. A start also replaces the socket that a dead process of the same user
+  left.
+- **`Unknown` as an outcome over redundant paths** can now come during a short
+  reset of one path. It does not mean lost (karyos#1663).
+- **`--versions`** has the field `backend_contract`.
+
+`CHANGELOG.md` has every defect that is fixed.
+
+## Compatibility with 0.1.0-alpha.9
+
+The two releases have one versions tuple, so both are the column `main` of
+`crates/karyos-tools/compat/matrix.toml`: admission over IPC, the network frame
+and the C ABI interoperate in both directions. The two-build gate checks that
+(Evidence).
+
+- **Upgrade order.** None is needed on a host: a driver of one release takes
+  clients of the other. The corrections of this release are nearly all in the
+  driver, so it is the driver that has to be upgraded, `karyosd` or the one
+  that a program embeds.
+- **Hosts can be upgraded one at a time.**
+- **0.1.0-alpha.8 and earlier** are refused over IPC in both directions, as by
+  0.1.0-alpha.9: RELEASE-NOTES-0.1.0-alpha.9.md, "Upgrade order".
+- **Files.** No version constant of a durable format changes.
+
+## Dependencies
+
+No third party package moves. `Cargo.lock` gains one package of the workspace,
+`karyos-io-conformance`, which is not published. `cargo tree --locked
+-e normal,build` over the fourteen crates lists the packages of 0.1.0-alpha.9:
+46 on x86_64 Linux, 44 on aarch64 Linux and 41 on aarch64 macOS.
+
+## libkaryos, karyosd and karyos-agent
+
+The archives will be attached to the GitHub release of `v0.1.0-alpha.10`.
+`scripts/release-libkaryos.sh` builds them at the tag for aarch64 and x86_64
+Linux and aarch64 macOS:
+
+- `libkaryos-0.1.10-0.1.0-alpha.10-<triple>.tar.gz`: the header, the static and
+  shared libraries, the pkg-config files, the conformance suite and the ABI
+  manifest. The ABI is 0.1.10, as in 0.1.0-alpha.9.
+- `karyosd-0.1.0-alpha.10-<triple>.tar.gz`: the driver daemon alone.
+- `karyos-agent-0.1.0-alpha.10-<triple>.tar.gz`: the management agent alone,
+  for the two Linux triples only.
+- `SHA256SUMS` per host.
+
+**Third party notices.** Each archive holds `THIRD-PARTY-NOTICES.txt`, the
+copyright notices and licence texts of what is inside it (karyos#1558). The
+archives of 0.1.0-alpha.4 to 0.1.0-alpha.9 were published without it.
+
+**Signatures.** One detached, armored OpenPGP signature per archive and per
+`SHA256SUMS`, as in 0.1.0-alpha.9:
+- They are made by the release key's signing subkey,
+  `6D5A2D0BD10CC1937935A016980D76322FF3691A`.
+- The release key, `706B03A2175635DF09E065C15782A6A9361489B6`, is the trust
+  root and the pin.
+
+To verify, put the files of one triple in an empty directory, with
+`SHA256SUMS-<triple>` and its `.asc` renamed to `SHA256SUMS` and
+`SHA256SUMS.asc`, and take the release key's public export of 2026-12-06
+(sha256
+`735952037492d973e0d8779adaf40cfff153c76b64ce5d846c7ea20485ef7e18`):
+
+```sh
+KARYOS_RELEASE_PUBKEY=karyos-release-key.asc \
+KARYOS_RELEASE_FINGERPRINT=706B03A2175635DF09E065C15782A6A9361489B6 \
+scripts/verify-release.sh <directory>
+```
+
+## Known limits
+
+**Over a backend that is not sockets**, redundant paths and `etf` declarations
+still need addresses that the operating system knows (karyos#1603).
+
+**A later path or a control group that is refused at the add** is left out for
+the life of the subscription (karyos#1606).
+
+**An endpoint that failed for good.** A client over IPC is not told
+(karyos#1571), and a multicast subscription goes on sending through a failed
+control endpoint (karyos#1569). The error log has the record.
+
+**A publisher that moves to another port.** Receivers registered at the old one
+wait for their timeout (karyos#1598).
+
+**AF_XDP.** A queue stays busy for some milliseconds after its socket closes, so
+a reopen can fail (karyos#1668).
+
+**The soak tests of 24, 48 and 72 hours were not run**, as for 0.1.0-alpha.9.
+They stay outstanding for 1.0.0 (karyos#1469).
+
+The other limits of RELEASE-NOTES-0.1.0-alpha.9.md, "Known limits", hold for
+this release too, but for one: scenarios now cover a poll handler that polls,
+that fails, and the thread that it runs on (karyos#1475).
+
+## Changes
+
+See the `0.1.0-alpha.10` section of `CHANGELOG.md`.
+
+## Evidence
+
+Functional evidence only. Docker and virtual machines say nothing about latency
+on physical hosts.
+
+**This table is not complete.** A row that says "Not run yet" is a gate that
+blocks the tag (`RELEASING.md`, "Evidence rules"). The rows that have run name
+their head.
+
+| Check | Command | Platform | Head | Result |
+| --- | --- | --- | --- | --- |
+| The local gate | `CHANGELOG_RELEASE=1 make pre-push` | macOS arm64 | none | Not run yet |
+| The Loom models marked `#[ignore]` | `make loom-full` | macOS arm64 | none | Not run yet |
+| Miri, `karyos-sys` | `cargo +nightly-2026-10-11 miri test -p karyos-sys --lib --locked` | macOS arm64 | none | Not run yet |
+| Miri, `karyos-ffi` | `cargo +nightly-2026-10-11 miri test -p karyos-ffi --locked` | macOS arm64 | none | Not run yet |
+| The simulator sweep | `make sim` (seeds 1 to 2000) | macOS arm64 | none | Not run yet |
+| The Linux tests | `scripts/linux-gate.sh --clean` (`make linux-gate`) | Docker, Linux | none | Not run yet |
+| The immutable attribute's tests | `KARYOS_LINUX_CAPS=LINUX_IMMUTABLE KARYOS_IMMUTABLE_REQUIRED=1 scripts/linux-test.sh -p karyos-sys -p karyos-archive -p karyos-tiering --all-features --locked --lib -- --include-ignored --skip measure_the_sync_cost` | Docker with `CAP_LINUX_IMMUTABLE` on ext4, Linux | none | Not run yet |
+| Clippy with every feature | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Docker, Linux | none | Not run yet |
+| The network impairment suite | `scripts/netem-test.sh` | Docker with `--cap-add NET_ADMIN`, Linux | none | Not run yet |
+| The C library package | `make libkaryos`, `make libkaryos-static-check`, `make libkaryos-copies-check` | macOS arm64 | none | Not run yet |
+| The binding conformance suite | `scripts/linux-test.sh -p karyos-ffi --all-features --locked --test conformance` | Docker, Linux | none | Not run yet |
+| The wire compatibility matrix | `scripts/compat-test.sh <worktree of v0.1.0-alpha.9> main` | Docker, Linux | none | Not run yet |
+| Forward-compatible error codes | `cargo test -p karyos-protocol --lib --locked -- an_undefined_refusal_code_decodes_as_unknown every_defined_code_round_trips_to_its_variant` | any | none | Not run yet |
+| The served backend contract | `cargo run --locked -p karyos-tools --bin karyosd -- --versions` | any | none | Not run yet |
+| Advisories, bans, licences and sources, `Cargo.lock` | `cargo deny check` | any | none | Not run yet |
+| Advisories, bans, licences and sources, `eval/raft-candidates/Cargo.lock` | `cargo deny --manifest-path eval/raft-candidates/Cargo.toml check` | any | none | Not run yet |
+| Advisories, bans, licences and sources, `bpf/karyos-xdp/Cargo.lock` | `cargo deny --manifest-path bpf/karyos-xdp/Cargo.toml check` | any | none | Not run yet |
+| Admission review of the published graph | `cargo tree --locked -e normal,build` over the fourteen published packages, with both feature sets and the three targets | any | none | Not run yet |
+| Joint package dry run | `cargo publish --dry-run --locked -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-driver -p karyos-feed -p karyos-sbe -p karyos-archive -p karyos-cluster -p karyos-cluster-sim -p karyos` | any | none | Not run yet |
+| Joint package dry run with the facade's features | the command above with `--features karyos/archive,karyos/cluster` | the same | none | Not run yet |
+| Packaged requirements and notice | `tar -xzOf target/package/tmp-crate/<crate>-0.1.0-alpha.10.crate <crate>-0.1.0-alpha.10/Cargo.toml` for each of the fourteen, and the notice in `karyos-sbe` | the archives of the two dry runs | none | Not run yet |
+| Crate names | `https://crates.io/api/v1/crates/<crate>` and `/owners` for the fourteen, anonymous, read only | crates.io | none | Not run yet |
+
+### After the tag
+
+Dated rows (`RELEASING.md`, "After the tag"). None yet.
