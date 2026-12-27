@@ -294,7 +294,9 @@ on physical hosts.
 
 **This table is not complete.** A row that says "Not run yet" is a gate that
 blocks the tag (`RELEASING.md`, "Evidence rules"). The rows that have run name
-their head.
+their head. The head of this branch differs from `f650d0be` in this file alone,
+and `f650d0be` from `02cd93a5` only in documentation and a comment of the
+compatibility matrix.
 
 | Check | Command | Platform | Head | Result |
 | --- | --- | --- | --- | --- |
@@ -310,16 +312,20 @@ their head.
 | The C library package | `make libkaryos`, `make libkaryos-static-check`, `make libkaryos-copies-check` | macOS arm64 | none | Not run yet |
 | The binding conformance suite | `scripts/linux-test.sh -p karyos-ffi --all-features --locked --test conformance` | Docker, Linux | none | Not run yet |
 | The wire compatibility matrix | `scripts/compat-test.sh <worktree of v0.1.0-alpha.9> main` | Docker, Linux | none | Not run yet |
-| Forward-compatible error codes | `cargo test -p karyos-protocol --lib --locked -- an_undefined_refusal_code_decodes_as_unknown every_defined_code_round_trips_to_its_variant` | any | none | Not run yet |
-| The served backend contract | `cargo run --locked -p karyos-tools --bin karyosd -- --versions` | any | none | Not run yet |
+| Forward-compatible error codes | `cargo test -p karyos-protocol --lib --locked --offline -- an_undefined_refusal_code_decodes_as_unknown every_defined_code_round_trips_to_its_variant` | macOS 27.3.1 arm64, rustc and cargo 1.99.0, clean clone | `f650d0be` | Exit 0: 2 passed, 0 failed; 7 s. Log sha256 `6ddbd34530cedf70904d73d761b7c9ffdf24c48f647c6454298187fc20db70b2`, one log for the rows that name it |
+| The served backend contract | `cargo run --offline --locked -p karyos-tools --bin karyosd -- --versions` | macOS 27.3.1 arm64, rustc and cargo 1.99.0, clean clone | `f650d0be` | Exit 0: release 0.1.0-alpha.10, admission 8, frame 1, C ABI 0.1.10, `"backend_contract":{"version":"1.0","released":false,"rule":"exact-major-min-minor"}`. The same log |
 | Advisories, bans, licences and sources, `Cargo.lock` | `cargo deny check` | any | none | Not run yet |
 | Advisories, bans, licences and sources, `eval/raft-candidates/Cargo.lock` | `cargo deny --manifest-path eval/raft-candidates/Cargo.toml check` | any | none | Not run yet |
 | Advisories, bans, licences and sources, `bpf/karyos-xdp/Cargo.lock` | `cargo deny --manifest-path bpf/karyos-xdp/Cargo.toml check` | any | none | Not run yet |
-| Admission review of the published graph | `cargo tree --locked -e normal,build` over the fourteen published packages, with both feature sets and the three targets | any | none | Not run yet |
+| Admission review of the published graph | `cargo tree --locked -e normal,build` over the fourteen published packages, with both feature sets and the three targets | macOS 27.3 arm64, cargo 1.99.0 | `02cd93a5` | 46, 44 and 41 packages outside the workspace on x86_64 Linux, aarch64 Linux and aarch64 macOS, the same with either feature set and the counts of 0.1.0-alpha.9. `Cargo.lock` differs from that of `v0.1.0-alpha.9` in no third party package. No log was kept |
 | Joint package dry run | `cargo publish --dry-run --locked -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-driver -p karyos-feed -p karyos-sbe -p karyos-archive -p karyos-cluster -p karyos-cluster-sim -p karyos` | any | none | Not run yet |
 | Joint package dry run with the facade's features | the command above with `--features karyos/archive,karyos/cluster` | the same | none | Not run yet |
 | Packaged requirements and notice | `tar -xzOf target/package/tmp-crate/<crate>-0.1.0-alpha.10.crate <crate>-0.1.0-alpha.10/Cargo.toml` for each of the fourteen, and the notice in `karyos-sbe` | the archives of the two dry runs | none | Not run yet |
 | Crate names | `https://crates.io/api/v1/crates/<crate>` and `/owners` for the fourteen, anonymous, read only | crates.io | none | Not run yet |
+| The crates build as a set, from their packages (additional) | `cargo package --locked --offline` over the fourteen crates in one command, then the same with `--features karyos/archive,karyos/cluster`. It packages and verifies as the joint dry run does, and asks the registry nothing; it does not replace those two rows | macOS 27.3.1 arm64, rustc and cargo 1.99.0, clean clone | `f650d0be` | Exit 0 each: 14 crates packaged and verified, 27 s and 8 s. The two runs made the same 14 archives (sha256). In them `karyos-codec` and `karyos-codec-derive` are required as `=0.1.0-alpha.10`, `karyos-feed` by `karyos-sbe` as `=0.1.0-alpha.10`; `karyos` has `archive = ["dep:karyos-archive"]` and `cluster = ["dep:karyos-cluster"]`, both dependencies optional; and `karyos-sbe` has the `THIRD-PARTY-NOTICES.md` of the tree. The same log |
+| The crates of 0.1.0-alpha.9 over those of this release (additional) | for each of `karyos-protocol`, `karyos-trace`, `karyos-client`, `karyos-io`, `karyos-driver`, `karyos-archive`, `karyos-cluster`, `karyos-cluster-sim` and `karyos` (with both features): its directory of `v0.1.0-alpha.9` in this tree, then `cargo check --offline -p <crate>` | Linux x86_64, cargo 1.99.0 | `02cd93a5` | `karyos-driver` does not compile, 19 error lines: literals of `TxQueueConfig`, which is `#[non_exhaustive]` now, and `RoutedLaneSender::catch_up`, among others. The other eight exit 0. "Published crates" says what it means for a user |
+| Parts of the local gate (additional) | `make` with `fmt-check`, `changelog-check` (`CHANGELOG_RELEASE=1`), `lint-sync`, `sign-release-check`, `release-checks-selftest`, `linux-gate-check`, `sim-arch-check`, `deps-check`, `release-notices-check`, `shipped-graph-check`, `control-plane-graph-check`, `otlp-graph-check`, `tiering-graph-check`, `cluster-backup-graph-check`, `cluster-sim-graph-check`, `sbe-graph-check`, `abi-manifest-check`, `xdp-manifest-check`, `header-check` and `miri-parts-check`, each alone | macOS 27.3 arm64 | `f650d0be` | Exit 0 each. `abi manifest: 0.1.10, 23 structs, 191 constants, 85 declarations: matches; the same as released ABI 0.1.10`. `sign-release-check` signs with throwaway keys only. No lint, test, Loom or build of the gate ran |
+| The compatibility matrix file (additional) | `cargo test --offline --locked -p karyos-tools --lib compat` | macOS 27.3.1 arm64, rustc and cargo 1.99.0, clean clone | `f650d0be` | Exit 0: 17 passed, 0 failed, `the_matrix_is_valid_and_main_is_this_build` among them. It runs no other release. The same log |
 
 ### After the tag
 
