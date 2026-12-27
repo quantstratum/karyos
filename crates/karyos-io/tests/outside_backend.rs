@@ -21,12 +21,11 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use karyos_io::backend::driver::{
-    Backend, BufferSize, CapabilitySnapshot, ClockInfo, CopyMode, EndpointRequest,
-    ObservationPoints, Platform, Progress, QueueAssignment, RxBack, RxHalf, Seat, Seats, TxBack,
-    TxHalf,
+    Backend, CapabilitySet, CapabilitySnapshot, ClockInfo, EndpointRequest, Progress, RxBack,
+    RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
-    Authority, BackendEpoch, BackendFailure, BorrowRejected, Budget, CancelOutcome,
+    Authority, BackendEpoch, BackendFailure, BorrowRejected, Budget, CancelOutcome, Capability,
     CapabilityState, ClaimError, ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected,
     CompletionHandler, CompletionOutcome, EtfQueue, Exposure, FlushOutcome, FlushRequest,
     FlushStop, GateDecision, InstanceId, OpenError, PathId, PendingCause, QueueError, Reason,
@@ -92,38 +91,18 @@ struct Frame<'a> {
 }
 
 fn halves() -> (Tx, Rx) {
-    let snapshot = CapabilitySnapshot {
-        instance: InstanceId::FIRST,
-        epoch: BackendEpoch::FIRST,
-        platform: Platform::current(),
-        copy_mode: CopyMode::Staged,
-        local: LOCAL,
-        interface: None,
-        queue_assignment: QueueAssignment::KernelSelected,
-        max_datagram: MAX_DATAGRAM,
-        observation_points: ObservationPoints {
-            send_return: false,
-            recv_return: false,
-        },
-        clock: ClockInfo {
+    let mut snapshot = CapabilitySnapshot::new(
+        InstanceId::FIRST,
+        BackendEpoch::FIRST,
+        LOCAL,
+        MAX_DATAGRAM,
+        ClockInfo {
             domain: ClockDomain::HostMonotonic,
             epoch: ClockEpoch::new(1),
             granularity_ns: 1,
         },
-        dont_fragment: CapabilityState::Active,
-        tx_batch: CapabilityState::NotRequested,
-        rx_batch: CapabilityState::NotRequested,
-        gso: CapabilityState::NotRequested,
-        gro: CapabilityState::NotRequested,
-        kernel_stamps: CapabilityState::NotRequested,
-        hardware_stamps: CapabilityState::NotRequested,
-        busy_poll: CapabilityState::NotRequested,
-        user_observations: CapabilityState::NotRequested,
-        send_buffer: BufferSize::NOT_REQUESTED,
-        recv_buffer: BufferSize::NOT_REQUESTED,
-        multicast: None,
-        enobufs_reported: false,
-    };
+    );
+    snapshot.dont_fragment = CapabilityState::Active;
     let wire = Wire::default();
     let tx = Tx {
         snapshot,
@@ -1252,4 +1231,21 @@ fn an_outside_half_can_write_every_method() {
         .unwrap()
         .recv_batch(&mut [], 1, &mut results);
     assert_eq!((received, results[0]), (1, RecvResult::Error(Errno::NOSYS)));
+}
+
+/// A backend whose capability has no field in the snapshot reports it, and an
+/// endpoint can require it.
+#[test]
+fn an_outside_backend_reports_a_capability_without_a_field() {
+    let mut snapshot = halves().0.snapshot;
+    let require = CapabilitySet::EMPTY.with(Capability::XdpSocket);
+    assert_eq!(
+        snapshot.check_required(require),
+        Err(OpenError::RequiredCapability {
+            capability: Capability::XdpSocket,
+            state: CapabilityState::NotRequested,
+        })
+    );
+    snapshot.set_state(Capability::XdpSocket, CapabilityState::Active);
+    assert_eq!(snapshot.check_required(require), Ok(()));
 }

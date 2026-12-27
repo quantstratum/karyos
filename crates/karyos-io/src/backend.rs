@@ -1295,6 +1295,7 @@ pub enum SendError {
 
 /// The endpoint cannot continue; the control path must reset it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum BackendFailure {
     /// A system call failed in a way that ends the endpoint.
     #[error("{operation} failed with os error {errno}")]
@@ -1581,6 +1582,7 @@ pub struct RxDrop {
 /// and address family (ambiguity A-7); a backend that parses frames itself
 /// also drops malformed, foreign and corrupted ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RxDropReason {
     /// More than the datagram limit; `received` when the kernel says.
     ///
@@ -1674,6 +1676,7 @@ pub enum ObservationPoint {
 
 /// The clock an observation belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClockDomain {
     /// The host's monotonic clock (`host_monotonic_ns`).
     HostMonotonic,
@@ -1712,6 +1715,7 @@ impl ClockEpoch {
 /// A probed capability, one per capability state of the snapshot, plus the
 /// per route path MTU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Capability {
     /// Don't fragment (`IP_MTU_DISCOVER`).
     DontFragment,
@@ -1747,6 +1751,7 @@ pub enum Capability {
 
 /// The probed state of one capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CapabilityState {
     /// In use.
     Active,
@@ -1761,6 +1766,7 @@ pub enum CapabilityState {
 /// Why a capability is not active. No probe result is published as proof
 /// of absence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reason {
     /// The feature is not compiled in.
     NotBuilt,

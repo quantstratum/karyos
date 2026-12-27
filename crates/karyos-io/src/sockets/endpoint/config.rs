@@ -342,6 +342,11 @@ impl CapabilitySnapshot {
             recv_buffer: probes.recv_buffer,
             multicast: probes.multicast,
             enobufs_reported: false,
+            // A route has its path MTU; sockets have no ring and no AF_XDP
+            // socket.
+            path_mtu: CapabilityState::NotRequested,
+            uring_ring: CapabilityState::NotRequested,
+            xdp_socket: CapabilityState::NotRequested,
         }
     }
 }

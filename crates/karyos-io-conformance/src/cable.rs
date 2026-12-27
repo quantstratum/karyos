@@ -19,9 +19,8 @@ use std::time::Duration;
 
 use karyos_driver::agents::AgentKind;
 use karyos_io::backend::driver::{
-    Backend, BufferSize, CapabilitySnapshot, ClockInfo, CopyMode, EndpointRequest,
-    ObservationPoints, Platform, Progress, QueueAssignment, RxBack, RxHalf, Seat, Seats, TxBack,
-    TxHalf,
+    Backend, CapabilitySnapshot, ClockInfo, EndpointRequest, Progress, RxBack, RxHalf, Seat, Seats,
+    TxBack, TxHalf,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
@@ -719,38 +718,19 @@ impl Drop for Endpoint {
 }
 
 fn snapshot(endpoint: &Endpoint) -> CapabilitySnapshot {
-    CapabilitySnapshot {
-        instance: endpoint.instance,
-        epoch: endpoint.epoch,
-        platform: Platform::current(),
-        copy_mode: CopyMode::Staged,
-        local: endpoint.inbox.local,
-        interface: None,
-        queue_assignment: QueueAssignment::KernelSelected,
-        max_datagram: MAX_DATAGRAM,
-        observation_points: ObservationPoints {
-            send_return: false,
-            recv_return: false,
-        },
-        clock: ClockInfo {
+    let mut snapshot = CapabilitySnapshot::new(
+        endpoint.instance,
+        endpoint.epoch,
+        endpoint.inbox.local,
+        MAX_DATAGRAM,
+        ClockInfo {
             domain: ClockDomain::HostMonotonic,
             epoch: ClockEpoch::new(1),
             granularity_ns: 1,
         },
-        dont_fragment: CapabilityState::Active,
-        tx_batch: CapabilityState::NotRequested,
-        rx_batch: CapabilityState::NotRequested,
-        gso: CapabilityState::NotRequested,
-        gro: CapabilityState::NotRequested,
-        kernel_stamps: CapabilityState::NotRequested,
-        hardware_stamps: CapabilityState::NotRequested,
-        busy_poll: CapabilityState::NotRequested,
-        user_observations: CapabilityState::NotRequested,
-        send_buffer: BufferSize::NOT_REQUESTED,
-        recv_buffer: BufferSize::NOT_REQUESTED,
-        multicast: None,
-        enobufs_reported: false,
-    }
+    );
+    snapshot.dont_fragment = CapabilityState::Active;
+    snapshot
 }
 
 impl Drop for Cable {

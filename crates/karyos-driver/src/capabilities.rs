@@ -15,7 +15,8 @@
 //!   the reason in bits 15 to 8 (0 none, 1 not built, 2 platform, 3 library
 //!   API, 4 unsupported, 5 denied, 6 probe failed, 7 below request, 8
 //!   unverified, 9 inconclusive) and the reason's detail in bits 63 to 32:
-//!   the OS error number, or the effective value below the request.
+//!   the OS error number, or the effective value below the request. A state
+//!   or a reason that `karyos-io` has and this module does not know is 255.
 //! - **Degradations.** `capability fallback` counts, once per endpoint
 //!   epoch, every capability whose state is a fallback; `capability
 //!   missing` counts opens and reopens refused because a required
@@ -87,7 +88,8 @@ fn states(snapshot: &CapabilitySnapshot) -> [CapabilityState; 11] {
 /// The gauges of `snapshot`, in [`LABELS`] order. Platform 1 is Linux, 2
 /// macOS; copy mode 1 is staged; queue assignment 1 is kernel selected, 2
 /// backend assigned; observation points has bit 0 for send return and bit 1 for receive
-/// return; a buffer's bytes are 0 when the platform does not report them.
+/// return; a buffer's bytes are 0 when the platform does not report them. A
+/// platform, copy mode or queue assignment without a number here is 0.
 fn values(snapshot: &CapabilitySnapshot) -> [u64; LABELS.len()] {
     let [
         dont_fragment,
@@ -107,13 +109,16 @@ fn values(snapshot: &CapabilitySnapshot) -> [u64; LABELS.len()] {
         match snapshot.platform {
             Platform::Linux => 1,
             Platform::MacOs => 2,
+            _ => 0,
         },
         match snapshot.copy_mode {
             CopyMode::Staged => 1,
+            _ => 0,
         },
         match snapshot.queue_assignment {
             QueueAssignment::KernelSelected => 1,
             QueueAssignment::BackendAssigned => 2,
+            _ => 0,
         },
         u64::from(snapshot.max_datagram),
         u64::from(snapshot.observation_points.send_return)
@@ -135,6 +140,9 @@ fn values(snapshot: &CapabilitySnapshot) -> [u64; LABELS.len()] {
     ]
 }
 
+/// The code of a state or a reason that has none here.
+const UNKNOWN: u64 = 255;
+
 /// `state` as a gauge (module documentation, States).
 pub(crate) fn state_code(state: CapabilityState) -> u64 {
     let (code, reason) = match state {
@@ -142,6 +150,7 @@ pub(crate) fn state_code(state: CapabilityState) -> u64 {
         CapabilityState::Active => (1, None),
         CapabilityState::Fallback(reason) => (2, Some(reason)),
         CapabilityState::Unavailable(reason) => (3, Some(reason)),
+        _ => (UNKNOWN, None),
     };
     let (reason, detail) = match reason {
         None => (0, 0),
@@ -154,6 +163,7 @@ pub(crate) fn state_code(state: CapabilityState) -> u64 {
         Some(Reason::BelowRequest { effective }) => (7, effective),
         Some(Reason::Unverified) => (8, 0),
         Some(Reason::Inconclusive) => (9, 0),
+        Some(_) => (UNKNOWN, 0),
     };
     code | reason << 8 | u64::from(detail) << 32
 }

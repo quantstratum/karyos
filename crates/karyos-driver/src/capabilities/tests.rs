@@ -10,7 +10,7 @@
 use std::num::NonZeroU32;
 
 use karyos_io::backend::{BackendEpoch, ClockDomain, ClockEpoch, InstanceId};
-use karyos_io::sockets::endpoint::{BufferSize, ClockInfo, ObservationPoints};
+use karyos_io::sockets::endpoint::{BufferSize, ClockInfo};
 use karyos_sys::counters::CellRead;
 
 use super::*;
@@ -20,42 +20,34 @@ const LIBRARY_API: CapabilityState = CapabilityState::Unavailable(Reason::Librar
 /// A sockets snapshot of endpoint `id` at `epoch`, with TX batching on a
 /// platform fallback and a send buffer below its request.
 fn snapshot(id: u32, epoch: u32) -> CapabilitySnapshot {
-    CapabilitySnapshot {
-        instance: InstanceId::new(NonZeroU32::new(id).unwrap()),
-        epoch: BackendEpoch::new(NonZeroU32::new(epoch).unwrap()),
-        platform: Platform::Linux,
-        copy_mode: CopyMode::Staged,
-        local: "127.0.0.1:4000".parse().unwrap(),
-        interface: None,
-        queue_assignment: QueueAssignment::KernelSelected,
-        max_datagram: 1408,
-        observation_points: ObservationPoints {
-            send_return: false,
-            recv_return: true,
-        },
-        clock: ClockInfo {
+    let mut snapshot = CapabilitySnapshot::new(
+        InstanceId::new(NonZeroU32::new(id).unwrap()),
+        BackendEpoch::new(NonZeroU32::new(epoch).unwrap()),
+        "127.0.0.1:4000".parse().unwrap(),
+        1408,
+        ClockInfo {
             domain: ClockDomain::HostMonotonic,
             epoch: ClockEpoch::new(1),
             granularity_ns: 1,
         },
-        dont_fragment: CapabilityState::Active,
-        tx_batch: CapabilityState::Fallback(Reason::Platform),
-        rx_batch: LIBRARY_API,
-        gso: LIBRARY_API,
-        gro: LIBRARY_API,
-        kernel_stamps: LIBRARY_API,
-        hardware_stamps: LIBRARY_API,
-        busy_poll: LIBRARY_API,
-        user_observations: CapabilityState::Active,
-        send_buffer: BufferSize {
-            requested: NonZeroU32::new(1 << 20),
-            effective: Some(212_992),
-            state: CapabilityState::Fallback(Reason::BelowRequest { effective: 212_992 }),
-        },
-        recv_buffer: BufferSize::NOT_REQUESTED,
-        multicast: None,
-        enobufs_reported: false,
-    }
+    );
+    snapshot.platform = Platform::Linux;
+    snapshot.observation_points.recv_return = true;
+    snapshot.dont_fragment = CapabilityState::Active;
+    snapshot.tx_batch = CapabilityState::Fallback(Reason::Platform);
+    snapshot.rx_batch = LIBRARY_API;
+    snapshot.gso = LIBRARY_API;
+    snapshot.gro = LIBRARY_API;
+    snapshot.kernel_stamps = LIBRARY_API;
+    snapshot.hardware_stamps = LIBRARY_API;
+    snapshot.busy_poll = LIBRARY_API;
+    snapshot.user_observations = CapabilityState::Active;
+    snapshot.send_buffer = BufferSize {
+        requested: NonZeroU32::new(1 << 20),
+        effective: Some(212_992),
+        state: CapabilityState::Fallback(Reason::BelowRequest { effective: 212_992 }),
+    };
+    snapshot
 }
 
 /// Label -> value of the cells of endpoint `id`.
@@ -94,10 +86,8 @@ fn a_queue_assignment_has_a_code() {
         (QueueAssignment::KernelSelected, 1),
         (QueueAssignment::BackendAssigned, 2),
     ] {
-        let snapshot = CapabilitySnapshot {
-            queue_assignment: assignment,
-            ..snapshot(1, 1)
-        };
+        let mut snapshot = snapshot(1, 1);
+        snapshot.queue_assignment = assignment;
         assert_eq!(values(&snapshot)[index], code, "{assignment:?}");
     }
 }
@@ -176,10 +166,8 @@ fn endpoint_gauges_follow_the_table() {
     assert_eq!(counters.value(Event::CapabilityFallback), 4);
     // Endpoint 1 reopens at epoch 2 with TX batching active; endpoint 2
     // leaves; one open was refused for a required capability.
-    let reopened = CapabilitySnapshot {
-        tx_batch: CapabilityState::Active,
-        ..snapshot(1, 2)
-    };
+    let mut reopened = snapshot(1, 2);
+    reopened.tx_batch = CapabilityState::Active;
     cells.sync(
         &mut counters,
         [(EndpointId(1), &reopened)].into_iter(),

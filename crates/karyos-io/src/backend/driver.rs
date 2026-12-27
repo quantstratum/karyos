@@ -13,6 +13,15 @@
 //! them. A driver is made over one [`Backend`], and over the sockets one when
 //! it names none.
 //!
+//! **What can grow.** The enums and structs of the contract that are
+//! `#[non_exhaustive]` can get new values and fields that a backend need not
+//! know: what a backend reports of its capabilities, and the reasons and errors
+//! for which the driver has a common answer. The other ones are closed on
+//! purpose. There the driver or the backend does something of its own for each
+//! value or field, for example for each [`FlushStop`](super::FlushStop) or
+//! [`GateDecision`](super::GateDecision), so a new one changes what a backend
+//! has to do.
+//!
 //! R-CORE-26 gives the backend contract a version. Until then a release may
 //! change every item here, so an implementation pins the exact version of
 //! this crate.

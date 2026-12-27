@@ -94,6 +94,7 @@ impl CapabilitySet {
 
 /// The platform of the endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Platform {
     /// Linux, through `rustix`.
     Linux,
@@ -115,6 +116,7 @@ impl Platform {
 
 /// The copy mode of the backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CopyMode {
     /// Copied staging: C1 to C5 of SPEC.md §16.7.
     Staged,
@@ -122,6 +124,7 @@ pub enum CopyMode {
 
 /// How NIC queues are assigned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QueueAssignment {
     /// Sockets do not choose NIC queues.
     KernelSelected,
@@ -130,14 +133,24 @@ pub enum QueueAssignment {
     BackendAssigned,
 }
 
-/// The observation points an endpoint supports.
+/// The observation points an endpoint supports. A backend outside this crate
+/// takes [`NONE`](Self::NONE) and sets the points it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ObservationPoints {
     /// Userspace, after a send call returned. `false` for sockets: no TX
     /// path produces a `SendReturn` observation yet.
     pub send_return: bool,
     /// Userspace, after a receive call returned.
     pub recv_return: bool,
+}
+
+impl ObservationPoints {
+    /// Unstable until R-CORE-26. The endpoint observes no point.
+    pub const NONE: Self = Self {
+        send_return: false,
+        recv_return: false,
+    };
 }
 
 /// The clock of the endpoint's observations.
@@ -183,7 +196,13 @@ pub struct Membership {
 
 /// The effective capabilities of one epoch (8.1), built at `open` and
 /// `reopen` and immutable for the epoch.
+///
+/// A backend outside this crate begins with [`new`](Self::new), sets the
+/// fields that differ, and gives the state of a capability by its field or
+/// with [`set_state`](Self::set_state). A capability that it says nothing
+/// about, also one that a later release adds, is `NotRequested`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CapabilitySnapshot {
     /// The endpoint instance.
     pub instance: InstanceId,
@@ -234,11 +253,65 @@ pub struct CapabilitySnapshot {
     /// `false`: `IP_RECVERR` is not set, so local `ENOBUFS` drops are not
     /// reported (S-9).
     pub enobufs_reported: bool,
+    /// The path MTU, for [`state`](Self::state) alone: a route has its own.
+    pub(crate) path_mtu: CapabilityState,
+    /// The `io_uring` ring, for [`state`](Self::state) alone.
+    pub(crate) uring_ring: CapabilityState,
+    /// The AF_XDP socket, for [`state`](Self::state) alone.
+    pub(crate) xdp_socket: CapabilityState,
 }
 
 impl CapabilitySnapshot {
+    /// Unstable until R-CORE-26. The snapshot of one epoch of the endpoint
+    /// `instance`, bound to `local`, with a datagram limit of
+    /// `max_datagram` bytes and observations on `clock`.
+    ///
+    /// Everything else says that the backend has nothing to report: this
+    /// platform, staged copies, queues that the kernel selects, no
+    /// interface, observation point or group, `ENOBUFS` drops not reported,
+    /// and every capability `NotRequested`.
+    #[must_use]
+    pub const fn new(
+        instance: InstanceId,
+        epoch: BackendEpoch,
+        local: SocketAddr,
+        max_datagram: u16,
+        clock: ClockInfo,
+    ) -> Self {
+        Self {
+            instance,
+            epoch,
+            platform: Platform::current(),
+            copy_mode: CopyMode::Staged,
+            local,
+            interface: None,
+            queue_assignment: QueueAssignment::KernelSelected,
+            max_datagram,
+            observation_points: ObservationPoints::NONE,
+            clock,
+            dont_fragment: CapabilityState::NotRequested,
+            tx_batch: CapabilityState::NotRequested,
+            rx_batch: CapabilityState::NotRequested,
+            gso: CapabilityState::NotRequested,
+            gro: CapabilityState::NotRequested,
+            kernel_stamps: CapabilityState::NotRequested,
+            hardware_stamps: CapabilityState::NotRequested,
+            busy_poll: CapabilityState::NotRequested,
+            user_observations: CapabilityState::NotRequested,
+            send_buffer: BufferSize::NOT_REQUESTED,
+            recv_buffer: BufferSize::NOT_REQUESTED,
+            multicast: None,
+            enobufs_reported: false,
+            path_mtu: CapabilityState::NotRequested,
+            uring_ring: CapabilityState::NotRequested,
+            xdp_socket: CapabilityState::NotRequested,
+        }
+    }
+
     /// The state of `capability`. [`Capability::PathMtu`] is per route
-    /// ([`RouteInfo`](crate::sockets::endpoint::RouteInfo)); here it is `NotRequested`.
+    /// ([`RouteInfo`](crate::sockets::endpoint::RouteInfo)): the sockets
+    /// backend leaves it `NotRequested` here, and
+    /// [`check_required`](Self::check_required) does not look at it.
     #[must_use]
     pub const fn state(&self, capability: Capability) -> CapabilityState {
         match capability {
@@ -253,11 +326,33 @@ impl CapabilitySnapshot {
             Capability::UserObservations => self.user_observations,
             Capability::SendBuffer => self.send_buffer.state,
             Capability::RecvBuffer => self.recv_buffer.state,
-            Capability::PathMtu => CapabilityState::NotRequested,
-            // The sockets backend has no ring.
-            Capability::UringRing => CapabilityState::NotRequested,
-            Capability::XdpSocket => CapabilityState::NotRequested,
+            Capability::PathMtu => self.path_mtu,
+            Capability::UringRing => self.uring_ring,
+            Capability::XdpSocket => self.xdp_socket,
         }
+    }
+
+    /// Unstable until R-CORE-26. Sets what [`state`](Self::state) answers
+    /// for `capability`, also for one without a field of its own. The sizes
+    /// of a buffer stay as they are.
+    pub const fn set_state(&mut self, capability: Capability, state: CapabilityState) {
+        let held = match capability {
+            Capability::DontFragment => &mut self.dont_fragment,
+            Capability::TxBatch => &mut self.tx_batch,
+            Capability::RxBatch => &mut self.rx_batch,
+            Capability::Gso => &mut self.gso,
+            Capability::Gro => &mut self.gro,
+            Capability::KernelStamps => &mut self.kernel_stamps,
+            Capability::HardwareStamps => &mut self.hardware_stamps,
+            Capability::BusyPoll => &mut self.busy_poll,
+            Capability::UserObservations => &mut self.user_observations,
+            Capability::SendBuffer => &mut self.send_buffer.state,
+            Capability::RecvBuffer => &mut self.recv_buffer.state,
+            Capability::PathMtu => &mut self.path_mtu,
+            Capability::UringRing => &mut self.uring_ring,
+            Capability::XdpSocket => &mut self.xdp_socket,
+        };
+        *held = state;
     }
 
     /// Checks that every capability `require` names, except the per route
@@ -280,3 +375,6 @@ impl CapabilitySnapshot {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
