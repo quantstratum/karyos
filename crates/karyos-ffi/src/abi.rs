@@ -2066,9 +2066,8 @@ pub unsafe extern "C" fn karyos_client_add_subscription_as(
 }
 
 /// `KARYOS_ADMISSION_UNKNOWN`: no admission state reported yet, a
-/// publication that is not a network one (karyos#637), or (alpha.9+)
-/// a publication whose every endpoint failed for good (karyos#1571);
-/// a dedicated `KARYOS_ADMISSION_ENDPOINT_FAILED` constant is planned.
+/// publication that is not a network one (karyos#637), or one after a lap
+/// until the driver reports again.
 pub(crate) const ADMISSION_UNKNOWN: u32 = 0;
 /// `KARYOS_ADMISSION_OPEN`.
 pub(crate) const ADMISSION_OPEN: u32 = 1;
@@ -2076,6 +2075,9 @@ pub(crate) const ADMISSION_OPEN: u32 = 1;
 pub(crate) const ADMISSION_NOT_JOINED: u32 = 2;
 /// `KARYOS_ADMISSION_LOST_REQUIRED`.
 pub(crate) const ADMISSION_LOST_REQUIRED: u32 = 3;
+/// `KARYOS_ADMISSION_ENDPOINT_FAILED` (karyos#1571): every send endpoint
+/// the publication used failed for good; remove and add it again.
+pub(crate) const ADMISSION_ENDPOINT_FAILED: u32 = 4;
 
 /// Writes the admission state of a network publication through admission,
 /// a KARYOS_ADMISSION_* (ABI 0.1.2): the last state its sender observed, as
@@ -2104,6 +2106,9 @@ pub unsafe extern "C" fn karyos_publication_network_admission(
                     Some(karyos_client::NetworkAdmission::Open) => ADMISSION_OPEN,
                     Some(karyos_client::NetworkAdmission::NotJoined) => ADMISSION_NOT_JOINED,
                     Some(karyos_client::NetworkAdmission::LostRequired) => ADMISSION_LOST_REQUIRED,
+                    Some(karyos_client::NetworkAdmission::EndpointFailed) => {
+                        ADMISSION_ENDPOINT_FAILED
+                    }
                     Some(_) => ADMISSION_UNKNOWN,
                 };
                 // SAFETY: `admission` is non-null and aligned, and the

@@ -457,8 +457,8 @@ extern "C" {
  * A network publication's admission state
  * (karyos_publication_network_admission; ABI 0.1.2): unknown (before the
  * driver reports one, after a lap until it does again, or not a network
- * publication), open, a configured required receiver not joined, or one
- * lost.
+ * publication), open, a configured required receiver not joined, one lost,
+ * or (karyos#1571) every endpoint failed for good.
  */
 #define KARYOS_ADMISSION_UNKNOWN 0
 
@@ -476,6 +476,13 @@ extern "C" {
  * A network publication's admission state: lost required (see the group above).
  */
 #define KARYOS_ADMISSION_LOST_REQUIRED 3
+
+/**
+ * A network publication's admission state: every send endpoint it used
+ * failed for good (karyos#1571). The publication cannot send any more;
+ * remove it and add it again to try another endpoint.
+ */
+#define KARYOS_ADMISSION_ENDPOINT_FAILED 4
 
 /**
  * What follows an overrun of an optional or observer reader: delivery

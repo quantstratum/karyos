@@ -1586,14 +1586,25 @@ impl RemoteClient {
         let report = conductor.poll(limit, on);
         // A lap may have taken cutover events: ask about every live
         // registration, at most one query each; what cannot be sent now is
-        // asked at the next poll.
+        // asked at the next poll. Network subscriptions have no link handle
+        // in live_registrations, so they are queried separately (karyos#1571).
         if conductor.take_lapped()
             && let Some(session) = &self.session
         {
+            let mut ok = true;
             for registration in session.live_registrations() {
                 if conductor.query_cutover(registration).is_err() {
                     conductor.mark_lapped();
+                    ok = false;
                     break;
+                }
+            }
+            if ok {
+                for registration in conductor.pending_subscription_cutover_registrations() {
+                    if conductor.query_cutover(registration).is_err() {
+                        conductor.mark_lapped();
+                        break;
+                    }
                 }
             }
         }

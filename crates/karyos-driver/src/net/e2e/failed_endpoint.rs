@@ -167,6 +167,15 @@ fn a_publication_after_a_final_failure_opens_a_new_endpoint_and_is_received() {
         ] {
             assert!(records[0].1.contains(part), "{part}: {records:?}");
         }
+        // The port in the "opened for" address must be the fixed port, not 0.
+        let opened_port: u16 = records[0]
+            .1
+            .split_once("opened for ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|addr| addr.rsplit_once(':'))
+            .and_then(|(_, p)| p.parse().ok())
+            .unwrap_or(0);
+        assert_ne!(opened_port, 0, "opened-for port must be nonzero: {records:?}");
 
         let (second, image) = connected(&mut a, &mut b, true, 11);
         assert_ne!(route(&a, &second), failed, "{mode:?}");

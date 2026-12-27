@@ -541,6 +541,10 @@ pub struct ClientConductor<T: TermBytes = HeapTerms> {
     /// Network subscriptions whose endpoint failed for good (karyos#1571),
     /// by registration: set when `SubscriptionEndpointFailed` arrives.
     subscription_endpoint_failures: Vec<u64>,
+    /// This client's own network subscriptions by registration, for
+    /// re-synchronisation after a lap (karyos#1571). Mirrors `admissions`
+    /// for subscriptions: cleared when the subscription is removed.
+    network_subscriptions: Vec<u64>,
     cutover_events: Vec<Event>,
     /// A remote client fell a lap behind the broadcast buffer since its
     /// control path last asked: cutover events may be lost.
@@ -599,6 +603,7 @@ impl<T: TermBytes> ClientConductor<T> {
             admissions: Vec::new(),
             admission_resync: false,
             subscription_endpoint_failures: Vec::new(),
+            network_subscriptions: Vec::new(),
             cutover_events: Vec::new(),
             lapped: false,
             laps: 0,
@@ -688,6 +693,21 @@ impl<T: TermBytes> ClientConductor<T> {
         })
     }
 
+    /// Network subscriptions whose endpoint-failure state must be re-queried
+    /// after a lap: those without a confirmed failure. For use by a remote
+    /// client's lap-recovery path (karyos#1571).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "remote clients exist only on Linux")
+    )]
+    pub(crate) fn pending_subscription_cutover_registrations(&self) -> Vec<u64> {
+        self.network_subscriptions
+            .iter()
+            .copied()
+            .filter(|r| !self.subscription_endpoint_failures.contains(r))
+            .collect()
+    }
+
     /// The admission state of the network publication `registration`, as
     /// the driver last reported it (owner item 7, karyos#637): the last
     /// state its sender observed, not each transition. `None` until the
@@ -727,6 +747,24 @@ impl<T: TermBytes> ClientConductor<T> {
             let Some(&(registration, None)) = self.admissions.get(index) else {
                 continue;
             };
+            if self
+                .submit(Kind::QueryCutover, None, |sequence| Command::QueryCutover {
+                    sequence,
+                    registration,
+                })
+                .is_err()
+            {
+                self.admission_resync = true;
+            }
+        }
+        // Also resync subscription endpoint-failure states (karyos#1571).
+        for index in 0..self.network_subscriptions.len() {
+            let Some(&registration) = self.network_subscriptions.get(index) else {
+                continue;
+            };
+            if self.subscription_endpoint_failures.contains(&registration) {
+                continue;
+            }
             if self
                 .submit(Kind::QueryCutover, None, |sequence| Command::QueryCutover {
                     sequence,
@@ -1075,6 +1113,7 @@ impl<T: TermBytes> ClientConductor<T> {
     ) -> Result<u64, ConductorError> {
         self.subscription_endpoint_failures
             .retain(|&r| r != registration);
+        self.network_subscriptions.retain(|&r| r != registration);
         self.submit(Kind::Remove, None, |sequence| Command::RemoveSubscription {
             sequence,
             registration,
@@ -1953,7 +1992,14 @@ impl<T: TermBytes> ClientConductor<T> {
                     for (_, admission) in &mut self.admissions {
                         *admission = None;
                     }
-                    self.admission_resync |= !self.remote && !self.admissions.is_empty();
+                    // A subscription endpoint-failed event may also be lost:
+                    // reset for this client's own subscriptions (karyos#1571).
+                    let owned = &self.network_subscriptions;
+                    self.subscription_endpoint_failures
+                        .retain(|r| !owned.contains(r));
+                    let has_work = !self.admissions.is_empty()
+                        || !self.network_subscriptions.is_empty();
+                    self.admission_resync |= !self.remote && has_work;
                     if let Some(laps) = self.laps.checked_add(1) {
                         self.laps = laps;
                     }
@@ -1978,6 +2024,7 @@ impl<T: TermBytes> ClientConductor<T> {
                             *state = Some(admission);
                         }
                         if let Event::SubscriptionEndpointFailed { registration, .. } = event
+                            && self.network_subscriptions.contains(&registration)
                             && !self.subscription_endpoint_failures.contains(&registration)
                         {
                             self.subscription_endpoint_failures.push(registration);
@@ -2087,7 +2134,7 @@ impl<T: TermBytes> ClientConductor<T> {
         report
     }
 
-    fn outcome(&self, pending: Pending, response: Response) -> Outcome<T> {
+    fn outcome(&mut self, pending: Pending, response: Response) -> Outcome<T> {
         let kind = pending.kind;
         // A remote client's grant is fetched, never taken from the
         // in-process hand-over table.
@@ -2266,10 +2313,12 @@ impl<T: TermBytes> ClientConductor<T> {
                     bound,
                     ..
                 },
-            ) => Outcome::NetworkSubscription {
-                registration,
-                bound,
-            },
+            ) => {
+                if !self.network_subscriptions.contains(&registration) {
+                    self.network_subscriptions.push(registration);
+                }
+                Outcome::NetworkSubscription { registration, bound }
+            }
             // The writer waits in the hand-over table under its key.
             (Kind::TraceJournal, Response::JournalReady { journal, key, .. }) => {
                 match self.link.take_journal(key) {
