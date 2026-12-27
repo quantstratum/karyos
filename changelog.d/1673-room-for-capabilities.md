@@ -8,9 +8,10 @@
   backend. Unstable until R-CORE-26. (#1673)
   - Enums: `Capability`, `CapabilityState`, `Reason`, `Platform`, `CopyMode`,
     `QueueAssignment`, `InterfaceSel`, `ObservationPoint`, `ClockDomain`,
-    `BackendFailure` and `RxDropReason`.
+    `BackendFailure`, `RxDropReason` and `EtfDrainError`.
   - What a backend reports: `CapabilitySnapshot::new`, `ClockInfo::new`,
-    `Membership::new`, `ObservationPoints::NONE` and `BufferSize::NOT_REQUESTED`.
+    `Membership::new`, `Observation::new`, `ObservationPoints::NONE` and
+    `BufferSize::NOT_REQUESTED`.
   - What a backend is given: `TxQueueConfig::new`, `EtfQueue::new` and
     `MulticastConfig::new`.
 - `CapabilitySnapshot::set_state` gives the state of any capability.

@@ -1674,6 +1674,7 @@ pub enum RxStop {
 /// An interval in one clock, as trace-clocks.md defines it:
 /// `[time_ns - uncertainty_ns, time_ns + uncertainty_ns]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Observation {
     /// Where the observation was taken.
     pub point: ObservationPoint,
@@ -1685,6 +1686,27 @@ pub struct Observation {
     pub time_ns: u64,
     /// The half-width of the interval in ns.
     pub uncertainty_ns: u64,
+}
+
+impl Observation {
+    /// Unstable until R-CORE-26. `time_ns`, give or take `uncertainty_ns`, of
+    /// the clock `domain` in `epoch`, taken at `point`.
+    #[must_use]
+    pub const fn new(
+        point: ObservationPoint,
+        domain: ClockDomain,
+        epoch: ClockEpoch,
+        time_ns: u64,
+        uncertainty_ns: u64,
+    ) -> Self {
+        Self {
+            point,
+            domain,
+            epoch,
+            time_ns,
+            uncertainty_ns,
+        }
+    }
 }
 
 /// Where an observation was taken. A userspace observation is never a
