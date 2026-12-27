@@ -48,6 +48,8 @@ pub(super) enum HeaderSent {
     /// could leave now: a lack of buffers, an interrupted call, or a peer's
     /// error that was reported instead of a send.
     Later,
+    /// Only a reset of the endpoint brings the queue back.
+    Lost,
     /// Not sent for another reason.
     NotSent,
 }
@@ -142,7 +144,12 @@ impl<T: StreamTerms> Outbound<T> {
         let Some(queue) = self.queues.get(lane).copied() else {
             return false;
         };
-        self.write_heartbeat_on(tx, queue, lane, position, eos) == HeaderSent::Submitted
+        let sent = self.write_heartbeat_on(tx, queue, lane, position, eos);
+        if sent == HeaderSent::Lost && !self.needs_reset {
+            self.counters.bump(|c| &mut c.send_faults, 1);
+            self.needs_reset = true;
+        }
+        sent == HeaderSent::Submitted
     }
 
     /// [`Outbound::write_heartbeat`] on `queue`, a queue of `tx`: the
@@ -206,7 +213,12 @@ impl<T: StreamTerms> Outbound<T> {
             return HeaderSent::NotSent;
         }
         let Ok(mut frame) = tx.claim_tx(queue, header + self.auth.envelope()) else {
-            return HeaderSent::NotSent;
+            // Its lane is idle, so no flush of DATA tells it (karyos#1669).
+            return if crate::agents::only_reset_clears(tx, queue) {
+                HeaderSent::Lost
+            } else {
+                HeaderSent::NotSent
+            };
         };
         let Some(target) = frame.bytes_mut().get_mut(..header) else {
             return HeaderSent::NotSent;

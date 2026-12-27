@@ -44,7 +44,7 @@ use std::num::NonZeroU16;
 
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
-    ClaimError, Commit, Exposure, FlushRequest, GateDecision, PendingCause, QueueError, SenderGate,
+    ClaimError, Commit, Exposure, FlushRequest, GateDecision, PendingCause, SenderGate,
     SenderToken, TxFrame, TxItemOutcome, TxOptions, TxQueueId, TxReport,
 };
 use karyos_io::lanes::routes::MAX_ROUTES;
@@ -1071,15 +1071,13 @@ fn submit_on<X: TxHalf>(
 
 /// Whether only a reset brings `queue` back, after a submission on it with
 /// `outcome`. An item of unknown exposure faults its queue for good. Otherwise
-/// the backend says so: a queue can fault after its flush, and one whose slot
-/// is held until the reset only looks full. A queue that is full, stale or of
-/// an endpoint that is not active is not lost.
+/// the backend says so ([`super::only_reset_clears`]).
 fn is_lost<X: TxHalf>(tx: &mut X, queue: TxQueueId, outcome: Submit) -> bool {
     match outcome {
         Submit::Submitted => false,
         Submit::Uncertain => true,
         Submit::NotSubmitted | Submit::NoRoom | Submit::Broken => {
-            tx.retry_queue(queue) == Err(QueueError::NeedsReset)
+            super::only_reset_clears(tx, queue)
         }
     }
 }

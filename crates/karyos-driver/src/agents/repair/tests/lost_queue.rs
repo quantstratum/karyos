@@ -14,6 +14,8 @@ use crate::agents::data::testing::outbound_routed;
 use crate::agents::tests::any_backend::{Local, RepairFault};
 use crate::membership::{Membership, MembershipConfig, Roles, SmKey};
 
+mod lanes;
+
 const TERM: TermParams = TermParams {
     term_length: 65_536,
     initial_term_id: 9,
@@ -103,6 +105,11 @@ fn members() -> Box<Membership> {
 
 impl LostRig {
     fn new(shape: Shape) -> Self {
+        Self::with(shape, &[])
+    }
+
+    /// Of the destinations of a [`Shape::Destinations`], `required` are.
+    fn with(shape: Shape, required: &[SocketAddr]) -> Self {
         let count: u8 = if shape == Shape::TwoPaths { 2 } else { 1 };
         let (mut outbound, log) = if shape == Shape::TwoPaths {
             let routes = [
@@ -116,7 +123,7 @@ impl LostRig {
         if shape == Shape::Destinations {
             let destinations = [destination(0), destination(1)];
             outbound
-                .set_destinations(2, &destinations, &[], Some(true))
+                .set_destinations(2, &destinations, required, Some(true))
                 .unwrap();
             outbound.attach_membership(members());
         }
@@ -165,20 +172,23 @@ impl LostRig {
         rig
     }
 
-    /// The first sends of a cycle, which also open what is not open.
+    /// The first sends of two cycles, which also open what is not open.
     fn serve(&mut self) {
-        for _ in 0..2 {
-            let _ = if self.outbound.is_routed() {
-                self.outbound
-                    .serve_routes(&mut self.halves, BUDGET, None, self.now)
-                    .unwrap()
-            } else {
-                let Half::Tx(tx) = &mut self.halves[0].1 else {
-                    panic!("a TX half");
-                };
-                self.outbound.serve(tx, BUDGET, None, self.now).unwrap()
+        self.cycle();
+        self.cycle();
+    }
+
+    fn cycle(&mut self) {
+        let _ = if self.outbound.is_routed() {
+            self.outbound
+                .serve_routes(&mut self.halves, BUDGET, None, self.now)
+                .unwrap()
+        } else {
+            let Half::Tx(tx) = &mut self.halves[0].1 else {
+                panic!("a TX half");
             };
-        }
+            self.outbound.serve(tx, BUDGET, None, self.now).unwrap()
+        };
     }
 
     /// A NAK for the message from the receiver at `destination(from)`, once

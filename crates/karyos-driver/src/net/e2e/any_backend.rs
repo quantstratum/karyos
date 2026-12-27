@@ -5,7 +5,7 @@
 //! own, and the halves are not `Send`.
 
 use super::*;
-use crate::agents::tests::any_backend::{Call, Device, Local, RepairFault};
+use crate::agents::tests::any_backend::{Call, Device, Local, RepairFault, SlotFault};
 use crate::agents::{AgentCommand, AgentEvent, AgentKind, EndpointId};
 use crate::clock::SystemClock;
 use crate::diagnostics::ErrorCode;
@@ -131,6 +131,31 @@ fn a_stream_goes_on_after_its_repair_queue_is_lost() {
             .collect();
         assert_eq!(lost, [1], "{fault:?}");
     }
+}
+
+/// karyos#1669: late faults hold all slots of the publisher's lane, so it can
+/// send nothing, its heartbeat included. The publisher resets its endpoint by
+/// itself, once, and the stream goes on.
+#[test]
+fn a_stream_goes_on_after_its_lane_lost_all_its_slots() {
+    let backend = OsLocal::os();
+    let device = Arc::clone(&backend.device);
+    let mut a = over(backend, config(ThreadingMode::Shared)).unwrap();
+    let mut b = over(OsLocal::os(), config(ThreadingMode::Shared)).unwrap();
+    let (publication, image) = connected(&mut a, &mut b, true, 10);
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..8);
+
+    device.lock().unwrap().slot_fault = Some((SlotFault::Held, 8));
+    // One at a time, so that the slots go one by one until none is left.
+    for message in 8..32 {
+        exchange_on(&mut a, &mut b, &mut lane, &mut reader, message..message + 1);
+    }
+    assert_eq!(device.lock().unwrap().kept.len(), 1);
+    assert_eq!(a.net.as_ref().unwrap().reopened(), 1);
 }
 
 /// A constructor that fails drops the backend before it returns, on the

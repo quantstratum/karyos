@@ -56,7 +56,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use karyos_io::backend::driver::{Backend, RxBack, RxHalf, Seat, TxBack, TxHalf};
-use karyos_io::backend::{BackendFailure, OpenError};
+use karyos_io::backend::{BackendFailure, OpenError, QueueError, TxQueueId};
 use ring::{PostError, Reservation, RingReceiver, RingSender};
 
 use crate::embedded::StreamTerms;
@@ -679,6 +679,15 @@ impl<B: Backend> std::fmt::Debug for HalfBack<B> {
             Self::Rx(_) => "HalfBack(Rx)",
         })
     }
+}
+
+/// Whether only a reset of its endpoint brings `queue` back: its backend says
+/// so. A queue can fault after its flush, and one whose slots are held until the
+/// reset only looks full. One that is full, stale or of an endpoint that is not
+/// active is not lost. The question clears a send fault, so it is not for a
+/// queue whose sender still has to see one.
+fn only_reset_clears<X: TxHalf>(tx: &mut X, queue: TxQueueId) -> bool {
+    tx.retry_queue(queue) == Err(QueueError::NeedsReset)
 }
 
 /// Unstable until R-CORE-26. One half of an endpoint: the sender agent holds TX

@@ -92,6 +92,27 @@ pub(crate) enum RepairFault {
     Busy,
 }
 
+/// What happens to the frames that a queue of more than one submits, from its
+/// next flush on: each keeps its slot, so the queue looks full once all are
+/// taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotFault {
+    /// Then all of them fault, as completions of a ring can, and their slots
+    /// are held until the reset.
+    Held,
+    /// They stay in flight.
+    Busy,
+}
+
+/// A queue whose submitted frames keep their slots.
+#[derive(Debug)]
+pub(crate) struct KeptSlots {
+    queue: (InstanceId, TxQueueId),
+    fault: SlotFault,
+    taken: usize,
+    room: usize,
+}
+
 /// What a test tells the device behind a [`Local`].
 #[derive(Debug, Default)]
 pub(crate) struct Device {
@@ -100,6 +121,11 @@ pub(crate) struct Device {
     /// The repair queues, and those that a fault met.
     pub(crate) repairs: Vec<(InstanceId, TxQueueId)>,
     pub(crate) faulted: Vec<(InstanceId, TxQueueId, RepairFault)>,
+    /// What the next flush of a queue with this room begins there, the room of
+    /// each queue of more than one frame, and those it began on.
+    pub(crate) slot_fault: Option<(SlotFault, u16)>,
+    pub(crate) rooms: Vec<((InstanceId, TxQueueId), u16)>,
+    pub(crate) kept: Vec<KeptSlots>,
     /// The call that answers [`Progress::NotYet`], or its error.
     pub(crate) busy: Option<(Call, Result<(), OpenError>)>,
     /// How often that call was made.
@@ -151,6 +177,31 @@ impl Device {
         let mut faulted = self.faulted.iter();
         let found = faulted.find(|(of, id, _)| (*of, *id) == (instance, queue));
         found.map(|(_, _, fault)| *fault)
+    }
+
+    /// The fault of `queue` once its frames took all its slots.
+    fn full_of(&self, queue: (InstanceId, TxQueueId)) -> Option<(SlotFault, u16)> {
+        let kept = self.kept.iter().find(|kept| kept.queue == queue)?;
+        let room = u16::try_from(kept.room).unwrap();
+        (kept.taken >= kept.room).then_some((kept.fault, room))
+    }
+
+    /// `queue` submitted `frames`.
+    fn submitted(&mut self, queue: (InstanceId, TxQueueId), frames: usize) {
+        let room = self.rooms.iter().find(|(id, _)| *id == queue);
+        if let Some((_, room)) = room
+            && let Some((fault, _)) = self.slot_fault.take_if(|(_, of)| of == room)
+        {
+            self.kept.push(KeptSlots {
+                queue,
+                fault,
+                taken: 0,
+                room: usize::from(*room),
+            });
+        }
+        if let Some(kept) = self.kept.iter_mut().find(|kept| kept.queue == queue) {
+            kept.taken += frames;
+        }
     }
 
     /// The answer to `call` of an endpoint, unless the sockets give it.
@@ -480,6 +531,14 @@ impl<O: SocketOps + Send + 'static> LocalHalf<SocketsTx<O>> {
     fn needs_reset(&self, queue: TxQueueId) -> bool {
         self.fault_of(queue)
             .is_some_and(|fault| fault != RepairFault::Busy)
+            || self
+                .full_of(queue)
+                .is_some_and(|(fault, _)| fault == SlotFault::Held)
+    }
+
+    fn full_of(&self, queue: TxQueueId) -> Option<(SlotFault, u16)> {
+        let instance = self.half.capabilities().instance;
+        self.device.lock().unwrap().full_of((instance, queue))
     }
 
     /// The fault that the next flush of `queue` meets, once.
@@ -511,6 +570,9 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
             .is_some_and(|fault| fault != RepairFault::Later)
         {
             return Err(ClaimError::QueueFull { max_pending: 1 });
+        }
+        if let Some((_, max_pending)) = self.full_of(queue) {
+            return Err(ClaimError::QueueFull { max_pending });
         }
         self.used().claim_tx(queue, len)
     }
@@ -545,7 +607,11 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
             outcome.stop = FlushStop::Exposed;
             return outcome;
         }
-        self.used().flush(request, gate, report)
+        let flushed = self.used().flush(request, gate, report);
+        let queue = (self.half.capabilities().instance, request.queue);
+        let mut device = self.device.lock().unwrap();
+        device.submitted(queue, usize::from(flushed.submitted));
+        flushed
     }
 
     fn poll_completions<H: CompletionHandler>(
@@ -599,10 +665,13 @@ impl<O: SocketOps + Send + 'static> TxHalf for LocalHalf<SocketsTx<O>> {
 
     fn open_queue(&mut self, config: TxQueueConfig) -> Result<TxQueueId, QueueError> {
         let queue = self.used().open_queue(config)?;
-        if config.max_pending == NonZeroU16::MIN {
-            let instance = self.half.capabilities().instance;
-            self.device.lock().unwrap().repairs.push((instance, queue));
+        let opened = (self.half.capabilities().instance, queue);
+        let mut device = self.device.lock().unwrap();
+        match config.max_pending {
+            NonZeroU16::MIN => device.repairs.push(opened),
+            room => device.rooms.push((opened, room.get())),
         }
+        drop(device);
         Ok(queue)
     }
 

@@ -231,6 +231,9 @@ struct TargetLane {
     mismatched: bool,
     /// A head was submitted this cycle.
     submitted: bool,
+    /// Its queue refused a claim, and only a reset brings it back: a fault
+    /// of the destination that the next serve counts (karyos#1669).
+    lost: bool,
 }
 
 /// The ends a lane keeps inside its hole.
@@ -430,6 +433,7 @@ impl Target {
                     catch_up_to: 0,
                     mismatched: false,
                     submitted: false,
+                    lost: false,
                 })
                 .collect(),
             route: None,
@@ -1472,6 +1476,7 @@ impl<T: StreamTerms> Outbound<T> {
             }
             for track in &mut target.lanes {
                 track.staged.clear();
+                track.lost = false;
             }
             // Opened: failed opens no longer count against it.
             target.open_tried = None;
@@ -1752,15 +1757,21 @@ impl<T: StreamTerms> Outbound<T> {
             // exposure needs a reset of the shared endpoint.
             let mut faulted = false;
             for lane in 0..target.queues.len() {
+                // A lane found lost at a claim has refused its retry.
+                let lost = target
+                    .lanes
+                    .get_mut(lane)
+                    .is_some_and(|track| std::mem::take(&mut track.lost));
                 if target.sender.suspended(lane) == Some(true) {
                     self.needs_reset = true;
-                } else if target.sender.needs_control(lane) == Some(true) {
+                } else if lost || target.sender.needs_control(lane) == Some(true) {
                     faulted = true;
                     self.counters.bump(|c| &mut c.send_faults, 1);
-                    let retried = target
-                        .queues
-                        .get(lane)
-                        .is_some_and(|queue| tx.retry_queue(*queue).is_ok());
+                    let retried = !lost
+                        && target
+                            .queues
+                            .get(lane)
+                            .is_some_and(|queue| tx.retry_queue(*queue).is_ok());
                     if retried {
                         target.sender.retry(lane);
                     } else {
@@ -2015,6 +2026,12 @@ impl<T: StreamTerms> Outbound<T> {
                     continue;
                 };
                 let Ok(mut frame) = tx.claim_tx(queue, self.mtu) else {
+                    // With a head staged its flush tells, as on one path.
+                    if target.sender.pending(lane) == Some(0)
+                        && let Some(track) = target.lanes.get_mut(lane)
+                    {
+                        track.lost = crate::agents::only_reset_clears(tx, queue);
+                    }
                     waiting = true;
                     continue;
                 };
@@ -2097,6 +2114,19 @@ impl<T: StreamTerms> Outbound<T> {
         }
     }
 
+    /// The queue of `lane` toward destination `at` is lost
+    /// ([`TargetLane::lost`]).
+    fn target_lane_lost(&mut self, at: usize, lane: usize) {
+        if let Some(track) = self
+            .fanout
+            .as_deref_mut()
+            .and_then(|fanout| fanout.targets.get_mut(at))
+            .and_then(|target| target.lanes.get_mut(lane))
+        {
+            track.lost = true;
+        }
+    }
+
     /// The idle heartbeats of a multi-destination publication: each live
     /// target's lane idle for `interval` sends one at the lane's next
     /// position, on that target's queue.
@@ -2140,10 +2170,13 @@ impl<T: StreamTerms> Outbound<T> {
                 let Some(position) = self.readers.get(lane).map(|reader| reader.position()) else {
                     continue;
                 };
-                if self.with_target_auth(at, |outbound| {
+                let result = self.with_target_auth(at, |outbound| {
                     outbound.write_heartbeat_on(tx, queue, lane, position, false)
-                }) == HeaderSent::Submitted
-                {
+                });
+                if result == HeaderSent::Lost {
+                    self.target_lane_lost(at, lane);
+                }
+                if result == HeaderSent::Submitted {
                     if let Some(slot) = self
                         .fanout
                         .as_deref_mut()
@@ -2213,6 +2246,10 @@ impl<T: StreamTerms> Outbound<T> {
                         match sent {
                             HeaderSent::Submitted => submitted |= bit(at),
                             HeaderSent::Full | HeaderSent::Later => missed |= bit(at),
+                            HeaderSent::Lost => {
+                                outbound.target_lane_lost(at, lane);
+                                failed |= bit(at);
+                            }
                             HeaderSent::NotSent => failed |= bit(at),
                         }
                     }
@@ -3048,6 +3085,7 @@ mod tests {
             catch_up_to: 0,
             mismatched: false,
             submitted: false,
+            lost: false,
         }
     }
 
