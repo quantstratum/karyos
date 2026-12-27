@@ -202,7 +202,9 @@ surface.
 - `karyos-driver`: `NetworkPublicationState` and `NetworkShutdown` are
   `#[non_exhaustive]`, `EndpointEvent` has the new variants `HalfOverdue` and
   `Moved`, and the agents and the endpoint table have a `Backend` as their
-  first type parameter.
+  first type parameter. `add_dynamic_network_publication` refuses a `control`
+  address with port 0 with `UnsupportedChannel`, as the URI parser does
+  (karyos#1598).
 - `karyos-io`: `RoutedLaneSender::catch_up` takes a budget, `Left` has the
   variant `Dropped`, `LaneGate` has `rate`, `XskOps` needs `tx_waiting`, and
   the types of "The backend contract" are made with constructors.
@@ -308,8 +310,13 @@ the life of the subscription (karyos#1606).
 (karyos#1571), and a multicast subscription goes on sending through a failed
 control endpoint (karyos#1569). The error log has the record.
 
-**A publisher that moves to another port.** Receivers registered at the old one
-wait for their timeout (karyos#1598).
+**A registered receiver whose publisher falls silent**, without heartbeats too,
+comes back late. Its image ends after `image_liveness_timeout` (10 s by default),
+and it takes the same publication again only after `alias_quarantine` more (10 s
+by default): about 20 s, plus up to one REGISTER interval. A dynamic publication
+stays on the fixed port of `control`. When another socket holds that port at a
+reset, the driver tries for 1 s and then the endpoint fails; to register again
+does not help there (karyos#1598).
 
 **AF_XDP.** A queue stays busy for some milliseconds after its socket closes, so
 a reopen can fail (karyos#1668).
@@ -334,9 +341,11 @@ on physical hosts.
 blocks the tag (`RELEASING.md`, "Evidence rules"). The rows that have run name
 their head. After `02cd93a5` came documentation and a comment
 of the compatibility matrix (`f650d0be`), and then the exact requirements between
-the crates with their check (`27b20864`). The head of this branch differs from
-`27b20864` only in this file, `CHANGELOG.md`, `README.md` and `RELEASING.md`.
-Every gate runs on the final tree.
+the crates with their check (`27b20864`). After it came text in this file,
+`CHANGELOG.md`, `README.md` and `RELEASING.md`, and the merge of main `4ef2c7e8`
+(karyos#1671), which changes three source files of `karyos-driver` and no
+manifest or lockfile. So the rows of `27b20864` and before are not of the final
+tree. Every gate runs on the final tree.
 
 | Check | Command | Platform | Head | Result |
 | --- | --- | --- | --- | --- |
