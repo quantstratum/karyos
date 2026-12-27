@@ -11,8 +11,16 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cargo="${CARGO:-cargo}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+# For this host, also where a caller builds for another target.
+unset CARGO_BUILD_TARGET
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+# The crates of the tree stay built for the next run. What this run made of its
+# own crate goes, since cargo would keep it for each path that it was made at.
+clean() {
+    "$cargo" clean --quiet --offline --manifest-path "$work/Cargo.toml" -p backend-contract || true
+    rm -rf "$work"
+}
+trap clean EXIT
 fail() {
     echo "check-backend-contract: $1" >&2
     exit 1
@@ -38,6 +46,7 @@ EOF
 
 # Builds a program with the body $2 under the name $1. Offline: the lock file
 # is the workspace's, and its crates are here once the workspace was built.
+# Without colours, since the text of the errors is compared.
 build() {
     cat >"$work/src/bin/$1.rs" <<EOF
 use backend_contract as made;
@@ -48,7 +57,7 @@ fn main() {
     $2
 }
 EOF
-    "$cargo" build --offline --manifest-path "$work/Cargo.toml" --bin "$1" >"$work/$1.log" 2>&1
+    "$cargo" build --offline --color never --manifest-path "$work/Cargo.toml" --bin "$1" >"$work/$1.log" 2>&1
 }
 
 fits='Above<0, 0>'

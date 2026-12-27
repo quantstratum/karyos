@@ -602,7 +602,7 @@ const OBJECTS: [(&str, &[&str], Option<&str>); 6] = [
     ("config", &["schema_version", "rule"], Some("exact")),
     (
         "backend_contract",
-        &["version", "rule"],
+        &["version", "released", "rule"],
         Some("exact-major-min-minor"),
     ),
 ];

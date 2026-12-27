@@ -142,17 +142,21 @@ fn an_unknown_tuple_or_field_is_not_covered() {
     assert_eq!(decide(&matrix, &newer, &main).outcome, Outcome::NotCovered);
 }
 
-/// The contract of the backends is inside one binary: another version of it
-/// keeps the pair as it is.
+/// The contract of the backends is inside one binary: another version of it,
+/// released or not, keeps the pair as it is.
 #[test]
 fn another_backend_contract_changes_no_decision() {
     let matrix = matrix().unwrap();
     let main = this_side();
     let own = crate::versions::current().json();
     let version = karyos_io::backend::driver::SERVED_CONTRACT;
-    let from = format!("\"backend_contract\":{{\"version\":\"{version}\"");
+    let released = karyos_io::backend::driver::SERVED_CONTRACT_RELEASED;
+    let field = |version: &str, released: bool| {
+        format!("\"backend_contract\":{{\"version\":\"{version}\",\"released\":{released},")
+    };
+    let from = field(&version.to_string(), released);
     assert!(own.contains(&from), "{own}");
-    let other = own.replacen(&from, "\"backend_contract\":{\"version\":\"9.9\"", 1);
+    let other = own.replacen(&from, &field("9.9", !released), 1);
     let other = side(&other).unwrap();
     assert!(other.unknown.is_empty(), "{:?}", other.unknown);
     assert_eq!(

@@ -28,8 +28,8 @@
 //! **The version.** The contract has a version of its own, [`SERVED_CONTRACT`]
 //! ([`ContractVersion`] says what raises it). A backend names the one it is
 //! written for in [`Backend::CONTRACT`], and a driver over a backend that does
-//! not fit does not build. Version 1.0 is not released yet (R-CORE-26). Until
-//! then a release may change every item here, so an implementation pins the
+//! not fit does not build. Version 1.0 is not released yet (R-CORE-26), which
+//! [`SERVED_CONTRACT_RELEASED`] says. Until then a release may change every item here, so an implementation pins the
 //! exact version of this crate.
 
 mod boxed;
@@ -44,7 +44,7 @@ pub use capabilities::{
     BufferSize, CapabilitySet, CapabilitySnapshot, ClockInfo, CopyMode, InterfaceSel, Membership,
     ObservationPoints, Platform, QueueAssignment,
 };
-pub use contract::{ContractCheck, ContractVersion, SERVED_CONTRACT};
+pub use contract::{ContractCheck, ContractVersion, SERVED_CONTRACT, SERVED_CONTRACT_RELEASED};
 
 use super::{
     BackendFailure, CancelOutcome, InstanceId, OpenError, QueueError, RouteError, RouteId,

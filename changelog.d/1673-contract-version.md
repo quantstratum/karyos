@@ -9,5 +9,7 @@
   versions; `cargo check` does not see it. The conformance suite compares the
   backend under test and its peer in the same way, and its report names both
   versions. `--versions` has the field `backend_contract` with the rule
-  `exact-major-min-minor`; an older `karyos-tools compat` answers `not_covered`
+  `exact-major-min-minor` and with `released`, now `false`: until version 1.0 is
+  released the contract can change under the same number
+  (`SERVED_CONTRACT_RELEASED`). An older `karyos-tools compat` answers `not_covered`
   for it, as for each field that it does not know. (#1673)

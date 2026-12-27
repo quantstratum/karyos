@@ -12,9 +12,16 @@ use super::Backend;
 /// Unstable until R-CORE-26. The version of the contract that this core
 /// serves.
 ///
-/// It is not released yet. Until a release says so, the contract can change
-/// under the same number.
+/// Whether this version is released says [`SERVED_CONTRACT_RELEASED`].
 pub const SERVED_CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+
+/// Unstable until R-CORE-26. Whether [`SERVED_CONTRACT`] is released.
+///
+/// While it is `false`, the contract can change under the same number, also
+/// from one release of this crate to the next, and a backend that fits can fail
+/// to build. The release of version 1.0 makes it `true`. It is not part of the
+/// contract, and the comparison of the versions does not use it.
+pub const SERVED_CONTRACT_RELEASED: bool = false;
 
 /// Unstable until R-CORE-26. A version of the backend contract.
 ///

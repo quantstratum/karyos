@@ -25,7 +25,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::ExitCode;
 
-use karyos_io::backend::driver::{ContractVersion, SERVED_CONTRACT};
+use karyos_io::backend::driver::{ContractVersion, SERVED_CONTRACT, SERVED_CONTRACT_RELEASED};
 
 use crate::config::IoSchema;
 
@@ -77,6 +77,9 @@ pub struct Versions {
     /// Unstable until R-CORE-26. The version of the contract that the core
     /// serves a backend of another crate on.
     pub backend_contract: ContractVersion,
+    /// Unstable until R-CORE-26. Whether that version is released: until then
+    /// the contract can change under the same number.
+    pub backend_contract_released: bool,
     /// The backends the core knows, compiled or not.
     pub backends: [Backend; 5],
     /// The cargo features of this crate enabled in the build.
@@ -112,6 +115,7 @@ pub fn current_with(schema: &IoSchema) -> Versions {
         archive_durable: karyos_archive::durable::VERSION,
         config: crate::config::SCHEMA_VERSION,
         backend_contract: SERVED_CONTRACT,
+        backend_contract_released: SERVED_CONTRACT_RELEASED,
         backends: BACKENDS.map(|name| Backend {
             name,
             compiled: registered.contains(&name),
@@ -139,7 +143,7 @@ impl Versions {
                 r#""c_abi":{{"version":"{}.{}.{}","rule":"exact-0y-min-patch"}},"#,
                 r#""wire":{{"frame":{},"archive_control":{},"cluster_log":{},"group_record":{},"capture_contract":{},"archive_durable":{},"rule":"exact"}},"#,
                 r#""config":{{"schema_version":{},"rule":"exact"}},"#,
-                r#""backend_contract":{{"version":"{}","rule":"exact-major-min-minor"}},"#,
+                r#""backend_contract":{{"version":"{}","released":{},"rule":"exact-major-min-minor"}},"#,
                 r#""backends":["#
             ),
             SCHEMA,
@@ -158,6 +162,7 @@ impl Versions {
             self.archive_durable,
             self.config,
             self.backend_contract,
+            self.backend_contract_released,
         );
         for (index, backend) in self.backends.iter().enumerate() {
             let separator = if index == 0 { "" } else { "," };
@@ -246,6 +251,7 @@ mod tests {
         assert_eq!(versions.archive_durable, karyos_archive::durable::VERSION);
         assert_eq!(versions.config, crate::config::SCHEMA_VERSION);
         assert_eq!(versions.backend_contract, SERVED_CONTRACT);
+        assert_eq!(versions.backend_contract_released, SERVED_CONTRACT_RELEASED);
     }
 
     /// The C ABI version is the header's, as the package script reads it.
@@ -283,7 +289,7 @@ mod tests {
             r#"{"name":"ef_vi","compiled":false}"#,
             r#"{"name":"dpdk","compiled":false}"#,
             r#""config":{"schema_version":1,"rule":"exact"}"#,
-            r#""backend_contract":{"version":"1.0","rule":"exact-major-min-minor"}"#,
+            r#""backend_contract":{"version":"1.0","released":false,"rule":"exact-major-min-minor"}"#,
         ] {
             assert!(json.contains(field), "{field} in {json}");
         }
