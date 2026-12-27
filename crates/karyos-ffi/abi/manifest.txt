@@ -1,4 +1,4 @@
-abi_version=0.1.10
+abi_version=0.1.11
 struct karyos_client_options size=40 align=8
   size offset=0 size=4
   idle_strategy offset=4 size=4
@@ -206,7 +206,7 @@ struct karyos_cluster_event size=112 align=8
   cluster offset=80 size=32
 const KARYOS_ABI_VERSION_MAJOR=0
 const KARYOS_ABI_VERSION_MINOR=1
-const KARYOS_ABI_VERSION_PATCH=10
+const KARYOS_ABI_VERSION_PATCH=11
 const KARYOS_NULL_HANDLE=0
 const KARYOS_MAX_CLIENTS=64
 const KARYOS_MAX_PUBLICATIONS=4096

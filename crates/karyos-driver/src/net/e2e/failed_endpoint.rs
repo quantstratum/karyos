@@ -172,7 +172,7 @@ fn a_publication_after_a_final_failure_opens_a_new_endpoint_and_is_received() {
             .1
             .split_once("opened for ")
             .and_then(|(_, rest)| rest.split_whitespace().next())
-            .and_then(|addr| addr.rsplit_once(':'))
+            .and_then(|addr| addr.trim_end_matches(',').rsplit_once(':'))
             .and_then(|(_, p)| p.parse().ok())
             .unwrap_or(0);
         assert_ne!(

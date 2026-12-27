@@ -13,7 +13,7 @@ pub const KARYOS_ABI_VERSION_MAJOR: u32 = 0;
 /// The ABI minor version.
 pub const KARYOS_ABI_VERSION_MINOR: u32 = 1;
 /// The ABI patch version.
-pub const KARYOS_ABI_VERSION_PATCH: u32 = 10;
+pub const KARYOS_ABI_VERSION_PATCH: u32 = 11;
 
 /// No handle names an object with this value.
 pub const KARYOS_NULL_HANDLE: u64 = 0;
@@ -194,6 +194,10 @@ pub const KARYOS_ADMISSION_OPEN: u32 = 1;
 pub const KARYOS_ADMISSION_NOT_JOINED: u32 = 2;
 /// A network publication's admission state: lost required (see the group above).
 pub const KARYOS_ADMISSION_LOST_REQUIRED: u32 = 3;
+/// A network publication's admission state (karyos#1571): every send
+/// endpoint of this publication has failed for good; the publication can no
+/// longer deliver frames.
+pub const KARYOS_ADMISSION_ENDPOINT_FAILED: u32 = 4;
 
 /// What follows an overrun of an optional or observer reader: delivery
 /// goes on at the head; the subscription closes and its polls return
