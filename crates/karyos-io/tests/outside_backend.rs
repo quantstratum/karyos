@@ -21,8 +21,8 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use karyos_io::backend::driver::{
-    Backend, CapabilitySet, CapabilitySnapshot, ClockInfo, EndpointRequest, Progress, RxBack,
-    RxHalf, Seat, Seats, TxBack, TxHalf,
+    Backend, CapabilitySet, CapabilitySnapshot, ClockInfo, ContractVersion, EndpointRequest,
+    Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, BorrowRejected, Budget, CancelOutcome, Capability,
@@ -737,6 +737,8 @@ impl Seat for RxSeat {
 }
 
 impl Backend for Port {
+    const CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+
     type Endpoint = Option<Unsent>;
     type TxSeat = TxSeat;
     type RxSeat = RxSeat;

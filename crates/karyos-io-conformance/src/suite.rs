@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 
 use karyos_driver::agents::ThreadingMode;
+use karyos_io::backend::driver::{Backend, ContractCheck, ContractVersion, SERVED_CONTRACT};
 
 use crate::harness::{Harness, Need};
 use crate::step::Step;
@@ -38,13 +39,28 @@ pub struct CaseResult {
 }
 
 /// The cases of a run, in order.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
+    /// The version of the contract that the suite tests.
+    pub suite: ContractVersion,
+    /// The version that the backend under test is written for.
+    pub backend: ContractVersion,
     /// Every case of the run.
     pub results: Vec<CaseResult>,
 }
 
 impl Report {
+    /// The report of `results` over the harness `H`, for a caller that runs
+    /// each case by itself ([`Suite::run_one`]).
+    #[must_use]
+    pub fn new<H: Harness>(results: Vec<CaseResult>) -> Self {
+        Self {
+            suite: SERVED_CONTRACT,
+            backend: H::Backend::CONTRACT,
+            results,
+        }
+    }
+
     /// How many cases passed.
     #[must_use]
     pub fn passed(&self) -> usize {
@@ -79,9 +95,14 @@ impl Report {
     }
 }
 
-/// One line for each case, and the counts at the end.
+/// The two versions, one line for each case, and the counts at the end.
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "contract {} over a backend for contract {}",
+            self.suite, self.backend
+        )?;
         for CaseResult { name, outcome } in &self.results {
             match outcome {
                 Outcome::Passed => writeln!(f, "passed   {name}")?,
@@ -154,8 +175,13 @@ impl<H, F> fmt::Debug for Suite<H, F> {
 
 impl<H: Harness, F: FnMut() -> H> Suite<H, F> {
     /// Every case, over what `make` gives.
+    ///
+    /// The build fails when the suite does not serve the contract version of
+    /// the backend under test or of its peer ([`Backend::CONTRACT`]).
     #[must_use]
     pub fn new(make: F) -> Self {
+        const { ContractCheck::<H::Backend>::FITS };
+        const { ContractCheck::<H::Peer>::FITS };
         Self {
             cases: halves::cases()
                 .into_iter()
@@ -187,7 +213,7 @@ impl<H: Harness, F: FnMut() -> H> Suite<H, F> {
                 outcome: watched(case, (self.make)()),
             })
             .collect();
-        Report { results }
+        Report::new::<H>(results)
     }
 
     /// Runs the case `name` alone.

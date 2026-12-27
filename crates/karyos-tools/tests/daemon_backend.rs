@@ -14,7 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use karyos_driver::net::DefaultBackend;
-use karyos_io::backend::driver::{Backend, EndpointRequest, Progress, RxBack, Seats, TxBack};
+use karyos_io::backend::driver::{
+    Backend, ContractVersion, EndpointRequest, Progress, RxBack, Seats, TxBack,
+};
 use karyos_io::backend::{InstanceId, OpenError, TxReport};
 use karyos_tools::args::{self, Command, Options};
 use karyos_tools::config::{IoBackend, IoSchema, TableError};
@@ -78,6 +80,8 @@ fn seats(seats: Seats<DefaultBackend>) -> Seats<Own> {
 }
 
 impl Backend for Own {
+    const CONTRACT: ContractVersion = DefaultBackend::CONTRACT;
+
     type Endpoint = Held;
     type TxSeat = <DefaultBackend as Backend>::TxSeat;
     type RxSeat = <DefaultBackend as Backend>::RxSeat;

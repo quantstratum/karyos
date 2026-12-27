@@ -496,9 +496,7 @@ fn run_with(defect: Defect, broken: &[&str]) -> Report {
         limit.set(Duration::from_secs(if short { 5 } else { 60 }));
         suite.run_one(name).unwrap()
     };
-    Report {
-        results: names.iter().map(run).collect(),
-    }
+    Report::new::<Bench>(names.iter().map(run).collect())
 }
 
 #[test]
@@ -627,16 +625,15 @@ fn a_result_says_what_was_missing() {
     let (lacks, reason) = (Need::TwoEndpoints, "one endpoint at a time".to_owned());
     assert_eq!(single.outcome, Outcome::NotRun { lacks, reason });
 
-    let report = Report {
-        results: vec![result],
-    };
+    let report = Report::new::<Bench>(vec![result]);
     assert!(!report.is_good());
     assert_eq!(
         report.to_string(),
-        "NOT RUN  end_while_receiving/shared: needs \"the last port ends\": not on this bench\n\
+        "contract 1.0 over a backend for contract 1.0\n\
+         NOT RUN  end_while_receiving/shared: needs \"the last port ends\": not on this bench\n\
          1 cases: 0 passed, 0 failed, 1 not run; NOTHING PASSED"
     );
-    assert!(!Report::default().is_good());
+    assert!(!Report::new::<Bench>(Vec::new()).is_good());
 
     // A stop that does not come back is a failure that names its step.
     let mut suite = Suite::new(|| Bench {

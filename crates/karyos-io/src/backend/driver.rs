@@ -25,12 +25,16 @@
 //! [`RxStop`](super::RxStop) and [`Release`](super::Release), although the
 //! driver does not name every value of these.
 //!
-//! R-CORE-26 gives the backend contract a version. Until then a release may
-//! change every item here, so an implementation pins the exact version of
-//! this crate.
+//! **The version.** The contract has a version of its own, [`SERVED_CONTRACT`]
+//! ([`ContractVersion`] says what raises it). A backend names the one it is
+//! written for in [`Backend::CONTRACT`], and a driver over a backend that does
+//! not fit does not build. Version 1.0 is not released yet (R-CORE-26). Until
+//! then a release may change every item here, so an implementation pins the
+//! exact version of this crate.
 
 mod boxed;
 mod capabilities;
+mod contract;
 
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
@@ -40,6 +44,7 @@ pub use capabilities::{
     BufferSize, CapabilitySet, CapabilitySnapshot, ClockInfo, CopyMode, InterfaceSel, Membership,
     ObservationPoints, Platform, QueueAssignment,
 };
+pub use contract::{ContractCheck, ContractVersion, SERVED_CONTRACT};
 
 use super::{
     BackendFailure, CancelOutcome, InstanceId, OpenError, QueueError, RouteError, RouteId,
@@ -94,6 +99,20 @@ use crate::sockets::ops::{Errno, SharedRecv};
 ///   that frees frames only at a later send leaves it at least one. What the
 ///   backend never gets evidence for stays taken.
 pub trait Backend: 'static {
+    /// The version of the contract that the backend is written for.
+    ///
+    /// Write the numbers, `ContractVersion::new(1, 0)` for example, and never
+    /// [`SERVED_CONTRACT`]: that one moves with the core, and the comparison
+    /// then says nothing. Change them after reading what the changelog says of
+    /// the new version. A backend that wraps another one takes the constant of
+    /// the inner one.
+    ///
+    /// A build that makes a driver, or the conformance suite, over the backend
+    /// fails when the core does not serve this version. `cargo check`, a
+    /// library without a driver and a direct call of the traits compare
+    /// nothing.
+    const CONTRACT: ContractVersion;
+
     /// What the conductor keeps of one endpoint.
     type Endpoint: 'static;
     /// The seat of the TX half.

@@ -65,7 +65,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use karyos_io::backend::driver::{
-    Backend, CapabilitySnapshot, EndpointRequest, InterfaceSel, Progress, RxBack, Seats, TxBack,
+    Backend, CapabilitySnapshot, ContractCheck, EndpointRequest, InterfaceSel, Progress, RxBack,
+    Seats, TxBack,
 };
 use karyos_io::backend::{BackendFailure, InstanceId, OpenError, TxEntry, TxReport};
 use karyos_io::sockets::endpoint::MulticastConfig;
@@ -583,8 +584,14 @@ fn link_of<B: Backend, T: StreamTerms>(
 impl<B: Backend> Endpoints<B> {
     /// A table over `backend`, sized for the agents of `config`: at most
     /// their `max_endpoints` endpoints, so no agent refuses a half for room.
+    ///
+    /// Every driver over a backend makes its table here, so this is where a
+    /// backend is compared with the contract: one that is written for a version
+    /// that this core does not serve ([`Backend::CONTRACT`]) fails the build,
+    /// with a text that names both versions.
     #[must_use]
     pub fn new(config: &AgentConfig, backend: B) -> Self {
+        const { ContractCheck::<B>::FITS };
         let max = config.max_endpoints;
         Self {
             entries: Vec::with_capacity(max),

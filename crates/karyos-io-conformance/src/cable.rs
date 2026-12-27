@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use karyos_driver::agents::AgentKind;
 use karyos_io::backend::driver::{
-    Backend, CapabilitySnapshot, ClockInfo, EndpointRequest, Progress, RxBack, RxHalf, Seat, Seats,
-    TxBack, TxHalf,
+    Backend, CapabilitySnapshot, ClockInfo, ContractVersion, EndpointRequest, Progress, RxBack,
+    RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
@@ -736,6 +736,8 @@ impl Drop for Cable {
 }
 
 impl Backend for Cable {
+    const CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+
     type Endpoint = Endpoint;
     type TxSeat = TxSeat;
     type RxSeat = RxSeat;

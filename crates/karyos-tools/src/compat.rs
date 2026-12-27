@@ -562,7 +562,7 @@ pub fn matrix() -> Result<Matrix, CompatError> {
 }
 
 /// The top-level fields of a versions object the matrix knows.
-const KNOWN: [&str; 9] = [
+const KNOWN: [&str; 10] = [
     "schema",
     "schema_version",
     "core",
@@ -570,6 +570,7 @@ const KNOWN: [&str; 9] = [
     "c_abi",
     "wire",
     "config",
+    "backend_contract",
     "backends",
     "features",
 ];
@@ -577,7 +578,11 @@ const KNOWN: [&str; 9] = [
 /// The objects of a versions object: each one's keys, and the id of the
 /// rule its versions are compared under, which this matrix's entries
 /// assume (`None` for an object without a rule).
-const OBJECTS: [(&str, &[&str], Option<&str>); 5] = [
+///
+/// `backend_contract` is known and decides nothing: a backend and its core
+/// are one binary, which compares them while it is built, so two builds never
+/// meet on it.
+const OBJECTS: [(&str, &[&str], Option<&str>); 6] = [
     ("core", &["release"], None),
     ("protocol", &["admission", "frame", "rule"], Some("exact")),
     ("c_abi", &["version", "rule"], Some("exact-0y-min-patch")),
@@ -595,6 +600,11 @@ const OBJECTS: [(&str, &[&str], Option<&str>); 5] = [
         Some("exact"),
     ),
     ("config", &["schema_version", "rule"], Some("exact")),
+    (
+        "backend_contract",
+        &["version", "rule"],
+        Some("exact-major-min-minor"),
+    ),
 ];
 
 /// The keys of each entry of `backends`.
