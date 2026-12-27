@@ -236,29 +236,6 @@ struct TargetLane {
     lost: bool,
 }
 
-/// What the header-only frames of one call did, a bit each by destination.
-#[derive(Debug, Clone, Copy, Default)]
-struct HeaderResults {
-    submitted: u64,
-    faulted: u64,
-    /// The frames that met a send error.
-    faults: u16,
-}
-
-impl HeaderResults {
-    fn note(&mut self, at: usize, sent: HeaderSent) {
-        match sent {
-            HeaderSent::Submitted => self.submitted |= bit(at),
-            HeaderSent::Faulted => {
-                self.faulted |= bit(at);
-                self.faults = self.faults.saturating_add(1);
-            }
-            // A lost lane is counted at the next serve.
-            HeaderSent::Lost | HeaderSent::Full | HeaderSent::Later | HeaderSent::NotSent => {}
-        }
-    }
-}
-
 /// The ends a lane keeps inside its hole.
 const HOLE_ENDS: usize = 16;
 
@@ -2155,34 +2132,6 @@ impl<T: StreamTerms> Outbound<T> {
         }
     }
 
-    /// Counts the send errors of one call's header-only frames as those of a
-    /// flush (MD-12): once per destination, whatever its lanes, and an optional
-    /// one is removed at its limit. One whose frames all left starts over.
-    /// Lanes that are due in different calls count one each, so the limit can
-    /// be reached within one interval.
-    fn count_headers(&mut self, headers: HeaderResults, now: u64) {
-        let Some(fanout) = self.fanout.as_deref_mut() else {
-            return;
-        };
-        for (at, target) in fanout.targets.iter_mut().enumerate() {
-            if headers.faulted & bit(at) != 0 {
-                target.faults = target.faults.saturating_add(1);
-                if target.faults >= DESTINATION_FAULT_LIMIT
-                    && !target.required
-                    && target.removed.is_none()
-                {
-                    remove_target(target, RemovalReason::Fault, now);
-                    self.counters.bump(|c| &mut c.removed_fault, 1);
-                }
-            } else if headers.submitted & bit(at) != 0 {
-                target.faults = 0;
-            }
-        }
-        for _ in 0..headers.faults {
-            self.counters.bump(|c| &mut c.send_faults, 1);
-        }
-    }
-
     /// The idle heartbeats of a multi-destination publication: each live
     /// target's lane idle for `interval` sends one at the lane's next
     /// position, on that target's queue.
@@ -2196,7 +2145,6 @@ impl<T: StreamTerms> Outbound<T> {
             return Some(0);
         }
         let mut sent = 0u32;
-        let mut headers = HeaderResults::default();
         let count = self
             .fanout
             .as_deref()
@@ -2230,9 +2178,14 @@ impl<T: StreamTerms> Outbound<T> {
                 let result = self.with_target_auth(at, |outbound| {
                     outbound.write_heartbeat_on(tx, queue, lane, position, false)
                 });
-                headers.note(at, result);
                 if result == HeaderSent::Lost {
                     self.target_lane_lost(at, lane);
+                }
+                // Counted, but not toward the limit that removes the
+                // destination: idle, it holds up nobody, and an error that
+                // lasts is met by its next DATA (karyos#1677).
+                if result == HeaderSent::Faulted {
+                    self.counters.bump(|c| &mut c.send_faults, 1);
                 }
                 if result == HeaderSent::Submitted {
                     sent = sent.checked_add(1)?;
@@ -2248,7 +2201,6 @@ impl<T: StreamTerms> Outbound<T> {
                 }
             }
         }
-        self.count_headers(headers, now);
         Some(sent)
     }
 
@@ -2259,8 +2211,7 @@ impl<T: StreamTerms> Outbound<T> {
         mut tx: Option<&mut X>,
         now: u64,
     ) -> RemovalStep {
-        let mut headers = HeaderResults::default();
-        let step = self.serve_removal_with(
+        self.serve_removal_with(
             now,
             |outbound, lane| {
                 let seal = outbound.readers.get(lane)?.seal_position()?;
@@ -2306,11 +2257,15 @@ impl<T: StreamTerms> Outbound<T> {
                             })
                         };
                         full |= sent == HeaderSent::Full;
-                        headers.note(at, sent);
                         match sent {
                             HeaderSent::Submitted => submitted |= bit(at),
                             HeaderSent::Full | HeaderSent::Later => missed |= bit(at),
-                            HeaderSent::Faulted => faulted |= bit(at),
+                            // As for a heartbeat, not a fault of the
+                            // destination.
+                            HeaderSent::Faulted => {
+                                outbound.counters.bump(|c| &mut c.send_faults, 1);
+                                faulted |= bit(at);
+                            }
                             HeaderSent::Lost => {
                                 outbound.target_lane_lost(at, lane);
                                 failed |= bit(at);
@@ -2331,9 +2286,7 @@ impl<T: StreamTerms> Outbound<T> {
                     failed,
                 }
             },
-        );
-        self.count_headers(headers, now);
-        step
+        )
     }
 }
 

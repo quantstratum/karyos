@@ -1514,14 +1514,14 @@ fn an_eos_that_kept_failing_is_counted() {
             INTERVAL,
             &[&[sent, denied, sent][..], &[denied; 8]].concat(),
             1,
-            7,
+            11,
         ),
         (
             0,
             INTERVAL,
             &[&[sent, full, denied, sent][..], &[denied; 8]].concat(),
             1,
-            8,
+            11,
         ),
         (1_000, 1_000, &[sent, later, sent, denied], 1, 2),
         (LINGER, INTERVAL, &[sent, denied, sent], 0, 101),
@@ -1559,8 +1559,6 @@ fn an_eos_that_kept_failing_is_counted() {
             busy.rig.cycle(busy.now);
         }
         assert_eq!(busy.given_up(), (unsent, 0), "{linger}, {first:?}");
-        // An error that lasts removes the destination at its limit of faults,
-        // and the others wait no longer.
         assert_eq!(cycles, ends, "{linger}, {first:?}");
     }
 

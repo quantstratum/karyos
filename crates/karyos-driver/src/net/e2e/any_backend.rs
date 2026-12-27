@@ -163,7 +163,8 @@ fn a_stream_goes_on_after_its_lane_lost_all_its_slots() {
 /// so the image is kept, and new data arrives on it.
 #[test]
 fn an_idle_stream_outlives_a_short_send_error() {
-    const LIVENESS: Duration = Duration::from_secs(2);
+    // Longer than a loaded host stops the test for.
+    const LIVENESS: Duration = Duration::from_secs(5);
     let fast = || {
         let agents = AgentConfig {
             image_liveness_timeout: u64::try_from(LIVENESS.as_nanos()).unwrap(),

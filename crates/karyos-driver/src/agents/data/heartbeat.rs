@@ -18,9 +18,9 @@
 //!
 //! The frame goes past the lane sender, so what a send error does to the queue
 //! is handled here (karyos#1677): the fault is cleared and counted, and the
-//! frame is tried again after a pause, an interval for a heartbeat. Toward
-//! several destinations it is a fault of the destination, as one of a flush
-//! (MD-12).
+//! frame is tried again after a pause, an interval for a heartbeat. It never
+//! removes an optional destination: only the faults of DATA count toward that
+//! limit (MD-12).
 
 use std::num::NonZeroU16;
 

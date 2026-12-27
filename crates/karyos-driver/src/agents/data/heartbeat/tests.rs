@@ -170,17 +170,22 @@ impl Rig {
             now: 1,
             _rx: kept,
         };
-        for publication in &mut rig.log.publications {
-            let _ = publication
-                .append(&[1; 1000], AppendOptions::default())
-                .unwrap();
-        }
+        rig.append();
         let first = shape.frames() * usize::from(lanes);
         rig.works(first / rig.sockets.len());
         rig.serve();
         rig.serve();
         assert_eq!(rig.tries(), first, "{shape:?}: the first messages");
         rig
+    }
+
+    /// One message on each lane.
+    fn append(&mut self) {
+        for publication in &mut self.log.publications {
+            let _ = publication
+                .append(&[1; 1000], AppendOptions::default())
+                .unwrap();
+        }
     }
 
     /// Every socket takes its next `count` sends.
@@ -322,32 +327,50 @@ fn a_heartbeat_tries_a_lasting_send_error_once_in_an_interval() {
     }
 }
 
-/// Send errors on heartbeats count against an optional destination as those of
-/// a flush (MD-12): it is removed at the limit, however many lanes meet each
-/// error, and one that leaves in between starts the count over.
+/// An outage while the publication is idle costs an optional destination
+/// nothing, however many heartbeats meet it: the next data reaches all.
 #[test]
-fn heartbeats_remove_an_optional_destination_at_the_limit_of_faults() {
-    for lanes in [1, 2] {
+fn an_optional_destination_outlives_an_outage_while_idle() {
+    for (lanes, intervals) in [(1, 3), (1, 5), (3, 3), (3, 5)] {
         let mut rig = Rig::new(Shape::Destinations, lanes, &[destination(1)]);
-        let frames = usize::from(lanes);
-        assert_eq!(rig.beat(), 0);
-        let removed = |rig: &Rig| rig.outbound.counters().removed_fault;
-        for failing in [true, true, false, true, true, true] {
-            assert_eq!(removed(&rig), 0, "{lanes} lanes");
-            // The first destination is served first.
-            if failing {
-                rig.fails(frames);
-            }
-            rig.works(if failing { frames } else { 2 * frames });
-            let _ = rig.interval();
-            assert_eq!(rig.tries(), 2 * frames, "{lanes} lanes");
+        let what = format!("{lanes} lanes, {intervals} intervals");
+        let frames = 2 * usize::from(lanes);
+        assert_eq!(rig.beat(), 0, "{what}");
+        for _ in 0..intervals {
+            rig.fails(frames);
+            assert_eq!(rig.interval(), 0, "{what}");
+            assert_eq!(rig.tries(), frames, "{what}");
         }
-        assert_eq!(removed(&rig), 1, "{lanes} lanes");
-        // The other one goes on.
-        rig.works(8);
-        assert_eq!(rig.interval(), u32::from(lanes), "{lanes} lanes");
-        assert!(!rig.outbound.needs_reset());
+        rig.works(8 * frames);
+        rig.append();
+        rig.serve();
+        rig.serve();
+        assert_eq!(rig.tries(), frames, "{what}: to both");
+        assert_eq!(rig.interval(), 2 * u32::from(lanes), "{what}: both live");
+        assert_eq!(rig.outbound.counters().removed_fault, 0, "{what}");
+        let faults = u64::try_from(intervals * frames).unwrap();
+        assert_eq!(rig.faults(), faults, "{what}");
     }
+}
+
+/// An error that lasts is met by the next data, which removes the optional
+/// destination at the limit. The faults of heartbeats before it do not count.
+#[test]
+fn the_next_data_removes_an_optional_destination_when_the_error_lasts() {
+    let mut rig = Rig::new(Shape::Destinations, 1, &[destination(1)]);
+    assert_eq!(rig.beat(), 0);
+    rig.fails(16);
+    for _ in 0..5 {
+        assert_eq!((rig.interval(), rig.tries()), (0, 2));
+    }
+    rig.append();
+    for _ in 0..3 {
+        assert_eq!(rig.outbound.counters().removed_fault, 0);
+        rig.serve();
+        assert_eq!(rig.tries(), 2);
+    }
+    // The required one stays.
+    assert_eq!(rig.outbound.counters().removed_fault, 1);
 }
 
 /// The last frame of a removal leaves after a send error that passes, also
@@ -415,10 +438,10 @@ fn the_last_frame_stops_at_the_bound_when_a_send_error_lasts() {
     }
 }
 
-/// It counts against an optional destination too, which is removed at the
-/// limit; the other one got its last frame.
+/// Nor does an optional destination lose its last frame, or its place, to
+/// several send errors in a row: the frame leaves at the next try.
 #[test]
-fn the_last_frame_removes_an_optional_destination_at_the_limit_of_faults() {
+fn an_optional_destination_gets_the_last_frame_after_several_send_errors() {
     let mut rig = Rig::new(Shape::Destinations, 2, &[destination(1)]);
     rig.remove(10 * INTERVAL);
     // Each lane's frame goes to the first destination, then to the second.
@@ -427,13 +450,16 @@ fn the_last_frame_removes_an_optional_destination_at_the_limit_of_faults() {
         rig.works(1);
     }
     rig.fails(8);
-    for _ in 0..3 {
-        assert_eq!(rig.outbound.counters().removed_fault, 0);
-        let _ = rig.removal();
+    rig.works(8);
+    let mut sent = Vec::new();
+    for _ in 0..7 {
+        sent.push((rig.removal().sent, rig.tries()));
         rig.now += INTERVAL / 8;
     }
-    assert_eq!(rig.outbound.counters().removed_fault, 1);
-    assert_eq!(rig.faults(), 6);
+    let waits = (0, 2);
+    assert_eq!(sent, [(2, 4), waits, waits, waits, waits, (2, 2), (0, 0)]);
+    assert_eq!(rig.outbound.counters().removed_fault, 0);
+    assert_eq!(rig.faults(), 10);
 }
 
 /// While one destination waits after a send error, the last frame goes on to
