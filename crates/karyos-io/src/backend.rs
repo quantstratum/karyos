@@ -1602,11 +1602,21 @@ impl<'a> RxDatagram<'a> {
 
 /// A datagram the backend dropped before the handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RxDrop {
     /// Why it was dropped.
     pub reason: RxDropReason,
     /// The peer endpoint, when known.
     pub source: Option<SocketAddr>,
+}
+
+impl RxDrop {
+    /// Unstable until R-CORE-26. A datagram from `source`, dropped for
+    /// `reason`.
+    #[must_use]
+    pub const fn new(reason: RxDropReason, source: Option<SocketAddr>) -> Self {
+        Self { reason, source }
+    }
 }
 
 /// Why the backend dropped a datagram. Socket backends drop only for size

@@ -15,22 +15,28 @@
 //!
 //! **What can grow.** The enums and structs of the contract that are
 //! `#[non_exhaustive]` can get new values and fields that a backend need not
-//! know: what it reports of its capabilities and observations, what the driver
-//! asks of an endpoint or a queue, and the reasons and errors for which the
-//! driver has a common answer. The other ones are closed on purpose: a new value
-//! changes what the driver or the backend has to do next. So it is with
+//! know: what it reports of its capabilities, observations and drops, what the
+//! driver asks of an endpoint or a queue, and the reasons and errors for which
+//! the driver has a common answer. Other ones are closed on purpose, because a
+//! new value changes what the driver or the backend has to do next. So it is with
 //! [`Progress`], [`GateDecision`](super::GateDecision) and
 //! [`TxItemOutcome`](super::TxItemOutcome), and also with
 //! [`FlushStop`](super::FlushStop), [`PendingCause`](super::PendingCause),
 //! [`RxStop`](super::RxStop) and [`Release`](super::Release), although the
 //! driver does not name every value of these.
 //!
+//! [`RxOutcome`](super::RxOutcome), [`FlushOutcome`](super::FlushOutcome),
+//! [`CompletionOutcome`](super::CompletionOutcome), [`CancelOutcome`] and
+//! [`Spent`](super::Spent) are closed too. They are the account of a call, and a
+//! backend has to give each number: with a constructor it could leave a new one
+//! unset without noticing.
+//!
 //! **The version.** The contract has a version of its own, [`SERVED_CONTRACT`]
 //! ([`ContractVersion`] says what raises it). A backend names the one it is
 //! written for in [`Backend::CONTRACT`], and a driver over a backend that does
 //! not fit does not build. Version 1.0 is not released yet (R-CORE-26), which
-//! [`SERVED_CONTRACT_RELEASED`] says. Until then a release may change every item here, so an implementation pins the
-//! exact version of this crate.
+//! [`SERVED_CONTRACT_RELEASED`] says. Until then a release may change every
+//! item here, so an implementation pins the exact version of this crate.
 
 mod boxed;
 mod capabilities;

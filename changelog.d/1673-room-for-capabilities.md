@@ -8,10 +8,11 @@
   backend. Unstable until R-CORE-26. (#1673)
   - Enums: `Capability`, `CapabilityState`, `Reason`, `Platform`, `CopyMode`,
     `QueueAssignment`, `InterfaceSel`, `ObservationPoint`, `ClockDomain`,
-    `BackendFailure`, `RxDropReason` and `EtfDrainError`.
+    `BackendFailure`, `RxDropReason` and `EtfDrainError`; also `ErrEntry` and
+    `TxtimeCode` of `karyos_io::sockets::errqueue`.
   - What a backend reports: `CapabilitySnapshot::new`, `ClockInfo::new`,
-    `Membership::new`, `Observation::new`, `ObservationPoints::NONE` and
-    `BufferSize::NOT_REQUESTED`.
+    `Membership::new`, `Observation::new`, `RxDrop::new`,
+    `ObservationPoints::NONE` and `BufferSize::NOT_REQUESTED`.
   - What a backend is given: `TxQueueConfig::new`, `EtfQueue::new` and
     `MulticastConfig::new`.
 - `CapabilitySnapshot::set_state` gives the state of any capability.
