@@ -2,7 +2,8 @@
 
 - The agents and the endpoint table of `karyos-driver` work over any
   `karyos_io::backend::driver::Backend` (step 4 of ADR-0145, #1566). The network
-  driver still runs over the operating system's sockets. For callers of the
+  driver runs over the operating system's sockets unless its caller gives it
+  another backend (`EmbeddedDriver::with_backend`). For callers of the
   agents:
   - The first type parameter of `NetworkAgents`, `AgentLinks`, `AgentRunner`,
     `Endpoints` and the types around them is a `Backend`, such as

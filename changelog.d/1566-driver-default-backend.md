@@ -9,7 +9,7 @@
   backend compiles and behaves as before. A driver over a backend whose halves
   are not `Send` is not `Send` either. A backend given with a configuration
   without a network is refused with `DriverError::BackendWithoutNetwork`. All
-  of this is unstable until R-CORE-26.
+  of this is unstable: a release may change it (R-CORE-26).
 - Redundant paths and `etf` declarations still need addresses that the
   operating system knows, whatever the backend. Over a backend that is not the
   default one, a channel refused for its paths names the first address that no

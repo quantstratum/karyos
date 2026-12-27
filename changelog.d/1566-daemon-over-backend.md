@@ -7,7 +7,7 @@
   backend as a type parameter, whose default is the operating system's sockets,
   and the functions of `Replications` and `Replicas` take a driver over any
   backend: code that names no backend compiles and behaves as before. The type
-  parameter and `start_with` are unstable until R-CORE-26.
+  parameter and `start_with` are unstable: a release may change them (R-CORE-26).
 - `versions::current_with` and `versions::intercept_with` of `karyos-tools`
   report the backends that a given `IoSchema` registers, for a binary with
   others than `karyosd`.

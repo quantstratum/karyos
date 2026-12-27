@@ -5,7 +5,8 @@
   `karyos_io::backend` are `#[non_exhaustive]` now. A `match` on one of the enums
   needs a wildcard arm, and a struct is made with its constructor instead of a
   literal; its fields can be set after that. Nothing changes for the sockets
-  backend. Unstable until R-CORE-26. (#1673)
+  backend. Unstable until version 1.0 of the backend contract is released
+  (R-CORE-26). (#1673)
   - Enums: `Capability`, `CapabilityState`, `Reason`, `Platform`, `CopyMode`,
     `QueueAssignment`, `InterfaceSel`, `ObservationPoint`, `ClockDomain`,
     `BackendFailure`, `RxDropReason` and `EtfDrainError`; also `ErrEntry` and
