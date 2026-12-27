@@ -84,7 +84,9 @@ fn build_tool(bin: &str, features: &[&str]) -> PathBuf {
     if !features.is_empty() {
         command.args(["--features", &features.join(",")]);
     }
-    let status = command.env("CARGO_TARGET_DIR", &target).status().unwrap();
+    let status = spawn_child(command.env("CARGO_TARGET_DIR", &target))
+        .and_then(|mut c| c.wait())
+        .unwrap();
     // Copied while the lock is held: another test process on the same
     // target directory, of this checkout or another, may rebuild the
     // shared binary once the lock is released, and this process keeps
@@ -93,6 +95,11 @@ fn build_tool(bin: &str, features: &[&str]) -> PathBuf {
         let built = target.join(profile.file_name().unwrap()).join(bin);
         let private = private_tool_dir().join(bin);
         std::fs::create_dir_all(private_tool_dir()).unwrap();
+        // Hold SPAWN_LOCK so no concurrent spawn inherits the source or
+        // destination file descriptor opened by the copy (karyos#1595).
+        let _guard = SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::fs::copy(&built, &private).unwrap();
         private
     });
@@ -171,11 +178,20 @@ fn suite_runs_on(library: [u32; 3]) -> bool {
     same && library >= MINIMUM_ABI
 }
 
+/// Serialises port-pick and `Command::spawn` (karyos#1595): a child
+/// process holds a copy of every socket open at the time of `fork` until
+/// its `exec`.  Holding this lock inside each port-pick and each spawn
+/// prevents a spawn from inheriting an open socket from a concurrent
+/// port-pick, and prevents a port-pick from seeing a socket that is about
+/// to close because a concurrent spawn just finished its exec.
+static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A loopback UDP port no socket holds now, picked below every ephemeral
 /// range (Linux 32768 to 60999, macOS 49152 to 65535), so no bind to port
-/// 0 can take it before the driver binds it (karyos#520). As karyos-driver's
-/// `test_ports`: a process starts at its own offset and walks the range,
-/// skipping ports it cannot bind.
+/// 0 can take it before the driver binds it (karyos#520).  A process starts
+/// at its own offset and walks the range, skipping ports it cannot bind.
+/// Holds [`SPAWN_LOCK`] during the bind check so no concurrent spawn can
+/// inherit the briefly-open socket (karyos#1595).
 fn test_port() -> u16 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     const FIRST: u32 = 20_000;
@@ -185,10 +201,24 @@ fn test_port() -> u16 {
         let taken = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         assert!(taken < COUNT, "no free test port left in the range");
         let port = u16::try_from(FIRST + (start + taken) % COUNT).unwrap();
+        let _guard = SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
             return port;
         }
     }
+}
+
+/// Spawns `cmd` while holding [`SPAWN_LOCK`] so no concurrent port-pick
+/// can open a socket that the new child would inherit (karyos#1595).
+/// Waits for the child after releasing the lock.
+#[cfg(target_os = "linux")]
+fn spawn_child(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let _guard = SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cmd.spawn()
 }
 
 /// The binding SPECs' delivery steps a format 2 `since` names, in order
@@ -4392,14 +4422,15 @@ mod incompatible_host {
         impl Stub {
             pub(crate) fn start(root: &Path, mode: &str) -> Self {
                 let dir = root.join(mode);
-                let mut child = Command::new(binary())
-                    .arg("--dir")
-                    .arg(&dir)
-                    .args(["--mode", mode])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::inherit())
-                    .spawn()
-                    .unwrap();
+                let mut child = super::super::spawn_child(
+                    Command::new(binary())
+                        .arg("--dir")
+                        .arg(&dir)
+                        .args(["--mode", mode])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::inherit()),
+                )
+                .unwrap();
                 // Listening once its socket exists; a stub that exited
                 // never will (karyos#1351). Its output is the test's own
                 // standard error.
@@ -4590,14 +4621,12 @@ mod archive_host {
                 std::fs::create_dir_all(&archive).unwrap();
                 std::fs::create_dir_all(&dir).unwrap();
                 // A private directory, as karyosd's admission requires.
-                std::process::Command::new("chmod")
-                    .args(["700", dir.to_str().unwrap()])
-                    .status()
+                std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
                     .unwrap();
                 let log = root.join("karyosd.log");
                 let out = std::fs::File::create(&log).unwrap();
-                let child = Command::new(binary())
-                    .arg("--dir")
+                let mut cmd = Command::new(binary());
+                cmd.arg("--dir")
                     .arg(&dir)
                     .args(
                         liveness
@@ -4637,9 +4666,8 @@ mod archive_host {
                     .args(["--startup-timeout", "120s"])
                     .args(more)
                     .stdout(Stdio::from(out.try_clone().unwrap()))
-                    .stderr(Stdio::from(out))
-                    .spawn()
-                    .unwrap();
+                    .stderr(Stdio::from(out));
+                let child = super::super::spawn_child(&mut cmd).unwrap();
                 Self {
                     child: Mutex::new(child),
                     root,
@@ -4860,9 +4888,9 @@ mod archive_host {
                     let _ = std::fs::remove_dir_all(&self.root);
                     return;
                 }
-                let _ = Command::new("kill")
-                    .args(["-TERM", &child.id().to_string()])
-                    .status();
+                let pid = child.id().to_string();
+                let _ = super::super::spawn_child(Command::new("kill").args(["-TERM", &pid]))
+                    .and_then(|mut c| c.wait());
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(10) {
                     if matches!(child.try_wait(), Ok(Some(_))) {

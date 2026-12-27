@@ -60,25 +60,23 @@ fn run(_dir: &std::path::Path, _mode: Mode) -> ExitCode {
 #[cfg(target_os = "linux")]
 fn run(dir: &std::path::Path, mode: Mode) -> ExitCode {
     use std::os::fd::{AsFd, OwnedFd};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use karyos_protocol::admission::{MAX_MESSAGE_LENGTH, Message, VERSION, refusal};
     use karyos_sys::ipc::{self, Recv};
-    use signal_hook::consts::signal::{SIGINT, SIGTERM};
 
     /// How long an answered connection is kept, so the client reads the
     /// answer before the stub closes it; and how long a client may take
     /// to send its `Hello`.
     const LINGER: Duration = Duration::from_secs(1);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    for signal in [SIGTERM, SIGINT] {
-        if let Err(error) = signal_hook::flag::register(signal, Arc::clone(&stop)) {
+    let stop = match karyos_tools::signals::stop_flag() {
+        Ok(stop) => stop,
+        Err(error) => {
             return fail(&format_args!("signal handler registration failed: {error}"));
         }
-    }
+    };
     let answer = match mode {
         // As a driver of this core refuses: stating its version
         // (karyos#879).
