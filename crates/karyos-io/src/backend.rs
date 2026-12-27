@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod driver;
+pub mod gauges;
 
 // The handle table, the slot pool, the queue table and the ledger: the
 // building blocks of the sockets endpoint.
@@ -438,6 +439,7 @@ impl PathId {
 /// and one route, so every batch holds one incarnation, guard state and
 /// route by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TxQueueConfig {
     /// The sender gate key of every item of the queue.
     pub authority: Authority,
@@ -452,11 +454,26 @@ pub struct TxQueueConfig {
     pub etf: Option<EtfQueue>,
 }
 
+impl TxQueueConfig {
+    /// Unstable until R-CORE-26. An immediate queue of `authority` to
+    /// `route`, for at most `max_pending` frames.
+    #[must_use]
+    pub const fn new(authority: Authority, route: RouteId, max_pending: NonZeroU16) -> Self {
+        Self {
+            authority,
+            route,
+            max_pending,
+            etf: None,
+        }
+    }
+}
+
 /// The etf declaration of a TX queue (ADR-0109 point 2): where the
 /// deployment configured the `etf` leaf that releases the queue's timed
 /// datagrams. Karyos changes no qdisc and cannot probe one from a socket;
 /// the declaration is recorded, and only `priority` reaches the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EtfQueue {
     /// The index of the interface holding the `etf` leaf.
     pub interface: u32,
@@ -465,6 +482,20 @@ pub struct EtfQueue {
     pub priority: u32,
     /// The leaf's `delta`, in nanoseconds.
     pub delta_ns: u32,
+}
+
+impl EtfQueue {
+    /// Unstable until R-CORE-26. The leaf on the interface with the index
+    /// `interface`, for the socket priority `priority`, with a `delta` of
+    /// `delta_ns` nanoseconds.
+    #[must_use]
+    pub const fn new(interface: u32, priority: u32, delta_ns: u32) -> Self {
+        Self {
+            interface,
+            priority,
+            delta_ns,
+        }
+    }
 }
 
 /// A claimed, private TX frame. It borrows its backend, so only one frame
@@ -1295,6 +1326,7 @@ pub enum SendError {
 
 /// The endpoint cannot continue; the control path must reset it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum BackendFailure {
     /// A system call failed in a way that ends the endpoint.
     #[error("{operation} failed with os error {errno}")]
@@ -1570,6 +1602,7 @@ impl<'a> RxDatagram<'a> {
 
 /// A datagram the backend dropped before the handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RxDrop {
     /// Why it was dropped.
     pub reason: RxDropReason,
@@ -1577,10 +1610,20 @@ pub struct RxDrop {
     pub source: Option<SocketAddr>,
 }
 
+impl RxDrop {
+    /// Unstable until R-CORE-26. A datagram from `source`, dropped for
+    /// `reason`.
+    #[must_use]
+    pub const fn new(reason: RxDropReason, source: Option<SocketAddr>) -> Self {
+        Self { reason, source }
+    }
+}
+
 /// Why the backend dropped a datagram. Socket backends drop only for size
 /// and address family (ambiguity A-7); a backend that parses frames itself
 /// also drops malformed, foreign and corrupted ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RxDropReason {
     /// More than the datagram limit; `received` when the kernel says.
     ///
@@ -1641,6 +1684,7 @@ pub enum RxStop {
 /// An interval in one clock, as trace-clocks.md defines it:
 /// `[time_ns - uncertainty_ns, time_ns + uncertainty_ns]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Observation {
     /// Where the observation was taken.
     pub point: ObservationPoint,
@@ -1654,9 +1698,31 @@ pub struct Observation {
     pub uncertainty_ns: u64,
 }
 
+impl Observation {
+    /// Unstable until R-CORE-26. `time_ns`, give or take `uncertainty_ns`, of
+    /// the clock `domain` in `epoch`, taken at `point`.
+    #[must_use]
+    pub const fn new(
+        point: ObservationPoint,
+        domain: ClockDomain,
+        epoch: ClockEpoch,
+        time_ns: u64,
+        uncertainty_ns: u64,
+    ) -> Self {
+        Self {
+            point,
+            domain,
+            epoch,
+            time_ns,
+            uncertainty_ns,
+        }
+    }
+}
+
 /// Where an observation was taken. A userspace observation is never a
 /// kernel or wire time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ObservationPoint {
     /// After a send call returned, in userspace.
     SendReturn,
@@ -1674,6 +1740,7 @@ pub enum ObservationPoint {
 
 /// The clock an observation belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClockDomain {
     /// The host's monotonic clock (`host_monotonic_ns`).
     HostMonotonic,
@@ -1712,6 +1779,7 @@ impl ClockEpoch {
 /// A probed capability, one per capability state of the snapshot, plus the
 /// per route path MTU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Capability {
     /// Don't fragment (`IP_MTU_DISCOVER`).
     DontFragment,
@@ -1747,6 +1815,7 @@ pub enum Capability {
 
 /// The probed state of one capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CapabilityState {
     /// In use.
     Active,
@@ -1761,6 +1830,7 @@ pub enum CapabilityState {
 /// Why a capability is not active. No probe result is published as proof
 /// of absence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reason {
     /// The feature is not compiled in.
     NotBuilt,

@@ -5252,12 +5252,11 @@ fn a_retired_destinations_pending_items_return_queue_closed() {
     };
     let route = tx.add_route("10.0.0.9:5000".parse().unwrap()).unwrap();
     let queue = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::new(4).unwrap(),
-            etf: None,
-        })
+            std::num::NonZeroU16::new(4).unwrap(),
+        ))
         .unwrap();
     let frame = tx.claim_tx(queue, 32).unwrap();
     let _ticket = frame
@@ -5392,12 +5391,11 @@ fn a_close_without_its_tx_half_is_dropped_once() {
     };
     let route = tx.add_route("10.0.0.9:5000".parse().unwrap()).unwrap();
     let queue = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::MIN,
-            etf: None,
-        })
+            std::num::NonZeroU16::MIN,
+        ))
         .unwrap();
     let mut queues = [None; super::super::data::OPENED_QUEUES];
     queues[0] = Some(queue);
@@ -6249,12 +6247,11 @@ fn a_route_in_use_counts_once_and_resets_nothing() {
     };
     let route = tx.add_route("10.0.0.9:5000".parse().unwrap()).unwrap();
     let open = |tx: &mut Box<karyos_io::sockets::endpoint::SocketsTx<_>>| {
-        tx.open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        tx.open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::MIN,
-            etf: None,
-        })
+            std::num::NonZeroU16::MIN,
+        ))
         .unwrap()
     };
     // A queue that stays open on the route, and a stale one in the entry.
@@ -6302,12 +6299,11 @@ fn a_close_of_handles_already_gone_asks_no_reset() {
     };
     let route = tx.add_route("10.0.0.9:5000".parse().unwrap()).unwrap();
     let queue = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::MIN,
-            etf: None,
-        })
+            std::num::NonZeroU16::MIN,
+        ))
         .unwrap();
     let _ = tx.close_queue(queue, &mut TxReport::new());
     let _ = tx.remove_route(route);
@@ -6417,12 +6413,11 @@ fn limit_after(case: LimitCase) -> (usize, bool) {
     // The endpoint's one route, kept in use.
     let route = tx.add_route("10.0.0.8:5000".parse().unwrap()).unwrap();
     let _keeper = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::MIN,
-            etf: None,
-        })
+            std::num::NonZeroU16::MIN,
+        ))
         .unwrap();
     let epoch = tx.capabilities().epoch;
     let mut halves: Halves = vec![(EndpointId(1), super::super::Half::tx(tx))];
@@ -6721,12 +6716,11 @@ fn a_real_error_at_the_re_close_fails_at_once() {
     let route = tx.add_route("10.0.0.8:5000".parse().unwrap()).unwrap();
     // A queue the entry does not list keeps the route in use.
     let _keeper = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::MIN,
-            etf: None,
-        })
+            std::num::NonZeroU16::MIN,
+        ))
         .unwrap();
     let epoch = tx.capabilities().epoch;
     sender.closing.push(super::super::data::Opened {
@@ -6781,12 +6775,11 @@ fn control_routes_report_limits_and_failed_closes() {
         let mut tx = if queue_limit { open(2, 1) } else { open(1, 1) };
         let route = tx.add_route(at(41_009)).unwrap();
         let _keeper = tx
-            .open_queue(TxQueueConfig {
-                authority: Authority::FIRST,
+            .open_queue(TxQueueConfig::new(
+                Authority::FIRST,
                 route,
-                max_pending: std::num::NonZeroU16::MIN,
-                etf: None,
-            })
+                std::num::NonZeroU16::MIN,
+            ))
             .unwrap();
         let mut routes = ControlRoutes::new(2);
         assert!(

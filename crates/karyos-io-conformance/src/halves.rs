@@ -394,12 +394,11 @@ fn open_queue_of(
         .add_route(destination)
         .map_err(|error| format!("no route to {destination}: {error}"))?;
     let queue = tx
-        .open_queue(TxQueueConfig {
-            authority: authority(),
+        .open_queue(TxQueueConfig::new(
+            authority(),
             route,
-            max_pending: NonZeroU16::new(pending).unwrap_or(NonZeroU16::MIN),
-            etf: None,
-        })
+            NonZeroU16::new(pending).unwrap_or(NonZeroU16::MIN),
+        ))
         .map_err(|error| format!("no queue: {error}"))?;
     Ok((route, queue))
 }

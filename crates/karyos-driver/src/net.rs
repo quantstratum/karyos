@@ -2434,11 +2434,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         config: MulticastConfig,
     ) -> Option<(EndpointId, SocketAddr)> {
         let (_, group) = self.control_group_of(bind, config)?;
-        let control = MulticastConfig {
-            group: group.ip(),
-            loopback: true,
-            ..config
-        };
+        let mut control = config;
+        control.group = group.ip();
+        control.loopback = true;
         let local = SocketAddr::new(bind.ip(), group.port());
         match self.hold_endpoint(local, Some(control)) {
             Ok(endpoint) => Some((endpoint, group)),

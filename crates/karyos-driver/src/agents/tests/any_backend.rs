@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::thread::ThreadId;
 
 use karyos_io::backend::driver::{
-    CapabilitySnapshot, EndpointRequest, Progress, RxHalf, Seat, Seats, TxHalf,
+    CapabilitySnapshot, ContractVersion, EndpointRequest, Progress, RxHalf, Seat, Seats, TxHalf,
 };
 use karyos_io::backend::{
     BackendEpoch, Budget, CancelOutcome, ClaimError, CompletionHandler, CompletionOutcome,
@@ -392,6 +392,8 @@ impl<O: SocketOps> Drop for LocalEndpoint<O> {
 }
 
 impl<O: SocketOps + Send + 'static> Backend for Local<O> {
+    const CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+
     type Endpoint = LocalEndpoint<O>;
     type TxSeat = LocalSeat<SocketsTx<O>>;
     type RxSeat = LocalSeat<SocketsRx<O>>;

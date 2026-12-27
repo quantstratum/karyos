@@ -155,12 +155,11 @@ fn run(seed: u64, mutant: bool, drain: bool) -> Run {
     }
     let route = endpoint.add_route(peer(), MAC_PEER).unwrap();
     let queue = endpoint
-        .open_queue(TxQueueConfig {
-            authority: Authority::new(NonZeroU64::MIN),
+        .open_queue(TxQueueConfig::new(
+            Authority::new(NonZeroU64::MIN),
             route,
-            max_pending: nz(TX),
-            etf: None,
-        })
+            nz(TX),
+        ))
         .unwrap();
     let mut report = TxReport::new();
     let mut releases = Releases::default();

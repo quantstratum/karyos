@@ -180,13 +180,14 @@ fn budget_and_baseline_options() {
 fn rx_datagram_lends_its_fields() {
     let bytes = [1_u8, 2, 3];
     let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 4000));
-    let observation = Observation {
-        point: ObservationPoint::RecvReturn,
-        domain: ClockDomain::HostMonotonic,
-        epoch: ClockEpoch::new(0),
-        time_ns: 10,
-        uncertainty_ns: 1,
-    };
+    let observation = Observation::new(
+        ObservationPoint::RecvReturn,
+        ClockDomain::HostMonotonic,
+        ClockEpoch::new(0),
+        10,
+        1,
+    );
+    assert_eq!((observation.time_ns, observation.uncertainty_ns), (10, 1));
     let datagram = RxDatagram::new(
         &bytes,
         source,

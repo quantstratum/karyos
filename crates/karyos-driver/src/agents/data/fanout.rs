@@ -1434,12 +1434,7 @@ impl<T: StreamTerms> Outbound<T> {
                 } else {
                     NonZeroU16::MIN
                 };
-                match tx.open_queue(TxQueueConfig {
-                    authority: Authority::FIRST,
-                    route,
-                    max_pending,
-                    etf: None,
-                }) {
+                match tx.open_queue(TxQueueConfig::new(Authority::FIRST, route, max_pending)) {
                     Ok(opened) if lane => {
                         if let Some(queue) = target.queues.get_mut(at) {
                             *queue = opened;
@@ -3041,12 +3036,7 @@ mod tests {
         let (mut tx, _rx) = endpoint.split().unwrap();
         let route = tx.add_route("127.0.0.1:7001".parse().unwrap()).unwrap();
         let queue = tx
-            .open_queue(TxQueueConfig {
-                authority: Authority::FIRST,
-                route,
-                max_pending: NonZeroU16::MIN,
-                etf: None,
-            })
+            .open_queue(TxQueueConfig::new(Authority::FIRST, route, NonZeroU16::MIN))
             .unwrap();
         let frame = tx.claim_tx(queue, 8).unwrap();
         let ticket = frame
@@ -3075,12 +3065,7 @@ mod tests {
         let (mut tx, _rx) = endpoint.split().unwrap();
         let route = tx.add_route("127.0.0.1:7001".parse().unwrap()).unwrap();
         let queue = tx
-            .open_queue(TxQueueConfig {
-                authority: Authority::FIRST,
-                route,
-                max_pending: NonZeroU16::MIN,
-                etf: None,
-            })
+            .open_queue(TxQueueConfig::new(Authority::FIRST, route, NonZeroU16::MIN))
             .unwrap();
         let mut queues = [None; OPENED_QUEUES];
         queues[0] = Some(queue);
@@ -3214,12 +3199,7 @@ mod tests {
         let mut tx = roomy_tx();
         let route = tx.add_route("127.0.0.1:7001".parse().unwrap()).unwrap();
         let queue = tx
-            .open_queue(TxQueueConfig {
-                authority: Authority::FIRST,
-                route,
-                max_pending: NonZeroU16::MIN,
-                etf: None,
-            })
+            .open_queue(TxQueueConfig::new(Authority::FIRST, route, NonZeroU16::MIN))
             .unwrap();
         let frame = tx.claim_tx(queue, 1408).unwrap();
         let ticket = frame

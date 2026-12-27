@@ -1803,15 +1803,7 @@ fn an_etf_head_goes_early_with_its_time_in_tai() {
         ..LatePolicy::default()
     };
     path.set_timed(&[policy], vec![None], 0).unwrap();
-    path.set_etf(
-        EtfQueue {
-            interface: 1,
-            priority: 3,
-            delta_ns: 20,
-        },
-        50,
-        false,
-    );
+    path.set_etf(EtfQueue::new(1, 3, 20), 50, false);
     path.set_monotonic(monotonic);
     assert!(matches!(
         log.publications[0]
@@ -1925,15 +1917,7 @@ impl EtfFixture {
             ..LatePolicy::default()
         };
         path.set_timed(&[policy], vec![None], 0).unwrap();
-        path.set_etf(
-            EtfQueue {
-                interface: 1,
-                priority: 3,
-                delta_ns: 20,
-            },
-            50,
-            cancel_on_deadline,
-        );
+        path.set_etf(EtfQueue::new(1, 3, 20), 50, cancel_on_deadline);
         path.set_monotonic(etf_monotonic);
         if reliable {
             let identity = Identity {

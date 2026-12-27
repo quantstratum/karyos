@@ -142,6 +142,29 @@ fn an_unknown_tuple_or_field_is_not_covered() {
     assert_eq!(decide(&matrix, &newer, &main).outcome, Outcome::NotCovered);
 }
 
+/// The contract of the backends is inside one binary: another version of it,
+/// released or not, keeps the pair as it is.
+#[test]
+fn another_backend_contract_changes_no_decision() {
+    let matrix = matrix().unwrap();
+    let main = this_side();
+    let own = crate::versions::current().json();
+    let version = karyos_io::backend::driver::SERVED_CONTRACT;
+    let released = karyos_io::backend::driver::SERVED_CONTRACT_RELEASED;
+    let field = |version: &str, released: bool| {
+        format!("\"backend_contract\":{{\"version\":\"{version}\",\"released\":{released},")
+    };
+    let from = field(&version.to_string(), released);
+    assert!(own.contains(&from), "{own}");
+    let other = own.replacen(&from, &field("9.9", !released), 1);
+    let other = side(&other).unwrap();
+    assert!(other.unknown.is_empty(), "{:?}", other.unknown);
+    assert_eq!(
+        decide(&matrix, &other, &main).outcome,
+        Outcome::Interoperate
+    );
+}
+
 /// The decision fails closed at every depth: a field inside an object, a
 /// rule other than the one the matrix's entries assume, a missing rule,
 /// a backend's new key or another schema version makes the pair not
@@ -153,7 +176,7 @@ fn an_unknown_nested_field_or_rule_is_not_covered() {
     let main = this_side();
     assert!(main.unknown.is_empty(), "{:?}", main.unknown);
     let own = crate::versions::current().json();
-    let rows: [(&str, &str, &str); 7] = [
+    let rows: [(&str, &str, &str); 8] = [
         (
             "\"protocol\":{",
             "\"protocol\":{\"new_surface\":1,",
@@ -172,6 +195,11 @@ fn an_unknown_nested_field_or_rule_is_not_covered() {
             "c_abi.rule=semver",
         ),
         (",\"rule\":\"exact-0y-min-patch\"", "", "c_abi.rule missing"),
+        (
+            "\"backend_contract\":{",
+            "\"backend_contract\":{\"digest\":\"x\",",
+            "backend_contract.digest",
+        ),
         (
             "\"compiled\":true",
             "\"compiled\":true,\"queue\":2",

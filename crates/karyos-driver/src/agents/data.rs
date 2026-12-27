@@ -1789,12 +1789,10 @@ impl<T: StreamTerms> Outbound<T> {
         // All or nothing: a partial open is closed again, so a failing
         // endpoint does not leak a route and queues every cycle.
         for lane in 0..self.queues.len() {
-            let opened = tx.open_queue(TxQueueConfig {
-                authority: Authority::FIRST,
-                route,
-                max_pending: NonZeroU16::new(STAGED_PER_LANE).unwrap_or(NonZeroU16::MIN),
-                etf: self.etf,
-            });
+            let max_pending = NonZeroU16::new(STAGED_PER_LANE).unwrap_or(NonZeroU16::MIN);
+            let mut config = TxQueueConfig::new(Authority::FIRST, route, max_pending);
+            config.etf = self.etf;
+            let opened = tx.open_queue(config);
             let opened = match opened {
                 Ok(opened) => opened,
                 Err(error) => {
@@ -1839,12 +1837,7 @@ impl<T: StreamTerms> Outbound<T> {
         // wait (their submissions report the queue broken).
         if let Some(repair) = self.repair.as_deref_mut() {
             let queue = tx
-                .open_queue(TxQueueConfig {
-                    authority: Authority::FIRST,
-                    route,
-                    max_pending: NonZeroU16::MIN,
-                    etf: None,
-                })
+                .open_queue(TxQueueConfig::new(Authority::FIRST, route, NonZeroU16::MIN))
                 .ok();
             if queue.is_none() {
                 self.counters.bump(|c| &mut c.queue_failures, 1);

@@ -1665,11 +1665,11 @@ fn etf_queue(channel: &UdpConfig) -> Option<karyos_io::backend::EtfQueue> {
     let delta_ns = u32::try_from(etf.delta.as_nanos())
         .ok()
         .filter(|delta| *delta > 0)?;
-    Some(karyos_io::backend::EtfQueue {
-        interface: karyos_io::sockets::path_interface::interface_index(address)?,
-        priority: etf.priority,
+    Some(karyos_io::backend::EtfQueue::new(
+        karyos_io::sockets::path_interface::interface_index(address)?,
+        etf.priority,
         delta_ns,
-    })
+    ))
 }
 
 #[cfg(test)]

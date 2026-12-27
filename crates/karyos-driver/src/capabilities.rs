@@ -16,8 +16,13 @@
 //!   API, 4 unsupported, 5 denied, 6 probe failed, 7 below request, 8
 //!   unverified, 9 inconclusive) and the reason's detail in bits 63 to 32:
 //!   the OS error number, or the effective value below the request.
+//!   The numbers are those of [`karyos_io::backend::gauges`].
+//! - **Without a gauge.** The path MTU, which a route has, the `io_uring` ring
+//!   and the AF_XDP socket have no field in the snapshot and no gauge here. A
+//!   state that a backend sets for them changes no gauge, and a fallback of
+//!   theirs is not counted (R-CORE-28).
 //! - **Degradations.** `capability fallback` counts, once per endpoint
-//!   epoch, every capability whose state is a fallback; `capability
+//!   epoch, every capability with a gauge whose state is a fallback; `capability
 //!   missing` counts opens and reopens refused because a required
 //!   capability was not active. Unrequested capabilities the platform
 //!   lacks are reported in their gauges and counted in neither.
@@ -33,8 +38,8 @@
 //! Allocation happens only when an endpoint appears; a steady duty cycle
 //! compares epochs and writes nothing.
 
-use karyos_io::backend::{CapabilityState, Reason};
-use karyos_io::sockets::endpoint::{CapabilitySnapshot, CopyMode, Platform, QueueAssignment};
+use karyos_io::backend::{CapabilityState, gauges};
+use karyos_io::sockets::endpoint::CapabilitySnapshot;
 use karyos_sys::counters::{Counter, CounterKeys, KIND_ENDPOINT};
 
 use crate::agents::EndpointId;
@@ -88,6 +93,7 @@ fn states(snapshot: &CapabilitySnapshot) -> [CapabilityState; 11] {
 /// macOS; copy mode 1 is staged; queue assignment 1 is kernel selected, 2
 /// backend assigned; observation points has bit 0 for send return and bit 1 for receive
 /// return; a buffer's bytes are 0 when the platform does not report them.
+/// The numbers are those of [`gauges`].
 fn values(snapshot: &CapabilitySnapshot) -> [u64; LABELS.len()] {
     let [
         dont_fragment,
@@ -104,17 +110,9 @@ fn values(snapshot: &CapabilitySnapshot) -> [u64; LABELS.len()] {
     ] = states(snapshot).map(state_code);
     [
         u64::from(snapshot.epoch.get().get()),
-        match snapshot.platform {
-            Platform::Linux => 1,
-            Platform::MacOs => 2,
-        },
-        match snapshot.copy_mode {
-            CopyMode::Staged => 1,
-        },
-        match snapshot.queue_assignment {
-            QueueAssignment::KernelSelected => 1,
-            QueueAssignment::BackendAssigned => 2,
-        },
+        gauges::platform(snapshot.platform),
+        gauges::copy_mode(snapshot.copy_mode),
+        gauges::queue_assignment(snapshot.queue_assignment),
         u64::from(snapshot.max_datagram),
         u64::from(snapshot.observation_points.send_return)
             | u64::from(snapshot.observation_points.recv_return) << 1,
@@ -137,25 +135,9 @@ fn values(snapshot: &CapabilitySnapshot) -> [u64; LABELS.len()] {
 
 /// `state` as a gauge (module documentation, States).
 pub(crate) fn state_code(state: CapabilityState) -> u64 {
-    let (code, reason) = match state {
-        CapabilityState::NotRequested => (0, None),
-        CapabilityState::Active => (1, None),
-        CapabilityState::Fallback(reason) => (2, Some(reason)),
-        CapabilityState::Unavailable(reason) => (3, Some(reason)),
-    };
-    let (reason, detail) = match reason {
-        None => (0, 0),
-        Some(Reason::NotBuilt) => (1, 0),
-        Some(Reason::Platform) => (2, 0),
-        Some(Reason::LibraryApi) => (3, 0),
-        Some(Reason::Unsupported { errno }) => (4, errno.unsigned_abs()),
-        Some(Reason::Denied { errno }) => (5, errno.unsigned_abs()),
-        Some(Reason::ProbeFailed { errno }) => (6, errno.unsigned_abs()),
-        Some(Reason::BelowRequest { effective }) => (7, effective),
-        Some(Reason::Unverified) => (8, 0),
-        Some(Reason::Inconclusive) => (9, 0),
-    };
-    code | reason << 8 | u64::from(detail) << 32
+    let (code, reason) = gauges::state(state);
+    let (reason, detail) = reason.map_or((0, 0), gauges::reason);
+    u64::from(code) | u64::from(reason) << 8 | u64::from(detail) << 32
 }
 
 /// The capabilities of `snapshot` that run on a fallback.

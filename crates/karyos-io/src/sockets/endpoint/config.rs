@@ -103,6 +103,7 @@ pub enum Protection {
 
 /// One multicast group of the endpoint (one per endpoint, 5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MulticastConfig {
     /// The group; it must be a multicast address of the local family.
     pub group: IpAddr,
@@ -342,6 +343,11 @@ impl CapabilitySnapshot {
             recv_buffer: probes.recv_buffer,
             multicast: probes.multicast,
             enobufs_reported: false,
+            // A route has its path MTU; sockets have no ring and no AF_XDP
+            // socket.
+            path_mtu: CapabilityState::NotRequested,
+            uring_ring: CapabilityState::NotRequested,
+            xdp_socket: CapabilityState::NotRequested,
         }
     }
 }

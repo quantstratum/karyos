@@ -31,6 +31,7 @@ const SOCK_EXTENDED_ERR: usize = 16;
 
 /// Why the `etf` qdisc dropped a datagram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TxtimeCode {
     /// `SO_EE_CODE_TXTIME_INVALID_PARAM`: the time or clock was refused.
     InvalidParam,
@@ -43,6 +44,7 @@ pub enum TxtimeCode {
 
 /// One decoded error queue message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrEntry {
     /// An `etf` drop: the datagram whose `SCM_TXTIME` was `txtime_ns`.
     Txtime {

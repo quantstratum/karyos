@@ -1564,12 +1564,11 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             };
             let mut ok = true;
             for lane in 0..slot.queues.len() {
-                match tx.open_queue(TxQueueConfig {
-                    authority: Authority::FIRST,
+                match tx.open_queue(TxQueueConfig::new(
+                    Authority::FIRST,
                     route,
-                    max_pending: NonZeroU16::new(STAGED_PER_LANE).unwrap_or(NonZeroU16::MIN),
-                    etf: None,
-                }) {
+                    NonZeroU16::new(STAGED_PER_LANE).unwrap_or(NonZeroU16::MIN),
+                )) {
                     Ok(queue) => {
                         if let Some(held) = slot.queues.get_mut(lane) {
                             *held = queue;
@@ -1625,12 +1624,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             // route carries every repair (RP-11).
             if let Some(repair) = self.repair.as_deref_mut() {
                 let queue = tx
-                    .open_queue(TxQueueConfig {
-                        authority: Authority::FIRST,
-                        route,
-                        max_pending: NonZeroU16::MIN,
-                        etf: None,
-                    })
+                    .open_queue(TxQueueConfig::new(Authority::FIRST, route, NonZeroU16::MIN))
                     .ok();
                 if queue.is_none() {
                     self.counters.bump(|c| &mut c.queue_failures, 1);

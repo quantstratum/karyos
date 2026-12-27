@@ -60,12 +60,11 @@ fn completions_come_before_closes_and_sends() {
     let to = |port| SocketAddr::from(([127, 0, 0, 1], port));
     let route = tx.add_route(to(5000)).unwrap();
     let queue = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::MIN,
-            etf: None,
-        })
+            std::num::NonZeroU16::MIN,
+        ))
         .unwrap();
     let mut queues = [None; OPENED_QUEUES];
     queues[0] = Some(queue);

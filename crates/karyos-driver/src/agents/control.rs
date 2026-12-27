@@ -1197,12 +1197,11 @@ impl ControlRoutes {
             ControlSendError::Route
         })?;
         let queue = tx
-            .open_queue(TxQueueConfig {
-                authority: Authority::FIRST,
+            .open_queue(TxQueueConfig::new(
+                Authority::FIRST,
                 route,
-                max_pending: NonZeroU16::new(CONTROL_QUEUE_DEPTH).unwrap_or(NonZeroU16::MIN),
-                etf: None,
-            })
+                NonZeroU16::new(CONTROL_QUEUE_DEPTH).unwrap_or(NonZeroU16::MIN),
+            ))
             .map_err(|error| {
                 if super::data::fanout::queue_limit(error) {
                     self.refusal.limited = true;

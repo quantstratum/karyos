@@ -11,7 +11,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use karyos_io::backend::driver::{
-    Backend, CapabilitySnapshot, EndpointRequest, Progress, RxBack, Seat, Seats, TxBack, TxHalf,
+    Backend, CapabilitySnapshot, ContractVersion, EndpointRequest, Progress, RxBack, Seat, Seats,
+    TxBack, TxHalf,
 };
 use karyos_io::backend::{
     BackendFailure, BorrowRejected, Budget, CancelOutcome, ClaimError, CompletionHandler,
@@ -360,6 +361,8 @@ impl<H: TxHalf> TxHalf for WatchedTx<H> {
 /// Every method is here, also those with a default: one that is missing would
 /// hide the answer of the backend under test.
 impl<B: Backend> Backend for Watched<B> {
+    const CONTRACT: ContractVersion = B::CONTRACT;
+
     type Endpoint = B::Endpoint;
     type TxSeat = WatchedTxSeat<B::TxSeat>;
     type RxSeat = WatchedRxSeat<B::RxSeat>;
