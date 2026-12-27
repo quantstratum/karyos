@@ -21,7 +21,7 @@ use karyos_io::backend::{
 };
 
 use crate::harness::{Fault, Harness, Need};
-use crate::rig::cause;
+use crate::rig::{beside, cause};
 use crate::step::step;
 use crate::suite::{Body, Case};
 
@@ -1431,17 +1431,10 @@ fn ended<B: Backend>(side: Side<B>, items: &[Item]) -> Result<B, String> {
 /// A second endpoint beside the one at `local`. Its port is named, as for the
 /// second endpoint of the cases with a driver.
 fn second<B: Backend>(backend: &mut B, local: SocketAddr) -> Result<Opened<B>, String> {
-    let mut refused = "no port is left above the first one".to_owned();
-    (local.port()..=u16::MAX)
-        .skip(1)
-        .take(64)
-        .find_map(|port| {
-            let request = EndpointRequest::new(SocketAddr::new(local.ip(), port));
-            Opened::new(backend, &request, 2)
-                .map_err(|error| refused = error)
-                .ok()
-        })
-        .ok_or_else(|| format!("no second endpoint: {refused}"))
+    beside(local.port(), |port| {
+        let request = EndpointRequest::new(SocketAddr::new(local.ip(), port));
+        Opened::new(backend, &request, 2)
+    })
 }
 
 /// An endpoint sends and receives as before while the reset of another one of its
@@ -1947,4 +1940,33 @@ fn link<H: Harness>(harness: &mut H) -> Done {
     }
     only(&mut here, &mut there, &after)?;
     same("the epoch", &here.tx.capabilities().epoch, &epoch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cable::Cable;
+
+    /// The first endpoint has the last port, or the last but one while the last is
+    /// taken. A backend without room for a second one still says why.
+    #[test]
+    fn a_second_endpoint_opens_beside_the_last_port() -> Done {
+        for (first, taken) in [(u16::MAX, None), (u16::MAX - 1, Some(u16::MAX))] {
+            let at = |port| EndpointRequest::new(SocketAddr::new(Cable::address(), port));
+            let (mut cable, mut other) = Cable::pair(Duration::from_secs(1));
+            let _taken = taken
+                .map(|port| Opened::new(&mut other, &at(port), 1))
+                .transpose()?;
+            let one = Opened::new(&mut cable, &at(first), 1)?;
+            let two = second(&mut cable, one.local)?;
+            let below = first - 1;
+            assert_eq!((one.local.port(), two.local.port()), (first, below));
+
+            cable.handle().cause(Fault::NoRoom)?;
+            let refused = second(&mut cable, one.local).err();
+            let why = format!("no second endpoint: no endpoint: {}", OpenError::NoCapacity);
+            assert_eq!(refused, Some(why));
+        }
+        Ok(())
+    }
 }

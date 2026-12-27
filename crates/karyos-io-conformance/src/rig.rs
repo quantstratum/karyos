@@ -129,8 +129,7 @@ impl<B: Backend> Rig<B> {
     }
 
     /// A subscription to `stream` with an endpoint beside the one of `first`:
-    /// subscriptions that leave the port open share one, so this names the
-    /// ports above it until one is free.
+    /// subscriptions that leave the port open share one, so this names the port.
     pub(crate) fn beside(
         &mut self,
         first: i32,
@@ -140,14 +139,10 @@ impl<B: Backend> Rig<B> {
             .driver
             .network_subscription_address(first)
             .ok_or("the first endpoint has no address")?;
-        let mut refused = "no port is left above the first one".to_owned();
-        for port in (first.port()..=u16::MAX).skip(1).take(64) {
-            match self.subscribe(stream, port) {
-                Ok(subscription) => return Ok(subscription),
-                Err(error) => refused = error.to_string(),
-            }
-        }
-        Err(format!("no second endpoint: {refused}"))
+        beside(first.port(), |port| {
+            self.subscribe(stream, port)
+                .map_err(|error| error.to_string())
+        })
     }
 
     pub(crate) const fn address(&self) -> IpAddr {
@@ -342,10 +337,83 @@ pub(crate) fn receiver<H: Harness>(
     Ok((rig, subscription))
 }
 
+/// Opens a second endpoint with `open` at a port near `first`, the one of the first
+/// endpoint: at one of the next ports above it, or else of those below it. The
+/// backend chose `first`, which can be the last port there is.
+///
+/// # Errors
+///
+/// The last refusal, when no port opens.
+pub(crate) fn beside<T>(
+    first: u16,
+    open: impl FnMut(u16) -> Result<T, String>,
+) -> Result<T, String> {
+    /// Ports that are tried on each side.
+    const NEAR: usize = 64;
+    let above = (first..=u16::MAX).skip(1).take(NEAR);
+    // Port 0 is no port: it asks for any.
+    let below = (1..first).rev().take(NEAR);
+    let mut refused = "there is no other port".to_owned();
+    above
+        .chain(below)
+        .map(open)
+        .find_map(|opened| opened.map_err(|error| refused = error).ok())
+        .ok_or_else(|| format!("no second endpoint: {refused}"))
+}
+
 #[cfg(test)]
 mod tests {
+    use karyos_io::backend::InstanceId;
+    use karyos_io::backend::driver::EndpointRequest;
+
     use super::*;
     use crate::cable::Cable;
+
+    /// The first endpoint has the last port, or the last but one while the last is
+    /// taken.
+    #[test]
+    fn a_second_endpoint_opens_beside_the_last_port() -> Result<(), String> {
+        for (first, taken) in [(u16::MAX, None), (u16::MAX - 1, Some(u16::MAX))] {
+            let (cable, mut other) = Cable::pair(Duration::from_secs(1));
+            let _taken = taken
+                .map(|port| {
+                    let request = EndpointRequest::new(SocketAddr::new(Cable::address(), port));
+                    other.open(&request, InstanceId::FIRST)
+                })
+                .transpose()
+                .map_err(|error| error.to_string())?;
+            let limit = Duration::from_secs(60);
+            let mut rig = Rig::new(cable, Cable::address(), limit, ThreadingMode::Shared, None)?;
+            let _ = rig
+                .subscribe(STREAM, first)
+                .map_err(|error| error.to_string())?;
+            let _ = rig.beside(STREAM, STREAM + 1)?;
+            let second = rig.driver.network_subscription_address(STREAM + 1);
+            assert_eq!(second.map(|address| address.port()), Some(first - 1));
+            rig.halves(4)?;
+            rig.retires()?;
+        }
+        Ok(())
+    }
+
+    /// No port opens without room for one more endpoint: the search ends with the
+    /// last refusal.
+    #[test]
+    fn a_refused_second_endpoint_says_why() -> Result<(), String> {
+        let (cable, _other) = Cable::pair(Duration::from_secs(1));
+        let handle = cable.handle();
+        let limit = Duration::from_secs(60);
+        let mut rig = Rig::new(cable, Cable::address(), limit, ThreadingMode::Shared, None)?;
+        let _ = rig
+            .subscribe(STREAM, u16::MAX)
+            .map_err(|error| error.to_string())?;
+        handle.cause(Fault::NoRoom)?;
+        let refused = rig.beside(STREAM, STREAM + 1).err();
+        let why = format!("no second endpoint: {}", DriverError::NetworkEndpoint);
+        assert_eq!(refused, Some(why));
+        rig.halves(2)?;
+        rig.retires()
+    }
 
     /// The backend ends in the cycle of another wait, and nothing asks for one more
     /// cycle: the close tells it. After [`Rig::ends`] there is nothing to tell.
