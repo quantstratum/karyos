@@ -107,7 +107,10 @@ fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), 
             control: Some(control),
             mode: ControlMode::Dynamic,
         } if dynamic => {
-            if !destinations.is_empty() || !channel.paths.is_empty() || channel.interface.is_some()
+            if control.port() == 0
+                || !destinations.is_empty()
+                || !channel.paths.is_empty()
+                || channel.interface.is_some()
             {
                 return Err(DriverError::UnsupportedChannel);
             }
@@ -472,8 +475,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// each, than `receiver_bindings` (karyos#941 item 2); and
     /// [`DriverError::DynamicPublicationExists`]
     /// for a second dynamic publication of the stream on that control
-    /// endpoint. Guards and timed lanes are not combined with destinations
-    /// ([`DriverError::UnsupportedChannel`]).
+    /// endpoint. `control` with port 0, listed destinations, redundant paths,
+    /// `interface`, guards and timed lanes are refused with
+    /// [`DriverError::UnsupportedChannel`].
     pub fn add_dynamic_network_publication(
         &mut self,
         config: AggregateConfig,
