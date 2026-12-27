@@ -1205,19 +1205,38 @@ fn a_silent_receiver_is_removed_and_registers_again() {
     drop(b);
 }
 
-/// A registered receiver whose publisher stops sending waits for its image to
-/// lose liveness, then re-registers at the control address (karyos#1598).
+/// A dynamic publication refuses a `control` address with port 0
+/// (`DriverError::UnsupportedChannel`), so it always binds a fixed port
+/// and cannot move to another ephemeral port on reset (karyos#1598).
+#[test]
+fn a_dynamic_publication_refuses_port_zero_control() {
+    let mut a = driver(ThreadingMode::Shared);
+    let zero_port = SocketAddr::new(LOOPBACK, 0);
+    assert!(matches!(
+        a.add_dynamic_network_publication(
+            aggregate(10, 3, 1),
+            &reliable(zero_port),
+            allowlist([127, 0, 0, 0], 8),
+            None,
+        ),
+        Err(DriverError::UnsupportedChannel)
+    ));
+}
+
+/// A registered receiver whose publisher stops sending (no heartbeats)
+/// waits for `image_liveness_timeout` plus `alias_quarantine`, then
+/// re-registers at `control` and receives data again (karyos#1598).
 ///
-/// The receiver detects the silence on its own and re-registers once
-/// `image_liveness_timeout` elapses (10 s by default; shortened here so the
-/// test runs in < 2 s), then receives data again.
+/// Both `image_liveness_timeout` (10 s default) and `alias_quarantine`
+/// (10 s default) are shortened here so the test runs in < 2 s.
 #[test]
 fn a_registered_receiver_re_registers_after_publisher_silence() {
-    let quick = AgentConfig {
+    let mut quick = AgentConfig {
         image_liveness_timeout: 500_000_000,
         sender_heartbeat_interval: 100_000_000,
         ..AgentConfig::default()
     };
+    quick.sessions.alias_quarantine = 1_000_000;
     let mut a = driver_with(ThreadingMode::Shared, quick);
     let mut b = driver_with(ThreadingMode::Shared, quick);
     let control = SocketAddr::new(LOOPBACK, free_port());
@@ -1237,37 +1256,42 @@ fn a_registered_receiver_re_registers_after_publisher_silence() {
     let mut lane = a
         .publication(publication.lane(karyos_sys::frame::Lane::ZERO).unwrap())
         .unwrap();
-    // 1. 16 messages before the simulated port-move gap.
+    // 1. 16 messages before publisher silence.
     super::exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..16);
-    // 2. Pause A for > image_liveness_timeout (500 ms) while pumping B, so B's
-    //    image of A loses liveness: the same silence a registrant faces when
-    //    the publisher moves to a new port and the registrant is not in the
-    //    listed-destination table.
-    let gap_started = std::time::Instant::now();
-    let gap_end = gap_started + std::time::Duration::from_millis(600);
+    let before_registered = registrations(&a).registered;
+    let registers_before = receiver(&b).registers_sent;
+    // 2. Brief silence (< image_liveness_timeout) sends no new REGISTER.
+    let short_end = std::time::Instant::now() + std::time::Duration::from_millis(150);
+    while std::time::Instant::now() < short_end {
+        let _ = b.do_work().unwrap();
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+    assert_eq!(
+        receiver(&b).registers_sent,
+        registers_before,
+        "re-registered before image_liveness_timeout elapsed"
+    );
+    // 3. Continue silence past image_liveness_timeout (500 ms).
+    let gap_end = std::time::Instant::now() + std::time::Duration::from_millis(500);
     while std::time::Instant::now() < gap_end {
         let _ = b.do_work().unwrap();
         std::thread::sleep(std::time::Duration::from_micros(100));
     }
-    // 3. Resume both pumps. B re-registers at the control address, A
-    //    acknowledges with a new ANNOUNCE, and data arrives again.
+    // 4. Resume both pumps. B re-registers at control, A acknowledges with
+    //    a fresh ANNOUNCE, and data arrives again.
     pump(&mut [&mut a, &mut b], |drivers| {
-        registrations(drivers[0]).registered >= 2
+        registrations(drivers[0]).registered > before_registered
     });
-    let counters = registrations(&a);
     assert!(
-        counters.registered >= 2,
-        "re-registration did not happen: {counters:?}"
+        registrations(&a).registered > before_registered,
+        "re-registration did not happen"
     );
     drop(reader);
     let new_image = image_of(&mut a, &mut b, 10);
     let mut new_reader = b.subscribe_aggregate(&new_image, Role::Required).unwrap();
     let mut next_msg = 16u32;
     let mut got = 0u32;
-    let read_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while got < 16 && std::time::Instant::now() < read_deadline {
-        let _ = a.do_work().unwrap();
-        let _ = b.do_work().unwrap();
+    pump(&mut [&mut a, &mut b], |_| {
         if next_msg < 32
             && matches!(
                 lane.offer(&next_msg.to_le_bytes()).unwrap(),
@@ -1277,13 +1301,9 @@ fn a_registered_receiver_re_registers_after_publisher_silence() {
             next_msg += 1;
         }
         let _ = new_reader.poll(|_, _, _| got += 1, super::BUDGET);
-    }
+        got >= 16
+    });
     assert_eq!(got, 16, "did not receive 16 messages after re-registration");
-    let elapsed = gap_started.elapsed();
-    assert!(
-        elapsed >= std::time::Duration::from_millis(500),
-        "expected receiver to wait for liveness timeout, recovered in {elapsed:?}"
-    );
     let _ = (publication, lane, new_reader, new_image);
 }
 

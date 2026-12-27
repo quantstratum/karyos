@@ -703,12 +703,18 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// subscription calls carry no registration and refuse it with
     /// [`DriverError::DynamicRegistrationUnsupported`] (karyos#644).
     ///
-    /// **Publisher silence**: a dynamic publication binds `control` itself
-    /// as a fixed port and rejects `interface` (`UnsupportedChannel`), so
-    /// it does not move ports on reset. When the publisher stops sending,
-    /// the receiver detects the silence once its image loses liveness and
-    /// re-registers at `control`; the gap is at least
-    /// `image_liveness_timeout` (10 s by default) (karyos#1598).
+    /// **Publisher silence and reset**: a dynamic publication binds `control`
+    /// itself as a fixed port (port 0 and `interface` are refused with
+    /// [`DriverError::UnsupportedChannel`]), so it does not move ports on
+    /// reset. If another socket holds that fixed port at reset, the driver
+    /// retries for `REOPEN_BOUND` (1 s) and then the endpoint fails;
+    /// registering again does not help. When the publisher stops sending
+    /// (including heartbeats; an idle publisher still sends heartbeats and
+    /// a shorter silence loses no image), the receiver's image ends after
+    /// `image_liveness_timeout` (10 s by default), and the same publication
+    /// is taken again only after `alias_quarantine` more (10 s by default),
+    /// so about 20 s with the defaults plus up to one REGISTER interval
+    /// (karyos#1598).
     ///
     /// # Errors
     ///

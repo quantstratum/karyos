@@ -1,10 +1,12 @@
-### Changed
+### Fixed
 
-- Document that a dynamic publication binds its `control` address as a fixed
-  port (rejecting `interface`) and does not move to an ephemeral port on reset;
-  when the publisher stops sending, the receiver detects the silence once its
-  image loses liveness (`image_liveness_timeout`, 10 s by default) and
-  re-registers at `control`, so the gap is at least `image_liveness_timeout`.
-  A new test covers this silence and re-registration path
-  (`a_registered_receiver_re_registers_after_publisher_silence`).
-  `add_dynamic_network_subscription` documents the behaviour (karyos#1598).
+- Refuse `control` port 0 in `add_dynamic_network_publication` with
+  `DriverError::UnsupportedChannel` (`net/publish.rs`), matching the URI parser,
+  and document in `add_dynamic_network_subscription` that a dynamic
+  publication binds `control` as a fixed port (trying `REOPEN_BOUND`, 1 s,
+  before failing if held at reset) and that after publisher silence (no
+  heartbeats) the receiver's image ends after `image_liveness_timeout` (10 s)
+  and re-registers after `alias_quarantine` (10 s), about 20 s with defaults
+  plus up to one REGISTER interval. Added tests
+  `a_dynamic_publication_refuses_port_zero_control` and
+  `a_registered_receiver_re_registers_after_publisher_silence` (karyos#1598).
