@@ -268,6 +268,16 @@ Before the release is cut, also check:
   (both names after `--`: cargo refuses a second test name before it):
   an `Error` of code 1000 decodes as `Unknown` and re-encodes to its
   bytes, and every defined code decodes to itself.
+- **The release notes say whether the served backend contract is released
+  (ADR-0147, karyos#1673).** Run on the release commit
+  `cargo run --locked -p karyos-tools --bin karyosd -- --versions` and read
+  `backend_contract`. The notes name its `version` and what a network
+  backend must change since the previous release. With `"released":false`
+  they also say that this version is not released: it can change under the
+  same number, so a backend pins the exact version of `karyos-io`. If this
+  release is the one that releases the version, `SERVED_CONTRACT_RELEASED`
+  is `true` on the release commit. If a released contract changed since,
+  `SERVED_CONTRACT` has a new number.
 
 A gate that fails gets an issue of its own, linked from its row; the
 fix is not folded into the pull request that records the evidence.
