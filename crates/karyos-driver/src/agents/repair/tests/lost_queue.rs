@@ -14,6 +14,8 @@ use crate::agents::data::testing::outbound_routed;
 use crate::agents::tests::any_backend::{Local, RepairFault};
 use crate::membership::{Membership, MembershipConfig, Roles, SmKey};
 
+mod lanes;
+
 const TERM: TermParams = TermParams {
     term_length: 65_536,
     initial_term_id: 9,
@@ -44,9 +46,12 @@ const SHAPES: [Shape; 3] = [Shape::OnePath, Shape::TwoPaths, Shape::Destinations
 /// One endpoint of the publication.
 struct Path {
     backend: Local,
+    socket: ScriptedSocket,
     rx: Option<SocketsRx<ScriptedSocket>>,
     /// The term offset of each datagram that its socket sent.
     sent: Arc<Mutex<Vec<u32>>>,
+    /// Where each one with a header alone went, and its term offset.
+    headers: Arc<Mutex<Vec<(SocketAddr, u32)>>>,
 }
 
 /// A reliable publication of one lane that sent one message.
@@ -103,6 +108,11 @@ fn members() -> Box<Membership> {
 
 impl LostRig {
     fn new(shape: Shape) -> Self {
+        Self::with(shape, &[])
+    }
+
+    /// Of the destinations of a [`Shape::Destinations`], `required` are.
+    fn with(shape: Shape, required: &[SocketAddr]) -> Self {
         let count: u8 = if shape == Shape::TwoPaths { 2 } else { 1 };
         let (mut outbound, log) = if shape == Shape::TwoPaths {
             let routes = [
@@ -116,7 +126,7 @@ impl LostRig {
         if shape == Shape::Destinations {
             let destinations = [destination(0), destination(1)];
             outbound
-                .set_destinations(2, &destinations, &[], Some(true))
+                .set_destinations(2, &destinations, required, Some(true))
                 .unwrap();
             outbound.attach_membership(members());
         }
@@ -129,10 +139,18 @@ impl LostRig {
             let socket = ScriptedSocket::new();
             let observer = socket.observer();
             let sent = Arc::new(Mutex::new(Vec::new()));
-            let record = Arc::clone(&sent);
-            observer.set_send_hook(Box::new(move |_, datagrams| {
+            let headers = Arc::new(Mutex::new(Vec::new()));
+            let record = (Arc::clone(&sent), Arc::clone(&headers));
+            observer.set_send_hook(Box::new(move |route, datagrams| {
                 let offset = |sent: &&[u8]| u32::from_le_bytes(sent[8..12].try_into().unwrap());
-                record.lock().unwrap().extend(datagrams.iter().map(offset));
+                record
+                    .0
+                    .lock()
+                    .unwrap()
+                    .extend(datagrams.iter().map(offset));
+                let headers = datagrams.iter().filter(|sent| sent.len() == 32);
+                let headers = headers.map(|sent| (route.address(), offset(sent)));
+                record.1.lock().unwrap().extend(headers);
             }));
             for _ in 0..64 {
                 observer.push_send(SendResult::Sent {
@@ -146,8 +164,10 @@ impl LostRig {
             halves.push((EndpointId(u32::from(index) + 1), backend.tx_half(tx)));
             paths.push(Path {
                 backend,
+                socket: observer,
                 rx: Some(rx),
                 sent,
+                headers,
             });
             instance = instance.next().unwrap();
         }
@@ -165,20 +185,23 @@ impl LostRig {
         rig
     }
 
-    /// The first sends of a cycle, which also open what is not open.
+    /// The first sends of two cycles, which also open what is not open.
     fn serve(&mut self) {
-        for _ in 0..2 {
-            let _ = if self.outbound.is_routed() {
-                self.outbound
-                    .serve_routes(&mut self.halves, BUDGET, None, self.now)
-                    .unwrap()
-            } else {
-                let Half::Tx(tx) = &mut self.halves[0].1 else {
-                    panic!("a TX half");
-                };
-                self.outbound.serve(tx, BUDGET, None, self.now).unwrap()
+        self.cycle();
+        self.cycle();
+    }
+
+    fn cycle(&mut self) {
+        let _ = if self.outbound.is_routed() {
+            self.outbound
+                .serve_routes(&mut self.halves, BUDGET, None, self.now)
+                .unwrap()
+        } else {
+            let Half::Tx(tx) = &mut self.halves[0].1 else {
+                panic!("a TX half");
             };
-        }
+            self.outbound.serve(tx, BUDGET, None, self.now).unwrap()
+        };
     }
 
     /// A NAK for the message from the receiver at `destination(from)`, once

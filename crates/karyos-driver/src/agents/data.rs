@@ -408,7 +408,9 @@ pub struct OutboundCounters {
     /// own path (karyos#859), which never count against the destination
     /// (they are in `route_failures` or `queue_failures` too).
     pub endpoint_limits: u64,
-    /// Send faults reported for a lane's head.
+    /// Send faults reported for a lane's head or met by its heartbeat or its
+    /// EOS, and lanes found lost at a claim: only a reset brings their queue
+    /// back.
     pub send_faults: u64,
     /// Invariant, sender or DRR failures.
     pub send_failures: u64,
@@ -2822,6 +2824,17 @@ impl<T: StreamTerms> Outbound<T> {
                 inner_mtu
             };
             let Ok(mut frame) = tx.claim_tx(queue, self.mtu) else {
+                // With nothing staged no flush tells that the queue is lost,
+                // for example when late faults hold all its slots
+                // (karyos#1669). A lane with a send fault keeps its head
+                // staged, so it is not asked here.
+                if !self.needs_reset
+                    && self.sender.pending(lane) == Some(0)
+                    && super::only_reset_clears(tx, queue)
+                {
+                    self.counters.bump(|c| &mut c.send_faults, 1);
+                    self.needs_reset = true;
+                }
                 break;
             };
             let Some(out) = frame.bytes_mut().get_mut(..cap) else {
