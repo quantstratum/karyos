@@ -13,6 +13,13 @@ not a skip.
 Usage: check-published-graph.py PACKAGE [--metadata FILE]
 (FILE: a saved `cargo metadata --format-version 1` output, for the
 selftest; by default cargo is run).
+
+       check-published-graph.py --exact [--metadata FILE]
+Fails if a published crate requires another crate of the workspace by
+anything but its exact version, `=VERSION`: the published crates are one set,
+and with a loose requirement Cargo builds an older one over newer ones. A
+dev-dependency without a version passes, since cargo leaves it out of the
+published manifest.
 """
 
 import json
@@ -35,10 +42,39 @@ def load(args):
     return json.loads(output)
 
 
+def check_exact(metadata):
+    members = set(metadata["workspace_members"])
+    crates = [package for package in metadata["packages"] if package["id"] in members]
+    versions = {package["name"]: package["version"] for package in crates}
+    published = [package for package in crates if package.get("publish") != []]
+    if not published:
+        fail("no published crate in the workspace")
+    checked = 0
+    bad = []
+    for package in published:
+        for dep in package["dependencies"]:
+            wanted = versions.get(dep["name"])
+            if wanted is None or (dep["kind"] == "dev" and dep["req"] == "*"):
+                continue
+            checked += 1
+            if dep["req"] != f"={wanted}":
+                bad.append(f"{package['name']} requires {dep['name']} {dep['req']}, not ={wanted}")
+    if not checked:
+        fail("no requirement between the crates of the workspace")
+    for reason in sorted(set(bad)):
+        print(f"check-published-graph: {reason}", file=sys.stderr)
+    if bad:
+        sys.exit(1)
+    print(f"check-published-graph: {len(published)} published crates, {checked} exact requirements")
+
+
 def main():
     args = sys.argv[1:]
+    if args and args[0] == "--exact":
+        check_exact(load(args))
+        return
     if not args or args[0].startswith("--"):
-        fail("usage: check-published-graph.py PACKAGE [--metadata FILE]")
+        fail("usage: check-published-graph.py PACKAGE|--exact [--metadata FILE]")
     name = args[0]
     metadata = load(args)
     packages = {package["id"]: package for package in metadata["packages"]}
