@@ -175,7 +175,10 @@ fn a_publication_after_a_final_failure_opens_a_new_endpoint_and_is_received() {
             .and_then(|addr| addr.rsplit_once(':'))
             .and_then(|(_, p)| p.parse().ok())
             .unwrap_or(0);
-        assert_ne!(opened_port, 0, "opened-for port must be nonzero: {records:?}");
+        assert_ne!(
+            opened_port, 0,
+            "opened-for port must be nonzero: {records:?}"
+        );
 
         let (second, image) = connected(&mut a, &mut b, true, 11);
         assert_ne!(route(&a, &second), failed, "{mode:?}");

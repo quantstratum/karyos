@@ -785,6 +785,36 @@ pub(crate) fn next_image_change(
     })
 }
 
+/// Whether the network subscription `subscription` had its send endpoint
+/// fail for good (karyos#1571): `true` once every endpoint its matching
+/// publication used is gone, `false` while none has or the state is not
+/// yet reported.
+///
+/// # Errors
+///
+/// The handle's failures, its client's included.
+pub(crate) fn network_endpoint_failed(subscription: Handle) -> Result<bool, Status> {
+    let (client, registration) = table().with(subscription, |entry| {
+        let registration = match &entry.reader {
+            #[cfg(target_os = "linux")]
+            Reader::Remote(s) => s.registration(),
+            Reader::Embedded(s) => s.registration(),
+            #[cfg(target_os = "linux")]
+            Reader::RemoteRejoining(_) => None,
+            Reader::EmbeddedRejoining(_) => None,
+        };
+        (entry.client, registration)
+    })?;
+    let Some(registration) = registration else {
+        return Ok(false);
+    };
+    crate::api::client::with_client(client, |entry| {
+        entry
+            .client
+            .network_subscription_endpoint_failed(registration)
+    })
+}
+
 /// The image changes `subscription` dropped from its full queue.
 ///
 /// # Errors

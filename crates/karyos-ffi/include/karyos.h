@@ -2802,6 +2802,21 @@ int32_t karyos_publication_network_admission(uint64_t publication,
                                              uint32_t *admission);
 
 /**
+ * Writes whether the network subscription's endpoint failed for good
+ * (karyos#1571) through failed (a writable uint8_t, 1 = true, 0 = false):
+ * once the driver reports it, every later call confirms it; false while not
+ * yet reported or the subscription is not a network one. Never waits. A null
+ * failed is KARYOS_E_INVALID_ARGUMENT.
+ *
+ * # Safety
+ *
+ * `failed` points to a writable `uint8_t`; a null one returns
+ * `KARYOS_E_INVALID_ARGUMENT`.
+ */
+int32_t karyos_subscription_network_endpoint_failed(uint64_t subscription,
+                                                    uint8_t *failed);
+
+/**
  * Writes where the subscription's Archive rejoin stands. A subscription
  * that does not rejoin from an Archive reads 0 and KARYOS_MERGE_NONE.
  * Never waits. A null or misaligned state, or a size below 16, is

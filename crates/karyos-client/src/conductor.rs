@@ -1997,8 +1997,8 @@ impl<T: TermBytes> ClientConductor<T> {
                     let owned = &self.network_subscriptions;
                     self.subscription_endpoint_failures
                         .retain(|r| !owned.contains(r));
-                    let has_work = !self.admissions.is_empty()
-                        || !self.network_subscriptions.is_empty();
+                    let has_work =
+                        !self.admissions.is_empty() || !self.network_subscriptions.is_empty();
                     self.admission_resync |= !self.remote && has_work;
                     if let Some(laps) = self.laps.checked_add(1) {
                         self.laps = laps;
@@ -2317,7 +2317,10 @@ impl<T: TermBytes> ClientConductor<T> {
                 if !self.network_subscriptions.contains(&registration) {
                     self.network_subscriptions.push(registration);
                 }
-                Outcome::NetworkSubscription { registration, bound }
+                Outcome::NetworkSubscription {
+                    registration,
+                    bound,
+                }
             }
             // The writer waits in the hand-over table under its key.
             (Kind::TraceJournal, Response::JournalReady { journal, key, .. }) => {

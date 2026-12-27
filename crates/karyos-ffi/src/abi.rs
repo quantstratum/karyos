@@ -2121,6 +2121,37 @@ pub unsafe extern "C" fn karyos_publication_network_admission(
     })
 }
 
+/// Writes whether the network subscription's endpoint failed for good
+/// (karyos#1571) through `failed` (a writable `uint8_t`, 1 = true,
+/// 0 = false): once the driver reports it, every later poll confirms it;
+/// `false` while not yet reported or the subscription is not a network one.
+/// A null `failed` returns `KARYOS_E_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `failed` points to a writable `uint8_t`; a null one returns
+/// `KARYOS_E_INVALID_ARGUMENT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_subscription_network_endpoint_failed(
+    subscription: u64,
+    failed: *mut u8,
+) -> i32 {
+    guard(|| {
+        if !writable(failed) {
+            return Status::InvalidArgument;
+        }
+        match api::subscription::network_endpoint_failed(Handle::from_raw(subscription)) {
+            Ok(result) => {
+                // SAFETY: `failed` is non-null and aligned, and the
+                // caller's contract makes it a writable `uint8_t`.
+                unsafe { failed.write(u8::from(result)) };
+                Status::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
 /// `KARYOS_MERGE_NONE`: no merge failed.
 pub(crate) const MERGE_NONE: u32 = 0;
 /// `KARYOS_MERGE_OTHER`: a failure a newer library knows and this ABI

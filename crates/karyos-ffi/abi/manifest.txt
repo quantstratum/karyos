@@ -425,6 +425,7 @@ decl int32_t karyos_client_add_subscription_with(uint64_t client, const char *ur
 decl int32_t karyos_client_add_publication_with_roles(uint64_t client, const char *uri, int32_t stream_id, uint32_t strategy, uint64_t tagged_group, const uint64_t *required, size_t required_count, const uint64_t *tags, size_t tag_count, uint64_t *publication, struct karyos_detail *detail)
 decl int32_t karyos_client_add_subscription_as(uint64_t client, const char *uri, int32_t stream_id, const struct karyos_subscription_options *options, uint64_t receiver_id, uint64_t group_tag, uint64_t *subscription, struct karyos_detail *detail)
 decl int32_t karyos_publication_network_admission(uint64_t publication, uint32_t *admission)
+decl int32_t karyos_subscription_network_endpoint_failed(uint64_t subscription, uint8_t *failed)
 decl int32_t karyos_subscription_rejoin_state(uint64_t subscription, struct karyos_subscription_rejoin *state)
 decl int32_t karyos_subscription_poll(uint64_t subscription, karyos_message_handler handler, void *context, uint32_t limit, uint32_t *delivered)
 decl int32_t karyos_subscription_poll_with(uint64_t subscription, karyos_message_handler handler, void *context, uint32_t limit, uint32_t *delivered, struct karyos_poll_report *report)
