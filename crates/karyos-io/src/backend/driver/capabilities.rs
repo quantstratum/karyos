@@ -18,6 +18,7 @@ use crate::backend::{
 
 /// The interface of a multicast membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InterfaceSel {
     /// An IPv4 interface address.
     Address(Ipv4Addr),
@@ -30,42 +31,37 @@ pub enum InterfaceSel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct CapabilitySet(u16);
 
-/// Every capability, in declaration order; its position is its bit.
-const ALL_CAPABILITIES: [Capability; 14] = [
-    Capability::DontFragment,
-    Capability::TxBatch,
-    Capability::RxBatch,
-    Capability::Gso,
-    Capability::Gro,
-    Capability::KernelStamps,
-    Capability::HardwareStamps,
-    Capability::BusyPoll,
-    Capability::UserObservations,
-    Capability::SendBuffer,
-    Capability::RecvBuffer,
-    Capability::PathMtu,
-    Capability::UringRing,
-    Capability::XdpSocket,
-];
+/// Makes the table of every capability and its bit from one list. The match
+/// has no wildcard, so a capability that is not in the list does not build.
+macro_rules! capabilities {
+    ($($name:ident = $position:literal),+ $(,)?) => {
+        /// Every capability, in declaration order; its position is its bit.
+        const ALL_CAPABILITIES: [Capability; [$($position),+].len()] =
+            [$(Capability::$name),+];
 
-const fn bit(capability: Capability) -> u16 {
-    let shift = match capability {
-        Capability::DontFragment => 0,
-        Capability::TxBatch => 1,
-        Capability::RxBatch => 2,
-        Capability::Gso => 3,
-        Capability::Gro => 4,
-        Capability::KernelStamps => 5,
-        Capability::HardwareStamps => 6,
-        Capability::BusyPoll => 7,
-        Capability::UserObservations => 8,
-        Capability::SendBuffer => 9,
-        Capability::RecvBuffer => 10,
-        Capability::PathMtu => 11,
-        Capability::UringRing => 12,
-        Capability::XdpSocket => 13,
+        const fn bit(capability: Capability) -> u16 {
+            1 << match capability {
+                $(Capability::$name => $position),+
+            }
+        }
     };
-    1 << shift
+}
+
+capabilities! {
+    DontFragment = 0,
+    TxBatch = 1,
+    RxBatch = 2,
+    Gso = 3,
+    Gro = 4,
+    KernelStamps = 5,
+    HardwareStamps = 6,
+    BusyPoll = 7,
+    UserObservations = 8,
+    SendBuffer = 9,
+    RecvBuffer = 10,
+    PathMtu = 11,
+    UringRing = 12,
+    XdpSocket = 13,
 }
 
 impl CapabilitySet {
@@ -155,6 +151,7 @@ impl ObservationPoints {
 
 /// The clock of the endpoint's observations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ClockInfo {
     /// The clock domain.
     pub domain: ClockDomain,
@@ -165,8 +162,23 @@ pub struct ClockInfo {
     pub granularity_ns: u64,
 }
 
-/// A kernel buffer size request and its read back.
+impl ClockInfo {
+    /// Unstable until R-CORE-26. The clock `domain` in `epoch`, read in steps
+    /// of `granularity_ns`, at least 1.
+    #[must_use]
+    pub const fn new(domain: ClockDomain, epoch: ClockEpoch, granularity_ns: u64) -> Self {
+        Self {
+            domain,
+            epoch,
+            granularity_ns,
+        }
+    }
+}
+
+/// A kernel buffer size request and its read back. A backend outside this
+/// crate takes [`NOT_REQUESTED`](Self::NOT_REQUESTED) and sets what differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BufferSize {
     /// The requested size, if any.
     pub requested: Option<NonZeroU32>,
@@ -187,11 +199,20 @@ impl BufferSize {
 
 /// The joined multicast group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Membership {
     /// The group.
     pub group: IpAddr,
     /// The interface that joined.
     pub interface: InterfaceSel,
+}
+
+impl Membership {
+    /// Unstable until R-CORE-26. `group`, joined on `interface`.
+    #[must_use]
+    pub const fn new(group: IpAddr, interface: InterfaceSel) -> Self {
+        Self { group, interface }
+    }
 }
 
 /// The effective capabilities of one epoch (8.1), built at `open` and
@@ -335,6 +356,10 @@ impl CapabilitySnapshot {
     /// Unstable until R-CORE-26. Sets what [`state`](Self::state) answers
     /// for `capability`, also for one without a field of its own. The sizes
     /// of a buffer stay as they are.
+    ///
+    /// The driver has no gauge for a capability without a field, and does not
+    /// count its fallback. Only [`state`](Self::state) and
+    /// [`check_required`](Self::check_required) see it.
     pub const fn set_state(&mut self, capability: Capability, state: CapabilityState) {
         let held = match capability {
             Capability::DontFragment => &mut self.dont_fragment,

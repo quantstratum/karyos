@@ -60,12 +60,11 @@ impl Route {
             .add_route(SocketAddr::from((Ipv4Addr::LOCALHOST, port + 1)))
             .unwrap();
         let queue = tx
-            .open_queue(TxQueueConfig {
-                authority: Authority::FIRST,
+            .open_queue(TxQueueConfig::new(
+                Authority::FIRST,
                 route,
-                max_pending: NonZeroU16::new(BOUND).unwrap(),
-                etf: None,
-            })
+                NonZeroU16::new(BOUND).unwrap(),
+            ))
             .unwrap();
         Self {
             tx,

@@ -97,12 +97,11 @@ fn tx_run(seed: u64, mutant: bool) -> TxRun {
         .add_route(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)))
         .unwrap();
     let queue = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::new(NonZeroU64::MIN),
+        .open_queue(TxQueueConfig::new(
+            Authority::new(NonZeroU64::MIN),
             route,
-            max_pending: nz(SLOTS),
-            etf: None,
-        })
+            nz(SLOTS),
+        ))
         .unwrap();
     let mut report = TxReport::new();
     let mut releases = Releases::default();

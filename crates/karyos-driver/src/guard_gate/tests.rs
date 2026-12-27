@@ -131,12 +131,11 @@ impl Fixture {
             .unwrap();
         let queues: Vec<TxQueueId> = (0..lanes)
             .map(|_| {
-                tx.open_queue(TxQueueConfig {
-                    authority: Authority::FIRST,
+                tx.open_queue(TxQueueConfig::new(
+                    Authority::FIRST,
                     route,
-                    max_pending: NonZeroU16::new(BOUND).unwrap(),
-                    etf: None,
-                })
+                    NonZeroU16::new(BOUND).unwrap(),
+                ))
                 .unwrap()
             })
             .collect();

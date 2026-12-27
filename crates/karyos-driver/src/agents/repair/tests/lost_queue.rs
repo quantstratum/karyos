@@ -372,12 +372,11 @@ fn a_repair_queue_refused_for_a_limit_asks_for_no_reset() {
         let held = if shape == Shape::Destinations { 1 } else { 3 };
         for _ in 0..held {
             let _ = tx
-                .open_queue(TxQueueConfig {
-                    authority: Authority::FIRST,
+                .open_queue(TxQueueConfig::new(
+                    Authority::FIRST,
                     route,
-                    max_pending: NonZeroU16::new(2).unwrap(),
-                    etf: None,
-                })
+                    NonZeroU16::new(2).unwrap(),
+                ))
                 .unwrap();
         }
         rig.now += LATER;

@@ -15,12 +15,15 @@
 //!
 //! **What can grow.** The enums and structs of the contract that are
 //! `#[non_exhaustive]` can get new values and fields that a backend need not
-//! know: what a backend reports of its capabilities, and the reasons and errors
-//! for which the driver has a common answer. The other ones are closed on
-//! purpose. There the driver or the backend does something of its own for each
-//! value or field, for example for each [`FlushStop`](super::FlushStop) or
-//! [`GateDecision`](super::GateDecision), so a new one changes what a backend
-//! has to do.
+//! know: what it reports of its capabilities and observations, what the driver
+//! asks of an endpoint or a queue, and the reasons and errors for which the
+//! driver has a common answer. The other ones are closed on purpose: a new value
+//! changes what the driver or the backend has to do next. So it is with
+//! [`Progress`], [`GateDecision`](super::GateDecision) and
+//! [`TxItemOutcome`](super::TxItemOutcome), and also with
+//! [`FlushStop`](super::FlushStop), [`PendingCause`](super::PendingCause),
+//! [`RxStop`](super::RxStop) and [`Release`](super::Release), although the
+//! driver does not name every value of these.
 //!
 //! R-CORE-26 gives the backend contract a version. Until then a release may
 //! change every item here, so an implementation pins the exact version of

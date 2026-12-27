@@ -9,8 +9,8 @@
 
 use std::num::NonZeroU32;
 
-use karyos_io::backend::{BackendEpoch, ClockDomain, ClockEpoch, InstanceId};
-use karyos_io::sockets::endpoint::{BufferSize, ClockInfo};
+use karyos_io::backend::{BackendEpoch, ClockDomain, ClockEpoch, InstanceId, Reason};
+use karyos_io::sockets::endpoint::{ClockInfo, Platform, QueueAssignment};
 use karyos_sys::counters::CellRead;
 
 use super::*;
@@ -25,11 +25,7 @@ fn snapshot(id: u32, epoch: u32) -> CapabilitySnapshot {
         BackendEpoch::new(NonZeroU32::new(epoch).unwrap()),
         "127.0.0.1:4000".parse().unwrap(),
         1408,
-        ClockInfo {
-            domain: ClockDomain::HostMonotonic,
-            epoch: ClockEpoch::new(1),
-            granularity_ns: 1,
-        },
+        ClockInfo::new(ClockDomain::HostMonotonic, ClockEpoch::new(1), 1),
     );
     snapshot.platform = Platform::Linux;
     snapshot.observation_points.recv_return = true;
@@ -42,11 +38,10 @@ fn snapshot(id: u32, epoch: u32) -> CapabilitySnapshot {
     snapshot.hardware_stamps = LIBRARY_API;
     snapshot.busy_poll = LIBRARY_API;
     snapshot.user_observations = CapabilityState::Active;
-    snapshot.send_buffer = BufferSize {
-        requested: NonZeroU32::new(1 << 20),
-        effective: Some(212_992),
-        state: CapabilityState::Fallback(Reason::BelowRequest { effective: 212_992 }),
-    };
+    snapshot.send_buffer.requested = NonZeroU32::new(1 << 20);
+    snapshot.send_buffer.effective = Some(212_992);
+    snapshot.send_buffer.state =
+        CapabilityState::Fallback(Reason::BelowRequest { effective: 212_992 });
     snapshot
 }
 

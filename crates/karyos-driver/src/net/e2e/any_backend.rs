@@ -447,11 +447,7 @@ fn an_add_on_another_interface_does_not_wait() {
 /// or that nobody uses any more, is retryable. One in use still refuses it.
 #[test]
 fn an_etf_add_waits_for_a_failing_endpoint_to_go() {
-    let etf = karyos_io::backend::EtfQueue {
-        interface: 7,
-        priority: 3,
-        delta_ns: 100_000,
-    };
+    let etf = karyos_io::backend::EtfQueue::new(7, 3, 100_000);
     let shared = DriverError::TimedNetworkUnsupported {
         reason: crate::error::TimedNetworkUnsupported::EtfPriorityShared,
     };

@@ -103,6 +103,7 @@ pub enum Protection {
 
 /// One multicast group of the endpoint (one per endpoint, 5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MulticastConfig {
     /// The group; it must be a multicast address of the local family.
     pub group: IpAddr,

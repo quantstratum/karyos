@@ -723,11 +723,7 @@ fn snapshot(endpoint: &Endpoint) -> CapabilitySnapshot {
         endpoint.epoch,
         endpoint.inbox.local,
         MAX_DATAGRAM,
-        ClockInfo {
-            domain: ClockDomain::HostMonotonic,
-            epoch: ClockEpoch::new(1),
-            granularity_ns: 1,
-        },
+        ClockInfo::new(ClockDomain::HostMonotonic, ClockEpoch::new(1), 1),
     );
     snapshot.dont_fragment = CapabilityState::Active;
     snapshot

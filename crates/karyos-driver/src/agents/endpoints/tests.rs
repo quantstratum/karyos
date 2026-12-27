@@ -258,12 +258,11 @@ fn a_reset_drains_every_returned_item() {
         .add_route(SocketAddr::from(([127, 0, 0, 1], 40_000)))
         .unwrap();
     let queue = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: NonZeroU16::new(200).unwrap(),
-            etf: None,
-        })
+            NonZeroU16::new(200).unwrap(),
+        ))
         .unwrap();
     for token in 0..150u64 {
         let mut frame = tx.claim_tx(queue, 10).unwrap();
@@ -1670,12 +1669,7 @@ fn a_socket_error_on_either_half_resets_the_endpoint_once() {
                     .add_route(SocketAddr::from(([127, 0, 0, 1], 40_000)))
                     .unwrap();
                 let queue = tx
-                    .open_queue(TxQueueConfig {
-                        authority: Authority::FIRST,
-                        route,
-                        max_pending: NonZeroU16::MIN,
-                        etf: None,
-                    })
+                    .open_queue(TxQueueConfig::new(Authority::FIRST, route, NonZeroU16::MIN))
                     .unwrap();
                 let frame = tx.claim_tx(queue, 10).unwrap();
                 frame

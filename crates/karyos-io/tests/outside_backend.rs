@@ -96,11 +96,7 @@ fn halves() -> (Tx, Rx) {
         BackendEpoch::FIRST,
         LOCAL,
         MAX_DATAGRAM,
-        ClockInfo {
-            domain: ClockDomain::HostMonotonic,
-            epoch: ClockEpoch::new(1),
-            granularity_ns: 1,
-        },
+        ClockInfo::new(ClockDomain::HostMonotonic, ClockEpoch::new(1), 1),
     );
     snapshot.dont_fragment = CapabilityState::Active;
     let wire = Wire::default();
@@ -477,12 +473,11 @@ impl RxHandler for Seen {
 /// Opens a route and a queue as an agent does, through the trait only.
 fn open_queue(tx: &mut impl TxHalf, destination: SocketAddr) -> TxQueueId {
     let route = tx.add_route(destination).unwrap();
-    tx.open_queue(TxQueueConfig {
-        authority: Authority::FIRST,
+    tx.open_queue(TxQueueConfig::new(
+        Authority::FIRST,
         route,
-        max_pending: NonZeroU16::new(100).unwrap(),
-        etf: None,
-    })
+        NonZeroU16::new(100).unwrap(),
+    ))
     .unwrap()
 }
 
@@ -651,18 +646,11 @@ fn the_defaults_refuse_the_timed_route_and_the_receive_shards() {
     assert_eq!(TxHalf::capabilities(&tx), RxHalf::capabilities(&rx));
     assert_eq!(rx.max_datagram(), MAX_DATAGRAM);
 
-    let etf = EtfQueue {
-        interface: 1,
-        priority: 1,
-        delta_ns: 1,
-    };
+    let etf = EtfQueue::new(1, 1, 1);
     let route = tx.route.unwrap();
-    let timed = tx.open_queue(TxQueueConfig {
-        authority: Authority::FIRST,
-        route,
-        max_pending: NonZeroU16::MIN,
-        etf: Some(etf),
-    });
+    let mut timed = TxQueueConfig::new(Authority::FIRST, route, NonZeroU16::MIN);
+    timed.etf = Some(etf);
+    let timed = tx.open_queue(timed);
     assert!(matches!(timed, Err(QueueError::EtfUnavailable { .. })));
 }
 

@@ -29,6 +29,19 @@ fn a_new_snapshot_has_no_capability() {
     }
 }
 
+/// Each capability is in the table once, at its own bit: one that is missing
+/// would pass [`CapabilitySnapshot::check_required`] unseen.
+#[test]
+fn a_set_holds_each_capability_at_its_own_bit() {
+    let mut set = CapabilitySet::EMPTY;
+    for (position, capability) in ALL_CAPABILITIES.into_iter().enumerate() {
+        assert_eq!(bit(capability), 1 << position, "{capability:?}");
+        assert!(!set.contains(capability), "{capability:?}");
+        set = set.with(capability);
+    }
+    assert!(set.iter().eq(ALL_CAPABILITIES));
+}
+
 /// Each capability has a place of its own: setting one moves no other.
 #[test]
 fn a_state_that_is_set_is_that_of_its_capability_alone() {

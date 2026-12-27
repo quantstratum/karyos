@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod driver;
+pub mod gauges;
 
 // The handle table, the slot pool, the queue table and the ledger: the
 // building blocks of the sockets endpoint.
@@ -438,6 +439,7 @@ impl PathId {
 /// and one route, so every batch holds one incarnation, guard state and
 /// route by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TxQueueConfig {
     /// The sender gate key of every item of the queue.
     pub authority: Authority,
@@ -452,11 +454,26 @@ pub struct TxQueueConfig {
     pub etf: Option<EtfQueue>,
 }
 
+impl TxQueueConfig {
+    /// Unstable until R-CORE-26. An immediate queue of `authority` to
+    /// `route`, for at most `max_pending` frames.
+    #[must_use]
+    pub const fn new(authority: Authority, route: RouteId, max_pending: NonZeroU16) -> Self {
+        Self {
+            authority,
+            route,
+            max_pending,
+            etf: None,
+        }
+    }
+}
+
 /// The etf declaration of a TX queue (ADR-0109 point 2): where the
 /// deployment configured the `etf` leaf that releases the queue's timed
 /// datagrams. Karyos changes no qdisc and cannot probe one from a socket;
 /// the declaration is recorded, and only `priority` reaches the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EtfQueue {
     /// The index of the interface holding the `etf` leaf.
     pub interface: u32,
@@ -465,6 +482,20 @@ pub struct EtfQueue {
     pub priority: u32,
     /// The leaf's `delta`, in nanoseconds.
     pub delta_ns: u32,
+}
+
+impl EtfQueue {
+    /// Unstable until R-CORE-26. The leaf on the interface with the index
+    /// `interface`, for the socket priority `priority`, with a `delta` of
+    /// `delta_ns` nanoseconds.
+    #[must_use]
+    pub const fn new(interface: u32, priority: u32, delta_ns: u32) -> Self {
+        Self {
+            interface,
+            priority,
+            delta_ns,
+        }
+    }
 }
 
 /// A claimed, private TX frame. It borrows its backend, so only one frame
@@ -1659,6 +1690,7 @@ pub struct Observation {
 /// Where an observation was taken. A userspace observation is never a
 /// kernel or wire time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ObservationPoint {
     /// After a send call returned, in userspace.
     SendReturn,
