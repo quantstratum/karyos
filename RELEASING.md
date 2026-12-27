@@ -248,10 +248,16 @@ The upload has to go in the order of "Publishing to crates.io" and to its
 end. The published crates require each other at this version, so none
 builds from the registry before those it depends on are in the index:
 `karyos-io` needs the `karyos-protocol` and the `karyos-sys` of this
-release, not those of 0.1.0-alpha.9. From the upload of `karyos-io` on, a
-fresh resolve of `karyos-driver` 0.1.0-alpha.9 takes the new `karyos-io` and
-does not compile, since the requirements between the crates are not exact but
-for the codec pair and `karyos-feed`. The release notes say what its users do.
+release, not those of 0.1.0-alpha.9.
+
+From this release on every requirement between the published crates is exact,
+`=<version>`, as it was for the codec pair and `karyos-feed` (coordinator's
+decision of 2026-12-27): they are released as one set. `make
+cluster-sim-graph-check`, in `make pre-push`, refuses a loose one. The crates of
+0.1.0-alpha.9 have loose requirements and cannot be changed: from the upload of
+`karyos-io` on, a build of `karyos-driver` 0.1.0-alpha.9 without a lockfile takes
+the new `karyos-io` and does not compile. The release notes say what its users
+do.
 
 `cargo deny check` runs at the release head for `Cargo.lock`, for
 `eval/raft-candidates/Cargo.lock` and for `bpf/karyos-xdp/Cargo.lock`.
@@ -536,7 +542,8 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
    (a joint dry run of cargo 1.99 leaves the packaged crates in
    `target/package/tmp-crate/`, and the unpacked trees beside it)
    requires `karyos-codec` and `karyos-codec-derive` as `=<version>`
-   (ADR-0108). Any other requirement blocks the upload.
+   (ADR-0108). From 0.1.0-alpha.10 this holds for every requirement of a
+   published crate on another one. Any other requirement blocks the upload.
    Then run the same joint dry run again with the facade's features,
    `... -p karyos --features karyos/archive,karyos/cluster`: from
    0.1.0-alpha.7 `karyos::archive` and `karyos::cluster` are published
@@ -544,7 +551,7 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
    default features packages `karyos` without compiling them. In the
    packaged `karyos` manifest of that run, check that `karyos-archive` and
    `karyos-cluster` are optional dependencies with the requirement
-   `<version>` of this release, and that its `[features]` names
+   `=<version>` of this release, and that its `[features]` names
    `archive = ["dep:karyos-archive"]` and
    `cluster = ["dep:karyos-cluster"]`. A failure blocks the upload. Each
    of the two dry runs is an Evidence row.
@@ -597,7 +604,7 @@ workspace version to `0.1.0-alpha.9` and the `karyos-feed` requirement in
 From 0.1.0-alpha.10 on both names are published, so the state that each
 check below expects is "Owned". Each release needs the owner's own approval
 of its upload, and moves the `karyos-feed` requirement with the workspace
-version.
+version, as it does the exact requirements of the workspace `Cargo.toml`.
 
 Before the release pull request, check both names on crates.io. Record the
 date, time and anonymous read only answer for each in the "Crate name

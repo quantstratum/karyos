@@ -205,6 +205,13 @@ release may break APIs, wire formats and shared-memory layouts.
 
 ### Changed
 
+- The published crates require each other at the exact version, `=0.1.0-alpha.10`,
+  as only the codec pair and `karyos-feed` did before. With the loose
+  requirements of 0.1.0-alpha.9, Cargo builds a crate over newer ones when there
+  is no lockfile: `karyos-driver` 0.1.0-alpha.9 takes `karyos-io` 0.1.0-alpha.10
+  and does not compile. The release notes say what to do. `make
+  cluster-sim-graph-check` refuses a loose requirement.
+
 - `make miri` runs the `karyos-sys` log buffer tests in four shards, `miri-sys-log-buffer-1` to `miri-sys-log-buffer-4`, each its own CI job with a limit of 60 minutes; the single job took 163 to 358 minutes (karyos#1518). `make miri-sys-log-buffer` still runs all of them. The tests cost about 3.6 times less under Miri: `HeapWords::zeroed` fills its words in one step instead of one by one, which compiles to the same allocation and `memset` in a release build, the tests' payload patterns are built from one period of 256 bytes, and under Miri two tests of the receive owner run fewer rounds. A failed thread of a concurrent log buffer test now ends the test instead of leaving it to run until the job limit. `make miri-parts-check`, in `make pre-push` and CI, fails if a `karyos-sys` library test is in no part or if the CI matrix lacks a part.
 
 - The macOS CI job runs in a virtual machine on a Mac of the project, made for
