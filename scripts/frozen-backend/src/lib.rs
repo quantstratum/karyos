@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The frozen backend of contract 1 (ADR-0147 rule 8, karyos#1673).
+//!
+//! A backend as somebody writes it in another repository: outside the workspace,
+//! with public items only, for version 1.0 of the contract. While it builds and
+//! passes the suite, a backend that fitted the first release of major 1 still
+//! does. `scripts/check-frozen-backend.sh` says so in each gate.
+//!
+//! **It is frozen from the release of contract 1.0 on.** Until then it follows the
+//! contract. After it, the files in `src` change only with a new major, or for a
+//! fault of their own against a rule that the text already had; the pull request
+//! then names the rule. A change of the core that needs another change here breaks
+//! the contract, and has to be undone or raise the major. The files in `tests` and
+//! `expected-not-run.txt` belong to the harness, and may follow the suite and the
+//! entry points of the driver and the daemon.
+//!
+//! [`port`] is the backend. It implements every method, also each with a default,
+//! takes the structs apart that it is given and that are not
+//! `#[non_exhaustive]`, writes the others as literals, and has no wildcard for
+//! [`GateDecision`](karyos_io::backend::GateDecision), the one closed enum that it
+//! is given. [`words`] names each value, field and constructor of the contract that
+//! the port has no use for.
+//!
+//! **What it does not see**
+//!
+//! - A new value or field of a type that is `#[non_exhaustive]`. Nobody outside
+//!   `karyos-io` can write such a struct as a literal or match such an enum without a
+//!   wildcard, so this builds as before. For what a backend reports that is meant.
+//!   For what it is given, `EndpointRequest`, `TxQueueConfig`, `EtfQueue` and
+//!   `MulticastConfig`, it is a risk: the driver can ask for something that an old
+//!   backend never looks at. If such a backend is wrong then, it is a new major, and
+//!   only the review can tell.
+//! - A new value of a closed enum that a backend only writes, such as `FlushStop`.
+//! - A new method with a default, whatever the default does, unless a case of the
+//!   suite fails.
+//! - An addition without a new minor.
+//! - A changed behaviour that no case of the suite tests. The documentation of
+//!   `karyos_io_conformance` lists the parts without a case.
+//! - What a constant function or a derived trait is good for, beyond the uses here.
+
+#![forbid(unsafe_code)]
+
+pub mod port;
+pub mod words;
