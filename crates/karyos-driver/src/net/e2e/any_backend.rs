@@ -158,6 +158,54 @@ fn a_stream_goes_on_after_its_lane_lost_all_its_slots() {
     assert_eq!(a.net.as_ref().unwrap().reopened(), 1);
 }
 
+/// karyos#1677: the network of an idle publisher is gone for less than the
+/// liveness timeout of its receiver. The publisher's heartbeats go on after it,
+/// so the image is kept, and new data arrives on it.
+#[test]
+fn an_idle_stream_outlives_a_short_send_error() {
+    const LIVENESS: Duration = Duration::from_secs(2);
+    let fast = || {
+        let agents = AgentConfig {
+            image_liveness_timeout: u64::try_from(LIVENESS.as_nanos()).unwrap(),
+            sender_heartbeat_interval: 20 * MS,
+            ..AgentConfig::default()
+        };
+        DriverConfig {
+            network: Some(NetworkConfig {
+                threading: ThreadingMode::Shared,
+                agents,
+                ..NetworkConfig::default()
+            }),
+            ..DriverConfig::default()
+        }
+    };
+    let backend = OsLocal::os();
+    let device = Arc::clone(&backend.device);
+    let mut a = over(backend, fast()).unwrap();
+    let mut b = over(OsLocal::os(), fast()).unwrap();
+    let (publication, image) = connected(&mut a, &mut b, true, 10);
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..8);
+
+    device.lock().unwrap().unreachable = Some(8);
+    pump(&mut [&mut a, &mut b], |_| device.lock().unwrap().unsent > 0);
+    device.lock().unwrap().unreachable = None;
+    let begin = std::time::Instant::now();
+    pump(&mut [&mut a, &mut b], |drivers| {
+        assert!(
+            drivers[1].network_image(10, 3).is_some(),
+            "dropped after {:?}",
+            begin.elapsed()
+        );
+        begin.elapsed() > LIVENESS + LIVENESS / 2
+    });
+    exchange_on(&mut a, &mut b, &mut lane, &mut reader, 8..16);
+    assert_eq!(a.net.as_ref().unwrap().reopened(), 0);
+}
+
 /// A constructor that fails drops the backend before it returns, on the
 /// thread of its caller. Without a network it says so.
 #[test]

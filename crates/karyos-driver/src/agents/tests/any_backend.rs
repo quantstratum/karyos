@@ -126,6 +126,12 @@ pub(crate) struct Device {
     pub(crate) slot_fault: Option<(SlotFault, u16)>,
     pub(crate) rooms: Vec<((InstanceId, TxQueueId), u16)>,
     pub(crate) kept: Vec<KeptSlots>,
+    /// While set, sends on queues with this room fail as if the network were
+    /// unreachable. Each faults its queue until it is retried.
+    pub(crate) unreachable: Option<u16>,
+    pub(crate) stopped: Vec<(InstanceId, TxQueueId)>,
+    /// How many of these were tried.
+    pub(crate) unsent: usize,
     /// The call that answers [`Progress::NotYet`], or its error.
     pub(crate) busy: Option<(Call, Result<(), OpenError>)>,
     /// How often that call was made.
@@ -184,6 +190,22 @@ impl Device {
         let kept = self.kept.iter().find(|kept| kept.queue == queue)?;
         let room = u16::try_from(kept.room).unwrap();
         (kept.taken >= kept.room).then_some((kept.fault, room))
+    }
+
+    /// Whether a flush of `queue` meets a send error now, or one that it still
+    /// has.
+    fn refuses(&mut self, queue: (InstanceId, TxQueueId)) -> bool {
+        if self.stopped.contains(&queue) {
+            return true;
+        }
+        let fails = self
+            .unreachable
+            .is_some_and(|room| self.rooms.contains(&(queue, room)));
+        if fails {
+            self.unsent += 1;
+            self.stopped.push(queue);
+        }
+        fails
     }
 
     /// `queue` submitted `frames`.
@@ -607,8 +629,13 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
             outcome.stop = FlushStop::Exposed;
             return outcome;
         }
-        let flushed = self.used().flush(request, gate, report);
         let queue = (self.half.capabilities().instance, request.queue);
+        if self.device.lock().unwrap().refuses(queue) {
+            outcome.stop =
+                FlushStop::Faulted(karyos_io::backend::SendError::Unreachable { errno: 101 });
+            return outcome;
+        }
+        let flushed = self.used().flush(request, gate, report);
         let mut device = self.device.lock().unwrap();
         device.submitted(queue, usize::from(flushed.submitted));
         flushed
@@ -693,6 +720,10 @@ impl<O: SocketOps + Send + 'static> TxHalf for LocalHalf<SocketsTx<O>> {
         if self.needs_reset(queue) {
             return Err(QueueError::NeedsReset);
         }
+        let retried = (self.half.capabilities().instance, queue);
+        let mut device = self.device.lock().unwrap();
+        device.stopped.retain(|stopped| *stopped != retried);
+        drop(device);
         self.used().retry_queue(queue)
     }
 }
