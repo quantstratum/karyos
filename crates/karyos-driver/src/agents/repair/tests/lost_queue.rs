@@ -49,6 +49,8 @@ struct Path {
     rx: Option<SocketsRx<ScriptedSocket>>,
     /// The term offset of each datagram that its socket sent.
     sent: Arc<Mutex<Vec<u32>>>,
+    /// Where each one with a header alone went, and its term offset.
+    headers: Arc<Mutex<Vec<(SocketAddr, u32)>>>,
 }
 
 /// A reliable publication of one lane that sent one message.
@@ -136,10 +138,18 @@ impl LostRig {
             let socket = ScriptedSocket::new();
             let observer = socket.observer();
             let sent = Arc::new(Mutex::new(Vec::new()));
-            let record = Arc::clone(&sent);
-            observer.set_send_hook(Box::new(move |_, datagrams| {
+            let headers = Arc::new(Mutex::new(Vec::new()));
+            let record = (Arc::clone(&sent), Arc::clone(&headers));
+            observer.set_send_hook(Box::new(move |route, datagrams| {
                 let offset = |sent: &&[u8]| u32::from_le_bytes(sent[8..12].try_into().unwrap());
-                record.lock().unwrap().extend(datagrams.iter().map(offset));
+                record
+                    .0
+                    .lock()
+                    .unwrap()
+                    .extend(datagrams.iter().map(offset));
+                let headers = datagrams.iter().filter(|sent| sent.len() == 32);
+                let headers = headers.map(|sent| (route.address(), offset(sent)));
+                record.1.lock().unwrap().extend(headers);
             }));
             for _ in 0..64 {
                 observer.push_send(SendResult::Sent {
@@ -155,6 +165,7 @@ impl LostRig {
                 backend,
                 rx: Some(rx),
                 sent,
+                headers,
             });
             instance = instance.next().unwrap();
         }
