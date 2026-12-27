@@ -13,7 +13,9 @@ mod support {
 
 use support::abi;
 
-/// 0.1.10: a subscription's lanes (karyos#1433,
+/// 0.1.11: `KARYOS_ADMISSION_ENDPOINT_FAILED` (= 4) and
+/// `karyos_subscription_network_endpoint_failed` (karyos#1571) on 0.1.10's
+/// a subscription's lanes (karyos#1433,
 /// `karyos_subscription_options.lanes`) and `KARYOS_PROTOCOL_VERSION` 8
 /// (karyos#1497, shared guarded outcome slot synchronization) on 0.1.9's
 /// Cluster client (karyos#698) on 0.1.8's `KARYOS_PROTOCOL_VERSION` 6
@@ -24,8 +26,8 @@ use support::abi;
 /// network (karyos#735), 0.1.3's readiness calls (karyos#794) and 0.1.2's
 /// roles calls (karyos#637).
 #[test]
-fn the_abi_version_is_0_1_10() {
-    assert_eq!(abi::abi_version(), (0, [0, 1, 10]));
+fn the_abi_version_is_0_1_11() {
+    assert_eq!(abi::abi_version(), (0, [0, 1, 11]));
 }
 
 #[test]
