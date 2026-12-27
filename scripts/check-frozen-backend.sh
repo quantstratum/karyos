@@ -12,6 +12,8 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 frozen="$root/scripts/frozen-backend"
 cargo="${CARGO:-cargo}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+# The incremental state would take more room in it than the crates themselves.
+export CARGO_INCREMENTAL=0
 # For this host, also where a caller builds for another target.
 unset CARGO_BUILD_TARGET
 work="$(mktemp -d)"
