@@ -820,9 +820,10 @@ pub enum TxItemOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Release {
     /// At the submission itself: for copied sockets the kernel holds no
-    /// reference once the send call returns (decision O-10).
+    /// reference once the send call returns (decision O-10). The item gets no
+    /// [`TxEvent::Released`].
     AtSubmission,
-    /// By a later completion event of the backend.
+    /// By a later completion event of the backend, [`TxEvent::Released`].
     Deferred,
 }
 
@@ -1142,7 +1143,9 @@ pub trait CompletionHandler {
 /// One TX completion event, keyed by the full submission identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxEvent {
-    /// The backend released the item's storage.
+    /// The backend released the item's storage, after a flush that reported the
+    /// item with [`Release::Deferred`]. One with [`Release::AtSubmission`] gets
+    /// no such event.
     Released {
         /// The submission.
         id: SubmissionId,
