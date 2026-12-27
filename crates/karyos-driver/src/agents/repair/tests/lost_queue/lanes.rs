@@ -188,6 +188,30 @@ fn the_last_frame_of_a_removal_waits_for_a_lane_with_all_slots_taken() {
     }
 }
 
+/// An idle lane asks at its heartbeat also when its queue faulted late and
+/// slots are free: the claim is granted, and the flush tells it (karyos#1677).
+#[test]
+fn an_idle_lane_with_a_late_fault_asks_at_its_heartbeat() {
+    for shape in SHAPES {
+        let mut rig = rig(shape);
+        let what = format!("{shape:?}");
+        {
+            let mut device = rig.paths[0].backend.device.lock().unwrap();
+            let lane = device.rooms.iter().find(|(_, room)| *room == ROOM);
+            let (instance, queue) = lane.unwrap().0;
+            device.faulted.push((instance, queue, RepairFault::Later));
+        }
+        rig.heartbeats();
+        if shape == Shape::Destinations {
+            rig.cycle();
+        }
+        assert_eq!(rig.asked(0), [EndpointId(1)], "{what}");
+        assert_eq!(rig.outbound.counters().send_faults, 1, "{what}");
+        rig.reset_and_open();
+        rig.sends_again(1 + SLOTS, &what);
+    }
+}
+
 /// Slots of frames that are only in flight ask for no reset, and the lane goes
 /// on once they are free.
 #[test]

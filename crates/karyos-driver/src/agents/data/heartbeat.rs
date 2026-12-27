@@ -286,6 +286,8 @@ impl<T: StreamTerms> Outbound<T> {
                 Err(QueueError::NeedsReset) => HeaderSent::Lost,
                 Err(_) => HeaderSent::NotSent,
             },
+            // A late fault with a slot still free: the claim did not tell it.
+            FlushStop::Queue(QueueError::NeedsReset) => HeaderSent::Lost,
             _ => HeaderSent::NotSent,
         }
     }
