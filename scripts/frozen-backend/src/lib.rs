@@ -19,11 +19,29 @@
 //! takes the structs apart that it is given and that are not
 //! `#[non_exhaustive]`, writes the others as literals, and has no wildcard for
 //! [`GateDecision`](karyos_io::backend::GateDecision), the one closed enum that it
-//! is given. [`words`] names each value, field and constructor of the contract that
-//! the port has no use for.
+//! is given. [`words`] names the values, fields, constants and functions of the
+//! contract that the port has no use for: what a backend can write or read, and what
+//! a backend that wraps another one, or a test of a backend, makes for it. Together
+//! they name each item that the contract had when this was written, except those of
+//! the next list.
+//!
+//! **What is left out, and why**
+//!
+//! - `SERVED_CONTRACT`, `SERVED_CONTRACT_RELEASED`, `ContractVersion::serves` and
+//!   `ContractCheck`. They are how the core compares the versions. A backend names its
+//!   version in numbers of its own (ADR-0147 rule 3).
+//! - `LeaseLedger` with its types, and the module `gauges`. They stand beside the
+//!   contract, and no signature of it leads to them.
+//! - In `karyos_io::sockets`, all that no signature of the contract leads to, such as
+//!   `SocketOps`, `SendResult`, `SocketProbes`, `RouteAddr` and the limits and defaults
+//!   of the sockets backend. That is the inside of another backend.
 //!
 //! **What it does not see**
 //!
+//! - A change of an item that these sources do not name: those of the list above, and
+//!   each one that is added later. The gate does not look for such an item. The
+//!   compiler has no stable list of the public items, and a script that reads the
+//!   generated documentation or the warnings would depend on their form.
 //! - A new value or field of a type that is `#[non_exhaustive]`. Nobody outside
 //!   `karyos-io` can write such a struct as a literal or match such an enum without a
 //!   wildcard, so this builds as before. For what a backend reports that is meant.

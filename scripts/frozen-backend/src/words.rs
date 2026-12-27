@@ -4,9 +4,10 @@
 //!
 //! Each function names all of one kind as it was in contract 1.0. One that is
 //! removed, renamed or has other fields no longer builds here. Nothing runs them.
+//! The documentation of the crate says which items are in neither module.
 
 use std::net::{IpAddr, SocketAddr};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 use karyos_io::backend::driver::{
     BufferSize, CapabilitySet, CapabilitySnapshot, ClockInfo, ContractVersion, CopyMode,
@@ -16,13 +17,15 @@ use karyos_io::backend::driver::{
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, BorrowError, Budget, Capability, CapabilityState,
     ClaimError, ClockDomain, ClockEpoch, CommitError, EtfQueue, FlushStop, InstanceId, Observation,
-    ObservationPoint, OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason,
-    RouteError, RouteId, RxDrop, RxDropReason, RxStop, SendError, SenderToken, SubmissionId,
-    TxEvent, TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId, TxTicket,
+    ObservationPoint, OpenError, PathId, PendingCause, QueueError, Reason, Release, ReportWriter,
+    ReturnReason, RouteError, RouteId, RxDatagram, RxDrop, RxDropReason, RxHandler, RxStop,
+    SendError, SenderToken, SubmissionId, TxEntry, TxEvent, TxItemOutcome, TxOptions,
+    TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::endpoint::{EtfDrainError, MulticastConfig};
 use karyos_io::sockets::errqueue::{ErrEntry, TxtimeCode};
 use karyos_io::sockets::ops::{Errno, RecvResult};
+use karyos_sys::log_buffer::{LeaseCopyError, ReadLease};
 
 /// The capabilities, and the set of all of them.
 #[must_use]
@@ -401,10 +404,11 @@ pub const fn flushes(
 
 /// Why a poll stops.
 #[must_use]
-pub const fn polls(failure: BackendFailure) -> [RxStop; 5] {
+pub const fn polls(failure: BackendFailure) -> [RxStop; 6] {
     [
         RxStop::Budget,
         RxStop::WouldBlock,
+        RxStop::NoBuffers,
         RxStop::HandlerStopped,
         RxStop::Interrupted,
         RxStop::Failed(failure),
@@ -427,6 +431,35 @@ pub const fn drops(source: Option<SocketAddr>) -> [RxDrop; 5] {
         RxDrop::new(RxDropReason::NotLocal, source),
         RxDrop::new(RxDropReason::Checksum, source),
     ]
+}
+
+/// The parts of a datagram that is dropped, and the report of it.
+pub fn drop_one<H: RxHandler>(
+    handler: &mut H,
+    dropped: RxDrop,
+) -> (RxDropReason, Option<SocketAddr>) {
+    handler.dropped(dropped);
+    (dropped.reason, dropped.source)
+}
+
+/// The parts of a datagram that is delivered.
+#[must_use]
+pub const fn datagram<'a>(
+    datagram: &RxDatagram<'a>,
+) -> (
+    &'a [u8],
+    SocketAddr,
+    PathId,
+    BackendEpoch,
+    Option<Observation>,
+) {
+    (
+        datagram.bytes(),
+        datagram.source(),
+        datagram.path(),
+        datagram.epoch(),
+        datagram.observation(),
+    )
 }
 
 /// The events of a submission.
@@ -469,16 +502,36 @@ pub const POINTS: [ObservationPoint; 6] = [
     ObservationPoint::HardwareRx,
 ];
 
+/// The clocks that an observation is read from.
+pub const CLOCKS: [ClockDomain; 4] = [
+    ClockDomain::HostMonotonic,
+    ClockDomain::Realtime,
+    ClockDomain::Tai,
+    ClockDomain::Phc(1),
+];
+
 /// Observations at each point.
 #[must_use]
-pub fn observations(time_ns: u64) -> Vec<Observation> {
+pub fn observations(domain: ClockDomain, time_ns: u64) -> Vec<Observation> {
     POINTS
         .into_iter()
-        .map(|point| {
-            let (domain, epoch) = (ClockDomain::HostMonotonic, ClockEpoch::new(1));
-            Observation::new(point, domain, epoch, time_ns, 1)
-        })
+        .map(|point| Observation::new(point, domain, ClockEpoch::new(1), time_ns, 1))
         .collect()
+}
+
+/// The parts of an observation: the point, the clock, its epoch, the time and the
+/// uncertainty.
+#[must_use]
+pub const fn observed(observation: &Observation) -> (ObservationPoint, ClockDomain, [u64; 3]) {
+    (
+        observation.point,
+        observation.domain,
+        [
+            observation.epoch.get(),
+            observation.time_ns,
+            observation.uncertainty_ns,
+        ],
+    )
 }
 
 /// The error of a drain, and what a drain gives.
@@ -515,6 +568,122 @@ pub const fn received(source: Option<SocketAddr>) -> [RecvResult; 2] {
         },
         RecvResult::Error(Errno::NOSYS),
     ]
+}
+
+/// The numbers of the operating system, except those of [`port`](crate::port).
+#[must_use]
+pub const fn errnos(raw: i32) -> [Errno; 17] {
+    [
+        Errno::PERM,
+        Errno::INTR,
+        Errno::BADF,
+        Errno::NOMEM,
+        Errno::ACCES,
+        Errno::FAULT,
+        Errno::INVAL,
+        Errno::NOTSOCK,
+        Errno::MSGSIZE,
+        Errno::ADDRNOTAVAIL,
+        Errno::NETDOWN,
+        Errno::NETUNREACH,
+        Errno::CONNABORTED,
+        Errno::NOBUFS,
+        Errno::CONNREFUSED,
+        Errno::HOSTUNREACH,
+        Errno::from_raw(raw),
+    ]
+}
+
+/// What a lease says of itself beside its length, and why its copy fails.
+#[must_use]
+pub fn lease(lease: &ReadLease) -> (bool, [u64; 2], [LeaseCopyError; 2]) {
+    (
+        lease.is_empty(),
+        [lease.position(), lease.next()],
+        [
+            LeaseCopyError::TooSmall { needed: 1 },
+            LeaseCopyError::Changed,
+        ],
+    )
+}
+
+/// A report that a backend makes for itself, and takes the entries from.
+#[must_use]
+pub fn report() -> (bool, Option<TxEntry>) {
+    let mut report = TxReport::new();
+    (report.is_empty(), report.pop_front())
+}
+
+/// Writes `entry`, where a backend hands the writer to a function of its own.
+///
+/// # Errors
+///
+/// The report is full.
+pub fn write(writer: &mut ReportWriter<'_>, entry: TxEntry) -> Result<(), TxEntry> {
+    writer.push(entry)
+}
+
+/// Whether an endpoint does not open because its address is in use.
+#[must_use]
+pub fn address_in_use(error: &OpenError) -> bool {
+    error.address_in_use()
+}
+
+/// The identities of an endpoint, from their numbers and as the next one.
+///
+/// # Errors
+///
+/// No instance is left after the last one.
+pub const fn endpoints(
+    instance: InstanceId,
+    number: NonZeroU32,
+) -> Result<([InstanceId; 2], BackendEpoch), OpenError> {
+    let next = match instance.next() {
+        Ok(next) => next,
+        Err(error) => return Err(error),
+    };
+    Ok(([InstanceId::new(number), next], BackendEpoch::new(number)))
+}
+
+/// The authorities: the first, one from its number, and the one after it.
+#[must_use]
+pub const fn authorities(number: NonZeroU64) -> (Authority, NonZeroU64, Option<Authority>) {
+    let authority = Authority::new(number);
+    (Authority::FIRST, authority.get(), authority.next())
+}
+
+/// A token, and its number.
+#[must_use]
+pub const fn token(number: u64) -> (SenderToken, u64) {
+    let token = SenderToken::new(number);
+    (token, token.get())
+}
+
+/// What a driver hands to a backend, made as a driver makes it. A backend that
+/// wraps another one, and the tests of a backend, make it too.
+#[must_use]
+pub const fn handed(
+    local: SocketAddr,
+    group: IpAddr,
+    route: RouteId,
+    max_pending: NonZeroU16,
+    time_ns: u64,
+) -> (
+    EndpointRequest,
+    MulticastConfig,
+    TxQueueConfig,
+    EtfQueue,
+    [TxOptions; 2],
+    Budget,
+) {
+    (
+        EndpointRequest::new(local),
+        MulticastConfig::new(group, InterfaceSel::Index(1)),
+        TxQueueConfig::new(Authority::FIRST, route, max_pending),
+        EtfQueue::new(1, 2, 3),
+        [TxOptions::none(), TxOptions::txtime(time_ns)],
+        Budget::new(1, 2, 3),
+    )
 }
 
 /// The parts of the identities, and the version of the contract.
