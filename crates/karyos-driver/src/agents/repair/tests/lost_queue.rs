@@ -46,6 +46,7 @@ const SHAPES: [Shape; 3] = [Shape::OnePath, Shape::TwoPaths, Shape::Destinations
 /// One endpoint of the publication.
 struct Path {
     backend: Local,
+    socket: ScriptedSocket,
     rx: Option<SocketsRx<ScriptedSocket>>,
     /// The term offset of each datagram that its socket sent.
     sent: Arc<Mutex<Vec<u32>>>,
@@ -163,6 +164,7 @@ impl LostRig {
             halves.push((EndpointId(u32::from(index) + 1), backend.tx_half(tx)));
             paths.push(Path {
                 backend,
+                socket: observer,
                 rx: Some(rx),
                 sent,
                 headers,

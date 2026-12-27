@@ -226,6 +226,92 @@ fn an_optional_destination_with_all_slots_held_is_removed() {
     assert_eq!(rig.outbound.sent_high(0), Some(end));
 }
 
+/// An optional destination goes on counting toward its limit while a required
+/// one waits for the reset, whichever loses its lane first.
+#[test]
+fn an_optional_destination_is_removed_while_another_waits_for_the_reset() {
+    for required in [destination(0), destination(1)] {
+        let mut rig = LostRig::with(Shape::Destinations, &[required]);
+        rig.take_slots(SlotFault::Held);
+        // Heartbeats take the slots of the other lane, one by one.
+        rig.paths[0].backend.device.lock().unwrap().slot_fault = Some((SlotFault::Held, ROOM));
+        for _ in 0..2 * SLOTS {
+            rig.heartbeats();
+            rig.cycle();
+        }
+        let lost = rig.paths[0].backend.device.lock().unwrap().kept.len();
+        assert_eq!(lost, 2, "{required}");
+        assert!(rig.outbound.needs_reset(), "{required}");
+        assert_eq!(rig.outbound.counters().removed_fault, 1, "{required}");
+    }
+}
+
+/// A heartbeat that finds the lane lost after the last serve before the reset
+/// asks for no other one.
+#[test]
+fn a_heartbeat_just_before_the_reset_asks_for_no_other() {
+    for shape in SHAPES {
+        let mut rig = rig(shape);
+        rig.take_slots(SlotFault::Held);
+        rig.heartbeats();
+        rig.cycle();
+        assert_eq!(rig.asked(0), [EndpointId(1)], "{shape:?}");
+        rig.heartbeats();
+        rig.reset_and_open();
+        assert!(!rig.outbound.needs_reset(), "{shape:?}");
+        assert_eq!(rig.outbound.counters().send_faults, 1, "{shape:?}");
+    }
+}
+
+/// A lane that a flush finds lost, with heads staged, counts once too.
+#[test]
+fn a_lane_that_a_flush_finds_lost_counts_once() {
+    for shape in SHAPES {
+        let mut rig = rig(shape);
+        {
+            let mut device = rig.paths[0].backend.device.lock().unwrap();
+            let lane = device.rooms.iter().find(|(_, room)| *room == ROOM);
+            let (instance, queue) = lane.unwrap().0;
+            device.faulted.push((instance, queue, RepairFault::Later));
+        }
+        rig.fill();
+        for _ in 0..10 {
+            // A path asks once it is back from its backoff.
+            rig.now += LATER;
+            rig.serve();
+        }
+        assert_eq!(rig.asked(0), [EndpointId(1)], "{shape:?}");
+        let counters = rig.outbound.counters();
+        assert_eq!(counters.send_faults, 1, "{shape:?}");
+        let refused = u64::from(shape == Shape::Destinations);
+        assert_eq!(counters.retries_refused, refused, "{shape:?}");
+    }
+}
+
+/// While one required destination waits for the reset, a send fault of another
+/// is still counted and retried.
+#[test]
+fn a_send_fault_is_retried_while_another_destination_waits_for_the_reset() {
+    let mut rig = rig(Shape::Destinations);
+    rig.take_slots(SlotFault::Held);
+    rig.heartbeats();
+    rig.cycle();
+    assert!(rig.outbound.needs_reset());
+    let next = u32::try_from(u64::try_from(1 + SLOTS).unwrap() * FRAME).unwrap();
+    let left = |rig: &LostRig| {
+        let sent = rig.paths[0].sent.lock().unwrap();
+        sent.iter().filter(|offset| **offset == next).count()
+    };
+    let _ = rig.paths[0].socket.set_send_limit(0);
+    rig.fill();
+    rig.cycle();
+    assert_eq!(rig.outbound.counters().send_faults, 2);
+    let tried = left(&rig);
+    let _ = rig.paths[0].socket.set_send_limit(usize::MAX);
+    rig.cycle();
+    assert_eq!(left(&rig), tried + 1);
+}
+
 /// The route of a destination, whose queue a reply shares, is given up when all
 /// its slots are held, and kept while its frames are only in flight.
 #[test]

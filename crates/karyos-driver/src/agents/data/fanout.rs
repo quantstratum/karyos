@@ -1757,24 +1757,26 @@ impl<T: StreamTerms> Outbound<T> {
             // exposure needs a reset of the shared endpoint.
             let mut faulted = false;
             for lane in 0..target.queues.len() {
-                // A lane found lost at a claim has refused its retry. A
-                // required one counts once: until the reset that it asked for
-                // each claim finds it again.
+                // A lane found lost at a claim has refused its retry.
                 let lost = target
                     .lanes
                     .get_mut(lane)
-                    .is_some_and(|track| std::mem::take(&mut track.lost))
-                    && !(target.required && self.needs_reset);
+                    .is_some_and(|track| std::mem::take(&mut track.lost));
                 if target.sender.suspended(lane) == Some(true) {
                     self.needs_reset = true;
                 } else if lost || target.sender.needs_control(lane) == Some(true) {
-                    faulted = true;
-                    self.counters.bump(|c| &mut c.send_faults, 1);
                     let retried = !lost
                         && target
                             .queues
                             .get(lane)
                             .is_some_and(|queue| tx.retry_queue(*queue).is_ok());
+                    // A required one that needs a reset counts once: until the
+                    // reset each cycle finds it again.
+                    if !retried && target.required && self.needs_reset {
+                        continue;
+                    }
+                    faulted = true;
+                    self.counters.bump(|c| &mut c.send_faults, 1);
                     if retried {
                         target.sender.retry(lane);
                     } else {
