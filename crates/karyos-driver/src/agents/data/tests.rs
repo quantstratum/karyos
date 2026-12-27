@@ -2474,7 +2474,7 @@ fn retained_encrypted_data_never_leaves_after_a_withdrawal() {
 }
 
 /// An open guard whose rate is one message per second, `burst` at once.
-fn rated_guard(burst: u64) -> super::GuardSpec {
+pub(super) fn rated_guard(burst: u64) -> super::GuardSpec {
     use karyos_sys::rate_limit::{Rate, RatePolicy};
 
     let word = Arc::new(karyos_client::HeapWords::zeroed(1));

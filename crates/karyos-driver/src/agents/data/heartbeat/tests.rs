@@ -528,3 +528,49 @@ fn a_path_that_goes_away_after_a_send_error_lacks_the_last_frame() {
     }
     assert!(step.unsent, "{step:?}");
 }
+
+/// A guard that closes while the last frame waits after a send error ends the
+/// removal as guard closed, and not as a frame that was not sent too.
+#[test]
+fn a_guard_that_closes_after_a_send_error_is_counted_alone() {
+    for shape in SHAPES {
+        let mut rig = Rig::new(shape, 1, &[destination(0), destination(1)]);
+        let what = format!("{shape:?}");
+        let word = Arc::new(karyos_client::HeapWords::zeroed(1));
+        word.words()[0].store(karyos_sys::guard::created(), Ordering::Release);
+        assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
+        let mut guard = super::super::tests::rated_guard(8);
+        guard.word = Arc::clone(&word) as _;
+        rig.outbound.guard(guard, 0).unwrap();
+        rig.remove(0);
+        let start = rig.now;
+        for socket in &rig.sockets {
+            for _ in 0..64 {
+                socket.push_send(SendResult::Error(Errno::NETUNREACH));
+            }
+        }
+        // Up to the pause that ends after the drain bound.
+        let mut tried = rig.now;
+        while rig.now < start + INTERVAL * 95 / 100 {
+            let faults = rig.faults();
+            let step = rig.removal();
+            assert!(!step.unsent && !step.guard_closed, "{what}: {step:?}");
+            if rig.faults() != faults {
+                tried = rig.now;
+            }
+            rig.now += INTERVAL / 100;
+        }
+        assert!(tried + INTERVAL / 8 > start + INTERVAL, "{what}");
+        assert!(rig.faults() > 0, "{what}");
+        let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
+        let (mut unsent, mut closed, mut drained) = (false, false, false);
+        for _ in 0..30 {
+            let step = rig.removal();
+            unsent |= step.unsent;
+            closed |= step.guard_closed;
+            drained |= step.drained;
+            rig.now += INTERVAL / 100;
+        }
+        assert_eq!((unsent, closed, drained), (false, true, true), "{what}");
+    }
+}

@@ -7,5 +7,6 @@
   same fault, and the end of its stream never left. Each error counts in
   `send_faults`, and is tried again after a pause: an interval for a heartbeat,
   an eighth of one for the last frame. Toward several destinations it counts as
-  a fault of the destination, so an optional one is removed after its limit
-  (#1677).
+  a fault of the destination, so an optional one is removed after three in a
+  row. Lanes whose frames are due in the same cycle count as one, others each
+  count, so three can come within one interval (#1677).

@@ -2158,6 +2158,8 @@ impl<T: StreamTerms> Outbound<T> {
     /// Counts the send errors of one call's header-only frames as those of a
     /// flush (MD-12): once per destination, whatever its lanes, and an optional
     /// one is removed at its limit. One whose frames all left starts over.
+    /// Lanes that are due in different calls count one each, so the limit can
+    /// be reached within one interval.
     fn count_headers(&mut self, headers: HeaderResults, now: u64) {
         let Some(fanout) = self.fanout.as_deref_mut() else {
             return;

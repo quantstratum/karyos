@@ -304,6 +304,10 @@ impl<T: StreamTerms> Outbound<T> {
                     }
                     if closed {
                         step.guard_closed |= !std::mem::replace(&mut removal.guard_closed, true);
+                        // Not for the send errors that it met before.
+                        if let Some(failed) = removal.failed.get_mut(lane) {
+                            *failed = 0;
+                        }
                     } else if seal.is_some() {
                         step.unsent |= !std::mem::replace(&mut removal.unsent, true);
                     } else if !removal.undrained {
