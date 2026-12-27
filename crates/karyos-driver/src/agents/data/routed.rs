@@ -1400,16 +1400,23 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 if result == Some(HeaderSent::Lost) {
                     self.route_lane_lost(index);
                 }
+                // An error that lasts is found by the path's next DATA, which
+                // takes it out of the live set (RP-8). Until then its
+                // heartbeats go on trying, an interval apart.
+                if result == Some(HeaderSent::Faulted) {
+                    self.counters.bump(|c| &mut c.send_faults, 1);
+                }
                 if result == Some(HeaderSent::Submitted) {
                     sent = sent.checked_add(1)?;
-                    if let Some(idle) = self
+                }
+                if matches!(result, Some(HeaderSent::Submitted | HeaderSent::Faulted))
+                    && let Some(idle) = self
                         .routed
                         .as_deref_mut()
                         .and_then(|routed| routed.tracks.get_mut(lane))
                         .and_then(|track| track.idle_since.get_mut(index))
-                    {
-                        *idle = Some(now);
-                    }
+                {
+                    *idle = Some(now);
                 }
             }
         }
@@ -1439,6 +1446,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             return EosSent::Tried {
                 submitted: 0,
                 missed: 0,
+                faulted: 0,
                 failed: 0,
             };
         };
@@ -1448,7 +1456,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 *slot = route.queues.get(lane).map(|queue| (route.endpoint, *queue));
             }
         }
-        let (mut submitted, mut missed, mut failed) = (0, 0, 0);
+        let (mut submitted, mut missed, mut faulted, mut failed) = (0, 0, 0, 0);
         for (index, slot) in queues.into_iter().enumerate() {
             let Some((endpoint, queue)) = slot else {
                 continue;
@@ -1466,6 +1474,10 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                         }
                     }
                     HeaderSent::Full | HeaderSent::Later => missed |= bit(index),
+                    HeaderSent::Faulted => {
+                        self.counters.bump(|c| &mut c.send_faults, 1);
+                        faulted |= bit(index);
+                    }
                     HeaderSent::Lost => {
                         self.route_lane_lost(index);
                         failed |= bit(index);
@@ -1477,6 +1489,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         EosSent::Tried {
             submitted,
             missed,
+            faulted,
             failed,
         }
     }

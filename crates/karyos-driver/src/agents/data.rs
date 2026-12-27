@@ -408,8 +408,9 @@ pub struct OutboundCounters {
     /// own path (karyos#859), which never count against the destination
     /// (they are in `route_failures` or `queue_failures` too).
     pub endpoint_limits: u64,
-    /// Send faults reported for a lane's head, and lanes found lost at a claim:
-    /// only a reset brings their queue back.
+    /// Send faults reported for a lane's head or met by its heartbeat or its
+    /// EOS, and lanes found lost at a claim: only a reset brings their queue
+    /// back.
     pub send_faults: u64,
     /// Invariant, sender or DRR failures.
     pub send_failures: u64,

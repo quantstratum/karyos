@@ -15,13 +15,19 @@
 //! admit it sends neither (GC-6). A routed publication's lane sends the
 //! same frame on every path that can send (karyos#834), and PATH_HB keeps
 //! each path's binding live (redundant-paths.md RP-3).
+//!
+//! The frame goes past the lane sender, so what a send error does to the queue
+//! is handled here (karyos#1677): the fault is cleared and counted, and the
+//! frame is tried again after a pause, an interval for a heartbeat. Toward
+//! several destinations it is a fault of the destination, as one of a flush
+//! (MD-12).
 
 use std::num::NonZeroU16;
 
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
-    Commit, Exposure, FlushRequest, FlushStop, GateDecision, SenderGate, SenderToken, TxFrame,
-    TxItemOutcome, TxOptions, TxQueueId,
+    Commit, Exposure, FlushRequest, FlushStop, GateDecision, QueueError, SenderGate, SenderToken,
+    TxFrame, TxItemOutcome, TxOptions, TxQueueId,
 };
 use karyos_io::lanes::LaneGate;
 use karyos_protocol::frame::{Flags, FrameType, HEADER_LENGTH, Lane, Word0};
@@ -48,6 +54,10 @@ pub(super) enum HeaderSent {
     /// could leave now: a lack of buffers, an interrupted call, or a peer's
     /// error that was reported instead of a send.
     Later,
+    /// A send error faulted the queue, and the fault is cleared: the next try
+    /// can succeed. The caller counts it and waits before that try, since the
+    /// error may last (karyos#1677).
+    Faulted,
     /// Only a reset of the endpoint brings the queue back.
     Lost,
     /// Not sent for another reason.
@@ -119,10 +129,14 @@ impl<T: StreamTerms> Outbound<T> {
             let Some(position) = self.readers.get(lane).map(|reader| reader.position()) else {
                 continue;
             };
-            if self.write_heartbeat(tx, lane, position, false) {
-                if let Some(slot) = self.idle_since.get_mut(lane) {
-                    *slot = Some(now);
-                }
+            let result = self.write_heartbeat(tx, lane, position, false);
+            // After a send error too the next one is due an interval later.
+            if matches!(result, HeaderSent::Submitted | HeaderSent::Faulted)
+                && let Some(slot) = self.idle_since.get_mut(lane)
+            {
+                *slot = Some(now);
+            }
+            if result == HeaderSent::Submitted {
                 sent = sent.checked_add(1)?;
             }
         }
@@ -131,25 +145,28 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// Claims, writes and flushes a header-only DATA frame of `lane` at
     /// `position`, with the EOS flag when `eos` (a removal's EOS, §7) or
-    /// without it (an idle heartbeat, SPEC §6); `true` when it was
-    /// submitted. Not taken now, it is dropped: the caller sends it again
-    /// at its next cadence. The caller checks the lane's guard first.
+    /// without it (an idle heartbeat, SPEC §6). Not taken now, it is dropped:
+    /// the caller sends it again at its next cadence. The caller checks the
+    /// lane's guard first.
     pub(super) fn write_heartbeat<X: TxHalf>(
         &mut self,
         tx: &mut X,
         lane: usize,
         position: u64,
         eos: bool,
-    ) -> bool {
+    ) -> HeaderSent {
         let Some(queue) = self.queues.get(lane).copied() else {
-            return false;
+            return HeaderSent::NotSent;
         };
         let sent = self.write_heartbeat_on(tx, queue, lane, position, eos);
         if sent == HeaderSent::Lost && !self.needs_reset {
             self.counters.bump(|c| &mut c.send_faults, 1);
             self.needs_reset = true;
         }
-        sent == HeaderSent::Submitted
+        if sent == HeaderSent::Faulted {
+            self.counters.bump(|c| &mut c.send_faults, 1);
+        }
+        sent
     }
 
     /// [`Outbound::write_heartbeat`] on `queue`, a queue of `tx`: the
@@ -261,7 +278,18 @@ impl<T: StreamTerms> Outbound<T> {
             FlushStop::NoBuffers | FlushStop::Interrupted | FlushStop::PeerError => {
                 HeaderSent::Later
             }
+            // The lane sender did not see this fault, so no control path
+            // retries the queue. Left there, it would stop every flush until
+            // the lane's next DATA met it (karyos#1677).
+            FlushStop::Faulted(_) => match tx.retry_queue(queue) {
+                Ok(()) => HeaderSent::Faulted,
+                Err(QueueError::NeedsReset) => HeaderSent::Lost,
+                Err(_) => HeaderSent::NotSent,
+            },
             _ => HeaderSent::NotSent,
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1734,8 +1734,9 @@ fn an_authenticated_eos_is_the_bare_one_sealed() {
     let _ = path.serve(&mut tx, AUTH_BUDGET, None, 0).unwrap();
     let bare_before = bare_seen.lock().unwrap().len();
     let before = seen.lock().unwrap().len();
-    assert!(bare.write_heartbeat(&mut bare_tx, 0, 4096, true));
-    assert!(path.write_heartbeat(&mut tx, 0, 4096, true));
+    let sent = super::heartbeat::HeaderSent::Submitted;
+    assert_eq!(bare.write_heartbeat(&mut bare_tx, 0, 4096, true), sent);
+    assert_eq!(path.write_heartbeat(&mut tx, 0, 4096, true), sent);
     let bare_eos = bare_seen.lock().unwrap()[bare_before..]
         .last()
         .unwrap()
