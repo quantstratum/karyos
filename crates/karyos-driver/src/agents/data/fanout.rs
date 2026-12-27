@@ -2560,6 +2560,7 @@ impl<T: StreamTerms> Outbound<T> {
         if !self.open_targets(tx, now) {
             return 0;
         }
+        let epoch = tx.capabilities().epoch;
         let max_frame = self.max_frame;
         let fenced = !self.fence_admits();
         let Some(fanout) = self.fanout.as_deref_mut() else {
@@ -2641,7 +2642,7 @@ impl<T: StreamTerms> Outbound<T> {
                     crate::agents::repair::CatchUp::Done => (end < to).then_some((end, to)),
                 };
             }
-            let before = repair.counts().submitted;
+            let before = repair.counts();
             let report = repair.serve_routes(
                 &mut [Some(&mut *tx)],
                 &mut self.readers,
@@ -2650,7 +2651,21 @@ impl<T: StreamTerms> Outbound<T> {
                 now,
                 target.auth.sealer(),
             );
-            let after = repair.counts().submitted;
+            let after = repair.counts();
+            // Its repair queue needs a reset of the shared endpoint, which
+            // interrupts the other destinations too (karyos#1667). An optional
+            // destination asks for it as well, as an item of unknown exposure
+            // on its lane does. A lane's fault that comes after the flush
+            // differs: only a required destination asks then, and an optional
+            // one is removed after `DESTINATION_FAULT_LIMIT` of them. This
+            // difference is meant: without its repair queue a destination
+            // still takes first sends, so it is no reason to remove it. One
+            // not open in this epoch had its reset: it waits for its open.
+            self.needs_reset |= target.opened == Some(epoch) && repair.queue_lost(0);
+            self.counters.bump(
+                |c| &mut c.repair_queues_lost,
+                after.queues_lost.saturating_sub(before.queues_lost),
+            );
             // What the catch-up submitted is the destination's: its
             // frontier moves there, so its NAKs, the retention and a later
             // reset's start follow (MD-20, karyos#890 review).
@@ -2662,7 +2677,7 @@ impl<T: StreamTerms> Outbound<T> {
             target.counters.repairs = target
                 .counters
                 .repairs
-                .saturating_add(after.saturating_sub(before));
+                .saturating_add(after.submitted.saturating_sub(before.submitted));
             frames = report
                 .lanes
                 .iter()

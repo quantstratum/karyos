@@ -2141,15 +2141,22 @@ fn unsent_rig_of(
     };
     outbound.guard(spec, 0).unwrap();
     // Only B is there for the first datagram: A skips it, B's socket blocks.
+    // Before a reset B exposes nothing: what it exposed may have left, and its
+    // tokens would stay (karyos#1664).
+    let budget = if leaves {
+        BUDGET
+    } else {
+        Budget { bytes: 0, work: 0 }
+    };
     let mut halves = vec![b];
     first(&mut log);
     let _ = outbound
-        .serve_routes(&mut halves, BUDGET, None, 10)
+        .serve_routes(&mut halves, budget, None, 10)
         .unwrap();
     halves.insert(0, a);
     commit(&mut log, 1, 8);
     let _ = outbound
-        .serve_routes(&mut halves, BUDGET, None, 20)
+        .serve_routes(&mut halves, budget, None, 20)
         .unwrap();
     assert!(seen_a.lock().unwrap().is_empty(), "the lane waits on B");
     let (rx_b, now) = if leaves {
@@ -2752,6 +2759,14 @@ fn what_is_no_longer_retained_is_unsent_no_longer() {
 /// tokens unspent, and goes once the lane has fewer unsent ranges.
 #[test]
 fn a_repair_that_cannot_be_noted_waits_alone() {
+    // Both notes are bounded: the one of what left, and with repairs of unknown
+    // exposure only the one of what was paid for.
+    for left in [true, false] {
+        cannot_be_noted_waits_alone(left);
+    }
+}
+
+fn cannot_be_noted_waits_alone(left: bool) {
     use crate::repair::scheduler::RepairBudget;
 
     let (mut outbound, _log, mut halves, _observer_a, _seen_a, _rx_b, now) =
@@ -2759,7 +2774,7 @@ fn a_repair_that_cannot_be_noted_waits_alone() {
     let now = now + 1_000_000_000;
     let gate = outbound.guard_gate_mut().unwrap();
     for at in 0..63 {
-        gate.repaired(0, 2 * at + 1, 2 * at + 2);
+        gate.repaired(0, (2 * at + 1, 2 * at + 2), left);
     }
     let mut nak = first_nak();
     nak.range.start = FRAME;
@@ -3523,12 +3538,12 @@ fn unknown_rig() -> (
     (outbound, log, halves, away, (seen_a, rx_b), word)
 }
 
-/// karyos#1663 with karyos#1635: what an away path held pays the rate. Never
-/// exposed, its repair pays. Of unknown exposure, its charge stays and the
-/// repair is free. Exposed without a result, its charge stays, and the repair
-/// is checked and charged as a first exposure.
+/// karyos#1663 with karyos#1635: what an away path held pays the rate once.
+/// Never exposed, its repair pays. Exposed without a result or of unknown
+/// exposure, it may have left: its charge stays, and the repair takes no
+/// tokens.
 #[test]
-fn what_an_away_path_held_pays_the_rate() {
+fn what_an_away_path_held_pays_the_rate_once() {
     for (exposed, unknown) in [(false, false), (true, false), (false, true)] {
         let (mut outbound, _log, mut halves, away, (seen_a, _rx), _word) = if unknown {
             unknown_rig()
@@ -3547,25 +3562,28 @@ fn what_an_away_path_held_pays_the_rate() {
         );
         assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
         assert_eq!(repair_second(&mut outbound, &mut halves, 4), 1);
-        let all = 2 + u64::from(exposed);
-        assert_eq!(paid(&outbound), all, "exposed {exposed}, unknown {unknown}");
+        assert_eq!(paid(&outbound), 2, "exposed {exposed}, unknown {unknown}");
         assert_eq!(seen_a.lock().unwrap().last().unwrap()[40], 1);
         halves.push(away);
     }
 }
 
-/// karyos#1663: a copy that the socket refused was exposed and never left. Its
-/// path goes away and the lease expires after the round of repairs began: a
-/// repair of it would be its first exposure, so it is checked at that moment and
-/// does not go, as for one that was never exposed.
+/// karyos#1663 and karyos#1664: a copy that the socket refused was exposed and
+/// never left, and one of unknown exposure may not have left. Its path goes
+/// away and the lease expires after the round of repairs began: a repair of it
+/// would be its first exposure, so it is checked at that moment and does not
+/// go, as for one that was never exposed.
 #[test]
 fn a_repair_of_what_an_away_path_held_needs_the_lease() {
     use karyos_sys::guard_lease::{LeaseCell, LeaseState};
 
-    for exposed in [false, true] {
+    for (exposed, unknown) in [(false, false), (true, false), (false, true)] {
         for (cutoff, repairs) in [(1_000, 1), (10, 0)] {
-            let (mut outbound, _log, mut halves, away, (seen_a, _rx), _word) =
-                away_rig(exposed, None);
+            let (mut outbound, _log, mut halves, away, (seen_a, _rx), _word) = if unknown {
+                unknown_rig()
+            } else {
+                away_rig(exposed, None)
+            };
             let _ = outbound.serve_routes(&mut halves, BUDGET, None, 3).unwrap();
             assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
             let lease = Arc::new(LeaseCell::new());
@@ -3584,7 +3602,7 @@ fn a_repair_of_what_an_away_path_held_needs_the_lease() {
             gate.set_lease(Some(lease), 50);
             gate.set_lease_clock(|| 100);
             let before = seen_a.lock().unwrap().len();
-            let case = format!("exposed {exposed}, cutoff {cutoff}");
+            let case = format!("exposed {exposed}, unknown {unknown}, cutoff {cutoff}");
             let served = repair_second(&mut outbound, &mut halves, 9);
             assert_eq!(served, repairs, "{case}");
             let sent = seen_a.lock().unwrap().len() - before;
@@ -3760,8 +3778,8 @@ fn a_removal_with_every_path_away_is_not_a_clean_end() {
 }
 
 /// karyos#1663: the last token paid for a copy that was exposed without a
-/// result on a path whose endpoint failed for good. It is spent and not held:
-/// the bucket fills again with time, for the repair and for first sends.
+/// result on a path whose endpoint failed for good. It is spent once: the
+/// repair takes none, and the bucket fills again with time.
 #[test]
 fn an_exposed_copy_of_an_away_path_takes_no_capacity_for_good() {
     let (mut outbound, mut log, mut halves, [observer_a, _], [seen_a, _], _rx) = abandon_rig();
@@ -3777,18 +3795,13 @@ fn an_exposed_copy_of_an_away_path_takes_no_capacity_for_good() {
     let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
     assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
     let _ = outbound.nak_on(&first_nak(), MEMBER, (0, true), 3);
-    for (now, repairs) in [(3, 0), (SECOND + 3, 1)] {
-        let mut budget = crate::repair::scheduler::RepairBudget::default();
-        let _ = outbound
-            .serve_routes(&mut halves, BUDGET, None, now)
-            .unwrap();
-        let repaired = outbound.serve_repair_routes(&mut halves, &mut budget, now);
-        assert_eq!((repaired, tokens(&outbound)), (repairs, Some(0)));
-    }
-    // Each later second pays for one first send.
+    let mut budget = crate::repair::scheduler::RepairBudget::default();
+    let repaired = outbound.serve_repair_routes(&mut halves, &mut budget, 3);
+    assert_eq!((repaired, tokens(&outbound)), (1, Some(0)), "with no token");
+    // Each second pays for one first send.
     commit(&mut log, 1, 3);
     for second in 1..4 {
-        let now = (second + 1) * SECOND + 4;
+        let now = second * SECOND + 4;
         let _ = outbound
             .serve_routes(&mut halves, BUDGET, None, now)
             .unwrap();
@@ -3985,22 +3998,27 @@ fn a_path_that_is_back_alone_sends_again_what_it_held() {
     }
 }
 
-/// karyos#1663: A holds the first datagram alone and B the second, both go
-/// away, and only A comes back, in a new epoch. B's copy keeps the lane from
-/// reading again, and then B's copy is given up too, so the frontier passes
-/// both. On a reliable lane repairs send both; an unreliable one loses them and
-/// goes on with the next.
+/// karyos#1663: A and B each hold one datagram, either first, or both hold the
+/// same one. Both go away, and only A comes back, in a new epoch. B's copy keeps
+/// the lane from reading again, and then B's copy is given up too, so the
+/// frontier passes all of them. On a reliable lane repairs send each once; an
+/// unreliable one loses them and goes on with the next.
 #[test]
 fn a_path_that_is_back_alone_leaves_nothing_below_the_frontier() {
     for reliable in [true, false] {
         for exposed in [false, true] {
-            split_between_away_paths(reliable, exposed);
+            for held in [&[0, 1][..], &[1, 0], &[2]] {
+                split_between_away_paths(reliable, exposed, held);
+            }
         }
     }
 }
 
-fn split_between_away_paths(reliable: bool, exposed: bool) {
-    let case = format!("reliable {reliable}, exposed {exposed}");
+/// `held`: per datagram the route that holds it, or 2 for both.
+fn split_between_away_paths(reliable: bool, exposed: bool, held: &[usize]) {
+    let case = format!("reliable {reliable}, exposed {exposed}, held {held:?}");
+    let count = u8::try_from(held.len()).unwrap();
+    let end = u64::from(count) * FRAME;
     let (a, observer_a, seen_a, rx_a) = path_rx(1, 0);
     let (b, _observer_b, _seen_b) = path(2, 0);
     let routes = [
@@ -4021,8 +4039,10 @@ fn split_between_away_paths(reliable: bool, exposed: bool) {
     } else {
         Budget { bytes: 0, work: 0 }
     };
-    for (index, other) in [(0, 1), (1, 0)] {
-        outbound.withhold_route(other, 1);
+    for (index, route) in (0..count).zip(held) {
+        if *route < 2 {
+            outbound.withhold_route(1 - route, 1);
+        }
         commit(&mut log, index, 1);
         let _ = outbound.serve_routes(&mut halves, budget, None, 1).unwrap();
     }
@@ -4045,21 +4065,238 @@ fn split_between_away_paths(reliable: bool, exposed: bool) {
         [0; 2]
     );
     assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
-    assert_eq!(outbound.submitted_high(0), Some(2 * FRAME), "{case}");
+    assert_eq!(outbound.submitted_high(0), Some(end), "{case}");
     if reliable {
-        for start in [0, FRAME] {
+        for index in 0..u64::from(count) {
             let mut nak = first_nak();
-            nak.range.start = start;
+            nak.range.start = index * FRAME;
             let _ = outbound.nak_on(&nak, MEMBER, (0, true), 4);
         }
         let mut repairs = crate::repair::scheduler::RepairBudget::default();
         let _ = outbound.serve_repair_routes(&mut halves, &mut repairs, 4);
     }
-    commit(&mut log, 2, 1);
+    commit(&mut log, count, 1);
     let _ = outbound.serve_routes(&mut halves, BUDGET, None, 5).unwrap();
     let arrived: Vec<u8> = seen_a.lock().unwrap().iter().map(|sent| sent[40]).collect();
-    let expected: &[u8] = if reliable { &[0, 1, 2] } else { &[2] };
-    assert_eq!(arrived, expected, "{case}");
-    assert_eq!(outbound.submitted_high(0), Some(3 * FRAME), "{case}");
+    let first = if reliable { 0 } else { count };
+    assert_eq!(arrived, (first..=count).collect::<Vec<u8>>(), "{case}");
+    assert_eq!(outbound.submitted_high(0), Some(end + FRAME), "{case}");
     halves.push(b);
+}
+
+/// karyos#1664: each datagram pays the rate once, whatever happens between
+/// its exposure and its result. B holds the second datagram alone, never
+/// exposed, exposed or of unknown exposure, and its endpoint is reset, at once or after a cycle in which it was
+/// away, with a repair on A in between or without. Then the lane reads both
+/// datagrams again.
+#[test]
+fn a_datagram_that_may_have_left_pays_once_over_a_reset() {
+    for (exposed, unknown) in [(false, false), (true, false), (false, true)] {
+        for (away_first, repaired) in [(false, false), (true, false), (true, true)] {
+            let burst = 20;
+            let (mut outbound, _log, mut halves, away, (_seen_a, rx_b), _word) = if unknown {
+                unknown_rig()
+            } else {
+                away_rig(exposed, Some(message_rate(burst)))
+            };
+            let first = 1 + u64::from(exposed || unknown);
+            let case = format!(
+                "exposed {exposed}, unknown {unknown}, away {away_first}, repaired {repaired}"
+            );
+            let spent = |outbound: &Outbound| {
+                burst - outbound.guard_gate().unwrap().message_tokens().unwrap()
+            };
+            assert_eq!(spent(&outbound), first, "{case}");
+            if away_first {
+                let _ = outbound.serve_routes(&mut halves, BUDGET, None, 3).unwrap();
+                assert_eq!(spent(&outbound), first, "{case}");
+            }
+            if repaired {
+                assert_eq!(repair_second(&mut outbound, &mut halves, 4), 1, "{case}");
+                assert_eq!(spent(&outbound), 2, "{case}");
+            }
+            halves.push(away);
+            let _rx_b = reset(&mut halves, 1, rx_b);
+            for now in 5..8 {
+                let _ = outbound
+                    .serve_routes(&mut halves, BUDGET, None, now)
+                    .unwrap();
+            }
+            assert_eq!(outbound.readers()[0].position(), 2 * FRAME, "{case}");
+            assert_eq!(outbound.submitted_high(0), Some(2 * FRAME), "{case}");
+            assert_eq!(spent(&outbound), 2, "{case}");
+        }
+    }
+}
+
+/// karyos#1664: what a lane reads again after a reset takes no tokens if it was
+/// paid for, and this bounds it: the lane reads from what every receiver
+/// consumed, and at most the retransmit window back, or as far as a required
+/// receiver lags within its own window. A second reset sends no more than that, and a new datagram waits for its token all the same.
+#[test]
+fn a_reset_sends_at_most_the_window_again_without_tokens() {
+    for (consumed, first) in [(0, 8), (10, 10)] {
+        let (a, observer_a, seen_a) = path(1, 0);
+        let (b, observer_b, _seen_b, rx_b) = path_rx(2, 0);
+        let routes = [
+            (EndpointId(1), SocketAddr::from(([127, 0, 0, 1], 41_000))),
+            (EndpointId(2), SocketAddr::from(([127, 0, 0, 2], 41_000))),
+        ];
+        let (mut outbound, mut log) = outbound_routed(&routes, ALIAS, TERM, 1, true);
+        let config = crate::agents::repair::RepairConfig {
+            retransmit_window: Some(4 * 1056),
+            ..crate::agents::repair::RepairConfig::default()
+        };
+        outbound
+            .enable_repair(&config, TERM.term_length, repair_identity())
+            .unwrap();
+        let _word = guarded(&mut outbound, Some(message_rate(1)));
+        sent(&observer_a, 64);
+        sent(&observer_b, 64);
+        let mut halves = vec![a, b];
+        let consumption = [consumed * FRAME];
+        for index in 0..12 {
+            commit(&mut log, index, 1);
+            let now = u64::from(index) * SECOND + 1;
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, Some(&consumption), now)
+                .unwrap();
+            let _ = log.conductors[0].duty_cycle().unwrap();
+        }
+        assert_eq!(seen_a.lock().unwrap().len(), 12, "one each second");
+        let now = 11 * SECOND + 2;
+        let mut rx = rx_b;
+        for _ in 0..2 {
+            seen_a.lock().unwrap().clear();
+            rx = reset(&mut halves, 1, rx);
+            for _ in 0..8 {
+                let _ = outbound
+                    .serve_routes(&mut halves, BUDGET, Some(&consumption), now)
+                    .unwrap();
+            }
+            let again: Vec<u8> = seen_a.lock().unwrap().iter().map(|sent| sent[40]).collect();
+            assert_eq!(
+                again,
+                (first..12).collect::<Vec<u8>>(),
+                "consumed {consumed}"
+            );
+            assert_eq!(outbound.guard_gate().unwrap().message_tokens(), Some(0));
+        }
+        // A new one waits for its token.
+        commit(&mut log, 12, 1);
+        for (now, last) in [(now, 11), (now + SECOND, 12)] {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, Some(&consumption), now)
+                .unwrap();
+            assert_eq!(seen_a.lock().unwrap().last().unwrap()[40], last);
+        }
+    }
+}
+
+/// karyos#1664: a repair of what was paid for before took no tokens, so one
+/// that the kernel refuses gives none back.
+#[test]
+fn a_refused_repair_of_what_was_paid_for_gives_no_tokens_back() {
+    let (mut outbound, mut log, mut halves, [observer_a, _], [seen_a, _], _rx) = abandon_rig();
+    let _word = guarded(&mut outbound, Some(message_rate(20)));
+    let tokens = |outbound: &Outbound| outbound.guard_gate().unwrap().message_tokens();
+    outbound.withhold_route(0, 1);
+    commit(&mut log, 0, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+    let away = halves.pop().unwrap();
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+    assert_eq!(tokens(&outbound), Some(19));
+    let _ = outbound.nak_on(&first_nak(), MEMBER, (0, true), 3);
+    for (sends, repairs) in [(0, 0), (1, 1)] {
+        sent(&observer_a, sends);
+        let mut budget = crate::repair::scheduler::RepairBudget::default();
+        let served = outbound.serve_repair_routes(&mut halves, &mut budget, 3);
+        assert_eq!((served, tokens(&outbound)), (repairs, Some(19)));
+    }
+    assert_eq!(seen_a.lock().unwrap().last().unwrap()[40], 0);
+    halves.push(away);
+}
+
+/// The second datagram of [`away_rig`], which B gave up unexposed and which
+/// was not paid for, is read again once B is back from a reset. The lane has
+/// staged it and not exposed it, or B has exposed it and its socket is full.
+/// Returns the scripted sockets of A and B too.
+#[allow(clippy::type_complexity, reason = "a test's parts")]
+fn read_again_rig(
+    exposed: bool,
+) -> (
+    Box<Outbound>,
+    TestLog,
+    Vec<(EndpointId, Half<Scripted>)>,
+    [ScriptedSocket; 2],
+    SocketsRx<ScriptedSocket>,
+    Arc<karyos_client::HeapWords>,
+) {
+    let nothing = Budget { bytes: 0, work: 0 };
+    let (mut outbound, mut log, mut halves, observers, _seen, rx_b) = abandon_rig();
+    let word = guarded(&mut outbound, Some(message_rate(20)));
+    for observer in &observers {
+        sent(observer, 1);
+    }
+    commit(&mut log, 0, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+    outbound.withhold_route(0, 1);
+    commit(&mut log, 1, 1);
+    let _ = outbound
+        .serve_routes(&mut halves, nothing, None, 2)
+        .unwrap();
+    let away = halves.pop().unwrap();
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 3).unwrap();
+    assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
+    halves.push(away);
+    let rx_b = reset(&mut halves, 1, rx_b);
+    if exposed {
+        // B takes the first datagram again, and not the second.
+        outbound.withhold_route(0, 8);
+        sent(&observers[1], 1);
+        for now in 4..7 {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+        }
+    } else {
+        let _ = outbound
+            .serve_routes(&mut halves, nothing, None, 4)
+            .unwrap();
+    }
+    let in_flight = outbound.guard_gate().unwrap().in_flight();
+    assert_eq!(in_flight, Some(u64::from(exposed)));
+    assert!(outbound.routed_pending(0, 1) > 0, "B holds it");
+    (outbound, log, halves, observers, rx_b, word)
+}
+
+/// karyos#1664: a repair and a staged copy of the same datagram pay once
+/// between them: the copy that the repair overtakes takes no tokens, and
+/// neither does the repair of one that has paid and waits for its socket. The
+/// tokens stay if the copy then never leaves.
+#[test]
+fn a_repair_and_a_staged_copy_of_a_datagram_pay_once() {
+    for (exposed, returned) in [(false, false), (true, false), (true, true)] {
+        let case = format!("exposed {exposed}, returned {returned}");
+        let (mut outbound, _log, mut halves, [observer_a, observer_b], _rx, _word) =
+            read_again_rig(exposed);
+        let spent =
+            |outbound: &Outbound| 20 - outbound.guard_gate().unwrap().message_tokens().unwrap();
+        assert_eq!(spent(&outbound), 1 + u64::from(exposed), "{case}");
+        sent(&observer_a, 8);
+        assert_eq!(repair_second(&mut outbound, &mut halves, 7), 1, "{case}");
+        assert_eq!(spent(&outbound), 2, "{case}");
+        if returned {
+            outbound.leave_before_serve(1);
+        } else {
+            sent(&observer_b, 8);
+        }
+        for now in 8..12 {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+        }
+        assert_eq!(outbound.routed_pending(0, 1), 0, "{case}");
+        assert_eq!(spent(&outbound), 2, "{case}");
+    }
 }

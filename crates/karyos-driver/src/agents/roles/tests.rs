@@ -5992,7 +5992,7 @@ fn a_returning_route_holding_a_copy_bounds_the_heartbeat() {
 /// L1 (#842, QS-COORDINATOR): route 2 holds a copy, its half goes away
 /// in a reset that does not complete, and it leaves the live set: it can
 /// send nothing, so it bounds nothing, and route 1's heartbeat moves on to
-/// its own next position. Back, route 2 sends what it kept.
+/// its own next position. Back in a new epoch, route 2 holds nothing of it.
 #[test]
 fn a_left_route_with_its_half_away_bounds_nothing() {
     use karyos_io::sockets::ops::{Errno, SendResult};
@@ -6109,7 +6109,8 @@ fn a_route_whose_half_is_away_bounds_nothing() {
         beats.iter().all(|(_, offset, _)| *offset == 3 * 1056),
         "at route 1's own position: {beats:?}"
     );
-    // Back in the same epoch (this test's shortcut): it sends its copy.
+    // Back in the same epoch (this test's shortcut): its copy was given up,
+    // and it holds nothing more.
     halves.push(away);
     let mut now = 6 + 4 * interval;
     while sender.publications[0].first_held(0, 1).is_some() && now < 6 + 64 * interval {

@@ -299,8 +299,9 @@ pub(super) struct RouteSlot {
     /// The route its queues were opened on, in that epoch.
     route: Option<RouteId>,
     /// This route's endpoint needs a reset before the route sends again: a
-    /// failure of its half, an item of unknown exposure, or a fault its
-    /// queue refused to retry. Its new epoch clears it.
+    /// failure of its half, an item of unknown exposure, a fault its queue
+    /// refused to retry, or a repair queue that only a reset brings back. Its
+    /// new epoch clears it.
     needs_reset: bool,
     /// Its copies were forgotten while its half was away ([`settle_away`]):
     /// its queues may still hold them, so only a new epoch opens it again.
@@ -646,6 +647,17 @@ impl Routed {
         self.routes
             .get(index)
             .is_some_and(|route| route.opened == Some(epoch) && !route.needs_reset && !route.left)
+    }
+
+    /// Only a reset of route `index`'s endpoint brings its repair queue back
+    /// (karyos#1667). Until then the route takes no first send either, as with
+    /// a lost lane, though its lane queues are sound: another live route
+    /// carries them. When it is the only live one they wait for the reset, and
+    /// leave after it.
+    pub(super) fn repair_lost(&mut self, index: usize) {
+        if let Some(route) = self.routes.get_mut(index) {
+            route.needs_reset = true;
+        }
     }
 
     /// [`Outbound::opened_resources`] for each route: its route and its
@@ -1609,7 +1621,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             }
             for (lane, queue) in slot.queues.iter().enumerate() {
                 // A guarded lane reopens through its gate, which refunds what
-                // only this route held.
+                // only this route held and never exposed.
                 match self.guard.as_deref_mut() {
                     Some(guard) => guard.reopen_route(
                         &mut routed.sender,

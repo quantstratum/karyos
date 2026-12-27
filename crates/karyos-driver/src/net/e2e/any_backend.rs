@@ -5,7 +5,7 @@
 //! own, and the halves are not `Send`.
 
 use super::*;
-use crate::agents::tests::any_backend::{Call, Device, Local};
+use crate::agents::tests::any_backend::{Call, Device, Local, RepairFault};
 use crate::agents::{AgentCommand, AgentEvent, AgentKind, EndpointId};
 use crate::clock::SystemClock;
 use crate::diagnostics::ErrorCode;
@@ -91,6 +91,45 @@ fn a_driver_works_over_another_backend_in_every_mode() {
             assert_eq!(agents[0] == conductor, mode == ThreadingMode::Shared);
             assert_eq!(agents[0] != agents[1], mode == ThreadingMode::Dedicated);
         }
+    }
+}
+
+/// karyos#1667: the publisher's repair queue is lost while a receiver misses
+/// data. The publisher resets its endpoint by itself, once, and the stream goes
+/// on: nothing else fails or needs help. The counter shows it.
+#[test]
+fn a_stream_goes_on_after_its_repair_queue_is_lost() {
+    for fault in [
+        RepairFault::Unknown,
+        RepairFault::Later,
+        RepairFault::LaterHeld,
+    ] {
+        let backend = OsLocal::os();
+        let device = Arc::clone(&backend.device);
+        let mut a = over(backend, config(ThreadingMode::Shared)).unwrap();
+        let mut b = over(OsLocal::os(), config(ThreadingMode::Shared)).unwrap();
+        let (publication, image) = connected(&mut a, &mut b, true, 10);
+        let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+        let mut lane = a
+            .publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap();
+        exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..8);
+
+        // The repair of the first loss meets the fault, that of the second
+        // finds the queue lost.
+        device.lock().unwrap().repair_fault = Some(fault);
+        shared(&mut b).receiver.drop_data(&[1]);
+        exchange_on(&mut a, &mut b, &mut lane, &mut reader, 8..64);
+        shared(&mut b).receiver.drop_data(&[1]);
+        exchange_on(&mut a, &mut b, &mut lane, &mut reader, 64..256);
+
+        assert_eq!(device.lock().unwrap().faulted.len(), 1, "{fault:?}");
+        assert_eq!(a.net.as_ref().unwrap().reopened(), 1, "{fault:?}");
+        let lost: Vec<u64> = cells(&a, "network repair queues lost")
+            .iter()
+            .map(|(value, _)| *value)
+            .collect();
+        assert_eq!(lost, [1], "{fault:?}");
     }
 }
 
