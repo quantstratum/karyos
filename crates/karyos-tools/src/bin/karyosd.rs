@@ -3,7 +3,7 @@
 //! `karyosd`: one dedicated Karyos driver (`quantstratum-docs:
 //! karyos/design/observability-and-tools.md`, Binaries). See `--help`.
 //!
-//! `SIGTERM` and `SIGINT` only set a flag (`signal_hook::flag`), which the
+//! `SIGTERM` and `SIGINT` only set a flag (`karyos_tools::signals`), which the
 //! duty cycle loop polls. A configuration or startup error prints one line
 //! on standard error, before the log subscriber exists, and exits with
 //! status 2. A start that is not complete at `--startup-timeout` is one
@@ -12,12 +12,9 @@
 
 use std::io::Write;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use karyos_tools::args::{self, Command, LogLevel, Options};
 use karyos_tools::daemon::{self, EXIT_STARTUP};
-use signal_hook::consts::signal::{SIGINT, SIGTERM};
 
 fn main() -> ExitCode {
     // R-CORE-33: `--versions` before anything else, touching no driver.
@@ -43,12 +40,12 @@ fn main() -> ExitCode {
     };
     // Registered before the driver exists, so a signal during startup
     // starts the shutdown at once.
-    let stop = Arc::new(AtomicBool::new(false));
-    for signal in [SIGTERM, SIGINT] {
-        if let Err(error) = signal_hook::flag::register(signal, Arc::clone(&stop)) {
+    let stop = match karyos_tools::signals::stop_flag() {
+        Ok(stop) => stop,
+        Err(error) => {
             return fail(&format_args!("signal handler registration failed: {error}"));
         }
-    }
+    };
     match daemon::run_karyosd(&options, &stop, install_log) {
         Ok(shutdown) => ExitCode::from(shutdown.code()),
         Err(error) => fail(&error),
