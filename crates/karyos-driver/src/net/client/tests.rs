@@ -1025,9 +1025,7 @@ fn a_subscription_with_a_shared_endpoint_reads_false_while_the_other_endpoint_is
     let single_uri = format!("karyos:udp?endpoint=127.0.0.1:{p1}");
     // Paired-path URI: first path on loopback (shared with single_uri),
     // second path on the host's non-loopback address.
-    let paired_uri = format!(
-        "karyos:udp?paths={loopback}@{loopback}:{p1};{second}@{second}:{p2}"
-    );
+    let paired_uri = format!("karyos:udp?paths={loopback}@{loopback}:{p1};{second}@{second}:{p2}");
 
     // Add single-path first, then two-path.
     let mut single_client = driver.connect().unwrap();
@@ -1035,10 +1033,18 @@ fn a_subscription_with_a_shared_endpoint_reads_false_while_the_other_endpoint_is
     let mut outcomes = Vec::new();
 
     let single_seq = single_client
-        .add_network_subscription(&single_uri, 10, karyos_protocol::cnc::SubscriberRole::Optional)
+        .add_network_subscription(
+            &single_uri,
+            10,
+            karyos_protocol::cnc::SubscriberRole::Optional,
+        )
         .unwrap();
     let paired_seq = paired_client
-        .add_network_subscription(&paired_uri, 11, karyos_protocol::cnc::SubscriberRole::Optional)
+        .add_network_subscription(
+            &paired_uri,
+            11,
+            karyos_protocol::cnc::SubscriberRole::Optional,
+        )
         .unwrap();
 
     run(
@@ -1083,7 +1089,6 @@ fn a_subscription_with_a_shared_endpoint_reads_false_while_the_other_endpoint_is
         "two-path sub: false (second endpoint still alive)"
     );
 }
-
 
 /// W5b B5: a full receiver table refuses a client's network subscription
 /// at once, with `ResourcesUnavailable`.

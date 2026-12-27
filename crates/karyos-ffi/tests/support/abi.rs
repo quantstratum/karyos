@@ -416,10 +416,7 @@ unsafe extern "C" {
         detail: *mut Detail,
     ) -> i32;
     fn karyos_publication_network_admission(publication: u64, admission: *mut u32) -> i32;
-    fn karyos_subscription_network_endpoint_failed(
-        subscription: u64,
-        failed: *mut u8,
-    ) -> i32;
+    fn karyos_subscription_network_endpoint_failed(subscription: u64, failed: *mut u8) -> i32;
     fn karyos_client_add_subscription_as(
         client: u64,
         uri: *const c_char,
@@ -959,8 +956,7 @@ pub fn subscription_network_endpoint_failed(subscription: u64, null: bool) -> (i
         &raw mut failed
     };
     // SAFETY: null or a live, aligned, writable `u8`.
-    let status =
-        unsafe { karyos_subscription_network_endpoint_failed(subscription, out) };
+    let status = unsafe { karyos_subscription_network_endpoint_failed(subscription, out) };
     (status, failed)
 }
 
