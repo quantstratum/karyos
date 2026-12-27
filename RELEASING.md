@@ -254,10 +254,10 @@ From this release on every requirement between the published crates is exact,
 `=<version>`, as it was for the codec pair and `karyos-feed` (coordinator's
 decision of 2026-12-27): they are released as one set. `make
 cluster-sim-graph-check`, in `make pre-push`, refuses a loose one. The crates of
-0.1.0-alpha.9 have loose requirements and cannot be changed: from the upload of
-`karyos-io` on, a build of `karyos-driver` 0.1.0-alpha.9 without a lockfile takes
-the new `karyos-io` and does not compile. The release notes say what its users
-do.
+the releases before have loose requirements and cannot be changed: from the
+upload of `karyos-io` on, a build of `karyos-driver` 0.1.0-alpha.8 or
+0.1.0-alpha.9 without a lockfile takes the new `karyos-io` and does not compile.
+The release notes say what its users do.
 
 `cargo deny check` runs at the release head for `Cargo.lock`, for
 `eval/raft-candidates/Cargo.lock` and for `bpf/karyos-xdp/Cargo.lock`.

@@ -7,10 +7,10 @@ publication, of the same fourteen crates as 0.1.0-alpha.9.
 
 **Every release from 0.1.0-alpha.2 to 0.1.0-alpha.9 has a fault that this
 one corrects (karyos#1677).** On a network channel, one send error on the
-heartbeat of an idle publication stops its heartbeats, also when the network
-works again. A receiver then drops the image at its liveness timeout. A short
-network outage while a publication is idle is enough. See "The idle heartbeat
-fault".
+heartbeat of an idle publication with one lane on one path stops its
+heartbeats, also when the network works again. A receiver then drops the image
+at its liveness timeout. A short network outage while a publication is idle is
+enough. For more lanes or paths, see "The idle heartbeat fault".
 
 It changes no wire format, no file format and no C ABI. Its versions tuple
 (`--versions`) is that of 0.1.0-alpha.9:
@@ -53,14 +53,22 @@ What changes:
 
 **Affected:** 0.1.0-alpha.2 to 0.1.0-alpha.9, every publication on a
 `karyos:udp` channel. IPC streams have no such heartbeat and are not affected.
+In 0.1.0-alpha.2 a publication over redundant paths sends no such heartbeat at
+all (karyos#834 came later); there only the last frame of a removed publication
+has the fault.
 
 **What happens.** An idle publication sends a heartbeat each interval. When the
 send of one fails, for example with `ENETUNREACH`, `EHOSTUNREACH`, `ENETDOWN`
 or `EPERM`, its queue stays faulted and nothing clears it. No later heartbeat
-leaves until the publication sends new data on that lane. Without heartbeats a
-receiver drops its image at the liveness timeout. The last frame of a removed
-publication has the same fault: after one error the end of the stream never
-leaves, and the receiver keeps the image until its timeout.
+leaves that queue until the publication sends new data on that lane. The last
+frame of a removed publication has the same fault: after one error the end of
+the stream never leaves that queue.
+
+**When a receiver drops its image.** Each lane has its own queue on each path
+and toward each destination, and an error stops the heartbeats of that queue
+only. A receiver drops its image at the liveness timeout once no heartbeat of
+the publication reaches it: with one lane on one path, one error is enough. A
+network outage normally meets every queue that uses that network.
 
 **What to do.** Upgrade the driver that publishes. No setting avoids the fault
 in an earlier release; there, new data on the lane brings the heartbeats back.
@@ -76,7 +84,7 @@ tried again after a pause.
 **Version 1.0 is not released.** It can change under the same number, also in
 the next release. A network backend outside this repository pins the exact
 version: `karyos-io = "=0.1.0-alpha.10"`. It then builds with the
-`karyos-driver` of this release only, and Cargo refuses another one.
+`karyos-driver` of this release only, and Cargo refuses a later one.
 
 **Once a version is released**, a backend can require
 `karyos-io = "0.1.0-alpha.N"`, without `=`. The exact requirements of
@@ -154,17 +162,18 @@ They are released as one set, and nothing promises that they mix. So all of them
 move together: a project that asks for two releases of them at once, one crate at
 `=0.1.0-alpha.10` and another at a later one, can fail to resolve.
 
-**`karyos-driver` 0.1.0-alpha.9 without a lockfile stops building once this
-release is on crates.io.** Its own requirements are loose, and a published crate
-cannot be changed. Without a `Cargo.lock`, or after `cargo update`,
-`karyos-driver = "=0.1.0-alpha.9"` gets `karyos-io`, `karyos-client`,
-`karyos-protocol` and `karyos-sys` of 0.1.0-alpha.10, and the driver does not
-compile over that `karyos-io`. A build with its `Cargo.lock` is not affected. One
-of these is enough:
+**`karyos-driver` 0.1.0-alpha.8 and 0.1.0-alpha.9 without a lockfile stop
+building once this release is on crates.io.** Their own requirements are loose,
+and a published crate cannot be changed. Without a `Cargo.lock`, or after `cargo
+update`, `karyos-driver = "=0.1.0-alpha.8"` and `"=0.1.0-alpha.9"` get
+`karyos-io`, `karyos-client`, `karyos-protocol` and `karyos-sys` of
+0.1.0-alpha.10, and the driver does not compile over that `karyos-io`. A build
+with its `Cargo.lock` is not affected. One of these is enough:
 - move to `karyos-driver = "=0.1.0-alpha.10"`, which also has the correction of
   karyos#1677;
 - commit the `Cargo.lock`, and build with `--locked`;
-- require the whole set exactly:
+- require the whole set exactly, each crate at the version of the driver. For
+  0.1.0-alpha.9, and in the same way with `=0.1.0-alpha.8` for 0.1.0-alpha.8:
 
   ```toml
   karyos-driver = "=0.1.0-alpha.9"
@@ -323,8 +332,8 @@ blocks the tag (`RELEASING.md`, "Evidence rules"). The rows that have run name
 their head. After `02cd93a5` came documentation and a comment
 of the compatibility matrix (`f650d0be`), and then the exact requirements between
 the crates with their check (`27b20864`). The head of this branch differs from
-`27b20864` only in this file, `CHANGELOG.md` and `RELEASING.md`. Every gate runs
-on the final tree.
+`27b20864` only in this file, `CHANGELOG.md`, `README.md` and `RELEASING.md`.
+Every gate runs on the final tree.
 
 | Check | Command | Platform | Head | Result |
 | --- | --- | --- | --- | --- |
@@ -351,7 +360,7 @@ on the final tree.
 | Packaged requirements and notice | `tar -xzOf target/package/tmp-crate/<crate>-0.1.0-alpha.10.crate <crate>-0.1.0-alpha.10/Cargo.toml` for each of the fourteen, and the notice in `karyos-sbe` | the archives of the two dry runs | none | Not run yet |
 | Crate names | `https://crates.io/api/v1/crates/<crate>` and `/owners` for the fourteen, anonymous, read only | crates.io | none | Not run yet |
 | The crates build as a set, from their packages (additional) | `cargo package --locked --offline` over the fourteen crates in one command, then the same with `--features karyos/archive,karyos/cluster`. It packages and verifies as the joint dry run does, and asks the registry nothing; it does not replace those two rows | macOS 27.3 arm64, cargo 1.99.0, clean clone | `27b20864` | Exit 0 each: 14 crates packaged and verified, 25 s and 6 s, with the same 14 archives (sha256) from both runs. Every requirement of a packaged crate on another one is `=0.1.0-alpha.10`. At `f650d0be`, before the exact requirements, the same two runs passed, and `karyos` had its two features and optional dependencies and `karyos-sbe` the `THIRD-PARTY-NOTICES.md` of the tree |
-| What Cargo resolves once this release is in the index (additional) | a local registry with the crates.io archives of 0.1.0-alpha.9 (all but `karyos-cluster-sim`), those of `cargo package` of this tree and the third party packages of `Cargo.lock`, its index written from their manifests; then, in a new project without a lockfile for each crate, `cargo generate-lockfile` and `cargo check` | macOS 27.3 arm64, cargo 1.99.0 | `27b20864` | `karyos-driver = "=0.1.0-alpha.9"` takes `karyos-io`, `karyos-client`, `karyos-protocol` and `karyos-sys` 0.1.0-alpha.10 and does not compile (19 error lines). With the five requirements of "Published crates" it takes 0.1.0-alpha.9 alone and compiles. `karyos-protocol`, `karyos-trace`, `karyos-codec`, `karyos-client`, `karyos-io`, `karyos-sbe`, `karyos-archive`, `karyos-cluster` and `karyos` (without and with both features) of 0.1.0-alpha.9 compile; all but `karyos-codec` and `karyos-sbe` take crates of 0.1.0-alpha.10. `karyos-driver` and `karyos` of 0.1.0-alpha.10 compile, with 0.1.0-alpha.10 alone |
+| What Cargo resolves once this release is in the index (additional) | a local registry with the crates.io archives of 0.1.0-alpha.9 (all but `karyos-cluster-sim`), those of `cargo package` of this tree and the third party packages of `Cargo.lock`, its index written from their manifests; then, in a new project without a lockfile for each crate, `cargo generate-lockfile` and `cargo check` | macOS 27.3 arm64, cargo 1.99.0 | `27b20864` | `karyos-driver = "=0.1.0-alpha.9"` takes `karyos-io`, `karyos-client`, `karyos-protocol` and `karyos-sys` 0.1.0-alpha.10 and does not compile (18 errors). With the five requirements of "Published crates" it takes 0.1.0-alpha.9 alone and compiles. `karyos-protocol`, `karyos-trace`, `karyos-codec`, `karyos-client`, `karyos-io`, `karyos-sbe`, `karyos-archive`, `karyos-cluster` and `karyos` (without and with both features) of 0.1.0-alpha.9 compile; all but `karyos-codec` and `karyos-sbe` take crates of 0.1.0-alpha.10. `karyos-driver` and `karyos` of 0.1.0-alpha.10 compile, with 0.1.0-alpha.10 alone. In the review at `c5b89d83`, in a registry that also had the archives of 0.1.0-alpha.8: `karyos-driver = "=0.1.0-alpha.8"` alone takes the same four crates of 0.1.0-alpha.10 and fails with the same 18 errors; with the other four at `=0.1.0-alpha.9`, which is what Cargo takes before this release, it compiles, and with all five at `=0.1.0-alpha.8` too. `karyos-cluster-sim` (packaged from the tag), `karyos-feed` and `karyos-codec-derive` of 0.1.0-alpha.9 compile |
 | An outside backend and the driver of a later release (additional) | the same registry with this tree also packaged as 0.1.0-alpha.11; `scripts/frozen-backend` as a crate that requires `karyos-io` and `karyos-sys` `0.1.0-alpha.10`, in a project with `karyos-driver` at `=0.1.0-alpha.11`; `cargo test` with the driver test of `scripts/frozen-backend` | macOS 27.3 arm64, cargo 1.99.0 | `27b20864` | Cargo takes 0.1.0-alpha.11 for every Karyos crate; 1 passed, 0 failed. With the driver at `=0.1.0-alpha.10` it takes 0.1.0-alpha.10 alone, also while 0.1.0-alpha.11 is in the registry; 1 passed. A backend that requires `=0.1.0-alpha.10` does not resolve with the later driver, as "The backend contract" says. 0.1.0-alpha.11 is this tree under another number: no later release was tried |
 | Parts of the local gate (additional) | `make` with `fmt-check`, `changelog-check` (`CHANGELOG_RELEASE=1`), `lint-sync`, `sign-release-check`, `release-checks-selftest`, `linux-gate-check`, `sim-arch-check`, `deps-check`, `release-notices-check`, `shipped-graph-check`, `control-plane-graph-check`, `otlp-graph-check`, `tiering-graph-check`, `cluster-backup-graph-check`, `cluster-sim-graph-check`, `sbe-graph-check`, `abi-manifest-check`, `xdp-manifest-check`, `header-check` and `miri-parts-check`, each alone | macOS 27.3 arm64 | `f650d0be` | Exit 0 each. `abi manifest: 0.1.10, 23 structs, 191 constants, 85 declarations: matches; the same as released ABI 0.1.10`. `sign-release-check` signs with throwaway keys only. No lint, test, Loom or build of the gate ran |
 | The compatibility matrix file (additional) | `cargo test --offline --locked -p karyos-tools --lib compat` | macOS 27.3.1 arm64, rustc and cargo 1.99.0, clean clone | `f650d0be` | Exit 0: 17 passed, 0 failed, `the_matrix_is_valid_and_main_is_this_build` among them. It runs no other release. The same log |

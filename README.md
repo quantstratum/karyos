@@ -35,9 +35,9 @@ GitHub release of `v0.1.0-alpha.10`, each with a detached OpenPGP signature
 that `scripts/verify-release.sh` checks.
 
 Every release from 0.1.0-alpha.2 to 0.1.0-alpha.9 has a fault that this one
-corrects: after one send error an idle network publication sends no more
-heartbeats, and its receivers drop it (karyos#1677; release notes, "The idle
-heartbeat fault").
+corrects: after one send error an idle network publication with one lane on one
+path sends no more heartbeats, and its receivers drop it (karyos#1677; release
+notes, "The idle heartbeat fault", also for more lanes or paths).
 
 A driver and its clients of 0.1.0-alpha.8 or earlier do not attach to
 those of this release over IPC: upgrade them together. Those of
