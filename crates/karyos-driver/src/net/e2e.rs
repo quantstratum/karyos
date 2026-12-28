@@ -4251,22 +4251,13 @@ fn a_tail_lost_on_one_path_arrives_by_the_other() {
     );
 }
 
-/// Two drivers on a paired unicast paths channel (owner item 11,
-/// karyos#1043) over two real interfaces of this host, loopback and the
-/// interface toward a public route: path 1 from and to loopback, path 2
-/// from and to that interface's address, each to its own port. Both
-/// paths bound at the receiver: the publication and B's image. `None`
-/// on a host with no second interface, said on stderr.
+/// A paired unicast paths channel (owner item 11, karyos#1043) over two
+/// real interfaces of this host, loopback and the interface toward a
+/// public route: path 1 from and to loopback, path 2 from and to that
+/// interface's address, each to its own port. `None` on a host with no
+/// second interface, said on stderr.
 #[cfg(target_os = "linux")]
-fn paired_paths(
-    label: &str,
-    reliable: bool,
-) -> Option<(
-    EmbeddedDriver,
-    EmbeddedDriver,
-    crate::embedded::AggregateHandle,
-    crate::embedded::AggregateHandle,
-)> {
+fn paired_paths_here(label: &str, reliable: bool) -> Option<UdpConfig> {
     let lan = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         .and_then(|probe| {
             probe.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
@@ -4293,6 +4284,22 @@ fn paired_paths(
     else {
         panic!("{uri} does not parse");
     };
+    Some(channel)
+}
+
+/// Two drivers on the channel of [`paired_paths_here`], both paths bound
+/// at the receiver: the publication and B's image.
+#[cfg(target_os = "linux")]
+fn paired_paths(
+    label: &str,
+    reliable: bool,
+) -> Option<(
+    EmbeddedDriver,
+    EmbeddedDriver,
+    crate::embedded::AggregateHandle,
+    crate::embedded::AggregateHandle,
+)> {
+    let channel = paired_paths_here(label, reliable)?;
     let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
     let _ = b.add_network_subscription(10, &channel).unwrap();
     let publication = a

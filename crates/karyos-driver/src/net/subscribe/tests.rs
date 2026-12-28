@@ -1194,50 +1194,45 @@ fn paired_paths_must_leave_through_distinct_interfaces() {
     // A host with 10.0.x.x on eth0 and 10.1.x.x on eth1: an address
     // belongs to the interface of its second octet, and the route to a
     // target leaves by the interface of the target's.
-    let host = |address: Ipv4Addr, to: Ipv4Addr| {
-        let by = if address.is_unspecified() {
-            to
-        } else {
-            address
-        };
-        Some(format!("eth{}", by.octets()[1]))
+    let host = |address: IpAddr| match address {
+        IpAddr::V4(v4) => Some(u32::from(v4.octets()[1]) + 2),
+        IpAddr::V6(_) => Some(1),
     };
     let paired = paired_channel("10.0.0.5@10.0.0.9:40123;10.1.0.5@10.1.0.9:40123");
     assert_eq!(
-        paired_paths_on_distinct_interfaces_with(&paired, host),
+        paired_paths_on_distinct_interfaces_with(&paired, host, host),
         Ok(())
     );
     // The unspecified source takes the route's own interface.
     let any = paired_channel("0.0.0.0@10.0.0.9:40123;10.1.0.5@10.1.0.9:40123");
-    assert_eq!(paired_paths_on_distinct_interfaces_with(&any, host), Ok(()));
+    assert_eq!(
+        paired_paths_on_distinct_interfaces_with(&any, host, host),
+        Ok(())
+    );
     // Path 2's source is on eth1, but the route to its endpoint leaves by
     // eth0: its datagrams would not take its interface.
     let crossed = paired_channel("10.0.0.5@10.0.0.9:40123;10.1.0.5@10.0.0.10:40123");
     assert_eq!(
-        paired_paths_on_distinct_interfaces_with(&crossed, host),
+        paired_paths_on_distinct_interfaces_with(&crossed, host, host),
         Err(crate::error::DriverError::UnsupportedChannel)
     );
     // Both routes leave by one NIC, even though the sources differ.
-    let one_nic = |address: Ipv4Addr, _: Ipv4Addr| {
-        Some(if address.is_unspecified() {
-            "eth0".to_owned()
-        } else {
-            format!("eth{}", address.octets()[1])
-        })
-    };
+    let one_nic = |_| Some(2);
     assert_eq!(
-        paired_paths_on_distinct_interfaces_with(&paired, one_nic),
+        paired_paths_on_distinct_interfaces_with(&paired, host, one_nic),
         Err(crate::error::DriverError::UnsupportedChannel)
     );
-    // Nothing resolves.
-    assert_eq!(
-        paired_paths_on_distinct_interfaces_with(&paired, |_, _| None),
-        Err(crate::error::DriverError::UnsupportedChannel)
-    );
+    // Either lookup without an answer.
+    for (source, route) in [(None, Some(2)), (Some(2), None)] {
+        assert_eq!(
+            paired_paths_on_distinct_interfaces_with(&paired, |_| source, |_| route),
+            Err(crate::error::DriverError::UnsupportedChannel)
+        );
+    }
     // IPv6 has no route lookup here: refused as unverifiable.
     let ipv6 = paired_channel("::1@[::1]:40123");
     assert_eq!(
-        paired_paths_on_distinct_interfaces_with(&ipv6, host),
+        paired_paths_on_distinct_interfaces_with(&ipv6, host, host),
         Err(crate::error::DriverError::UnsupportedChannel)
     );
 }
@@ -2895,32 +2890,34 @@ fn paths_resolving_to_one_interface_are_refused() {
     let any = Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let lan = Ipv4Addr::new(10, 1, 0, 5);
     // The group routes through the LAN interface, as Codex's example.
-    let resolve = |address: Ipv4Addr, _group: Ipv4Addr| {
-        Some(if address.is_loopback() { "lo" } else { "eth1" }.to_owned())
-    };
+    let owner = |address: IpAddr| Some(if address.is_loopback() { 1 } else { 3 });
+    let route = |to: IpAddr| (to == group.ip()).then_some(3);
     let channel = |paths| path_channel(group, paths);
     assert_eq!(
         paths_on_distinct_interfaces_with(
             &channel(vec![any.clone(), Interface::Address(IpAddr::V4(lan))]),
-            resolve
+            owner,
+            route
         ),
         Err(crate::error::DriverError::UnsupportedChannel)
     );
     assert_eq!(
         paths_on_distinct_interfaces_with(
             &channel(vec![any.clone(), Interface::Address(LOOPBACK)]),
-            resolve
+            owner,
+            route
         ),
         Ok(())
     );
     assert_eq!(
-        paths_on_distinct_interfaces_with(&channel(vec![any.clone(), any.clone()]), resolve),
+        paths_on_distinct_interfaces_with(&channel(vec![any.clone(), any.clone()]), owner, route),
         Ok(())
     );
     assert_eq!(
         paths_on_distinct_interfaces_with(
             &channel(vec![any, Interface::Address(LOOPBACK)]),
-            |_, _| None::<u32>
+            owner,
+            |_| None
         ),
         Err(crate::error::DriverError::UnsupportedChannel)
     );
@@ -2947,12 +2944,8 @@ fn a_subscription_with_two_paths_on_one_interface_is_refused() {
         return;
     };
     let group = SocketAddr::from(([239, 7, 9, 7], free_port()));
-    let via_group = karyos_io::sockets::path_interface::path_interface(
-        Ipv4Addr::UNSPECIFIED,
-        Ipv4Addr::new(239, 7, 9, 7),
-    );
-    let of_lan =
-        karyos_io::sockets::path_interface::path_interface(lan, Ipv4Addr::new(239, 7, 9, 7));
+    let via_group = karyos_io::sockets::path_interface::route_interface(group.ip());
+    let of_lan = karyos_io::sockets::path_interface::interface_index(lan.into());
     if via_group.is_none() || via_group != of_lan {
         // The group routes elsewhere on this host: no single interface here.
         crate::test_ports::skipped(

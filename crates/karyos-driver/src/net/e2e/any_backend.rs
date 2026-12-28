@@ -513,10 +513,11 @@ fn a_refused_path_names_the_address_that_the_system_does_not_know() {
 }
 
 /// A backend that isolates paths has to say on which interface each path to a group
-/// is. Over one that does not, a channel that the system's sockets serve is refused.
+/// is. Over one that does not, a publication that the system's sockets serve is
+/// refused, and a subscription has its first path alone.
 #[cfg(target_os = "linux")]
 #[test]
-fn paths_over_a_backend_that_hides_its_interfaces_are_refused() {
+fn paths_over_a_backend_that_hides_its_interfaces_are_not_told_apart() {
     let mut paths = unknown_paths();
     paths.paths = vec![
         Interface::Address(LOOPBACK),
@@ -543,9 +544,39 @@ fn paths_over_a_backend_that_hides_its_interfaces_are_refused() {
     let refused = DriverError::UnsupportedChannel;
     let added = driver.add_network_publication(aggregate(11, 3, 1), &paths);
     assert_eq!(added.unwrap_err(), refused);
-    let added = driver.add_network_subscription(10, &paths);
-    assert_eq!(added.unwrap_err(), refused);
-    assert_eq!(driver.network_path_counters(), (2, 0));
+    let _ = driver.add_network_subscription(10, &paths).unwrap();
+    assert_eq!(driver.network_path_counters(), (1, 1));
+    paths.paths.reverse();
+    let _ = driver.add_network_subscription(11, &paths).unwrap();
+    assert_eq!(driver.network_path_counters(), (1, 2));
+}
+
+/// Paired unicast paths have their check of the routes. The interface that a backend
+/// reports for their endpoints is not compared, but that of paths to a group is.
+#[cfg(target_os = "linux")]
+#[test]
+fn paired_paths_are_not_compared_by_the_reported_interface() {
+    let label = "paired_paths_are_not_compared_by_the_reported_interface";
+    let Some(paired) = paired_paths_here(label, true) else {
+        return;
+    };
+    let mut backend = OsLocal::os();
+    backend.isolates = true;
+    backend.interface = Some(7);
+    let mut driver = over(backend, config(ThreadingMode::Shared)).unwrap();
+    let _ = driver.add_network_subscription(10, &paired).unwrap();
+    let _ = driver
+        .add_network_publication(aggregate(10, 4, 1), &paired)
+        .unwrap();
+    assert_eq!(driver.network_path_counters(), (0, 0));
+
+    let mut group = unknown_paths();
+    group.paths = paired.paths;
+    let _ = driver.add_network_subscription(11, &group).unwrap();
+    assert_eq!(driver.network_path_counters(), (0, 1));
+    let added = driver.add_network_publication(aggregate(11, 3, 1), &group);
+    assert_eq!(added.unwrap_err(), DriverError::UnsupportedChannel);
+    assert_eq!(driver.network_path_counters(), (1, 1));
 }
 
 /// An add at the address of an endpoint that fails for good is refused as

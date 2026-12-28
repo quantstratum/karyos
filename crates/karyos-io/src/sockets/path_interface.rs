@@ -1,36 +1,59 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The interface a multicast path joins on (karyos#624): the kernel joins
-//! a group on the interface that owns the path's address, or, for the
-//! unspecified address, on the interface of the route to the group. Two
-//! paths that resolve to one interface would be one physical path counted
-//! twice, since both sockets then hold a membership on that interface and
-//! receive every datagram even with `IP_MULTICAST_ALL` off; the driver
-//! refuses such a channel.
+//! The two questions about interfaces that the driver asks before it opens a
+//! channel (karyos#624, ADR-0150): which one has an address
+//! ([`interface_index`]), and over which one a datagram leaves
+//! ([`route_interface`]). Two paths of a channel on one interface would be one
+//! physical path counted twice: both sockets of a group then hold a membership on
+//! that interface and receive every datagram even with `IP_MULTICAST_ALL` off. The
+//! driver refuses such a channel.
 //!
-//! On Linux [`group_interface`] asks the kernel's list of addresses for the
-//! owner, as the sockets do for their sends and joins (ADR-0150).
-//! [`path_interface`] is for unicast paths, whose datagrams follow the routes,
-//! and for the unspecified address: it reads `/proc/net/route` by longest
-//! prefix match, and loopback addresses, routed in the local table only,
-//! resolve to `lo`. Elsewhere nothing resolves.
+//! On Linux the first answer comes from the kernel's list of addresses, as the
+//! sockets have it for their sends and joins, and the second one from
+//! `/proc/net/route`, by longest prefix match. Elsewhere nothing resolves.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
-/// The name of the interface a path of `address` joins `group` on: the
-/// interface owning `address`, or, when `address` is unspecified, the one
-/// of the route to `group`. `None` when it cannot be resolved here.
+/// The index of the interface that has `address`: the one that an endpoint on
+/// `address` takes now for its groups, by the same lookup (ADR-0150). If several
+/// have it, any one of them. A loopback address that no interface has is on `lo`,
+/// where the kernel joins it; a sender to groups refuses it. `None` when no
+/// interface has `address`, for the unspecified address, when the list of addresses
+/// cannot be read, and off Linux.
 #[must_use]
-pub fn path_interface(address: Ipv4Addr, group: Ipv4Addr) -> Option<String> {
-    let target = if address.is_unspecified() {
-        group
-    } else {
-        address
-    };
+pub fn interface_index(address: IpAddr) -> Option<u32> {
+    if address.is_unspecified() {
+        return None;
+    }
     #[cfg(target_os = "linux")]
     {
+        match address {
+            IpAddr::V4(v4) => match inet_owner(v4) {
+                Ok(None) if v4.is_loopback() => index_of("lo"),
+                owner => owner.ok().flatten(),
+            },
+            IpAddr::V6(v6) => inet6_owner(v6, 0).ok().flatten(),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The index of the interface over which a datagram to `target` leaves, by the
+/// main routing table. A loopback address, which only the local table has, is on
+/// `lo`. `None` without a route, for an IPv6 address, which is not looked up, and
+/// off Linux.
+#[must_use]
+pub fn route_interface(target: IpAddr) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let IpAddr::V4(target) = target else {
+            return None;
+        };
         let table = std::fs::read_to_string("/proc/net/route").ok();
-        resolve(table.as_deref().unwrap_or(""), target)
+        index_of(&resolve(table.as_deref().unwrap_or(""), target)?)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -79,58 +102,6 @@ fn resolve(table: &str, target: Ipv4Addr) -> Option<String> {
     best.map(|(_, name)| name.to_owned())
 }
 
-/// The index of the interface that owns `address` (an etf leaf's
-/// interface, ADR-0109 point 2), resolved without `libc` or netlink: an
-/// IPv4 address by [`path_interface`] and the interface's name, an IPv6
-/// one from `/proc/net/if_inet6`, which lists each address with its
-/// interface index. `None` when it cannot be resolved here (off Linux,
-/// an unassigned address, or the unspecified address).
-#[must_use]
-pub fn interface_index(address: std::net::IpAddr) -> Option<u32> {
-    if address.is_unspecified() {
-        return None;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        match address {
-            std::net::IpAddr::V4(v4) => index_of(&path_interface(v4, v4)?),
-            std::net::IpAddr::V6(v6) => {
-                let table = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
-                inet6_index(&table, v6)
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
-/// The index of the interface that a path of `address` uses for `group`, for
-/// joins and for sends: the one that the sockets take now, by the same lookup
-/// (ADR-0150). For the unspecified address it is that of the route to `group`.
-/// A loopback address that no interface has is on `lo`, where the kernel joins
-/// it; a sender refuses it. `None` when no interface has `address`, when the
-/// list of addresses cannot be read, and off Linux.
-#[must_use]
-pub fn group_interface(address: Ipv4Addr, group: Ipv4Addr) -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        if address.is_unspecified() {
-            return index_of(&path_interface(address, group)?);
-        }
-        match inet_owner(address) {
-            Ok(None) if address.is_loopback() => index_of("lo"),
-            owner => owner.ok().flatten(),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (address, group);
-        None
-    }
-}
-
 /// The index of the interface `name`.
 #[cfg(target_os = "linux")]
 fn index_of(name: &str) -> Option<u32> {
@@ -147,22 +118,6 @@ fn probe_socket() -> rustix::io::Result<rustix::fd::OwnedFd> {
         rustix::net::SocketFlags::CLOEXEC,
         None,
     )
-}
-
-/// The interface index of `address` in a `/proc/net/if_inet6` `table`:
-/// lines of the address in 32 hex digits, then the index in hex.
-#[cfg_attr(
-    not(any(target_os = "linux", test)),
-    expect(dead_code, reason = "Linux only")
-)]
-fn inet6_index(table: &str, address: std::net::Ipv6Addr) -> Option<u32> {
-    let wanted = u128::from(address);
-    table.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let listed = u128::from_str_radix(fields.next()?, 16).ok()?;
-        let index = u32::from_str_radix(fields.next()?, 16).ok()?;
-        (listed == wanted).then_some(index)
-    })
 }
 
 /// The index of an interface that has the IPv4 `address`, for sends to groups
@@ -238,7 +193,7 @@ fn owner_in(table: &[u8], address: std::net::Ipv6Addr, scope: u32) -> Option<u32
 mod tests {
     use std::net::Ipv4Addr;
 
-    use super::{inet6_index, owner_in, resolve};
+    use super::{owner_in, resolve};
 
     /// The scope ID chooses among the interfaces with the address, and an address
     /// that is not in use on its interface does not count. The name of an interface
@@ -260,47 +215,22 @@ mod tests {
         assert_eq!(owner_in(table, at(3), 0), None);
     }
 
-    /// `/proc/net/if_inet6` lists an address with its interface index in
-    /// hex; another address, or a malformed line, resolves nothing.
-    #[test]
-    fn an_ipv6_address_resolves_to_its_listed_index() {
-        let table = "00000000000000000000000000000001 01 80 10 80       lo\n\
-                     fe80000000000000021122fffe334455 0a 40 20 80     eth0\n\
-                     garbage\n";
-        assert_eq!(inet6_index(table, std::net::Ipv6Addr::LOCALHOST), Some(1));
-        assert_eq!(
-            inet6_index(
-                table,
-                std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0x0211, 0x22ff, 0xfe33, 0x4455)
-            ),
-            Some(10)
-        );
-        assert_eq!(
-            inet6_index(table, std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
-            None
-        );
-    }
-
-    /// The loopback address resolves to `lo`'s index on Linux.
+    /// An address is on the interface that has it, and any loopback address on `lo`.
+    /// One that no interface has (RFC 5737) is on none, also if a default route
+    /// covers it, and neither is the unspecified one.
     #[cfg(target_os = "linux")]
     #[test]
-    fn loopback_resolves_to_an_index() {
-        assert!(super::interface_index(Ipv4Addr::LOCALHOST.into()).is_some());
-        assert_eq!(super::interface_index(Ipv4Addr::UNSPECIFIED.into()), None);
-    }
-
-    /// A path to a group is on the interface that has its address, and on `lo` with
-    /// any loopback address. One that no interface has (RFC 5737) is on none, also
-    /// if a default route covers it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_path_to_a_group_is_on_the_owner_of_its_address() {
-        let group = Ipv4Addr::new(239, 1, 2, 3);
-        let of = |address: [u8; 4]| super::group_interface(address.into(), group);
-        assert_eq!(of([127, 0, 0, 1]), super::index_of("lo"));
-        assert!(of([127, 0, 0, 1]).is_some());
-        assert_eq!(of([127, 0, 0, 2]), of([127, 0, 0, 1]));
+    fn an_address_is_on_the_interface_that_has_it() {
+        let of = |address: [u8; 4]| super::interface_index(address.into());
+        let lo = super::index_of("lo");
+        assert!(lo.is_some());
+        assert_eq!(of([127, 0, 0, 1]), lo);
+        assert_eq!(of([127, 0, 0, 2]), lo);
         assert_eq!(of([192, 0, 2, 99]), None);
+        assert_eq!(of([0, 0, 0, 0]), None);
+        assert_eq!(super::route_interface([127, 0, 0, 2].into()), lo);
+        let ipv6 = std::net::Ipv6Addr::LOCALHOST.into();
+        assert_eq!(super::route_interface(ipv6), None);
     }
 
     /// A `/proc/net/route` table as Linux prints it on a little-endian

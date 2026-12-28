@@ -239,12 +239,12 @@ pub struct CapabilitySnapshot {
     /// only sent to, or that has `local`; never 0. `None` where the backend does
     /// not know it or leaves the choice to the system.
     ///
-    /// The driver tells redundant paths apart by it, at the open and at each
-    /// reopen, and fails a path that is on the interface of another one. A
-    /// backend that says `true` to
+    /// The driver tells redundant paths to a group apart by it when it adds the
+    /// channel, and not again after a reset. A backend that says `true` to
     /// [`isolates_paths`](super::Backend::isolates_paths) has to name it for
-    /// groups on a specified address: without it nothing can be compared, so the
-    /// driver refuses redundant paths to a group there.
+    /// groups on a specified address. Two paths on one interface, or one without
+    /// it, cannot be told apart: a publication is refused, and a later path of a
+    /// subscription is skipped and counted.
     pub interface: Option<u32>,
     /// Sockets do not choose NIC queues: `KernelSelected`. A backend with
     /// queues of its own: `BackendAssigned`.

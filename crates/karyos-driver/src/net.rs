@@ -1702,16 +1702,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.endpoints.allow_move(endpoint);
     }
 
-    /// Whether the `paths` of one channel are on interfaces of their own, which
-    /// they then keep ([`crate::agents::endpoints::Endpoints::keep_apart`]).
-    pub(crate) fn keep_paths_apart(&mut self, paths: &[EndpointId]) -> bool {
-        self.endpoints.keep_apart(paths)
-    }
-
-    /// Whether the path of a channel on `endpoint` cannot be told from another one
-    /// ([`crate::agents::endpoints::Endpoints::hides_interface`]).
-    pub(crate) fn hides_interface(&self, endpoint: EndpointId) -> bool {
-        self.endpoints.hides_interface(endpoint)
+    /// Whether the opened `paths` of one channel to a group are on interfaces of
+    /// their own ([`crate::agents::endpoints::Endpoints::paths_apart`]).
+    pub(crate) fn paths_apart(&self, paths: &[(EndpointId, bool)]) -> bool {
+        self.endpoints.paths_apart(paths)
     }
 
     /// Keeps `endpoint` at its address for good
@@ -1960,11 +1954,6 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let endpoint = self.hold_for(bind, multicast.into(), EndpointPurpose::Data, !ephemeral)?;
         // Publishers send to its address: a reset never moves it.
         self.endpoints.pin(endpoint);
-        if !later.is_empty() && names_address(multicast) && self.hides_interface(endpoint) {
-            release(&mut self.send_endpoints, endpoint);
-            self.count_paths_refused();
-            return Err(DriverError::UnsupportedChannel);
-        }
         let handle = NetworkSubscription {
             endpoint,
             stream_id,
@@ -2190,7 +2179,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         // publication (RP-1). A path that cannot open or be posted leaves
         // the subscription with the paths it has, counted.
         let mut held = [None; LATER_PATHS];
-        let mut held_so_far = Vec::with_capacity(later.len());
+        // The paths to a group that are held, to compare each further one with.
+        let mut apart = Vec::with_capacity(later.len().saturating_add(1));
+        apart.push((endpoint, names_address(multicast)));
         let mut later_routes = [None; LATER_PATHS];
         let mut later_controls = [None; LATER_PATHS];
         let mut control_admitted: ControlAdmitted = [None; LATER_PATHS + 1];
@@ -2209,7 +2200,6 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 self.count_path_failure();
                 continue;
             };
-            self.endpoints.pin(path);
             // A later path on an endpoint another subscription of the
             // stream already uses would merge their receiver entries, and
             // removing one would remove the other's: skipped, counted
@@ -2226,17 +2216,16 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
             // On the interface of a path that is held already, as when the
             // endpoint is shared and its address has moved since: one
-            // physical path would count twice.
-            let paths: Vec<EndpointId> = std::iter::once(endpoint)
-                .chain(held_so_far.iter().copied())
-                .chain([path])
-                .collect();
-            let hidden = names_address(*config) && self.hides_interface(path);
-            if hidden || !self.endpoints.keep_apart(&paths) {
+            // physical path would count twice. Paired paths have their check
+            // of the routes.
+            apart.push((path, names_address(*config)));
+            if config.is_some() && !self.paths_apart(&apart) {
+                apart.pop();
                 release(&mut self.send_endpoints, path);
                 self.count_path_failure();
                 continue;
             }
+            self.endpoints.pin(path);
             // Its own NAK control group, if the table names one for its
             // interface (karyos#1064), as the first path's.
             // A paired unicast path joins no group, so it has none
@@ -2267,6 +2256,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     path_skew,
                 });
             if posted.is_err() {
+                apart.pop();
                 release(&mut self.send_endpoints, path);
                 if let Some((control, _)) = path_control {
                     release(&mut self.send_endpoints, control);
@@ -2275,7 +2265,6 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 continue;
             }
             *slot = Some(path);
-            held_so_far.push(path);
             if let Some(at) = path_slot {
                 control_group::hold_slot(&mut self.control_group_uses, &mut control_held, at);
             }

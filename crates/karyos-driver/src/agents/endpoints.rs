@@ -156,20 +156,6 @@ pub enum EndpointError {
         /// The address it reopened at.
         found: std::net::SocketAddr,
     },
-    /// A reset reopened the endpoint on the interface that another path of one of
-    /// its channels uses: the address moved there, or another interface has it too.
-    /// One physical path would count twice, so the endpoint fails.
-    #[error("the endpoint reopened on interface {interface}, which another path has ({other:?})")]
-    PathsShareInterface {
-        /// The index of the interface.
-        interface: u32,
-        /// The endpoint of the other path.
-        other: EndpointId,
-    },
-    /// A reset reopened the endpoint of one of several paths, and the backend no
-    /// longer says on which interface, so it cannot be told from the others.
-    #[error("the endpoint reopened on an interface that the backend does not name")]
-    PathInterfaceUnknown,
 }
 
 /// What [`Endpoints::poll`] reports.
@@ -410,9 +396,6 @@ struct Entry<B: Backend> {
     /// A subscription holds it ([`Endpoints::pin`]): its address is what
     /// publishers send to, so it never moves.
     pinned: bool,
-    /// The endpoints of the other paths of its channels
-    /// ([`Endpoints::keep_apart`]).
-    apart: Vec<EndpointId>,
     /// The bound local address of the current epoch.
     local: std::net::SocketAddr,
     /// The effective capabilities of the current epoch.
@@ -659,82 +642,33 @@ impl<B: Backend> Endpoints<B> {
         }
     }
 
-    /// Whether the `paths` of one channel are on interfaces of their own, as their
-    /// backend reports them ([`CapabilitySnapshot::interface`]); if so, a reset
-    /// that would bring two of them together fails
-    /// ([`EndpointError::PathsShareInterface`]). It asks the endpoints and not the
-    /// system, since one that is shared can be on an interface which its address
-    /// has left. One without a reported interface is not compared
-    /// ([`Endpoints::hides_interface`]). The same endpoint given twice is one path.
+    /// Whether the `paths` of one channel to a group, each with whether the channel
+    /// gives its address, are on interfaces of their own, as their backend reports
+    /// them ([`CapabilitySnapshot::interface`]). It asks the endpoints and not the
+    /// system, since one that is shared can be on an interface which its address has
+    /// left. A path on a given address whose interface a backend that isolates paths
+    /// does not report cannot be told apart. One on the unspecified address is then
+    /// not compared. The same endpoint given twice is one path.
     #[must_use]
-    pub fn keep_apart(&mut self, paths: &[EndpointId]) -> bool {
-        let shared = paths.iter().any(|path| {
-            self.entries
-                .iter()
-                .find(|entry| entry.id == *path)
-                .and_then(|entry| entry.capabilities.interface)
-                .is_some_and(|interface| self.holder_of(interface, *path, paths).is_some())
-        });
-        if shared {
-            return false;
-        }
-        let live: Vec<EndpointId> = self.entries.iter().map(|entry| entry.id).collect();
-        for entry in &mut self.entries {
-            if !paths.contains(&entry.id) {
-                continue;
-            }
-            // Identities are never used again, so one that left can go.
-            entry.apart.retain(|other| live.contains(other));
-            for other in paths {
-                if *other != entry.id && !entry.apart.contains(other) {
-                    entry.apart.push(*other);
+    pub(crate) fn paths_apart(&self, paths: &[(EndpointId, bool)]) -> bool {
+        let mut seen: Vec<(EndpointId, u32)> = Vec::with_capacity(paths.len());
+        for &(path, addressed) in paths {
+            let entry = self.entries.iter().find(|entry| entry.id == path);
+            match entry.and_then(|entry| entry.capabilities.interface) {
+                Some(interface) => {
+                    if seen
+                        .iter()
+                        .any(|&(other, held)| other != path && held == interface)
+                    {
+                        return false;
+                    }
+                    seen.push((path, interface));
                 }
+                None if addressed && self.isolates_paths => return false,
+                None => {}
             }
         }
         true
-    }
-
-    /// Whether the backend isolates paths and does not say on which interface
-    /// `endpoint` is, although it has to for groups on a specified address
-    /// ([`CapabilitySnapshot::interface`]). Over a backend that does not isolate
-    /// them there are no redundant paths to compare.
-    #[must_use]
-    pub fn hides_interface(&self, endpoint: EndpointId) -> bool {
-        self.isolates_paths
-            && self
-                .entries
-                .iter()
-                .any(|entry| entry.id == endpoint && entry.capabilities.interface.is_none())
-    }
-
-    /// Why the entry at `index`, reopened on `interface`, is no path of its own any
-    /// more, if so.
-    fn together(&self, index: usize, interface: Option<u32>) -> Option<EndpointError> {
-        let entry = self.entries.get(index)?;
-        let Some(interface) = interface else {
-            let named = entry.capabilities.interface.is_some();
-            let beside = self.entries.iter().any(|at| entry.apart.contains(&at.id));
-            return (named && beside).then_some(EndpointError::PathInterfaceUnknown);
-        };
-        self.holder_of(interface, entry.id, &entry.apart)
-            .map(|other| EndpointError::PathsShareInterface { interface, other })
-    }
-
-    /// The endpoint of `others`, not `own`, that is on `interface`.
-    fn holder_of(
-        &self,
-        interface: u32,
-        own: EndpointId,
-        others: &[EndpointId],
-    ) -> Option<EndpointId> {
-        self.entries
-            .iter()
-            .find(|entry| {
-                entry.id != own
-                    && others.contains(&entry.id)
-                    && entry.capabilities.interface == Some(interface)
-            })
-            .map(|entry| entry.id)
     }
 
     /// Tests: every later reset finds its endpoint's address taken by
@@ -962,7 +896,6 @@ impl<B: Backend> Endpoints<B> {
                     request,
                     movable: false,
                     pinned: false,
-                    apart: Vec::new(),
                     local,
                     capabilities,
                     backoff: RESET_BACKOFF_MIN,
@@ -989,7 +922,6 @@ impl<B: Backend> Endpoints<B> {
             request,
             movable: false,
             pinned: false,
-            apart: Vec::new(),
             local,
             capabilities,
             state,
@@ -1915,16 +1847,6 @@ impl<B: Backend> Endpoints<B> {
                 return;
             }
             reopened => reopened,
-        };
-        // The seats are dropped with the endpoint, never opened.
-        if let Ok(seats) = &reopened
-            && let Some(error) = self.together(index, seats.capabilities.interface)
-        {
-            self.fail(index, id, error, on_event);
-            return;
-        }
-        let Some(entry) = self.entries.get_mut(index) else {
-            return;
         };
         match reopened {
             Ok(seats) if seats.capabilities.local == bound || moved => {

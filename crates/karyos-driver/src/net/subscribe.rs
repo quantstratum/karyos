@@ -46,6 +46,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use karyos_io::backend::driver::Backend;
 use karyos_io::sockets::endpoint::{DEFAULT_MULTICAST_TTL, InterfaceSel, MulticastConfig};
+use karyos_io::sockets::path_interface;
 use karyos_protocol::channel::{ControlMode, Destination, Interface, UdpConfig};
 
 use super::{LATER_PATHS, LaterRoute, NetworkSubscription};
@@ -66,20 +67,27 @@ use karyos_sys::log_buffer::Role;
 /// routes through, would hold two memberships on that interface, so each
 /// socket receives every datagram even with `IP_MULTICAST_ALL` off and one
 /// physical path looks like two. Such a channel is refused, as is one whose
-/// path cannot be resolved where the isolation is real (Linux). The interface
-/// is that of the sockets, which have the same lookup: if several have the
-/// address, the one that they take now. What they took is compared once they are
-/// open ([`crate::agents::endpoints::Endpoints::keep_apart`]). The same address
+/// path cannot be resolved where the isolation is real (Linux). A path is on the
+/// interface that has its address, and with the unspecified address on that of the
+/// route to the group. If several have the address, it is the one that the sockets
+/// take now, by the same lookup; what they took is compared once they are open
+/// ([`crate::agents::endpoints::Endpoints::paths_apart`]). The same address
 /// given twice shares one endpoint and is skipped as before.
 /// Runs on the control path, so it may allocate.
 pub(super) fn paths_on_distinct_interfaces(channel: &UdpConfig) -> Result<(), DriverError> {
-    paths_on_distinct_interfaces_with(channel, karyos_io::sockets::path_interface::group_interface)
+    paths_on_distinct_interfaces_with(
+        channel,
+        path_interface::interface_index,
+        path_interface::route_interface,
+    )
 }
 
-/// [`paths_on_distinct_interfaces`] with the resolver given (tests).
-pub(super) fn paths_on_distinct_interfaces_with<I: PartialEq>(
+/// [`paths_on_distinct_interfaces`] with the two lookups given (tests): the
+/// interface that has an address, and the one over which a datagram leaves.
+pub(super) fn paths_on_distinct_interfaces_with(
     channel: &UdpConfig,
-    resolve: impl Fn(Ipv4Addr, Ipv4Addr) -> Option<I>,
+    interface_index: impl Fn(IpAddr) -> Option<u32>,
+    route_interface: impl Fn(IpAddr) -> Option<u32>,
 ) -> Result<(), DriverError> {
     if channel.paths.len() < 2 || !cfg!(target_os = "linux") {
         return Ok(());
@@ -88,18 +96,24 @@ pub(super) fn paths_on_distinct_interfaces_with<I: PartialEq>(
     let Destination::Multicast { group, .. } = &channel.destination else {
         return Ok(());
     };
-    let IpAddr::V4(group) = group.ip() else {
+    let group = group.ip();
+    if !group.is_ipv4() {
         return Ok(());
-    };
-    let mut seen: Vec<(Ipv4Addr, I)> = Vec::with_capacity(channel.paths.len());
+    }
+    let mut seen: Vec<(IpAddr, u32)> = Vec::with_capacity(channel.paths.len());
     for path in &channel.paths {
-        let Interface::Address(IpAddr::V4(address)) = path else {
+        let Interface::Address(address @ IpAddr::V4(_)) = path else {
             return Ok(());
         };
         if seen.iter().any(|(held, _)| held == address) {
             continue;
         }
-        let interface = resolve(*address, group).ok_or(DriverError::UnsupportedChannel)?;
+        let interface = if address.is_unspecified() {
+            route_interface(group)
+        } else {
+            interface_index(*address)
+        }
+        .ok_or(DriverError::UnsupportedChannel)?;
         if seen.iter().any(|(_, held)| *held == interface) {
             return Err(DriverError::UnsupportedChannel);
         }
@@ -136,28 +150,27 @@ pub(super) fn path_refusal<B: Backend>(channel: &UdpConfig, error: DriverError) 
 /// paths really leave through distinct interfaces. Binding a source
 /// address does not pin a datagram's egress on Linux: the route to the
 /// destination does. So for each path `i` the egress interface of the
-/// route to `endpoints[i]` (longest prefix match in `/proc/net/route`)
-/// must be the interface owning path `i`'s address, and the egress
-/// interfaces must differ pairwise; otherwise both paths could leave
-/// through one NIC and one physical path would count twice. A path that
-/// cannot be resolved is refused. IPv6 paired paths are refused as
+/// route to `endpoints[i]` must be the interface that has path `i`'s
+/// address, and the egress interfaces must differ pairwise; otherwise both
+/// paths could leave through one NIC and one physical path would count
+/// twice. A path that cannot be resolved is refused. IPv6 paired paths are refused as
 /// unverifiable: there is no IPv6 route lookup here. Linux only, where
 /// paths are served; elsewhere they are refused before this. Runs on the
 /// control path, so it may allocate.
 pub(super) fn paired_paths_on_distinct_interfaces(channel: &UdpConfig) -> Result<(), DriverError> {
     paired_paths_on_distinct_interfaces_with(
         channel,
-        karyos_io::sockets::path_interface::path_interface,
+        path_interface::interface_index,
+        path_interface::route_interface,
     )
 }
 
-/// [`paired_paths_on_distinct_interfaces`] with the resolver given
-/// (tests): `resolve(address, target)` names the interface owning
-/// `address`, or, for the unspecified address, the one of the route to
-/// `target`.
+/// [`paired_paths_on_distinct_interfaces`] with the two lookups given (tests), as
+/// in [`paths_on_distinct_interfaces_with`].
 pub(super) fn paired_paths_on_distinct_interfaces_with(
     channel: &UdpConfig,
-    resolve: impl Fn(Ipv4Addr, Ipv4Addr) -> Option<String>,
+    interface_index: impl Fn(IpAddr) -> Option<u32>,
+    route_interface: impl Fn(IpAddr) -> Option<u32>,
 ) -> Result<(), DriverError> {
     let Destination::PairedPaths { endpoints } = &channel.destination else {
         return Ok(());
@@ -165,16 +178,21 @@ pub(super) fn paired_paths_on_distinct_interfaces_with(
     if !cfg!(target_os = "linux") {
         return Ok(());
     }
-    let mut egresses: Vec<String> = Vec::with_capacity(channel.paths.len());
+    let mut egresses: Vec<u32> = Vec::with_capacity(channel.paths.len());
     for (path, endpoint) in channel.paths.iter().zip(endpoints) {
-        let (Interface::Address(IpAddr::V4(address)), IpAddr::V4(to)) = (path, endpoint.ip())
+        let (Interface::Address(address @ IpAddr::V4(_)), to @ IpAddr::V4(_)) =
+            (path, endpoint.ip())
         else {
             // An IPv6 path has no route lookup here to verify its egress;
             // a name or a family mismatch is refused by the routes too.
             return Err(DriverError::UnsupportedChannel);
         };
-        let egress = resolve(Ipv4Addr::UNSPECIFIED, to).ok_or(DriverError::UnsupportedChannel)?;
-        let source = resolve(*address, to).ok_or(DriverError::UnsupportedChannel)?;
+        let egress = route_interface(to).ok_or(DriverError::UnsupportedChannel)?;
+        let source = if address.is_unspecified() {
+            egress
+        } else {
+            interface_index(*address).ok_or(DriverError::UnsupportedChannel)?
+        };
         if source != egress || egresses.contains(&egress) {
             return Err(DriverError::UnsupportedChannel);
         }

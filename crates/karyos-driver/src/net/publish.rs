@@ -1407,23 +1407,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 net.hold_send_endpoint(bind, group_ttl)
             };
             match opened {
-                Ok(endpoint) => {
-                    // A trusted publisher on port 0 may move to a new port
-                    // when a reset finds its port taken: its receivers
-                    // bind the new source through its ANNOUNCE. An
-                    // authenticated one may not: a receiver's challenge
-                    // from the new source would rebind its boot id under a
-                    // new nonce, which the publisher rule refuses
-                    // (ADR-0086 section 7), so it fails closed as before;
-                    // its shared endpoint never moves either. An etf
-                    // socket joins its endpoint's port: never moved.
-                    if auth.is_none() && etf.is_none() {
-                        net.allow_endpoint_move(endpoint);
-                    } else {
-                        net.pin_endpoint(endpoint);
-                    }
-                    held.push((endpoint, to));
-                }
+                Ok(endpoint) => held.push((endpoint, to)),
                 Err(error) => {
                     for (endpoint, _) in held {
                         net.release_send_endpoint(endpoint);
@@ -1433,20 +1417,33 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             }
         }
         // Checked again on what was opened: an address can have moved since the
-        // admission, and a shared endpoint is where it was opened.
-        let paths: Vec<EndpointId> = held.iter().map(|(endpoint, _)| *endpoint).collect();
-        let hidden = !paired
-            && binds.len() > 1
-            && binds
-                .iter()
-                .zip(&paths)
-                .any(|((bind, _), path)| !bind.ip().is_unspecified() && net.hides_interface(*path));
-        if hidden || !net.keep_paths_apart(&paths) {
-            for endpoint in paths {
+        // admission, and a shared endpoint is where it was opened. Paired paths
+        // have their check of the routes.
+        let paths: Vec<(EndpointId, bool)> = held
+            .iter()
+            .zip(&binds)
+            .map(|((endpoint, _), (bind, _))| (*endpoint, !bind.ip().is_unspecified()))
+            .collect();
+        if paths.len() > 1 && !paired && !net.paths_apart(&paths) {
+            for (endpoint, _) in paths {
                 net.release_send_endpoint(endpoint);
             }
             net.count_paths_refused();
             return Err(DriverError::UnsupportedChannel);
+        }
+        for (endpoint, _) in paths {
+            // A trusted publisher on port 0 may move to a new port when a
+            // reset finds its port taken: its receivers bind the new source
+            // through its ANNOUNCE. An authenticated one may not: a receiver's
+            // challenge from the new source would rebind its boot id under a
+            // new nonce, which the publisher rule refuses (ADR-0086 section 7),
+            // so it fails closed as before; its shared endpoint never moves
+            // either. An etf socket joins its endpoint's port: never moved.
+            if auth.is_none() && etf.is_none() {
+                net.allow_endpoint_move(endpoint);
+            } else {
+                net.pin_endpoint(endpoint);
+            }
         }
         let &(endpoint, _) = held.first().ok_or(DriverError::InvalidConfig)?;
         // The family of every destination: the shared endpoint's own. An

@@ -326,6 +326,8 @@ pub(crate) struct Local<O: SocketOps = S> {
     pub(crate) calls: Calls,
     /// The answer of [`Backend::isolates_paths`].
     pub(crate) isolates: bool,
+    /// The interface that every endpoint reports, if not that of its socket.
+    pub(crate) interface: Option<u32>,
     /// The seat that does not open.
     pub(crate) refuse: Option<AgentKind>,
     pub(crate) device: Arc<Mutex<Device>>,
@@ -354,6 +356,7 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             sockets,
             calls: Calls::default(),
             isolates: false,
+            interface: None,
             refuse: None,
             device: Arc::default(),
             detach_bound: None,
@@ -392,6 +395,8 @@ impl<O: SocketOps + Send + 'static> Local<O> {
     }
 
     fn seats(&self, seats: Seats<Sockets<O>>) -> Seats<Self> {
+        let mut capabilities = seats.capabilities;
+        capabilities.interface = self.interface.or(capabilities.interface);
         Seats {
             tx: LocalSeat {
                 half: seats.tx,
@@ -405,7 +410,7 @@ impl<O: SocketOps + Send + 'static> Local<O> {
                 calls: self.calls.clone(),
                 refuse: self.refuse == Some(AgentKind::Receiver),
             },
-            capabilities: seats.capabilities,
+            capabilities,
         }
     }
 }

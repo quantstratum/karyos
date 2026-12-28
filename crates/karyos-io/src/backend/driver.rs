@@ -316,8 +316,8 @@ pub trait Backend: 'static {
     ///
     /// With `true`, an endpoint for groups on a specified address, joined or only
     /// sent to, names its interface in [`CapabilitySnapshot::interface`]. The
-    /// driver compares those of redundant paths to a group and refuses the channel
-    /// if one is missing.
+    /// driver compares those of redundant paths to a group. If one is missing it
+    /// refuses a publication, and skips and counts a later path of a subscription.
     #[must_use]
     fn isolates_paths(&self) -> bool {
         false

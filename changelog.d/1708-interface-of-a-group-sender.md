@@ -20,15 +20,22 @@
   addresses on two interfaces of one subnet are accepted now. Two that would use one
   interface are refused with `DriverError::UnsupportedChannel`, also where the routes
   name two. A subscription with such `paths` needs the `AF_NETLINK` socket too. The
-  driver compares the opened endpoints as well: a path that a reset would open again
-  on the interface of another path is lost, with `EndpointError::PathsShareInterface`
-  in the error log, and the publication goes on over the others. A backend that says
-  `true` to `Backend::isolates_paths` has to name the interface of an endpoint for
-  groups on a specified address in `CapabilitySnapshot::interface`. Without it the
-  driver refuses such `paths`, and a path that loses it at a reset fails with
-  `EndpointError::PathInterfaceUnknown`. A path with the
-  unspecified address is compared at the add alone (karyos#1708, part of
-  karyos#1710).
+  driver then compares the interfaces that the opened endpoints report: a publication
+  is refused if two are the same, and a subscription goes on without the later path,
+  which `network_path_counters` counts. A backend that says `true` to
+  `Backend::isolates_paths` has to name the interface of an endpoint for groups on a
+  specified address in `CapabilitySnapshot::interface`: a path without it is treated
+  as one on a shared interface. After a reset the paths are not compared again, as
+  before (karyos#1708, part of karyos#1710).
+- **Breaking.** `karyos_io::sockets::path_interface` answers two questions with an
+  index: `interface_index`, now the interface that has the address and not the one
+  that the routes name, and the new `route_interface`. The function
+  `path_interface` with its name of an interface is gone. Paired unicast paths and
+  the `etf` route use these too: the interface of their source address is the one that
+  has it. A paired path whose address only the loopback interface has, and whose
+  datagrams leave over another one, is refused now with
+  `DriverError::UnsupportedChannel`. Both need the `AF_NETLINK` socket
+  (karyos#1708).
 - **Breaking.** An endpoint has to be opened for sends to groups:
   `EndpointRequest` and `SocketsConfig` have `group_tx` (`GroupTx`: the TTL and the
   loopback). Without it, or a joined group, `add_route` refuses a group with

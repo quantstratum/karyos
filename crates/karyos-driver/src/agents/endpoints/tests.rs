@@ -530,85 +530,38 @@ fn a_reset_at_another_address_fails() {
     assert!(endpoints.is_empty());
 }
 
-/// Paths of one channel are on interfaces of their own when they are opened, and a
-/// reset takes one to a new interface, but not to that of another path. Endpoints
-/// of other channels are not compared, nor is one that never said its interface.
+/// Paths of one channel to a group are told apart by the interface that each endpoint
+/// reports. One on a given address has to report it if the backend isolates paths.
 #[test]
-fn a_reset_keeps_paths_on_interfaces_of_their_own() {
-    use karyos_io::sockets::scripted::default_probes;
-
+fn paths_are_told_apart_by_the_interface_they_report() {
     let agent_config = AgentConfig::default();
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
-    let on = |interface| {
-        let mut probes = default_probes(&config());
-        probes.interface = interface;
-        Ok(probes)
-    };
-    let mut open = |interface| {
+    let [first, second, beside_first, silent] = [Some(3), Some(4), Some(3), None].map(|at| {
         let socket = ScriptedSocket::new();
-        let observer = socket.observer();
-        observer.push_open(on(interface));
+        let mut probes = karyos_io::sockets::scripted::default_probes(&config());
+        probes.interface = at;
+        socket.observer().push_open(Ok(probes));
         let id = endpoints.open_over(&links, request(), socket).unwrap();
         assert_eq!(
             settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
             [EndpointEvent::Opened(id)]
         );
-        (id, observer)
+        id
+    });
+    assert!(endpoints.isolates_paths());
+    let apart = |paths: &[EndpointId]| {
+        let paths: Vec<_> = paths.iter().map(|path| (*path, true)).collect();
+        endpoints.paths_apart(&paths)
     };
-    let (first, _) = open(Some(3));
-    let (second, observer) = open(Some(4));
-    let (beside_first, beside) = open(Some(3));
-    let (silent, _) = open(None);
-    let (third, falls_silent) = open(Some(6));
-    assert!(endpoints.hides_interface(silent) && !endpoints.hides_interface(first));
-    assert!(!endpoints.keep_apart(&[first, beside_first]));
-    assert!(!endpoints.keep_apart(&[silent, second, first, beside_first]));
-    assert!(endpoints.keep_apart(&[first, first]));
-    assert!(endpoints.keep_apart(&[first, silent, second]));
-    assert!(endpoints.keep_apart(&[first, third]));
-
-    // A refused set leaves no trace: this one may join `first` on 3 again, and it
-    // may go where `second` is.
-    for interface in [3, 4] {
-        beside.push_open(on(Some(interface)));
-        endpoints.reset(&links, beside_first).unwrap();
-        assert!(matches!(
-            settle(&mut agents, &mut halves, &links, &mut endpoints, 1).as_slice(),
-            [EndpointEvent::Reopened { .. }]
-        ));
-    }
-    observer.push_open(on(Some(5)));
-    endpoints.reset(&links, second).unwrap();
-    assert!(matches!(
-        settle(&mut agents, &mut halves, &links, &mut endpoints, 1).as_slice(),
-        [EndpointEvent::Reopened { .. }]
-    ));
-    observer.push_open(on(Some(3)));
-    endpoints.reset(&links, second).unwrap();
-    assert_eq!(
-        settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
-        [EndpointEvent::Failed {
-            endpoint: second,
-            error: EndpointError::PathsShareInterface {
-                interface: 3,
-                other: first,
-            },
-        }]
-    );
-    // One that named its interface before cannot be compared any more.
-    falls_silent.push_open(on(None));
-    endpoints.reset(&links, third).unwrap();
-    assert_eq!(
-        settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
-        [EndpointEvent::Failed {
-            endpoint: third,
-            error: EndpointError::PathInterfaceUnknown,
-        }]
-    );
-    assert_eq!(endpoints.len(), 3);
-    assert_eq!(observer.live_descriptors(), 0);
-    assert_eq!(falls_silent.live_descriptors(), 0);
+    assert!(apart(&[first, second]));
+    assert!(apart(&[first, first]), "one endpoint is one path");
+    assert!(!apart(&[first, beside_first]));
+    assert!(!apart(&[second, first, beside_first]));
+    assert!(!apart(&[first, silent]) && !apart(&[silent, first]));
+    // On the unspecified address a missing interface is allowed, a shared one not.
+    assert!(endpoints.paths_apart(&[(first, true), (silent, false)]));
+    assert!(!endpoints.paths_apart(&[(first, true), (beside_first, false)]));
 }
 
 /// The bind error of an address in use.
