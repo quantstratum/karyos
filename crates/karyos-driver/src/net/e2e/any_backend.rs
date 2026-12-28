@@ -1254,3 +1254,35 @@ fn every_method_of_the_driver_is_there_over_any_backend() {
     assert_eq!(found, allowed, "a block for the default backend only");
     assert!(blocks >= 18, "{blocks}");
 }
+
+/// karyos#1569: when a reopened SOLICIT control endpoint opens and its
+/// sender half is refused right away, the driver keeps and doubles its
+/// backoff pause instead of reopening on every cycle.
+#[test]
+fn a_reopened_solicit_endpoint_that_fails_again_spaces_its_reopen_tries() {
+    use karyos_protocol::channel::Destination;
+    use std::time::Instant;
+
+    let mut backend = Local::new();
+    backend.refuse = Some(AgentKind::Sender);
+    let mut driver = EmbeddedDriver::with_backend(
+        config(ThreadingMode::Shared),
+        Box::new(SystemClock::new()),
+        backend,
+    )
+    .unwrap();
+    let group = SocketAddr::from(([239, 255, 0, 1], 4001));
+    let channel = UdpConfig {
+        destination: Destination::Multicast { group, ttl: None },
+        interface: Some(Interface::Address(IpAddr::from([10, 77, 0, 1]))),
+        ..channel(group, true)
+    };
+    let _ = driver.add_network_subscription(10, &channel).unwrap();
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_millis(500) {
+        let _ = driver.do_work().unwrap();
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let failed = driver.net.as_ref().unwrap().endpoints_failed();
+    assert!((3..=9).contains(&failed), "{failed}");
+}
