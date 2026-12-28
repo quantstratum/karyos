@@ -126,7 +126,8 @@ fn files_are_refused_by_link_type_mode_and_size() {
 /// karyos#1067: opening and locking the directory again and again while
 /// other threads spawn children is never refused as `Locked`: a child's
 /// fork-to-exec window holds a closed descriptor's lock for a moment, and
-/// the lock outlasts it.
+/// the lock's retry outlasts it, unless a disk busy with syncs delays the
+/// exec beyond `LOCK_SPAWN_WINDOW` (karyos#1693).
 #[test]
 #[cfg_attr(miri, ignore = "host syscalls")]
 fn relocks_raced_against_spawns_are_never_refused_as_locked() {
