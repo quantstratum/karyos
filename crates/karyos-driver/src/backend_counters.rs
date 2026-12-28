@@ -10,11 +10,22 @@
 //! the values when the positions are due, before their pass, and once more when
 //! the network closes. Then it frees the cells.
 
-use karyos_io::backend::driver::{Backend, check_backend_counters};
-use karyos_sys::counters::{Counter, CounterKeys};
+use karyos_io::backend::driver::{Backend, BackendCounterKind, check_backend_counters};
+use karyos_sys::counters::{Counter, CounterKeys, TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE};
 
-use crate::counters::DriverCounters;
+use crate::counters::{DriverCounters, Event};
 use crate::error::DriverError;
+
+/// The type id of the cells of this kind, by which a tool knows them. The
+/// contract does not have it: a backend never needs it. `None` for a kind that
+/// has no id here yet, which no counter has today.
+const fn type_id(kind: BackendCounterKind) -> Option<u64> {
+    match kind {
+        BackendCounterKind::Event => Some(TYPE_BACKEND_EVENT),
+        BackendCounterKind::Gauge => Some(TYPE_BACKEND_GAUGE),
+        _ => None,
+    }
+}
 
 /// The cells of a backend's counters, with their values.
 #[derive(Debug)]
@@ -30,7 +41,8 @@ pub(crate) struct BackendCells {
 
 impl BackendCells {
     /// Asks `backend` for its counters and allocates a cell for each (control
-    /// path). One without room is counted in `counters unavailable`.
+    /// path). One without room, or of a kind without a type id, is counted in
+    /// `counters unavailable`.
     ///
     /// # Errors
     ///
@@ -45,11 +57,11 @@ impl BackendCells {
         let cells: Vec<_> = named
             .iter()
             .map(|counter| {
-                counters.allocate_keyed(
-                    counter.kind().type_id(),
-                    counter.name(),
-                    CounterKeys::DRIVER,
-                )
+                let Some(type_id) = type_id(counter.kind()) else {
+                    counters.add(Event::CountersUnavailable, 1);
+                    return None;
+                };
+                counters.allocate_keyed(type_id, counter.name(), CounterKeys::DRIVER)
             })
             .collect();
         Ok(Self {

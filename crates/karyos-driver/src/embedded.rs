@@ -1420,6 +1420,26 @@ impl std::fmt::Debug for RetireAnnounceProbe {
     }
 }
 
+/// A close of the network whose agents were told to stop. Dropped with the
+/// `shutdown` still in it, by a panic of the backend that unwinds, it finishes the
+/// close and joins the late agents, so that none is detached (wiring note W-g).
+struct Closing<'a, T: StreamTerms, B: Backend> {
+    driver: &'a mut EmbeddedDriver<T, B>,
+    shutdown: Option<crate::net::NetworkShutdown<T, B>>,
+}
+
+impl<T: StreamTerms, B: Backend> Drop for Closing<'_, T, B> {
+    fn drop(&mut self) {
+        if let Some(mut shutdown) = self.shutdown.take() {
+            // The network goes first: a late agent exits once its rings are gone.
+            self.driver.finish_close(&mut shutdown);
+            for late in shutdown.late {
+                let _ = late.join();
+            }
+        }
+    }
+}
+
 /// Owns streams and clients and runs conductor duty on demand.
 ///
 /// `B`, the backend of its network, is unstable until R-CORE-26. A driver that
@@ -6818,7 +6838,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// before any lane is built (no region, memfd or heap). Dropping
     /// the driver does the same, then joins any agent thread that did not
     /// stop in time (blocking: such a thread exits once its rings are
-    /// gone), so none is ever detached.
+    /// gone), so none is ever detached. When the backend panics in the last read
+    /// of its counters, the panic goes on to the caller, after the close was
+    /// finished and any late thread joined.
     ///
     /// It waits until the backend has finished every endpoint, or given up on
     /// it at its own bound (ADR-0145 rule 10): sockets are done at once. The
@@ -6830,19 +6852,36 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // An image still asked for at the close is refused: no region or
         // memory is spent on a network that stops.
         let mut lanes = crate::agents::images::LaneSource::closing();
-        let mut shutdown = net.close(&mut lanes);
+        let shutdown = net.close(&mut lanes);
+        // From here on a panic of the backend finishes the close as well.
+        let mut closing = Closing {
+            driver: self,
+            shutdown: Some(shutdown),
+        };
         // The last values of the backend's own counters, after the endpoints
         // were reclaimed as far as a late agent let them. Not while a panic
         // unwinds through the owner of the driver: it may have come from this
         // very call, and a second one would abort the process.
-        if !std::thread::panicking() {
+        if !std::thread::panicking()
+            && let Some(net) = &mut closing.driver.net
+        {
             net.read_backend_counters();
         }
-        for cell in net.take_cells() {
-            self.counters.free(cell);
-        }
-        for cell in net.take_backend_cells() {
-            self.counters.free(cell);
+        let mut shutdown = closing.shutdown.take()?;
+        drop(closing);
+        self.finish_close(&mut shutdown);
+        Some(shutdown)
+    }
+
+    /// What a close still does once the agents have stopped, or are late.
+    fn finish_close(&mut self, shutdown: &mut crate::net::NetworkShutdown<T, B>) {
+        if let Some(net) = &mut self.net {
+            for cell in net.take_cells() {
+                self.counters.free(cell);
+            }
+            for cell in net.take_backend_cells() {
+                self.counters.free(cell);
+            }
         }
         self.record_failed_halves();
         self.record_failed_endpoints();
@@ -6853,7 +6892,6 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.net = None;
         // The agents stopped with their hooks: no network journal stays open.
         self.close_network_tracing();
-        Some(shutdown)
     }
 
     /// Records each late etf drop report the senders posted (ADR-0109

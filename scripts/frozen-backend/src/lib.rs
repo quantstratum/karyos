@@ -30,8 +30,6 @@
 //! - `SERVED_CONTRACT`, `SERVED_CONTRACT_RELEASED`, `ContractVersion::serves` and
 //!   `ContractCheck`. They are how the core compares the versions. A backend names its
 //!   version in numbers of its own (ADR-0147 rule 3).
-//! - `BackendCounterKind::type_id`, which the documentation hides. It is for the driver
-//!   and no part of the contract.
 //! - `LeaseLedger` with its types, and the module `gauges`. They stand beside the
 //!   contract, and no signature of it leads to them.
 //! - In `karyos_io::sockets`, all that no signature of the contract leads to, such as

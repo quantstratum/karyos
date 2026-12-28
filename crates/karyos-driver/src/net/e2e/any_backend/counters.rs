@@ -231,18 +231,33 @@ fn the_counters_are_read_after_a_failure_and_after_the_end() {
     }
 }
 
-/// An agent that does not stop in time keeps its halves: nothing is reclaimed,
-/// and the last read comes all the same, before the cells are freed.
-#[test]
-fn a_close_with_a_late_agent_reads_once_more() {
+/// Lets a blocked agent go on, on every way out of a test: the drop of a driver
+/// waits for its agents, so this has to drop before it.
+struct Release(Arc<AtomicU8>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0
+            .store(crate::agents::BLOCK_RELEASED, Ordering::Release);
+    }
+}
+
+/// A driver with an endpoint and no read until its close, whose sender blocks for
+/// longer than the stop waits.
+fn with_a_blocked_sender() -> (
+    EmbeddedDriver<HeapTerms, Local>,
+    Arc<Mutex<Device>>,
+    Release,
+) {
     let mut config = config(ThreadingMode::Dedicated);
     // No read is due between the first cycle and the close.
     config.position_sample_interval = u64::MAX;
     config.network.as_mut().unwrap().agents.stop_timeout = Duration::from_millis(1);
     let (mut driver, device) = naming(two(), config);
     subscribed(&mut driver);
-    let reads = Device::reads(&device);
     let gate = Arc::new(AtomicU8::new(crate::agents::BLOCK_ARMED));
+    // After the driver, so it drops first.
+    let release = Release(Arc::clone(&gate));
     let command = Arc::clone(&gate);
     let sender = &driver.net.as_ref().unwrap().links().sender;
     sender.post(|_reply| AgentCommand::Block(command)).unwrap();
@@ -251,9 +266,17 @@ fn a_close_with_a_late_agent_reads_once_more() {
         assert!(Instant::now() < deadline, "the sender never blocked");
         std::thread::yield_now();
     }
+    (driver, device, release)
+}
+
+/// An agent that does not stop in time keeps its halves: nothing is reclaimed,
+/// and the last read comes all the same, before the cells are freed.
+#[test]
+fn a_close_with_a_late_agent_reads_once_more() {
+    let (mut driver, device, release) = with_a_blocked_sender();
+    let reads = Device::reads(&device);
     let shutdown = driver.close_network().unwrap();
-    // Before the assertions: a failed one would leave the thread blocked.
-    gate.store(crate::agents::BLOCK_RELEASED, Ordering::Release);
+    drop(release);
     assert!(!shutdown.late.is_empty());
     assert_eq!(shutdown.endpoints_retired, 0);
     for late in shutdown.late {
@@ -263,6 +286,56 @@ fn a_close_with_a_late_agent_reads_once_more() {
     assert!(!device.lock().unwrap().read_after_retire);
     assert_eq!(Device::joins(&device), 0);
     assert_eq!(own(&driver), []);
+}
+
+/// The backend panics in the last read, while an agent is late: the panic goes on,
+/// and only after the agent was joined and every cell freed.
+#[test]
+fn a_panic_in_the_last_read_detaches_no_late_agent() {
+    for by_drop in [true, false] {
+        let (mut driver, device, release) = with_a_blocked_sender();
+        let reads = Device::reads(&device);
+        device.lock().unwrap().read_panics = true;
+        let region = driver.counters();
+        let gate = Arc::clone(&release.0);
+        let released = std::thread::spawn({
+            let device = Arc::clone(&device);
+            move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Device::reads(&device) == reads && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                // Long after a driver that waits for nobody has returned.
+                std::thread::sleep(Duration::from_millis(200));
+                let now = Instant::now();
+                drop(release);
+                now
+            }
+        });
+        let close = std::panic::AssertUnwindSafe(|| {
+            if by_drop {
+                drop(driver);
+                None
+            } else {
+                let _ = driver.close_network();
+                Some(driver)
+            }
+        });
+        let panic = std::panic::catch_unwind(close).err();
+        let returned = Instant::now();
+        let released = released.join().unwrap();
+        assert!(returned >= released, "a late agent was detached: {by_drop}");
+        let text = *panic.unwrap().downcast::<&str>().unwrap();
+        assert!(text.contains("the read"), "{text}");
+        assert_eq!(Device::reads(&device), reads + 1, "{by_drop}");
+        // The agent is gone, with the command that held the gate.
+        assert_eq!(Arc::strong_count(&gate), 1, "{by_drop}");
+        let own = (0..region.capacity()).any(|index| {
+            matches!(region.read(index), CellRead::Allocated { metadata, release_pending: false, .. }
+                if [TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE].contains(&metadata.type_id))
+        });
+        assert!(!own, "{by_drop}");
+    }
 }
 
 /// A driver that is dropped reads once more, but not while a panic unwinds,
