@@ -411,3 +411,58 @@ longer be checked against the files.
 | 2026-12-28 | The GitHub pre-release of `v0.1.0-alpha.10` | `gh release edit v0.1.0-alpha.10 --draft=false --prerelease --latest=false` | GitHub | tag `v0.1.0-alpha.10` (`7daafeed`) | Published at 06:43:17Z as a pre-release, not marked latest. 25 assets: the eight archives and their eight `.asc`; `SHA256SUMS-<triple>` and `SHA256SUMS-<triple>.asc` for the three triples; `karyos-0.1.10.h` (sha256 `339d6997b0e2576fe9783e139bd4b66e31919b7557af699bdd534c22362c16cc`) and `abi-manifest-0.1.10.txt` (sha256 `888fc36daafb1dcb863b0c1b7ea43c41f4b621efc3ae79a6eff682b47bcc8cc7`), both as in 0.1.0-alpha.9; `karyos-release-key.asc`. Its text is this file at the tag, but for the first two sentences, which say when it was published |
 | 2026-12-28 | Verification of the published assets | `gh release download v0.1.0-alpha.10` into an empty directory, `diff -r` with the files of the build, then `scripts/verify-release.sh` on each triple's files as "Signatures" above says | macOS 27.3 arm64, GnuPG 2.5.24 | the script of `v0.1.0-alpha.10` (`7daafeed`) | At 06:44:06Z. The 25 files are byte for byte those of the build. Exit 0 for each of the three directories: 11 of 11 `verified:` lines. With a fingerprint that differs in its last digit the script exits 1: `verify-release: KARYOS_RELEASE_PUBKEY does not hold the pinned key`. Log sha256 `627114eefa393896efd2f68078008b042c939f407aabb66602cb0504c5e682ff` |
 | 2026-12-28 | Hosted CI on main at the tagged commit (additional) | the CI workflow, run 52178396972 | GitHub Actions | `v0.1.0-alpha.10` (`7daafeed`) | Success |
+
+2026-12-28: three errata to "Known limits", which does not name the limits below.
+Each concerns a program that embeds the driver and guards publications. In each,
+a guard does less than its documentation says. `karyosd` guards only local
+streams and makes no managed guard, so it is not affected (by reading). The next
+release corrects all three, and its `CHANGELOG.md` will say how. The published
+text is left as it is (`RELEASING.md`, "After the tag").
+
+**Erratum 2026-12-28: a guard given to a network publication after its add
+(karyos#1701).**
+- *What a host sees.* `EmbeddedDriver::guard_stream` returns `Ok(())` for a lane
+  of a network publication that was added without a guard, but the guard does not
+  reach its sender. New offers stop when the guard closes; messages committed
+  before that can still leave after it, and their outcome records say
+  `Submitted`. The same holds for a managed guard past its cutoff, and a rate
+  limit given in this call limits no send (by reading). Local streams, and
+  publications guarded at their add, are not affected.
+- *Which versions.* 0.1.0-alpha.10, tested. 0.1.0-alpha.2 to 0.1.0-alpha.9, by
+  reading.
+- *What to do until the next release.* Give the guard at the add, with
+  `add_guarded_network_publication` or `add_timed_network_publication`, and do not
+  call `guard_stream` for a network publication. One with roles, a manual
+  destination list or an allowlist cannot be guarded at all in this release: do
+  not count on a guard there. The next release refuses the call with an error.
+
+**Erratum 2026-12-28: a managed guard over a backend that does not report its
+handoffs (karyos#1698).**
+- *What a host sees.* A driver over a network backend of its own
+  (`EmbeddedDriver::with_backend`, `with_ipc_backend`) accepts a managed guard on
+  a network publication whatever the backend is. If the backend does not call
+  `SenderGate::handed_over`, no late handoff is seen: the managed guards stay
+  open, and `managed_late_exposures` stays at 0. The guard is still checked before
+  each send. Guards that are not managed are not affected.
+- *Which versions.* 0.1.0-alpha.10, tested. Earlier releases take no other
+  backend, so they are not affected (by reading).
+- *What to do until the next release.* Name a managed guard on a network
+  publication only over a backend that reports each handoff, with times of the
+  host's monotonic clock and the second one read after the send. The default
+  backend, the sockets, does that on Linux. In the next release a backend has to
+  say that it does, and without that the publication is refused.
+
+**Erratum 2026-12-28: a late handoff of a managed guard can stay unseen
+(karyos#1699).**
+- *What a host sees.* The driver compares each handoff of a managed guard with
+  `managed_handoff_bound`, but it measures from just before the send and not from
+  the check of the guard. The time between the two is in no measurement. So a
+  handoff can take longer than the bound without a late exposure: no guard is
+  latched, and nothing is counted. **The cutoff itself holds:** a send that
+  returns at or after it is reported as before. Guards that are not managed are
+  not affected.
+- *Which versions.* 0.1.0-alpha.10, tested. 0.1.0-alpha.5 to 0.1.0-alpha.9, by
+  reading. Earlier releases have no managed guards.
+- *What to do until the next release.* No setting closes the gap. Rely on the
+  cutoff and not on the bound, and do not take a count of 0 in
+  `managed_late_exposures` as evidence that every handoff was within it.
