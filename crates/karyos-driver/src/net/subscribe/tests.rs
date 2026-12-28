@@ -1129,6 +1129,57 @@ fn paired_paths_receive_each_path_at_its_endpoint() {
     );
 }
 
+/// karyos#1708: only `group` names a multicast group. One in `endpoint` or in a
+/// paired path, the first or a later one, is refused before anything opens.
+#[test]
+fn a_group_is_no_endpoint_of_a_subscription() {
+    use crate::error::DriverError;
+
+    let groups: [SocketAddr; 2] = [
+        "239.7.9.4:40123".parse().unwrap(),
+        "[ff15::7:9]:40123".parse().unwrap(),
+    ];
+    let mut driver = driver(ThreadingMode::Shared);
+    let unicast = |at: SocketAddr| UdpConfig {
+        destination: Destination::Unicast(at),
+        paths: Vec::new(),
+        ..paired_channel("127.0.0.1@127.0.0.1:9;127.0.0.2@127.0.0.2:9")
+    };
+    let _ = driver
+        .add_network_subscription(6, &unicast(SocketAddr::new(LOOPBACK, free_port())))
+        .unwrap();
+    let held = driver.network_held_endpoints();
+    for group in groups {
+        assert_eq!(
+            driver.add_network_subscription(7, &unicast(group)),
+            Err(DriverError::UnsupportedChannel),
+            "{group}"
+        );
+        for at in [0, 1] {
+            let mut paired = paired_channel("127.0.0.1@127.0.0.1:9;127.0.0.2@127.0.0.2:9");
+            let Destination::PairedPaths { endpoints } = &mut paired.destination else {
+                panic!("{paired:?}");
+            };
+            endpoints[at] = group;
+            // The two interfaces of the channel are one here, which the add refuses
+            // too, so the routes are asked as well.
+            let route = super::receive_route(&paired, false).map(|_| ());
+            let later = super::later_routes(&paired).map(|_| ());
+            assert_eq!(
+                route.and(later),
+                Err(DriverError::UnsupportedChannel),
+                "path {at}: {group}"
+            );
+            assert_eq!(
+                driver.add_network_subscription(7, &paired),
+                Err(DriverError::UnsupportedChannel),
+                "path {at}: {group}"
+            );
+        }
+    }
+    assert_eq!(driver.network_held_endpoints(), held);
+}
+
 /// karyos#1043 (Codex review of #1230): a paired path's datagrams leave by
 /// the route to its endpoint, not by its source address, so the egress
 /// interface of that route must be the one owning the path's address, and

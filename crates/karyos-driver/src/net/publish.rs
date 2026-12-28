@@ -363,7 +363,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ///
     /// [`DriverError::NetworkUnavailable`] without a network,
     /// [`DriverError::UnsupportedChannel`] (`fc=tagged:0` included: a
-    /// tagged group is never 0), [`DriverError::NetworkEndpoint`],
+    /// tagged group is never 0, and a multicast address anywhere but in
+    /// `group`), [`DriverError::GroupTxUnsupported`] for a channel to a
+    /// group if the backend cannot send as it asks, if no interface has the
+    /// address of `interface`, or if the group's scope ID names another one,
+    /// [`DriverError::GroupTxConflict`] if its send endpoint has a fixed port
+    /// where one with other multicast settings is open,
+    /// [`DriverError::NetworkEndpoint`],
     /// [`DriverError::NetworkBusy`], [`DriverError::ExportIdsExhausted`] and
     /// the errors of [`EmbeddedDriver::add_aggregate`]. Nothing is left
     /// configured on error. The key of a removed network publication stays

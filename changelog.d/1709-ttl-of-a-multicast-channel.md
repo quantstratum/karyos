@@ -12,5 +12,7 @@
   the `karyosd` configuration file, say whether what the driver sends to groups can
   also reach receivers on its own host. The default is `true`, as before. With
   `false`, subscriptions on the host get nothing of its multicast publications, and
-  its receivers do not see each other's NAKs on a control group. It is for backends
-  whose device cannot give a sender its own multicast back (karyos#1709).
+  its receivers do not see each other's NAKs on a control group. The loopback
+  interface is an exception: what is sent over it always comes back to the host. The
+  setting is for backends whose device cannot give a sender its own multicast back
+  (karyos#1709).

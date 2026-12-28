@@ -184,10 +184,13 @@ pub(super) fn paired_paths_on_distinct_interfaces_with(
 /// path `i` at its own endpoint `endpoints[i]`, joining no group: these
 /// are the later paths' binds, the first path being [`receive_route`]'s.
 /// The interface before each `@` is the sender's, so the receiver binds
-/// only the endpoints. Runs on the control path, so it may allocate.
+/// only the endpoints, and none of them is a group. Runs on the control path, so it may allocate.
 fn later_routes(channel: &UdpConfig) -> Result<Vec<LaterRoute>, DriverError> {
     if let Destination::PairedPaths { endpoints } = &channel.destination {
-        if endpoints.len() != channel.paths.len() || endpoints.len() > LATER_PATHS + 1 {
+        if endpoints.len() != channel.paths.len()
+            || endpoints.len() > LATER_PATHS + 1
+            || endpoints.iter().any(|at| at.ip().is_multicast())
+        {
             return Err(DriverError::UnsupportedChannel);
         }
         return Ok(endpoints
@@ -239,6 +242,7 @@ fn receive_route(
     if let Destination::PairedPaths { endpoints } = &channel.destination {
         return endpoints
             .first()
+            .filter(|endpoint| !endpoint.ip().is_multicast())
             .map(|endpoint| (*endpoint, None))
             .ok_or(DriverError::UnsupportedChannel);
     }
@@ -250,6 +254,10 @@ fn receive_route(
         Some(_) => return Err(DriverError::UnsupportedChannel),
     };
     match &channel.destination {
+        // A bind to a group's address joins nothing: `group` names a group.
+        Destination::Unicast(address) if address.ip().is_multicast() => {
+            Err(DriverError::UnsupportedChannel)
+        }
         Destination::Unicast(address) => Ok((*address, None)),
         Destination::Multicast { group, .. } => {
             let IpAddr::V4(_) = group.ip() else {
@@ -325,10 +333,15 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// # Errors
     ///
     /// [`DriverError::NetworkUnavailable`] without a network,
-    /// [`DriverError::UnsupportedChannel`], [`DriverError::NetworkEndpoint`],
-    /// [`DriverError::NetworkBusy`], and
+    /// [`DriverError::UnsupportedChannel`] (a multicast address in
+    /// `endpoint` or in a paired path included),
+    /// [`DriverError::NetworkEndpoint`], [`DriverError::NetworkBusy`],
     /// [`DriverError::ReliabilityMismatch`] for a stream already subscribed
-    /// on the endpoint with another reliability.
+    /// on the endpoint with another reliability, and
+    /// [`DriverError::MulticastTtlMismatch`] for one that has a NAK control
+    /// group and is already subscribed with another `ttl`. A NAK control
+    /// endpoint that does not open fails no add:
+    /// [`EmbeddedDriver::network_control_join_failures`] counts it.
     pub fn add_network_subscription(
         &mut self,
         stream_id: i32,

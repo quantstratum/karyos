@@ -140,7 +140,8 @@ pub struct NetworkConfig {
     /// Receivers on this host no longer see each other's NAKs on a NAK control
     /// group, so each asks for a loss that all of them have; their NAKs still
     /// reach the publisher, and no loss stays open. Receivers on other hosts are
-    /// not affected. It is for a backend whose device cannot give a sender its own
+    /// not affected. The loopback interface is an exception: what is sent over it
+    /// comes back to this host as from a network, whatever this says. It is for a backend whose device cannot give a sender its own
     /// multicast back: such a backend refuses `true`
     /// ([`DriverError::GroupTxUnsupported`]).
     pub multicast_loopback: bool,

@@ -2170,15 +2170,14 @@ fn on_two_interfaces(one: Option<MulticastConfig>, other: Option<MulticastConfig
     }
 }
 
-/// `bound` with the scope ID of `asked`, if that has one: the scope names the
-/// interface of the endpoint, and a backend can report the address without it, as
-/// Linux does for a global one.
+/// `bound` with the scope ID of `asked`, also if that is 0: the scope names the
+/// interface of the endpoint, or leaves it open. A backend can report the address
+/// without it, as Linux does for a global one, or with the interface it chose.
 fn keep_scope(
     mut bound: std::net::SocketAddr,
     asked: std::net::SocketAddr,
 ) -> std::net::SocketAddr {
     if let (std::net::SocketAddr::V6(bound), std::net::SocketAddr::V6(asked)) = (&mut bound, asked)
-        && asked.scope_id() != 0
     {
         bound.set_scope_id(asked.scope_id());
     }

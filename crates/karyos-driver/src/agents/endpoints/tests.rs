@@ -1910,6 +1910,12 @@ fn an_interface_left_to_the_system_is_not_told_apart() {
 /// at a new port, though the backend reports the address without it.
 #[test]
 fn a_reopen_keeps_the_scope_of_the_request() {
+    for (scope, reported) in [(7, 0), (0, 7)] {
+        reopened_with_the_scope(scope, reported);
+    }
+}
+
+fn reopened_with_the_scope(wanted: u32, reported: u32) {
     let (mut agents, links, mut endpoints) = table(&AgentConfig::default());
     let mut halves = NetworkHalves::for_agents(&agents);
     let socket = ScriptedSocket::new();
@@ -1918,8 +1924,8 @@ fn a_reopen_keeps_the_scope_of_the_request() {
         let ip = std::net::Ipv6Addr::new(0xfd84, 0, 0, 0, 0, 0, 0, 1);
         SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, scope))
     };
-    let probes = |port| default_probes(&SocketsConfig::new(at(port, 0)));
-    let mut request = EndpointRequest::new(at(0, 7));
+    let probes = |port| default_probes(&SocketsConfig::new(at(port, reported)));
+    let mut request = EndpointRequest::new(at(0, wanted));
     request.group_tx = Some(karyos_io::backend::driver::GroupTx::new());
     for answer in [Ok(probes(41)), Ok(probes(41)), Err(IN_USE), Ok(probes(42))] {
         observer.push_open(answer);
@@ -1935,13 +1941,13 @@ fn a_reopen_keeps_the_scope_of_the_request() {
             "{events:?}"
         );
     }
-    assert_eq!(endpoints.local_address(id), Some(at(42, 0)), "as reported");
+    assert_eq!(endpoints.local_address(id), Some(at(42, reported)));
     let asked: Vec<_> = observer
         .opened()
         .iter()
         .map(|config| config.local)
         .collect();
-    assert_eq!(asked, [at(0, 7), at(41, 7), at(41, 7), at(0, 7)]);
+    assert_eq!(asked, [0, 41, 41, 0].map(|port| at(port, wanted)));
     assert!(
         observer
             .opened()
