@@ -20,6 +20,7 @@ use super::*;
 use crate::catalog::StopReason;
 use crate::disk::StdDisk;
 use crate::recorder::{Frames, SourceError};
+use crate::test_wait::{HANG_LIMIT, next_or_end, wait_for, wait_until};
 
 /// A recording stopped as recovered, sealed by the start that finds it
 /// (ADR-0132; karyos#1391).
@@ -43,15 +44,12 @@ struct Chunks {
     drained: Arc<AtomicBool>,
 }
 
-/// Waits until `flag` is set, at most five seconds.
+/// Waits until `flag` is set.
+#[track_caller]
 fn wait(flag: &AtomicBool) {
-    for _ in 0..5000 {
-        if flag.load(Ordering::Acquire) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    panic!("the source was not drained");
+    wait_until("the source was not drained", || {
+        flag.load(Ordering::Acquire)
+    });
 }
 
 impl FrameSource for Chunks {
@@ -236,7 +234,7 @@ fn recordings_end_and_survive_a_restart() {
             drained: Arc::default(),
         }))
         .unwrap();
-    let event = agent.event(Duration::from_secs(5)).unwrap();
+    let event = agent.event(HANG_LIMIT).unwrap();
     assert_eq!(
         event,
         Event::Ended {
@@ -339,7 +337,7 @@ fn a_failed_source_is_stopped_and_the_others_record_on() {
     gate.store(true, Ordering::Release);
     let mut events = Vec::new();
     while events.len() < 2 {
-        events.push(agent.event(Duration::from_secs(5)).unwrap());
+        events.push(agent.event(HANG_LIMIT).unwrap());
     }
     assert!(events.contains(&Event::Ended {
         id: failing,
@@ -436,7 +434,7 @@ fn a_failed_store_is_left_to_settle() {
     let moved = dir.with_extension("moved");
     std::fs::rename(&dir, &moved).unwrap();
     gate.store(true, Ordering::Release);
-    let event = agent.event(Duration::from_secs(5)).unwrap();
+    let event = agent.event(HANG_LIMIT).unwrap();
     std::fs::rename(&moved, &dir).unwrap();
     // The whole first segment was written before the roll failed.
     assert_eq!(
@@ -493,15 +491,11 @@ fn a_command_to_a_dead_agent_is_gone() {
         source: Box::new(Panics),
         ..start(Chunks::default())
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match agent.recordings() {
-            Err(AgentError::Gone) => break,
-            Ok(_) => assert!(std::time::Instant::now() < deadline, "the agent never died"),
-            Err(error) => panic!("{error:?}"),
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_until("the agent never died", || match agent.recordings() {
+        Err(AgentError::Gone) => true,
+        Ok(_) => false,
+        Err(error) => panic!("{error:?}"),
+    });
     assert!(matches!(agent.stop(1), Err(AgentError::Gone)));
     assert!(matches!(agent.shutdown(), Err(AgentError::Gone)));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -614,6 +608,7 @@ impl ReplaySink for Sink {
 }
 
 /// A recording of three chunks of two frames each, ended at its seal.
+#[track_caller]
 fn sealed_recording(agent: &ArchiveHandle) -> (u64, Vec<u8>) {
     let chunks: Vec<Vec<u8>> = (1..=3).map(|fill| frames(2, fill)).collect();
     let all = chunks.concat();
@@ -625,21 +620,16 @@ fn sealed_recording(agent: &ArchiveHandle) -> (u64, Vec<u8>) {
         }))
         .unwrap();
     assert!(matches!(
-        agent.event(Duration::from_secs(5)).unwrap(),
+        agent.event(HANG_LIMIT).unwrap(),
         Event::Ended { .. }
     ));
     (id, all)
 }
 
-/// The next replay that ended, waiting up to five seconds.
+/// The next replay that ended.
+#[track_caller]
 fn replay_ended(agent: &ArchiveHandle) -> ReplayEnded {
-    for _ in 0..5000 {
-        if let Some(ended) = agent.try_replay_ended() {
-            return ended;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    panic!("no replay ended");
+    wait_for("no replay ended", || agent.try_replay_ended())
 }
 
 fn replay_of(recording_id: u64, to: u64, sink: Sink) -> StartReplay {
@@ -808,12 +798,7 @@ fn a_replay_stops_by_command_or_when_its_sink_closes() {
     sink.open.store(false, Ordering::Release);
     let id = agent.replay(replay_of(recording, end, sink)).unwrap();
     // Asked at least once, refused.
-    for _ in 0..5000 {
-        if seen.lock().unwrap().calls > 0 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_until("the sink was not asked", || seen.lock().unwrap().calls > 0);
     assert_eq!(agent.stop_replay(id).unwrap(), 0);
     assert_eq!(seen.lock().unwrap().finished, Some((0, false)));
     assert!(matches!(
@@ -894,16 +879,11 @@ fn replays_are_refused_described_and_shut_down() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A posted command's answer, waiting up to five seconds.
+/// A posted command's answer.
+#[track_caller]
 fn answer<T>(posted: Result<Posted<T>, AgentError>) -> Result<T, AgentError> {
     let posted = posted.unwrap();
-    for _ in 0..5000 {
-        if let Some(answer) = posted.try_answer() {
-            return answer;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    panic!("no answer");
+    wait_for("no answer", || posted.try_answer())
 }
 
 /// #387 review P2: recordings and replays at once are capped. A start or a
@@ -1004,7 +984,7 @@ fn a_replay_is_prepared_then_attached() {
         }))
         .unwrap();
     assert!(matches!(
-        agent.event(Duration::from_secs(5)).unwrap(),
+        agent.event(HANG_LIMIT).unwrap(),
         Event::Ended { .. }
     ));
     assert!(matches!(
@@ -1278,14 +1258,14 @@ fn a_prepared_replay_never_attached_expires() {
     let begun = std::time::Instant::now();
     let lost = answer(agent.post_prepare_replay(prepare)).unwrap();
     // Refused while the lost one holds the slot, then taken once it
-    // expired: at most five seconds. A test thread late by the whole
-    // timeout may find it expired at its first attempt already: the bound
-    // below holds either way (#1244 review).
+    // expired. A test thread late by the whole timeout may find it expired
+    // at its first attempt already: the bound below holds either way
+    // (#1244 review).
     let again = loop {
         match answer(agent.post_prepare_replay(prepare)) {
             Ok(again) => break again,
             Err(AgentError::Full { .. }) => {
-                assert!(begun.elapsed() < Duration::from_secs(5), "never expired");
+                assert!(begun.elapsed() < HANG_LIMIT, "never expired");
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(error) => panic!("{error:?}"),
@@ -1490,19 +1470,16 @@ mod groups {
         let waiter = sender.waiter();
         // The recording's frames are written, not durable yet: the event
         // is complete, not durable.
-        for _ in 0..5000 {
-            if sender.view().complete_recording_seq() == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the event was not complete", || {
+            sender.view().complete_recording_seq() == 1
+        });
         assert_eq!(
             (sender.view().snapshot(), sender.state()),
             ((1, 1, 0), GroupState::Running)
         );
         // The stop closes the store, durable to 3000, which covers it.
         assert_eq!(agent.stop(recording).unwrap().position, 3000);
-        assert_eq!(waiter.wait_durable(1, Duration::from_secs(5)), Ok(1));
+        assert_eq!(waiter.wait_durable(1, HANG_LIMIT), Ok(1));
         agent.shutdown().unwrap();
         assert_eq!(sender.state(), GroupState::Ended);
         let restarted = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default()).unwrap();
@@ -1537,7 +1514,7 @@ mod groups {
         sender.send(&referencing(1, recording), 1).unwrap();
         let waiter = sender.waiter();
         assert_eq!(agent.stop(recording).unwrap().position, 3000);
-        assert_eq!(waiter.wait_durable(1, Duration::from_secs(5)), Ok(1));
+        assert_eq!(waiter.wait_durable(1, HANG_LIMIT), Ok(1));
         // A duty after the event's durability seals it.
         std::thread::sleep(Duration::from_millis(50));
         agent.shutdown().unwrap();
@@ -1661,17 +1638,11 @@ mod groups {
         sender.send(&referencing(1, recording), 1).unwrap();
         let waiter = sender.waiter();
         assert_eq!(agent.stop(recording).unwrap().position, 3000);
-        assert_eq!(waiter.wait_durable(1, Duration::from_secs(5)), Ok(1));
-        let mut entries = Vec::new();
-        for _ in 0..5000 {
-            entries = read_sealed(StdDisk, &groups).unwrap();
-            if !entries.is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert_eq!(waiter.wait_durable(1, HANG_LIMIT), Ok(1));
+        let entries = wait_for("no entry produced", || {
+            Some(read_sealed(StdDisk, &groups).unwrap()).filter(|entries| !entries.is_empty())
+        });
         agent.shutdown().unwrap();
-        assert!(!entries.is_empty(), "no entry produced");
         for entry in &entries {
             assert_eq!(entry.recording, GROUP);
             assert_eq!(entry.clock, [1, 0, 2, 3, 4]);
@@ -1702,7 +1673,7 @@ mod groups {
         sender.send(&referencing(seq, recording), seq).unwrap();
         let waiter = sender.waiter();
         agent.stop(recording).unwrap();
-        assert_eq!(waiter.wait_durable(seq, Duration::from_secs(5)), Ok(seq));
+        assert_eq!(waiter.wait_durable(seq, HANG_LIMIT), Ok(seq));
     }
 
     fn sealing_config() -> AgentConfig {
@@ -1923,7 +1894,7 @@ mod groups {
         sender.send(&referencing(1, recording), 1).unwrap();
         let waiter = sender.waiter();
         assert_eq!(agent.stop(recording).unwrap().position, 3000);
-        assert_eq!(waiter.wait_durable(1, Duration::from_secs(5)), Ok(1));
+        assert_eq!(waiter.wait_durable(1, HANG_LIMIT), Ok(1));
         // Another group of the directory under another identity: refused.
         let mut other = start_group(&groups, Some(Capture::Strict))
             .with_time_evidence(declared.with_journal_id(4));
@@ -1936,15 +1907,11 @@ mod groups {
             })
         ));
         let store = entries_dir(&groups);
-        let mut signed = Vec::new();
-        for _ in 0..5000 {
-            signed = read_entries::<_, SIGNED_HEAD_LENGTH>(&mut StdDisk, &store, HEADS_FILE)
+        wait_until("the group store's head is not signed", || {
+            let signed = read_entries::<_, SIGNED_HEAD_LENGTH>(&mut StdDisk, &store, HEADS_FILE)
                 .unwrap_or_default();
-            if !signed.is_empty() && !read_sealed(StdDisk, &groups).unwrap().is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            !signed.is_empty() && !read_sealed(StdDisk, &groups).unwrap().is_empty()
+        });
         // #1172 review P1: stopping the group with its store's signing in
         // flight never stalls the shared signer: the directory's signing
         // lives on, so the Archive's own heads keep being signed.
@@ -1959,17 +1926,10 @@ mod groups {
         let later = agent.start(start(chunks(3000, false, &drained))).unwrap();
         wait(&drained);
         agent.stop(later).unwrap();
-        let mut after = before;
-        for _ in 0..10_000 {
-            after = own(&dir);
-            if after > before {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("no later head of the Archive was signed", || {
+            own(&dir) > before
+        });
         agent.shutdown().unwrap();
-        assert!(after > before, "the Archive's heads are still signed");
-        assert!(!signed.is_empty(), "the group store's head is signed");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2197,7 +2157,7 @@ mod groups {
             match capture {
                 Capture::Strict => {
                     assert!(matches!(
-                        waiter.wait_durable(1, Duration::from_secs(5)),
+                        waiter.wait_durable(1, HANG_LIMIT),
                         Err(crate::group::capture::WaitError::Stopped {
                             state: GroupState::Ended,
                             ..
@@ -2206,7 +2166,7 @@ mod groups {
                     assert_eq!(sender.admit(), Err(Refusal::Ended));
                 }
                 Capture::BestEffort => {
-                    assert_eq!(waiter.wait_durable(1, Duration::from_secs(5)), Ok(1));
+                    assert_eq!(waiter.wait_durable(1, HANG_LIMIT), Ok(1));
                     assert_eq!(sender.state(), GroupState::Running);
                 }
             }
@@ -2238,22 +2198,16 @@ mod groups {
             .start_group(start_group(&groups, Some(Capture::BestEffort)))
             .unwrap();
         sender.send(&referencing(1, recording), 1).unwrap();
-        for _ in 0..5000 {
-            if sender.view().delivered_seq() == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the reference was not drained", || {
+            sender.view().delivered_seq() == 1
+        });
         // Drained, and never complete: the recording vouches for nothing.
         for _ in 0..200 {
             assert_eq!(sender.view().snapshot(), (1, 0, 0));
             std::thread::sleep(Duration::from_millis(1));
         }
         agent.stop(recording).unwrap();
-        assert_eq!(
-            sender.waiter().wait_durable(1, Duration::from_secs(5)),
-            Ok(1)
-        );
+        assert_eq!(sender.waiter().wait_durable(1, HANG_LIMIT), Ok(1));
         agent.shutdown().unwrap();
         // Marked, not covered: after a restart the event still completes,
         // though the recording vouches for nothing.
@@ -2286,10 +2240,7 @@ mod groups {
             .start_group(start_group(&groups, Some(Capture::BestEffort)))
             .unwrap();
         sender.send(&referencing(1, recording), 1).unwrap();
-        assert_eq!(
-            sender.waiter().wait_durable(1, Duration::from_secs(5)),
-            Ok(1)
-        );
+        assert_eq!(sender.waiter().wait_durable(1, HANG_LIMIT), Ok(1));
         agent.shutdown().unwrap();
         let restarted = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default()).unwrap();
         let recovered = restarted.start_group(start_group(&groups, None)).unwrap();
@@ -2420,17 +2371,14 @@ mod groups {
             .start_group(start_group(&groups, Some(Capture::Strict)))
             .unwrap();
         sender.send(&referencing(1, recording), 1).unwrap();
-        for _ in 0..5000 {
-            if sender.view().complete_recording_seq() == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the event was not complete", || {
+            sender.view().complete_recording_seq() == 1
+        });
         assert_eq!(sender.view().complete_recording_seq(), 1);
         fail.store(true, Ordering::Release);
         assert!(agent.stop(recording).is_err());
         assert!(matches!(
-            sender.waiter().wait_durable(1, Duration::from_secs(5)),
+            sender.waiter().wait_durable(1, HANG_LIMIT),
             Err(crate::group::capture::WaitError::Stopped {
                 state: GroupState::Ended,
                 ..
@@ -2466,27 +2414,19 @@ mod groups {
         assert_eq!(agent.sealing_stopped(), 0);
         fail.store(true, Ordering::Release);
         assert!(agent.stop(recording).is_err());
-        for _ in 0..5000 {
-            if agent.sealing_stopped() == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the stopped sealing was not counted", || {
+            agent.sealing_stopped() == 1
+        });
         let stopped = SealingStopped::new(recording, 0, 3000, SealingStop::Unreadable);
         assert_eq!(agent.sealing_stopped(), 1);
         assert_eq!(agent.sealing_stops(), [stopped]);
-        let mut events = Vec::new();
-        for _ in 0..5000 {
+        let event = wait_for("no event of a stopped sealing", || {
             match agent.try_event() {
-                Some(Event::SealingStopped(event)) => {
-                    events.push(event);
-                    break;
-                }
-                Some(_) => {}
-                None => std::thread::sleep(Duration::from_millis(1)),
+                Some(Event::SealingStopped(event)) => Some(event),
+                _ => None,
             }
-        }
-        assert_eq!(events, [stopped]);
+        });
+        assert_eq!(event, stopped);
         drop(agent);
         the_next_start_seals_it_whole(&dir, recording, 3000);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2525,21 +2465,15 @@ mod groups {
             .unwrap();
         // The first write is in its file; the second one fails.
         let segment = dir.join(format!("{recording:016x}-{:016x}.seg", 0));
-        for _ in 0..5000 {
-            if std::fs::read(&segment).is_ok_and(|bytes| bytes.starts_with(&first)) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the first write is not in its file", || {
+            std::fs::read(&segment).is_ok_and(|bytes| bytes.starts_with(&first))
+        });
         assert_eq!(agent.sealing_stopped(), 0);
         fail.store(true, Ordering::Release);
         released.store(2, Ordering::Release);
-        for _ in 0..5000 {
-            if agent.sealing_stopped() == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the stopped sealing was not counted", || {
+            agent.sealing_stopped() == 1
+        });
         let stopped = SealingStopped::new(recording, 0, 960, SealingStop::Unreadable);
         assert_eq!(agent.sealing_stops(), [stopped]);
         drop(agent);
@@ -2613,17 +2547,14 @@ mod groups {
             .start_group(start_group(&groups, Some(Capture::Strict)))
             .unwrap();
         sender.send(&referencing(1, recording), 1).unwrap();
-        for _ in 0..5000 {
-            if sender.view().delivered_seq() == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the reference was not drained", || {
+            sender.view().delivered_seq() == 1
+        });
         // The recording's first write fails.
         fail.store(true, Ordering::Release);
         gate.store(true, Ordering::Release);
         assert!(matches!(
-            sender.waiter().wait_durable(1, Duration::from_secs(5)),
+            sender.waiter().wait_durable(1, HANG_LIMIT),
             Err(crate::group::capture::WaitError::Stopped {
                 state: GroupState::Ended,
                 ..
@@ -2702,28 +2633,22 @@ mod groups {
             })
             .unwrap();
         // The first chunk is durable.
-        for _ in 0..5000 {
-            if agent.describe(recording).unwrap().end == 3000 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the first chunk was not durable", || {
+            agent.describe(recording).unwrap().end == 3000
+        });
         assert_eq!(agent.describe(recording).unwrap().end, 3000);
         let mut sender = agent
             .start_group(start_group(&groups, Some(Capture::Strict)))
             .unwrap();
         sender.send(&referencing(1, recording), 1).unwrap();
-        for _ in 0..5000 {
-            if sender.view().delivered_seq() == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the reference was not drained", || {
+            sender.view().delivered_seq() == 1
+        });
         // The second chunk's write fails.
         fail.store(true, Ordering::Release);
         released.store(2, Ordering::Release);
         assert!(matches!(
-            sender.waiter().wait_durable(1, Duration::from_secs(5)),
+            sender.waiter().wait_durable(1, HANG_LIMIT),
             Err(crate::group::capture::WaitError::Stopped {
                 state: GroupState::Ended,
                 ..
@@ -2811,7 +2736,7 @@ mod groups {
                 .unwrap();
             fail.store(true, Ordering::Release);
             released.store(2, Ordering::Release);
-            let event = agent.event(Duration::from_secs(5));
+            let event = agent.event(HANG_LIMIT);
             assert!(matches!(event, Some(Event::Failed { .. })), "{event:?}");
             let mut out = vec![0u8; MAX_RECORD];
             let mut bytes = Vec::new();
@@ -2844,7 +2769,7 @@ mod groups {
                 bytes.extend_from_slice(&out[..length]);
             }
             sender.send(&bytes, 1).unwrap();
-            let result = sender.waiter().wait_durable(1, Duration::from_secs(3));
+            let result = sender.waiter().wait_durable(1, HANG_LIMIT);
             match capture {
                 Capture::BestEffort => assert_eq!(result, Ok(1)),
                 Capture::Strict => assert!(matches!(
@@ -2990,9 +2915,9 @@ mod groups {
             let released = Arc::new(std::sync::atomic::AtomicUsize::new(1));
             // A start can meet the slot of the previous failure until the
             // group has read past it: retried, never refused for good.
-            let mut started = None;
-            for _ in 0..5000 {
-                match agent.start(StartRecording {
+            last = wait_for(
+                &format!("round {round}: no slot came back"),
+                || match agent.start(StartRecording {
                     policy: SyncPolicy::Every { interval_ns: 0 },
                     source: Box::new(Released {
                         position: 0,
@@ -3002,42 +2927,27 @@ mod groups {
                     }),
                     ..start(chunks(0, false, &Arc::default()))
                 }) {
-                    Ok(id) => {
-                        started = Some(id);
-                        break;
-                    }
-                    Err(AgentError::Full { .. }) => {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
+                    Ok(id) => Some(id),
+                    Err(AgentError::Full { .. }) => None,
                     Err(error) => panic!("{error:?}"),
-                }
-            }
-            last = started.unwrap_or_else(|| panic!("round {round}: refused for good"));
+                },
+            );
             first.get_or_insert(last);
-            for _ in 0..5000 {
-                if agent.describe(last).unwrap().end == 3000 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            wait_until("the first chunk was not durable", || {
+                agent.describe(last).unwrap().end == 3000
+            });
             fail.store(true, Ordering::Release);
             released.store(2, Ordering::Release);
-            let event = agent.event(Duration::from_secs(5));
+            let event = agent.event(HANG_LIMIT);
             assert!(matches!(event, Some(Event::Failed { .. })), "{event:?}");
         }
         // The latest failure's entry is kept: its durable frames cover.
         sender.send(&referencing(1, last), 1).unwrap();
-        assert_eq!(
-            sender.waiter().wait_durable(1, Duration::from_secs(5)),
-            Ok(1)
-        );
+        assert_eq!(sender.waiter().wait_durable(1, HANG_LIMIT), Ok(1));
         // The first one's was reclaimed: a reference that raced it covers
         // nothing, and is marked rather than left waiting.
         sender.send(&referencing(2, first.unwrap()), 2).unwrap();
-        assert_eq!(
-            sender.waiter().wait_durable(2, Duration::from_secs(5)),
-            Ok(2)
-        );
+        assert_eq!(sender.waiter().wait_durable(2, HANG_LIMIT), Ok(2));
         assert_eq!(sender.state(), GroupState::Running);
         drop(agent);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3064,12 +2974,9 @@ mod groups {
                 ..start(chunks(0, false, &Arc::default()))
             })
             .unwrap();
-        for _ in 0..5000 {
-            if agent.describe(recording).unwrap().end == 3000 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the first chunk was not durable", || {
+            agent.describe(recording).unwrap().end == 3000
+        });
         (agent, recording, released)
     }
 
@@ -3087,11 +2994,11 @@ mod groups {
                 .unwrap();
             fail.store(true, Ordering::Release);
             released.store(2, Ordering::Release);
-            let event = agent.event(Duration::from_secs(5));
+            let event = agent.event(HANG_LIMIT);
             assert!(matches!(event, Some(Event::Failed { .. })), "{event:?}");
             // Sent before the failure was known, drained after it.
             sender.send(&referencing(1, recording), 1).unwrap();
-            let result = sender.waiter().wait_durable(1, Duration::from_secs(5));
+            let result = sender.waiter().wait_durable(1, HANG_LIMIT);
             assert_eq!(result, Ok(1), "{capture:?}");
             assert_eq!(sender.view().snapshot(), (1, 1, 1), "{capture:?}");
             assert_eq!(sender.state(), GroupState::Running, "{capture:?}");
@@ -3122,7 +3029,7 @@ mod groups {
             .unwrap();
         sender.send(&referencing(1, recording), 1).unwrap();
         agent.stop(recording).unwrap();
-        let live = sender.waiter().wait_durable(1, Duration::from_secs(5));
+        let live = sender.waiter().wait_durable(1, HANG_LIMIT);
         assert!(
             matches!(
                 live,
@@ -3136,7 +3043,7 @@ mod groups {
         agent.shutdown().unwrap();
         let restarted = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default()).unwrap();
         let recovered = restarted.start_group(start_group(&groups, None)).unwrap();
-        let again = recovered.waiter().wait_durable(1, Duration::from_secs(2));
+        let again = recovered.waiter().wait_durable(1, HANG_LIMIT);
         assert!(
             matches!(
                 again,
@@ -3163,16 +3070,13 @@ mod groups {
         start.journal.policy = SyncPolicy::PerSegment;
         let mut sender = agent.start_group(start).unwrap();
         sender.send(&referencing(1, recording), 1).unwrap();
-        for _ in 0..5000 {
-            if sender.view().complete_recording_seq() == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the event was not complete", || {
+            sender.view().complete_recording_seq() == 1
+        });
         assert_eq!(sender.view().snapshot(), (1, 1, 0));
         fail.store(true, Ordering::Release);
         released.store(2, Ordering::Release);
-        let event = agent.event(Duration::from_secs(5));
+        let event = agent.event(HANG_LIMIT);
         assert!(matches!(event, Some(Event::Failed { .. })), "{event:?}");
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(sender.state(), GroupState::Running);
@@ -3208,18 +3112,15 @@ mod groups {
             .start_group(start_group(&groups, Some(Capture::Strict)))
             .unwrap();
         sender.send(&referencing(1, recording), 1).unwrap();
-        for _ in 0..5000 {
-            if sender.view().complete_recording_seq() == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the event was not complete", || {
+            sender.view().complete_recording_seq() == 1
+        });
         assert_eq!(sender.view().snapshot(), (1, 1, 0));
         fail.store(true, Ordering::Release);
         released.store(2, Ordering::Release);
-        let event = agent.event(Duration::from_secs(5));
+        let event = agent.event(HANG_LIMIT);
         assert!(matches!(event, Some(Event::Failed { .. })), "{event:?}");
-        std::thread::sleep(Duration::from_millis(50));
+        // The agent settles the group before it reports the failure.
         assert_eq!(sender.state(), GroupState::Ended);
         drop(agent);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3478,10 +3379,7 @@ mod checkpoints {
         sender.admit().unwrap();
         sender.send(&event(3), 3).unwrap();
         // The new range's events become durable, its checkpoint held.
-        assert_eq!(
-            sender.waiter().wait_durable(3, Duration::from_secs(10)),
-            Ok(3)
-        );
+        assert_eq!(sender.waiter().wait_durable(3, HANG_LIMIT), Ok(3));
         agent.stop_group(GROUP).unwrap();
         agent.shutdown().unwrap();
         assert_ne!(sender.state(), GroupState::Failed);
@@ -3494,13 +3392,7 @@ mod checkpoints {
 
     /// Waits until `sender` admits an event.
     fn admitted(sender: &crate::group::capture::CaptureSender) {
-        for _ in 0..10_000 {
-            if sender.admit().is_ok() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        panic!("never admitted");
+        wait_until("never admitted", || sender.admit().is_ok());
     }
 
     /// #426 re-check P1 and h4: with room for 2 events in flight, 6 end
@@ -3549,11 +3441,7 @@ mod checkpoints {
                 "{name}: the events must end while the checkpoint is written"
             );
             assert!(matches!(ended(&mut handle), LastCheckpoint::Recorded(_)));
-            assert_eq!(
-                sender.waiter().wait_durable(8, Duration::from_secs(10)),
-                Ok(8),
-                "{name}"
-            );
+            assert_eq!(sender.waiter().wait_durable(8, HANG_LIMIT), Ok(8), "{name}");
             agent.stop_group(GROUP).unwrap();
             agent.shutdown().unwrap();
             let agent = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default()).unwrap();
@@ -3633,10 +3521,7 @@ mod checkpoints {
             sender.send(&event(seq), seq).unwrap();
         }
         assert!(matches!(ended(&mut handle), LastCheckpoint::Recorded(_)));
-        assert_eq!(
-            sender.waiter().wait_durable(8, Duration::from_secs(10)),
-            Ok(8)
-        );
+        assert_eq!(sender.waiter().wait_durable(8, HANG_LIMIT), Ok(8));
         agent.stop_group(GROUP).unwrap();
         agent.shutdown().unwrap();
         dir
@@ -3733,10 +3618,7 @@ mod checkpoints {
         assert_eq!(sender.state(), GroupState::Running);
         sender.admit().unwrap();
         sender.send(&event(1), 1).unwrap();
-        assert_eq!(
-            sender.waiter().wait_durable(1, Duration::from_secs(10)),
-            Ok(1)
-        );
+        assert_eq!(sender.waiter().wait_durable(1, HANG_LIMIT), Ok(1));
         agent.stop_group(GROUP).unwrap();
         // Its header now there, starting it as new again is refused.
         assert!(
@@ -3790,10 +3672,7 @@ mod checkpoints {
             .unwrap();
         sender.admit().unwrap();
         sender.send(&event(1), 1).unwrap();
-        assert_eq!(
-            sender.waiter().wait_durable(1, Duration::from_secs(10)),
-            Ok(1)
-        );
+        assert_eq!(sender.waiter().wait_durable(1, HANG_LIMIT), Ok(1));
         agent.stop_group(GROUP).unwrap();
         let restarted = agent.start_group(start_with(&dir, None, policy)).unwrap();
         assert_eq!(restarted.view().durable_group_seq(), 1);
@@ -4102,10 +3981,7 @@ mod checkpoints {
         };
         sender.admit().unwrap();
         sender.send(&event(3), 3).unwrap();
-        assert_eq!(
-            sender.waiter().wait_durable(3, Duration::from_secs(10)),
-            Ok(3)
-        );
+        assert_eq!(sender.waiter().wait_durable(3, HANG_LIMIT), Ok(3));
         agent.stop_group(GROUP).unwrap();
         agent.shutdown().unwrap();
         let stores = store_dir(&dir.join("groups"));
@@ -4126,12 +4002,9 @@ mod checkpoints {
             panic!("not recorded: {:?}", handle.last_checkpoint());
         };
         assert_eq!(next.position, record.end().unwrap());
-        for _ in 0..5000 {
-            if recovered.view().durable_group_seq() >= 3 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the range was not reopened", || {
+            recovered.view().durable_group_seq() >= 3
+        });
         assert_eq!(recovered.view().durable_group_seq(), 3, "reopened at 3");
         agent.stop_group(GROUP).unwrap();
         agent.shutdown().unwrap();
@@ -4168,12 +4041,9 @@ mod checkpoints {
             .unwrap();
         assert!(matches!(ended(&mut handle), LastCheckpoint::Recorded(_)));
         // The range is open at 2, durable: the gap's events were sent.
-        for _ in 0..5000 {
-            if sender.view().durable_group_seq() >= 2 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the range was not opened", || {
+            sender.view().durable_group_seq() >= 2
+        });
         assert_eq!(sender.view().durable_group_seq(), 2);
         // Ten events through an in-flight bound of 2: admitted as the
         // earlier ones become durable.
@@ -4181,10 +4051,7 @@ mod checkpoints {
             admitted(&sender);
             sender.send(&event(seq), seq).unwrap();
         }
-        assert_eq!(
-            sender.waiter().wait_durable(12, Duration::from_secs(10)),
-            Ok(12)
-        );
+        assert_eq!(sender.waiter().wait_durable(12, HANG_LIMIT), Ok(12));
         agent.stop_group(GROUP).unwrap();
         agent.shutdown().unwrap();
         let agent = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default()).unwrap();
@@ -4219,24 +4086,16 @@ mod checkpoints {
         sender.admit().unwrap();
         sender.send(&event(1), 1).unwrap();
         // The journal holds event 1: the write begins once taken.
-        for _ in 0..5000 {
-            if sender.view().complete_recording_seq() >= 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the event was not complete", || {
+            sender.view().complete_recording_seq() >= 1
+        });
         handle
             .checkpoint(1, 7, |buffer| {
                 buffer[..200_000].fill(3);
                 200_000
             })
             .unwrap();
-        for _ in 0..5000 {
-            if !handle.pending() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the checkpoint was not taken", || !handle.pending());
         assert!(!handle.pending(), "taken");
         agent.stop_group(GROUP).unwrap();
         assert_eq!(
@@ -4281,25 +4140,16 @@ mod checkpoints {
                 1,
             )
             .unwrap();
-        for _ in 0..5000 {
-            if sender.state() == GroupState::Ended {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_until("the group did not end", || {
+            sender.state() == GroupState::Ended
+        });
         assert_eq!(sender.state(), GroupState::Ended);
-        let mut refused = false;
-        for _ in 0..5000 {
-            if matches!(
+        wait_until("the checkpoint was not refused", || {
+            matches!(
                 handle.checkpoint(1, 7, |_| 1),
                 Err(crate::group::checkpoint::CheckpointError::Stopped)
-            ) {
-                refused = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(refused, "{:?}", handle.last_checkpoint());
+            )
+        });
         agent.stop_group(GROUP).unwrap();
         agent.shutdown().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -4460,7 +4310,7 @@ fn a_fenced_recording_is_counted() {
             ..start(Chunks::default())
         })
         .unwrap();
-    let event = agent.event(Duration::from_secs(5)).unwrap();
+    let event = agent.event(HANG_LIMIT).unwrap();
     assert_eq!(
         event,
         Event::Ended {
@@ -4555,7 +4405,7 @@ fn an_admission_journal_recorded_into_the_archive_is_sealed_and_verified() {
         }))
         .unwrap();
     assert!(matches!(
-        agent.event(Duration::from_secs(5)).unwrap(),
+        agent.event(HANG_LIMIT).unwrap(),
         Event::Ended { .. }
     ));
     agent.shutdown().unwrap();
@@ -4724,7 +4574,7 @@ fn a_failed_source_still_seals_its_last_range() {
         }))
         .unwrap();
     assert!(matches!(
-        agent.event(Duration::from_secs(5)).unwrap(),
+        agent.event(HANG_LIMIT).unwrap(),
         Event::Ended { .. }
     ));
     agent.shutdown().unwrap();
@@ -4805,7 +4655,7 @@ fn an_index_shortened_below_its_seals_is_reported_at_restart() {
     };
     let agent = ArchiveHandle::spawn(StdDisk, &dir, config).unwrap();
     assert_eq!(
-        agent.event(Duration::from_secs(5)),
+        agent.event(HANG_LIMIT),
         Some(Event::IndexShortened(ShortenedIndex {
             recording: id,
             written: 4096,
@@ -5026,7 +4876,11 @@ fn sealed_bytes_gone_from_the_directory_are_reported_at_every_start() {
                 let agent = spawned.unwrap_or_else(|error| panic!("{label} {run}: {error}"));
                 // The event and its count: at the start that settles.
                 let settling = if run == 0 { shortened } else { None };
-                let wait = Duration::from_millis(if settling.is_some() { 5_000 } else { 100 });
+                let wait = if settling.is_some() {
+                    HANG_LIMIT
+                } else {
+                    Duration::from_millis(100)
+                };
                 assert_eq!(
                     agent.event(wait),
                     settling.map(Event::IndexShortened),
@@ -5596,11 +5450,9 @@ fn a_recording_that_lost_every_seal_is_answered_inconsistent() {
             .max()
     };
     // A head that covers the recording's last seal, signed by a poll.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !sealed().is_some_and(|last| heads().iter().any(|head| head.head.counter >= last)) {
-        assert!(std::time::Instant::now() < deadline, "no head was signed");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_until("no head was signed", || {
+        sealed().is_some_and(|last| heads().iter().any(|head| head.head.counter >= last))
+    });
     let intact = answer(agent.post_verify(id)).unwrap().unwrap();
     agent.shutdown().unwrap();
     assert!(
@@ -6420,28 +6272,16 @@ fn a_verification_never_holds_a_replay() {
     assert_eq!(seen.lock().unwrap().bytes, all);
     assert!(verify.try_answer().is_none(), "the verification is held");
     let second = agent.post_verify(id).unwrap();
-    let mut refused = None;
-    for _ in 0..5000 {
-        refused = second.try_answer();
-        if refused.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let refused = wait_for("the second verification was not answered", || {
+        second.try_answer()
+    });
     assert!(matches!(
         refused,
-        Some(Ok(Err(crate::server::RetentionAnswer::Error(_))))
+        Ok(Err(crate::server::RetentionAnswer::Error(_)))
     ));
     gate.store(false, Ordering::Release);
-    let mut verified = None;
-    for _ in 0..5000 {
-        verified = verify.try_answer();
-        if verified.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let ranges = verified.unwrap().unwrap().unwrap();
+    let verified = wait_for("the verification did not answer", || verify.try_answer());
+    let ranges = verified.unwrap().unwrap();
     assert!(!ranges.is_empty());
     assert_eq!(ranges.first().unwrap().start, 0);
     assert_eq!(ranges.last().unwrap().end, end);
@@ -6655,14 +6495,17 @@ fn a_verification_retried_on_its_answer_is_not_refused() {
     let dir = temp_dir("verify-retry");
     let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
     let (id, _) = sealed_recording(&agent);
+    // Polled closer than `wait_for` does: a second verification posted long
+    // after the answer would miss the race.
     let answered = |verify: &Posted<retention::Verified>| {
-        for _ in 0..10_000 {
+        let begun = std::time::Instant::now();
+        loop {
             if let Some(answer) = verify.try_answer() {
                 return answer;
             }
+            assert!(begun.elapsed() < HANG_LIMIT, "no answer in {HANG_LIMIT:?}");
             std::thread::sleep(Duration::from_micros(100));
         }
-        panic!("no answer");
     };
     let mut verify = agent.post_verify(id).unwrap();
     for round in 0..50 {
@@ -6703,7 +6546,7 @@ fn a_stopped_recording_replicates_on_demand() {
     let mut bytes = Vec::new();
     let mut sealed_to = 0;
     let mut last = None;
-    while let Ok(message) = messages.recv_timeout(Duration::from_secs(5)) {
+    while let Some(message) = next_or_end(&messages) {
         match message {
             Outgoing::Bytes {
                 start,
@@ -6776,17 +6619,15 @@ fn a_stopped_replication_drops_its_output_and_reports_itself_gone() {
     }))
     .unwrap();
     let mut last = None;
-    while let Ok(message) = messages.recv_timeout(Duration::from_secs(5)) {
+    while let Some(message) = next_or_end(&messages) {
         if let Outgoing::Status(status) = message {
             last = Some(status.state);
         }
     }
     assert_eq!(last, Some(State::Stopped));
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while answer(agent.post_replication_active(9)).unwrap() {
-        assert!(std::time::Instant::now() < deadline, "still active");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until("the replication was not gone", || {
+        !answer(agent.post_replication_active(9)).unwrap()
+    });
     agent.shutdown().unwrap();
 }
 
@@ -6884,12 +6725,12 @@ fn a_steady_continuous_replication_allocates_nothing() {
         while sealed < end {
             // karyos#1434: which of the two ended the wait, and how far
             // the replication got. A status is due every second, so a
-            // timeout means the agent ran no replication duty for 5 s;
+            // timeout means the agent ran no replication duty all that time;
             // a disconnection comes at once, when it drops the stream.
-            let message = match messages.recv_timeout(Duration::from_secs(5)) {
+            let message = match messages.recv_timeout(HANG_LIMIT) {
                 Ok(message) => message,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
-                    "no replication message for 5 s at frame {frame} \
+                    "no replication message for {HANG_LIMIT:?} at frame {frame} \
                      (received {received}, sealed {sealed})"
                 ),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!(
@@ -6939,16 +6780,10 @@ fn a_steady_continuous_replication_allocates_nothing() {
     agent.shutdown().unwrap();
 }
 
-/// The answer to a posted retention command, waiting up to five seconds.
+/// The answer to a posted retention command.
+#[track_caller]
 fn answered<T>(posted: Result<Posted<T>, AgentError>) -> T {
-    let posted = posted.unwrap();
-    for _ in 0..5000 {
-        if let Some(answer) = posted.try_answer() {
-            return answer.unwrap();
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    panic!("no answer");
+    answer(posted).unwrap()
 }
 
 /// karyos#1093: with a retention policy, a purge runs through the
@@ -7117,21 +6952,17 @@ fn a_purge_waits_for_the_verification_of_its_recording() {
         RetentionAnswer::Refused(super::retention::VERIFICATION_RUNNING.to_owned())
     );
     gate.store(false, Ordering::Release);
-    for _ in 0..5000 {
-        if verify.try_answer().is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_until("the verification did not answer", || {
+        verify.try_answer().is_some()
+    });
     // The flag clears just after the answer is sent.
-    let mut answer = RetentionAnswer::Done;
-    for request in 2..5000 {
-        answer = answered(agent.post_purge(id, end, request, 9));
-        if answer != RetentionAnswer::Refused(super::retention::VERIFICATION_RUNNING.to_owned()) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let mut request = 1;
+    let answer = wait_for("the verification was not over", || {
+        request += 1;
+        let answer = answered(agent.post_purge(id, end, request, 9));
+        let running = RetentionAnswer::Refused(super::retention::VERIFICATION_RUNNING.to_owned());
+        (answer != running).then_some(answer)
+    });
     assert_eq!(answer, RetentionAnswer::Refused("not_expired".to_owned()));
     agent.shutdown().unwrap();
     remove_released(&dir);
@@ -7697,7 +7528,7 @@ fn a_start_removes_the_segments_a_crash_left_below_the_floor() {
         }))
         .unwrap();
     assert!(matches!(
-        agent.event(Duration::from_secs(5)).unwrap(),
+        agent.event(HANG_LIMIT).unwrap(),
         Event::Ended { .. }
     ));
     agent.shutdown().unwrap();
@@ -7883,7 +7714,7 @@ fn immutable_segments_are_released_only_by_a_purge() {
         }))
         .unwrap();
     assert!(matches!(
-        agent.event(Duration::from_secs(5)).unwrap(),
+        agent.event(HANG_LIMIT).unwrap(),
         Event::Ended { .. }
     ));
     let end = u64::try_from(all.len()).unwrap();
@@ -8274,13 +8105,7 @@ fn two_segments_recorded(name: &str) -> (PathBuf, u64, u64) {
             .iter()
             .any(|record| record.kind.is_range() && record.subject == id && record.end == 8192)
     };
-    for _ in 0..5000 {
-        if sealed_first() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(sealed_first(), "no seal ends at 8192");
+    wait_until("no seal ends at 8192", sealed_first);
     // The second write, read once the gate opens; the source then waits
     // again, with nothing left.
     waiting.store(false, Ordering::Release);
@@ -9038,17 +8863,6 @@ mod sealing_stops {
         }
     }
 
-    /// Waits until `met`, at most five seconds.
-    fn until(what: &str, mut met: impl FnMut() -> bool) {
-        for _ in 0..5000 {
-            if met() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        panic!("{what}");
-    }
-
     /// The segment seals of `id` in the journal of `dir`, read as a
     /// verifier reads them, beside a running Archive too.
     fn segment_seals(dir: &Path, id: u64) -> Vec<(SealKind, u64, u64)> {
@@ -9066,14 +8880,12 @@ mod sealing_stops {
 
     /// The first `SealingStopped` event, waiting for it.
     fn stopped_event(agent: &ArchiveHandle) -> SealingStopped {
-        for _ in 0..5000 {
+        wait_for("no event of a stopped sealing", || {
             match agent.try_event() {
-                Some(Event::SealingStopped(stopped)) => return stopped,
-                Some(_) => {}
-                None => std::thread::sleep(Duration::from_millis(1)),
+                Some(Event::SealingStopped(stopped)) => Some(stopped),
+                _ => None,
             }
-        }
-        panic!("no event of a stopped sealing");
+        })
     }
 
     /// An async recording under `policy` that records [`LOSS`] beside a
@@ -9132,7 +8944,7 @@ mod sealing_stops {
         wait(&whole_drained);
         if sealed > 0 {
             // What it wrote before the loss is durable, and sealed.
-            until("the bytes before the loss were not sealed", || {
+            wait_until("the bytes before the loss were not sealed", || {
                 segment_seals(&dir, lossy).last() == Some(&(SealKind::OpenSegment, 0, sealed))
             });
         }
@@ -9143,7 +8955,7 @@ mod sealing_stops {
             // The range due after the loss holds it: reported while the
             // recording goes on, and once, though the range comes due
             // again at every interval.
-            until("the stopped sealing was not counted", || {
+            wait_until("the stopped sealing was not counted", || {
                 agent.sealing_stopped() == 1
             });
             std::thread::sleep(Duration::from_millis(50));
@@ -9156,7 +8968,7 @@ mod sealing_stops {
         assert_eq!((ended.position, ended.incomplete), (END, true));
         agent.stop(required).unwrap();
         agent.stop(whole).unwrap();
-        until("the stopped sealing was not counted", || {
+        wait_until("the stopped sealing was not counted", || {
             agent.sealing_stopped() == 1
         });
         let stops = agent.sealing_stops();
@@ -9306,14 +9118,14 @@ mod sealing_stops {
             })
             .unwrap();
         let sealed_to = |end: u64| segment_seals(&dir, id).last().map(|seal| seal.2) == Some(end);
-        until("the first chunk was not sealed", || sealed_to(960));
+        wait_until("the first chunk was not sealed", || sealed_to(960));
         assert_eq!(agent.sealing_stopped(), 0);
         for (round, end) in [(1_u64, 1920_u64), (2, 2880)] {
             // The next read of the recording's data fails, once: that of
             // the range the next chunk makes due.
             disk.fail_next(1);
             let _ = allowed.fetch_add(1, Ordering::AcqRel);
-            until("the read that failed was not reported", || {
+            wait_until("the read that failed was not reported", || {
                 agent.sealing_stopped() == round
             });
             let stopped = SealingStopped::new(id, end - 960, end, SealingStop::ReadFailed);
@@ -9321,7 +9133,7 @@ mod sealing_stops {
             assert_eq!(stopped_event(&agent), stopped, "{round}");
             assert_eq!(disk.left(), 0, "{round}");
             // The next interval reads the range again, and seals it.
-            until("the range was not sealed by a later read", || {
+            wait_until("the range was not sealed by a later read", || {
                 sealed_to(end)
             });
             // Once: the reads that followed did not fail.
@@ -9371,13 +9183,13 @@ mod sealing_stops {
                 ..start(Chunks::default())
             })
             .unwrap();
-        until("the first chunk was not sealed", || {
+        wait_until("the first chunk was not sealed", || {
             segment_seals(&dir, id).last().map(|seal| seal.2) == Some(960)
         });
         // Every read of the recording's data fails from here on.
         disk.fail_next(1 << 32);
         let _ = allowed.fetch_add(1, Ordering::AcqRel);
-        until("the read that failed was not reported", || {
+        wait_until("the read that failed was not reported", || {
             agent.sealing_stopped() == 1
         });
         let retried = SealingStopped::new(id, 960, 1920, SealingStop::ReadFailed);
@@ -9385,11 +9197,11 @@ mod sealing_stops {
         assert_eq!(stopped_event(&agent), retried);
         // Read again at every interval, and failing each time: once.
         let left = disk.left();
-        until("the range was not read again", || disk.left() + 3 <= left);
+        wait_until("the range was not read again", || disk.left() + 3 <= left);
         assert_eq!(agent.sealing_stopped(), 1);
         let ended = agent.stop(id).unwrap();
         assert_eq!((ended.position, ended.incomplete), (1920, false));
-        until("the stop for good was not reported", || {
+        wait_until("the stop for good was not reported", || {
             agent.sealing_stopped() == 2
         });
         let unreadable = SealingStopped::new(id, 960, 1920, SealingStop::Unreadable);
@@ -9436,7 +9248,7 @@ mod sealing_stops {
             ids.push(id);
         }
         for &id in &ids {
-            until("the recording was not sealed", || {
+            wait_until("the recording was not sealed", || {
                 segment_seals(&dir, id).last().map(|seal| seal.2) == Some(1920)
             });
             agent.stop(id).unwrap();

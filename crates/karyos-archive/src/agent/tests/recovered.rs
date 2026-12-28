@@ -888,7 +888,7 @@ fn a_recording_sealed_at_recovery_replicates_to_its_end() {
         let mut bytes = Vec::new();
         let mut ranges = Vec::new();
         let mut last = None;
-        while let Ok(message) = messages.recv_timeout(Duration::from_secs(5)) {
+        while let Some(message) = next_or_end(&messages) {
             match message {
                 Outgoing::Bytes {
                     start,
