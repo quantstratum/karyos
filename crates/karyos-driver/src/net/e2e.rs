@@ -1900,9 +1900,10 @@ fn nak_copies_reach_control_group_when_image_exists_before_join() {
         return;
     }
 
+    #[derive(Debug)]
     struct SharedStepClock(Arc<AtomicU64>);
-    impl crate::Clock for SharedStepClock {
-        fn now_ns(&self) -> u64 {
+    impl crate::clock::MonotonicClock for SharedStepClock {
+        fn now(&mut self) -> u64 {
             self.0.load(Ordering::Relaxed)
         }
     }
