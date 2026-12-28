@@ -810,11 +810,13 @@ pub enum TxItemOutcome {
     /// are not this one:
     ///
     /// - **Taken:** the kernel or the device has read the item. For sockets that
-    ///   is over when the send call returns. A device can do it later, and no
-    ///   report says when. Only a managed guard needs to know
+    ///   is over when the send call returns. A device can do it later or, when the
+    ///   operation is cancelled or fails, never, and no report says when. Only a
+    ///   managed guard needs to know
     ///   ([`Backend::supports_managed_guards`](driver::Backend::supports_managed_guards)).
-    /// - **Released:** the storage of the item is free again, as `release` says.
-    ///   It comes with the taking or after it, and does not say that the
+    /// - **Released:** the backend, the kernel and the device can no longer reach
+    ///   the storage of the item, so it is free again, as `release` says. That
+    ///   can come without the item ever being read, and does not say that the
     ///   datagram is on the wire.
     Submitted {
         /// When the item's storage is released.

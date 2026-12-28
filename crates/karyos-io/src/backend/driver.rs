@@ -485,8 +485,9 @@ pub enum Progress {
     More,
     /// Nothing more to do now, for example while a handle of
     /// [`RxHalf::share_recv`] still lives ([`Seat::close`]): call again in
-    /// the next duty cycle. The backend bounds how long it answers this, and
-    /// then answers [`Done`](Self::Done) or an error.
+    /// the next duty cycle. The backend bounds how long it takes from here to
+    /// [`Done`](Self::Done) or an error. [`More`](Self::More) may come in between,
+    /// when what it waited for gives more items than one report holds.
     ///
     /// The driver has no bound of its own for it
     /// ([`Backend::detach_bound`] is about halves that do not come back). Over a
