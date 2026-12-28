@@ -81,16 +81,16 @@ pub enum IntegrityError {
     /// An earlier append failed part way; reopen the journal to recover.
     #[error("an earlier append failed; the journal must be reopened")]
     Poisoned,
-    /// The file's exclusive lock is held: one writer per journal or ledger
-    /// file. Nothing was read or written.
+    /// The file's exclusive lock could not be taken: one writer per journal
+    /// or ledger file. Nothing was read or written.
     ///
     /// Most likely another handle has the file open. It can also be a handle
     /// that this process closed a moment ago: a child it spawned shares the
     /// lock until its exec, which a disk busy with syncs can delay beyond
     /// [`LOCK_SPAWN_WINDOW`]. A caller that closed its own handle may try
     /// again. An open that keeps losing the file's creation to others that
-    /// remove it again returns this too, without waiting for the window.
-    #[error("the file is locked: another handle has it open, or one closed a moment ago")]
+    /// remove it again returns this too, without a try of the lock.
+    #[error("the file's exclusive lock could not be taken")]
     Locked,
     /// The journal handle does not hold every record on disk: another
     /// handle appended since it was opened. Nothing was cut or written.

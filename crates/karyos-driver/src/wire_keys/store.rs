@@ -97,8 +97,10 @@ pub trait Files {
     ///
     /// [`FileError::Refused`] when the commit fails.
     fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<(), FileError>;
-    /// Takes the directory's exclusive lock without waiting, held for as
-    /// long as this handle lives.
+    /// Takes the directory's exclusive lock, held for as long as this handle
+    /// lives. It never waits for long: on the real directory a held lock is
+    /// tried again for at most
+    /// [`karyos_sys::spawn_window::LOCK_SPAWN_WINDOW`].
     ///
     /// # Errors
     ///
@@ -210,11 +212,11 @@ pub enum StoreError {
     /// Writing the initial state failed.
     #[error("the key state could not be written")]
     Commit,
-    /// The state directory's lock could not be taken: another store holds
-    /// it, or one closed a moment ago and a child this process spawned still
-    /// shares it ([`karyos_sys::spawn_window`]). A caller that closed its
-    /// own store may try again.
-    #[error("the key state cannot be locked: another store uses it, or one closed a moment ago")]
+    /// The state directory's lock could not be taken. Another store may hold
+    /// it, or one that closed a moment ago, whose lock a spawned child still
+    /// shares ([`karyos_sys::spawn_window`]): then the caller may try again.
+    /// An error of the operating system ends here too.
+    #[error("the lock of the key state could not be taken: another store may hold it")]
     Locked,
 }
 

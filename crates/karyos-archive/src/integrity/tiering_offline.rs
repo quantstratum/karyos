@@ -5,8 +5,10 @@
 //!
 //! [`Offline::open`] takes the Archive's own locks (the integrity journal,
 //! the operations journal, the pending holds' markers and the policy
-//! book) and never waits for them: a live directory is refused with
-//! [`OfflineError::Live`] and nothing changes. The object store is the
+//! book). A held lock is tried again for at most
+//! [`LOCK_SPAWN_WINDOW`](super::journal::LOCK_SPAWN_WINDOW): a live
+//! directory is refused with [`OfflineError::Live`] after it, and nothing
+//! was tiered. The object store is the
 //! caller's, behind [`ObjectStore`], so nothing here reaches object
 //! storage by itself.
 //!
@@ -45,11 +47,11 @@ use crate::segment::{SegmentError, SegmentStore, SyncPolicy};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum OfflineError {
-    /// A lock of the directory is held: by a running Archive, or for a
-    /// moment after one closed ([`karyos_sys::spawn_window`]), so without a
-    /// running Archive the caller may try again. Nothing was tiered.
+    /// A lock of the directory could not be taken
+    /// ([`IntegrityError::Locked`]): most likely a running Archive holds it.
+    /// Without one, the caller may try again. Nothing was tiered.
     #[error(
-        "the archive directory is locked: stop the karyosd that runs on it, or try again if none does"
+        "the locks of the archive directory could not be taken: stop any karyosd that runs on it, or try again"
     )]
     Live,
     /// The location given is not the one the Archive records for its own
@@ -286,15 +288,16 @@ fn read_file<D: Disk>(disk: &mut D, path: &Path) -> Result<Vec<u8>, OfflineError
 }
 
 impl<D: Disk + Clone> Offline<D> {
-    /// Opens the Archive in `dir` offline: takes its locks without
-    /// waiting, raises before any scan a start an offload record left
-    /// unraised, and reads its catalog, holds, intents and policies.
+    /// Opens the Archive in `dir` offline: takes its locks, each tried for
+    /// at most [`LOCK_SPAWN_WINDOW`](super::journal::LOCK_SPAWN_WINDOW)
+    /// while it is held, raises before any scan a start an offload record
+    /// left unraised, and reads its catalog, holds, intents and policies.
     /// `immutability` releases a segment's files before their removal.
     ///
     /// # Errors
     ///
-    /// [`OfflineError::Live`] when a lock stays held, as a running Archive
-    /// holds them, with nothing tiered; the journals', the ledgers' and the
+    /// [`OfflineError::Live`] when a lock cannot be taken, as while an
+    /// Archive runs, with nothing tiered; the journals', the ledgers' and the
     /// catalog's errors.
     pub fn open(
         disk: D,

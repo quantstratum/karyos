@@ -10,10 +10,11 @@
   holds nearly always, not always: a caller that closed its own handle may
   see `Locked`, and may try again. The messages of
   `IntegrityError::Locked`, the calibration journal's
-  `JournalError::Locked`, `OfflineError::Live` and the wire keys'
-  `StoreError::Locked` changed; no variant did.
+  `JournalError::Locked`, `OfflineError::Live`, the wire keys'
+  `StoreError::Locked` and `SecureDirError::Locked` changed; no variant
+  did.
 - The test that opens a journal again while processes start runs in a test
   binary of its own, so its children no longer hold the locks of the other
   tests of `karyos-archive`. A new test beside it gives a child the lock of
-  a closed journal and of a closed ledger, so it fails without the retry
-  every time (karyos#1693).
+  a closed journal and of a closed ledger until an open was refused once, so
+  it fails without the retry every time (karyos#1693).
