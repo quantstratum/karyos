@@ -385,7 +385,7 @@ const DEFECTS: [(Defect, &[&str]); 93] = [
         Defect::NamesNoInterface,
         &["halves_send_to_groups_or_say_so"],
     ),
-    (Defect::MovesInterface, &["halves_send_to_groups_or_say_so"]),
+    (Defect::LosesInterface, &["halves_send_to_groups_or_say_so"]),
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],

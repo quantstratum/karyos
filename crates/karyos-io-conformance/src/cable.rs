@@ -71,8 +71,8 @@ pub enum Defect {
     HidesInterface,
     /// It says 0, which is no interface.
     NamesNoInterface,
-    /// It says another one after a reset, although its address has not moved.
-    MovesInterface,
+    /// It says so at the open and no longer after a reset.
+    LosesInterface,
     /// A claimed slot that is dropped never comes back.
     SlotLost,
     /// Items that a full report has no room for are lost.
@@ -846,7 +846,7 @@ impl Cable {
         let interface = match defect {
             Some(Defect::HidesInterface) => None,
             Some(Defect::NamesNoInterface) => Some(0),
-            Some(Defect::MovesInterface) if endpoint.epoch != BackendEpoch::FIRST => Some(2),
+            Some(Defect::LosesInterface) if endpoint.epoch != BackendEpoch::FIRST => None,
             _ => Some(1),
         };
         let capabilities = snapshot(endpoint, interface);

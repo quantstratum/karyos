@@ -823,8 +823,8 @@ fn two_ways<H: Harness>(harness: &mut H) -> Done {
 /// open, or at the reopen, where it looks for the interface again and can find
 /// none. The suite sends nothing to the group: it sees neither the interface nor
 /// the TTL on the wire, only the index that the backend names. A backend that
-/// isolates paths has to name one. It is not 0 and, as no address moves here, the
-/// same after a reset.
+/// isolates paths has to name one, also after a reset, and it is never 0. It can be
+/// another one then: an address can move.
 fn groups<H: Harness>(harness: &mut H) -> Done {
     let mut backend = harness.backend()?;
     let mut request = EndpointRequest::new(SocketAddr::new(harness.address(), 0));
@@ -842,19 +842,17 @@ fn groups<H: Harness>(harness: &mut H) -> Done {
     let isolates = backend.isolates_paths();
     let side = Side::with(backend, opened, harness.limit())?;
     let (mut here, mut there) = beside_a_peer(harness, side)?;
-    let first = here.tx.capabilities().interface;
     request.local = here.local;
     let group = SocketAddr::new(a_group(here.local.ip()), 4000);
     for turn in ["at first", "after a reset"] {
-        let interface = here.tx.capabilities().interface;
-        match interface {
+        match here.tx.capabilities().interface {
             None if isolates => {
                 return Err(format!(
                     "{turn}: the backend isolates paths and names no interface for groups"
                 ));
             }
             Some(0) => return Err(format!("{turn}: the interface for groups has the index 0")),
-            _ => same("the interface for groups after a reset", &interface, &first)?,
+            _ => {}
         }
         let (route, queue) =
             open_queue(&mut here.tx, group).map_err(|error| format!("{turn}: {error}"))?;
