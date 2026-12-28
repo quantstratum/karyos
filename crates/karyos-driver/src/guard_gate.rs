@@ -824,9 +824,9 @@ pub struct GuardGate {
     /// cutoff check uses.
     now: u64,
     /// The managed guard's handoff: the clock each check reads, the
-    /// declared bound `σ` on a handoff, the cutoff of the batch last
-    /// permitted, and whether a late exposure stopped this gate (karyos#683,
-    /// design §4).
+    /// declared bound `σ` on a handoff, what the batch last permitted was
+    /// checked with, and whether a late exposure stopped this gate
+    /// (karyos#683, design §4).
     handoff: Handoff,
 }
 
@@ -835,8 +835,16 @@ pub struct GuardGate {
 struct Handoff {
     clock: fn() -> u64,
     bound: u64,
-    checked: Option<u64>,
+    checked: Option<Checked>,
     breached: bool,
+}
+
+/// The clock reading that a check compared with its cutoff: the handoff is
+/// measured from it (karyos#1699).
+#[derive(Debug, Clone, Copy)]
+struct Checked {
+    at: u64,
+    cutoff: u64,
 }
 
 /// The host clock a managed gate's check reads; on a host without one, the
@@ -1572,10 +1580,10 @@ impl GuardGate {
     /// Each check reads the host clock afresh and compares it with the
     /// cutoff, and the backend reports each handoff
     /// ([`SenderGate::handed_over`]): one that returns at or past the
-    /// batch's cutoff, takes longer than `handoff_bound` (the declared
-    /// `σ`), or whose times could not be read is a late exposure. The gate
-    /// then exposes nothing more and reports it in the lease cell, for the
-    /// driver to latch (stage 2b).
+    /// batch's cutoff or longer than `handoff_bound` (the declared `σ`)
+    /// after that reading, or whose times could not be read, is a late
+    /// exposure. The gate then exposes nothing more and reports it in the
+    /// lease cell, for the driver to latch (stage 2b).
     pub fn set_lease(
         &mut self,
         lease: Option<Arc<karyos_sys::guard_lease::LeaseCell>>,
@@ -1608,10 +1616,10 @@ impl GuardGate {
     /// Whether the lease, if any, admits open epoch `epoch` now: the word
     /// still at it, the latch clear, the clock before the cutoff. A read
     /// that overlaps the driver's write refuses. "Now" is the cycle's
-    /// timestamp, from the last [`GuardGate::set_now`]: the check that
-    /// bounds the exposure itself is the backend handoff's, with its own
-    /// clock reading immediately before the send (stage 2b, design §4);
-    /// this one only stops a cycle from offering work.
+    /// timestamp, from the last [`GuardGate::set_now`]: the exposure itself
+    /// is bounded from the fresh clock reading of [`SenderGate::check`]
+    /// (stage 2b, design §4); this one only stops a cycle from offering
+    /// work.
     fn lease_admits(&self, epoch: u64) -> bool {
         self.lease.as_ref().is_none_or(|lease| {
             lease
@@ -1780,7 +1788,7 @@ impl GuardGate {
             let admitted = read.filter(|read| read.admits(state.epoch, now));
             match admitted {
                 Some(read) if !self.handoff.breached => {
-                    self.handoff.checked = read.cutoff;
+                    self.handoff.checked = read.cutoff.map(|cutoff| Checked { at: now, cutoff });
                 }
                 _ => return false,
             }
@@ -1950,16 +1958,21 @@ impl GuardGate {
     }
 
     /// A managed gate's handoff (design §4): a late one stops the gate and
-    /// is reported in the lease cell.
+    /// is reported in the lease cell. It is measured from the reading of its
+    /// check, so a sender held between the two is seen (karyos#1699). The
+    /// backend's own `t0` has to lie between that reading and `t1`: without it
+    /// the times are not those of one clock, and nothing is bounded.
     fn judge_handoff(&mut self, handoff: karyos_io::backend::Handoff) {
-        let (Some(lease), Some(cutoff)) = (self.lease.as_ref(), self.handoff.checked.take()) else {
+        let (Some(lease), Some(checked)) = (self.lease.as_ref(), self.handoff.checked.take())
+        else {
             return;
         };
         let late = match (handoff.t0, handoff.t1) {
             (Some(t0), Some(t1)) => {
-                t1 >= cutoff
+                t1 >= checked.cutoff
+                    || !(checked.at..=t1).contains(&t0)
                     || t1
-                        .checked_sub(t0)
+                        .checked_sub(checked.at)
                         .is_none_or(|took| took > self.handoff.bound)
             }
             _ => true,
@@ -1967,9 +1980,9 @@ impl GuardGate {
         if late {
             self.handoff.breached = true;
             lease.report_breach(karyos_sys::guard_lease::Breach {
-                t0: handoff.t0.unwrap_or(u64::MAX),
+                t0: checked.at,
                 t1: handoff.t1.unwrap_or(u64::MAX),
-                cutoff,
+                cutoff: checked.cutoff,
             });
         }
     }

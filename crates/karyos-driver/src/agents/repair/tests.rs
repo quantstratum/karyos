@@ -1037,6 +1037,8 @@ fn a_managed_guards_lease_holds_repairs_at_the_cutoff_and_when_latched() {
     rig.path.guard(spec, 0).unwrap();
     // The first sends' check reads this clock, before the cutoff.
     rig.path.set_guard_lease_clock(early_clock);
+    // The two sends and the repair, handed over at the time of their check.
+    rig.observer.push_monotonic_ns(&[early_clock(); 6]);
     rig.publish(2);
     let sent = rig.datagrams().len();
     assert_eq!(sent, 2, "sent before the cutoff");
