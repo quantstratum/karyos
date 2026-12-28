@@ -295,9 +295,13 @@ fn greet<S: Backend, R: Backend>(from: &mut Side<S>, to: &mut Side<R>) -> Done {
 }
 
 /// The tickets of what a flush submitted.
-fn submitted(report: &mut TxReport) -> impl Iterator<Item = TxTicket> {
-    drain(report)
-        .into_iter()
+fn submitted(report: &mut TxReport) -> Vec<TxTicket> {
+    submitted_of(&drain(report)).collect()
+}
+
+fn submitted_of(entries: &[TxEntry]) -> impl Iterator<Item = TxTicket> {
+    entries
+        .iter()
         .filter(|entry| matches!(entry.outcome, TxItemOutcome::Submitted { .. }))
         .map(|entry| entry.ticket)
 }
@@ -1256,7 +1260,7 @@ fn in_order<H: Harness>(harness: &mut H) -> Done {
                 let mut report = TxReport::new();
                 let stop = flush(&mut here.tx, queue, permit, &mut report);
                 same("the stop of a flush", &stop, &FlushStop::Exposed)?;
-                let tickets: Vec<_> = submitted(&mut report).collect();
+                let tickets = submitted(&mut report);
                 let wanted: Vec<_> = some.iter().map(|item| item.ticket).collect();
                 same("what a flush submitted", &tickets, &wanted)?;
                 here.sent.extend(tickets);
