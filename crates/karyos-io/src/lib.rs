@@ -7,7 +7,8 @@
 //! `karyos/design/sockets-backend.md` sections 3.1 to 3.7 ([`backend`]),
 //! the sockets system call seam with its scripted test double, the sockets
 //! endpoint state machine over that seam and its implementations over
-//! `rustix` on Linux and `std::net` on macOS ([`sockets`]); lane
+//! `rustix` on Linux and `std::net` with three options of `rustix` on macOS
+//! ([`sockets`]); lane
 //! selection at submission ([`lanes`]); and, on Linux behind the `uring`
 //! and `xdp` features, the `io_uring` datagram backend and the AF_XDP
 //! copy-mode backend (`uring`, `xdp`).
