@@ -587,10 +587,14 @@ impl EndpointRequest {
 ///
 /// The source port is the bound port of the endpoint.
 ///
-/// A chosen interface and the source address stay for the epoch, also when the
-/// address moves to another interface or goes away. If sending becomes impossible,
-/// it fails as any send does, and the backend does not choose another interface. A
-/// reopen looks for the interface again.
+/// An interface fixed by a specified local address or a nonzero local scope ID
+/// stays fixed for the epoch, also when the address moves to another interface or
+/// goes away. A specified local address stays the source address. With an
+/// unspecified local address, the backend may select the source address for each
+/// datagram. Without either constraint, it may also select the interface for each
+/// datagram, subject to the scope of the destination. If sending under these
+/// constraints becomes impossible, it fails as any send does. A reopen resolves
+/// the interface again.
 ///
 /// **No membership.** Sending to a group needs no join, for no group. The backend
 /// joins none for this. It is not promised that nothing sent to a group arrives
@@ -667,9 +671,9 @@ pub trait TxHalf: TxBackend {
     /// neither, the answer is [`RouteError::Unsupported`]. The endpoint does not
     /// need to have joined this group.
     ///
-    /// A scope ID other than 0 in the group must name the chosen interface. If none
-    /// was chosen at the open, it selects the interface for this route. A backend
-    /// that cannot do that, or a scope ID that names another interface, is
+    /// A scope ID other than 0 in the group must name the interface that is fixed for
+    /// the epoch. If the request fixed none, it selects the interface for this route.
+    /// A backend that cannot do that, or a scope ID that names another interface, is
     /// `Unsupported`.
     ///
     /// # Errors
