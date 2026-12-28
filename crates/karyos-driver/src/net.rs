@@ -1118,7 +1118,8 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     last_open_failure: Option<(SocketAddr, crate::agents::endpoints::EndpointError)>,
     /// [`Backend::isolates_paths`], read once at the start.
     paths_isolated: bool,
-    /// [`Backend::supports_managed_guards`], read once at the start.
+    /// Whether a publication may name a managed guard
+    /// (`Endpoints::supports_managed_guards`), read once at the start.
     managed_guards: bool,
     /// Channels with `paths` refused because they cannot be isolated.
     paths_refused: u64,

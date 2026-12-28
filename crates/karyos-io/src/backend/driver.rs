@@ -359,6 +359,11 @@ pub trait Backend: 'static {
     ///   from its own reading in the check, so an earlier delay is not hidden.
     /// - At `t1` the kernel or the device has taken every datagram that this flush
     ///   gives it. A route on which it takes them from a ring at a time that the
+    /// On a host that is not Linux the driver refuses such a publication whatever
+    /// the backend answers: its gate has no clock there yet and would never permit
+    /// a send. A backend may answer `true` there all the same. A later release can
+    /// then serve it.
+    ///
     ///   half does not see gives no such time.
     /// - What a flush did not expose leaves only after a new check of the gate.
     ///

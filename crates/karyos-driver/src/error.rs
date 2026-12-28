@@ -445,7 +445,8 @@ pub enum DriverError {
     /// A network publication named a managed guard, and the backend does not
     /// bound its handoffs
     /// ([`Backend::supports_managed_guards`](karyos_io::backend::driver::Backend::supports_managed_guards);
-    /// karyos#683, design §4). Never a silent fallback.
+    /// karyos#683, design §4), or the host is not Linux: the gate of a managed
+    /// guard has no clock there. Never a silent fallback.
     #[error("a managed guard cannot use this backend: its handoffs cannot be bounded")]
     ManagedRouteUnsupported,
     /// A guard of that name already exists.

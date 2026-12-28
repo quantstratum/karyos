@@ -511,7 +511,8 @@ pub struct Endpoints<B: Backend> {
     detach_bound: Option<Duration>,
     /// [`Backend::isolates_paths`], asked once.
     isolates_paths: bool,
-    /// [`Backend::supports_managed_guards`], asked once.
+    /// [`Backend::supports_managed_guards`], asked once, and `false` on a host
+    /// where the gate has no clock.
     supports_managed_guards: bool,
     max: usize,
     next: Option<InstanceId>,
@@ -593,7 +594,8 @@ impl<B: Backend> Endpoints<B> {
             entries: Vec::with_capacity(max),
             detach_bound: backend.detach_bound(),
             isolates_paths: backend.isolates_paths(),
-            supports_managed_guards: backend.supports_managed_guards(),
+            supports_managed_guards: backend.supports_managed_guards()
+                && crate::guard_gate::HAS_HOST_CLOCK,
             backend,
             max,
             next: Some(InstanceId::FIRST),
@@ -1119,7 +1121,9 @@ impl<B: Backend> Endpoints<B> {
         self.isolates_paths
     }
 
-    /// The answer of [`Backend::supports_managed_guards`].
+    /// Whether a network publication may name a managed guard: the backend
+    /// answers so ([`Backend::supports_managed_guards`]), and the gate has a
+    /// clock on this host.
     pub(crate) const fn supports_managed_guards(&self) -> bool {
         self.supports_managed_guards
     }
