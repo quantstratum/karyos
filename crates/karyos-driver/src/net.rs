@@ -1119,6 +1119,8 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     last_open_failure: Option<(SocketAddr, crate::agents::endpoints::EndpointError)>,
     /// [`Backend::isolates_paths`], read once at the start.
     paths_isolated: bool,
+    /// [`Backend::supports_managed_guards`], read once at the start.
+    managed_guards: bool,
     /// Channels with `paths` refused because they cannot be isolated.
     paths_refused: u64,
     /// Later paths of subscriptions that could not be held.
@@ -1226,6 +1228,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         Ok(Self {
             links,
             paths_isolated: endpoints.isolates_paths(),
+            managed_guards: endpoints.supports_managed_guards(),
             endpoints,
             images: ImageTable::new(config.agents.sessions.max_images, config.images),
             agents,
@@ -2374,6 +2377,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
 
     pub(crate) fn paths_isolated(&self) -> bool {
         self.paths_isolated
+    }
+
+    /// Whether a publication may name a managed guard.
+    pub(crate) fn carries_managed_guards(&self) -> bool {
+        self.managed_guards
     }
 
     /// Whether a conflated view of an unreliable channel may open: its

@@ -433,6 +433,10 @@ impl<B: Backend> Backend for Watched<B> {
         self.backend.isolates_paths()
     }
 
+    fn supports_managed_guards(&self) -> bool {
+        self.backend.supports_managed_guards()
+    }
+
     fn backend_counters(&self) -> Vec<BackendCounter> {
         self.backend.backend_counters()
     }

@@ -448,8 +448,8 @@ pub struct TxQueueConfig {
     /// Claimed plus pending frames this queue may hold.
     pub max_pending: NonZeroU16,
     /// The etf declaration of a queue of the `etf` route of timed sends
-    /// (ADR-0109 point 2), or `None` for an immediate queue. Only the
-    /// sockets backend opens one; every other backend refuses it with
+    /// (ADR-0109 point 2), or `None` for an immediate queue. A backend
+    /// without the timed route refuses a queue with one, with
     /// [`QueueError::EtfUnavailable`].
     pub etf: Option<EtfQueue>,
 }
@@ -606,12 +606,19 @@ pub trait SenderGate {
     /// Decides how much of the candidate prefix may be exposed now.
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision;
 
-    /// The prefix the last [`SenderGate::check`] permitted was handed to
-    /// the kernel between host monotonic times `t0` and `t1`, read
-    /// immediately before the send and after it returned (karyos#683;
+    /// What the last [`SenderGate::check`] permitted was handed to the kernel
+    /// or the device between host monotonic times `t0` and `t1`, as far as
+    /// this flush exposed it (karyos#683;
     /// `quantstratum-docs: karyos/design/replicated-guards-delivery.md`
-    /// §4). Called by the sockets backend after every send that exposes,
-    /// whatever its result. The default does nothing.
+    /// §4). The default does nothing.
+    ///
+    /// A backend whose [`Backend::supports_managed_guards`](driver::Backend::supports_managed_guards)
+    /// is `true` calls it once for each permitted flush that exposes anything,
+    /// also when that is only a part of the prefix or the flush ends with an
+    /// error. The interval covers all that the flush exposed. For a permitted
+    /// flush that exposes nothing it may call it, once, or leave it out. After a
+    /// denial it does not call it. Another backend may call it or not: no managed
+    /// guard is behind its gates.
     ///
     /// The gate of a managed guard bounds the time from its own clock reading
     /// in the check to `t1`. So what a backend does between the check and the
@@ -631,7 +638,8 @@ pub struct Handoff {
     pub t0: Option<u64>,
     /// Host monotonic time after the send returned; `None` likewise.
     pub t1: Option<u64>,
-    /// The datagrams permitted.
+    /// The length of the permitted prefix, also when fewer of its datagrams
+    /// left.
     pub count: u16,
 }
 
@@ -797,8 +805,19 @@ pub struct TxEntry {
 /// What one call established about one item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxItemOutcome {
-    /// Handed to the kernel. For sockets the storage was released when the
-    /// call returned (`Release::AtSubmission`).
+    /// Given to the kernel or the device: the item has left its queue, and no
+    /// later call reports it as [`Returned`](Self::Returned). Two other moments
+    /// are not this one:
+    ///
+    /// - **Taken:** the kernel or the device has read the item. For sockets that
+    ///   is over when the send call returns. A device can do it later or, when the
+    ///   operation is cancelled or fails, never, and no report says when. Only a
+    ///   managed guard needs to know
+    ///   ([`Backend::supports_managed_guards`](driver::Backend::supports_managed_guards)).
+    /// - **Released:** the backend, the kernel and the device can no longer reach
+    ///   the storage of the item, so it is free again, as `release` says. That
+    ///   can come without the item ever being read, and does not say that the
+    ///   datagram is on the wire.
     Submitted {
         /// When the item's storage is released.
         release: Release,
@@ -871,7 +890,11 @@ pub enum PendingCause {
 }
 
 /// Why an item was returned without exposure: never handed to the
-/// device, its slot free again and its frame the caller's, intact.
+/// device, and its slot is free again.
+///
+/// The report names the item by its ticket and its token and gives no frame
+/// back: [`TxFrame::commit`] took it. A caller that still wants to send the
+/// bytes claims a new frame and writes them again.
 ///
 /// `#[non_exhaustive]` (karyos#770): the backend contract types have no
 /// stable contract version yet (R-CORE-26), so a backend contract may add

@@ -209,6 +209,152 @@ fn an_idle_stream_outlives_a_short_send_error() {
     assert_eq!(a.net.as_ref().unwrap().reopened(), 0);
 }
 
+/// ADR-0128, ADR-0149: every handoff here is longer than the declared bound, so
+/// each guarded send is a late exposure. The driver sees one over a backend that
+/// reports its handoffs, and refuses the publication over one that does not.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_late_exposure_is_seen_or_the_publication_is_refused() {
+    const BOUND: u64 = 1;
+    for silent in [false, true] {
+        let backend = OsLocal::os();
+        let device = Arc::clone(&backend.device);
+        device.lock().unwrap().silent = silent;
+        let mut a = over(
+            backend,
+            DriverConfig {
+                managed_handoff_bound: BOUND,
+                ..config(ThreadingMode::Shared)
+            },
+        )
+        .unwrap();
+        let mut b = over(OsLocal::os(), config(ThreadingMode::Shared)).unwrap();
+        let _ = b
+            .add_network_subscription(10, &channel(ANY_PORT, true))
+            .unwrap();
+        let there = channel(bound(&b, 10), true);
+        let (guard, publication) = match managed_publication(&mut a, &there) {
+            Ok(added) => added,
+            Err(refused) => {
+                assert_eq!(refused, DriverError::ManagedRouteUnsupported);
+                assert!(silent, "a backend that reports its handoffs is refused");
+                continue;
+            }
+        };
+        let seen = |driver: &LocalDriver| driver.managed_late_exposures(guard).unwrap().1;
+        pump(&mut [&mut a, &mut b], |drivers| {
+            drivers[1].network_image(10, 3).is_some() || seen(drivers[0]) > 0
+        });
+        if seen(&a) == 0 {
+            let lane = publication.lane(Lane::ZERO).unwrap();
+            let offered = a.publication(lane).unwrap().offer(b"late").unwrap();
+            assert!(matches!(offered, OfferOutcome::Accepted { .. }));
+        }
+        let handoffs = || device.lock().unwrap().withheld.clone();
+        pump(&mut [&mut a, &mut b], |drivers| {
+            seen(drivers[0]) > 0 || !handoffs().is_empty()
+        });
+        // The duty after the send reads what the gate reported.
+        for _ in 0..3 {
+            let _ = a.do_work().unwrap();
+        }
+        let took: Vec<u64> = handoffs()
+            .iter()
+            .map(|handoff| handoff.t1.unwrap() - handoff.t0.unwrap())
+            .collect();
+        assert!(took.iter().all(|took| *took > BOUND), "{took:?}");
+        assert!(
+            seen(&a) > 0,
+            "silent: {silent}; handoffs of {took:?} ns, a bound of {BOUND} ns, none seen; \
+             the guard is open: {}",
+            a.guard_state(guard).unwrap().open
+        );
+    }
+}
+
+/// ADR-0149: over a backend that does not bound its handoffs only a network
+/// publication that names a managed guard is refused, before it has a lane. The
+/// guard itself, a local stream behind it and a guard that is not managed stay.
+#[test]
+fn only_the_publication_of_a_managed_guard_needs_bounded_handoffs() {
+    let backend = OsLocal::os();
+    backend.device.lock().unwrap().silent = true;
+    let mut a = over(backend, config(ThreadingMode::Shared)).unwrap();
+    let there = channel(silent().local_addr().unwrap(), true);
+    let managed = a.add_managed_guard("managed").unwrap();
+    let local = a.add_guard("local").unwrap();
+    let guarded = |guard| crate::net::NetworkGuard {
+        guard,
+        messages: 2,
+        rate: None,
+    };
+    let mut lanes = aggregate(10, 3, 2);
+    lanes.stream.buffer.spare_slots = 4;
+    let mut timed = lanes.clone();
+    timed.stream.buffer.schedule_capacity = 64;
+
+    let streams = a.streams.len();
+    let refused = DriverError::ManagedRouteUnsupported;
+    let added = a.add_guarded_network_publication(lanes.clone(), &there, guarded(managed));
+    assert_eq!(added.unwrap_err(), refused);
+    let options = karyos_client::schedule::ScheduleOptions::default();
+    let added = a.add_timed_network_publication(timed, &there, Some(guarded(managed)), options);
+    assert_eq!(added.unwrap_err(), refused);
+    assert_eq!(a.streams.len(), streams, "no lane was made");
+
+    // The same key again.
+    let _ = a
+        .add_guarded_network_publication(lanes, &there, guarded(local))
+        .unwrap();
+    let mut stream = aggregate(11, 3, 1).stream;
+    stream.buffer.spare_slots = 4;
+    let stream = a.add_stream(stream).unwrap();
+    a.guard_stream(stream, managed, 2, None).unwrap();
+}
+
+/// A publication to `there` behind an open managed guard.
+#[cfg(target_os = "linux")]
+fn managed_publication(
+    driver: &mut LocalDriver,
+    there: &UdpConfig,
+) -> Result<(crate::guards::GuardHandle, AggregateHandle), DriverError> {
+    use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedOutcome, ManagedRequest};
+
+    let guard = driver.add_managed_guard("managed")?;
+    let id = |sequence| ManagedId {
+        session: 1,
+        sequence,
+    };
+    let (_, view) = driver.managed_guard(guard, id(1), ManagedRequest::Read)?;
+    let token = 1 << 63;
+    let cutoff = ManagedCommand::RecoveryCutoff {
+        generation: view.generation,
+        token,
+        until: karyos_sys::host_clock::host_monotonic_ns() + 3_600_000 * MS,
+        grant: 1,
+    };
+    let reopen = ManagedCommand::RecoveryReopen {
+        word: view.word,
+        generation: view.generation,
+        token,
+    };
+    for (sequence, command) in [(2, cutoff), (3, reopen)] {
+        let request = ManagedRequest::Command(command);
+        let (outcome, _) = driver.managed_guard(guard, id(sequence), request)?;
+        assert_eq!(outcome, ManagedOutcome::Applied);
+    }
+    let mut config = aggregate(10, 3, 1);
+    // For the reservation of the sender and the walker of the guard.
+    config.stream.buffer.spare_slots = 4;
+    let guarded = crate::net::NetworkGuard {
+        guard,
+        messages: 2,
+        rate: None,
+    };
+    let publication = driver.add_guarded_network_publication(config, there, guarded)?;
+    Ok((guard, publication))
+}
+
 /// A constructor that fails drops the backend before it returns, on the
 /// thread of its caller. Without a network it says so.
 #[test]

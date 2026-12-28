@@ -41,6 +41,13 @@ pub const SERVED_CONTRACT_RELEASED: bool = false;
 ///   it is, such as a method whose default keeps the old behaviour.
 ///
 /// A text that only explains raises nothing.
+///
+/// **What it does not say.** Two versions that fit say that the driver and the
+/// backend understand each other, not that the backend can do everything in the
+/// contract. An option that it does not have it refuses with the error for it, as
+/// a [`TxHalf`](super::TxHalf) does a queue with the timed route. An option that
+/// changes how sends behave, and that a backend could overlook, needs an answer
+/// of the backend's own, as [`Backend::supports_managed_guards`] is one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ContractVersion {
     major: u32,

@@ -31,6 +31,12 @@
 //! backend has to give each number: with a constructor it could leave a new one
 //! unset without noticing.
 //!
+//! What one side writes and the other has to act on is closed for the same reason:
+//! [`FlushRequest`](super::FlushRequest), [`Commit`](super::Commit),
+//! [`Exposure`](super::Exposure), [`Handoff`](super::Handoff), [`Seats`],
+//! [`TxEntry`](super::TxEntry) and [`TxEvent`](super::TxEvent). A new field or
+//! value there would be one that the other side passes over in silence.
+//!
 //! **The version.** The contract has a version of its own, [`SERVED_CONTRACT`]
 //! ([`ContractVersion`] says what raises it). A backend names the one it is
 //! written for in [`Backend::CONTRACT`], and a driver over a backend that does
@@ -304,6 +310,38 @@ pub trait Backend: 'static {
         false
     }
 
+    /// Whether the driver can bound when the halves expose a datagram, which a
+    /// managed guard needs (ADR-0128, ADR-0149). With `false`, the default, the
+    /// driver refuses each network publication that names a managed guard. Local
+    /// guards, and a managed guard over local streams alone, do not need it.
+    ///
+    /// `true` promises, for every route on which a TX half can send, also after
+    /// a reopen:
+    ///
+    /// - The half calls [`SenderGate::handed_over`](super::SenderGate::handed_over)
+    ///   once for each permitted flush that exposes anything, also in part or with
+    ///   an error, before the flush returns.
+    /// - [`Handoff::t0`](super::Handoff::t0) and
+    ///   [`Handoff::t1`](super::Handoff::t1) are times of the clock that
+    ///   [`host_monotonic_ns`](karyos_sys::host_clock::host_monotonic_ns) reads.
+    ///   `t0` lies between the check of the gate and the operation that exposes,
+    ///   and `t1` is read right after that operation returned. The gate measures
+    ///   from its own reading in the check, so an earlier delay is not hidden.
+    /// - At `t1` the kernel or the device has taken every datagram that this flush
+    ///   gives it. A route on which it takes them from a ring at a time that the
+    ///   half does not see gives no such time.
+    /// - What a flush did not expose leaves only after a new check of the gate.
+    ///
+    /// A backend for which one of its routes cannot keep this answers `false`.
+    ///
+    /// The driver asks once, when it starts: the answer does not change during
+    /// the life of the value. A backend that wraps another one passes the call
+    /// on, else managed guards are refused over it.
+    #[must_use]
+    fn supports_managed_guards(&self) -> bool {
+        false
+    }
+
     /// The names of the backend's own counters, which the tools show beside
     /// those of the driver. The default names none.
     ///
@@ -412,11 +450,11 @@ pub trait Seat: Send + 'static {
     /// the sockets backend keep the port in use until then: a reopen can
     /// find the address in use, and the driver tries it again.
     ///
-    /// The receiver agent drops the handles later in the duty cycle in which
-    /// it closes the half, and at a stop before the endpoint retires. When
-    /// that agent, or the other one on its thread, ends with an error or a
-    /// panic, they live until the stop, which drops them before it goes on
-    /// with any reset or retirement.
+    /// The driver drops every handle without waiting for the backend, so an
+    /// answer of [`Progress::NotYet`] does not keep one alive. A stop drops those
+    /// that are left before it asks for any reset or retirement, and asks for
+    /// none when an agent does not stop in time. When exactly a handle goes
+    /// before that is not promised.
     fn close(half: Self::Half) -> Self::Back;
 }
 
@@ -447,7 +485,16 @@ pub enum Progress {
     More,
     /// Nothing more to do now, for example while a handle of
     /// [`RxHalf::share_recv`] still lives ([`Seat::close`]): call again in
-    /// the next duty cycle. The backend bounds how long it answers this.
+    /// the next duty cycle. The backend bounds how long it takes from here to
+    /// [`Done`](Self::Done) or an error. [`More`](Self::More) may come in between,
+    /// when what it waited for gives more items than one report holds.
+    ///
+    /// The driver has no bound of its own for it
+    /// ([`Backend::detach_bound`] is about halves that do not come back). Over a
+    /// backend that never ends, the endpoint stays in its reset or retirement
+    /// and keeps its address, and a stop of the driver does not return. Such a
+    /// backend breaks this rule, so what the driver does then is no promise: a
+    /// later one may give the endpoint up.
     ///
     /// When the driver stops there is no next duty cycle. It then asks all its
     /// endpoints again once per millisecond, after a call of

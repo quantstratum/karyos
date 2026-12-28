@@ -517,6 +517,8 @@ pub struct Endpoints<B: Backend> {
     detach_bound: Option<Duration>,
     /// [`Backend::isolates_paths`], asked once.
     isolates_paths: bool,
+    /// [`Backend::supports_managed_guards`], asked once.
+    supports_managed_guards: bool,
     max: usize,
     next: Option<InstanceId>,
     report: TxReport,
@@ -597,6 +599,7 @@ impl<B: Backend> Endpoints<B> {
             entries: Vec::with_capacity(max),
             detach_bound: backend.detach_bound(),
             isolates_paths: backend.isolates_paths(),
+            supports_managed_guards: backend.supports_managed_guards(),
             backend,
             max,
             next: Some(InstanceId::FIRST),
@@ -1121,6 +1124,11 @@ impl<B: Backend> Endpoints<B> {
     /// The answer of [`Backend::isolates_paths`].
     pub(crate) const fn isolates_paths(&self) -> bool {
         self.isolates_paths
+    }
+
+    /// The answer of [`Backend::supports_managed_guards`].
+    pub(crate) const fn supports_managed_guards(&self) -> bool {
+        self.supports_managed_guards
     }
 
     /// The backend's own work at `now` ([`Backend::poll`]), after

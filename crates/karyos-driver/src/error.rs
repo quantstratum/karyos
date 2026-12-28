@@ -443,10 +443,11 @@ pub enum DriverError {
     /// A managed command named a guard that is not managed (karyos#683).
     #[error("the guard is not managed")]
     NotManaged,
-    /// A managed guard's publication selected a route whose handoff the
-    /// driver cannot bound: io_uring with SQPOLL or AF_XDP (karyos#683,
-    /// design §4). Never a silent fallback.
-    #[error("a managed guard cannot use this route: its handoff cannot be bounded")]
+    /// A network publication named a managed guard, and the backend does not
+    /// bound its handoffs
+    /// ([`Backend::supports_managed_guards`](karyos_io::backend::driver::Backend::supports_managed_guards);
+    /// karyos#683, design §4). Never a silent fallback.
+    #[error("a managed guard cannot use this backend: its handoffs cannot be bounded")]
     ManagedRouteUnsupported,
     /// `guard_stream` named a lane of a network publication. A network
     /// publication takes its guard only at creation, when its sender gate is

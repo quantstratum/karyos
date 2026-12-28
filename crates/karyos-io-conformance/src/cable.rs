@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -26,13 +26,14 @@ use karyos_io::backend::driver::{
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
     ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler,
-    CompletionOutcome, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, InstanceId,
-    OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason, RouteError,
-    RouteId, RxBackend, RxDatagram, RxHandler, RxOutcome, RxStop, SenderGate, SenderToken, Spent,
-    SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame, TxItemOutcome,
-    TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    CompletionOutcome, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, Handoff,
+    InstanceId, OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason,
+    RouteError, RouteId, RxBackend, RxDatagram, RxHandler, RxOutcome, RxStop, SenderGate,
+    SenderToken, Spent, SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame,
+    TxItemOutcome, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::ops::Errno;
+use karyos_sys::host_clock::host_monotonic_ns;
 
 use crate::harness::Fault;
 
@@ -185,6 +186,45 @@ pub enum Defect {
     TotalFalls(Fall),
     /// A total is one lower in the second read after this, not in the first.
     TotalFallsLater(Fall),
+    /// Managed guards are no longer supported once an endpoint was open.
+    TakesPromiseBack,
+    /// The gate learns wrongly of what was handed over.
+    Handoff(Untrue),
+    /// A cancel always says that more follows, also with nothing to return.
+    EndlessCancel,
+    /// A flush that submits all that a queue of one datagram can hold says that it
+    /// found no room.
+    FullAtOnce,
+}
+
+/// What [`Defect::Handoff`] tells the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Untrue {
+    /// Nothing.
+    Unsaid,
+    /// Nothing in every epoch after the first.
+    UnsaidLater,
+    /// Nothing when the gate permits all that it was offered.
+    UnsaidInFull,
+    /// Nothing of every second flush of a queue, which does not ask the gate and
+    /// takes the permit before it for all that it offers.
+    Unasked,
+    /// Each handoff twice.
+    Twice,
+    /// Also one of nothing, when the gate permits nothing.
+    Denied,
+    /// No times.
+    Timeless,
+    /// Times of the device's own clock.
+    OtherClock,
+    /// The end before the start.
+    Backwards,
+    /// All that was offered.
+    Offered,
+    /// A handoff, although the permitted head stays in its queue.
+    Stayed,
+    /// A handoff, although the permitted head is lost.
+    Lost,
 }
 
 /// After what [`Defect::TotalFalls`] and [`Defect::TotalFallsLater`] show.
@@ -226,6 +266,9 @@ pub enum End {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// The datagrams whose memory an end of [`Cable::releasing_rarely`] holds.
+const HELD: usize = 8;
 
 /// What one endpoint received and did not lend yet.
 #[derive(Debug)]
@@ -362,6 +405,16 @@ struct Device {
     port: bool,
     /// Behaves as [`Cable::releasing_later`] says.
     later: bool,
+    /// Behaves as [`Cable::releasing_rarely`] says.
+    rarely: bool,
+    /// Behaves as [`Cable::often_full`] says.
+    often_full: bool,
+    /// Behaves as [`Cable::one_by_one`] says.
+    one_by_one: bool,
+    /// Behaves as [`Cable::faltering`] says.
+    faltering: bool,
+    /// Behaves as [`Cable::unsure`] says.
+    unsure: bool,
     /// The endpoints that opened, with their inboxes.
     opened: Vec<(InstanceId, Weak<Inbox>)>,
     /// A port has not seen yet that an endpoint which is gone left it nothing.
@@ -555,6 +608,51 @@ impl Handle {
         lock(&self.0).defect == Some(defect)
     }
 
+    /// Tells `gate` of `handoff`, made in `epoch` out of `offered` datagrams,
+    /// unless it is one of nothing.
+    fn tell<G: SenderGate>(
+        &self,
+        gate: &mut G,
+        mut handoff: Handoff,
+        offered: usize,
+        epoch: BackendEpoch,
+    ) {
+        let (untrue, now) = {
+            let device = lock(&self.0);
+            let untrue = match device.defect {
+                Some(Defect::Handoff(untrue)) => Some(untrue),
+                _ => None,
+            };
+            (untrue, device.now)
+        };
+        if handoff.count == 0 && untrue != Some(Untrue::Denied) {
+            return;
+        }
+        match untrue {
+            Some(Untrue::Unsaid) => return,
+            Some(Untrue::UnsaidLater) if epoch != BackendEpoch::FIRST => return,
+            Some(Untrue::UnsaidInFull) if usize::from(handoff.count) == offered => return,
+            Some(Untrue::Twice) => gate.handed_over(handoff),
+            Some(Untrue::Timeless) => (handoff.t0, handoff.t1) = (None, None),
+            Some(Untrue::OtherClock) => (handoff.t0, handoff.t1) = (Some(now), Some(now)),
+            Some(Untrue::Backwards) => {
+                // Readings of one clock can be equal.
+                handoff.t1 = handoff.t0.map(|t0| t0.saturating_sub(1));
+            }
+            Some(Untrue::Offered) => handoff.count = u16::try_from(offered).unwrap_or(u16::MAX),
+            Some(
+                Untrue::UnsaidLater
+                | Untrue::UnsaidInFull
+                | Untrue::Unasked
+                | Untrue::Denied
+                | Untrue::Stayed
+                | Untrue::Lost,
+            )
+            | None => {}
+        }
+        gate.handed_over(handoff);
+    }
+
     fn link_down(&self, local: SocketAddr) -> bool {
         let device = lock(&self.0);
         device.link_down || device.cut.contains(&local.ip())
@@ -651,6 +749,51 @@ impl Cable {
     #[must_use]
     pub fn releasing_later(self) -> Self {
         lock(&self.device.0).later = true;
+        self
+    }
+
+    /// This end as one that is [`releasing_later`](Self::releasing_later), and
+    /// holds the memory of the last few datagrams until more follow. So a reset and
+    /// a retirement report each of these as [`TxItemOutcome::Unknown`].
+    #[must_use]
+    pub fn releasing_rarely(self) -> Self {
+        lock(&self.device.0).rarely = true;
+        self.releasing_later()
+    }
+
+    /// This end as a device whose ring is often full. Of the flushes that a gate
+    /// permits less than it was offered, the first one of three exposes nothing and
+    /// does not tell the gate, and the others expose the head alone, also when the
+    /// permit is longer. The rest stays in its queue.
+    #[must_use]
+    pub fn often_full(self) -> Self {
+        lock(&self.device.0).often_full = true;
+        self
+    }
+
+    /// This end as a device that offers its gate one datagram for each flush.
+    #[must_use]
+    pub fn one_by_one(self) -> Self {
+        lock(&self.device.0).one_by_one = true;
+        self
+    }
+
+    /// This end as a device whose ring and link fail for a moment. Of every five
+    /// flushes of a queue the first one finds no room, if the gate permits it, and
+    /// does not tell the gate. The second one finds no link and returns what it
+    /// would offer. Every third claim finds no link either.
+    #[must_use]
+    pub fn faltering(self) -> Self {
+        lock(&self.device.0).faltering = true;
+        self
+    }
+
+    /// This end as a device that loses the evidence of a datagram. Of a flush that
+    /// submits more than one it reports the first as [`TxItemOutcome::Unknown`], behind
+    /// all others, although that one leaves too.
+    #[must_use]
+    pub fn unsure(self) -> Self {
+        lock(&self.device.0).unsure = true;
         self
     }
 
@@ -997,6 +1140,12 @@ impl Backend for Cable {
         true
     }
 
+    /// The other end has a datagram when the flush returns.
+    fn supports_managed_guards(&self) -> bool {
+        let device = lock(&self.device.0);
+        device.defect != Some(Defect::TakesPromiseBack) || device.opened.is_empty()
+    }
+
     fn poll(&mut self, now: u64) -> bool {
         let mut device = lock(&self.device.0);
         let stands = device.defect == Some(Defect::ClockOfTheHalves)
@@ -1201,10 +1350,13 @@ impl Seat for TxSeat {
             free,
             missing,
             claims: 0,
+            asked: 0,
             carried: 0,
             late: Vec::new(),
             used: Vec::new(),
             released: Vec::new(),
+            held: Vec::new(),
+            partial: 0,
             last: None,
         })
     }
@@ -1241,6 +1393,10 @@ impl Seat for TxSeat {
             .flat_map(|queue| &queue.pending)
             .map(|item| item.entry(TxItemOutcome::Returned { reason }))
             .chain(unproven)
+            .chain(half.held.iter().map(|entry| TxEntry {
+                outcome: TxItemOutcome::Unknown,
+                ..*entry
+            }))
             .collect();
         if half.common.place.device.has(Defect::BySlot) {
             unsent.sort_by_key(|entry| entry.ticket.id().slot());
@@ -1298,6 +1454,10 @@ struct Queue {
     config: TxQueueConfig,
     destination: SocketAddr,
     pending: VecDeque<Pending>,
+    /// Its flushes, for an end that falters.
+    flushes: u32,
+    /// The gate permitted its last flush, for [`Untrue::Unasked`].
+    permitted: bool,
 }
 
 /// The TX half.
@@ -1315,6 +1475,8 @@ pub struct Tx {
     missing: Vec<u32>,
     /// Claims made: the generation of every slot.
     claims: u64,
+    /// Claims asked for, for an end that falters.
+    asked: u32,
     /// Datagrams sent.
     carried: u64,
     /// What [`Defect::LeavesLate`] sends with the next flush.
@@ -1323,6 +1485,10 @@ pub struct Tx {
     used: Vec<u32>,
     /// The items that the next polls of the completions name as released.
     released: Vec<(SubmissionId, SenderToken)>,
+    /// Datagrams whose memory an end that releases rarely still has.
+    held: Vec<TxEntry>,
+    /// Flushes that a gate permitted less than it was offered.
+    partial: u32,
     /// The last datagram that was submitted.
     last: Option<TxEntry>,
 }
@@ -1464,6 +1630,10 @@ impl TxBackend for Tx {
         {
             return Err(ClaimError::NotActive);
         }
+        self.asked = self.asked.wrapping_add(1);
+        if lock(&self.common.place.device.0).faltering && self.asked.is_multiple_of(3) {
+            return Err(ClaimError::NotActive);
+        }
         let open = self.queue(queue).map_err(|_| ClaimError::UnknownQueue)?;
         let (most, waiting) = (open.config.max_pending.get(), open.pending.len());
         if len == 0 {
@@ -1526,7 +1696,16 @@ impl TxBackend for Tx {
             return outcome;
         }
         let device = &self.common.place.device;
-        let most = if device.has(Defect::IgnoresCount) {
+        let (one_by_one, faltering) = {
+            let device = lock(&device.0);
+            (device.one_by_one, device.faltering)
+        };
+        queue.flushes = queue.flushes.wrapping_add(1);
+        // Which of its five flushes this is.
+        let turn = if faltering { queue.flushes % 5 } else { 0 };
+        let most = if one_by_one {
+            1
+        } else if device.has(Defect::IgnoresCount) {
             TX_REPORT_CAPACITY
         } else {
             TX_REPORT_CAPACITY.min(usize::from(request.max_datagrams.get()))
@@ -1544,7 +1723,7 @@ impl TxBackend for Tx {
         }
         let offered = tokens.len();
         let asks = device.has(Defect::AsksWithoutLink) && offered > 0;
-        if device.link_down(source) && !asks {
+        if (device.link_down(source) || turn == 2) && !asks {
             let reason = ReturnReason::LinkDown;
             for item in queue.pending.drain(..offered) {
                 let entry = item.entry(TxItemOutcome::Returned { reason });
@@ -1575,17 +1754,23 @@ impl TxBackend for Tx {
             tokens.reverse();
             lengths.reverse();
         }
-        let decision = gate.check(&Exposure {
-            authority: if device.has(Defect::WrongAuthority) {
-                Authority::FIRST
-            } else {
-                queue.config.authority
-            },
-            route: queue.config.route,
-            epoch,
-            tokens: &tokens,
-            lengths: &lengths,
-        });
+        let unasked = device.has(Defect::Handoff(Untrue::Unasked)) && queue.permitted;
+        let all = u16::try_from(offered).ok().and_then(NonZeroU16::new);
+        let decision = match all {
+            Some(count) if unasked => GateDecision::Permit { count },
+            _ => gate.check(&Exposure {
+                authority: if device.has(Defect::WrongAuthority) {
+                    Authority::FIRST
+                } else {
+                    queue.config.authority
+                },
+                route: queue.config.route,
+                epoch,
+                tokens: &tokens,
+                lengths: &lengths,
+            }),
+        };
+        queue.permitted = !unasked && matches!(decision, GateDecision::Permit { .. });
         let permitted = match decision {
             // A broken gate: nothing is exposed, as after a denial.
             GateDecision::Permit { count } if usize::from(count.get()) > offered => {
@@ -1617,12 +1802,47 @@ impl TxBackend for Tx {
             Release::AtSubmission
         };
         let names = later || device.has(Defect::ReleasesAgain);
-        let mut leaving = Vec::with_capacity(permitted);
-        for item in queue.pending.drain(..permitted) {
+        // What the device takes of the permitted head.
+        let mut taken = permitted;
+        let mut tells = !unasked;
+        if permitted > 0 && turn == 1 {
+            (taken, tells) = (0, false);
+        }
+        if permitted > 0 && permitted < offered {
+            let often_full = lock(&device.0).often_full;
+            self.partial = self.partial.wrapping_add(1);
+            if often_full {
+                if self.partial % 3 == 1 {
+                    (taken, tells) = (0, false);
+                } else {
+                    taken = 1;
+                }
+            }
+            if device.has(Defect::Handoff(Untrue::Stayed)) {
+                taken = 0;
+            }
+        }
+        if taken < permitted {
+            outcome.stop = FlushStop::WouldBlock;
+        }
+        let rarely = lock(&device.0).rarely;
+        let mut leaving = Vec::with_capacity(taken);
+        let mut unknown = None;
+        let unsure = taken > 1 && lock(&device.0).unsure;
+        for item in queue.pending.drain(..taken) {
+            if unsure && unknown.is_none() {
+                // Its slot does not come back before a reset.
+                unknown = Some(item.entry(TxItemOutcome::Unknown));
+                leaving.push(item.bytes);
+                continue;
+            }
             let entry = item.entry(TxItemOutcome::Submitted { release });
             let _ = writer.push(entry);
             if names {
                 self.released.push((entry.ticket.id(), entry.token));
+            }
+            if rarely {
+                self.held.push(entry);
             }
             outcome.submitted = outcome.submitted.saturating_add(1);
             outcome.bytes = outcome.bytes.saturating_add(u32::from(entry.len));
@@ -1652,6 +1872,9 @@ impl TxBackend for Tx {
                     .map(|item| item.bytes.clone()),
             );
         }
+        if permitted < offered && device.has(Defect::Handoff(Untrue::Lost)) {
+            leaving.clear();
+        }
         if device.has(Defect::LastFirst) {
             leaving.reverse();
         }
@@ -1678,6 +1901,7 @@ impl TxBackend for Tx {
                 device.unproven = false;
             }
         }
+        let began = host_monotonic_ns();
         for bytes in leaving {
             let mut recorder = lock(&device.0);
             if recorder.records {
@@ -1691,9 +1915,30 @@ impl TxBackend for Tx {
             drop(recorder);
             self.wire.carry(source, queue.destination, bytes);
         }
-        let cause = PendingCause::GateDenied;
-        for item in queue.pending.iter().take(offered.saturating_sub(permitted)) {
+        let handoff = Handoff {
+            t0: Some(began),
+            t1: Some(host_monotonic_ns()),
+            count: u16::try_from(permitted).unwrap_or(u16::MAX),
+        };
+        if tells {
+            device.tell(gate, handoff, offered, epoch);
+        }
+        let left = queue.pending.iter().take(offered.saturating_sub(taken));
+        for (at, item) in (taken..).zip(left) {
+            let cause = if at >= permitted {
+                PendingCause::GateDenied
+            } else if at == taken {
+                PendingCause::WouldBlock
+            } else {
+                PendingCause::NotAttempted
+            };
             let _ = writer.push(item.entry(TxItemOutcome::Pending { cause }));
+        }
+        if let Some(entry) = unknown {
+            let _ = writer.push(entry);
+        }
+        if device.has(Defect::FullAtOnce) && taken > 0 && queue.config.max_pending.get() == 1 {
+            outcome.stop = FlushStop::WouldBlock;
         }
         outcome.spent = Spent {
             datagrams: u32::from(outcome.submitted),
@@ -1718,7 +1963,11 @@ impl TxBackend for Tx {
         handler: &mut H,
     ) -> CompletionOutcome {
         let mut outcome = CompletionOutcome::default();
-        let most = usize::try_from(budget.datagrams()).unwrap_or(usize::MAX);
+        let mut most = usize::try_from(budget.datagrams()).unwrap_or(usize::MAX);
+        if lock(&self.common.place.device.0).rarely {
+            most = most.min(self.held.len().saturating_sub(HELD));
+            let _ = self.held.drain(..most);
+        }
         for (id, token) in self.released.drain(..most.min(self.released.len())) {
             handler.event(TxEvent::Released { id, token });
             outcome.events = outcome.events.saturating_add(1);
@@ -1757,7 +2006,9 @@ impl TxBackend for Tx {
         {
             self.leak(open);
         }
-        self.give_back(queue, report, ReturnReason::Cancelled)
+        let mut outcome = self.give_back(queue, report, ReturnReason::Cancelled)?;
+        outcome.more |= self.common.place.device.has(Defect::EndlessCancel);
+        Ok(outcome)
     }
 }
 
@@ -1827,6 +2078,8 @@ impl TxHalf for Tx {
             config,
             destination,
             pending: VecDeque::new(),
+            flushes: 0,
+            permitted: false,
         });
         Ok(id)
     }

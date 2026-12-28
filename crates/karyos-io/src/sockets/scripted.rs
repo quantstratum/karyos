@@ -503,6 +503,13 @@ impl SocketOps for ScriptedSocket {
         true
     }
 
+    /// `true` for the tests of managed guards, which script the times of
+    /// `monotonic_now_ns` themselves. Without a script those are 0, which bounds
+    /// nothing.
+    fn bounds_handoffs() -> bool {
+        true
+    }
+
     fn share_recv(&self) -> Result<Box<dyn super::ops::SharedRecv>, Errno> {
         Ok(Box::new(self.try_clone()?))
     }

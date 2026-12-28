@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use karyos_io_conformance::cable::{Cable, Defect, End, Fall, Handle};
+use karyos_io_conformance::cable::{Cable, Defect, End, Fall, Handle, Untrue};
 use karyos_io_conformance::{Fault, Harness, Need, Outcome, Report, Suite, UnknownCase};
 
 /// Long enough for an agent to fail meanwhile, on a loaded host too.
@@ -33,6 +33,16 @@ struct Bench {
     port: bool,
     /// Both ends release the memory of a datagram after its flush.
     later: bool,
+    /// Holds the memory of the last datagrams until more follow.
+    rarely: bool,
+    /// The ring of the backend under test is often full.
+    often_full: bool,
+    /// The backend under test offers one datagram for each flush.
+    one_by_one: bool,
+    /// The ring and the link of the backend under test fail for a moment.
+    faltering: bool,
+    /// The backend under test loses the evidence of some datagrams.
+    unsure: bool,
     /// Says that it causes the faults of the link, and does nothing.
     idle: bool,
     /// How long a reset or a retirement may wait.
@@ -54,6 +64,11 @@ impl Bench {
             single: false,
             port: false,
             later: false,
+            rarely: false,
+            often_full: false,
+            one_by_one: false,
+            faltering: false,
+            unsure: false,
             idle: false,
             bound: BOUND,
             late: false,
@@ -79,6 +94,21 @@ impl Harness for Bench {
         }
         if self.later {
             (cable, other) = (cable.releasing_later(), other.releasing_later());
+        }
+        if self.rarely {
+            (cable, other) = (cable.releasing_rarely(), other.releasing_rarely());
+        }
+        if self.often_full {
+            cable = cable.often_full();
+        }
+        if self.one_by_one {
+            cable = cable.one_by_one();
+        }
+        if self.faltering {
+            cable = cable.faltering();
+        }
+        if self.unsure {
+            cable = cable.unsure();
         }
         self.other = Some(other);
         self.handle = Some(cable.handle());
@@ -176,6 +206,63 @@ fn a_device_that_releases_later_passes() {
     assert!(report.is_good() && report.not_run() == 0, "{report}");
 }
 
+/// One that holds the last datagrams reports them all as unknown at a reset, also
+/// those of a gate that measures.
+#[test]
+fn a_device_that_releases_rarely_passes() {
+    let report = Suite::new(|| Bench {
+        rarely: true,
+        ..Bench::new()
+    })
+    .run();
+    assert!(report.is_good() && report.not_run() == 0, "{report}");
+}
+
+/// A permit is no exposure: a device without room keeps the datagrams and need not
+/// tell the gate, and one that takes a part of them tells it of the whole permit.
+#[test]
+fn a_device_without_room_tells_the_gate_of_what_it_exposes() {
+    learns_of_each_handoff(|| Bench {
+        often_full: true,
+        ..Bench::new()
+    });
+}
+
+/// A permit is then never less than the offer.
+#[test]
+fn a_device_that_offers_one_datagram_tells_the_gate_of_it() {
+    learns_of_each_handoff(|| Bench {
+        one_by_one: true,
+        ..Bench::new()
+    });
+}
+
+/// A claim that is refused for a moment, a flush that returns its items and one that
+/// finds no room are no failure, for the last datagram neither.
+#[test]
+fn a_device_that_falters_tells_the_gate_of_what_it_exposes() {
+    learns_of_each_handoff(|| Bench {
+        faltering: true,
+        ..Bench::new()
+    });
+}
+
+/// An entry that is unknown may stand anywhere in a report.
+#[test]
+fn a_device_that_is_unsure_tells_the_gate_of_what_it_exposes() {
+    learns_of_each_handoff(|| Bench {
+        unsure: true,
+        ..Bench::new()
+    });
+}
+
+/// The other cases ask these devices for more than the contract has them give.
+fn learns_of_each_handoff(make: impl FnMut() -> Bench) {
+    let name = "managed_guards_learn_of_each_handoff";
+    let outcome = Suite::new(make).run_one(name).unwrap().outcome;
+    assert!(matches!(outcome, Outcome::Passed), "{outcome:?}");
+}
+
 /// A second release of an item is seen, and the failure names the item.
 #[test]
 fn a_second_release_is_named() {
@@ -185,6 +272,19 @@ fn a_second_release_is_named() {
         panic!("the defect is not seen");
     };
     assert!(error.starts_with("item 1 was released"), "{error}");
+}
+
+/// A last datagram that left has the stop of one that left, in every case that sends
+/// one.
+#[test]
+fn a_wrong_stop_of_the_last_flush_is_seen() {
+    let mut suite = Suite::new(|| Bench::with(Defect::FullAtOnce));
+    let name = "halves_do_not_send_what_came_back";
+    let Outcome::Failed(error) = suite.run_one(name).unwrap().outcome else {
+        panic!("the defect is not seen");
+    };
+    let why = "the stop of the last flush: WouldBlock, not Exposed";
+    assert!(error.contains(why), "{error}");
 }
 
 /// A total that falls is named, with the step and both values.
@@ -248,7 +348,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 71] = [
+const DEFECTS: [(Defect, &[&str]); 85] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -288,7 +388,10 @@ const DEFECTS: [(Defect, &[&str]); 71] = [
     (Defect::BrokenGate, &["halves_expose_what_the_gate_permits"]),
     (
         Defect::SendsDenied,
-        &["halves_expose_what_the_gate_permits"],
+        &[
+            "halves_expose_what_the_gate_permits",
+            "managed_guards_learn_of_each_handoff",
+        ],
     ),
     (
         Defect::SendsAll,
@@ -296,11 +399,15 @@ const DEFECTS: [(Defect, &[&str]); 71] = [
             "halves_expose_what_the_gate_permits",
             // It sends the queue in several flushes.
             "halves_return_in_the_order_of_the_commits",
+            "managed_guards_learn_of_each_handoff",
         ],
     ),
     (
         Defect::WrongTokens,
-        &["halves_expose_what_the_gate_permits"],
+        &[
+            "halves_expose_what_the_gate_permits",
+            "managed_guards_learn_of_each_handoff",
+        ],
     ),
     (
         Defect::WrongAuthority,
@@ -346,6 +453,7 @@ const DEFECTS: [(Defect, &[&str]); 71] = [
         &[
             "halves_do_not_send_what_came_back",
             "halves_wait_for_the_link",
+            "managed_guards_learn_of_each_handoff",
         ],
     ),
     (
@@ -378,6 +486,8 @@ const DEFECTS: [(Defect, &[&str]); 71] = [
             "halves_open_again_without_room_for_another",
             "halves_open_again_after_a_reset",
             "counters_stay_the_set_that_they_were",
+            "managed_guards_get_one_answer",
+            "managed_guards_learn_of_each_handoff",
             "halves_wait_for_their_memory",
             "halves_go_on_while_another_endpoint_ends",
         ],
@@ -576,6 +686,77 @@ const DEFECTS: [(Defect, &[&str]); 71] = [
     (
         Defect::TotalFallsLater(Fall::Join),
         &["counters_keep_their_totals_when_an_endpoint_ends"],
+    ),
+    (Defect::TakesPromiseBack, &["managed_guards_get_one_answer"]),
+    (
+        Defect::Handoff(Untrue::Unsaid),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::UnsaidLater),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::UnsaidInFull),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Unasked),
+        &[
+            "managed_guards_learn_of_each_handoff",
+            "halves_expose_what_the_gate_permits",
+            "halves_stay_within_their_budgets",
+            "halves_return_in_the_order_of_the_commits",
+        ],
+    ),
+    (
+        Defect::EndlessCancel,
+        &[
+            "halves_return_what_they_did_not_send",
+            "managed_guards_learn_of_each_handoff",
+            "halves_do_not_send_what_came_back",
+            "halves_wait_for_the_link",
+        ],
+    ),
+    (
+        Defect::Handoff(Untrue::Twice),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Denied),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Timeless),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::OtherClock),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Backwards),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Offered),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Stayed),
+        &[
+            "halves_expose_what_the_gate_permits",
+            "halves_return_in_the_order_of_the_commits",
+            "managed_guards_learn_of_each_handoff",
+        ],
+    ),
+    (
+        Defect::Handoff(Untrue::Lost),
+        &[
+            "halves_expose_what_the_gate_permits",
+            "halves_return_in_the_order_of_the_commits",
+            "managed_guards_learn_of_each_handoff",
+        ],
     ),
 ];
 

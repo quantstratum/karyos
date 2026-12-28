@@ -549,6 +549,11 @@ impl Backend for Port {
         true
     }
 
+    /// The device has no clock that the gate knows.
+    fn supports_managed_guards(&self) -> bool {
+        false
+    }
+
     fn backend_counters(&self) -> Vec<BackendCounter> {
         vec![
             BackendCounter::event("datagrams sent"),

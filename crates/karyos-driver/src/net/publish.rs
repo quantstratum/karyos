@@ -519,7 +519,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ///
     /// # Errors
     ///
-    /// Those of [`EmbeddedDriver::add_network_publication`], of
+    /// [`DriverError::ManagedRouteUnsupported`] for a managed guard over a
+    /// backend that does not bound its handoffs
+    /// ([`Backend::supports_managed_guards`]), and
+    /// those of [`EmbeddedDriver::add_network_publication`], of
     /// [`EmbeddedDriver::guard_stream`] and of
     /// [`EmbeddedDriver::register_guard_sender`]. Nothing is left
     /// configured on error.
@@ -653,6 +656,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let Some(net) = self.net.as_mut() else {
             return Err(DriverError::NetworkUnavailable);
         };
+        // A managed guard needs a backend that bounds its handoffs (design §4,
+        // ADR-0149): refused before a lane exists.
+        if guard.is_some_and(|guard| self.guards.lease(guard.guard).is_some())
+            && !net.carries_managed_guards()
+        {
+            return Err(DriverError::ManagedRouteUnsupported);
+        }
         // An authenticated or encrypted channel serves one unicast
         // receiver with its keys valid now; anything else is refused
         // before anything exists (karyos#648; ADR-0086 open point 6,
@@ -1161,12 +1171,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 .filter(|at| *at != 0)
                 .unwrap_or_else(karyos_sys::host_clock::host_monotonic_ns)
         });
-        // A managed guard selects only a route whose handoff it can bound;
-        // the network publications' senders are sockets (design §4).
         let lease = self.guards.lease(guard.guard);
-        if lease.is_some() {
-            crate::managed::HandoffRoute::Sockets.carries_managed()?;
-        }
         let (id, cell) = self.register_guard_sender(guard.guard)?;
         Ok(Some((
             GuardSpec {

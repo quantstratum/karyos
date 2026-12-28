@@ -2766,7 +2766,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`EmbeddedDriver::managed_guard`]) and the driver's own latch. It
     /// starts closed and latched, with no cutoff; a local `close_guard`,
     /// `reopen_guard`, `GuardClose`, `GuardCloseAt` or `GuardReopen` on
-    /// it is refused [`DriverError::ManagedGuard`].
+    /// it is refused [`DriverError::ManagedGuard`]. It is added over every
+    /// backend; a network publication that names it needs one that bounds its
+    /// handoffs ([`Backend::supports_managed_guards`]).
     ///
     /// # Errors
     ///
