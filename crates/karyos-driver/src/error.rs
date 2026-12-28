@@ -248,6 +248,28 @@ pub enum DriverError {
     /// A network endpoint could not be opened or its table is full.
     #[error("network endpoint unavailable")]
     NetworkEndpoint,
+    /// The backend cannot send to multicast groups as this channel asks: over
+    /// the interface that has its `interface` address, with its `ttl` and with
+    /// the driver's loopback setting (karyos#1708, karyos#1709). Refused at the
+    /// add; nothing is sent otherwise than asked.
+    #[error("the backend cannot send to multicast groups as asked: {field}")]
+    GroupTxUnsupported {
+        /// The part of the request that the backend refused.
+        field: &'static str,
+    },
+    /// A send endpoint on a fixed port is open with other multicast settings
+    /// (`ttl`, loopback, or none): one socket has one set of them, and two
+    /// cannot have the port.
+    #[error("the endpoint at {local} sends to multicast groups with other settings")]
+    GroupTxConflict {
+        /// The local address asked for.
+        local: std::net::SocketAddr,
+    },
+    /// A second subscription of one endpoint and stream with a NAK control group
+    /// asks for another `ttl` than the first: they share the endpoint that
+    /// sends their NAKs to that group (karyos#1709).
+    #[error("the stream is already subscribed with another multicast ttl")]
+    MulticastTtlMismatch,
     /// A path of a paired unicast paths channel names an interface address
     /// this host does not have (`EADDRNOTAVAIL` at its bind), refused at
     /// channel admission (karyos#1043). With a backend other than the default

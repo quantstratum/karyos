@@ -14,7 +14,8 @@
 #    of multicast, path MTU and a small send buffer, then the driver's
 #    `privileged_etf` end to end test of the etf route (karyos#625) over e0
 #    to e1 in peer, behind a prio qdisc with an etf leaf, and the driver's
-#    test that destroys its sockets with `ss -K` (karyos#1572).
+#    test that destroys its sockets with `ss -K` (karyos#1572), and its tests
+#    of what it sends to multicast groups over g0 and g1 (karyos#1708).
 # 2. Seccomp: the probe test twice, under a profile that answers
 #    `sendmmsg` with ENOSYS, then with EPERM, each naming its profile in
 #    KARYOS_PRIVILEGED_SECCOMP.
@@ -139,12 +140,13 @@ docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN \
         # The driver end to end etf test, whose receiver half runs in peer,
         # and the one of a destroyed socket.
         KARYOS_PRIVILEGED_NET=1 cargo test -p karyos-driver --lib --locked \
-            -- --ignored --test-threads=1 privileged_etf_drops privileged_a_destroyed_socket
+            -- --ignored --test-threads=1 privileged_etf_drops privileged_a_destroyed_socket \
+            net::e2e::group_tx::
     ' sh "${test_args[@]}" 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 [ "$status" -eq 0 ] || exit "$status"
-check_ran "$log" network 6
-check_ran "$log" "the driver's etf route and destroyed socket" 2
+check_ran "$log" network 8
+check_ran "$log" "the driver's etf route, destroyed socket and group senders" 8
 
 for profile in enosys:38 eperm:1; do
     name="${profile%%:*}"

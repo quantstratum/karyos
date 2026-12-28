@@ -68,7 +68,8 @@ use super::{
     RxBackend, TxBackend, TxQueueConfig, TxQueueId, TxReport,
 };
 use crate::sockets::endpoint::{
-    DEFAULT_MAX_QUEUES, DEFAULT_MAX_ROUTES, DEFAULT_TX_SLOTS, EtfDrainError, MulticastConfig,
+    DEFAULT_MAX_QUEUES, DEFAULT_MAX_ROUTES, DEFAULT_MULTICAST_TTL, DEFAULT_TX_SLOTS, EtfDrainError,
+    MulticastConfig,
 };
 use crate::sockets::errqueue::ErrEntry;
 use crate::sockets::ops::{Errno, SharedRecv};
@@ -146,8 +147,10 @@ pub trait Backend: 'static {
     ///
     /// # Errors
     ///
-    /// Returns an [`OpenError`]; nothing stays open then. An address that an
-    /// older half may still use is refused. An address in use is
+    /// Returns an [`OpenError`]; nothing stays open then. A request with both
+    /// `multicast` and `group_tx`, or with `etf_route` and one of them, is
+    /// [`OpenError::InvalidConfig`]. An address that an older half may still use is
+    /// refused. An address in use is
     /// [`OpenError::Os`] with `EADDRINUSE`
     /// ([`OpenError::address_in_use`]), and nothing else is: only for that
     /// error does the driver try a reopen again or call an add retryable.
@@ -207,6 +210,11 @@ pub trait Backend: 'static {
     /// refuse one as [`OpenError::InvalidConfig`] with the field `local`. One
     /// whose endpoints never find their own address in use need not take port 0
     /// either.
+    ///
+    /// The request has the `group_tx` that the endpoint had, and in `local` the
+    /// scope ID that the first request had, whatever scope the backend reported with
+    /// the bound address. The backend looks for the interface again and can refuse
+    /// now what it took at the open.
     ///
     /// An endpoint keeps its share of the backend, such as its queues, from its
     /// open to its end, also during a reset. So a reopen does not answer
@@ -514,9 +522,16 @@ pub struct EndpointRequest {
     /// The local address; port 0 lets the backend choose. A reopen names the
     /// address that the endpoint had.
     pub local: SocketAddr,
-    /// The multicast group, if any.
+    /// The multicast group that the endpoint joins, if any. It also says how the
+    /// endpoint sends to groups: over this interface, with this TTL and this
+    /// loopback. A request with [`group_tx`](Self::group_tx) too is refused.
     pub multicast: Option<MulticastConfig>,
-    /// The endpoint carries timed queues (ADR-0109). Unicast only.
+    /// The endpoint sends to multicast groups without joining one, and how
+    /// ([`GroupTx`]). `None` with no `multicast` either: it sends to no group, and
+    /// [`TxHalf::add_route`] refuses one.
+    pub group_tx: Option<GroupTx>,
+    /// The endpoint carries timed queues (ADR-0109). Unicast only: a request with
+    /// `multicast` or `group_tx` too is refused.
     pub etf_route: bool,
     /// TX slots. A new endpoint can begin with fewer free ones, as [`Backend`]
     /// says. The table sizes stay the same over a reopen.
@@ -538,12 +553,88 @@ impl EndpointRequest {
         Self {
             local,
             multicast: None,
+            group_tx: None,
             etf_route: false,
             tx_slots: DEFAULT_TX_SLOTS,
             max_queues: DEFAULT_MAX_QUEUES,
             max_routes: DEFAULT_MAX_ROUTES,
             require: CapabilitySet::EMPTY,
         }
+    }
+}
+
+/// Unstable until R-CORE-26. How an endpoint sends to multicast groups that it
+/// does not join (ADR-0150).
+///
+/// It holds for every datagram that the endpoint sends to a group, on every
+/// route and queue. It changes nothing for unicast datagrams of the same
+/// endpoint.
+///
+/// **The interface** is that of [`EndpointRequest::local`]:
+///
+/// - With a specified address, the backend chooses at the open one interface of
+///   its own that has this address, in IPv4 and in IPv6. Every datagram for a
+///   group leaves over it, with the address as its source. Neither a routing
+///   table nor the group changes that. If more than one interface has the
+///   address, which one is chosen is not promised. If none has it, the request
+///   is refused.
+/// - A scope ID other than 0 in an IPv6 address names the interface by its index,
+///   also with the unspecified address. The request is refused if that interface
+///   does not have the specified address. A link-local address needs a scope ID:
+///   without one a backend may refuse the request.
+/// - With the unspecified address and no scope ID, the backend decides the
+///   interface and the source address.
+///
+/// The source port is the bound port of the endpoint.
+///
+/// A chosen interface and the source address stay for the epoch, also when the
+/// address moves to another interface or goes away. If sending becomes impossible,
+/// it fails as any send does, and the backend does not choose another interface. A
+/// reopen looks for the interface again.
+///
+/// **No membership.** Sending to a group needs no join, for no group. The backend
+/// joins none for this. It is not promised that nothing sent to a group arrives
+/// at the endpoint: the driver drops what is not for it.
+///
+/// A backend that does not support what the request asks refuses the open or the
+/// reopen with [`OpenError::InvalidConfig`] and a `field` that begins with
+/// `group_tx`. It never opens the endpoint with other values. A failure of the
+/// system is reported as in every open, for example as [`OpenError::Os`]. What
+/// concerns one group alone is refused by [`TxHalf::add_route`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GroupTx {
+    /// TTL (IPv4) or hop limit (IPv6) of the datagrams. With 0 none leaves the
+    /// host.
+    pub ttl: u8,
+    /// Whether datagrams that this endpoint sends can also reach receivers on the
+    /// chosen interface within the networking domain of the backend: for sockets,
+    /// those of the host. With `true` they are eligible for it, and the ordinary
+    /// rules of reception and loss apply. With `false` they are not delivered
+    /// there; on an interface that is itself the loopback of the host, nothing is
+    /// promised for `false`.
+    ///
+    /// A backend that cannot deliver them refuses `true`. One in whose domain no
+    /// such receiver can exist during the epoch has nothing to deliver and may
+    /// take it. That a device belongs to one process does not show this: the same
+    /// backend can have a subscription.
+    pub loopback: bool,
+}
+
+impl GroupTx {
+    /// TTL 1 and loopback on.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            ttl: DEFAULT_MULTICAST_TTL,
+            loopback: true,
+        }
+    }
+}
+
+impl Default for GroupTx {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -570,6 +661,16 @@ pub trait TxHalf: TxBackend {
     fn failure(&self) -> Option<BackendFailure>;
 
     /// Adds a route to `destination`.
+    ///
+    /// A multicast group needs an endpoint that was opened with
+    /// [`EndpointRequest::group_tx`] or [`EndpointRequest::multicast`]. With
+    /// neither, the answer is [`RouteError::Unsupported`]. The endpoint does not
+    /// need to have joined this group.
+    ///
+    /// A scope ID other than 0 in the group must name the chosen interface. If none
+    /// was chosen at the open, it selects the interface for this route. A backend
+    /// that cannot do that, or a scope ID that names another interface, is
+    /// `Unsupported`.
     ///
     /// # Errors
     ///

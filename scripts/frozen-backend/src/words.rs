@@ -11,8 +11,8 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 use karyos_io::backend::driver::{
     BackendCounter, BackendCounterKind, BackendCountersError, BufferSize, CapabilitySet,
-    CapabilitySnapshot, ClockInfo, ContractVersion, CopyMode, EndpointRequest, InterfaceSel,
-    MAX_BACKEND_COUNTERS, Membership, ObservationPoints, Platform, Progress, QueueAssignment,
+    CapabilitySnapshot, ClockInfo, ContractVersion, CopyMode, EndpointRequest, GroupTx,
+    InterfaceSel, MAX_BACKEND_COUNTERS, Membership, ObservationPoints, Platform, Progress, QueueAssignment,
     check_backend_counters,
 };
 use karyos_io::backend::{
@@ -146,6 +146,7 @@ pub const fn request(
 ) -> (
     SocketAddr,
     Option<Multicast>,
+    Option<(u8, bool)>,
     bool,
     [NonZeroU16; 3],
     CapabilitySet,
@@ -160,9 +161,14 @@ pub const fn request(
         }) => Some((group, interface, ttl, loopback)),
         None => None,
     };
+    let group_tx = match request.group_tx {
+        Some(GroupTx { ttl, loopback, .. }) => Some((ttl, loopback)),
+        None => None,
+    };
     (
         request.local,
         multicast,
+        group_tx,
         request.etf_route,
         [request.tx_slots, request.max_queues, request.max_routes],
         request.require,

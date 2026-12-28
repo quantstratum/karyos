@@ -25,7 +25,7 @@
 //!   its log with an L_send reservation (S2 2.1), so a publisher never
 //!   overruns what the sender has not sent.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 
 use crate::embedded::StreamTerms;
@@ -38,6 +38,7 @@ use karyos_sys::submission_frontier::SubmissionFrontier;
 
 use super::{NetworkPublicationState, SenderChannel};
 use karyos_io::lanes::routes::MAX_ROUTES;
+use karyos_io::sockets::endpoint::DEFAULT_MULTICAST_TTL;
 
 use crate::agents::EndpointId;
 use crate::agents::data::{GuardSpec, Outbound};
@@ -73,6 +74,13 @@ pub(crate) fn skew_ns(channel: &UdpConfig) -> Result<Option<u64>, DriverError> {
 /// `control-mode=dynamic` channel is served only when `dynamic` (its
 /// publication carries an allowlist): its endpoint binds `control`, where
 /// receivers register, and it has no destination until one joins.
+///
+/// A multicast address is served in `group` only: anywhere else the endpoint
+/// would not be opened to send to groups (ADR-0150).
+///
+/// The scope ID of an IPv6 group names the interface, so it goes into the
+/// address to bind, which an `interface` parameter cannot give one: a
+/// link-local `interface` needs it.
 fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), DriverError> {
     if let Destination::PairedPaths { endpoints } = &channel.destination {
         return paired_route(channel, endpoints);
@@ -80,7 +88,7 @@ fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), 
     let destination = match &channel.destination {
         // Port 0 asks a subscription for an ephemeral port; a publication
         // cannot send to it (karyos#656).
-        Destination::Unicast(address) if address.port() == 0 => {
+        Destination::Unicast(address) if address.port() == 0 || address.ip().is_multicast() => {
             return Err(DriverError::UnsupportedChannel);
         }
         Destination::Unicast(address) => *address,
@@ -94,9 +102,15 @@ fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), 
             destinations,
             control: None,
             mode: ControlMode::Manual,
-        } if channel.paths.is_empty() => *destinations
-            .first()
-            .ok_or(DriverError::UnsupportedChannel)?,
+        } if channel.paths.is_empty()
+            && !destinations
+                .iter()
+                .any(|destination| destination.ip().is_multicast()) =>
+        {
+            *destinations
+                .first()
+                .ok_or(DriverError::UnsupportedChannel)?
+        }
         // Dynamic registration: only with an allowlist (ADR-0082, decision
         // 1), with no listed destination, no redundant path and no
         // interface other than `control`'s (design 3.2; karyos#644). Only
@@ -108,6 +122,7 @@ fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), 
             mode: ControlMode::Dynamic,
         } if dynamic => {
             if control.port() == 0
+                || control.ip().is_multicast()
                 || !destinations.is_empty()
                 || !channel.paths.is_empty()
                 || channel.interface.is_some()
@@ -148,7 +163,23 @@ fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), 
         None if destination.is_ipv4() => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         None => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
-    Ok((destination, vec![(SocketAddr::new(ip, 0), destination)]))
+    let bind = match (ip, destination) {
+        (IpAddr::V6(ip), SocketAddr::V6(group)) if group.ip().is_multicast() => {
+            SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, group.scope_id()))
+        }
+        _ => SocketAddr::new(ip, 0),
+    };
+    Ok((destination, vec![(bind, destination)]))
+}
+
+/// The TTL of what a publication on `channel` sends to its multicast group:
+/// its `ttl`, else 1 (karyos#1709). `None` for a channel without a group.
+pub(super) const fn group_ttl(channel: &UdpConfig) -> Option<u8> {
+    match channel.destination {
+        Destination::Multicast { ttl: Some(ttl), .. } => Some(ttl),
+        Destination::Multicast { ttl: None, .. } => Some(DEFAULT_MULTICAST_TTL),
+        _ => None,
+    }
 }
 
 /// Each paired path's source address belongs to an interface of this host
@@ -213,7 +244,7 @@ fn paired_route(
         let Interface::Address(ip) = interface else {
             return Err(DriverError::UnsupportedChannel);
         };
-        if ip.is_ipv4() != endpoint.is_ipv4() {
+        if ip.is_ipv4() != endpoint.is_ipv4() || endpoint.ip().is_multicast() {
             return Err(DriverError::UnsupportedChannel);
         }
         paths.push((SocketAddr::new(*ip, 0), *endpoint));
@@ -894,6 +925,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             destinations: destinations.0,
             required_destinations: destinations.1,
             binds,
+            group_ttl: group_ttl(channel),
             paired: matches!(channel.destination, Destination::PairedPaths { .. }),
             reliable: channel.reliable,
             quanta,
@@ -989,6 +1021,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ///
     /// [`DriverError::NetworkUnavailable`], [`DriverError::InvalidConfig`]
     /// for no such active network publication,
+    /// [`DriverError::UnsupportedChannel`] for a multicast group,
     /// [`DriverError::EndpointCapacity`] when its endpoint cannot hold one
     /// more route with its queues, counting the additions not answered yet
     /// (karyos#859; retryable once room is freed),
@@ -1227,6 +1260,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             destinations,
             required_destinations,
             binds,
+            group_ttl,
             paired,
             reliable,
             quanta,
@@ -1364,7 +1398,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             } else if paired {
                 net.hold_path_endpoint(bind)
             } else {
-                net.hold_send_endpoint(bind)
+                net.hold_send_endpoint(bind, group_ttl)
             };
             match opened {
                 Ok(endpoint) => {

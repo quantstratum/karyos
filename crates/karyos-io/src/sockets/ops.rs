@@ -202,6 +202,12 @@ impl<O: SocketOps + Send> SharedRecv for O {
     }
 }
 
+/// Whether the scope ID of `group` chooses the interface of a send by itself: the
+/// kernel follows it for an interface-local and a link-local group only.
+pub(super) const fn scope_chooses(group: &std::net::Ipv6Addr) -> bool {
+    matches!(group.segments()[0] & 0x000f, 1 | 2)
+}
+
 /// The only place that performs socket system calls.
 ///
 /// The data calls, [`send`](Self::send) and [`recv`](Self::recv), are
@@ -277,6 +283,15 @@ pub trait SocketOps: Sized {
     #[must_use]
     fn bounds_handoffs() -> bool {
         false
+    }
+
+    /// Whether the scope ID of `group` fits what the socket sends to groups: 0, or
+    /// the index of its multicast interface. Without a chosen interface, the
+    /// kernel follows the scope ID of an interface-local or link-local group and
+    /// ignores that of a wider one. The default knows of no chosen interface.
+    #[must_use]
+    fn serves_scope(&self, group: &std::net::SocketAddrV6) -> bool {
+        group.scope_id() == 0 || scope_chooses(group.ip())
     }
 
     /// Creates, configures and binds the socket for `config` (4.1) and

@@ -6,7 +6,7 @@
 use std::num::NonZeroU16;
 
 use super::*;
-use crate::backend::driver::{RxHalf, TxBack, TxHalf};
+use crate::backend::driver::{GroupTx, RxHalf, TxBack, TxHalf};
 use crate::backend::{
     Authority, BackendFailure, Capability, CapabilityState, Commit, Exposure, FlushRequest,
     FlushStop, GateDecision, Reason, ReturnReason, SenderGate, SenderToken, TX_REPORT_CAPACITY,
@@ -287,6 +287,7 @@ fn a_request_names_its_fields_and_the_backend_keeps_the_rest() {
         InterfaceSel::Address(Ipv4Addr::LOCALHOST),
     );
     request.multicast = Some(group);
+    request.group_tx = Some(GroupTx::new());
     request.etf_route = true;
     request.tx_slots = nz(5);
     request.max_queues = nz(6);
@@ -294,6 +295,7 @@ fn a_request_names_its_fields_and_the_backend_keeps_the_rest() {
     request.require = CapabilitySet::EMPTY.with(Capability::TxBatch);
     let expected = SocketsConfig {
         multicast: Some(group),
+        group_tx: Some(GroupTx::new()),
         etf_route: true,
         tx_slots: nz(5),
         max_queues: nz(6),

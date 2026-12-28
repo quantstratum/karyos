@@ -783,6 +783,56 @@ fn a_multicast_subscription_joins_its_control_group() {
     panic!("no free group ports in 8 attempts");
 }
 
+/// karyos#1709: the NAKs to a control group leave with the `ttl` of the
+/// subscription. Another stream with another `ttl` has a control endpoint of its
+/// own on the same port. The same stream cannot have two, and without a control
+/// group the `ttl` has no effect.
+#[cfg(target_os = "linux")]
+#[test]
+fn each_ttl_has_a_control_endpoint_of_its_own() {
+    use crate::error::DriverError;
+
+    let mut driver = driver(ThreadingMode::Shared);
+    let (data, control, bare) = (free_port(), free_port(), free_port());
+    let channel = |group: &str, port: u16, rest: String| {
+        let uri = format!("karyos:udp?group={group}:{port}|interface=127.0.0.1{rest}");
+        match karyos_protocol::channel::ChannelConfig::parse(&uri)
+            .unwrap()
+            .media
+        {
+            karyos_protocol::channel::Media::Udp(channel) => channel,
+            other => panic!("{uri}: {other:?}"),
+        }
+    };
+    let with = |ttl: &str| {
+        let rest = format!("|nak-control=239.7.9.2:{control}{ttl}");
+        channel("239.7.9.1", data, rest)
+    };
+    let _ = driver.add_network_subscription(6, &with("")).unwrap();
+    assert_eq!(driver.network_control_join_failures(), 0);
+    let held = driver.network_held_endpoints();
+    let _ = driver.add_network_subscription(6, &with("|ttl=1")).unwrap();
+    assert_eq!(driver.network_held_endpoints(), held, "1 is the default");
+    assert_eq!(
+        driver.add_network_subscription(6, &with("|ttl=5")),
+        Err(DriverError::MulticastTtlMismatch)
+    );
+    assert_eq!(driver.network_held_endpoints(), held);
+    let other = driver.add_network_subscription(7, &with("|ttl=5")).unwrap();
+    assert_eq!(driver.network_control_join_failures(), 0);
+    assert_eq!(
+        driver.network_held_endpoints(),
+        held + 1,
+        "the data endpoint is shared, the control endpoint is not"
+    );
+    assert!(driver.remove_network_subscription(other).unwrap());
+    assert_eq!(driver.network_held_endpoints(), held);
+
+    let none = |ttl: &str| channel("239.7.9.3", bare, ttl.to_owned());
+    let _ = driver.add_network_subscription(8, &none("")).unwrap();
+    let _ = driver.add_network_subscription(8, &none("|ttl=5")).unwrap();
+}
+
 /// One attempt of [`a_multicast_subscription_joins_its_control_group`]:
 /// `Ok(false)` when the host cannot join the data group at all.
 fn control_group_attempt() -> Result<bool, crate::error::DriverError> {
@@ -1299,6 +1349,7 @@ fn entry(first: u32, stream_id: i32, later: &[u32]) -> crate::net::NetSubscripti
         conflated: None,
         register_at: None,
         path_skew: None,
+        ttl: 1,
         registration: None,
         users: 1,
     }

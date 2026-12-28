@@ -5096,6 +5096,9 @@ mod destinations;
 #[cfg(target_os = "linux")]
 mod etf;
 
+#[cfg(target_os = "linux")]
+mod group_tx;
+
 mod registration;
 
 /// karyos#859: the driver's accounting of what publications hold of a

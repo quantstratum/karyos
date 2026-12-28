@@ -68,7 +68,10 @@ use super::endpoint::{
 };
 use super::errqueue::ErrEntry;
 use super::etf::EtfSocket;
-use super::ops::{Errno, RecvResult, RouteAddr, SendResult, SocketOps, SocketProbes};
+use super::ops::{
+    Errno, RecvResult, RouteAddr, SendResult, SocketOps, SocketProbes, scope_chooses,
+};
+use crate::backend::driver::GroupTx;
 use crate::backend::{CapabilityState, EtfQueue, OpenError, Reason};
 use crate::linux_sys::{RECV_BATCH, RecvMessage};
 
@@ -95,9 +98,9 @@ pub struct LinuxSocket {
     /// Whether the steering program is attached to `fd` (ADR-0109 point
     /// 5), by the first etf queue.
     steered: bool,
-    /// The multicast interface set on `fd`: `None` for one that joined no
-    /// group. Kept here because the kernel does not tell an index back for
-    /// IPv4. For one named by address the kernel holds the index of the join, and
+    /// The multicast interface set on `fd`: `None` where the kernel chooses one
+    /// for each send. Kept here because the kernel does not tell an index back for
+    /// IPv4. For one named by address the kernel holds the index of the open, and
     /// this only the address: `path_interface` cannot tell the index, as it goes
     /// by the routing table, where two interfaces can share a subnet.
     multicast_if: Option<InterfaceSel>,
@@ -298,10 +301,66 @@ fn set_multicast_if(
     })
 }
 
+/// Sets the TTL or hop limit and the loop of what `fd` sends to groups (4.1).
+fn set_multicast_tx(fd: &OwnedFd, ipv4: bool, ttl: u8, loopback: bool) -> Result<(), OpenError> {
+    let ttl = u32::from(ttl);
+    if ipv4 {
+        retry_intr(|| sockopt::set_ip_multicast_ttl(fd, ttl))
+            .map_err(os("setsockopt IP_MULTICAST_TTL"))?;
+        retry_intr(|| sockopt::set_ip_multicast_loop(fd, loopback))
+            .map_err(os("setsockopt IP_MULTICAST_LOOP"))
+    } else {
+        retry_intr(|| sockopt::set_ipv6_multicast_hops(fd, ttl))
+            .map_err(os("setsockopt IPV6_MULTICAST_HOPS"))?;
+        retry_intr(|| sockopt::set_ipv6_multicast_loop(fd, loopback))
+            .map_err(os("setsockopt IPV6_MULTICAST_LOOP"))
+    }
+}
+
+/// Prepares `fd`, bound to `local`, for sends to groups that it does not join
+/// (ADR-0150), and returns the interface chosen: that of `local`, by its address
+/// for IPv4 and by its index for IPv6. `None` for the unspecified address
+/// without a scope ID, where the kernel chooses.
+///
+/// For IPv4 the kernel looks for the interface that has the address. For IPv6 it
+/// wants the index, which comes from the kernel's list of addresses.
+fn group_tx(
+    fd: &OwnedFd,
+    local: SocketAddr,
+    group_tx: GroupTx,
+) -> Result<Option<InterfaceSel>, OpenError> {
+    // No interface has the address, or the scope ID names one that has not.
+    let nowhere = OpenError::InvalidConfig {
+        field: "group_tx.interface",
+        value: match local {
+            SocketAddr::V4(_) => 0,
+            SocketAddr::V6(local) => u64::from(local.scope_id()),
+        },
+    };
+    let interface = match local {
+        SocketAddr::V4(local) if local.ip().is_unspecified() => None,
+        SocketAddr::V4(local) => Some(InterfaceSel::Address(*local.ip())),
+        SocketAddr::V6(local) if local.ip().is_unspecified() => {
+            (local.scope_id() != 0).then_some(InterfaceSel::Index(local.scope_id()))
+        }
+        SocketAddr::V6(local) => {
+            let owner = super::path_interface::inet6_owner(*local.ip(), local.scope_id());
+            Some(InterfaceSel::Index(owner.ok_or(nowhere)?))
+        }
+    };
+    if let Some(interface) = interface {
+        set_multicast_if(fd, local.ip(), interface).map_err(|error| match error {
+            OsErrno::ADDRNOTAVAIL | OsErrno::NODEV => nowhere,
+            error => os("setsockopt multicast interface")(error),
+        })?;
+    }
+    set_multicast_tx(fd, local.is_ipv4(), group_tx.ttl, group_tx.loopback)?;
+    Ok(interface)
+}
+
 /// Joins the group and sets the multicast interface, TTL or hop limit and
 /// loop (4.1). An IPv6 group needs an interface index.
 fn join(fd: &OwnedFd, multicast: MulticastConfig) -> Result<Membership, OpenError> {
-    let ttl = u32::from(multicast.ttl);
     match (multicast.group, multicast.interface) {
         (IpAddr::V4(group), interface) => {
             match interface {
@@ -319,20 +378,12 @@ fn join(fd: &OwnedFd, multicast: MulticastConfig) -> Result<Membership, OpenErro
             }
             set_multicast_if(fd, multicast.group, interface)
                 .map_err(os("setsockopt IP_MULTICAST_IF"))?;
-            retry_intr(|| sockopt::set_ip_multicast_ttl(fd, ttl))
-                .map_err(os("setsockopt IP_MULTICAST_TTL"))?;
-            retry_intr(|| sockopt::set_ip_multicast_loop(fd, multicast.loopback))
-                .map_err(os("setsockopt IP_MULTICAST_LOOP"))?;
         }
         (IpAddr::V6(group), interface @ InterfaceSel::Index(index)) => {
             retry_intr(|| sockopt::set_ipv6_add_membership(fd, &group, index))
                 .map_err(os("setsockopt IPV6_ADD_MEMBERSHIP"))?;
             set_multicast_if(fd, multicast.group, interface)
                 .map_err(os("setsockopt IPV6_MULTICAST_IF"))?;
-            retry_intr(|| sockopt::set_ipv6_multicast_hops(fd, ttl))
-                .map_err(os("setsockopt IPV6_MULTICAST_HOPS"))?;
-            retry_intr(|| sockopt::set_ipv6_multicast_loop(fd, multicast.loopback))
-                .map_err(os("setsockopt IPV6_MULTICAST_LOOP"))?;
         }
         (IpAddr::V6(_), InterfaceSel::Address(_)) => {
             return Err(OpenError::InvalidConfig {
@@ -341,6 +392,12 @@ fn join(fd: &OwnedFd, multicast: MulticastConfig) -> Result<Membership, OpenErro
             });
         }
     }
+    set_multicast_tx(
+        fd,
+        multicast.group.is_ipv4(),
+        multicast.ttl,
+        multicast.loopback,
+    )?;
     // Only the group joined here, on the interface joined here: a socket
     // bound to the wildcard address would otherwise also receive every
     // group another socket of the host joined on this port, so one
@@ -392,7 +449,9 @@ fn probe_batch(fd: &OwnedFd) -> CapabilityState {
 
 /// Creates, configures and binds a socket for `config` (4.1) and probes it
 /// (8.2).
-fn configure(config: &SocketsConfig) -> Result<(OwnedFd, SocketProbes), OpenError> {
+fn configure(
+    config: &SocketsConfig,
+) -> Result<(OwnedFd, SocketProbes, Option<InterfaceSel>), OpenError> {
     let ipv4 = config.local.is_ipv4();
     let family = if ipv4 {
         AddressFamily::INET
@@ -429,6 +488,11 @@ fn configure(config: &SocketsConfig) -> Result<(OwnedFd, SocketProbes), OpenErro
         Some(multicast) => Some(join(&fd, multicast)?),
         None => None,
     };
+    let multicast_if = match config.group_tx {
+        // From the request: `getsockname` drops the scope ID of a global address.
+        Some(asked) => group_tx(&fd, config.local, asked)?,
+        None => config.multicast.map(|multicast| multicast.interface),
+    };
     let tx_batch = probe_batch(&fd);
     let local = rustix::net::getsockname(&fd)
         .and_then(SocketAddr::try_from)
@@ -451,7 +515,7 @@ fn configure(config: &SocketsConfig) -> Result<(OwnedFd, SocketProbes), OpenErro
         recv_buffer,
         multicast,
     };
-    Ok((fd, probes))
+    Ok((fd, probes, multicast_if))
 }
 
 /// One `sendmmsg` entry's buffers.
@@ -639,10 +703,10 @@ impl SocketOps for LinuxSocket {
 
     fn open(&mut self, config: &SocketsConfig) -> Result<SocketProbes, OpenError> {
         self.close();
-        let (fd, probes) = configure(config)?;
+        let (fd, probes, multicast_if) = configure(config)?;
         self.batch = probes.tx_batch == CapabilityState::Active;
         self.fd = Some(fd);
-        self.multicast_if = config.multicast.map(|multicast| multicast.interface);
+        self.multicast_if = multicast_if;
         if config.etf_route {
             self.etf = std::iter::repeat_with(|| None)
                 .take(usize::from(config.max_queues.get()))
@@ -658,6 +722,14 @@ impl SocketOps for LinuxSocket {
         self.steered = false;
         self.multicast_if = None;
         self.fd = None;
+    }
+
+    fn serves_scope(&self, group: &std::net::SocketAddrV6) -> bool {
+        match (group.scope_id(), self.multicast_if) {
+            (0, _) => true,
+            (scope, Some(InterfaceSel::Index(index))) if index != 0 => scope == index,
+            _ => scope_chooses(group.ip()),
+        }
     }
 
     fn share_recv(&self) -> Result<Box<dyn super::ops::SharedRecv>, Errno> {

@@ -129,11 +129,57 @@ fn inet6_index(table: &str, address: std::net::Ipv6Addr) -> Option<u32> {
     })
 }
 
+/// The index of an interface that has `address`, for sends to groups (ADR-0150):
+/// the one with the index `scope` if that is not 0, else any one. `None` when no
+/// such interface has it, or the list of addresses cannot be read.
+#[cfg(target_os = "linux")]
+pub(crate) fn inet6_owner(address: std::net::Ipv6Addr, scope: u32) -> Option<u32> {
+    let table = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
+    owner_in(&table, address, scope)
+}
+
+/// [`inet6_owner`] in a `/proc/net/if_inet6` `table`: after the address and the
+/// index come the prefix length, the scope and the flags. An address that is
+/// still tentative, or that failed the check for duplicates, is not in use on
+/// its interface.
+#[cfg(any(target_os = "linux", test))]
+fn owner_in(table: &str, address: std::net::Ipv6Addr, scope: u32) -> Option<u32> {
+    /// `IFA_F_DADFAILED` and `IFA_F_TENTATIVE`.
+    const NOT_IN_USE: u32 = 0x08 | 0x40;
+    let wanted = u128::from(address);
+    table.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let listed = u128::from_str_radix(fields.next()?, 16).ok()?;
+        let index = u32::from_str_radix(fields.next()?, 16).ok()?;
+        let flags = u32::from_str_radix(fields.nth(2)?, 16).ok()?;
+        (listed == wanted && (scope == 0 || scope == index) && flags & NOT_IN_USE == 0)
+            .then_some(index)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
 
-    use super::{inet6_index, resolve};
+    use super::{inet6_index, owner_in, resolve};
+
+    /// The scope ID chooses among the interfaces with the address, and an address
+    /// that is not in use on its interface does not count.
+    #[test]
+    fn the_owner_of_an_ipv6_address_follows_the_scope() {
+        let table = "fd840000000000000000000000000001 02 40 00 c0       g0\n\
+                     fd840000000000000000000000000001 03 40 00 80       g1\n\
+                     fd840000000000000000000000000001 0a 40 00 80       g2\n\
+                     fd840000000000000000000000000002 04 40 00 88       g3\n\
+                     fd840000000000000000000000000001 05\n";
+        let at = |last| std::net::Ipv6Addr::new(0xfd84, 0, 0, 0, 0, 0, 0, last);
+        assert_eq!(owner_in(table, at(1), 0), Some(3), "not the tentative one");
+        assert_eq!(owner_in(table, at(1), 10), Some(10));
+        assert_eq!(owner_in(table, at(1), 2), None);
+        assert_eq!(owner_in(table, at(1), 4), None, "it has another address");
+        assert_eq!(owner_in(table, at(2), 0), None, "a duplicate");
+        assert_eq!(owner_in(table, at(3), 0), None);
+    }
 
     /// `/proc/net/if_inet6` lists an address with its interface index in
     /// hex; another address, or a malformed line, resolves nothing.

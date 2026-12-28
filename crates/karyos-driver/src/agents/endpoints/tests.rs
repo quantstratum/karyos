@@ -1905,3 +1905,47 @@ fn an_interface_left_to_the_system_is_not_told_apart() {
     }
     assert!(!on_two_interfaces(on(index(1)), None));
 }
+
+/// ADR-0150: the scope ID of the first request comes back with every reopen, also
+/// at a new port, though the backend reports the address without it.
+#[test]
+fn a_reopen_keeps_the_scope_of_the_request() {
+    let (mut agents, links, mut endpoints) = table(&AgentConfig::default());
+    let mut halves = NetworkHalves::for_agents(&agents);
+    let socket = ScriptedSocket::new();
+    let observer = socket.observer();
+    let at = |port, scope| {
+        let ip = std::net::Ipv6Addr::new(0xfd84, 0, 0, 0, 0, 0, 0, 1);
+        SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, scope))
+    };
+    let probes = |port| default_probes(&SocketsConfig::new(at(port, 0)));
+    let mut request = EndpointRequest::new(at(0, 7));
+    request.group_tx = Some(karyos_io::backend::driver::GroupTx::new());
+    for answer in [Ok(probes(41)), Ok(probes(41)), Err(IN_USE), Ok(probes(42))] {
+        observer.push_open(answer);
+    }
+    let id = endpoints.open_over(&links, request, socket).unwrap();
+    endpoints.allow_move(id);
+    settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
+    for now in [0, 1_000_000_000] {
+        endpoints.requested(&links, id, None, now);
+        let events = poll_at(&mut endpoints, &mut agents, &mut halves, &links, now);
+        assert!(
+            matches!(events.last(), Some(EndpointEvent::Reopened { .. })),
+            "{events:?}"
+        );
+    }
+    assert_eq!(endpoints.local_address(id), Some(at(42, 0)), "as reported");
+    let asked: Vec<_> = observer
+        .opened()
+        .iter()
+        .map(|config| config.local)
+        .collect();
+    assert_eq!(asked, [at(0, 7), at(41, 7), at(41, 7), at(0, 7)]);
+    assert!(
+        observer
+            .opened()
+            .iter()
+            .all(|config| config.group_tx == request.group_tx)
+    );
+}

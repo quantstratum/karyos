@@ -729,7 +729,8 @@ impl<B: Backend> Daemon<B> {
     ///   and the capabilities that it needs. With any other one they are the
     ///   defaults, and no capability is required, unless the binary sets
     ///   `endpoint_tables` and `require` in the network of
-    ///   [`Options::driver`] first.
+    ///   [`Options::driver`] first. `multicast_loopback` of the file is there
+    ///   already, for every backend.
     ///
     /// # Errors
     ///

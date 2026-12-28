@@ -45,7 +45,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use karyos_io::backend::driver::Backend;
-use karyos_io::sockets::endpoint::{InterfaceSel, MulticastConfig};
+use karyos_io::sockets::endpoint::{DEFAULT_MULTICAST_TTL, InterfaceSel, MulticastConfig};
 use karyos_protocol::channel::{ControlMode, Destination, Interface, UdpConfig};
 
 use super::{LATER_PATHS, LaterRoute, NetworkSubscription};
@@ -280,7 +280,10 @@ fn receive_route(
             control: Some(control),
             mode: ControlMode::Dynamic,
         } if dynamic => {
-            if !destinations.is_empty() || !channel.paths.is_empty() {
+            // It sends its REGISTERs to `control`, from an endpoint that was not
+            // opened to send to groups.
+            if !destinations.is_empty() || !channel.paths.is_empty() || control.ip().is_multicast()
+            {
                 return Err(DriverError::UnsupportedChannel);
             }
             let ip = match interface {
@@ -873,7 +876,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             &later,
             DEFAULT_MAX_IMAGE_TERM_LENGTH,
             (channel.reliable, own_port, !channel.nak_control.is_empty()),
-            (identity, options.1, register_at(channel), path_skew),
+            (
+                identity,
+                options.1,
+                register_at(channel),
+                path_skew,
+                super::publish::group_ttl(channel).unwrap_or(DEFAULT_MULTICAST_TTL),
+            ),
             auth,
         );
         // The channel's entries stay counted while its key lives, beside

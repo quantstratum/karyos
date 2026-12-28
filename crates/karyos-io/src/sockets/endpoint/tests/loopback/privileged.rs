@@ -25,6 +25,7 @@ use std::num::NonZeroU32;
 
 use super::*;
 use crate::backend::SendError;
+use crate::backend::driver::GroupTx;
 
 /// The variable `scripts/privileged-test.sh` sets once the links exist.
 const NET_GATE: &str = "KARYOS_PRIVILEGED_NET";
@@ -266,6 +267,9 @@ fn assert_route_mtu(
             };
             MulticastConfig::new(group, interface)
         });
+        if interface.is_none() {
+            config.group_tx = Some(GroupTx::new());
+        }
         Node::open(&config)
     };
     let mut fitting = open(mtu - overhead);
@@ -347,9 +351,9 @@ fn privileged_route_mtu_of_an_ipv4_group() {
     ip(&["route", "del", "239.255.81.1/32"]);
 }
 
-/// karyos#1706 for IPv6. Here the kernel does not choose by the bound address:
-/// without `IPV6_MULTICAST_IF` the table decides, for the send and so for the
-/// measured MTU.
+/// karyos#1706 for IPv6. Here the kernel does not choose by the bound address, so
+/// the endpoint sets `IPV6_MULTICAST_IF` itself (karyos#1708), for the send and so
+/// for the measured MTU. With the unspecified address the table decides.
 #[test]
 #[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
 fn privileged_route_mtu_of_an_ipv6_group() {
@@ -371,7 +375,8 @@ fn privileged_route_mtu_of_an_ipv6_group() {
             let index = Some(InterfaceSel::Index(ifindex(link.name)));
             assert_route_mtu(any, index, to, link, &case("index"));
             assert_route_mtu(link.v6.into(), index, to, link, &case("bound, index"));
-            assert_route_mtu(link.v6.into(), None, to, table, &case("bound"));
+            assert_route_mtu(link.v6.into(), None, to, link, &case("bound"));
+            assert_route_mtu(any, None, to, table, &case("none"));
             for peer in &GROUP_LINKS {
                 let mut octets = peer.v6.octets();
                 octets[15] = 9;
@@ -380,6 +385,112 @@ fn privileged_route_mtu_of_an_ipv6_group() {
             }
         }
         ip(&[["-6", "route", "del"].as_slice(), &route].concat());
+    }
+}
+
+/// ADR-0150: the interface of a sender to groups stays for its epoch, also when its
+/// address moves to another interface, and a reopen finds the address there.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_group_tx_keeps_its_interface_for_the_epoch() {
+    require_net();
+    let [first, second] = &GROUP_LINKS;
+    let v6 = std::net::Ipv6Addr::new(0xfd84, 0, 0, 0, 0, 0, 0, 1);
+    for (local, address, group) in [
+        (
+            IpAddr::from([10, 84, 0, 1]),
+            "10.84.0.1/24",
+            IpAddr::V4(GROUP_V4),
+        ),
+        (IpAddr::V6(v6), "fd84::1/64", IpAddr::V6(GROUP_V6)),
+    ] {
+        let nodad: &[&str] = if local.is_ipv6() { &["nodad"] } else { &[] };
+        let to = SocketAddr::new(group, 9);
+        ip(&[&["addr", "add", address, "dev", first.name], nodad].concat());
+        let mut config = os_config(SocketAddr::new(local, 0));
+        config.max_datagram = nz(1200);
+        config.group_tx = Some(GroupTx::new());
+        let mut node = Node::open(&config);
+        let queue = node.queue_to(to);
+        let datagram = [7_u8; 1200];
+        let before = received(first);
+        let (outcome, _) = node.send(queue, &[&datagram]);
+        assert_eq!(outcome.submitted, 1, "{local}: {outcome:?}");
+        wait_for(first, before);
+
+        ip(&["addr", "del", address, "dev", first.name]);
+        let idle = received(second);
+        // Whether the kernel still sends without the address is its business.
+        let (outcome, _) = node.send(queue, &[&datagram]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(received(second) - idle < 1200, "{local}: {outcome:?}");
+        ip(&[&["addr", "add", address, "dev", second.name], nodad].concat());
+        let idle = received(second);
+        let _ = node.tx.retry_queue(queue);
+        let (outcome, _) = node.send(queue, &[&datagram]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(received(second) - idle < 1200, "{local}: {outcome:?}");
+
+        config.local = node.local;
+        let mut endpoint = SocketsEndpoint::join(node.tx, node.rx).unwrap();
+        let _ = reset_all(&mut endpoint);
+        let local = endpoint.reopen(&config).unwrap().local;
+        let (tx, rx) = endpoint.split().unwrap();
+        let mut node = Node { tx, rx, local };
+        let queue = node.queue_to(to);
+        let before = received(second);
+        let (outcome, _) = node.send(queue, &[&datagram]);
+        assert_eq!(outcome.submitted, 1, "{local}: {outcome:?}");
+        wait_for(second, before);
+        node.shutdown();
+        ip(&["addr", "del", address, "dev", second.name]);
+    }
+}
+
+/// Waits until the other end of `link` received a datagram of 1,200 bytes since it
+/// had received `before` bytes.
+fn wait_for(link: &GroupLink, before: u64) {
+    let deadline = Instant::now() + PATIENCE;
+    while received(link) - before < 1200 {
+        assert!(Instant::now() < deadline, "nothing left over {}", link.name);
+        std::thread::yield_now();
+    }
+}
+
+/// ADR-0150: with TTL 0 nothing leaves the host, and a receiver on it still gets
+/// the datagram. Without loopback it does not.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_group_tx_stays_on_the_host_or_leaves_it() {
+    require_net();
+    let link = &GROUP_LINKS[0];
+    let here = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).unwrap();
+    here.join_multicast_v4(&GROUP_V4, &link.v4).unwrap();
+    here.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let to = SocketAddr::from((GROUP_V4, here.local_addr().unwrap().port()));
+    for (ttl, loopback) in [(0, true), (1, true), (1, false)] {
+        let mut config = os_config(SocketAddr::from((link.v4, 0)));
+        config.max_datagram = nz(1200);
+        let mut group_tx = GroupTx::new();
+        group_tx.ttl = ttl;
+        group_tx.loopback = loopback;
+        config.group_tx = Some(group_tx);
+        let mut node = Node::open(&config);
+        let queue = node.queue_to(to);
+        let before = received(link);
+        let (outcome, _) = node.send(queue, &[&[7_u8; 1200]]);
+        assert_eq!(outcome.submitted, 1, "ttl {ttl}: {outcome:?}");
+        let mut buffer = [0_u8; 1500];
+        let got = here.recv_from(&mut buffer).ok();
+        assert_eq!(
+            got,
+            loopback.then_some((1200, node.local)),
+            "ttl {ttl}, loopback {loopback}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(received(link) - before >= 1200, ttl > 0, "ttl {ttl}");
+        node.shutdown();
     }
 }
 

@@ -1784,7 +1784,7 @@ impl<B: Backend> Endpoints<B> {
         // takes a new port, and only when its own was taken.
         let bound = entry.local;
         let mut request = entry.request;
-        request.local = bound;
+        request.local = keep_scope(bound, entry.request.local);
         let movable = entry.movable && !entry.pinned;
         let mut moved = false;
         let reopened = match self.backend.reopen(&mut entry.endpoint, &request) {
@@ -2168,6 +2168,21 @@ fn on_two_interfaces(one: Option<MulticastConfig>, other: Option<MulticastConfig
         }
         _ => false,
     }
+}
+
+/// `bound` with the scope ID of `asked`, if that has one: the scope names the
+/// interface of the endpoint, and a backend can report the address without it, as
+/// Linux does for a global one.
+fn keep_scope(
+    mut bound: std::net::SocketAddr,
+    asked: std::net::SocketAddr,
+) -> std::net::SocketAddr {
+    if let (std::net::SocketAddr::V6(bound), std::net::SocketAddr::V6(asked)) = (&mut bound, asked)
+        && asked.scope_id() != 0
+    {
+        bound.set_scope_id(asked.scope_id());
+    }
+    bound
 }
 
 /// Takes what the half of `endpoint` gave back out of `backs`.

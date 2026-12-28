@@ -9,7 +9,7 @@ use crate::agents::tests::any_backend::{Call, Device, Local, RepairFault, SlotFa
 use crate::agents::{AgentCommand, AgentEvent, AgentKind, EndpointId};
 use crate::clock::SystemClock;
 use crate::diagnostics::ErrorCode;
-use crate::net::{DefaultBackend, EndpointPurpose, NetworkShutdown};
+use crate::net::{DefaultBackend, EndpointPurpose, Groups, NetworkShutdown};
 use karyos_io::backend::OpenError;
 use karyos_io::sockets::OsSocket;
 use std::sync::Arc;
@@ -556,6 +556,20 @@ fn an_add_without_a_free_queue_is_final() {
         operation: "bind",
         errno: karyos_io::sockets::ops::Errno::ADDRINUSE.raw(),
     };
+    // ADR-0150: what the backend cannot do for a group has an error of its own. A
+    // failure of the system has not, and neither has another field.
+    let of = |field| OpenError::InvalidConfig { field, value: 1 };
+    let group_tx = |field| DriverError::GroupTxUnsupported { field };
+    for (error, answer) in [
+        (of("group_tx"), group_tx("group_tx")),
+        (of("group_tx.loopback"), group_tx("group_tx.loopback")),
+        (of("local"), DriverError::NetworkEndpoint),
+    ] {
+        device.lock().unwrap().busy = Some((Call::Open, Err(error)));
+        let net = driver.net.as_mut().unwrap();
+        let refused = net.hold_send_endpoint(SocketAddr::new(LOOPBACK, 0), Some(3));
+        assert_eq!(refused, Err(answer), "{error:?}");
+    }
     for (error, answer) in [
         (OpenError::NoCapacity, DriverError::NetworkEndpoint),
         (in_use, DriverError::NetworkBusy),
@@ -1059,7 +1073,7 @@ fn an_add_waits_for_a_reset_at_its_address() {
     let there = SocketAddr::new(LOOPBACK, 4001);
     let add = |driver: &mut EmbeddedDriver<HeapTerms, Local>, share| {
         let net = driver.net.as_mut().unwrap();
-        net.hold_for(there, None, EndpointPurpose::Data, share)
+        net.hold_for(there, Groups::None, EndpointPurpose::Data, share)
     };
     let net = driver.net.as_mut().unwrap();
     net.endpoints.reset(&net.links, endpoint).unwrap();

@@ -348,7 +348,17 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 85] = [
+const DEFECTS: [(Defect, &[&str]); 89] = [
+    (
+        Defect::TakesAnyGroup,
+        &["halves_refuse_a_group_without_its_settings"],
+    ),
+    (
+        Defect::TakesTwoWays,
+        &["halves_refuse_two_ways_to_send_to_groups"],
+    ),
+    (Defect::HidesGroupTx, &["halves_send_to_groups_or_say_so"]),
+    (Defect::ForgetsGroupTx, &["halves_send_to_groups_or_say_so"]),
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -483,6 +493,7 @@ const DEFECTS: [(Defect, &[&str]); 85] = [
     (
         Defect::ReopensAtOnce,
         &[
+            "halves_send_to_groups_or_say_so",
             "halves_open_again_without_room_for_another",
             "halves_open_again_after_a_reset",
             "counters_stay_the_set_that_they_were",

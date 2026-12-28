@@ -56,6 +56,15 @@ pub enum Defect {
     SilentEnd(End),
     /// An address in use opens again.
     SharedAddress,
+    /// An endpoint that did not ask to send to groups takes a route to one.
+    TakesAnyGroup,
+    /// A request that says in two ways how to send to groups is taken.
+    TakesTwoWays,
+    /// A request to send to groups is refused, and the error names another part of
+    /// it.
+    HidesGroupTx,
+    /// An endpoint no longer sends to groups after a reset.
+    ForgetsGroupTx,
     /// A claimed slot that is dropped never comes back.
     SlotLost,
     /// Items that a full report has no room for are lost.
@@ -983,7 +992,15 @@ impl Backend for Cable {
         request: &EndpointRequest,
         instance: InstanceId,
     ) -> Result<(Endpoint, Seats<Self>), OpenError> {
-        if request.multicast.is_some() || request.etf_route {
+        let two = request.group_tx.is_some() && (request.multicast.is_some() || request.etf_route);
+        let taken = two && self.has(Defect::TakesTwoWays);
+        if request.group_tx.is_some() && self.has(Defect::HidesGroupTx) {
+            return Err(OpenError::InvalidConfig {
+                field: "local",
+                value: 0,
+            });
+        }
+        if (request.multicast.is_some() || request.etf_route) && !taken {
             return Err(OpenError::InvalidConfig {
                 field: "multicast or etf_route",
                 value: 1,
@@ -1108,6 +1125,9 @@ impl Backend for Cable {
         *lock(&endpoint.inbox.peer) = Peer::Unknown;
         endpoint.epoch = endpoint.epoch.next()?;
         endpoint.request = *request;
+        if self.has(Defect::ForgetsGroupTx) {
+            endpoint.request.group_tx = None;
+        }
         endpoint.unsent = None;
         endpoint.began = None;
         endpoint.short = false;
@@ -2025,7 +2045,12 @@ impl TxHalf for Tx {
         if destination.is_ipv4() != self.common.place.inbox.local.is_ipv4() {
             return Err(RouteError::FamilyMismatch);
         }
-        if destination.port() == 0 || destination.ip().is_multicast() {
+        // It has one interface and nobody else on it: a datagram for a group
+        // reaches no one, with any TTL and loopback.
+        let group = destination.ip().is_multicast()
+            && self.request.group_tx.is_none()
+            && !self.common.place.device.has(Defect::TakesAnyGroup);
+        if destination.port() == 0 || group {
             return Err(RouteError::Unsupported);
         }
         if self.routes.len() >= usize::from(self.request.max_routes.get()) {
