@@ -26,6 +26,7 @@ use crate::step::step;
 use crate::suite::{Body, Case};
 
 mod counters;
+mod managed;
 
 type Done = Result<(), String>;
 
@@ -95,6 +96,7 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         case("halves_wait_for_the_link", &[PEER, DOWN, UP], link),
     ];
     cases.extend(counters::cases());
+    cases.extend(managed::cases());
     cases
 }
 

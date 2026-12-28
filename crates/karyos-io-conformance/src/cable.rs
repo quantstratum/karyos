@@ -26,13 +26,14 @@ use karyos_io::backend::driver::{
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
     ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler,
-    CompletionOutcome, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, InstanceId,
-    OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason, RouteError,
-    RouteId, RxBackend, RxDatagram, RxHandler, RxOutcome, RxStop, SenderGate, SenderToken, Spent,
-    SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame, TxItemOutcome,
-    TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    CompletionOutcome, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, Handoff,
+    InstanceId, OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason,
+    RouteError, RouteId, RxBackend, RxDatagram, RxHandler, RxOutcome, RxStop, SenderGate,
+    SenderToken, Spent, SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame,
+    TxItemOutcome, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::ops::Errno;
+use karyos_sys::host_clock::host_monotonic_ns;
 
 use crate::harness::Fault;
 
@@ -185,6 +186,31 @@ pub enum Defect {
     TotalFalls(Fall),
     /// A total is one lower in the second read after this, not in the first.
     TotalFallsLater(Fall),
+    /// Managed guards are no longer supported once an endpoint was open.
+    TakesPromiseBack,
+    /// The gate learns wrongly of what was handed over.
+    Handoff(Untrue),
+}
+
+/// What [`Defect::Handoff`] tells the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Untrue {
+    /// Nothing.
+    Unsaid,
+    /// Nothing in every epoch after the first.
+    UnsaidLater,
+    /// Each handoff twice.
+    Twice,
+    /// Also one of nothing, when the gate permits nothing.
+    Denied,
+    /// No times.
+    Timeless,
+    /// Times of the device's own clock.
+    OtherClock,
+    /// The end before the start.
+    Backwards,
+    /// All that was offered.
+    Offered,
 }
 
 /// After what [`Defect::TotalFalls`] and [`Defect::TotalFallsLater`] show.
@@ -553,6 +579,42 @@ impl Handle {
 
     fn has(&self, defect: Defect) -> bool {
         lock(&self.0).defect == Some(defect)
+    }
+
+    /// Tells `gate` of `handoff`, made in `epoch` out of `offered` datagrams,
+    /// unless it is one of nothing.
+    fn tell<G: SenderGate>(
+        &self,
+        gate: &mut G,
+        mut handoff: Handoff,
+        offered: usize,
+        epoch: BackendEpoch,
+    ) {
+        let (untrue, now) = {
+            let device = lock(&self.0);
+            let untrue = match device.defect {
+                Some(Defect::Handoff(untrue)) => Some(untrue),
+                _ => None,
+            };
+            (untrue, device.now)
+        };
+        if handoff.count == 0 && untrue != Some(Untrue::Denied) {
+            return;
+        }
+        match untrue {
+            Some(Untrue::Unsaid) => return,
+            Some(Untrue::UnsaidLater) if epoch != BackendEpoch::FIRST => return,
+            Some(Untrue::Twice) => gate.handed_over(handoff),
+            Some(Untrue::Timeless) => (handoff.t0, handoff.t1) = (None, None),
+            Some(Untrue::OtherClock) => (handoff.t0, handoff.t1) = (Some(now), Some(now)),
+            Some(Untrue::Backwards) => {
+                // Readings of one clock can be equal.
+                handoff.t1 = handoff.t0.map(|t0| t0.saturating_sub(1));
+            }
+            Some(Untrue::Offered) => handoff.count = u16::try_from(offered).unwrap_or(u16::MAX),
+            Some(Untrue::UnsaidLater | Untrue::Denied) | None => {}
+        }
+        gate.handed_over(handoff);
     }
 
     fn link_down(&self, local: SocketAddr) -> bool {
@@ -995,6 +1057,12 @@ impl Backend for Cable {
     /// An endpoint gets only what goes to its own address.
     fn isolates_paths(&self) -> bool {
         true
+    }
+
+    /// The other end has a datagram when the flush returns.
+    fn supports_managed_guards(&self) -> bool {
+        let device = lock(&self.device.0);
+        device.defect != Some(Defect::TakesPromiseBack) || device.opened.is_empty()
     }
 
     fn poll(&mut self, now: u64) -> bool {
@@ -1678,6 +1746,7 @@ impl TxBackend for Tx {
                 device.unproven = false;
             }
         }
+        let began = host_monotonic_ns();
         for bytes in leaving {
             let mut recorder = lock(&device.0);
             if recorder.records {
@@ -1691,6 +1760,12 @@ impl TxBackend for Tx {
             drop(recorder);
             self.wire.carry(source, queue.destination, bytes);
         }
+        let handoff = Handoff {
+            t0: Some(began),
+            t1: Some(host_monotonic_ns()),
+            count: u16::try_from(permitted).unwrap_or(u16::MAX),
+        };
+        device.tell(gate, handoff, offered, epoch);
         let cause = PendingCause::GateDenied;
         for item in queue.pending.iter().take(offered.saturating_sub(permitted)) {
             let _ = writer.push(item.entry(TxItemOutcome::Pending { cause }));

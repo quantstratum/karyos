@@ -610,8 +610,12 @@ pub trait SenderGate {
     /// the kernel between host monotonic times `t0` and `t1`, read
     /// immediately before the send and after it returned (karyos#683;
     /// `quantstratum-docs: karyos/design/replicated-guards-delivery.md`
-    /// §4). Called by the sockets backend after every send that exposes,
-    /// whatever its result. The default does nothing.
+    /// §4). The default does nothing.
+    ///
+    /// A backend whose [`Backend::supports_managed_guards`](driver::Backend::supports_managed_guards)
+    /// is `true` calls it after every send that exposes, whatever its result,
+    /// and once for each check that permitted something. Another one may call it
+    /// or not: no managed guard is behind its gates.
     ///
     /// The gate of a managed guard bounds the time from its own clock reading
     /// in the check to `t1`. So what a backend does between the check and the

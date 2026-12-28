@@ -180,6 +180,10 @@ where
     fn isolates_paths(&self) -> bool {
         O::isolates_paths()
     }
+
+    fn supports_managed_guards(&self) -> bool {
+        O::bounds_handoffs()
+    }
 }
 
 /// Splits the joined endpoint into its seats. A refused split leaves it

@@ -304,6 +304,34 @@ pub trait Backend: 'static {
         false
     }
 
+    /// Whether the driver can bound when the halves expose a datagram, which a
+    /// managed guard needs (ADR-0128, ADR-0149). With `false`, the default, the
+    /// driver refuses each network publication that names a managed guard. Local
+    /// guards, and a managed guard over local streams alone, do not need it.
+    ///
+    /// `true` promises, for every route on which a TX half can send, also after
+    /// a reopen, and for each flush that a gate permitted something:
+    ///
+    /// - The half calls [`SenderGate::handed_over`](super::SenderGate::handed_over)
+    ///   once before it returns, whatever the send answered. It may leave the call
+    ///   out only when it handed nothing to the kernel or the device.
+    /// - [`Handoff::t0`](super::Handoff::t0) and
+    ///   [`Handoff::t1`](super::Handoff::t1) are times of the clock that
+    ///   [`host_monotonic_ns`](karyos_sys::host_clock::host_monotonic_ns) reads.
+    /// - At `t1` the kernel or the device has taken every datagram that this flush
+    ///   gives it. A route on which it takes them from a ring at a time that the
+    ///   half does not see gives no such time.
+    ///
+    /// A backend for which one of its routes cannot keep this answers `false`.
+    ///
+    /// The driver asks once, when it starts: the answer does not change during
+    /// the life of the value. A backend that wraps another one passes the call
+    /// on, else managed guards are refused over it.
+    #[must_use]
+    fn supports_managed_guards(&self) -> bool {
+        false
+    }
+
     /// The names of the backend's own counters, which the tools show beside
     /// those of the driver. The default names none.
     ///

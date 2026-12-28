@@ -503,6 +503,10 @@ impl SocketOps for ScriptedSocket {
         true
     }
 
+    fn bounds_handoffs() -> bool {
+        true
+    }
+
     fn share_recv(&self) -> Result<Box<dyn super::ops::SharedRecv>, Errno> {
         Ok(Box::new(self.try_clone()?))
     }

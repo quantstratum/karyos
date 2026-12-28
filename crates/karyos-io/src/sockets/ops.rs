@@ -263,6 +263,17 @@ pub trait SocketOps: Sized {
         false
     }
 
+    /// Whether the kernel has taken the datagrams of a [`send`](Self::send) when
+    /// it returns, and [`monotonic_now_ns`](Self::monotonic_now_ns) reads the
+    /// clock of the driver's gates around it. The driver refuses a managed guard
+    /// without it
+    /// ([`Backend::supports_managed_guards`](crate::backend::driver::Backend::supports_managed_guards)).
+    /// The Linux backend does both. The portable one reads no clock.
+    #[must_use]
+    fn bounds_handoffs() -> bool {
+        false
+    }
+
     /// Creates, configures and binds the socket for `config` (4.1) and
     /// runs the probes of 8.2. A failure leaves no socket open.
     ///

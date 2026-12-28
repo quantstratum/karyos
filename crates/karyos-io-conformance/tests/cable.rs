@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use karyos_io_conformance::cable::{Cable, Defect, End, Fall, Handle};
+use karyos_io_conformance::cable::{Cable, Defect, End, Fall, Handle, Untrue};
 use karyos_io_conformance::{Fault, Harness, Need, Outcome, Report, Suite, UnknownCase};
 
 /// Long enough for an agent to fail meanwhile, on a loaded host too.
@@ -248,7 +248,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 71] = [
+const DEFECTS: [(Defect, &[&str]); 80] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -378,6 +378,8 @@ const DEFECTS: [(Defect, &[&str]); 71] = [
             "halves_open_again_without_room_for_another",
             "halves_open_again_after_a_reset",
             "counters_stay_the_set_that_they_were",
+            "managed_guards_get_one_answer",
+            "managed_guards_learn_of_each_handoff",
             "halves_wait_for_their_memory",
             "halves_go_on_while_another_endpoint_ends",
         ],
@@ -576,6 +578,39 @@ const DEFECTS: [(Defect, &[&str]); 71] = [
     (
         Defect::TotalFallsLater(Fall::Join),
         &["counters_keep_their_totals_when_an_endpoint_ends"],
+    ),
+    (Defect::TakesPromiseBack, &["managed_guards_get_one_answer"]),
+    (
+        Defect::Handoff(Untrue::Unsaid),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::UnsaidLater),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Twice),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Denied),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Timeless),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::OtherClock),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Backwards),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Offered),
+        &["managed_guards_learn_of_each_handoff"],
     ),
 ];
 
