@@ -603,9 +603,9 @@ impl Handle {
     }
 
     /// How often each TX half was asked for its completions
-    /// ([`TxBackend::poll_completions`]), in the order of the first call. A half
-    /// that was never asked is not there, and one that is gone keeps its count.
-    /// Unstable until R-CORE-26.
+    /// ([`TxBackend::poll_completions`]), in the order of the first call. A
+    /// half that was never asked is not there, and one that is gone keeps its
+    /// count.
     #[must_use]
     pub fn completion_polls(&self) -> Vec<u64> {
         let device = lock(&self.0);

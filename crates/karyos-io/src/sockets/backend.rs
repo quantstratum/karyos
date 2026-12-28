@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unstable until R-CORE-26. The sockets backend as the driver's [`Backend`]
-//! (`quantstratum-docs:
+//! The sockets backend as the driver's [`Backend`] (`quantstratum-docs:
 //! karyos/adr/0145-a-driver-and-daemon-over-one-backend-type.md`;
 //! karyos#1566), over the endpoint of [`endpoint`](super::endpoint).
 //!
@@ -24,9 +23,8 @@ use super::ops::SocketOps;
 use crate::backend::driver::{Backend, ContractVersion, EndpointRequest, Progress, Seat, Seats};
 use crate::backend::{BackendEpoch, InstanceId, OpenError, TxReport};
 
-/// Unstable until R-CORE-26. The sockets backend: `make` gives the socket
-/// of each new endpoint, unopened. The default is the operating system's
-/// socket.
+/// The sockets backend: `make` gives the socket of each new endpoint,
+/// unopened. The default is the operating system's socket.
 ///
 /// An endpoint with a timed route ([`EndpointRequest::etf_route`]) sets
 /// `SO_REUSEPORT` before it binds. So [`Backend::open`] with such a route
@@ -42,9 +40,9 @@ where
 }
 
 impl<O: SocketOps, F: FnMut() -> O> Sockets<O, F> {
-    /// Unstable until R-CORE-26. A backend whose endpoints take from
-    /// `config` everything that an [`EndpointRequest`] does not name. The
-    /// fields that it names, the local address among them, are ignored here.
+    /// A backend whose endpoints take from `config` everything that an
+    /// [`EndpointRequest`] does not name. The fields that it names, the local
+    /// address among them, are ignored here.
     #[must_use]
     pub const fn new(config: SocketsConfig, make: F) -> Self {
         Self { config, make }
@@ -83,8 +81,8 @@ impl<O, F: FnMut() -> O> fmt::Debug for Sockets<O, F> {
     }
 }
 
-/// Unstable until R-CORE-26. What the conductor keeps of a sockets
-/// endpoint: which halves are out, or the endpoint once they are joined.
+/// What the conductor keeps of a sockets endpoint: which halves are out, or
+/// the endpoint once they are joined.
 #[derive(Debug)]
 pub struct SocketsHeld<O: SocketOps> {
     instance: InstanceId,

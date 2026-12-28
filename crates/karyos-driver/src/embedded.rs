@@ -1444,8 +1444,8 @@ impl<T: StreamTerms, B: Backend> Drop for Closing<'_, T, B> {
 
 /// Owns streams and clients and runs conductor duty on demand.
 ///
-/// `B`, the backend of its network, is unstable until R-CORE-26. A driver that
-/// names none runs over the operating system's sockets ([`DefaultBackend`]);
+/// `B` is the backend of its network. A driver that names none runs over the
+/// operating system's sockets ([`DefaultBackend`]);
 /// [`with_backend`](EmbeddedDriver::with_backend) takes another one
 /// (ADR-0145). An `impl` block names `B` unless it is for the default backend
 /// only.
@@ -1801,8 +1801,11 @@ impl EmbeddedDriver<HeapTerms> {
 }
 
 impl<B: Backend> EmbeddedDriver<HeapTerms, B> {
-    /// Unstable until R-CORE-26. [`EmbeddedDriver::with_clock`] over
-    /// `backend`, which opens the endpoints of the network (ADR-0145).
+    /// [`EmbeddedDriver::with_clock`] over `backend`, which opens the
+    /// endpoints of the network (ADR-0145).
+    ///
+    /// This entry point has no version, unlike the backend contract: a release may
+    /// change it, and its changelog says what to write instead (ADR-0147).
     ///
     /// The driver uses and drops `backend` on the thread that owns the
     /// driver, and a call that fails drops it before it returns. A driver
@@ -1851,8 +1854,11 @@ impl EmbeddedDriver<SharedTerms> {
 
 #[cfg(target_os = "linux")]
 impl<B: Backend> EmbeddedDriver<SharedTerms, B> {
-    /// Unstable until R-CORE-26. [`EmbeddedDriver::with_ipc`] over
-    /// `backend`, which it takes as [`EmbeddedDriver::with_backend`] does.
+    /// [`EmbeddedDriver::with_ipc`] over `backend`, which it takes as
+    /// [`EmbeddedDriver::with_backend`] does.
+    ///
+    /// This entry point has no version, unlike the backend contract: a release may
+    /// change it, and its changelog says what to write instead (ADR-0147).
     ///
     /// # Errors
     ///

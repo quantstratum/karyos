@@ -30,6 +30,8 @@ const IPV6_RECVERR: i32 = 25;
 const SOCK_EXTENDED_ERR: usize = 16;
 
 /// Why the `etf` qdisc dropped a datagram.
+///
+/// Part of the backend contract ([`backend::driver`](crate::backend::driver)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TxtimeCode {
@@ -43,6 +45,8 @@ pub enum TxtimeCode {
 }
 
 /// One decoded error queue message.
+///
+/// Part of the backend contract ([`backend::driver`](crate::backend::driver)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ErrEntry {

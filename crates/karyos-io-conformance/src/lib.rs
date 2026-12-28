@@ -45,8 +45,8 @@
 //! [`cable::Cable`] is a backend in memory without any socket, over which
 //! the suite tests itself.
 //!
-//! Internal to the Karyos workspace, unstable until R-CORE-26, and not
-//! published.
+//! Internal to the Karyos workspace and not published. The contract has a promise
+//! of its own, and the suite has none: it can change in any release.
 
 pub mod cable;
 mod carry;

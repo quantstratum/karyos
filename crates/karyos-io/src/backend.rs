@@ -13,6 +13,10 @@
 //! which a filling call refuses while it still holds entries.
 //!
 //! No item of this module performs a system call.
+//!
+//! The types and traits here belong to the network backend contract, which has a
+//! version and a promise of its own ([`driver`]). The module [`gauges`] and
+//! [`LeaseLedger`] with its types are no part of it.
 
 #![forbid(unsafe_code)]
 
@@ -194,9 +198,9 @@ pub struct SubmissionId {
 }
 
 impl SubmissionId {
-    /// Unstable until R-CORE-26. Builds the identity of one claim of
-    /// `slot`, for the backend that owns the slot: it never gives two
-    /// claims the same four fields within the driver's life.
+    /// Builds the identity of one claim of `slot`, for the backend that owns
+    /// the slot: it never gives two claims the same four fields within the
+    /// driver's life.
     #[inline]
     #[must_use]
     pub const fn new(
@@ -249,8 +253,8 @@ impl SubmissionId {
 pub struct TxTicket(SubmissionId);
 
 impl TxTicket {
-    /// Unstable until R-CORE-26. The ticket of the pending item `id`, for
-    /// the backend whose commit queued the item.
+    /// The ticket of the pending item `id`, for the backend whose commit
+    /// queued the item.
     #[inline]
     #[must_use]
     pub const fn new(id: SubmissionId) -> Self {
@@ -455,8 +459,8 @@ pub struct TxQueueConfig {
 }
 
 impl TxQueueConfig {
-    /// Unstable until R-CORE-26. An immediate queue of `authority` to
-    /// `route`, for at most `max_pending` frames.
+    /// An immediate queue of `authority` to `route`, for at most `max_pending`
+    /// frames.
     #[must_use]
     pub const fn new(authority: Authority, route: RouteId, max_pending: NonZeroU16) -> Self {
         Self {
@@ -487,9 +491,8 @@ pub struct EtfQueue {
 }
 
 impl EtfQueue {
-    /// Unstable until R-CORE-26. The leaf on the interface with the index
-    /// `interface`, for the socket priority `priority`, with a `delta` of
-    /// `delta_ns` nanoseconds.
+    /// The leaf on the interface with the index `interface`, for the socket
+    /// priority `priority`, with a `delta` of `delta_ns` nanoseconds.
     #[must_use]
     pub const fn new(interface: u32, priority: u32, delta_ns: u32) -> Self {
         Self {
@@ -722,10 +725,9 @@ impl TxReport {
         entry
     }
 
-    /// Unstable until R-CORE-26. Starts filling the report: `None` when it
-    /// still holds entries, which the calling operation turns into its
-    /// `ReportNotEmpty` result before it calls a gate or the kernel and
-    /// before it changes any state.
+    /// Starts filling the report: `None` when it still holds entries, which
+    /// the calling operation turns into its `ReportNotEmpty` result before it
+    /// calls a gate or the kernel and before it changes any state.
     #[must_use]
     pub fn writer(&mut self) -> Option<ReportWriter<'_>> {
         if self.is_empty() {
@@ -743,9 +745,8 @@ impl Default for TxReport {
     }
 }
 
-/// Unstable until R-CORE-26. Appends entries to a report that was empty
-/// when the call started ([`TxReport::writer`]); it takes
-/// [`TX_REPORT_CAPACITY`] entries.
+/// Appends entries to a report that was empty when the call started
+/// ([`TxReport::writer`]); it takes [`TX_REPORT_CAPACITY`] entries.
 #[derive(Debug)]
 pub struct ReportWriter<'a> {
     report: &'a mut TxReport,
@@ -761,7 +762,7 @@ impl ReportWriter<'_> {
             .map_or(0, <[Option<TxEntry>]>::len)
     }
 
-    /// Unstable until R-CORE-26. Appends `entry`.
+    /// Appends `entry`.
     ///
     /// # Errors
     ///
@@ -1523,28 +1524,26 @@ pub enum OpenError {
     /// `reopen` of a retired endpoint: retirement is final.
     #[error("endpoint is retired")]
     Retired,
-    /// Unstable until R-CORE-26. A reset or a retirement did not end within
-    /// the bound that the backend holds for it
-    /// ([`driver::Progress::NotYet`]).
+    /// A reset or a retirement did not end within the bound that the backend
+    /// holds for it ([`driver::Progress::NotYet`]).
     #[error("reset or retirement not finished within its bound")]
     BoundExpired,
-    /// Unstable until R-CORE-26. The call needs both halves of the endpoint
-    /// back ([`driver::Backend::join`]), and one is still out or is not of
-    /// this endpoint and epoch. The driver made its calls in a wrong order:
-    /// one that sees this has a fault of its own.
+    /// The call needs both halves of the endpoint back
+    /// ([`driver::Backend::join`]), and one is still out or is not of this
+    /// endpoint and epoch. The driver made its calls in a wrong order: one
+    /// that sees this has a fault of its own.
     #[error("the endpoint's halves are not joined")]
     HalvesNotJoined,
-    /// Unstable until R-CORE-26. The backend has no free queue or port left for
-    /// another endpoint, or holds as many endpoints as it can. The driver takes
-    /// it as final: an add fails, and is not called retryable.
+    /// The backend has no free queue or port left for another endpoint, or
+    /// holds as many endpoints as it can. The driver takes it as final: an add
+    /// fails, and is not called retryable.
     #[error("the backend has no room for another endpoint")]
     NoCapacity,
 }
 
 impl OpenError {
-    /// Unstable until R-CORE-26. Whether the address to bind is in use
-    /// (`EADDRINUSE`): the only error after which the same `reopen` can succeed
-    /// a little later (karyos#1573).
+    /// Whether the address to bind is in use (`EADDRINUSE`): the only error
+    /// after which the same `reopen` can succeed a little later (karyos#1573).
     #[must_use]
     pub fn address_in_use(&self) -> bool {
         matches!(self, Self::Os { errno, .. }
@@ -1578,9 +1577,8 @@ pub struct RxDatagram<'a> {
 }
 
 impl<'a> RxDatagram<'a> {
-    /// Unstable until R-CORE-26. Lends `bytes`, the complete UDP payload
-    /// received from `source` on `path` in `epoch`, for the backend that
-    /// received it.
+    /// Lends `bytes`, the complete UDP payload received from `source` on
+    /// `path` in `epoch`, for the backend that received it.
     #[must_use]
     pub const fn new(
         bytes: &'a [u8],
@@ -1645,8 +1643,7 @@ pub struct RxDrop {
 }
 
 impl RxDrop {
-    /// Unstable until R-CORE-26. A datagram from `source`, dropped for
-    /// `reason`.
+    /// A datagram from `source`, dropped for `reason`.
     #[must_use]
     pub const fn new(reason: RxDropReason, source: Option<SocketAddr>) -> Self {
         Self { reason, source }
@@ -1733,8 +1730,8 @@ pub struct Observation {
 }
 
 impl Observation {
-    /// Unstable until R-CORE-26. `time_ns`, give or take `uncertainty_ns`, of
-    /// the clock `domain` in `epoch`, taken at `point`.
+    /// `time_ns`, give or take `uncertainty_ns`, of the clock `domain` in
+    /// `epoch`, taken at `point`.
     #[must_use]
     pub const fn new(
         point: ObservationPoint,

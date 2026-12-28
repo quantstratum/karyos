@@ -74,11 +74,11 @@ pub struct Versions {
     pub archive_durable: u16,
     /// The `karyosd` configuration file schema version.
     pub config: u32,
-    /// Unstable until R-CORE-26. The version of the contract that the core
-    /// serves a backend of another crate on.
+    /// The version of the contract that the core serves a backend of another
+    /// crate on.
     pub backend_contract: ContractVersion,
-    /// Unstable until R-CORE-26. Whether that version is released: until then
-    /// the contract can change under the same number.
+    /// Whether that version is released: until then the contract can change
+    /// under the same number.
     pub backend_contract_released: bool,
     /// The backends the core knows, compiled or not.
     pub backends: [Backend; 5],
@@ -93,9 +93,9 @@ pub fn current() -> Versions {
     current_with(&IoSchema::core())
 }
 
-/// Unstable until R-CORE-26. [`current`] for a driver binary with backends of
-/// its own: a backend of [`BACKENDS`] is compiled when `schema` registers it,
-/// and one of another name is not listed.
+/// [`current`] for a driver binary with backends of its own: a backend of
+/// [`BACKENDS`] is compiled when `schema` registers it, and one of another
+/// name is not listed.
 #[must_use]
 pub fn current_with(schema: &IoSchema) -> Versions {
     let registered = schema.names();
@@ -202,8 +202,7 @@ where
     intercept_with(args, &IoSchema::core())
 }
 
-/// Unstable until R-CORE-26. [`intercept`] with the versions of
-/// [`current_with`].
+/// [`intercept`] with the versions of [`current_with`].
 pub fn intercept_with<I, S>(args: I, schema: &IoSchema) -> Option<ExitCode>
 where
     I: IntoIterator<Item = S>,
@@ -289,7 +288,7 @@ mod tests {
             r#"{"name":"ef_vi","compiled":false}"#,
             r#"{"name":"dpdk","compiled":false}"#,
             r#""config":{"schema_version":1,"rule":"exact"}"#,
-            r#""backend_contract":{"version":"1.0","released":false,"rule":"exact-major-min-minor"}"#,
+            r#""backend_contract":{"version":"1.0","released":true,"rule":"exact-major-min-minor"}"#,
         ] {
             assert!(json.contains(field), "{field} in {json}");
         }

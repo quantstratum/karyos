@@ -7,13 +7,12 @@
 //! passes the suite, a backend that fitted the first release of major 1 still
 //! does. `scripts/check-frozen-backend.sh` says so in each gate.
 //!
-//! **It is frozen from the release of contract 1.0 on.** Until then it follows the
-//! contract. After it, the files in `src` change only with a new major, or for a
-//! fault of their own against a rule that the text already had; the pull request
-//! then names the rule. A change of the core that needs another change here breaks
-//! the contract, and has to be undone or raise the major. The files in `tests` and
-//! `expected-not-run.txt` belong to the harness, and may follow the suite and the
-//! entry points of the driver and the daemon.
+//! **It is frozen.** From the release of contract 1.0 on, the files in `src` change
+//! only with a new major, or for a fault of their own against a rule that the text
+//! already had; the pull request then names the rule. A change of the core that needs
+//! another change here breaks the contract, and has to be undone or raise the major.
+//! The files in `tests` and `expected-not-run.txt` belong to the harness, and may
+//! follow the suite and the entry points of the driver and the daemon.
 //!
 //! [`port`] is the backend. It implements every method, also each with a default,
 //! takes the structs apart that it is given and that are not

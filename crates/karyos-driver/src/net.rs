@@ -296,8 +296,8 @@ impl Default for NetworkStreamDefaults {
     }
 }
 
-/// Unstable until R-CORE-26. The backend of a driver that names none
-/// (ADR-0145 rule 1): the operating system's sockets.
+/// The backend of a driver that names none (ADR-0145 rule 1): the operating
+/// system's sockets.
 pub type DefaultBackend = Sockets<OsSocket>;
 
 /// Where the agents are.
@@ -310,8 +310,7 @@ enum Agents<T: StreamTerms, B: Backend> {
     Closed,
 }
 
-/// What closing the network left behind. `B`, the backend of the network, is
-/// unstable until R-CORE-26.
+/// What closing the network left behind. `B` is the backend of the network.
 #[non_exhaustive]
 pub struct NetworkShutdown<T: StreamTerms = HeapTerms, B: Backend = DefaultBackend> {
     /// Endpoints retired cleanly.

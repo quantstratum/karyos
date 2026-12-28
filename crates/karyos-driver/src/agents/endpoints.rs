@@ -111,13 +111,11 @@ pub enum EndpointError {
     /// past the bound of the backend ([`EndpointError::DetachBound`]).
     #[error("the {0:?} agent refused a half")]
     Refused(AgentKind),
-    /// Unstable until R-CORE-26. A half that was called back gave nothing
-    /// back: its agent is gone.
+    /// A half that was called back gave nothing back: its agent is gone.
     #[error("a half of the endpoint gave nothing back")]
     HalfMissing,
-    /// Unstable until R-CORE-26. An agent did not give a half back within the
-    /// bound of the backend ([`Backend::detach_bound`]). The half can still be
-    /// open.
+    /// An agent did not give a half back within the bound of the backend
+    /// ([`Backend::detach_bound`]). The half can still be open.
     #[error("the {agent:?} agent did not give its half back within {} ms", bound.as_millis())]
     DetachBound {
         /// The agent. The sender when both halves are out.
@@ -125,17 +123,14 @@ pub enum EndpointError {
         /// The bound.
         bound: Duration,
     },
-    /// Unstable until R-CORE-26. The backend did not join the halves handed
-    /// back (a broken invariant).
+    /// The backend did not join the halves handed back (a broken invariant).
     #[error("the endpoint's halves did not join: {0}")]
     Join(OpenError),
-    /// Unstable until R-CORE-26. The backend could not finish a reset or a
-    /// retirement, for example within its own bound
-    /// ([`OpenError::BoundExpired`]).
+    /// The backend could not finish a reset or a retirement, for example
+    /// within its own bound ([`OpenError::BoundExpired`]).
     #[error("the endpoint did not drain: {0}")]
     Drain(OpenError),
-    /// Unstable until R-CORE-26. A reset or a retirement returned more items
-    /// than an endpoint can hold.
+    /// A reset or a retirement returned more items than an endpoint can hold.
     #[error(
         "the endpoint still returned items after {} calls in one cycle",
         MAX_DRAIN_CALLS
@@ -212,10 +207,9 @@ pub enum EndpointEvent {
         /// The address it is bound to now.
         to: std::net::SocketAddr,
     },
-    /// Unstable until R-CORE-26. A half of an endpoint that was failing already
-    /// did not come back within the bound of the backend
-    /// ([`Backend::detach_bound`]), and can still be open.
-    /// [`EndpointEvent::Failed`] follows, with the first error.
+    /// A half of an endpoint that was failing already did not come back within
+    /// the bound of the backend ([`Backend::detach_bound`]), and can still be
+    /// open. [`EndpointEvent::Failed`] follows, with the first error.
     HalfOverdue {
         /// The endpoint.
         endpoint: EndpointId,
@@ -434,9 +428,9 @@ pub const RESET_BACKOFF_MIN: u64 = 1_000_000_000;
 /// The longest interval between two requested resets of an endpoint (ns).
 pub const RESET_BACKOFF_MAX: u64 = 60_000_000_000;
 
-/// Unstable until R-CORE-26. How long a reset tries to bind the endpoint's own
-/// address again while it is in use, and how long after a retirement its
-/// address counts as still closing ([`Endpoints::vacated`]) (ns).
+/// How long a reset tries to bind the endpoint's own address again while it is
+/// in use, and how long after a retirement its address counts as still closing
+/// ([`Endpoints::vacated`]) (ns).
 ///
 /// A closed socket can hold its port a little longer: a child process that
 /// the driver's process just started has a copy of it until its `exec`, and
@@ -508,7 +502,7 @@ impl EndpointCounters {
     }
 }
 
-/// Unstable until R-CORE-26. The conductor's endpoint table.
+/// The conductor's endpoint table.
 pub struct Endpoints<B: Backend> {
     entries: Vec<Entry<B>>,
     /// After the entries, so that it is dropped after the last endpoint.
@@ -718,15 +712,14 @@ impl<B: Backend> Endpoints<B> {
             .map(|entry| entry.local)
     }
 
-    /// Unstable until R-CORE-26. Whether `bind`, a fixed port, belongs for a
-    /// moment to an endpoint that is retiring, being reset or waiting to
-    /// reopen, so that a new one there must wait. A retiring one keeps the
-    /// address until both halves come back (karyos#994) and the backend is
-    /// done, and one that fails for good until its halves are back. One that is
-    /// being reset keeps it until both agents hold the new halves: it opens
-    /// there again, and while it waits to reopen it has no socket, so a new
-    /// endpoint would take its port (karyos#1573). A port 0 bind never
-    /// conflicts.
+    /// Whether `bind`, a fixed port, belongs for a moment to an endpoint that
+    /// is retiring, being reset or waiting to reopen, so that a new one there
+    /// must wait. A retiring one keeps the address until both halves come back
+    /// (karyos#994) and the backend is done, and one that fails for good until
+    /// its halves are back. One that is being reset keeps it until both agents
+    /// hold the new halves: it opens there again, and while it waits to reopen
+    /// it has no socket, so a new endpoint would take its port (karyos#1573).
+    /// A port 0 bind never conflicts.
     ///
     /// `multicast` is the group that the new endpoint joins, if any. Over a
     /// backend with isolated paths ([`Backend::isolates_paths`]) the endpoints
@@ -758,8 +751,8 @@ impl<B: Backend> Endpoints<B> {
             })
     }
 
-    /// Unstable until R-CORE-26. Whether `endpoint` is failing for good: a half
-    /// of it is still to come back, and then it leaves the table.
+    /// Whether `endpoint` is failing for good: a half of it is still to come
+    /// back, and then it leaves the table.
     #[must_use]
     pub fn is_failing(&self, endpoint: EndpointId) -> bool {
         self.entries
@@ -767,13 +760,13 @@ impl<B: Backend> Endpoints<B> {
             .any(|entry| entry.id == endpoint && matches!(entry.state, State::Failing { .. }))
     }
 
-    /// Unstable until R-CORE-26. Whether an endpoint bound to `bind` retired
-    /// less than [`REOPEN_BOUND`] before `now` (driver clock, ns): its socket
-    /// is closed, but a copy of it can still hold the port, so a new endpoint
-    /// that finds the address in use may succeed a little later (karyos#1573).
-    /// A clock behind the retirement (stepped back) counts as past it: the
-    /// caller then gets the error of the open. The next poll forgets the
-    /// address, so it does not count again once the clock has caught up.
+    /// Whether an endpoint bound to `bind` retired less than [`REOPEN_BOUND`]
+    /// before `now` (driver clock, ns): its socket is closed, but a copy of it
+    /// can still hold the port, so a new endpoint that finds the address in
+    /// use may succeed a little later (karyos#1573). A clock behind the
+    /// retirement (stepped back) counts as past it: the caller then gets the
+    /// error of the open. The next poll forgets the address, so it does not
+    /// count again once the clock has caught up.
     #[must_use]
     pub fn vacated(&self, bind: std::net::SocketAddr, now: u64) -> bool {
         self.vacated

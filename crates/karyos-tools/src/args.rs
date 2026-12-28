@@ -774,6 +774,9 @@ where
 /// other backends (`karyosd-native`) passes the schema it registered them
 /// in, and reads their tables from [`Options::io`] (R-CORE-43).
 ///
+/// This entry point has no version, unlike the backend contract: a release may
+/// change it, and its changelog says what to write instead (ADR-0147).
+///
 /// # Errors
 ///
 /// As [`parse`].

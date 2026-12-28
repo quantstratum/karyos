@@ -124,8 +124,8 @@ pub enum CopyMode {
 pub enum QueueAssignment {
     /// Sockets do not choose NIC queues.
     KernelSelected,
-    /// Unstable until R-CORE-26. The backend gives each endpoint its queues
-    /// itself, for example those of a port that it drives.
+    /// The backend gives each endpoint its queues itself, for example those of
+    /// a port that it drives.
     BackendAssigned,
 }
 
@@ -142,7 +142,7 @@ pub struct ObservationPoints {
 }
 
 impl ObservationPoints {
-    /// Unstable until R-CORE-26. The endpoint observes no point.
+    /// The endpoint observes no point.
     pub const NONE: Self = Self {
         send_return: false,
         recv_return: false,
@@ -163,8 +163,8 @@ pub struct ClockInfo {
 }
 
 impl ClockInfo {
-    /// Unstable until R-CORE-26. The clock `domain` in `epoch`, read in steps
-    /// of `granularity_ns`, at least 1.
+    /// The clock `domain` in `epoch`, read in steps of `granularity_ns`, at
+    /// least 1.
     #[must_use]
     pub const fn new(domain: ClockDomain, epoch: ClockEpoch, granularity_ns: u64) -> Self {
         Self {
@@ -208,7 +208,7 @@ pub struct Membership {
 }
 
 impl Membership {
-    /// Unstable until R-CORE-26. `group`, joined on `interface`.
+    /// `group`, joined on `interface`.
     #[must_use]
     pub const fn new(group: IpAddr, interface: InterfaceSel) -> Self {
         Self { group, interface }
@@ -283,9 +283,9 @@ pub struct CapabilitySnapshot {
 }
 
 impl CapabilitySnapshot {
-    /// Unstable until R-CORE-26. The snapshot of one epoch of the endpoint
-    /// `instance`, bound to `local`, with a datagram limit of
-    /// `max_datagram` bytes and observations on `clock`.
+    /// The snapshot of one epoch of the endpoint `instance`, bound to `local`,
+    /// with a datagram limit of `max_datagram` bytes and observations on
+    /// `clock`.
     ///
     /// Everything else says that the backend has nothing to report: this
     /// platform, staged copies, queues that the kernel selects, no
@@ -353,9 +353,8 @@ impl CapabilitySnapshot {
         }
     }
 
-    /// Unstable until R-CORE-26. Sets what [`state`](Self::state) answers
-    /// for `capability`, also for one without a field of its own. The sizes
-    /// of a buffer stay as they are.
+    /// Sets what [`state`](Self::state) answers for `capability`, also for one
+    /// without a field of its own. The sizes of a buffer stay as they are.
     ///
     /// The driver has no gauge for a capability without a field, and does not
     /// count its fallback. Only [`state`](Self::state) and

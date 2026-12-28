@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unstable until R-CORE-26. What the driver asks of a backend beyond the
-//! data calls of [`TxBackend`] and [`RxBackend`] (`quantstratum-docs:
+//! What the driver asks of a backend beyond the data calls of [`TxBackend`]
+//! and [`RxBackend`] (`quantstratum-docs:
 //! karyos/adr/0145-a-driver-and-daemon-over-one-backend-type.md`;
 //! karyos#1566).
 //!
@@ -59,9 +59,16 @@
 //! **The version.** The contract has a version of its own, [`SERVED_CONTRACT`]
 //! ([`ContractVersion`] says what raises it). A backend names the one it is
 //! written for in [`Backend::CONTRACT`], and a driver over a backend that does
-//! not fit does not build. Version 1.0 is not released yet (R-CORE-26), which
-//! [`SERVED_CONTRACT_RELEASED`] says. Until then a release may change every
-//! item here, so an implementation pins the exact version of this crate.
+//! not fit does not build.
+//!
+//! **The promise.** Over the releases of this crate that serve the same major, a
+//! backend that keeps the rules still builds and still works, without a change of
+//! its sources (ADR-0147 rule 6). [`SERVED_CONTRACT_RELEASED`] says whether the served
+//! version is released: only a released one promises this. A release can bring a
+//! new major, also while the crates are alpha, and its changelog says what a
+//! backend must change. The version of this crate is another one and says nothing
+//! of the contract. The driver, the daemon and how a binary makes them have no
+//! such promise.
 
 mod boxed;
 mod capabilities;
@@ -92,8 +99,8 @@ use crate::sockets::endpoint::{
 use crate::sockets::errqueue::ErrEntry;
 use crate::sockets::ops::{Errno, SharedRecv};
 
-/// Unstable until R-CORE-26. A backend as the driver's conductor uses it:
-/// one value for each driver, which opens, resets and retires endpoints.
+/// A backend as the driver's conductor uses it: one value for each driver,
+/// which opens, resets and retires endpoints.
 ///
 /// **Thread.** Every method runs on the conductor's thread, and so does the
 /// drop of an endpoint. None waits: [`reset`](Self::reset) and
@@ -431,9 +438,8 @@ pub trait Backend: 'static {
     }
 }
 
-/// Unstable until R-CORE-26. The place of one half: it travels to the
-/// thread of the agent that will hold the half, which the half itself never
-/// leaves.
+/// The place of one half: it travels to the thread of the agent that will hold
+/// the half, which the half itself never leaves.
 pub trait Seat: Send + 'static {
     /// The half.
     type Half: 'static;
@@ -481,14 +487,14 @@ pub trait Seat: Send + 'static {
     fn close(half: Self::Half) -> Self::Back;
 }
 
-/// Unstable until R-CORE-26. What the TX half of a backend gives back.
+/// What the TX half of a backend gives back.
 pub type TxBack<B> = <<B as Backend>::TxSeat as Seat>::Back;
 
-/// Unstable until R-CORE-26. What the RX half of a backend gives back.
+/// What the RX half of a backend gives back.
 pub type RxBack<B> = <<B as Backend>::RxSeat as Seat>::Back;
 
-/// Unstable until R-CORE-26. The seats of one epoch of an endpoint, and its
-/// capabilities, which the conductor needs before a half exists.
+/// The seats of one epoch of an endpoint, and its capabilities, which the
+/// conductor needs before a half exists.
 #[derive(Debug)]
 pub struct Seats<B: Backend + ?Sized> {
     /// The seat for the sender agent.
@@ -499,8 +505,7 @@ pub struct Seats<B: Backend + ?Sized> {
     pub capabilities: CapabilitySnapshot,
 }
 
-/// Unstable until R-CORE-26. How far one call of [`Backend::reset`] or
-/// [`Backend::retire`] came.
+/// How far one call of [`Backend::reset`] or [`Backend::retire`] came.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum Progress {
@@ -530,8 +535,8 @@ pub enum Progress {
     Done,
 }
 
-/// Unstable until R-CORE-26. What the driver chooses for one endpoint;
-/// everything else is configuration of the backend.
+/// What the driver chooses for one endpoint; everything else is configuration
+/// of the backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EndpointRequest {
@@ -555,8 +560,8 @@ pub struct EndpointRequest {
 }
 
 impl EndpointRequest {
-    /// Unstable until R-CORE-26. A unicast endpoint at `local` with the
-    /// default table sizes and no required capability.
+    /// A unicast endpoint at `local` with the default table sizes and no
+    /// required capability.
     #[must_use]
     pub const fn new(local: SocketAddr) -> Self {
         Self {
@@ -571,9 +576,8 @@ impl EndpointRequest {
     }
 }
 
-/// Unstable until R-CORE-26. The TX half of an endpoint as the sender agent
-/// uses it: the data calls of [`TxBackend`] and the routes and queues they
-/// need.
+/// The TX half of an endpoint as the sender agent uses it: the data calls of
+/// [`TxBackend`] and the routes and queues they need.
 ///
 /// Every call runs on the thread of the agent that holds the half, and none
 /// waits.
@@ -672,8 +676,7 @@ pub trait TxHalf: TxBackend {
     }
 }
 
-/// Unstable until R-CORE-26. The RX half of an endpoint as the receiver
-/// agent uses it.
+/// The RX half of an endpoint as the receiver agent uses it.
 ///
 /// Every call runs on the thread of the agent that holds the half, and none
 /// waits.

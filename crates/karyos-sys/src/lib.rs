@@ -31,6 +31,11 @@
 //! ABI under its own `0.y.z` rule; `karyos-cluster-sim` is the public
 //! simulation surface of the Cluster. Depend on the `karyos` facade rather
 //! than on this crate.
+//!
+//! Three items have a promise of their own, as part of the network backend
+//! contract of `karyos-io`: [`log_buffer::ReadLease`],
+//! [`log_buffer::LeaseCopyError`] and [`host_clock::host_monotonic_ns`]. They
+//! change with a version of that contract only.
 
 #[cfg(feature = "alloc-count")]
 pub mod alloc_count;

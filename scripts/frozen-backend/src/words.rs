@@ -17,15 +17,16 @@ use karyos_io::backend::driver::{
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, BorrowError, Budget, Capability, CapabilityState,
-    ClaimError, ClockDomain, ClockEpoch, CommitError, EtfQueue, FlushStop, InstanceId, Observation,
-    ObservationPoint, OpenError, PathId, PendingCause, QueueError, Reason, Release, ReportWriter,
-    ReturnReason, RouteError, RouteId, RxDatagram, RxDrop, RxDropReason, RxHandler, RxStop,
-    SendError, SenderToken, SubmissionId, TxEntry, TxEvent, TxItemOutcome, TxOptions,
-    TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    ClaimError, ClockDomain, ClockEpoch, CommitError, EtfQueue, FlushStop, Handoff, InstanceId,
+    Observation, ObservationPoint, OpenError, PathId, PendingCause, QueueError, Reason, Release,
+    ReportWriter, ReturnReason, RouteError, RouteId, RxDatagram, RxDrop, RxDropReason, RxHandler,
+    RxStop, SendError, SenderGate, SenderToken, SubmissionId, TxEntry, TxEvent, TxItemOutcome,
+    TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::endpoint::{EtfDrainError, MulticastConfig};
 use karyos_io::sockets::errqueue::{ErrEntry, TxtimeCode};
 use karyos_io::sockets::ops::{Errno, RecvResult};
+use karyos_sys::host_clock::host_monotonic_ns;
 use karyos_sys::log_buffer::{LeaseCopyError, ReadLease};
 
 /// The capabilities, and the set of all of them.
@@ -593,6 +594,14 @@ pub const fn errnos(raw: i32) -> [Errno; 17] {
         Errno::HOSTUNREACH,
         Errno::from_raw(raw),
     ]
+}
+
+/// What a backend that supports managed guards tells a gate after a send.
+pub fn hand_over(gate: &mut impl SenderGate, count: u16, send: impl FnOnce()) {
+    let t0 = Some(host_monotonic_ns());
+    send();
+    let t1 = Some(host_monotonic_ns());
+    gate.handed_over(Handoff { t0, t1, count });
 }
 
 /// What a counter says of itself, for a backend that wraps another one.

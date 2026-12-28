@@ -102,6 +102,8 @@ pub enum Protection {
 }
 
 /// One multicast group of the endpoint (one per endpoint, 5.1).
+///
+/// Part of the backend contract ([`backend::driver`](crate::backend::driver)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MulticastConfig {
