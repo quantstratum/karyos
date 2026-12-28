@@ -13,12 +13,14 @@ use karyos_io::backend::driver::{
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, Budget, CancelOutcome, ClaimError, Commit, CommitError,
-    CompletionHandler, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, InstanceId,
-    OpenError, PendingCause, QueueError, Release, ReturnReason, RouteError, RouteId, RxBackend,
-    RxDatagram, RxDrop, RxHandler, SenderGate, SenderToken, Spent, SubmissionId,
+    CompletionHandler, EtfQueue, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision,
+    InstanceId, OpenError, PendingCause, QueueError, Release, ReturnReason, RouteError, RouteId,
+    RxBackend, RxDatagram, RxDrop, RxHandler, SenderGate, SenderToken, Spent, SubmissionId,
     TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame, TxItemOutcome, TxOptions,
     TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
+use karyos_io::sockets::endpoint::EtfDrainError;
+use karyos_io::sockets::errqueue::ErrEntry;
 
 use crate::harness::{Fault, Harness, Need};
 use crate::rig::{beside, cause};
@@ -51,6 +53,11 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         case("halves_have_the_identity_and_the_address", &[], identity),
         case("halves_refuse_an_address_in_use", &[TWO], in_use),
         case("halves_refuse_bad_claims_and_commits", &[], claims),
+        case(
+            "halves_refuse_a_send_time_without_the_timed_route",
+            &[],
+            untimed,
+        ),
         case("halves_return_what_they_did_not_send", &[], returns),
         case("halves_carry_in_order", &[PEER], carry),
         case("halves_expose_what_the_gate_permits", &[PEER], permits),
@@ -816,6 +823,63 @@ fn claims<H: Harness>(harness: &mut H) -> Done {
         &tx.remove_route(route),
         &Err(RouteError::Unknown),
     )
+}
+
+/// An endpoint that was not opened for the timed route opens no timed queue, and its
+/// other queues take no send time and have no drops to tell. What is refused leaves
+/// nothing behind.
+fn untimed<H: Harness>(harness: &mut H) -> Done {
+    let mut side = here(harness)?;
+    let local = side.local;
+    let tx = &mut side.tx;
+    let route = tx
+        .add_route(local)
+        .map_err(|error| format!("no route to {local}: {error}"))?;
+    let mut config = TxQueueConfig::new(authority(), route, NonZeroU16::MIN);
+    config.etf = Some(EtfQueue::new(1, 3, 1_000));
+    match tx.open_queue(config) {
+        Err(QueueError::EtfRefused | QueueError::EtfUnavailable { .. }) => {}
+        other => {
+            return Err(format!(
+                "a timed queue on an endpoint without the timed route: {other:?}"
+            ));
+        }
+    }
+    same(
+        "the removal of the route of a refused queue",
+        &tx.remove_route(route),
+        &Ok(()),
+    )?;
+
+    let (route, queue) = open_queue_of(tx, local, 1)?;
+    let frame = tx
+        .claim_tx(queue, 1)
+        .map_err(|error| format!("no claim: {error}"))?;
+    let timed = Commit {
+        options: TxOptions::txtime(1),
+        ..commit(1, 1)
+    };
+    let ticket = match frame.commit(timed) {
+        Err(rejected) => {
+            same(
+                "a send time on a queue without the timed route",
+                &rejected.error,
+                &CommitError::UnsupportedOption,
+            )?;
+            // The frame is as good as before.
+            fill(rejected.frame, 2, b"2")?
+        }
+        Ok(_) => return Err("a queue without the timed route takes a send time".to_owned()),
+    };
+    same(
+        "the drops of a queue without the timed route",
+        &tx.drain_etf(queue, &mut [ErrEntry::Truncated]),
+        &Err(EtfDrainError::Queue(QueueError::EtfRefused)),
+    )?;
+    let found = all_back(1, |report| tx.close_queue(queue, report))?;
+    let tickets: Vec<_> = found.iter().map(|entry| entry.ticket).collect();
+    same("what the queue held", &tickets, &vec![ticket])?;
+    same("the removal of its route", &tx.remove_route(route), &Ok(()))
 }
 
 /// A datagram in a queue.

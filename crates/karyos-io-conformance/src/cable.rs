@@ -32,6 +32,8 @@ use karyos_io::backend::{
     SenderToken, Spent, SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame,
     TxItemOutcome, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
+use karyos_io::sockets::endpoint::EtfDrainError;
+use karyos_io::sockets::errqueue::ErrEntry;
 use karyos_io::sockets::ops::Errno;
 use karyos_sys::host_clock::host_monotonic_ns;
 
@@ -195,6 +197,12 @@ pub enum Defect {
     /// A flush that submits all that a queue of one datagram can hold says that it
     /// found no room.
     FullAtOnce,
+    /// A timed queue opens like any other.
+    OpensTimed,
+    /// A send time is taken and forgotten.
+    ForgetsSendTime,
+    /// A queue that is not timed says that it has no drops to tell.
+    NoDropsToTell,
 }
 
 /// What [`Defect::Handoff`] tells the gate.
@@ -1581,7 +1589,11 @@ impl TxFrame for Frame<'_> {
         let error = match commit.len {
             0 => Some(CommitError::Empty),
             len if len > capacity => Some(CommitError::LengthExceedsClaim { len, capacity }),
-            _ if !commit.options.is_none() => Some(CommitError::UnsupportedOption),
+            _ if !commit.options.is_none()
+                && !self.tx.common.place.device.has(Defect::ForgetsSendTime) =>
+            {
+                Some(CommitError::UnsupportedOption)
+            }
             _ => None,
         };
         if let Some(error) = error {
@@ -2051,7 +2063,7 @@ impl TxHalf for Tx {
     fn open_queue(&mut self, config: TxQueueConfig) -> Result<TxQueueId, QueueError> {
         let known = self.routes.iter().find(|(id, _)| *id == config.route);
         let destination = known.ok_or(QueueError::RouteUnknown)?.1;
-        if config.etf.is_some() {
+        if config.etf.is_some() && !self.common.place.device.has(Defect::OpensTimed) {
             return Err(QueueError::EtfUnavailable {
                 reason: Reason::LibraryApi,
             });
@@ -2098,6 +2110,17 @@ impl TxHalf for Tx {
 
     fn retry_queue(&mut self, queue: TxQueueId) -> Result<(), QueueError> {
         self.queue(queue).map(|_| ())
+    }
+
+    fn drain_etf(
+        &mut self,
+        _queue: TxQueueId,
+        _out: &mut [ErrEntry],
+    ) -> Result<usize, EtfDrainError> {
+        if self.common.place.device.has(Defect::NoDropsToTell) {
+            return Ok(0);
+        }
+        Err(EtfDrainError::Queue(QueueError::EtfRefused))
     }
 }
 
