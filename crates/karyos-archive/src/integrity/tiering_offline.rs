@@ -45,8 +45,12 @@ use crate::segment::{SegmentError, SegmentStore, SyncPolicy};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum OfflineError {
-    /// A running Archive holds the directory's locks: nothing changed.
-    #[error("the archive directory is in use by a running karyosd: stop it first")]
+    /// A lock of the directory is held: by a running Archive, or for a
+    /// moment after one closed ([`karyos_sys::spawn_window`]), so without a
+    /// running Archive the caller may try again. Nothing was tiered.
+    #[error(
+        "the archive directory is locked: stop the karyosd that runs on it, or try again if none does"
+    )]
     Live,
     /// The location given is not the one the Archive records for its own
     /// copies.
@@ -289,9 +293,9 @@ impl<D: Disk + Clone> Offline<D> {
     ///
     /// # Errors
     ///
-    /// [`OfflineError::Live`] when a running Archive holds a lock, with
-    /// nothing changed; the journals', the ledgers' and the catalog's
-    /// errors.
+    /// [`OfflineError::Live`] when a lock stays held, as a running Archive
+    /// holds them, with nothing tiered; the journals', the ledgers' and the
+    /// catalog's errors.
     pub fn open(
         disk: D,
         dir: &Path,

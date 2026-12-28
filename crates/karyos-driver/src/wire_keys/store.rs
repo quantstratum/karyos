@@ -102,8 +102,9 @@ pub trait Files {
     ///
     /// # Errors
     ///
-    /// [`FileError::Refused`] when another handle holds it or it cannot be
-    /// taken.
+    /// [`FileError::Refused`] when it is held or cannot be taken. It can be
+    /// held for a moment after its handle closed
+    /// ([`karyos_sys::spawn_window`]).
     fn lock(&self) -> Result<(), FileError>;
 }
 
@@ -209,8 +210,11 @@ pub enum StoreError {
     /// Writing the initial state failed.
     #[error("the key state could not be written")]
     Commit,
-    /// Another store holds the state directory's lock.
-    #[error("the key state is in use by another store")]
+    /// The state directory's lock could not be taken: another store holds
+    /// it, or one closed a moment ago and a child this process spawned still
+    /// shares it ([`karyos_sys::spawn_window`]). A caller that closed its
+    /// own store may try again.
+    #[error("the key state cannot be locked: another store uses it, or one closed a moment ago")]
     Locked,
 }
 
@@ -244,8 +248,8 @@ impl<K: Files, S: Files> KeyStore<K, S> {
     /// # Errors
     ///
     /// [`StoreError::AlreadyInitialised`] when either file exists or cannot
-    /// be read, [`StoreError::Locked`] when another store holds the state
-    /// directory, and [`StoreError::Commit`] when a write fails.
+    /// be read, [`StoreError::Locked`] when the state directory's lock
+    /// cannot be taken, and [`StoreError::Commit`] when a write fails.
     pub fn initialise(state_dir: &S, random: FingerprintKey) -> Result<(), StoreError> {
         state_dir.lock().map_err(|_| StoreError::Locked)?;
         let mut probe = Zeroizing::new([0_u8; 2]);

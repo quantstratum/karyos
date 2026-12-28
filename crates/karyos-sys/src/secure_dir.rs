@@ -46,7 +46,10 @@ pub enum SecureDirError {
     /// The file does not exist.
     #[error("no such file")]
     NotFound,
-    /// Another open descriptor holds the directory's exclusive lock.
+    /// The directory's exclusive lock is held: by another open descriptor,
+    /// or for a moment by a child of this process that shares one already
+    /// closed ([`crate::spawn_window`]). A caller that closed its own may
+    /// try again.
     #[error("the directory is locked by another opener")]
     Locked,
     /// A name that is empty, holds `/` or NUL, or is `.` or `..`.
@@ -252,9 +255,11 @@ impl SecureDir {
     ///
     /// # Errors
     ///
-    /// [`SecureDirError::Locked`] when another descriptor holds it for
-    /// longer than [`crate::spawn_window::LOCK_SPAWN_WINDOW`], and
-    /// [`SecureDirError::Os`] when the call fails otherwise.
+    /// [`SecureDirError::Locked`] when it stays held for longer than
+    /// [`crate::spawn_window::LOCK_SPAWN_WINDOW`]: by another descriptor,
+    /// or, on a disk busy with syncs, by a spawned child that still shares
+    /// one this process closed, so a caller that closed its own may try
+    /// again. [`SecureDirError::Os`] when the call fails otherwise.
     pub fn lock_exclusive(&self) -> Result<(), SecureDirError> {
         // Tried again within `LOCK_SPAWN_WINDOW` while held: a child
         // another thread spawns holds this descriptor's lock until its

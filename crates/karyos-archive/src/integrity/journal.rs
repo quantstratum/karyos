@@ -81,9 +81,16 @@ pub enum IntegrityError {
     /// An earlier append failed part way; reopen the journal to recover.
     #[error("an earlier append failed; the journal must be reopened")]
     Poisoned,
-    /// Another handle holds the file's exclusive lock: one writer per
-    /// journal or ledger file. Nothing was read or written.
-    #[error("the file is open through another handle")]
+    /// The file's exclusive lock is held: one writer per journal or ledger
+    /// file. Nothing was read or written.
+    ///
+    /// Most likely another handle has the file open. It can also be a handle
+    /// that this process closed a moment ago: a child it spawned shares the
+    /// lock until its exec, which a disk busy with syncs can delay beyond
+    /// [`LOCK_SPAWN_WINDOW`]. A caller that closed its own handle may try
+    /// again. An open that keeps losing the file's creation to others that
+    /// remove it again returns this too, without waiting for the window.
+    #[error("the file is locked: another handle has it open, or one closed a moment ago")]
     Locked,
     /// The journal handle does not hold every record on disk: another
     /// handle appended since it was opened. Nothing was cut or written.
@@ -167,6 +174,8 @@ impl<D: Disk> IntegrityJournal<D> {
     ///
     /// # Errors
     ///
+    /// [`IntegrityError::Locked`] when the journal's lock stays held, by
+    /// another handle or for a moment after one closed;
     /// [`IntegrityError::Io`] for the operating system's error;
     /// [`IntegrityError::Inconsistent`] when the whole records do not
     /// chain or one before the last cannot be read.
@@ -700,9 +709,12 @@ fn range_end(start: u64, length: usize) -> Result<u64, IntegrityError> {
 /// How long taking a journal's or a ledger's single-writer lock keeps
 /// trying while the lock is held (karyos#1067, #663): see
 /// [`karyos_sys::spawn_window`]. A spawned child holds a closed journal's
-/// `flock` until its exec; a lock still held after this window is another
-/// writer's, refused with [`IntegrityError::Locked`] as before. The
-/// single-writer guarantee is unchanged: only how long a refusal takes.
+/// `flock` until its exec, nearly always for less than this window. A lock
+/// still held after it is refused with [`IntegrityError::Locked`]: most
+/// likely it is another writer's, but a disk busy with syncs can delay the
+/// exec beyond the window, so a caller that closed its own handle may try
+/// again (karyos#1693). The single-writer guarantee is unchanged: only how
+/// long a refusal takes.
 pub use karyos_sys::spawn_window::LOCK_SPAWN_WINDOW;
 
 /// Takes the single-writer lock on a journal or ledger `file`, trying again
