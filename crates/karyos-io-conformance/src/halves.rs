@@ -359,30 +359,49 @@ fn send_soon<S: Backend, R: Backend>(
     })
 }
 
-/// What arrives before a last datagram, which this sends now. A flush that finds no
-/// room or no link for it is no failure: it is offered again, or queued again when
-/// it came back.
+/// What arrives before a last datagram, which this sends now. A flush that cannot send
+/// it yet is no failure: it is offered again, or queued again when it came back.
 fn before_the_last<S: Backend, R: Backend>(
     from: &mut Side<S>,
     to: &mut Side<R>,
 ) -> Result<Vec<Arrived>, String> {
     let (route, queue) = open_queue_of(&mut from.tx, to.local, 1)?;
-    let (mut waits, mut stop) = (false, None);
+    let (mut waiting, mut last) = (None, None);
     until(from, to, "the last datagram is sent", |from| {
-        if !waits && try_send(&mut from.tx, queue, u64::MAX, LAST)?.is_none() {
-            return Ok(None);
+        if waiting.is_none() {
+            waiting = try_send(&mut from.tx, queue, u64::MAX, LAST)?;
         }
+        let Some(ticket) = waiting else {
+            return Ok(None);
+        };
         let mut report = TxReport::new();
-        stop = Some(flush(&mut from.tx, queue, 1, &mut report));
+        let stop = flush(&mut from.tx, queue, 1, &mut report);
         let entries = drain(&mut report);
-        waits = !entries
-            .iter()
-            .any(|entry| matches!(entry.outcome, TxItemOutcome::Returned { .. }));
-        let sent = from.sent.len();
-        from.sent.extend(submitted_of(&entries));
-        Ok((from.sent.len() > sent).then_some(()))
+        last = Some(stop);
+        match entries.as_slice() {
+            [entry] if entry.ticket == ticket => match entry.outcome {
+                TxItemOutcome::Submitted { .. } => {
+                    same("the stop of the last flush", &stop, &FlushStop::Exposed)?;
+                    from.sent.push(ticket);
+                    return Ok(Some(()));
+                }
+                TxItemOutcome::Pending { .. } if stays(stop) => return Ok(None),
+                TxItemOutcome::Returned { reason } if comes_back(reason, stop) => {
+                    waiting = None;
+                    return Ok(None);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Err(format!(
+            "the last flush stops with {stop:?} and reports {entries:?}"
+        ))
     })
-    .map_err(|error| format!("{error}; its flush stopped with {stop:?}"))?;
+    .map_err(|error| match last {
+        Some(stop) => format!("{error}; the last stop was {stop:?}"),
+        None => error,
+    })?;
     close_queue(&mut from.tx, route, queue)?;
     step("the last datagram arrives");
     let began = Instant::now();
@@ -403,6 +422,29 @@ fn before_the_last<S: Backend, R: Backend>(
             ));
         }
         std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// Whether a flush that stops so can leave an item in its queue for a moment only.
+const fn stays(stop: FlushStop) -> bool {
+    matches!(
+        stop,
+        FlushStop::WouldBlock
+            | FlushStop::NoBuffers
+            | FlushStop::Interrupted
+            | FlushStop::PeerError
+    )
+}
+
+/// Whether a flush that stops so can return an item for `reason`, for a moment only.
+/// The contract names the stop without a link, and none for a next hop.
+const fn comes_back(reason: ReturnReason, stop: FlushStop) -> bool {
+    match reason {
+        ReturnReason::LinkDown => matches!(stop, FlushStop::Queue(QueueError::NotActive)),
+        ReturnReason::NeighbourUnresolved | ReturnReason::NeighbourTableFull => {
+            !matches!(stop, FlushStop::Failed(_) | FlushStop::Faulted(_))
+        }
+        _ => false,
     }
 }
 
