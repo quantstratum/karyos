@@ -91,8 +91,13 @@ pub enum JournalError {
     /// The operating system's error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    /// Another writer holds the journal's lock. Nothing was written.
-    #[error("the calibration journal is open by another writer")]
+    /// The journal's lock is held: by another writer, or for a moment by a
+    /// child of this process that shares a lock already closed
+    /// ([`karyos_sys::spawn_window`]). Nothing was written. A caller that
+    /// closed its own journal may try again.
+    #[error(
+        "the calibration journal is locked: another writer has it open, or one closed a moment ago"
+    )]
     Locked,
     /// The committed position file does not decode, or the store does not
     /// hold every record it commits: the journal lost records. A writer
@@ -362,7 +367,8 @@ impl<D: Disk + Clone> CalibrationJournal<D> {
         };
         // Tried again while held, for the window a spawned child holds a
         // copy of a closed lock until its exec (karyos_sys::spawn_window,
-        // karyos#1067): only a lock held past it is another writer's.
+        // karyos#1067). A lock held past it is most likely another
+        // writer's; a slow exec can hold it too (karyos#1693).
         karyos_sys::spawn_window::retry_held(
             || locker.lock(&lock),
             |error| error.kind() == std::io::ErrorKind::WouldBlock,
