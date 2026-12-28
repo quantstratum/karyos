@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use karyos_driver::net::DefaultBackend;
 use karyos_io::backend::driver::{
-    Backend, ContractVersion, EndpointRequest, Progress, RxBack, Seats, TxBack,
+    Backend, BackendCounter, ContractVersion, EndpointRequest, Progress, RxBack, Seats, TxBack,
 };
 use karyos_io::backend::{InstanceId, OpenError, TxReport};
 use karyos_tools::args::{self, Command, Options};
@@ -130,6 +130,21 @@ impl Backend for Own {
     fn poll(&mut self, _now: u64) -> bool {
         self.seen.polls.fetch_add(1, Ordering::SeqCst);
         !self.seen.end.load(Ordering::SeqCst)
+    }
+
+    fn backend_counters(&self) -> Vec<BackendCounter> {
+        // The second is a name of the driver's too.
+        vec![
+            BackendCounter::event("endpoints opened"),
+            BackendCounter::gauge("counters unavailable"),
+        ]
+    }
+
+    fn read_backend_counters(&mut self, values: &mut [u64]) {
+        let seen = [&self.seen.opened, &self.seen.live];
+        for (value, seen) in values.iter_mut().zip(seen) {
+            *value = u64::try_from(seen.load(Ordering::SeqCst)).unwrap();
+        }
     }
 }
 
@@ -390,6 +405,71 @@ mod linux {
             running.stop.store(true, Ordering::Release);
             assert_eq!(running.code(), EXIT_CLEAN, "{archive}");
         }
+    }
+
+    /// R-CORE-5: `karyos-stat` and the agent's exposition show what the backend
+    /// of a daemon counts, under its names and apart from the driver's.
+    #[test]
+    fn the_tools_show_the_counters_of_the_backend() {
+        let dir = Dir::new("counters");
+        let running = Running::start(dir.options(false, &[]));
+        let ipc = dir.0.join("ipc");
+        let mut client = connect(&ipc);
+        exchange(&mut client);
+        let opened = running.seen.opened.load(Ordering::SeqCst);
+        let live = running.seen.live.load(Ordering::SeqCst);
+        assert!(opened >= 2 && live >= 2, "{opened} {live}");
+        // The conductor reads every 10 ms: the last open may not be there yet.
+        let until = |shown: &mut dyn FnMut() -> (String, bool)| {
+            let began = Instant::now();
+            loop {
+                let (text, all) = shown();
+                if all {
+                    return text;
+                }
+                assert!(began.elapsed() < LIMIT, "{text}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let tool = karyos_client::tool::attach_tool(&ipc, Duration::from_secs(5)).unwrap();
+        let expected = format!(
+            "backend counters:\n    {:<40} {opened}\n    {:<40} {live}\nstreams:\n",
+            "endpoints opened", "counters unavailable"
+        );
+        let text = until(&mut || {
+            let now = karyos_sys::host_clock::host_monotonic_ns();
+            let text = karyos_tools::stat::report(tool.counters(), tool.client_counters(), now);
+            let all = text.contains(&expected);
+            (text, all)
+        });
+        let own = format!("    {:<40} 0\n", "counters unavailable");
+        assert!(text.contains(&own), "{text}");
+
+        let config = karyos_agent::AgentConfig::new(vec![ipc.clone()]);
+        let mut agent =
+            karyos_agent::Agent::new(config.with_attach_timeout(Duration::from_secs(5)));
+        let labels = |name: &str| format!("{{driver=\"{}\",name=\"{name}\"}}", ipc.display());
+        let expected = [
+            format!(
+                "karyos_backend_events_total{} {opened}\n",
+                labels("endpoints opened")
+            ),
+            format!(
+                "karyos_backend_gauge{} {live}\n",
+                labels("counters unavailable")
+            ),
+        ];
+        let _ = until(&mut || {
+            agent.refresh();
+            let text = karyos_agent::exporter::render(&agent.view());
+            let all = expected.iter().all(|line| text.contains(line));
+            (text, all)
+        });
+
+        drop((client, tool, agent));
+        running.stop.store(true, Ordering::Release);
+        assert_eq!(running.code(), EXIT_CLEAN);
     }
 
     /// A backend with nothing left to serve ends the daemon, which nobody asked

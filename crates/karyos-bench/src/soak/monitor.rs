@@ -8,7 +8,7 @@ use std::fmt;
 use std::time::{Duration, Instant, SystemTime};
 
 use karyos_driver::counters::TYPE_EVENTS;
-use karyos_sys::counters::{CellRead, CountersReader};
+use karyos_sys::counters::{CellRead, CountersReader, TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE};
 use karyos_sys::diag::{ErrorLogReader, LossReportReader};
 use karyos_sys::diag_ring::ScanStop;
 
@@ -178,7 +178,8 @@ pub struct CounterCell {
     pub value: u64,
 }
 
-/// Snapshot of all allocated driver counters keyed by label.
+/// Snapshot of all allocated driver counters keyed by label, without those
+/// that the network backend names: they may use the driver's labels.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CounterSnapshot {
     /// Allocated cells keyed by UTF-8 label.
@@ -194,6 +195,7 @@ impl CounterSnapshot {
             if let CellRead::Allocated {
                 metadata, value, ..
             } = reader.read(index)
+                && ![TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE].contains(&metadata.type_id)
                 && let Ok(label) = std::str::from_utf8(metadata.label())
             {
                 cells.insert(

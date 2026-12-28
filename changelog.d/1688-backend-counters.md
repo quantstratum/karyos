@@ -9,3 +9,10 @@
   or used twice, or with a control character is refused with
   `DriverError::BackendCounters` before an agent starts. Both methods have a
   default, so a backend without counters needs no change. (#1688)
+- `karyos-stat` lists the counters of a network backend under `backend
+  counters:`, a heading that is absent without them, and the exporter and OTLP
+  have them in two new families, `karyos_backend_events_total` and
+  `karyos_backend_gauge`, with the labels `driver` and `name`. A name that the
+  driver uses too changes no answer of these tools. Tools of an earlier release
+  can mistake such a counter for the driver's: update the agent before a driver
+  whose backend names counters. (#1688)

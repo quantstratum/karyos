@@ -98,7 +98,7 @@ pub enum Stability {
 /// Every metric family the exporter writes: name, Prometheus type and
 /// stability. A test checks that an exposition holds no other family and
 /// that each keeps its type.
-pub const FAMILIES: [(&str, &str, Stability); 37] = [
+pub const FAMILIES: [(&str, &str, Stability); 39] = [
     ("karyos_exporter_info", "gauge", Stability::Stable),
     ("karyos_exporter_started_ns", "gauge", Stability::Stable),
     ("karyos_driver_up", "gauge", Stability::Stable),
@@ -127,6 +127,8 @@ pub const FAMILIES: [(&str, &str, Stability); 37] = [
         Stability::Stable,
     ),
     ("karyos_application_gauge", "gauge", Stability::Stable),
+    ("karyos_backend_events_total", "counter", Stability::Stable),
+    ("karyos_backend_gauge", "gauge", Stability::Stable),
     (
         "karyos_ring_records_read_total",
         "counter",
@@ -171,6 +173,8 @@ const TYPE_POSITION: u64 = 4;
 const TYPE_TIMESTAMP: u64 = 5;
 const TYPE_APPLICATION_EVENT: u64 = karyos_sys::counters::TYPE_APPLICATION_EVENT;
 const TYPE_APPLICATION_GAUGE: u64 = karyos_sys::counters::TYPE_APPLICATION_GAUGE;
+const TYPE_BACKEND_EVENT: u64 = karyos_sys::counters::TYPE_BACKEND_EVENT;
+const TYPE_BACKEND_GAUGE: u64 = karyos_sys::counters::TYPE_BACKEND_GAUGE;
 const TYPE_TRACE_POINT: u64 = karyos_sys::counters::TYPE_TRACE_POINT;
 
 /// A metric family's type, as Prometheus and OTLP both name it: a
@@ -480,7 +484,9 @@ fn render_driver(families: &mut Families, driver: &DriverView) {
             );
         }
         for counter in &sample.counters {
-            render_counter(families, &dir, "driver", counter);
+            if !render_backend(families, &dir, counter) {
+                render_counter(families, &dir, "driver", counter);
+            }
         }
         for lane in &sample.lanes {
             let keys = [
@@ -804,6 +810,29 @@ fn render_application(families: &mut Families, dir: &str, counter: &Counter) -> 
         ("name", counter.label.clone()),
         ("client", counter.participant.to_string()),
     ];
+    families.sample(name, kind, help, &labels, counter.value);
+    true
+}
+
+/// A counter of the driver's network backend (R-CORE-5) in a family of its
+/// own, labelled with the name that the backend gives it, escaped as the text
+/// format requires; whether `counter`, one of the driver's region, is such a
+/// one. The names are the backend's: the core does not keep them stable.
+fn render_backend(families: &mut Families, dir: &str, counter: &Counter) -> bool {
+    let (name, kind, help) = match counter.type_id {
+        TYPE_BACKEND_EVENT => (
+            "karyos_backend_events_total",
+            "counter",
+            "An event counter that the driver's network backend names.",
+        ),
+        TYPE_BACKEND_GAUGE => (
+            "karyos_backend_gauge",
+            "gauge",
+            "A gauge that the driver's network backend names.",
+        ),
+        _ => return false,
+    };
+    let labels = [("driver", dir.to_owned()), ("name", counter.label.clone())];
     families.sample(name, kind, help, &labels, counter.value);
     true
 }
