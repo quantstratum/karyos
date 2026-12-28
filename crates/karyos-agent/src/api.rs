@@ -1071,14 +1071,14 @@ impl ExportRecord {
     /// not [`karyos_trace::RECORD_WORDS`], or [`SamplingError::Trace`] if
     /// the record fails validation.
     pub fn sampling(&self) -> Result<Option<karyos_trace::PublishSampling>, SamplingError> {
-        let words: &[u64; karyos_trace::RECORD_WORDS] =
-            self.payload
-                .as_slice()
-                .try_into()
-                .map_err(|_| SamplingError::PayloadLength {
-                    expected: karyos_trace::RECORD_WORDS,
-                    actual: self.payload.len(),
-                })?;
+        let words: &[u64; karyos_trace::RECORD_WORDS] = self
+            .payload
+            .as_slice()
+            .try_into()
+            .map_err(|_| SamplingError::PayloadLength {
+                expected: karyos_trace::RECORD_WORDS,
+                actual: self.payload.len(),
+            })?;
         karyos_trace::decode_record_with_sampling(words)
             .map(|(_, sampling, _)| sampling)
             .map_err(SamplingError::Trace)
