@@ -13,12 +13,13 @@ use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use karyos_io::backend::driver::{
-    Backend, CapabilitySnapshot, ClockInfo, ContractVersion, EndpointRequest, Progress, RxBack,
-    RxHalf, Seat, Seats, TxBack, TxHalf,
+    Backend, BackendCounter, CapabilitySnapshot, ClockInfo, ContractVersion, EndpointRequest,
+    Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
     BackendEpoch, BackendFailure, BorrowError, BorrowRejected, Budget, CancelOutcome,
@@ -72,6 +73,8 @@ impl Network {
             network: self.clone(),
             control: Control::default(),
             bound: u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX),
+            blocks: Vec::new(),
+            kept: Sums::default(),
         }
     }
 
@@ -204,6 +207,61 @@ impl Control {
     }
 }
 
+/// What one half counts. The thread of its agent alone writes it.
+#[derive(Debug)]
+struct Block {
+    side: Side,
+    /// Datagrams that the half sent, or handed over.
+    carried: AtomicU64,
+    /// Datagrams that are committed and wait in a queue of the half.
+    waiting: AtomicU64,
+    /// The half is gone, and nothing writes the others any more.
+    gone: AtomicBool,
+}
+
+/// The writing end of a [`Block`]. It goes with a seat into its half, and says
+/// when that is gone: after a close, after a drop, and when no agent opened it.
+#[derive(Debug)]
+struct Counts(Arc<Block>);
+
+impl Counts {
+    fn carried(&self, more: u64) {
+        let before = self.0.carried.load(Ordering::Relaxed);
+        let now = before.saturating_add(more);
+        self.0.carried.store(now, Ordering::Relaxed);
+    }
+
+    fn waiting(&self, now: u64) {
+        self.0.waiting.store(now, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Counts {
+    fn drop(&mut self) {
+        // The final values are there: each call of the half stored its own.
+        self.0.gone.store(true, Ordering::Release);
+    }
+}
+
+/// Sums over halves. No number of words of 64 bits that fits in memory is too much
+/// for them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sums {
+    sent: u128,
+    received: u128,
+}
+
+impl Sums {
+    fn add(&mut self, block: &Block) {
+        let sum = match block.side {
+            Side::Tx => &mut self.sent,
+            Side::Rx => &mut self.received,
+        };
+        let carried = u128::from(block.carried.load(Ordering::Relaxed));
+        *sum = sum.saturating_add(carried);
+    }
+}
+
 /// The backend.
 #[derive(Debug)]
 pub struct Port {
@@ -211,6 +269,10 @@ pub struct Port {
     control: Control,
     /// How long a reset or a retirement may wait, in nanoseconds.
     bound: u64,
+    /// One for each half that is not known to be gone.
+    blocks: Vec<Arc<Block>>,
+    /// What the halves that are gone have counted.
+    kept: Sums,
 }
 
 impl Port {
@@ -220,19 +282,44 @@ impl Port {
         self.control.clone()
     }
 
-    fn seats(&self, endpoint: &Endpoint) -> Seats<Self> {
-        let place = || Place {
+    /// Takes the totals of the halves that are gone, once.
+    fn keep(&mut self) {
+        let kept = &mut self.kept;
+        self.blocks.retain(|block| {
+            let gone = block.gone.load(Ordering::Acquire);
+            if gone {
+                kept.add(block);
+            }
+            !gone
+        });
+    }
+
+    fn counts(&mut self, side: Side) -> Counts {
+        let block = Arc::new(Block {
+            side,
+            carried: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
+            gone: AtomicBool::new(false),
+        });
+        self.blocks.push(Arc::clone(&block));
+        Counts(block)
+    }
+
+    fn seats(&mut self, endpoint: &Endpoint) -> Seats<Self> {
+        let mut place = |side| Place {
             inbox: Arc::clone(&endpoint.inbox),
             control: self.control.clone(),
             snapshot: endpoint.snapshot,
+            counts: self.counts(side),
         };
+        let (tx, rx) = (place(Side::Tx), place(Side::Rx));
         Seats {
             tx: TxSeat {
-                place: place(),
+                place: tx,
                 network: self.network.clone(),
                 limits: endpoint.limits,
             },
-            rx: RxSeat(place()),
+            rx: RxSeat(rx),
             capabilities: endpoint.snapshot,
         }
     }
@@ -437,6 +524,8 @@ impl Backend for Port {
     }
 
     fn poll(&mut self, now: u64) -> bool {
+        // Here too, so that the blocks do not wait for somebody who reads them.
+        self.keep();
         let mut device = lock(&self.control.0);
         let step = now.saturating_sub(device.polled).min(MAX_STEP);
         device.polled = now;
@@ -459,6 +548,36 @@ impl Backend for Port {
     fn isolates_paths(&self) -> bool {
         true
     }
+
+    fn backend_counters(&self) -> Vec<BackendCounter> {
+        vec![
+            BackendCounter::event("datagrams sent"),
+            BackendCounter::event("datagrams received"),
+            BackendCounter::gauge("datagrams waiting"),
+            BackendCounter::gauge("counters overflowed"),
+        ]
+    }
+
+    /// A sum that does not fit leaves its place as it was, and the last gauge says
+    /// so.
+    fn read_backend_counters(&mut self, values: &mut [u64]) {
+        self.keep();
+        let (mut sums, mut waiting) = (self.kept, 0_u128);
+        for block in &self.blocks {
+            sums.add(block);
+            waiting = waiting.saturating_add(u128::from(block.waiting.load(Ordering::Relaxed)));
+        }
+        let sums = [sums.sent, sums.received, waiting].map(|sum| u64::try_from(sum).ok());
+        let overflowed = u64::from(sums.contains(&None));
+        for (value, now) in values
+            .iter_mut()
+            .zip(sums.into_iter().chain([Some(overflowed)]))
+        {
+            if let Some(now) = now {
+                *value = now;
+            }
+        }
+    }
 }
 
 /// What a seat carries to the thread of its agent.
@@ -467,6 +586,7 @@ struct Place {
     inbox: Arc<Inbox>,
     control: Control,
     snapshot: CapabilitySnapshot,
+    counts: Counts,
 }
 
 /// What both halves have.
@@ -636,6 +756,15 @@ impl Tx {
             .ok_or(QueueError::UnknownQueue)
     }
 
+    /// Counts what waits in the queues now, after a call that changed it.
+    fn count_waiting(&self) {
+        let waiting = self.queues.iter().fold(0_usize, |sum, queue| {
+            sum.saturating_add(queue.pending.len())
+        });
+        let waiting = u64::try_from(waiting).unwrap_or(u64::MAX);
+        self.common.place.counts.waiting(waiting);
+    }
+
     fn generation(&mut self) -> Option<NonZeroU32> {
         self.handles = self.handles.checked_add(1)?;
         NonZeroU32::new(self.handles)
@@ -664,10 +793,9 @@ impl Tx {
             self.free.push(entry.ticket.id().slot());
             returned = returned.saturating_add(1);
         }
-        Ok(CancelOutcome {
-            returned,
-            more: !queue.pending.is_empty(),
-        })
+        let more = !queue.pending.is_empty();
+        self.count_waiting();
+        Ok(CancelOutcome { returned, more })
     }
 }
 
@@ -728,6 +856,7 @@ impl TxFrame for Frame<'_> {
                         bytes,
                     });
                     self.committed = true;
+                    self.tx.count_waiting();
                     return Ok(ticket);
                 }
                 CommitError::UnsupportedOption
@@ -828,6 +957,7 @@ impl TxBackend for Tx {
                 self.free.push(entry.ticket.id().slot());
             }
             outcome.stop = FlushStop::Queue(QueueError::NotActive);
+            self.count_waiting();
             return outcome;
         }
         if offered == 0 {
@@ -873,6 +1003,8 @@ impl TxBackend for Tx {
             };
             let _ = writer.push(item.entry(TxItemOutcome::Pending { cause }));
         }
+        self.common.place.counts.carried(u64::from(permitted));
+        self.count_waiting();
         outcome.spent = Spent {
             datagrams: u32::from(outcome.submitted),
             bytes: u64::from(outcome.bytes),
@@ -1095,6 +1227,7 @@ impl RxBackend for Rx {
                 break;
             };
             outcome.delivered = outcome.delivered.saturating_add(1);
+            place.counts.carried(1);
             outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
             outcome.spent.bytes = outcome.spent.bytes.saturating_add(len);
             let epoch = place.snapshot.epoch;

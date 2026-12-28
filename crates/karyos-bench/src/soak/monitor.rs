@@ -7,8 +7,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::time::{Duration, Instant, SystemTime};
 
-use karyos_driver::counters::TYPE_EVENTS;
-use karyos_sys::counters::{CellRead, CountersReader};
+use karyos_driver::counters::{TYPE_EVENTS, TYPE_GAUGE, TYPE_POSITION, TYPE_TIMESTAMP};
+use karyos_sys::counters::{
+    CellRead, CounterKeys, CounterMetadata, CountersReader, KIND_NONE, KIND_SUBSCRIBER,
+};
 use karyos_sys::diag::{ErrorLogReader, LossReportReader};
 use karyos_sys::diag_ring::ScanStop;
 
@@ -178,7 +180,40 @@ pub struct CounterCell {
     pub value: u64,
 }
 
-/// Snapshot of all allocated driver counters keyed by label.
+/// Whether `metadata` is that of the driver's own counter `label`, which this
+/// monitor may look at. A copied trace point, an application and a network backend
+/// can use the same label with a type or keys of their own.
+///
+/// The gauges and timestamps are those that the monitor reads. Every other
+/// driver-wide label is one of an event count.
+fn is_the_drivers(metadata: &CounterMetadata, label: &str) -> bool {
+    let keys = metadata.keys;
+    if label.starts_with(SUBSCRIBER_POSITION_PREFIX) {
+        return metadata.type_id == TYPE_POSITION && keys.kind == KIND_SUBSCRIBER;
+    }
+    if MONOTONE_POSITIONS.contains(&label) {
+        return metadata.type_id == TYPE_POSITION && keys.kind == KIND_NONE && keys.stream != 0;
+    }
+    let type_id = match label {
+        "terminal"
+        | "clients connected"
+        | "streams active"
+        | "streams retiring"
+        | "stream leases live"
+        | "driver pid"
+        | "hand-over entries held"
+        | "spare reservations in use"
+        | "positions epoch"
+        | LOANS_OUTSTANDING
+        | SLOTS_QUARANTINED => TYPE_GAUGE,
+        "driver started at" | "conductor duty at" | "positions sampled at" => TYPE_TIMESTAMP,
+        _ => TYPE_EVENTS,
+    };
+    metadata.type_id == type_id && keys == CounterKeys::DRIVER
+}
+
+/// Snapshot of the driver's own counters keyed by label: its event counts, the
+/// gauges and timestamps that the monitor reads, and the positions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CounterSnapshot {
     /// Allocated cells keyed by UTF-8 label.
@@ -186,7 +221,7 @@ pub struct CounterSnapshot {
 }
 
 impl CounterSnapshot {
-    /// Reads every currently allocated counter cell from `reader`.
+    /// Reads the allocated cells of these counters from `reader`.
     #[must_use]
     pub fn capture(reader: &CountersReader) -> Self {
         let mut cells = BTreeMap::new();
@@ -195,6 +230,7 @@ impl CounterSnapshot {
                 metadata, value, ..
             } = reader.read(index)
                 && let Ok(label) = std::str::from_utf8(metadata.label())
+                && is_the_drivers(&metadata, label)
             {
                 cells.insert(
                     label.to_string(),

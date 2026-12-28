@@ -10,9 +10,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 use karyos_io::backend::driver::{
-    BufferSize, CapabilitySet, CapabilitySnapshot, ClockInfo, ContractVersion, CopyMode,
-    EndpointRequest, InterfaceSel, Membership, ObservationPoints, Platform, Progress,
-    QueueAssignment,
+    BackendCounter, BackendCounterKind, BackendCountersError, BufferSize, CapabilitySet,
+    CapabilitySnapshot, ClockInfo, ContractVersion, CopyMode, EndpointRequest, InterfaceSel,
+    MAX_BACKEND_COUNTERS, Membership, ObservationPoints, Platform, Progress, QueueAssignment,
+    check_backend_counters,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, BorrowError, Budget, Capability, CapabilityState,
@@ -592,6 +593,38 @@ pub const fn errnos(raw: i32) -> [Errno; 17] {
         Errno::HOSTUNREACH,
         Errno::from_raw(raw),
     ]
+}
+
+/// What a counter says of itself, for a backend that wraps another one.
+#[must_use]
+pub fn counter(counter: &BackendCounter) -> (&str, [BackendCounterKind; 3]) {
+    let kinds = [
+        counter.kind(),
+        BackendCounterKind::Event,
+        BackendCounterKind::Gauge,
+    ];
+    (counter.name(), kinds)
+}
+
+/// Whether a driver takes the counters, and each reason for which it does not.
+///
+/// # Errors
+///
+/// The first reason.
+pub fn counters(
+    counters: &[BackendCounter],
+) -> Result<[BackendCountersError; 5], BackendCountersError> {
+    check_backend_counters(counters)?;
+    Ok([
+        BackendCountersError::TooMany {
+            count: counters.len(),
+            limit: MAX_BACKEND_COUNTERS,
+        },
+        BackendCountersError::EmptyName { index: 0 },
+        BackendCountersError::NameTooLong { index: 0 },
+        BackendCountersError::ControlCharacter { index: 0 },
+        BackendCountersError::Duplicate { index: 1 },
+    ])
 }
 
 /// What a lease says of itself beside its length, and why its copy fails.

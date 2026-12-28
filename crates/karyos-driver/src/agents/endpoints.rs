@@ -1129,6 +1129,12 @@ impl<B: Backend> Endpoints<B> {
         self.backend.poll(now)
     }
 
+    /// The current values of the backend's own counters
+    /// ([`Backend::read_backend_counters`]).
+    pub(crate) fn read_backend_counters(&mut self, values: &mut [u64]) {
+        self.backend.read_backend_counters(values);
+    }
+
     /// Whether the last poll tried a waiting reopen again. That is work: a
     /// driver that went idle after it would make the other endpoints that
     /// are due wait one idle sleep each. A wait without a try is none.

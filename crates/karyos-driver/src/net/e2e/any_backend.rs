@@ -14,6 +14,8 @@ use karyos_io::backend::OpenError;
 use karyos_io::sockets::OsSocket;
 use std::sync::Arc;
 
+mod counters;
+
 type OsLocal = Local<OsSocket>;
 type LocalDriver = EmbeddedDriver<HeapTerms, OsLocal>;
 

@@ -73,6 +73,14 @@ pub const TYPE_APPLICATION_GAUGE: u64 = 7;
 /// the value the id the driver assigned, written before the cell is
 /// published and never changed.
 pub const TYPE_TRACE_POINT: u64 = 8;
+/// Counter type: an event count of the driver's network backend, named by
+/// the backend and written by the conductor (R-CORE-5); only grows. Its keys
+/// are [`CounterKeys::DRIVER`], and its label may be one that the driver
+/// uses too.
+pub const TYPE_BACKEND_EVENT: u64 = 9;
+/// Counter type: a gauge of the driver's network backend, as
+/// [`TYPE_BACKEND_EVENT`] otherwise.
+pub const TYPE_BACKEND_GAUGE: u64 = 10;
 
 /// Participant kind in `key1` bits 15 to 8: none.
 pub const KIND_NONE: u8 = 0;

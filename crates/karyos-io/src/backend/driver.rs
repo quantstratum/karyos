@@ -41,6 +41,7 @@
 mod boxed;
 mod capabilities;
 mod contract;
+mod counters;
 
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
@@ -51,6 +52,10 @@ pub use capabilities::{
     ObservationPoints, Platform, QueueAssignment,
 };
 pub use contract::{ContractCheck, ContractVersion, SERVED_CONTRACT, SERVED_CONTRACT_RELEASED};
+pub use counters::{
+    BackendCounter, BackendCounterKind, BackendCountersError, MAX_BACKEND_COUNTERS,
+    check_backend_counters,
+};
 
 use super::{
     BackendFailure, CancelOutcome, InstanceId, OpenError, QueueError, RouteError, RouteId,
@@ -297,6 +302,71 @@ pub trait Backend: 'static {
     #[must_use]
     fn isolates_paths(&self) -> bool {
         false
+    }
+
+    /// The names of the backend's own counters, which the tools show beside
+    /// those of the driver. The default names none.
+    ///
+    /// The driver asks once, while it is built: before any endpoint opens and
+    /// before an agent starts. The set and its order stay the same for the life
+    /// of the value. It has at most 128 counters ([`MAX_BACKEND_COUNTERS`]),
+    /// each with a name of its own of 1 to 64 bytes in UTF-8 without a control
+    /// character ([`check_backend_counters`]). A driver over a set that does not
+    /// fit is not built, and drops the backend; it never cuts a set or a name.
+    ///
+    /// The driver allocates a cell for each and alone writes it. A counter for
+    /// which its region has no room is not shown, and the driver counts it in
+    /// `counters unavailable`; the others keep their places. The names belong to
+    /// the backend, and may be the same as names of the driver.
+    ///
+    /// A backend that wraps another one passes this call and
+    /// [`read_backend_counters`](Self::read_backend_counters) on, else the
+    /// counters of the inner one are not shown.
+    #[must_use]
+    fn backend_counters(&self) -> Vec<BackendCounter> {
+        Vec::new()
+    }
+
+    /// Writes the current value of each counter into `values`, in the order of
+    /// [`backend_counters`](Self::backend_counters) and with exactly its length.
+    /// The driver never makes this call when that names none.
+    ///
+    /// **When.** On the conductor's thread, in a duty cycle in which the
+    /// positions of the streams are sampled too, and once more when the network
+    /// closes: after the endpoints were retired, or without that when an agent
+    /// did not stop in time. So the call can come between any two others: with
+    /// halves out, after an agent has failed, and after
+    /// [`poll`](Self::poll) answered `false`. What a half counts after the last
+    /// call is lost. The last call is left out while a panic unwinds.
+    ///
+    /// **What it may do.** Less than [`poll`](Self::poll): it does not wait, asks
+    /// no device and allocates nothing. A value that needs a device is refreshed
+    /// in `poll`. The driver sets no bound for the call and catches no panic of
+    /// it.
+    ///
+    /// **Values.** `values` holds what the last call left there, at first 0. A
+    /// place that is not written keeps its value.
+    ///
+    /// - Each value stands alone: nobody reads several as one state.
+    /// - A total ([`BackendCounter::event`]) begins at 0 with the backend value and
+    ///   never falls during its life. The conformance suite looks at that, the
+    ///   driver does not.
+    /// - Each half counts exactly once in a total, from its opening to the last
+    ///   call: also when its endpoint is reset, retires or fails, when
+    ///   [`join`](Self::join) is refused, and when the half or what
+    ///   [`Seat::close`] gave back is dropped. Its part of a gauge ends with it.
+    /// - A sum that does not fit in 64 bits is not written, and a gauge of the
+    ///   backend's own says so with 1.
+    ///
+    /// The halves count on the threads of their agents, and how the numbers come
+    /// from there is the backend's own matter. One way: each half has a block of
+    /// atomic words that its agent alone writes. When it closes or is dropped it
+    /// first stores its final values, then a flag with `Release`, and never writes
+    /// the block again. This call adds up the blocks and the sums that it kept.
+    /// Between two calls the backend takes each block whose flag it reads with
+    /// `Acquire`, adds its totals to the sums that it keeps, and lets it go.
+    fn read_backend_counters(&mut self, values: &mut [u64]) {
+        let _ = values;
     }
 }
 

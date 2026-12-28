@@ -360,6 +360,12 @@ pub enum DriverError {
     /// (`EmbeddedDriver::is_terminal`).
     #[error("the network backend has nothing left to serve")]
     BackendEnded,
+    /// Unstable until R-CORE-26. The backend of the network names counters
+    /// that a driver does not take
+    /// (`karyos_io::backend::driver::check_backend_counters`). The driver was
+    /// not built: no agent started, and the backend was dropped.
+    #[error("the counters of the network backend are refused: {0}")]
+    BackendCounters(karyos_io::backend::driver::BackendCountersError),
     /// A `control-mode=dynamic` publication's registration settings are
     /// refused, the field at fault named (karyos#941 item 7).
     #[error(transparent)]

@@ -25,6 +25,8 @@ use crate::rig::{beside, cause};
 use crate::step::step;
 use crate::suite::{Body, Case};
 
+mod counters;
+
 type Done = Result<(), String>;
 
 /// Datagrams a queue of the suite holds.
@@ -44,7 +46,7 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
     const BACK: Need = Need::Fault(Fault::MemoryBack);
     const TWO: Need = Need::TwoEndpoints;
     const PEER: Need = Need::Peer;
-    vec![
+    let mut cases = vec![
         case("halves_have_the_identity_and_the_address", &[], identity),
         case("halves_refuse_an_address_in_use", &[TWO], in_use),
         case("halves_refuse_bad_claims_and_commits", &[], claims),
@@ -91,7 +93,9 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         case("halves_outlive_their_endpoint", &[TWO], outlives),
         case("seats_outlive_the_backend", &[], seats_outlive),
         case("halves_wait_for_the_link", &[PEER, DOWN, UP], link),
-    ]
+    ];
+    cases.extend(counters::cases());
+    cases
 }
 
 /// An error that says what was expected, unless the two are equal.

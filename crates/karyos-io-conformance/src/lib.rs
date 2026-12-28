@@ -27,6 +27,8 @@
 //!   `Release::Deferred`, and that only one does;
 //! - frames in flight at a close: that a reset names one of them is no failure,
 //!   and neither is that it names none;
+//! - what a counter of the backend means: a half that counts twice in a total, or
+//!   not at all, is not seen, only a total that falls;
 //! - that there is room for a new endpoint after a refused join, or after the end
 //!   of the only one: without another endpoint the backend can lack the evidence
 //!   for it, so these cases look at the address alone.

@@ -25,6 +25,9 @@
 //! - **Backend (ADR-0145 rule 9).** The duty cycle ends with
 //!   `Backend::poll`, also after an agent has failed. `false` becomes
 //!   [`DriverError::BackendEnded`] once, and the driver's terminal state.
+//! - **The backend's own counters (ADR-0148).** The conductor reads them when
+//!   the positions are due, also after an agent has failed or the backend has
+//!   ended, and at the close after the endpoints are reclaimed.
 //! - **Shutdown (W-g).** `Network::close` stops the agents (their stop
 //!   cannot be refused), reclaims every endpoint half and drains the image
 //!   table. A thread that does not stop in time is kept, never detached,
@@ -73,6 +76,7 @@ use crate::sessions::send::Publication;
 
 use crate::agents::endpoints::Endpoints;
 use crate::agents::images::{ImageEvent, ImageTable, ImageTemplate, LaneSource};
+use crate::backend_counters::BackendCells;
 use karyos_sys::counters::Counter;
 
 use crate::agents::{
@@ -1125,6 +1129,8 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// The agents' CnC cells, taken back at the close for the conductor to
     /// free (M2).
     cells: Vec<Counter>,
+    /// The cells of the backend's own counters (R-CORE-5).
+    backend_cells: BackendCells,
     /// Whether `barrier_ack_timeout` fits an unreliable image's skip
     /// deadlines ([`crate::agents::BarrierAckBound::FarWindow`]), checked
     /// at start for the conflated subscriptions of unreliable channels.
@@ -1181,6 +1187,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         config: &NetworkConfig,
         cells: (AgentCells, AgentCells),
         backend: B,
+        backend_cells: BackendCells,
     ) -> Result<Self, DriverError>
     where
         T: 'static,
@@ -1308,6 +1315,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             path_failures: 0,
             views: NetworkViewCounters::default(),
             cells: Vec::new(),
+            backend_cells,
             view_bound_inputs: (
                 config.agents.barrier_ack_timeout,
                 crate::agents::roles::receiver_path_config(&config.agents),
@@ -4432,6 +4440,20 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let mut cells = core::mem::take(&mut self.cells);
         cells.extend(self.images.take_released());
         cells
+    }
+
+    /// Reads the backend's own counters into their cells
+    /// (`crate::backend_counters`), in every state of the network.
+    pub(crate) fn read_backend_counters(&mut self) {
+        let endpoints = &mut self.endpoints;
+        self.backend_cells
+            .read(|values| endpoints.read_backend_counters(values));
+    }
+
+    /// The cells of the backend's own counters, for the conductor to free at
+    /// the close; no later read is made.
+    pub(crate) fn take_backend_cells(&mut self) -> impl Iterator<Item = Counter> + use<T, B> {
+        self.backend_cells.take()
     }
 
     /// Moves the guard sender of every tracked publication to the released

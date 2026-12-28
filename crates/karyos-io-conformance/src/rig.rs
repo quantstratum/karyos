@@ -365,9 +365,47 @@ pub(crate) fn beside<T>(
 mod tests {
     use karyos_io::backend::InstanceId;
     use karyos_io::backend::driver::EndpointRequest;
+    use karyos_sys::counters::{CellRead, TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE};
 
     use super::*;
     use crate::cable::Cable;
+
+    /// The wrapper hides no counter of the backend: the driver shows each one, with
+    /// what the cable has counted.
+    #[test]
+    fn a_driver_shows_the_counters_of_the_cable() -> Result<(), String> {
+        let (cable, _other) = Cable::pair(Duration::from_secs(1));
+        let limit = Duration::from_secs(60);
+        let mut rig = Rig::new(cable, Cable::address(), limit, ThreadingMode::Shared, None)?;
+        let _ = rig
+            .subscribe(STREAM, 0)
+            .map_err(|error| error.to_string())?;
+        rig.halves(2)?;
+        let wanted = [
+            (TYPE_BACKEND_EVENT, "datagrams sent", 0),
+            (TYPE_BACKEND_EVENT, "datagrams received", 0),
+            (TYPE_BACKEND_GAUGE, "endpoints open", 1),
+            (TYPE_BACKEND_GAUGE, "counts overflowed", 0),
+        ]
+        .map(|(type_id, name, value)| (type_id, name.to_owned(), value));
+        rig.until("the driver shows the counters", |rig, _| {
+            let reader = rig.driver.counters();
+            let shown: Vec<_> = (0..reader.capacity())
+                .filter_map(|index| match reader.read(index) {
+                    CellRead::Allocated {
+                        metadata, value, ..
+                    } => {
+                        let name = String::from_utf8_lossy(metadata.label()).into_owned();
+                        Some((metadata.type_id, name, value))
+                    }
+                    _ => None,
+                })
+                .filter(|(type_id, ..)| [TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE].contains(type_id))
+                .collect();
+            shown == wanted
+        })?;
+        rig.retires()
+    }
 
     /// The first endpoint has the last port, or the last but one while the last is
     /// taken.

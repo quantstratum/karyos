@@ -3247,6 +3247,13 @@ impl<B: Backend, T: StreamTerms> Stopped<B, T> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The late agents that this thread has joined, in order.
+    pub(crate) static LATE_JOINED: std::cell::RefCell<Vec<AgentKind>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Unstable until R-CORE-26. A runner thread that did not stop within the
 /// timeout.
 pub struct LateAgent<B: Backend, T: StreamTerms = HeapTerms> {
@@ -3269,8 +3276,12 @@ impl<B: Backend, T: StreamTerms> LateAgent<B, T> {
     /// Waits for it to stop and takes its agents back.
     #[must_use]
     pub fn join(self) -> Stopped<B, T> {
+        #[cfg(test)]
+        let kinds: Vec<AgentKind> = self.kinds().to_vec();
         let mut stopped = Stopped::default();
         stopped.absorb(self.thread);
+        #[cfg(test)]
+        LATE_JOINED.with_borrow_mut(|joined| joined.extend(kinds));
         stopped
     }
 }

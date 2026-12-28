@@ -2370,14 +2370,20 @@ fn stream_presence(attached: bool, sample: Option<&Sample>, key: &str) -> regist
         return registry::Presence::default();
     };
     use karyos_sys::counters::{
-        LABEL_EMBEDDED_PUBLICATIONS, LABEL_PUBLICATION, LABEL_STREAM_WIRE_ID, wire_stream_id,
+        LABEL_EMBEDDED_PUBLICATIONS, LABEL_PUBLICATION, LABEL_STREAM_WIRE_ID, TYPE_EVENT,
+        TYPE_GAUGE, wire_stream_id,
     };
 
     let Ok(stream_id) = key.parse::<i32>() else {
         return registry::Presence::default();
     };
+    // By type too: a network backend may use each of these labels for a
+    // driver-wide counter of its own (R-CORE-5).
     let unavailable = sample.counters.iter().any(|counter| {
-        counter.stream == 0 && counter.label == "counters unavailable" && counter.value > 0
+        counter.type_id == TYPE_EVENT
+            && counter.stream == 0
+            && counter.label == "counters unavailable"
+            && counter.value > 0
     });
     if !sample.sampled || unavailable {
         return registry::Presence::default();
@@ -2387,7 +2393,10 @@ fn stream_presence(attached: bool, sample: Option<&Sample>, key: &str) -> regist
             .counters
             .iter()
             .filter(|counter| {
-                counter.label == label && counter.stream == lane.stream && counter.lane == lane.lane
+                counter.type_id == TYPE_GAUGE
+                    && counter.label == label
+                    && counter.stream == lane.stream
+                    && counter.lane == lane.lane
             })
             .map(|counter| {
                 if label == LABEL_PUBLICATION {
@@ -2402,7 +2411,8 @@ fn stream_presence(attached: bool, sample: Option<&Sample>, key: &str) -> regist
         .counters
         .iter()
         .filter(|counter| {
-            counter.label == LABEL_STREAM_WIRE_ID
+            counter.type_id == TYPE_GAUGE
+                && counter.label == LABEL_STREAM_WIRE_ID
                 && wire_stream_id(counter.value) == Some(stream_id)
         })
         .map(|lane| {
@@ -2444,7 +2454,7 @@ fn read_cells(reader: &CountersReader) -> Vec<Cell> {
 fn read_sample(counters: &CountersReader, changes: &mut model::Changes) -> Sample {
     let epoch = (0..counters.capacity()).find(|&index| {
         matches!(counters.read(index), CellRead::Allocated { metadata, .. }
-            if metadata.label() == b"positions epoch" && metadata.keys.stream == 0)
+            if model::is_fixed(&metadata, model::EPOCH))
     });
     let read = read_pass(
         // No epoch cell: one read, consistent, as nothing can be mixed.

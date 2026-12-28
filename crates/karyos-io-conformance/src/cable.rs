@@ -14,13 +14,14 @@ use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use karyos_driver::agents::AgentKind;
 use karyos_io::backend::driver::{
-    Backend, CapabilitySnapshot, ClockInfo, ContractVersion, EndpointRequest, Progress, RxBack,
-    RxHalf, Seat, Seats, TxBack, TxHalf,
+    Backend, BackendCounter, CapabilitySnapshot, ClockInfo, ContractVersion, EndpointRequest,
+    Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
@@ -176,6 +177,29 @@ pub enum Defect {
     /// a stop, so a bound that counts on it never passes there. After an agent
     /// failed the clock goes on.
     ClockOfTheHalves,
+    /// Two counters have the same name.
+    SameName,
+    /// Two counters change their places once an endpoint was open.
+    OtherOrder,
+    /// A total is one lower after this.
+    TotalFalls(Fall),
+    /// A total is one lower in the second read after this, not in the first.
+    TotalFallsLater(Fall),
+}
+
+/// After what [`Defect::TotalFalls`] and [`Defect::TotalFallsLater`] show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fall {
+    /// Halves join.
+    Join,
+    /// A join is refused.
+    RefusedJoin,
+    /// A reset is done.
+    Reset,
+    /// A retirement is done.
+    Retirement,
+    /// A half is dropped without a close.
+    Drop,
 }
 
 /// Why an end has nothing left to serve.
@@ -269,6 +293,43 @@ const MAX_STEP: u64 = 10_000_000;
 /// What a test runs on the thread of an agent, which it makes fail.
 type Trap = Box<dyn FnOnce() + Send>;
 
+/// What the counters of an end show. The agents write them, and a read takes no
+/// lock that an agent can hold (ADR-0148 rule 6).
+#[derive(Debug, Default)]
+struct Counts {
+    /// Datagrams that the TX halves sent, and that the RX halves handed over.
+    sent: AtomicU64,
+    received: AtomicU64,
+    /// Endpoints that are open.
+    endpoints: AtomicU64,
+    /// 1 once a count was not taken because its value was the highest.
+    overflowed: AtomicU64,
+    /// The next read is the last one before `sent` falls, for a defect.
+    falls_next: AtomicBool,
+}
+
+impl Counts {
+    /// One more in `count`, one of these. At the top it stays there, and
+    /// `overflowed` says so.
+    fn add(&self, count: &AtomicU64) {
+        let more = |now: u64| now.checked_add(1);
+        let added = count.try_update(Ordering::Relaxed, Ordering::Relaxed, more);
+        if added.is_err() {
+            self.overflowed.store(1, Ordering::Relaxed);
+        }
+    }
+
+    /// One less, and never below zero.
+    fn take(count: &AtomicU64) {
+        let less = |now: u64| now.checked_sub(1);
+        let _ = count.try_update(Ordering::Relaxed, Ordering::Relaxed, less);
+    }
+
+    fn endpoints(&self) -> u64 {
+        self.endpoints.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Default)]
 struct Device {
     defect: Option<Defect>,
@@ -287,6 +348,7 @@ struct Device {
     /// Keeps what the TX halves carry, for [`Handle::carried`].
     records: bool,
     carried: Vec<Carried>,
+    counts: Arc<Counts>,
     /// Queues that the TX halves opened.
     queues: u64,
     /// The next poll of the completions of a TX half has work to do.
@@ -319,7 +381,6 @@ struct Device {
     failing: Option<AgentKind>,
     trap: Option<(AgentKind, Trap)>,
     trapped: bool,
-    endpoints: usize,
     /// Halves that were opened and not closed; a dropped one still counts.
     halves: usize,
     /// When the oldest reset or retirement that waits began, and which.
@@ -344,6 +405,16 @@ impl Device {
         self.waiting.retain(|(of, _)| *of == instance);
     }
 
+    /// Forgets a datagram, for a defect.
+    fn falls(&mut self, at: Fall) {
+        if self.defect == Some(Defect::TotalFalls(at)) {
+            Counts::take(&self.counts.sent);
+        }
+        if self.defect == Some(Defect::TotalFallsLater(at)) {
+            self.counts.falls_next.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// The TX half of the endpoint `instance` was asked for its completions.
     fn asked(&mut self, instance: InstanceId) {
         match self.completions.iter_mut().find(|(of, _)| *of == instance) {
@@ -358,7 +429,7 @@ impl fmt::Debug for Device {
         f.debug_struct("Device")
             .field("now", &self.now)
             .field("held", &self.held)
-            .field("endpoints", &self.endpoints)
+            .field("endpoints", &self.counts.endpoints())
             .field("waits", &self.waits)
             .field("ended", &self.ended)
             .finish_non_exhaustive()
@@ -393,7 +464,7 @@ impl Handle {
             Fault::PortEnds => {
                 let end = if device.trapped {
                     End::AfterAgent
-                } else if device.endpoints == 0 {
+                } else if device.counts.endpoints() == 0 {
                     End::Unused
                 } else {
                     End::Used
@@ -509,11 +580,23 @@ impl Handle {
 pub struct Cable {
     wire: Arc<Wire>,
     device: Handle,
+    /// Those of the device, for a read without its lock.
+    counts: Arc<Counts>,
     /// How long a reset or a retirement may wait, in nanoseconds.
     bound: u64,
 }
 
 impl Cable {
+    fn end(wire: &Arc<Wire>, bound: u64) -> Self {
+        let device = Device::default();
+        Self {
+            wire: Arc::clone(wire),
+            counts: Arc::clone(&device.counts),
+            device: Handle(Arc::new(Mutex::new(device))),
+            bound,
+        }
+    }
+
     /// The two ends of a new cable, whose devices give their memory back
     /// within `bound` or never. A driver that is late for its next
     /// [`Backend::poll`] uses up 10 ms of the bound at most: the device did not
@@ -521,22 +604,14 @@ impl Cable {
     #[must_use]
     pub fn pair(bound: Duration) -> (Self, Self) {
         let wire = Arc::new(Wire::default());
-        let end = || Self {
-            wire: Arc::clone(&wire),
-            device: Handle(Arc::default()),
-            bound: u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX),
-        };
-        (end(), end())
+        let bound = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
+        (Self::end(&wire, bound), Self::end(&wire, bound))
     }
 
     /// One more end of the same cable, with a device of its own.
     #[must_use]
     pub fn another(&self) -> Self {
-        Self {
-            wire: Arc::clone(&self.wire),
-            device: Handle(Arc::default()),
-            bound: self.bound,
-        }
+        Self::end(&self.wire, self.bound)
     }
 
     /// An end with `defect`.
@@ -653,6 +728,11 @@ impl Cable {
             device.alone = waits.then_some(endpoint.instance);
         }
         if !waits {
+            device.falls(if why == End::Reset {
+                Fall::Reset
+            } else {
+                Fall::Retirement
+            });
             if device.defect == Some(Defect::StopsOthers(why)) {
                 device.alone = Some(endpoint.instance);
             }
@@ -711,7 +791,7 @@ pub struct Endpoint {
 impl Drop for Endpoint {
     fn drop(&mut self) {
         let mut device = lock(&self.device.0);
-        device.endpoints = device.endpoints.saturating_sub(1);
+        Counts::take(&device.counts.endpoints);
         let later = self.epoch != BackendEpoch::FIRST;
         match device.defect {
             Some(Defect::ForgetsOldHalves) => device.dropped.push(self.inbox.local),
@@ -795,7 +875,7 @@ impl Backend for Cable {
         let inbox = self.wire.bind(request.local, shared)?;
         let short = {
             let mut device = lock(&self.device.0);
-            device.endpoints = device.endpoints.saturating_add(1);
+            device.counts.add(&device.counts.endpoints);
             device.opened.push((instance, Arc::downgrade(&inbox)));
             device.unproven
         };
@@ -824,12 +904,14 @@ impl Backend for Cable {
         let mine = (endpoint.instance, endpoint.epoch);
         let refused = rx != mine || tx.of != mine && !self.has(Defect::JoinsAnyTx);
         if refused && !self.has(Defect::JoinsAny) {
+            lock(&self.device.0).falls(Fall::RefusedJoin);
             if self.has(Defect::RefusedJoinKeeps) {
                 let inbox = Arc::clone(&endpoint.inbox);
                 lock(&self.device.0).kept.push(inbox);
             }
             return Err(OpenError::HalvesNotJoined);
         }
+        lock(&self.device.0).falls(Fall::Join);
         endpoint.unsent = Some(tx.unsent);
         endpoint.leaks = tx.leaks;
         endpoint.stage = Stage::Joined;
@@ -940,6 +1022,42 @@ impl Backend for Cable {
             .ended
             .is_none_or(|end| device.defect == Some(Defect::SilentEnd(end)))
     }
+
+    fn backend_counters(&self) -> Vec<BackendCounter> {
+        let device = lock(&self.device.0);
+        let same = device.defect == Some(Defect::SameName);
+        let mut counters = vec![
+            BackendCounter::event("datagrams sent"),
+            BackendCounter::event(if same {
+                "datagrams sent"
+            } else {
+                "datagrams received"
+            }),
+            BackendCounter::gauge("endpoints open"),
+            BackendCounter::gauge("counts overflowed"),
+        ];
+        if device.defect == Some(Defect::OtherOrder) && !device.opened.is_empty() {
+            counters.swap(0, 1);
+        }
+        counters
+    }
+
+    /// The device counts for its halves, so one that is gone leaves its part.
+    fn read_backend_counters(&mut self, values: &mut [u64]) {
+        let counts = &self.counts;
+        let now = [
+            &counts.sent,
+            &counts.received,
+            &counts.endpoints,
+            &counts.overflowed,
+        ];
+        for (value, now) in values.iter_mut().zip(now) {
+            *value = now.load(Ordering::Relaxed);
+        }
+        if counts.falls_next.swap(false, Ordering::Relaxed) {
+            Counts::take(&counts.sent);
+        }
+    }
 }
 
 /// What a seat carries to the thread of its agent.
@@ -958,6 +1076,15 @@ struct Common {
     /// `Send`, so that a driver which moves one does not compile.
     stays: PhantomData<Rc<()>>,
     failure: Cell<Option<BackendFailure>>,
+    closed: Cell<bool>,
+}
+
+impl Drop for Common {
+    fn drop(&mut self) {
+        if !self.closed.get() {
+            lock(&self.place.device.0).falls(Fall::Drop);
+        }
+    }
 }
 
 impl Common {
@@ -977,6 +1104,7 @@ impl Common {
             place,
             stays: PhantomData,
             failure: Cell::new(None),
+            closed: Cell::new(false),
         }
     }
 
@@ -999,6 +1127,7 @@ impl Common {
 
     /// [`Seat::close`]: the device can count its halves.
     fn close(&self) {
+        self.closed.set(true);
         let mut device = lock(&self.place.device.0);
         device.halves = device.halves.saturating_sub(1);
         let instance = self.place.snapshot.instance;
@@ -1537,7 +1666,7 @@ impl TxBackend for Tx {
         }
         {
             let mut device = lock(&device.0);
-            let others = device.endpoints > 1;
+            let others = device.counts.endpoints() > 1;
             let mute = device.defect == Some(Defect::MuteAfterReset)
                 && epoch != BackendEpoch::FIRST
                 && others;
@@ -1558,6 +1687,7 @@ impl TxBackend for Tx {
                     bytes: bytes.clone(),
                 });
             }
+            recorder.counts.add(&recorder.counts.sent);
             drop(recorder);
             self.wire.carry(source, queue.destination, bytes);
         }
@@ -1772,6 +1902,10 @@ impl RxBackend for Rx {
                 break;
             };
             outcome.delivered = outcome.delivered.saturating_add(1);
+            {
+                let device = lock(&device.0);
+                device.counts.add(&device.counts.received);
+            }
             outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
             let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             outcome.spent.bytes = outcome.spent.bytes.saturating_add(len);
@@ -1811,4 +1945,42 @@ impl RxHalf for Rx {
 
     /// Never called: the half does not share.
     fn shared_recv_failed(&mut self, _errno: Errno) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ADR-0148 rule 6: an agent can hold the lock of the device for as long as it
+    /// likes.
+    #[test]
+    fn a_read_of_the_counters_does_not_wait_for_an_agent() {
+        let (mut end, _other) = Cable::pair(Duration::from_secs(1));
+        let device = end.device.clone();
+        let held = lock(&device.0);
+        held.counts.add(&held.counts.sent);
+        let (done, read) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut values = [9; 4];
+            end.read_backend_counters(&mut values);
+            let _ = done.send(values);
+        });
+        let values = read.recv_timeout(Duration::from_secs(30));
+        drop(held);
+        reader.join().unwrap();
+        assert_eq!(values, Ok([1, 0, 0, 0]));
+    }
+
+    /// A total never falls, so it does not wrap either.
+    #[test]
+    fn a_total_at_the_top_stays_there_and_a_gauge_says_so() {
+        let (mut end, _other) = Cable::pair(Duration::from_secs(1));
+        end.counts.sent.store(u64::MAX - 1, Ordering::Relaxed);
+        for overflowed in [0, 1, 1] {
+            end.counts.add(&end.counts.sent);
+            let mut values = [9; 4];
+            end.read_backend_counters(&mut values);
+            assert_eq!(values, [u64::MAX, 0, 0, overflowed]);
+        }
+    }
 }
