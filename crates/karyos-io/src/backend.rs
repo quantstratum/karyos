@@ -238,8 +238,10 @@ impl SubmissionId {
         self.slot
     }
 
-    /// The slot generation of the claim: 1 on the slot's first claim, one
-    /// more on each later claim.
+    /// The generation of the claim: never 0, and never the same for two claims of
+    /// one slot in one epoch of an instance. Nothing else is promised: it need not
+    /// begin at 1 or grow by one, and a backend can count for all its slots
+    /// together.
     #[inline]
     #[must_use]
     pub const fn generation(self) -> NonZeroU64 {
@@ -605,8 +607,15 @@ pub struct FlushRequest {
 }
 
 /// The driver's sender gate. Monomorphized; called once per flush,
-/// immediately before exposure. If it panics, the flush has changed no
-/// state and sent nothing.
+/// immediately before exposure.
+///
+/// **Panics.** If [`check`](Self::check) panics, the flush has changed no state and
+/// sent nothing. [`handed_over`](Self::handed_over) must not panic: it comes after the
+/// send. If it does all the same, the panic goes through the flush. The datagrams may
+/// have left, and the backend need not have accounted for them: a later report can
+/// give them as returned. So the caller sends nothing more over the half, and uses the
+/// endpoint again only after a reset. The driver of today goes further: it ends the
+/// agent, closes the half and does not open the endpoint again.
 pub trait SenderGate {
     /// Decides how much of the candidate prefix may be exposed now.
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision;
@@ -862,14 +871,19 @@ pub enum PendingCause {
     /// ones that a permit covers, as [`NotAttempted`](Self::NotAttempted) is: a
     /// caller does not tell the two apart there.
     GateDenied,
-    /// The kernel had no room (`EAGAIN`).
+    /// What takes the datagram had no room for it now: the send buffer of a
+    /// socket, or the descriptor ring of a device. On Linux `EAGAIN`. Also when the
+    /// backend saw that there is no room and did not try.
     WouldBlock,
-    /// The kernel had no buffers (`ENOBUFS`, `ENOMEM`).
+    /// There was no buffer or other memory for the datagram now: in the kernel, or
+    /// in the buffer pool of a device. On Linux `ENOBUFS` and `ENOMEM`.
     NoBuffers,
     /// The call was interrupted (`EINTR`).
     Interrupted,
-    /// `sendmmsg` accepted earlier items of the call and lost this item's
-    /// error; the item was attempted and not accepted.
+    /// The item was tried and not taken, and the reason is lost. So it is on Linux
+    /// when `sendmmsg` accepted earlier items of the call: it gives their number and
+    /// not the error of the next one. A backend that knows the reason names it
+    /// instead.
     ErrorLost,
     /// Behind the first unaccepted item, or behind the ones that a permit
     /// covers; not attempted in this call.
@@ -941,16 +955,27 @@ pub struct FlushOutcome {
 }
 
 /// Why a flush stopped.
+///
+/// **A burst that is taken in part.** What takes the datagrams, a kernel or the ring of
+/// a device, can take only the first ones of the permitted prefix. These are
+/// `Submitted`, and [`FlushOutcome::submitted`] counts them alone. The first one that
+/// was not taken stays pending with the cause, such as [`PendingCause::WouldBlock`]
+/// for a full ring, and the flush stops with the value of the same name:
+/// [`WouldBlock`](Self::WouldBlock), [`NoBuffers`](Self::NoBuffers) and so on, or
+/// [`ErrorLost`](Self::ErrorLost) when the reason is lost. Those behind it are
+/// [`PendingCause::NotAttempted`]. The queue has a fault only with
+/// [`Faulted`](Self::Faulted), and otherwise the next flush offers the same items
+/// again. A backend can also look for room first and offer its gate no more than that:
+/// then nothing was taken in part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushStop {
     /// The permitted prefix was submitted; the queue may hold more.
     Exposed,
-    /// `sendmmsg` accepted only the first `submitted` items of the
-    /// permitted prefix and lost the error of the next one, which stays
-    /// [`PendingCause::ErrorLost`] (4.3). The queue is not faulted; the next
-    /// flush attempts that item again after a new gate check. Not in the
-    /// 3.4 list of the design, which names no stop for a lost error:
-    /// `Exposed` would claim the whole prefix was submitted.
+    /// Only the first `submitted` items of the permitted prefix were taken, and
+    /// the reason for the next one is lost: it stays
+    /// [`PendingCause::ErrorLost`], as after a `sendmmsg` on Linux. The queue is
+    /// not faulted; the next flush attempts that item again after a new gate
+    /// check.
     ErrorLost,
     /// The queue held no pending item.
     QueueEmpty,
@@ -972,9 +997,11 @@ pub enum FlushStop {
     },
     /// A stale ICMP error was returned instead of a send.
     PeerError,
-    /// The kernel had no room.
+    /// There was no room for the next item, also when earlier ones were taken
+    /// ([`PendingCause::WouldBlock`]).
     WouldBlock,
-    /// The kernel had no buffers.
+    /// There was no buffer for the next item, also when earlier ones were taken
+    /// ([`PendingCause::NoBuffers`]).
     NoBuffers,
     /// The call was interrupted.
     Interrupted,
@@ -1704,7 +1731,8 @@ pub struct RxOutcome {
 pub enum RxStop {
     /// No datagram was waiting.
     WouldBlock,
-    /// The kernel had no buffers; transient, no reset.
+    /// There was no buffer for a datagram, in the kernel or in the device;
+    /// transient, no reset.
     NoBuffers,
     /// The remaining budget does not admit a whole datagram.
     Budget,
@@ -1720,6 +1748,10 @@ pub enum RxStop {
 
 /// An interval in one clock, as trace-clocks.md defines it:
 /// `[time_ns - uncertainty_ns, time_ns + uncertainty_ns]`.
+///
+/// The clock and the uncertainty are those of this observation. They count also where
+/// they differ from the base clock of the endpoint
+/// ([`ClockInfo`](driver::ClockInfo)) and from its granularity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Observation {

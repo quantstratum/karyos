@@ -728,6 +728,13 @@ pub const fn handed(
     )
 }
 
+/// Whether a core of version `core` serves a backend that is written for 1.0, for one
+/// that says so before it is built into a driver.
+#[must_use]
+pub const fn served_by(core: ContractVersion) -> bool {
+    core.serves(ContractVersion::new(1, 0))
+}
+
 /// The parts of the identities, and the version of the contract.
 #[must_use]
 pub const fn identities(

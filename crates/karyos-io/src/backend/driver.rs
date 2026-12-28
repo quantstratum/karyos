@@ -203,8 +203,11 @@ pub trait Backend: 'static {
     /// report and empties it after every call.
     ///
     /// An item that a flush reported `Submitted`, and whose release the backend
-    /// has seen by now, also after [`Seat::close`], was sent: no report has it
-    /// again. One without that evidence comes back as
+    /// has seen by now, also after [`Seat::close`], is in no report again. That says
+    /// that its storage is free, not that the datagram was sent or arrived: a
+    /// cancelled or failed operation releases its storage too
+    /// ([`TxItemOutcome::Submitted`](super::TxItemOutcome::Submitted)). One without
+    /// that evidence comes back as
     /// [`TxItemOutcome::Unknown`](super::TxItemOutcome::Unknown) when the
     /// device under it ends with the reset. When the device goes on, for example
     /// because other endpoints use the same port, the report may leave such an
@@ -250,7 +253,7 @@ pub trait Backend: 'static {
     ) -> Result<Seats<Self>, OpenError>;
 
     /// Retires a joined endpoint for good, one step at a time, as
-    /// [`reset`](Self::reset) does.
+    /// [`reset`](Self::reset) does, with the same rules for the report.
     ///
     /// # Errors
     ///
@@ -328,11 +331,24 @@ pub trait Backend: 'static {
     /// during the life of the value.
     ///
     /// `true` does not make the driver take the backend's word for the
-    /// addresses. For redundant paths and for an `etf` declaration it still
-    /// asks the operating system which interface has an address, and refuses
-    /// a channel whose address only the backend knows (karyos#1603). A later minor
-    /// of the contract can put these questions to the backend. For one that does
-    /// not answer them, this paragraph stays.
+    /// addresses. It asks the operating system, and so refuses a channel whose
+    /// address only the backend knows (karyos#1603):
+    ///
+    /// - **On Linux**, for a multicast channel in IPv4 with more than one path: each
+    ///   path has an address of a known interface, and no two addresses share one.
+    /// - **On Linux**, for a publication with a destination for each path: the route
+    ///   to each destination leaves through the interface that has the address of its
+    ///   path, and no two leave through the same. IPv6 is refused.
+    /// - **On Linux**, for an `etf` declaration: which interface has its address.
+    ///   Elsewhere the driver refuses the declaration.
+    /// - **On every system**, for a publication with a destination for each path: an
+    ///   address that no interface of the host has is refused.
+    ///
+    /// Where the driver is not on Linux it makes none of the other checks. There
+    /// `true` alone vouches that two paths do not share an interface.
+    ///
+    /// A later minor of the contract can put these questions to the backend. For one
+    /// that does not answer them, this stays.
     #[must_use]
     fn isolates_paths(&self) -> bool {
         false
@@ -342,6 +358,11 @@ pub trait Backend: 'static {
     /// managed guard needs (ADR-0128, ADR-0149). With `false`, the default, the
     /// driver refuses each network publication that names a managed guard. Local
     /// guards, and a managed guard over local streams alone, do not need it.
+    ///
+    /// On a host that is not Linux the driver refuses such a publication whatever
+    /// the backend answers: its gate has no clock there yet and would never permit
+    /// a send. A backend may answer `true` there all the same. A later release can
+    /// then serve it.
     ///
     /// `true` promises, for every route on which a TX half can send, also after
     /// a reopen:
@@ -359,11 +380,6 @@ pub trait Backend: 'static {
     ///   from its own reading in the check, so an earlier delay is not hidden.
     /// - At `t1` the kernel or the device has taken every datagram that this flush
     ///   gives it. A route on which it takes them from a ring at a time that the
-    /// On a host that is not Linux the driver refuses such a publication whatever
-    /// the backend answers: its gate has no clock there yet and would never permit
-    /// a send. A backend may answer `true` there all the same. A later release can
-    /// then serve it.
-    ///
     ///   half does not see gives no such time.
     /// - What a flush did not expose leaves only after a new check of the gate.
     ///
@@ -471,8 +487,8 @@ pub trait Seat: Send + 'static {
     /// ([`TxBackend::poll_completions`]) any more. The backend looks for the
     /// release of what was still in flight itself, in [`Backend::reset`] or
     /// [`Backend::retire`], and [`Progress::NotYet`] gives the device the time
-    /// for it. A frame whose release is seen by then is not reported. Only one
-    /// without that evidence is, as
+    /// for it. A frame whose release is seen by then is not reported, whether it was
+    /// sent or not. Only one without that evidence is, as
     /// [`TxItemOutcome::Unknown`](super::TxItemOutcome::Unknown).
     ///
     /// When the RX half closes, handles of [`RxHalf::share_recv`] can still

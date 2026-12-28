@@ -22,13 +22,14 @@
 //! contract that the port has no use for: what a backend can write or read, and what
 //! a backend that wraps another one, or a test of a backend, makes for it. Together
 //! they name each item that the contract had when this was written, except those of
-//! the next list.
+//! the next list. [`least`] is a second backend, which is only built: it writes what
+//! has no default and nothing else, so a default that is taken away breaks it.
 //!
 //! **What is left out, and why**
 //!
-//! - `SERVED_CONTRACT`, `SERVED_CONTRACT_RELEASED`, `ContractVersion::serves` and
-//!   `ContractCheck`. They are how the core compares the versions. A backend names its
-//!   version in numbers of its own (ADR-0147 rule 3).
+//! - `SERVED_CONTRACT`, `SERVED_CONTRACT_RELEASED` and `ContractCheck`. They are how
+//!   the core compares the versions. A backend names its version in numbers of its own
+//!   (ADR-0147 rule 3).
 //! - `LeaseLedger` with its types, and the module `gauges`. They stand beside the
 //!   contract, and no signature of it leads to them.
 //! - In `karyos_io::sockets`, all that no signature of the contract leads to, such as
@@ -59,5 +60,6 @@
 
 #![forbid(unsafe_code)]
 
+pub mod least;
 pub mod port;
 pub mod words;

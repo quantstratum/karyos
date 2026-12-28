@@ -31,6 +31,12 @@
 //!   stop (`Progress::NotYet`), and how it counts a `detach_bound`;
 //! - that an event releases each item which its flush reported with
 //!   `Release::Deferred`, and that only one does;
+//! - a submitted item whose operation is cancelled or fails before the device read
+//!   it: that its release is no proof of a send can only be read;
+//! - how a flush reports a burst that the device takes in part, and which cause it
+//!   names for the first item that stays;
+//! - a gate that panics, in the check or when it learns of a handoff;
+//! - an observation on another clock than the base clock of the endpoint;
 //! - frames in flight at a close: that a reset names one of them is no failure,
 //!   and neither is that it names none;
 //! - what a counter of the backend means: a half that counts twice in a total, or

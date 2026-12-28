@@ -35,6 +35,9 @@ use karyos_io::sockets::errqueue::ErrEntry;
 use karyos_io::sockets::ops::{Errno, RecvResult, SharedRecv};
 use karyos_sys::log_buffer::ReadLease;
 
+/// The entries of a report in contract 1. A backend can have an array of this length.
+const _: () = assert!(TX_REPORT_CAPACITY == 64);
+
 /// The longest datagram.
 const MAX_DATAGRAM: u16 = 1472;
 /// The first port that the device chooses when a request names none.

@@ -322,6 +322,12 @@ Before the release is cut, also check:
   release is the one that releases the version, `SERVED_CONTRACT_RELEASED`
   is `true` on the release commit. If a released contract changed since,
   `SERVED_CONTRACT` has a new number.
+- **The frozen backend is the one of the first release of its major (ADR-0147
+  rule 8, karyos#1673).** From the release after the one that releases contract
+  1.0 on, `git diff <tag of the first release that serves the major as released>
+  -- scripts/frozen-backend/src` shows nothing, or the notes name for each
+  difference the fault and the rule that the text already had. The gate cannot see
+  such a change: it builds the backend that the branch has.
 
 A gate that fails gets an issue of its own, linked from its row; the
 fix is not folded into the pull request that records the evidence.

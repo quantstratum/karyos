@@ -149,7 +149,10 @@ impl ObservationPoints {
     };
 }
 
-/// The clock of the endpoint's observations.
+/// The clock that the endpoint's observations have, where they do not say another
+/// one. Each [`Observation`](crate::backend::Observation) names its own domain, epoch
+/// and uncertainty, and these count: an endpoint can observe a receive on the clock of
+/// the host and a stamp on that of the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ClockInfo {
@@ -157,8 +160,9 @@ pub struct ClockInfo {
     pub domain: ClockDomain,
     /// The clock epoch the driver recorded.
     pub epoch: ClockEpoch,
-    /// The reading granularity in ns, at least 1; the `uncertainty_ns` of
-    /// every observation. A placeholder of 1 until S3 probes the clock.
+    /// The step in which this clock is read, in ns, at least 1. It is no bound for
+    /// the uncertainty of an observation, which can be larger and differ from one to
+    /// the next. The sockets backend gives 1 for both until it probes the clock.
     pub granularity_ns: u64,
 }
 
@@ -245,7 +249,8 @@ pub struct CapabilitySnapshot {
     /// The points the endpoint observes: `RecvReturn` only in the
     /// baseline (see [`ObservationPoints`]).
     pub observation_points: ObservationPoints,
-    /// Domain, epoch and reading granularity of the observation clock.
+    /// The base clock of the observations: its domain, its epoch and the step in
+    /// which it is read. An observation on another clock says so itself.
     pub clock: ClockInfo,
     /// Don't fragment.
     pub dont_fragment: CapabilityState,
