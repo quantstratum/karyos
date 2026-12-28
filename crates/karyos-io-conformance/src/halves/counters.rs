@@ -58,6 +58,7 @@ fn set<H: Harness>(harness: &mut H) -> Done {
 }
 
 /// The counters of a backend as a driver reads them: always into the same values.
+/// No total is lower in a read than in the one before it.
 struct Totals {
     named: Vec<BackendCounter>,
     values: Vec<u64>,
@@ -65,42 +66,44 @@ struct Totals {
 
 impl Totals {
     /// The values now.
-    fn new<B: Backend>(backend: &mut B) -> Self {
+    fn new<B: Backend>(backend: &mut B) -> Result<Self, String> {
         let named = backend.backend_counters();
         let mut totals = Self {
             values: vec![0; named.len()],
             named,
         };
-        totals.read(backend);
-        totals
+        totals.read(backend, "in the first read")?;
+        Ok(totals)
     }
 
     /// A driver never asks a backend that names none.
-    fn read<B: Backend>(&mut self, backend: &mut B) {
-        if !self.values.is_empty() {
-            backend.read_backend_counters(&mut self.values);
+    fn read<B: Backend>(&mut self, backend: &mut B, when: &str) -> Done {
+        if self.values.is_empty() {
+            return Ok(());
         }
+        let before = self.values.clone();
+        backend.read_backend_counters(&mut self.values);
+        for ((counter, before), after) in self.named.iter().zip(before).zip(&self.values) {
+            if counter.kind() == BackendCounterKind::Event && *after < before {
+                return Err(format!(
+                    "the total {:?} fell from {before} to {after} {when}",
+                    counter.name()
+                ));
+            }
+        }
+        Ok(())
     }
 
-    /// Runs `what` between two reads: no total is lower after it.
+    /// Runs `what` between two reads.
     fn over<B: Backend, T>(
         &mut self,
         backend: &mut B,
         what: &str,
         run: impl FnOnce(&mut B) -> T,
     ) -> Result<T, String> {
-        self.read(backend);
-        let before = self.values.clone();
+        self.read(backend, &format!("before {what}"))?;
         let result = run(backend);
-        self.read(backend);
-        for ((counter, before), after) in self.named.iter().zip(before).zip(&self.values) {
-            if counter.kind() == BackendCounterKind::Event && *after < before {
-                return Err(format!(
-                    "the total {:?} fell from {before} to {after} over {what}",
-                    counter.name()
-                ));
-            }
-        }
+        self.read(backend, &format!("over {what}"))?;
         Ok(result)
     }
 }
@@ -120,7 +123,7 @@ fn ends<H: Harness>(harness: &mut H) -> Done {
         ..
     } = here;
     let (backend, time) = (&mut backend, (began, limit));
-    let mut totals = Totals::new(backend);
+    let mut totals = Totals::new(backend)?;
     let close = |tx, rx| {
         (
             <H::Backend as Backend>::TxSeat::close(tx),
@@ -155,7 +158,7 @@ fn ends<H: Harness>(harness: &mut H) -> Done {
 }
 
 /// Over a join of the halves of two endpoints, and the drop of what the other
-/// two left. Another case looks at the refusal.
+/// two left.
 fn refused_join<H: Harness>(harness: &mut H) -> Done {
     let (here, _there) = both(harness)?;
     let Side {
@@ -169,7 +172,7 @@ fn refused_join<H: Harness>(harness: &mut H) -> Done {
     } = here;
     let other = second(&mut backend, local)?;
     let backend = &mut backend;
-    let mut totals = Totals::new(backend);
+    let mut totals = Totals::new(backend)?;
     let (other, (other_tx, other_rx)) =
         totals.over(backend, "a close of a second endpoint", |_| other.close())?;
     let (tx, rx) = totals.over(backend, "a close of both halves", |_| {
@@ -178,9 +181,14 @@ fn refused_join<H: Harness>(harness: &mut H) -> Done {
             <H::Backend as Backend>::RxSeat::close(rx),
         )
     })?;
-    let _ = totals.over(backend, "a refused join", |backend| {
+    let refused = totals.over(backend, "a refused join", |backend| {
         backend.join(&mut endpoint, tx, other_rx)
     })?;
+    same(
+        "a join of the halves of two endpoints",
+        &refused,
+        &Err(OpenError::HalvesNotJoined),
+    )?;
     totals.over(backend, "the drop of what halves gave back", |_| {
         drop((other_tx, rx));
     })?;
@@ -202,7 +210,7 @@ fn dropped<H: Harness>(harness: &mut H) -> Done {
         ..
     } = here;
     let backend = &mut backend;
-    let mut totals = Totals::new(backend);
+    let mut totals = Totals::new(backend)?;
     totals.over(backend, "the drop of a TX half", |_| drop(tx))?;
     totals.over(backend, "the drop of an RX half", |_| drop(rx))?;
     totals.over(backend, "the drop of an endpoint", |_| drop(endpoint))?;

@@ -190,25 +190,35 @@ fn a_second_release_is_named() {
 /// A total that falls is named, with the step and both values.
 #[test]
 fn a_total_that_falls_is_named() {
-    for (fall, name, step) in [
-        (Fall::Join, "when_an_endpoint_ends", "a join"),
-        (Fall::Reset, "when_an_endpoint_ends", "a reset"),
-        (Fall::Retirement, "when_an_endpoint_ends", "a retirement"),
-        (Fall::RefusedJoin, "after_a_refused_join", "a refused join"),
+    let (ends, now, later) = (
+        "when_an_endpoint_ends",
+        Defect::TotalFalls,
+        Defect::TotalFallsLater,
+    );
+    let (refused, dropped) = ("after_a_refused_join", "when_halves_are_dropped");
+    for (defect, name, step) in [
+        (now(Fall::Join), ends, "over a join"),
+        (now(Fall::Reset), ends, "over a reset"),
+        (now(Fall::Retirement), ends, "over a retirement"),
+        (now(Fall::RefusedJoin), refused, "over a refused join"),
+        (now(Fall::Drop), dropped, "over the drop of a TX half"),
+        // The read after the step is right, and the next one is not.
+        (later(Fall::Join), ends, "before a reset"),
         (
-            Fall::Drop,
-            "when_halves_are_dropped",
-            "the drop of a TX half",
+            later(Fall::Retirement),
+            ends,
+            "before the drop of an endpoint",
         ),
+        (later(Fall::Drop), dropped, "before the drop of an RX half"),
     ] {
-        let mut suite = Suite::new(|| Bench::with(Defect::TotalFalls(fall)));
+        let mut suite = Suite::new(|| Bench::with(defect));
         let name = format!("counters_keep_their_totals_{name}");
         let Outcome::Failed(error) = suite.run_one(&name).unwrap().outcome else {
-            panic!("{fall:?} is not seen");
+            panic!("{defect:?} is not seen");
         };
         assert!(
             error.starts_with("the total \"datagrams sent\" fell from ")
-                && error.ends_with(&format!(" over {step}")),
+                && error.ends_with(&format!(" {step}")),
             "{error}"
         );
     }
@@ -238,7 +248,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 70] = [
+const DEFECTS: [(Defect, &[&str]); 71] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -418,7 +428,13 @@ const DEFECTS: [(Defect, &[&str]); 70] = [
         Defect::LosesItsShare,
         &["halves_open_again_without_room_for_another"],
     ),
-    (Defect::JoinsAny, &["halves_join_only_their_own_endpoint"]),
+    (
+        Defect::JoinsAny,
+        &[
+            "halves_join_only_their_own_endpoint",
+            "counters_keep_their_totals_after_a_refused_join",
+        ],
+    ),
     (Defect::JoinsAnyTx, &["halves_join_only_their_own_endpoint"]),
     (
         Defect::RxForgetsAddress,
@@ -556,6 +572,10 @@ const DEFECTS: [(Defect, &[&str]); 70] = [
     (
         Defect::TotalFalls(Fall::Drop),
         &["counters_keep_their_totals_when_halves_are_dropped"],
+    ),
+    (
+        Defect::TotalFallsLater(Fall::Join),
+        &["counters_keep_their_totals_when_an_endpoint_ends"],
     ),
 ];
 
