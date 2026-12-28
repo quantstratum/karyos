@@ -302,13 +302,21 @@ struct Counts {
     received: AtomicU64,
     /// Endpoints that are open.
     endpoints: AtomicU64,
+    /// 1 once a count was not taken because its value was the highest.
+    overflowed: AtomicU64,
     /// The next read is the last one before `sent` falls, for a defect.
     falls_next: AtomicBool,
 }
 
 impl Counts {
-    fn add(count: &AtomicU64) {
-        let _ = count.fetch_add(1, Ordering::Relaxed);
+    /// One more in `count`, one of these. At the top it stays there, and
+    /// `overflowed` says so.
+    fn add(&self, count: &AtomicU64) {
+        let more = |now: u64| now.checked_add(1);
+        let added = count.try_update(Ordering::Relaxed, Ordering::Relaxed, more);
+        if added.is_err() {
+            self.overflowed.store(1, Ordering::Relaxed);
+        }
     }
 
     /// One less, and never below zero.
@@ -867,7 +875,7 @@ impl Backend for Cable {
         let inbox = self.wire.bind(request.local, shared)?;
         let short = {
             let mut device = lock(&self.device.0);
-            Counts::add(&device.counts.endpoints);
+            device.counts.add(&device.counts.endpoints);
             device.opened.push((instance, Arc::downgrade(&inbox)));
             device.unproven
         };
@@ -1026,6 +1034,7 @@ impl Backend for Cable {
                 "datagrams received"
             }),
             BackendCounter::gauge("endpoints open"),
+            BackendCounter::gauge("counts overflowed"),
         ];
         if device.defect == Some(Defect::OtherOrder) && !device.opened.is_empty() {
             counters.swap(0, 1);
@@ -1036,11 +1045,13 @@ impl Backend for Cable {
     /// The device counts for its halves, so one that is gone leaves its part.
     fn read_backend_counters(&mut self, values: &mut [u64]) {
         let counts = &self.counts;
-        for (value, now) in
-            values
-                .iter_mut()
-                .zip([&counts.sent, &counts.received, &counts.endpoints])
-        {
+        let now = [
+            &counts.sent,
+            &counts.received,
+            &counts.endpoints,
+            &counts.overflowed,
+        ];
+        for (value, now) in values.iter_mut().zip(now) {
             *value = now.load(Ordering::Relaxed);
         }
         if counts.falls_next.swap(false, Ordering::Relaxed) {
@@ -1676,7 +1687,7 @@ impl TxBackend for Tx {
                     bytes: bytes.clone(),
                 });
             }
-            Counts::add(&recorder.counts.sent);
+            recorder.counts.add(&recorder.counts.sent);
             drop(recorder);
             self.wire.carry(source, queue.destination, bytes);
         }
@@ -1891,7 +1902,10 @@ impl RxBackend for Rx {
                 break;
             };
             outcome.delivered = outcome.delivered.saturating_add(1);
-            Counts::add(&lock(&device.0).counts.received);
+            {
+                let device = lock(&device.0);
+                device.counts.add(&device.counts.received);
+            }
             outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
             let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             outcome.spent.bytes = outcome.spent.bytes.saturating_add(len);
@@ -1944,16 +1958,29 @@ mod tests {
         let (mut end, _other) = Cable::pair(Duration::from_secs(1));
         let device = end.device.clone();
         let held = lock(&device.0);
-        Counts::add(&held.counts.sent);
+        held.counts.add(&held.counts.sent);
         let (done, read) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
-            let mut values = [9; 3];
+            let mut values = [9; 4];
             end.read_backend_counters(&mut values);
             let _ = done.send(values);
         });
         let values = read.recv_timeout(Duration::from_secs(30));
         drop(held);
         reader.join().unwrap();
-        assert_eq!(values, Ok([1, 0, 0]));
+        assert_eq!(values, Ok([1, 0, 0, 0]));
+    }
+
+    /// A total never falls, so it does not wrap either.
+    #[test]
+    fn a_total_at_the_top_stays_there_and_a_gauge_says_so() {
+        let (mut end, _other) = Cable::pair(Duration::from_secs(1));
+        end.counts.sent.store(u64::MAX - 1, Ordering::Relaxed);
+        for overflowed in [0, 1, 1] {
+            end.counts.add(&end.counts.sent);
+            let mut values = [9; 4];
+            end.read_backend_counters(&mut values);
+            assert_eq!(values, [u64::MAX, 0, 0, overflowed]);
+        }
     }
 }

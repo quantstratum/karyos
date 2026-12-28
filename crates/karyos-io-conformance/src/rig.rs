@@ -385,6 +385,7 @@ mod tests {
             (TYPE_BACKEND_EVENT, "datagrams sent", 0),
             (TYPE_BACKEND_EVENT, "datagrams received", 0),
             (TYPE_BACKEND_GAUGE, "endpoints open", 1),
+            (TYPE_BACKEND_GAUGE, "counts overflowed", 0),
         ]
         .map(|(type_id, name, value)| (type_id, name.to_owned(), value));
         rig.until("the driver shows the counters", |rig, _| {
