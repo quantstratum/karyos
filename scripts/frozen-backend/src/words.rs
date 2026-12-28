@@ -597,10 +597,13 @@ pub const fn errnos(raw: i32) -> [Errno; 17] {
 
 /// What a counter says of itself, for a backend that wraps another one.
 #[must_use]
-pub fn counter(counter: &BackendCounter) -> (&str, [BackendCounterKind; 3], u64) {
-    let kind = counter.kind();
-    let kinds = [kind, BackendCounterKind::Event, BackendCounterKind::Gauge];
-    (counter.name(), kinds, kind.type_id())
+pub fn counter(counter: &BackendCounter) -> (&str, [BackendCounterKind; 3]) {
+    let kinds = [
+        counter.kind(),
+        BackendCounterKind::Event,
+        BackendCounterKind::Gauge,
+    ];
+    (counter.name(), kinds)
 }
 
 /// Whether a driver takes the counters, and each reason for which it does not.

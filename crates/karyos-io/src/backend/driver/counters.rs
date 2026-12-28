@@ -67,8 +67,11 @@ pub enum BackendCounterKind {
 }
 
 impl BackendCounterKind {
-    /// The type id of the cells of this kind in the counters region of a
-    /// driver, by which a tool knows them.
+    /// For the driver, and no part of the contract: the type id of the cells of
+    /// this kind in its counters region. It is here because only this crate can
+    /// match every kind without a wildcard, so that a new one needs an id to
+    /// build.
+    #[doc(hidden)]
     #[must_use]
     pub const fn type_id(self) -> u64 {
         match self {
