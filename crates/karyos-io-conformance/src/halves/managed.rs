@@ -5,6 +5,8 @@
 //! kernel or the device takes a datagram, so a `t1` that comes before it is not
 //! seen.
 
+use std::collections::HashMap;
+
 use karyos_io::backend::Handoff;
 use karyos_sys::host_clock::host_monotonic_ns;
 
@@ -172,60 +174,78 @@ impl Record {
         Ok((done || !submitted.is_empty()).then_some(submitted))
     }
 
-    /// How often `item` arrived.
-    fn arrivals(&self, item: &Item) -> usize {
-        self.arrived
-            .iter()
-            .filter(|came| came.bytes == item.bytes)
-            .count()
-    }
-
     /// The one rule: what a report says was submitted is a head that the gate of the
     /// same flush permitted, the gate learns of it once, and just that arrives.
+    ///
+    /// A backend can need many flushes, so each of them is looked at once.
     fn agrees(&self) -> Done {
-        for flushed in &self.flushes {
-            self.flush_agrees(flushed)?;
+        step("the gates, the reports and what arrived are compared");
+        let mut others: HashMap<&[u8], usize> = HashMap::new();
+        for came in &self.arrived {
+            let count = others.entry(&came.bytes).or_default();
+            *count = count.saturating_add(1);
         }
-        let entries = || {
-            let of_flushes = self.flushes.iter().flat_map(|flushed| &flushed.entries);
-            of_flushes.chain(&self.back)
-        };
-        for item in &self.items {
-            // The last entry: before it the item was still in the queue.
-            let last = entries().rfind(|entry| entry.ticket == item.ticket);
-            let last = last.map(|entry| entry.outcome);
-            let arrived = self.arrivals(item);
+        // How often each item arrived, and its last entry: before that one it was
+        // still in the queue. The token of an item is its place.
+        let arrivals: Vec<_> = self
+            .items
+            .iter()
+            .map(|item| others.remove(item.bytes.as_slice()).unwrap_or(0))
+            .collect();
+        let mut last = vec![None; self.items.len()];
+        let of_flushes = self.flushes.iter().flat_map(|flushed| &flushed.entries);
+        for entry in of_flushes.chain(&self.back) {
+            let known = place(entry.token.get())
+                .and_then(|at| self.items.get(at).zip(last.get_mut(at)))
+                .filter(|(item, _)| item.ticket == entry.ticket);
+            let Some((_, last)) = known else {
+                return Err(format!("a report names no item of the queue: {entry:?}"));
+            };
+            *last = Some(entry.outcome);
+        }
+        for flushed in &self.flushes {
+            flushed.agrees(&arrivals)?;
+        }
+        for ((item, arrived), last) in self.items.iter().zip(&arrivals).zip(last) {
             let right = match last {
-                Some(TxItemOutcome::Submitted { .. }) => arrived == 1,
-                Some(TxItemOutcome::Unknown) => arrived <= 1,
+                Some(TxItemOutcome::Submitted { .. }) => *arrived == 1,
+                Some(TxItemOutcome::Unknown) => *arrived <= 1,
                 Some(TxItemOutcome::Returned { .. } | TxItemOutcome::Pending { .. }) | None => {
-                    arrived == 0
+                    *arrived == 0
                 }
             };
-            holds(
-                &format!(
+            if !right {
+                return Err(format!(
                     "item {} arrived {arrived} times, and its last report is {last:?}",
                     item.token
-                ),
-                right,
-            )?;
+                ));
+            }
         }
-        let known = |came: &&Arrived| self.items.iter().any(|item| item.bytes == came.bytes);
-        match self.arrived.iter().find(|came| !known(came)) {
+        let mut arrived = self.arrived.iter();
+        match arrived.find(|came| others.contains_key(came.bytes.as_slice())) {
             Some(came) => Err(format!("something else arrived: {came:?}")),
             None => Ok(()),
         }
     }
+}
 
-    fn flush_agrees(&self, flushed: &Flushed) -> Done {
+/// The place in [`Record::items`] of the item with `token`.
+fn place(token: u64) -> Option<usize> {
+    usize::try_from(token).ok()
+}
+
+impl Flushed {
+    /// Whether its gate and its report agree. `arrivals` says how often each item
+    /// arrived.
+    fn agrees(&self, arrivals: &[usize]) -> Done {
         let Recorder {
             plan,
             decisions,
             handoffs,
-        } = &flushed.gate;
+        } = &self.gate;
         let what = format!(
             "a flush with a permit of {plan:?} that stops with {:?}",
-            flushed.stop
+            self.stop
         );
         holds(
             &format!("{what} asks the gate more than once"),
@@ -235,27 +255,31 @@ impl Record {
         let permitted = decision.map_or(&[][..], |asked| {
             asked.tokens.get(..asked.permit).unwrap_or_default()
         });
-        let left: Vec<_> = flushed
-            .entries
+        let (mut submitted, mut unknown) = (Vec::new(), Vec::new());
+        for entry in &self.entries {
+            match entry.outcome {
+                TxItemOutcome::Submitted { .. } => submitted.push(entry.token.get()),
+                TxItemOutcome::Unknown => unknown.push(entry.token.get()),
+                TxItemOutcome::Returned { .. } | TxItemOutcome::Pending { .. } => {}
+            }
+        }
+        // One that is unknown may stand anywhere in a report, so it only has to be
+        // permitted. The others leave in the order of the gate.
+        let others: Vec<_> = permitted
             .iter()
-            .filter(|entry| {
-                matches!(
-                    entry.outcome,
-                    TxItemOutcome::Submitted { .. } | TxItemOutcome::Unknown
-                )
-            })
+            .copied()
+            .filter(|token| !unknown.contains(token))
             .collect();
-        let tokens: Vec<_> = left.iter().map(|entry| entry.token.get()).collect();
         holds(
-            &format!("{what} submits {tokens:?}, and its gate permitted {permitted:?}"),
-            permitted.starts_with(&tokens),
+            &format!(
+                "{what} submits {submitted:?} and does not know of {unknown:?}, and its gate \
+                 permitted {permitted:?}"
+            ),
+            unknown.iter().all(|token| permitted.contains(token)) && others.starts_with(&submitted),
         )?;
         // Of one that is unknown only its arrival shows that it was exposed.
-        let exposes = left.iter().any(|entry| {
-            let mut items = self.items.iter();
-            entry.outcome != TxItemOutcome::Unknown
-                || items.any(|item| item.ticket == entry.ticket && self.arrivals(item) > 0)
-        });
+        let arrived = |token: &u64| place(*token).and_then(|at| arrivals.get(at)) > Some(&0);
+        let exposes = !submitted.is_empty() || unknown.iter().any(arrived);
         let told: Vec<_> = handoffs
             .iter()
             .map(|handoff| usize::from(handoff.count))
@@ -274,7 +298,7 @@ impl Record {
             let (Some(at), Some(t0), Some(t1)) = (decision.map(|asked| asked.at), *t0, *t1) else {
                 return Err(format!("{what} tells no times: {t0:?}, {t1:?}"));
             };
-            let times = [at, t0, t1, flushed.end];
+            let times = [at, t0, t1, self.end];
             holds(
                 &format!("the check, t0, t1 and the end of {what} are not in order: {times:?}"),
                 times.is_sorted(),

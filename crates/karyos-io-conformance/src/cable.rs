@@ -192,6 +192,9 @@ pub enum Defect {
     Handoff(Untrue),
     /// A cancel always says that more follows, also with nothing to return.
     EndlessCancel,
+    /// A flush that submits all that a queue of one datagram can hold says that it
+    /// found no room.
+    FullAtOnce,
 }
 
 /// What [`Defect::Handoff`] tells the gate.
@@ -410,6 +413,8 @@ struct Device {
     one_by_one: bool,
     /// Behaves as [`Cable::faltering`] says.
     faltering: bool,
+    /// Behaves as [`Cable::unsure`] says.
+    unsure: bool,
     /// The endpoints that opened, with their inboxes.
     opened: Vec<(InstanceId, Weak<Inbox>)>,
     /// A port has not seen yet that an endpoint which is gone left it nothing.
@@ -780,6 +785,15 @@ impl Cable {
     #[must_use]
     pub fn faltering(self) -> Self {
         lock(&self.device.0).faltering = true;
+        self
+    }
+
+    /// This end as a device that loses the evidence of a datagram. Of a flush that
+    /// submits more than one it reports the first as [`TxItemOutcome::Unknown`], behind
+    /// all others, although that one leaves too.
+    #[must_use]
+    pub fn unsure(self) -> Self {
+        lock(&self.device.0).unsure = true;
         self
     }
 
@@ -1813,7 +1827,15 @@ impl TxBackend for Tx {
         }
         let rarely = lock(&device.0).rarely;
         let mut leaving = Vec::with_capacity(taken);
+        let mut unknown = None;
+        let unsure = taken > 1 && lock(&device.0).unsure;
         for item in queue.pending.drain(..taken) {
+            if unsure && unknown.is_none() {
+                // Its slot does not come back before a reset.
+                unknown = Some(item.entry(TxItemOutcome::Unknown));
+                leaving.push(item.bytes);
+                continue;
+            }
             let entry = item.entry(TxItemOutcome::Submitted { release });
             let _ = writer.push(entry);
             if names {
@@ -1911,6 +1933,12 @@ impl TxBackend for Tx {
                 PendingCause::NotAttempted
             };
             let _ = writer.push(item.entry(TxItemOutcome::Pending { cause }));
+        }
+        if let Some(entry) = unknown {
+            let _ = writer.push(entry);
+        }
+        if device.has(Defect::FullAtOnce) && taken > 0 && queue.config.max_pending.get() == 1 {
+            outcome.stop = FlushStop::WouldBlock;
         }
         outcome.spent = Spent {
             datagrams: u32::from(outcome.submitted),

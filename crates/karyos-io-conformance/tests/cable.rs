@@ -41,6 +41,8 @@ struct Bench {
     one_by_one: bool,
     /// The ring and the link of the backend under test fail for a moment.
     faltering: bool,
+    /// The backend under test loses the evidence of some datagrams.
+    unsure: bool,
     /// Says that it causes the faults of the link, and does nothing.
     idle: bool,
     /// How long a reset or a retirement may wait.
@@ -66,6 +68,7 @@ impl Bench {
             often_full: false,
             one_by_one: false,
             faltering: false,
+            unsure: false,
             idle: false,
             bound: BOUND,
             late: false,
@@ -103,6 +106,9 @@ impl Harness for Bench {
         }
         if self.faltering {
             cable = cable.faltering();
+        }
+        if self.unsure {
+            cable = cable.unsure();
         }
         self.other = Some(other);
         self.handle = Some(cable.handle());
@@ -241,6 +247,15 @@ fn a_device_that_falters_tells_the_gate_of_what_it_exposes() {
     });
 }
 
+/// An entry that is unknown may stand anywhere in a report.
+#[test]
+fn a_device_that_is_unsure_tells_the_gate_of_what_it_exposes() {
+    learns_of_each_handoff(|| Bench {
+        unsure: true,
+        ..Bench::new()
+    });
+}
+
 /// The other cases ask these devices for more than the contract has them give.
 fn learns_of_each_handoff(make: impl FnMut() -> Bench) {
     let name = "managed_guards_learn_of_each_handoff";
@@ -257,6 +272,19 @@ fn a_second_release_is_named() {
         panic!("the defect is not seen");
     };
     assert!(error.starts_with("item 1 was released"), "{error}");
+}
+
+/// A last datagram that left has the stop of one that left, in every case that sends
+/// one.
+#[test]
+fn a_wrong_stop_of_the_last_flush_is_seen() {
+    let mut suite = Suite::new(|| Bench::with(Defect::FullAtOnce));
+    let name = "halves_do_not_send_what_came_back";
+    let Outcome::Failed(error) = suite.run_one(name).unwrap().outcome else {
+        panic!("the defect is not seen");
+    };
+    let why = "the stop of the last flush: WouldBlock, not Exposed";
+    assert!(error.contains(why), "{error}");
 }
 
 /// A total that falls is named, with the step and both values.
