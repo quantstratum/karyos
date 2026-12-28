@@ -23,8 +23,15 @@
 //! - a commit of a frame that was claimed before the link went down;
 //! - `share_recv` and `shared_recv_failed`;
 //! - `submit_borrowed`, and a queue with the timed route;
+//! - that an event releases each item which its flush reported with
+//!   `Release::Deferred`, and that only one does;
 //! - frames in flight at a close: that a reset names one of them is no failure,
 //!   and neither is that it names none;
+//! - what a counter of the backend means: a half that counts twice in a total, or
+//!   not at all, is not seen, only a total that falls;
+//! - when the kernel or the device takes a datagram: a backend that promises
+//!   bounded handoffs for managed guards and reads `t1` too early is not seen,
+//!   and neither is a handoff that it keeps to itself when a send fails;
 //! - that there is room for a new endpoint after a refused join, or after the end
 //!   of the only one: without another endpoint the backend can lack the evidence
 //!   for it, so these cases look at the address alone.

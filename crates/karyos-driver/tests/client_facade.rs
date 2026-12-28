@@ -814,7 +814,8 @@ mod remote {
                 let held = pause.asked.load(Ordering::Acquire);
                 pause.holding.store(held, Ordering::Release);
                 if !held {
-                    match pause.lanes.load(Ordering::Acquire) {
+                    let step = pause.lanes.load(Ordering::Acquire);
+                    match step {
                         LANES_ADD => {
                             let mut lane = stream;
                             lane.buffer.stream_id = 6;
@@ -858,7 +859,11 @@ mod remote {
                         }
                         _ => {}
                     }
-                    pause.lanes.store(0, Ordering::Release);
+                    // Only a step taken here is acknowledged: one asked since
+                    // the load is left for the next cycle.
+                    if step != 0 {
+                        pause.lanes.store(0, Ordering::Release);
+                    }
                     let _ = driver.do_work().unwrap();
                 }
                 std::thread::sleep(Duration::from_micros(50));

@@ -107,7 +107,10 @@ fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), 
             control: Some(control),
             mode: ControlMode::Dynamic,
         } if dynamic => {
-            if !destinations.is_empty() || !channel.paths.is_empty() || channel.interface.is_some()
+            if control.port() == 0
+                || !destinations.is_empty()
+                || !channel.paths.is_empty()
+                || channel.interface.is_some()
             {
                 return Err(DriverError::UnsupportedChannel);
             }
@@ -472,8 +475,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// each, than `receiver_bindings` (karyos#941 item 2); and
     /// [`DriverError::DynamicPublicationExists`]
     /// for a second dynamic publication of the stream on that control
-    /// endpoint. Guards and timed lanes are not combined with destinations
-    /// ([`DriverError::UnsupportedChannel`]).
+    /// endpoint. `control` with port 0, listed destinations, redundant paths,
+    /// `interface`, guards and timed lanes are refused with
+    /// [`DriverError::UnsupportedChannel`].
     pub fn add_dynamic_network_publication(
         &mut self,
         config: AggregateConfig,
@@ -515,7 +519,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ///
     /// # Errors
     ///
-    /// Those of [`EmbeddedDriver::add_network_publication`], of
+    /// [`DriverError::ManagedRouteUnsupported`] for a managed guard over a
+    /// backend that does not bound its handoffs
+    /// ([`Backend::supports_managed_guards`]), and
+    /// those of [`EmbeddedDriver::add_network_publication`], of
     /// [`EmbeddedDriver::guard_stream`] and of
     /// [`EmbeddedDriver::register_guard_sender`]. Nothing is left
     /// configured on error.
@@ -552,11 +559,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ///
     /// Under cancel-on-deadline (G7, ADR-0109 point 8) a head whose time
     /// plus its tolerance passes before it is exposed, or on the `etf`
-    /// route a datagram the qdisc dropped, aborts the lane's incarnation:
-    /// the sender sends nothing more of it and reports it, and the
-    /// conductor seals it with `SealReason::DeadlineMissed`. A drop whose
-    /// report the kernel lost is not seen, so it is repaired or a gap, not
-    /// an abort.
+    /// route a datagram the qdisc dropped, aborts the lane's incarnation. So
+    /// does a datagram that is due while the backend waits for its link or
+    /// has not resolved the next hop, which can be the first one to a new
+    /// destination; the sockets backend does neither. The sender
+    /// sends nothing more of it and reports it, and the conductor seals it
+    /// with `SealReason::DeadlineMissed`. A drop whose report the kernel lost
+    /// is not seen, so it is repaired or a gap, not an abort.
     ///
     /// # Errors
     ///
@@ -647,6 +656,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let Some(net) = self.net.as_mut() else {
             return Err(DriverError::NetworkUnavailable);
         };
+        // A managed guard needs a backend that bounds its handoffs (design §4,
+        // ADR-0149): refused before a lane exists.
+        if guard.is_some_and(|guard| self.guards.lease(guard.guard).is_some())
+            && !net.carries_managed_guards()
+        {
+            return Err(DriverError::ManagedRouteUnsupported);
+        }
         // An authenticated or encrypted channel serves one unicast
         // receiver with its keys valid now; anything else is refused
         // before anything exists (karyos#648; ADR-0086 open point 6,
@@ -1155,12 +1171,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 .filter(|at| *at != 0)
                 .unwrap_or_else(karyos_sys::host_clock::host_monotonic_ns)
         });
-        // A managed guard selects only a route whose handoff it can bound;
-        // the network publications' senders are sockets (design §4).
         let lease = self.guards.lease(guard.guard);
-        if lease.is_some() {
-            crate::managed::HandoffRoute::Sockets.carries_managed()?;
-        }
         let (id, cell) = self.register_guard_sender(guard.guard)?;
         Ok(Some((
             GuardSpec {
@@ -1663,11 +1674,11 @@ fn etf_queue(channel: &UdpConfig) -> Option<karyos_io::backend::EtfQueue> {
     let delta_ns = u32::try_from(etf.delta.as_nanos())
         .ok()
         .filter(|delta| *delta > 0)?;
-    Some(karyos_io::backend::EtfQueue {
-        interface: karyos_io::sockets::path_interface::interface_index(address)?,
-        priority: etf.priority,
+    Some(karyos_io::backend::EtfQueue::new(
+        karyos_io::sockets::path_interface::interface_index(address)?,
+        etf.priority,
         delta_ns,
-    })
+    ))
 }
 
 #[cfg(test)]

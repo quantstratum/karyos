@@ -42,6 +42,10 @@ use karyos_bench::soak::{
     wait_for_baseline_with, wait_for_positions_flush_with,
 };
 use karyos_driver::counters::{TYPE_EVENTS, TYPE_GAUGE, TYPE_POSITION, TYPE_TIMESTAMP};
+use karyos_sys::counters::{
+    CounterKeys, KIND_CLIENT, KIND_SUBSCRIBER, TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE,
+    TYPE_TRACE_POINT, counters,
+};
 
 #[cfg(feature = "alloc-count")]
 #[global_allocator]
@@ -618,6 +622,73 @@ fn synthetic_res(pid: u32, rss_bytes: u64, fd_count: u64, threads: u64) -> Proce
         fd_count: Some(fd_count),
         threads: Some(threads),
     }
+}
+
+/// A copied trace point has the name that its client gave it, and a network
+/// backend names its counters too. Neither replaces a counter of the driver.
+#[test]
+fn a_snapshot_has_only_the_counters_of_the_driver() {
+    let client = CounterKeys {
+        kind: KIND_CLIENT,
+        participant: 7,
+        ..CounterKeys::DRIVER
+    };
+    let stream = CounterKeys {
+        stream: 3,
+        ..CounterKeys::DRIVER
+    };
+    let subscriber = CounterKeys {
+        kind: KIND_SUBSCRIBER,
+        participant: 5,
+        ..stream
+    };
+    let position = "subscriber position generation 0 cell 0";
+    let own = [
+        (TYPE_GAUGE, "terminal", CounterKeys::DRIVER),
+        (TYPE_EVENTS, "clients faulty", CounterKeys::DRIVER),
+        (TYPE_EVENTS, "commands served", CounterKeys::DRIVER),
+        (TYPE_TIMESTAMP, "conductor duty at", CounterKeys::DRIVER),
+        (TYPE_POSITION, "stream head", stream),
+        (TYPE_POSITION, position, subscriber),
+    ];
+    let foreign = [
+        (TYPE_TRACE_POINT, client),
+        (TYPE_BACKEND_EVENT, CounterKeys::DRIVER),
+        (TYPE_BACKEND_GAUGE, CounterKeys::DRIVER),
+    ];
+    let (mut manager, reader) = counters(own.len() * 4 + 3).unwrap();
+    let mut held = Vec::new();
+    let mut add = |type_id, label: &str, keys, value| {
+        let counter = manager.allocate_keyed(type_id, label, keys).unwrap();
+        counter.set(value);
+        held.push(counter);
+    };
+    // Before the driver's and after them: neither order may decide.
+    for (type_id, keys) in foreign {
+        for (_, label, _) in &own[..3] {
+            add(type_id, label, keys, 99);
+        }
+        add(type_id, "positions epoch", keys, 99);
+    }
+    for (type_id, label, keys) in own {
+        add(type_id, label, keys, 1);
+    }
+    for (type_id, keys) in foreign {
+        for (_, label, _) in &own[3..] {
+            add(type_id, label, keys, 99);
+        }
+    }
+
+    let snapshot = CounterSnapshot::capture(&reader);
+    let found: Vec<_> = snapshot
+        .cells
+        .iter()
+        .map(|(label, cell)| (label.as_str(), cell.type_id, cell.value))
+        .collect();
+    let mut wanted = own.map(|(type_id, label, _)| (label, type_id, 1));
+    wanted.sort_unstable();
+    assert_eq!(found, wanted);
+    assert_eq!(snapshot.value("positions epoch"), None);
 }
 
 #[test]

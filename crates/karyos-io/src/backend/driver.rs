@@ -13,12 +13,41 @@
 //! them. A driver is made over one [`Backend`], and over the sockets one when
 //! it names none.
 //!
-//! R-CORE-26 gives the backend contract a version. Until then a release may
-//! change every item here, so an implementation pins the exact version of
-//! this crate.
+//! **What can grow.** The enums and structs of the contract that are
+//! `#[non_exhaustive]` can get new values and fields that a backend need not
+//! know: what it reports of its capabilities, observations and drops, what the
+//! driver asks of an endpoint or a queue, and the reasons and errors for which
+//! the driver has a common answer. Other ones are closed on purpose, because a
+//! new value changes what the driver or the backend has to do next. So it is with
+//! [`Progress`], [`GateDecision`](super::GateDecision) and
+//! [`TxItemOutcome`](super::TxItemOutcome), and also with
+//! [`FlushStop`](super::FlushStop), [`PendingCause`](super::PendingCause),
+//! [`RxStop`](super::RxStop) and [`Release`](super::Release), although the
+//! driver does not name every value of these.
+//!
+//! [`RxOutcome`](super::RxOutcome), [`FlushOutcome`](super::FlushOutcome),
+//! [`CompletionOutcome`](super::CompletionOutcome), [`CancelOutcome`] and
+//! [`Spent`](super::Spent) are closed too. They are the account of a call, and a
+//! backend has to give each number: with a constructor it could leave a new one
+//! unset without noticing.
+//!
+//! What one side writes and the other has to act on is closed for the same reason:
+//! [`FlushRequest`](super::FlushRequest), [`Commit`](super::Commit),
+//! [`Exposure`](super::Exposure), [`Handoff`](super::Handoff), [`Seats`],
+//! [`TxEntry`](super::TxEntry) and [`TxEvent`](super::TxEvent). A new field or
+//! value there would be one that the other side passes over in silence.
+//!
+//! **The version.** The contract has a version of its own, [`SERVED_CONTRACT`]
+//! ([`ContractVersion`] says what raises it). A backend names the one it is
+//! written for in [`Backend::CONTRACT`], and a driver over a backend that does
+//! not fit does not build. Version 1.0 is not released yet (R-CORE-26), which
+//! [`SERVED_CONTRACT_RELEASED`] says. Until then a release may change every
+//! item here, so an implementation pins the exact version of this crate.
 
 mod boxed;
 mod capabilities;
+mod contract;
+mod counters;
 
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
@@ -27,6 +56,11 @@ use std::time::Duration;
 pub use capabilities::{
     BufferSize, CapabilitySet, CapabilitySnapshot, ClockInfo, CopyMode, InterfaceSel, Membership,
     ObservationPoints, Platform, QueueAssignment,
+};
+pub use contract::{ContractCheck, ContractVersion, SERVED_CONTRACT, SERVED_CONTRACT_RELEASED};
+pub use counters::{
+    BackendCounter, BackendCounterKind, BackendCountersError, MAX_BACKEND_COUNTERS,
+    check_backend_counters,
 };
 
 use super::{
@@ -51,7 +85,7 @@ use crate::sockets::ops::{Errno, SharedRecv};
 /// closed, `join` takes what came back; then either `reset` until
 /// [`Progress::Done`] and `reopen`, which gives new seats, or `retire`
 /// until `Done`. A `reopen` that found its address in use may be tried
-/// again, with the same request or another one.
+/// again, at that address or, since it was in use, at port 0.
 ///
 /// **Failure.** After any other error of `join`, `reset`, `reopen` or
 /// `retire` the driver drops the endpoint. It joins nothing when a half did
@@ -82,6 +116,20 @@ use crate::sockets::ops::{Errno, SharedRecv};
 ///   that frees frames only at a later send leaves it at least one. What the
 ///   backend never gets evidence for stays taken.
 pub trait Backend: 'static {
+    /// The version of the contract that the backend is written for.
+    ///
+    /// Write the numbers, `ContractVersion::new(1, 0)` for example, and never
+    /// [`SERVED_CONTRACT`]: that one moves with the core, and the comparison
+    /// then says nothing. Change them after reading what the changelog says of
+    /// the new version. A backend that wraps another one takes the constant of
+    /// the inner one.
+    ///
+    /// A build that makes a driver, or the conformance suite, over the backend
+    /// fails when the core does not serve this version. `cargo check`, a
+    /// library without a driver and a direct call of the traits compare
+    /// nothing.
+    const CONTRACT: ContractVersion;
+
     /// What the conductor keeps of one endpoint.
     type Endpoint: 'static;
     /// The seat of the TX half.
@@ -151,9 +199,14 @@ pub trait Backend: 'static {
 
     /// Opens an endpoint again after its reset, in the next epoch.
     ///
-    /// A reopen that failed because the address is in use can be called
-    /// again, with the same request or another one. The endpoint stays
-    /// joined and closed meanwhile, and the failed call takes no epoch.
+    /// The request names the address that the endpoint had. A reopen that
+    /// failed because this one is in use can be called again, at the same
+    /// address or at port 0, for which the backend chooses a new one. The
+    /// endpoint stays joined and closed meanwhile, and the failed call takes
+    /// no epoch. The driver asks for no other address, and a backend may
+    /// refuse one as [`OpenError::InvalidConfig`] with the field `local`. One
+    /// whose endpoints never find their own address in use need not take port 0
+    /// either.
     ///
     /// An endpoint keeps its share of the backend, such as its queues, from its
     /// open to its end, also during a reset. So a reopen does not answer
@@ -256,6 +309,103 @@ pub trait Backend: 'static {
     fn isolates_paths(&self) -> bool {
         false
     }
+
+    /// Whether the driver can bound when the halves expose a datagram, which a
+    /// managed guard needs (ADR-0128, ADR-0149). With `false`, the default, the
+    /// driver refuses each network publication that names a managed guard. Local
+    /// guards, and a managed guard over local streams alone, do not need it.
+    ///
+    /// `true` promises, for every route on which a TX half can send, also after
+    /// a reopen:
+    ///
+    /// - The half calls [`SenderGate::handed_over`](super::SenderGate::handed_over)
+    ///   once for each permitted flush that exposes anything, also in part or with
+    ///   an error, before the flush returns.
+    /// - [`Handoff::t0`](super::Handoff::t0) and
+    ///   [`Handoff::t1`](super::Handoff::t1) are times of the clock that
+    ///   [`host_monotonic_ns`](karyos_sys::host_clock::host_monotonic_ns) reads.
+    ///   `t0` lies between the check of the gate and the operation that exposes,
+    ///   and `t1` is read right after that operation returned. The gate measures
+    ///   from its own reading in the check, so an earlier delay is not hidden.
+    /// - At `t1` the kernel or the device has taken every datagram that this flush
+    ///   gives it. A route on which it takes them from a ring at a time that the
+    ///   half does not see gives no such time.
+    /// - What a flush did not expose leaves only after a new check of the gate.
+    ///
+    /// A backend for which one of its routes cannot keep this answers `false`.
+    ///
+    /// The driver asks once, when it starts: the answer does not change during
+    /// the life of the value. A backend that wraps another one passes the call
+    /// on, else managed guards are refused over it.
+    #[must_use]
+    fn supports_managed_guards(&self) -> bool {
+        false
+    }
+
+    /// The names of the backend's own counters, which the tools show beside
+    /// those of the driver. The default names none.
+    ///
+    /// The driver asks once, while it is built: before any endpoint opens and
+    /// before an agent starts. The set and its order stay the same for the life
+    /// of the value. It has at most 128 counters ([`MAX_BACKEND_COUNTERS`]),
+    /// each with a name of its own of 1 to 64 bytes in UTF-8 without a control
+    /// character ([`check_backend_counters`]). A driver over a set that does not
+    /// fit is not built, and drops the backend; it never cuts a set or a name.
+    ///
+    /// The driver allocates a cell for each and alone writes it. A counter for
+    /// which its region has no room is not shown, and the driver counts it in
+    /// `counters unavailable`; the others keep their places. The names belong to
+    /// the backend, and may be the same as names of the driver.
+    ///
+    /// A backend that wraps another one passes this call and
+    /// [`read_backend_counters`](Self::read_backend_counters) on, else the
+    /// counters of the inner one are not shown.
+    #[must_use]
+    fn backend_counters(&self) -> Vec<BackendCounter> {
+        Vec::new()
+    }
+
+    /// Writes the current value of each counter into `values`, in the order of
+    /// [`backend_counters`](Self::backend_counters) and with exactly its length.
+    /// The driver never makes this call when that names none.
+    ///
+    /// **When.** On the conductor's thread, in a duty cycle in which the
+    /// positions of the streams are sampled too, and once more when the network
+    /// closes: after the endpoints were retired, or without that when an agent
+    /// did not stop in time. So the call can come between any two others: with
+    /// halves out, after an agent has failed, and after
+    /// [`poll`](Self::poll) answered `false`. What a half counts after the last
+    /// call is lost. The last call is left out while a panic unwinds.
+    ///
+    /// **What it may do.** Less than [`poll`](Self::poll): it does not wait, asks
+    /// no device and allocates nothing. A value that needs a device is refreshed
+    /// in `poll`. The driver sets no bound for the call and catches no panic of
+    /// it.
+    ///
+    /// **Values.** `values` holds what the last call left there, at first 0. A
+    /// place that is not written keeps its value.
+    ///
+    /// - Each value stands alone: nobody reads several as one state.
+    /// - A total ([`BackendCounter::event`]) begins at 0 with the backend value and
+    ///   never falls during its life. The conformance suite looks at that, the
+    ///   driver does not.
+    /// - Each half counts exactly once in a total, from its opening to the last
+    ///   call: also when its endpoint is reset, retires or fails, when
+    ///   [`join`](Self::join) is refused, and when the half or what
+    ///   [`Seat::close`] gave back is dropped. Its part of a gauge ends with it.
+    /// - A sum that does not fit in 64 bits is not written, and a gauge of the
+    ///   backend's own says so with 1.
+    ///
+    /// The halves count on the threads of their agents, and how the numbers come
+    /// from there is the backend's own matter. One way: each half has a block of
+    /// atomic words that its agent alone writes. When it closes or is dropped it
+    /// first stores its final values, then a flag with `Release`, and never writes
+    /// the block again. This call adds up the blocks and the sums that it kept.
+    /// Between two calls the backend takes each block whose flag it reads with
+    /// `Acquire`, adds its totals to the sums that it keeps, and lets it go.
+    fn read_backend_counters(&mut self, values: &mut [u64]) {
+        let _ = values;
+    }
 }
 
 /// Unstable until R-CORE-26. The place of one half: it travels to the
@@ -300,11 +450,11 @@ pub trait Seat: Send + 'static {
     /// the sockets backend keep the port in use until then: a reopen can
     /// find the address in use, and the driver tries it again.
     ///
-    /// The receiver agent drops the handles later in the duty cycle in which
-    /// it closes the half, and at a stop before the endpoint retires. When
-    /// that agent, or the other one on its thread, ends with an error or a
-    /// panic, they live until the stop, which drops them before it goes on
-    /// with any reset or retirement.
+    /// The driver drops every handle without waiting for the backend, so an
+    /// answer of [`Progress::NotYet`] does not keep one alive. A stop drops those
+    /// that are left before it asks for any reset or retirement, and asks for
+    /// none when an agent does not stop in time. When exactly a handle goes
+    /// before that is not promised.
     fn close(half: Self::Half) -> Self::Back;
 }
 
@@ -335,7 +485,16 @@ pub enum Progress {
     More,
     /// Nothing more to do now, for example while a handle of
     /// [`RxHalf::share_recv`] still lives ([`Seat::close`]): call again in
-    /// the next duty cycle. The backend bounds how long it answers this.
+    /// the next duty cycle. The backend bounds how long it takes from here to
+    /// [`Done`](Self::Done) or an error. [`More`](Self::More) may come in between,
+    /// when what it waited for gives more items than one report holds.
+    ///
+    /// The driver has no bound of its own for it
+    /// ([`Backend::detach_bound`] is about halves that do not come back). Over a
+    /// backend that never ends, the endpoint stays in its reset or retirement
+    /// and keeps its address, and a stop of the driver does not return. Such a
+    /// backend breaks this rule, so what the driver does then is no promise: a
+    /// later one may give the endpoint up.
     ///
     /// When the driver stops there is no next duty cycle. It then asks all its
     /// endpoints again once per millisecond, after a call of

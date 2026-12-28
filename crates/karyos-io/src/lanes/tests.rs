@@ -26,17 +26,24 @@ const BOUND: u16 = 4;
 struct Gate {
     closed: [bool; 4],
     deny_exposure: bool,
-    /// Heads reported gone, by kind (submitted, returned, unknown), without
+    /// Heads reported gone, by kind (submitted, returned, unknown, dropped), without
     /// allocating, and the last one.
-    left: [u32; 3],
+    left: [u32; 4],
     last_left: Option<(usize, TxTicket, Left)>,
     /// Lanes announced as flushed, by lane, without allocating.
     flushing: [u32; 4],
+    /// What the rate says of every head: `Paid` for `None`, and `Held` once
+    /// an exposure was denied.
+    rate: Option<HeadRate>,
+    /// The lanes close as an exposure is denied.
+    closes: bool,
 }
 
 impl SenderGate for Gate {
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
         if self.deny_exposure {
+            self.rate = self.rate.map(|_| HeadRate::Held);
+            self.closed = [self.closes; 4];
             GateDecision::Deny
         } else {
             GateDecision::Permit {
@@ -51,6 +58,10 @@ impl LaneGate for Gate {
         !self.closed[lane]
     }
 
+    fn rate(&mut self, _lane: usize, _head: Staged) -> HeadRate {
+        self.rate.unwrap_or(HeadRate::Paid)
+    }
+
     fn flushing(&mut self, lane: usize) {
         self.flushing[lane] += 1;
     }
@@ -60,6 +71,7 @@ impl LaneGate for Gate {
             Left::Submitted => 0,
             Left::Returned => 1,
             Left::Unknown => 2,
+            Left::Dropped => 3,
         };
         self.left[kind] += 1;
         self.last_left = Some((lane, staged.ticket, how));
@@ -286,7 +298,7 @@ fn an_unproven_exposure_suspends_its_lane_and_spends_budget() {
     f.accept(1);
     let mut gate = Gate::default();
     let report = f.serve(&mut gate, 1000);
-    assert_eq!(gate.left, [1, 0, 1], "lane 1 submitted, lane 0 unknown");
+    assert_eq!(gate.left, [1, 0, 1, 0], "lane 1 submitted, lane 0 unknown");
     assert_eq!(report.drr.lanes[0].uncertain_bytes, 64);
     assert_eq!(served(&report), [0, 64]);
     assert_eq!(f.sender.suspended(0), Some(true));
@@ -397,10 +409,10 @@ fn refill(f: &mut Fixture, lanes: usize, charge: u64) {
     }
 }
 
-/// The lane-sender bound (lane-sender.md): a lane that stays eligible and
-/// is credited `k` times is served at least `k * Q - D_max` charged bytes,
+/// The lane-sender bound (lane-sender.md): a lane that stays eligible is
+/// served at least `k * Q - D_max` charged bytes over `k` completed visits,
 /// `D_max` being the largest datagram charge, with the other lanes
-/// backlogged.
+/// backlogged. A visit that a budget left open is credited and not completed.
 #[test]
 fn a_continuously_eligible_lane_gets_k_quanta_less_d_max() {
     const D_MAX: u64 = 96;
@@ -415,12 +427,15 @@ fn a_continuously_eligible_lane_gets_k_quanta_less_d_max() {
         served_bytes += report.drr.lanes[0].served_bytes;
         credits += report.drr.lanes[0].credits;
         assert_eq!(report.failure, None);
+        let drr = f.sender.drr();
+        let open = drr.cursor() == 0 && drr.in_visit();
+        let completed = credits - u64::from(open);
+        assert!(
+            served_bytes + D_MAX >= completed * quanta[0],
+            "call {call}: {served_bytes} served over {completed} visits"
+        );
     }
     assert!(credits >= 4, "lane 0 was visited");
-    assert!(
-        served_bytes + D_MAX >= credits * quanta[0],
-        "{served_bytes} served over {credits} credits"
-    );
 }
 
 /// The order of the datagrams sent is the DRR's, whatever the split of the
@@ -519,7 +534,7 @@ fn cancel_returns_a_lanes_staged_items_through_the_gate() {
     assert_eq!(f.sender.pending(0), Some(2));
     f.sender.cancel(&mut f.tx, 0, &mut gate).unwrap();
     assert_eq!(f.sender.pending(0), Some(0));
-    assert_eq!(gate.left, [0, 2, 0]);
+    assert_eq!(gate.left, [0, 2, 0, 0]);
     assert_eq!(gate.last_left, Some((0, second, Left::Returned)));
     assert_ne!(first, second);
     assert_eq!(f.sender.pending(1), Some(1), "another lane is untouched");
@@ -748,8 +763,34 @@ fn a_returned_head_is_dropped_and_the_next_one_served() {
     // The gate hears of each flush before it and of each head that left,
     // as it left.
     assert_eq!(gate.flushing, [2, 1, 0, 0]);
-    assert_eq!(gate.left, [1, 1, 0]);
+    assert_eq!(gate.left, [1, 1, 0, 0]);
     assert_eq!(gate.last_left, Some((0, fake::ticket(2), Left::Submitted)));
+}
+
+/// A flush that returns a head because its caller or its endpoint took it back
+/// reports it so to the gate, and not as lost on the way (karyos#1634).
+#[test]
+fn a_head_that_was_taken_back_is_returned_and_not_dropped() {
+    use crate::backend::ReturnReason;
+
+    for reason in [
+        ReturnReason::Cancelled,
+        ReturnReason::QueueClosed,
+        ReturnReason::Reset,
+    ] {
+        let returned = TxItemOutcome::Returned { reason };
+        let submitted = TxItemOutcome::Submitted {
+            release: crate::backend::Release::AtSubmission,
+        };
+        let (mut sender, mut backend) = faked(vec![
+            (Some((returned, fake::ticket(0))), FlushStop::Exposed),
+            (Some((submitted, fake::ticket(2))), FlushStop::Exposed),
+        ]);
+        let mut gate = Gate::default();
+        let report = serve_faked_with(&mut sender, &mut backend, &mut gate);
+        assert_eq!(report.drr.lanes[0].served_bytes, 64, "{reason:?}");
+        assert_eq!(gate.left, [1, 1, 0, 0], "{reason:?}");
+    }
 }
 
 /// R-CORE-44: a backend that resolves neighbours itself returns a frame
@@ -764,6 +805,7 @@ fn a_head_returned_for_its_neighbour_is_dropped_and_the_next_one_served() {
     for reason in [
         crate::backend::ReturnReason::NeighbourUnresolved,
         crate::backend::ReturnReason::NeighbourTableFull,
+        crate::backend::ReturnReason::LinkDown,
     ] {
         let (mut sender, mut backend) = faked(vec![
             (
@@ -777,7 +819,7 @@ fn a_head_returned_for_its_neighbour_is_dropped_and_the_next_one_served() {
         assert_eq!(report.drr.lanes[0].served_bytes, 64, "{reason:?}");
         assert_eq!(report.drr.lanes[0].failed, 1, "{reason:?}");
         assert_eq!(sender.pending(0), Some(0), "{reason:?}");
-        assert_eq!(gate.left, [1, 1, 0], "{reason:?}");
+        assert_eq!(gate.left, [1, 0, 0, 1], "{reason:?}");
     }
     // The report entry a backend writes carries the frame back whole.
     let mut report = TxReport::new();
@@ -854,5 +896,60 @@ fn invariant_and_sender_rows_halt_the_call() {
         assert!(expected(&report.failure), "{reply:?}: {:?}", report.failure);
         assert_eq!(report.drr.stop, Stop::Halted { lane: 0 }, "{reply:?}");
         assert_eq!(backend.flushes, 1, "{reply:?}");
+    }
+}
+
+/// karyos#1644: a denial at the flush for the rate alone holds the lane: it
+/// keeps its deficit and its visit and goes on in the next call. Any other
+/// denial leaves it ineligible for the call, also when the rate holds the head
+/// too.
+#[test]
+fn only_a_denial_for_the_rate_holds_a_lane() {
+    for (rate, closes, held) in [
+        (Some(HeadRate::Payable), false, true),
+        (Some(HeadRate::Payable), true, false),
+        (None, false, false),
+    ] {
+        let mut f = Fixture::new(&[100, 100], 100);
+        f.stage(0, 50, 64);
+        let mut gate = Gate {
+            deny_exposure: true,
+            rate,
+            closes,
+            ..Gate::default()
+        };
+        let report = f.serve(&mut gate, 1000);
+        assert_eq!(report.drr.stop, Stop::Idle);
+        assert_eq!(report.drr.lanes[0].credits, 1);
+        assert_eq!(report.drr.lanes[0].forfeited, if held { 0 } else { 100 });
+        assert_eq!(f.sender.drr().waiting(), held.then_some(0));
+        gate = Gate {
+            rate,
+            ..Gate::default()
+        };
+        f.accept(1);
+        let report = f.serve(&mut gate, 1000);
+        assert_eq!(served(&report), [64, 0]);
+        assert_eq!(report.drr.lanes[0].credits, u64::from(!held));
+    }
+}
+
+/// karyos#1644: a visit whose next head is above its deficit ends with the
+/// datagram before it, though the call has no work left.
+#[test]
+fn a_visit_ends_before_the_next_call() {
+    for (next, cursor) in [(64, 1), (36, 0)] {
+        let mut f = Fixture::new(&[100, 100], 100);
+        f.stage(0, 30, 64);
+        f.stage(0, 30, next);
+        f.accept(1);
+        let budget = Budget {
+            work: 1,
+            bytes: 1000,
+        };
+        let report = f.sender.serve(&mut f.tx, &mut Gate::default(), budget);
+        assert_eq!(served(&report), [64, 0]);
+        assert_eq!(f.sender.drr().cursor(), cursor);
+        assert_eq!(f.sender.drr().deficit(0), Some(36));
     }
 }

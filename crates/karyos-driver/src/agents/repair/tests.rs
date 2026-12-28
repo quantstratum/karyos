@@ -9,6 +9,7 @@
 )]
 
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 
 use karyos_io::backend::{InstanceId, TxReport};
@@ -27,6 +28,8 @@ use super::super::data::testing::{TestLog, outbound};
 use super::{NakOutcome, RepairConfig};
 use crate::repair::admission::Requester;
 use crate::repair::scheduler::RepairBudget;
+
+mod lost_queue;
 
 /// The aligned length of one 1000-byte message's frame.
 const FRAME: u64 = 1056;
@@ -413,6 +416,7 @@ fn an_unsent_repair_is_cancelled_and_retried() {
     // The blocked attempt and the retry offered the same frame.
     assert_eq!(all.last(), first.first());
     assert_eq!(rig.path.repair().unwrap().counts().submitted, 1);
+    assert!(!rig.path.needs_reset(), "the socket was full");
     rig.finish();
 }
 
@@ -655,6 +659,7 @@ fn a_close_at_the_system_call_stops_a_pending_repair_and_a_refused_admission() {
         2 * FRAME,
         "the last position submitted under the old epoch"
     );
+    assert!(!rig.path.needs_reset(), "a closed gate");
     rig.finish();
 }
 
@@ -730,6 +735,7 @@ fn a_close_between_cycles_holds_the_next_repairs() {
     assert_eq!(rig.repair(&mut RepairBudget::default(), 2), 0);
     assert_eq!(rig.datagrams().len(), sent, "no repair after the close");
     assert_eq!(cell.try_read().unwrap().epoch, 3);
+    assert!(!rig.path.needs_reset(), "a closed gate");
     rig.finish();
 }
 
@@ -1031,6 +1037,8 @@ fn a_managed_guards_lease_holds_repairs_at_the_cutoff_and_when_latched() {
     rig.path.guard(spec, 0).unwrap();
     // The first sends' check reads this clock, before the cutoff.
     rig.path.set_guard_lease_clock(early_clock);
+    // The two sends and the repair, handed over at the time of their check.
+    rig.observer.push_monotonic_ns(&[early_clock(); 6]);
     rig.publish(2);
     let sent = rig.datagrams().len();
     assert_eq!(sent, 2, "sent before the cutoff");
@@ -1063,6 +1071,67 @@ fn a_managed_guards_lease_holds_repairs_at_the_cutoff_and_when_latched() {
 /// A managed guard's check clock, well before the tests' cutoffs.
 fn early_clock() -> u64 {
     10
+}
+
+/// A managed guard's check clock at the cutoff of the tests' leases.
+fn cutoff_clock() -> u64 {
+    100
+}
+
+/// karyos#1664, over one path: a repair of what this gate has not sent is
+/// checked when it is exposed, by the lease's own clock. The round of repairs
+/// began before the cutoff, so its first look lets the repair through; if the
+/// lease expires before the exposure, nothing leaves and nothing is paid.
+#[test]
+fn a_repair_is_not_sent_once_the_lease_expired_within_its_round() {
+    use karyos_sys::guard_lease::{LeaseCell, LeaseState};
+    use karyos_sys::rate_limit::{Rate, RatePolicy};
+    for (clock, repairs) in [
+        (early_clock as fn() -> u64, 1),
+        (cutoff_clock as fn() -> u64, 0),
+    ] {
+        let mut rig = Rig::new(&RepairConfig::default());
+        // The guard begins after the first datagram: its gate did not send it.
+        rig.publish(1);
+        let word = open_guard();
+        let lease = Arc::new(LeaseCell::new());
+        lease.write(&word.words()[0], |_, state| {
+            (
+                LeaseState {
+                    cutoff: Some(100),
+                    latched: false,
+                    ..state
+                },
+                (),
+            )
+        });
+        let messages = Rate {
+            per_second: 1,
+            burst: 2,
+        };
+        let rate = RatePolicy {
+            messages,
+            bytes: None,
+        };
+        let (mut spec, _cell) = guard_spec(&word, Some(rate));
+        spec.lease = Some(Arc::clone(&lease));
+        spec.handoff_bound = 1_000;
+        rig.path.guard(spec, 0).unwrap();
+        rig.path.set_guard_lease_clock(clock);
+        rig.observer.push_monotonic_ns(&[clock(), clock() + 10]);
+        assert_eq!(rig.nak(0, 1056, 10), NakOutcome::Queued);
+        let before = rig.datagrams().len();
+        rig.scripted(1);
+        let served = rig.repair(&mut RepairBudget::default(), 50);
+        assert_eq!(served, repairs, "at {}", clock());
+        let sent = u64::try_from(rig.datagrams().len() - before).unwrap();
+        assert_eq!(sent, u64::from(repairs));
+        let gate = rig.path.guard_gate().unwrap();
+        assert!(!gate.lease_holds(0), "the round's look lets it through");
+        assert_eq!(gate.message_tokens(), Some(2 - sent));
+        assert_eq!(gate.unsent(0, 0, FRAME).is_some(), repairs == 0);
+        rig.finish();
+    }
 }
 
 /// #1319 review: a publication's handoff reaches its guard's gate through
@@ -1101,5 +1170,55 @@ fn a_late_handoff_through_a_publications_gates_is_a_breach() {
     // The gate exposes nothing more.
     rig.publish(1);
     assert_eq!(rig.datagrams().len(), 1, "nothing after a late exposure");
+    rig.finish();
+}
+
+/// karyos#1664, over one path: a repair whose result is unknown was paid for
+/// and may not have left, so the gate keeps its range for the check of the
+/// next one. The guard begins after the first datagram, so this gate has not
+/// sent it.
+#[test]
+fn a_repair_of_unknown_exposure_is_paid_for_and_still_checked() {
+    use karyos_sys::rate_limit::{Rate, RatePolicy};
+
+    let mut rig = Rig::new(&RepairConfig::default());
+    rig.publish(1);
+    let messages = Rate {
+        per_second: 1,
+        burst: 2,
+    };
+    let spec = super::super::data::GuardSpec {
+        lease: None,
+        handoff_bound: 0,
+        word: open_guard() as Arc<dyn karyos_client::SharedWords>,
+        cell: Arc::new(karyos_sys::applied_epoch::AppliedEpoch::new()),
+        epoch: 2,
+        empty_since: None,
+        rate: Some(RatePolicy {
+            messages,
+            bytes: None,
+        }),
+        reserve: None,
+        policy: None,
+        frontier: Default::default(),
+    };
+    rig.path.guard(spec, 0).unwrap();
+    let notes = |rig: &Rig| {
+        let gate = rig.path.guard_gate().unwrap();
+        let unsent = gate.unsent(0, 0, FRAME).is_some();
+        (
+            unsent,
+            gate.unpaid(0, 0, FRAME).is_some(),
+            gate.message_tokens(),
+        )
+    };
+    assert_eq!(notes(&rig), (true, true, Some(2)));
+    assert_eq!(rig.nak(0, 1056, 1), NakOutcome::Queued);
+    rig.observer.push_send(SendResult::Sent {
+        sent: 0,
+        error: None,
+    });
+    let _ = rig.repair(&mut RepairBudget::default(), 2);
+    assert_eq!(notes(&rig), (true, false, Some(1)));
     rig.finish();
 }

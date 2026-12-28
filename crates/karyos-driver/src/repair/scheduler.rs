@@ -10,11 +10,12 @@
 //! data DRR or the control budget: the sender agent's cycle runs control,
 //! then repair, then first sends, each to its own budget.
 //!
-//! - **Selection.** Each lane serves its oldest pending job, one job per
-//!   lane at a time, from the job's unsent cursor, one whole frame at a
-//!   time. The head comes from [`RepairRead::head`]: a DATA frame is
-//!   charged its aligned length, PAD and ABORTED their canonical 32
-//!   bytes (SPEC section 7.4). Repair charges debit only this DRR.
+//! - **Selection.** Each lane serves its oldest pending job, one that waits
+//!   for the rate before the others and one that a path refused after them,
+//!   one job per lane at a time, from the job's unsent cursor, one whole
+//!   frame at a time. The head comes from [`RepairRead::head`]: a DATA
+//!   frame is charged its aligned length, PAD and ABORTED their canonical
+//!   32 bytes (SPEC section 7.4). Repair charges debit only this DRR.
 //! - **Budget.** A head that does not fit the remaining bytes suspends the
 //!   call and keeps the lane's deficit (owner decision P3); the protocol
 //!   [`Drr`] carries that rule.
@@ -40,7 +41,10 @@
 //!   ERRs they cause, stay within the loads budget: a refused job makes the
 //!   probe ineligible and the lane's next job waits for its next probe. A
 //!   known failed submission holds its lane for the rest of the call, the
-//!   job kept, so one failing queue cannot spend the call's budget. A head
+//!   job kept, so one failing queue cannot spend the call's budget. One that
+//!   waits for the rate of its guard is passed over instead, with the lane's
+//!   other jobs whose next head lies in the same range, and the rest of the
+//!   lane goes on. A head
 //!   the DRR would refuse (a charge of zero or above the largest, or one
 //!   that does not move forward) is dropped and counted rather than left to
 //!   fail every later call.
@@ -50,6 +54,8 @@
 //! One [`Scheduler`] serves one incarnation; the round robin across
 //! incarnations with a persistent cursor, sharing one repair budget per
 //! cycle, is the sender agent's (the wiring, ACS 15773).
+
+use core::cell::Cell;
 
 use karyos_protocol::lanes::drr::{Budget, Drr, DrrConfig, LaneSource, Probe, Report, Service};
 use karyos_protocol::network::{NakReplyReason, Receiver};
@@ -79,7 +85,7 @@ pub enum Head {
 }
 
 impl Head {
-    const fn next(self) -> u64 {
+    pub(crate) const fn next(self) -> u64 {
         match self {
             Self::Data { next, .. } | Self::Record { next } => next,
         }
@@ -217,6 +223,20 @@ impl Default for RepairBudget {
     }
 }
 
+/// Why a submission answered [`Submit::NotSubmitted`], if not for the moment
+/// alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waiting {
+    /// The guard cannot note it yet: the lane's jobs in this range wait.
+    Gate((u64, u64)),
+    /// The rate cannot pay for it: the lane's jobs in this range wait, and
+    /// so do first sends.
+    Rate((u64, u64)),
+    /// A path refused it as it is, for example as too large: it may never
+    /// leave.
+    Refused,
+}
+
 /// One incarnation's repair scheduler.
 #[derive(Debug)]
 pub struct Scheduler {
@@ -243,6 +263,10 @@ struct Source<'a, R, S> {
     /// Lanes held for the rest of the call after a known failed
     /// submission: the job is kept for the next call.
     held: [bool; karyos_protocol::lanes::drr::MAX_LANES],
+    /// Why the last submission sent nothing.
+    waiting: &'a Cell<Option<Waiting>>,
+    /// A job waited in this call.
+    waited: bool,
     /// The largest valid charge.
     max_charge: u64,
     /// A head read ran out of loads: the next service halts the call,
@@ -291,7 +315,7 @@ impl<R: RepairRead, S: RepairSubmit> LaneSource for Source<'_, R, S> {
         // At most one head is read per probe: a refused or dropped job
         // makes this probe ineligible, and the lane's next job waits for
         // its next probe, so reads and ERRs stay within the loads budget.
-        let Some(pending) = self.jobs.next_for_lane(lane_id) else {
+        let Some(pending) = self.jobs.next_ready(lane_id) else {
             return Probe::Ineligible;
         };
         let key = pending.key;
@@ -380,8 +404,23 @@ impl<R: RepairRead, S: RepairSubmit> LaneSource for Source<'_, R, S> {
                 Service::Served
             }
             Submit::NotSubmitted => {
-                if let Some(held) = self.held.get_mut(lane) {
+                let waiting = self.waiting.take();
+                if let Some(Waiting::Gate(range) | Waiting::Rate(range)) = waiting {
+                    self.jobs.wait(selected.job, range);
+                    self.waited = true;
+                } else if let Some(held) = self.held.get_mut(lane) {
                     *held = true;
+                }
+                match waiting {
+                    Some(Waiting::Rate(_)) => self.jobs.unpaid(selected.job),
+                    Some(Waiting::Gate(_)) => self.jobs.not_unpaid(selected.job),
+                    // It may never leave: the others go before it next time.
+                    // Those that this call did not come to wait no more.
+                    Some(Waiting::Refused) => {
+                        self.jobs.forget_unpaid(Some(lane_id));
+                        self.jobs.refused(selected.job);
+                    }
+                    _ => {}
                 }
                 Service::NotServed
             }
@@ -391,7 +430,10 @@ impl<R: RepairRead, S: RepairSubmit> LaneSource for Source<'_, R, S> {
                 Service::Uncertain
             }
             Submit::NoRoom => Service::Backpressure,
-            Submit::Broken => Service::Halt,
+            Submit::Broken => {
+                self.jobs.forget_unpaid(None);
+                Service::Halt
+            }
         }
     }
 }
@@ -428,6 +470,22 @@ impl Scheduler {
         submit: &mut S,
         now: u64,
     ) -> Report {
+        self.serve_waiting(jobs, budget, (read, submit, &Cell::new(None)), now)
+    }
+
+    /// [`Scheduler::serve`] of a guarded publication: a submission that its
+    /// rate cannot pay for answers [`Submit::NotSubmitted`] and leaves the
+    /// range it touched in `waiting` ([`Waiting`]). The jobs of the lane in that range
+    /// wait for the next call, and the others go on. Whether a job waits for
+    /// the rate outlives the call ([`Jobs::any_unpaid`]): a call may end
+    /// before it comes to that job again.
+    pub(crate) fn serve_waiting<R: RepairRead, S: RepairSubmit>(
+        &mut self,
+        jobs: &mut Jobs,
+        budget: RepairBudget,
+        (read, submit, waiting): (&mut R, &mut S, &Cell<Option<Waiting>>),
+        now: u64,
+    ) -> Report {
         let mut source = Source {
             jobs,
             read,
@@ -435,17 +493,23 @@ impl Scheduler {
             counts: &mut self.counts,
             selected: [None; karyos_protocol::lanes::drr::MAX_LANES],
             held: [false; karyos_protocol::lanes::drr::MAX_LANES],
+            waiting,
+            waited: false,
             max_charge: self.drr.config().max_charge(),
             suspended: false,
             now,
         };
-        self.drr.run(
+        let report = self.drr.run(
             Budget {
                 work: budget.loads,
                 bytes: budget.bytes,
             },
             &mut source,
-        )
+        );
+        if source.waited {
+            source.jobs.end_waits();
+        }
+        report
     }
 }
 

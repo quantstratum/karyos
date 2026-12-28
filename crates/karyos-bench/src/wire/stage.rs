@@ -464,13 +464,12 @@ impl<P: crate::wire::profile::WireOpen> RxHandler for Receiver<'_, P> {
 /// The membership of an F2 endpoint in `group` on the loopback
 /// interface, with its own sends looped back to the host's receivers.
 fn loopback_group(group: Ipv4Addr) -> MulticastConfig {
-    MulticastConfig {
-        loopback: true,
-        ..MulticastConfig::new(
-            IpAddr::V4(group),
-            InterfaceSel::Address(Ipv4Addr::LOCALHOST),
-        )
-    }
+    let mut config = MulticastConfig::new(
+        IpAddr::V4(group),
+        InterfaceSel::Address(Ipv4Addr::LOCALHOST),
+    );
+    config.loopback = true;
+    config
 }
 
 fn endpoint(
@@ -828,12 +827,11 @@ pub fn send_role<P: Protection>(
         .add_route(peer)
         .map_err(|error| BenchError(format!("route: {error:?}")))?;
     let queue = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: NonZeroU16::new(QUEUE_DEPTH).unwrap_or(NonZeroU16::MIN),
-            etf: None,
-        })
+            NonZeroU16::new(QUEUE_DEPTH).unwrap_or(NonZeroU16::MIN),
+        ))
         .map_err(|error| BenchError(format!("queue: {error:?}")))?;
     let mut send = vec![MISSING; prepared.measured];
     let mut message = vec![0_u8; template.len()];

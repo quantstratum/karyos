@@ -41,6 +41,19 @@ pub struct ScriptedXsk {
     kicks: u32,
     kick_errors: VecDeque<i32>,
     need_wakeup: bool,
+    /// Descriptors that a kick takes; `None`: a kick takes none, and the
+    /// test moves them itself.
+    kick_takes: Option<usize>,
+    /// Frames that the send buffer holds; `None`: it has no bound, and a
+    /// frame completes when it is taken.
+    send_buffer: Option<usize>,
+    /// Addresses of the frames in the send buffer.
+    in_buffer: VecDeque<u64>,
+    /// Every frame that a kick takes is dropped, one in each.
+    drops: bool,
+    /// Descriptors taken by kicks that stopped on their budget: the
+    /// consumer does not show them yet.
+    tx_unseen: usize,
     touches_while_owned: u64,
 }
 
@@ -66,6 +79,11 @@ impl ScriptedXsk {
             kicks: 0,
             kick_errors: VecDeque::with_capacity(LOG),
             need_wakeup: true,
+            kick_takes: None,
+            send_buffer: None,
+            in_buffer: VecDeque::with_capacity(LOG),
+            drops: false,
+            tx_unseen: 0,
             touches_while_owned: 0,
         }
     }
@@ -120,6 +138,34 @@ impl ScriptedXsk {
             self.completions
                 .push_back(u64::from(frame).saturating_mul(u64::from(self.frame_len)));
         }
+    }
+
+    /// From now on a kick makes the "kernel" take up to `frames` published
+    /// descriptors, as copy mode does: with more in the ring it answers
+    /// `EAGAIN` and leaves the consumer where it was; at the end of the ring
+    /// it answers `Ok` and stores the consumer. Zero is a kernel whose send
+    /// buffer is full.
+    pub fn take_per_kick(&mut self, frames: usize) {
+        self.kick_takes = Some(frames);
+    }
+
+    /// From now on the send buffer holds `frames`: a kick takes no more than
+    /// fit, and a frame leaves the buffer, and completes, with
+    /// [`ScriptedXsk::complete_sent`].
+    pub fn bound_send_buffer(&mut self, frames: usize) {
+        self.send_buffer = Some(frames);
+    }
+
+    /// The oldest `frames` of the send buffer complete.
+    pub fn complete_sent(&mut self, frames: usize) {
+        let frames = frames.min(self.in_buffer.len());
+        self.completions.extend(self.in_buffer.drain(..frames));
+    }
+
+    /// Whether the device drops every frame from now on: a kick takes one,
+    /// which completes, and answers `EBUSY`.
+    pub fn drop_frames(&mut self, drops: bool) {
+        self.drops = drops;
     }
 
     /// Published TX descriptors the kernel has not consumed.
@@ -241,7 +287,8 @@ impl XskOps for ScriptedXsk {
         let used = self
             .tx_unpublished
             .len()
-            .saturating_add(self.tx_published.len());
+            .saturating_add(self.tx_published.len())
+            .saturating_add(self.tx_unseen);
         u32::try_from(self.tx_ring.saturating_sub(used)).unwrap_or(0)
     }
 
@@ -261,16 +308,44 @@ impl XskOps for ScriptedXsk {
         self.tx_published.extend(self.tx_unpublished.drain(..));
     }
 
+    fn tx_waiting(&mut self) -> u32 {
+        let waiting = self.tx_published.len().saturating_add(self.tx_unseen);
+        u32::try_from(waiting).unwrap_or(u32::MAX)
+    }
+
     fn tx_needs_wakeup(&mut self) -> bool {
         self.need_wakeup
     }
 
     fn kick_tx(&mut self) -> Result<(), Errno> {
         self.kicks = self.kicks.saturating_add(1);
-        match self.kick_errors.pop_front() {
-            Some(errno) => Err(Errno(errno)),
-            None => Ok(()),
+        if let Some(errno) = self.kick_errors.pop_front() {
+            return Err(Errno(errno));
         }
+        let Some(frames) = self.kick_takes else {
+            return Ok(());
+        };
+        let before = self.tx_published.len();
+        if self.drops && before > 0 {
+            self.transmit_some(1);
+            self.tx_unseen = self.tx_unseen.saturating_add(1);
+            return Err(Errno(16));
+        }
+        let room = self.send_buffer.map_or(frames, |held| {
+            frames.min(held.saturating_sub(self.in_buffer.len()))
+        });
+        let completed = self.completions.len();
+        self.transmit_some(room);
+        if self.send_buffer.is_some() {
+            self.in_buffer.extend(self.completions.drain(completed..));
+        }
+        let left = self.tx_published.len();
+        if left == 0 {
+            self.tx_unseen = 0;
+            return Ok(());
+        }
+        self.tx_unseen = self.tx_unseen.saturating_add(before.saturating_sub(left));
+        Err(Errno(11))
     }
 
     fn reap_completions(&mut self, out: &mut [Completion]) -> usize {

@@ -933,7 +933,8 @@ impl<B: Backend> Daemon<B> {
     }
 
     /// Runs duty cycles until `stop` is set, then shuts down as the module
-    /// documentation describes.
+    /// documentation describes. [`stop_flag`](crate::signals::stop_flag) gives
+    /// one that `SIGTERM` and `SIGINT` set.
     pub fn run(self, stop: &AtomicBool) -> Shutdown {
         #[cfg(target_os = "linux")]
         {

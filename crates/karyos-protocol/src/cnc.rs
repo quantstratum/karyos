@@ -1682,9 +1682,8 @@ pub enum ErrorCode {
     ManagedGuard,
     /// A managed command named a guard that is not managed (karyos#683).
     NotManaged,
-    /// A managed guard's publication selected a route whose handoff the
-    /// driver cannot bound (io_uring with SQPOLL, AF_XDP; karyos#683,
-    /// design §4).
+    /// A network publication named a managed guard, and the driver's backend
+    /// does not bound its handoffs (karyos#683, design §4).
     ManagedRouteUnsupported,
     /// The calling process is not authorized for this guard (G1).
     NotAuthorized,

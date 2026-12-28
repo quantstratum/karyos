@@ -12,27 +12,28 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use karyos_driver::agents::AgentKind;
 use karyos_io::backend::driver::{
-    Backend, BufferSize, CapabilitySnapshot, ClockInfo, CopyMode, EndpointRequest,
-    ObservationPoints, Platform, Progress, QueueAssignment, RxBack, RxHalf, Seat, Seats, TxBack,
-    TxHalf,
+    Backend, BackendCounter, CapabilitySnapshot, ClockInfo, ContractVersion, EndpointRequest,
+    Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
     ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler,
-    CompletionOutcome, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, InstanceId,
-    OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason, RouteError,
-    RouteId, RxBackend, RxDatagram, RxHandler, RxOutcome, RxStop, SenderGate, SenderToken, Spent,
-    SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxFrame, TxItemOutcome, TxQueueConfig,
-    TxQueueId, TxReport, TxTicket,
+    CompletionOutcome, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, Handoff,
+    InstanceId, OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason,
+    RouteError, RouteId, RxBackend, RxDatagram, RxHandler, RxOutcome, RxStop, SenderGate,
+    SenderToken, Spent, SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame,
+    TxItemOutcome, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::ops::Errno;
+use karyos_sys::host_clock::host_monotonic_ns;
 
 use crate::harness::Fault;
 
@@ -61,6 +62,8 @@ pub enum Defect {
     LostInReport,
     /// The items of one flush leave in the reverse order.
     LastFirst,
+    /// A reset and a retirement return the items by their slots.
+    BySlot,
     /// A permit above the offer sends all that was offered.
     BrokenGate,
     /// A denied flush sends the items all the same, and reports them as
@@ -138,6 +141,9 @@ pub enum Defect {
     AbandonStops,
     /// A reopen that finds its address in use takes an epoch all the same.
     ReopenTakesEpoch,
+    /// A reopen that finds its address in use says that the endpoint cannot have
+    /// it.
+    HidesInUse,
     /// An endpoint sends nothing after its own reset while another one is open.
     MuteAfterReset,
     /// An open without a free queue gives another error.
@@ -150,6 +156,8 @@ pub enum Defect {
     IgnoresBytes,
     /// A poll says that it spent nothing.
     SpendsNothing,
+    /// A poll of the completions releases again what a flush had released.
+    ReleasesAgain,
     /// A flush counts all that it offered, also what stayed or came back.
     CountsOffered,
     /// A flush counts one datagram more than it submitted.
@@ -170,6 +178,68 @@ pub enum Defect {
     /// a stop, so a bound that counts on it never passes there. After an agent
     /// failed the clock goes on.
     ClockOfTheHalves,
+    /// Two counters have the same name.
+    SameName,
+    /// Two counters change their places once an endpoint was open.
+    OtherOrder,
+    /// A total is one lower after this.
+    TotalFalls(Fall),
+    /// A total is one lower in the second read after this, not in the first.
+    TotalFallsLater(Fall),
+    /// Managed guards are no longer supported once an endpoint was open.
+    TakesPromiseBack,
+    /// The gate learns wrongly of what was handed over.
+    Handoff(Untrue),
+    /// A cancel always says that more follows, also with nothing to return.
+    EndlessCancel,
+    /// A flush that submits all that a queue of one datagram can hold says that it
+    /// found no room.
+    FullAtOnce,
+}
+
+/// What [`Defect::Handoff`] tells the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Untrue {
+    /// Nothing.
+    Unsaid,
+    /// Nothing in every epoch after the first.
+    UnsaidLater,
+    /// Nothing when the gate permits all that it was offered.
+    UnsaidInFull,
+    /// Nothing of every second flush of a queue, which does not ask the gate and
+    /// takes the permit before it for all that it offers.
+    Unasked,
+    /// Each handoff twice.
+    Twice,
+    /// Also one of nothing, when the gate permits nothing.
+    Denied,
+    /// No times.
+    Timeless,
+    /// Times of the device's own clock.
+    OtherClock,
+    /// The end before the start.
+    Backwards,
+    /// All that was offered.
+    Offered,
+    /// A handoff, although the permitted head stays in its queue.
+    Stayed,
+    /// A handoff, although the permitted head is lost.
+    Lost,
+}
+
+/// After what [`Defect::TotalFalls`] and [`Defect::TotalFallsLater`] show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fall {
+    /// Halves join.
+    Join,
+    /// A join is refused.
+    RefusedJoin,
+    /// A reset is done.
+    Reset,
+    /// A retirement is done.
+    Retirement,
+    /// A half is dropped without a close.
+    Drop,
 }
 
 /// Why an end has nothing left to serve.
@@ -196,6 +266,9 @@ pub enum End {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// The datagrams whose memory an end of [`Cable::releasing_rarely`] holds.
+const HELD: usize = 8;
 
 /// What one endpoint received and did not lend yet.
 #[derive(Debug)]
@@ -257,17 +330,70 @@ impl Wire {
     }
 }
 
+/// The most that one poll adds to the clock of a device, in nanoseconds.
+const MAX_STEP: u64 = 10_000_000;
+
 /// What a test runs on the thread of an agent, which it makes fail.
 type Trap = Box<dyn FnOnce() + Send>;
+
+/// What the counters of an end show. The agents write them, and a read takes no
+/// lock that an agent can hold (ADR-0148 rule 6).
+#[derive(Debug, Default)]
+struct Counts {
+    /// Datagrams that the TX halves sent, and that the RX halves handed over.
+    sent: AtomicU64,
+    received: AtomicU64,
+    /// Endpoints that are open.
+    endpoints: AtomicU64,
+    /// 1 once a count was not taken because its value was the highest.
+    overflowed: AtomicU64,
+    /// The next read is the last one before `sent` falls, for a defect.
+    falls_next: AtomicBool,
+}
+
+impl Counts {
+    /// One more in `count`, one of these. At the top it stays there, and
+    /// `overflowed` says so.
+    fn add(&self, count: &AtomicU64) {
+        let more = |now: u64| now.checked_add(1);
+        let added = count.try_update(Ordering::Relaxed, Ordering::Relaxed, more);
+        if added.is_err() {
+            self.overflowed.store(1, Ordering::Relaxed);
+        }
+    }
+
+    /// One less, and never below zero.
+    fn take(count: &AtomicU64) {
+        let less = |now: u64| now.checked_sub(1);
+        let _ = count.try_update(Ordering::Relaxed, Ordering::Relaxed, less);
+    }
+
+    fn endpoints(&self) -> u64 {
+        self.endpoints.load(Ordering::Relaxed)
+    }
+}
 
 #[derive(Default)]
 struct Device {
     defect: Option<Defect>,
-    /// The driver clock of the last [`Backend::poll`].
+    /// The clock of the device: the driver clock from one [`Backend::poll`] to
+    /// the next, of which each one counts for [`MAX_STEP`] at most.
     now: u64,
+    /// The driver clock of the last [`Backend::poll`].
+    polled: u64,
     /// No memory comes back.
     held: bool,
     link_down: bool,
+    /// The local addresses whose link alone is down.
+    cut: Vec<IpAddr>,
+    /// Datagrams that the TX halves commit before the link goes down.
+    commits: Option<u32>,
+    /// Keeps what the TX halves carry, for [`Handle::carried`].
+    records: bool,
+    carried: Vec<Carried>,
+    counts: Arc<Counts>,
+    /// Queues that the TX halves opened.
+    queues: u64,
     /// The next poll of the completions of a TX half has work to do.
     work: bool,
     open_fails: bool,
@@ -277,6 +403,18 @@ struct Device {
     gone: bool,
     /// Behaves as [`Cable::like_a_port`] says.
     port: bool,
+    /// Behaves as [`Cable::releasing_later`] says.
+    later: bool,
+    /// Behaves as [`Cable::releasing_rarely`] says.
+    rarely: bool,
+    /// Behaves as [`Cable::often_full`] says.
+    often_full: bool,
+    /// Behaves as [`Cable::one_by_one`] says.
+    one_by_one: bool,
+    /// Behaves as [`Cable::faltering`] says.
+    faltering: bool,
+    /// Behaves as [`Cable::unsure`] says.
+    unsure: bool,
     /// The endpoints that opened, with their inboxes.
     opened: Vec<(InstanceId, Weak<Inbox>)>,
     /// A port has not seen yet that an endpoint which is gone left it nothing.
@@ -289,12 +427,13 @@ struct Device {
     past: Vec<InstanceId>,
     /// The endpoint of each half that was opened.
     seated: Vec<InstanceId>,
+    /// The calls of [`TxBackend::poll_completions`] of each endpoint.
+    completions: Vec<(InstanceId, u64)>,
     /// The only endpoint that still sends, for [`Defect::StopsOthers`].
     alone: Option<InstanceId>,
     failing: Option<AgentKind>,
     trap: Option<(AgentKind, Trap)>,
     trapped: bool,
-    endpoints: usize,
     /// Halves that were opened and not closed; a dropped one still counts.
     halves: usize,
     /// When the oldest reset or retirement that waits began, and which.
@@ -318,6 +457,24 @@ impl Device {
     fn called(&mut self, instance: InstanceId) {
         self.waiting.retain(|(of, _)| *of == instance);
     }
+
+    /// Forgets a datagram, for a defect.
+    fn falls(&mut self, at: Fall) {
+        if self.defect == Some(Defect::TotalFalls(at)) {
+            Counts::take(&self.counts.sent);
+        }
+        if self.defect == Some(Defect::TotalFallsLater(at)) {
+            self.counts.falls_next.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The TX half of the endpoint `instance` was asked for its completions.
+    fn asked(&mut self, instance: InstanceId) {
+        match self.completions.iter_mut().find(|(of, _)| *of == instance) {
+            Some((_, calls)) => *calls = calls.saturating_add(1),
+            None => self.completions.push((instance, 1)),
+        }
+    }
 }
 
 impl fmt::Debug for Device {
@@ -325,11 +482,22 @@ impl fmt::Debug for Device {
         f.debug_struct("Device")
             .field("now", &self.now)
             .field("held", &self.held)
-            .field("endpoints", &self.endpoints)
+            .field("endpoints", &self.counts.endpoints())
             .field("waits", &self.waits)
             .field("ended", &self.ended)
             .finish_non_exhaustive()
     }
+}
+
+/// A datagram that a TX half sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carried {
+    /// The address it left from.
+    pub from: SocketAddr,
+    /// Where it went.
+    pub to: SocketAddr,
+    /// All of it.
+    pub bytes: Vec<u8>,
 }
 
 /// Causes the faults of one end, from any thread.
@@ -349,7 +517,7 @@ impl Handle {
             Fault::PortEnds => {
                 let end = if device.trapped {
                     End::AfterAgent
-                } else if device.endpoints == 0 {
+                } else if device.counts.endpoints() == 0 {
                     End::Unused
                 } else {
                     End::Used
@@ -377,6 +545,43 @@ impl Handle {
         Ok(())
     }
 
+    /// Takes the link of the endpoints at `address` down, or puts it back. The
+    /// others keep theirs.
+    pub fn cut(&self, address: IpAddr, down: bool) {
+        let mut device = lock(&self.0);
+        device.cut.retain(|cut| *cut != address);
+        if down {
+            device.cut.push(address);
+        }
+    }
+
+    /// Takes the link down once the TX halves have committed `count` more
+    /// datagrams, before they flush the last of them.
+    pub fn down_after(&self, count: u32) {
+        lock(&self.0).commits = Some(count);
+    }
+
+    /// Whether the link is down.
+    #[must_use]
+    pub fn is_down(&self) -> bool {
+        lock(&self.0).link_down
+    }
+
+    /// What the TX halves sent since the last call. The first one begins the
+    /// record.
+    #[must_use]
+    pub fn carried(&self) -> Vec<Carried> {
+        let mut device = lock(&self.0);
+        device.records = true;
+        std::mem::take(&mut device.carried)
+    }
+
+    /// How many queues the TX halves have opened.
+    #[must_use]
+    pub fn queues(&self) -> u64 {
+        lock(&self.0).queues
+    }
+
     /// Runs `trap` once on the thread of `agent`, at the next call of one of
     /// its halves. One that panics makes the agent fail.
     pub fn trap(&self, agent: AgentKind, trap: impl FnOnce() + Send + 'static) {
@@ -389,12 +594,68 @@ impl Handle {
         !lock(&self.0).work
     }
 
+    /// How often each TX half was asked for its completions
+    /// ([`TxBackend::poll_completions`]), in the order of the first call. A half
+    /// that was never asked is not there, and one that is gone keeps its count.
+    /// Unstable until R-CORE-26.
+    #[must_use]
+    pub fn completion_polls(&self) -> Vec<u64> {
+        let device = lock(&self.0);
+        device.completions.iter().map(|(_, calls)| *calls).collect()
+    }
+
     fn has(&self, defect: Defect) -> bool {
         lock(&self.0).defect == Some(defect)
     }
 
-    fn link_down(&self) -> bool {
-        lock(&self.0).link_down
+    /// Tells `gate` of `handoff`, made in `epoch` out of `offered` datagrams,
+    /// unless it is one of nothing.
+    fn tell<G: SenderGate>(
+        &self,
+        gate: &mut G,
+        mut handoff: Handoff,
+        offered: usize,
+        epoch: BackendEpoch,
+    ) {
+        let (untrue, now) = {
+            let device = lock(&self.0);
+            let untrue = match device.defect {
+                Some(Defect::Handoff(untrue)) => Some(untrue),
+                _ => None,
+            };
+            (untrue, device.now)
+        };
+        if handoff.count == 0 && untrue != Some(Untrue::Denied) {
+            return;
+        }
+        match untrue {
+            Some(Untrue::Unsaid) => return,
+            Some(Untrue::UnsaidLater) if epoch != BackendEpoch::FIRST => return,
+            Some(Untrue::UnsaidInFull) if usize::from(handoff.count) == offered => return,
+            Some(Untrue::Twice) => gate.handed_over(handoff),
+            Some(Untrue::Timeless) => (handoff.t0, handoff.t1) = (None, None),
+            Some(Untrue::OtherClock) => (handoff.t0, handoff.t1) = (Some(now), Some(now)),
+            Some(Untrue::Backwards) => {
+                // Readings of one clock can be equal.
+                handoff.t1 = handoff.t0.map(|t0| t0.saturating_sub(1));
+            }
+            Some(Untrue::Offered) => handoff.count = u16::try_from(offered).unwrap_or(u16::MAX),
+            Some(
+                Untrue::UnsaidLater
+                | Untrue::UnsaidInFull
+                | Untrue::Unasked
+                | Untrue::Denied
+                | Untrue::Stayed
+                | Untrue::Lost,
+            )
+            | None => {}
+        }
+        gate.handed_over(handoff);
+    }
+
+    fn link_down(&self, local: SocketAddr) -> bool {
+        let device = lock(&self.0);
+        device.link_down || device.cut.contains(&local.ip())
     }
 
     fn spring(&self, agent: AgentKind) {
@@ -417,22 +678,38 @@ impl Handle {
 pub struct Cable {
     wire: Arc<Wire>,
     device: Handle,
+    /// Those of the device, for a read without its lock.
+    counts: Arc<Counts>,
     /// How long a reset or a retirement may wait, in nanoseconds.
     bound: u64,
 }
 
 impl Cable {
+    fn end(wire: &Arc<Wire>, bound: u64) -> Self {
+        let device = Device::default();
+        Self {
+            wire: Arc::clone(wire),
+            counts: Arc::clone(&device.counts),
+            device: Handle(Arc::new(Mutex::new(device))),
+            bound,
+        }
+    }
+
     /// The two ends of a new cable, whose devices give their memory back
-    /// within `bound` or never.
+    /// within `bound` or never. A driver that is late for its next
+    /// [`Backend::poll`] uses up 10 ms of the bound at most: the device did not
+    /// wait then, its host did.
     #[must_use]
     pub fn pair(bound: Duration) -> (Self, Self) {
         let wire = Arc::new(Wire::default());
-        let end = || Self {
-            wire: Arc::clone(&wire),
-            device: Handle(Arc::default()),
-            bound: u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX),
-        };
-        (end(), end())
+        let bound = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
+        (Self::end(&wire, bound), Self::end(&wire, bound))
+    }
+
+    /// One more end of the same cable, with a device of its own.
+    #[must_use]
+    pub fn another(&self) -> Self {
+        Self::end(&self.wire, self.bound)
     }
 
     /// An end with `defect`.
@@ -449,7 +726,8 @@ impl Cable {
     /// - Each one asks for its peer first, in [`TxBackend::poll_completions`],
     ///   and gets the answer in its next poll for datagrams. What it sends before
     ///   that is lost.
-    /// - Slots come back only in [`TxBackend::poll_completions`].
+    /// - Slots come back only in [`TxBackend::poll_completions`], and a claim takes
+    ///   the lowest free one.
     /// - A reset and a retirement report the last datagrams that were submitted as
     ///   [`TxItemOutcome::Unknown`].
     /// - An endpoint that is gone leaves its address at once. A new one begins
@@ -457,9 +735,65 @@ impl Cable {
     ///   [`TxBackend::poll_completions`], and the others there once some endpoint
     ///   has sent.
     /// - A poll gives each datagram that its budget has room for.
+    /// - A reopen takes the address of the endpoint or port 0. Any other address is
+    ///   refused as [`OpenError::InvalidConfig`], whether it is in use or not.
     #[must_use]
     pub fn like_a_port(self) -> Self {
         lock(&self.device.0).port = true;
+        self
+    }
+
+    /// This end as a device that holds the memory of a datagram after its flush,
+    /// which says [`Release::Deferred`]. A poll of the completions gives the slot
+    /// back and says so with [`TxEvent::Released`].
+    #[must_use]
+    pub fn releasing_later(self) -> Self {
+        lock(&self.device.0).later = true;
+        self
+    }
+
+    /// This end as one that is [`releasing_later`](Self::releasing_later), and
+    /// holds the memory of the last few datagrams until more follow. So a reset and
+    /// a retirement report each of these as [`TxItemOutcome::Unknown`].
+    #[must_use]
+    pub fn releasing_rarely(self) -> Self {
+        lock(&self.device.0).rarely = true;
+        self.releasing_later()
+    }
+
+    /// This end as a device whose ring is often full. Of the flushes that a gate
+    /// permits less than it was offered, the first one of three exposes nothing and
+    /// does not tell the gate, and the others expose the head alone, also when the
+    /// permit is longer. The rest stays in its queue.
+    #[must_use]
+    pub fn often_full(self) -> Self {
+        lock(&self.device.0).often_full = true;
+        self
+    }
+
+    /// This end as a device that offers its gate one datagram for each flush.
+    #[must_use]
+    pub fn one_by_one(self) -> Self {
+        lock(&self.device.0).one_by_one = true;
+        self
+    }
+
+    /// This end as a device whose ring and link fail for a moment. Of every five
+    /// flushes of a queue the first one finds no room, if the gate permits it, and
+    /// does not tell the gate. The second one finds no link and returns what it
+    /// would offer. Every third claim finds no link either.
+    #[must_use]
+    pub fn faltering(self) -> Self {
+        lock(&self.device.0).faltering = true;
+        self
+    }
+
+    /// This end as a device that loses the evidence of a datagram. Of a flush that
+    /// submits more than one it reports the first as [`TxItemOutcome::Unknown`], behind
+    /// all others, although that one leaves too.
+    #[must_use]
+    pub fn unsure(self) -> Self {
+        lock(&self.device.0).unsure = true;
         self
     }
 
@@ -537,6 +871,11 @@ impl Cable {
             device.alone = waits.then_some(endpoint.instance);
         }
         if !waits {
+            device.falls(if why == End::Reset {
+                Fall::Reset
+            } else {
+                Fall::Retirement
+            });
             if device.defect == Some(Defect::StopsOthers(why)) {
                 device.alone = Some(endpoint.instance);
             }
@@ -595,7 +934,7 @@ pub struct Endpoint {
 impl Drop for Endpoint {
     fn drop(&mut self) {
         let mut device = lock(&self.device.0);
-        device.endpoints = device.endpoints.saturating_sub(1);
+        Counts::take(&device.counts.endpoints);
         let later = self.epoch != BackendEpoch::FIRST;
         match device.defect {
             Some(Defect::ForgetsOldHalves) => device.dropped.push(self.inbox.local),
@@ -615,38 +954,15 @@ impl Drop for Endpoint {
 }
 
 fn snapshot(endpoint: &Endpoint) -> CapabilitySnapshot {
-    CapabilitySnapshot {
-        instance: endpoint.instance,
-        epoch: endpoint.epoch,
-        platform: Platform::current(),
-        copy_mode: CopyMode::Staged,
-        local: endpoint.inbox.local,
-        interface: None,
-        queue_assignment: QueueAssignment::KernelSelected,
-        max_datagram: MAX_DATAGRAM,
-        observation_points: ObservationPoints {
-            send_return: false,
-            recv_return: false,
-        },
-        clock: ClockInfo {
-            domain: ClockDomain::HostMonotonic,
-            epoch: ClockEpoch::new(1),
-            granularity_ns: 1,
-        },
-        dont_fragment: CapabilityState::Active,
-        tx_batch: CapabilityState::NotRequested,
-        rx_batch: CapabilityState::NotRequested,
-        gso: CapabilityState::NotRequested,
-        gro: CapabilityState::NotRequested,
-        kernel_stamps: CapabilityState::NotRequested,
-        hardware_stamps: CapabilityState::NotRequested,
-        busy_poll: CapabilityState::NotRequested,
-        user_observations: CapabilityState::NotRequested,
-        send_buffer: BufferSize::NOT_REQUESTED,
-        recv_buffer: BufferSize::NOT_REQUESTED,
-        multicast: None,
-        enobufs_reported: false,
-    }
+    let mut snapshot = CapabilitySnapshot::new(
+        endpoint.instance,
+        endpoint.epoch,
+        endpoint.inbox.local,
+        MAX_DATAGRAM,
+        ClockInfo::new(ClockDomain::HostMonotonic, ClockEpoch::new(1), 1),
+    );
+    snapshot.dont_fragment = CapabilityState::Active;
+    snapshot
 }
 
 impl Drop for Cable {
@@ -656,6 +972,8 @@ impl Drop for Cable {
 }
 
 impl Backend for Cable {
+    const CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+
     type Endpoint = Endpoint;
     type TxSeat = TxSeat;
     type RxSeat = RxSeat;
@@ -700,7 +1018,7 @@ impl Backend for Cable {
         let inbox = self.wire.bind(request.local, shared)?;
         let short = {
             let mut device = lock(&self.device.0);
-            device.endpoints = device.endpoints.saturating_add(1);
+            device.counts.add(&device.counts.endpoints);
             device.opened.push((instance, Arc::downgrade(&inbox)));
             device.unproven
         };
@@ -729,12 +1047,14 @@ impl Backend for Cable {
         let mine = (endpoint.instance, endpoint.epoch);
         let refused = rx != mine || tx.of != mine && !self.has(Defect::JoinsAnyTx);
         if refused && !self.has(Defect::JoinsAny) {
+            lock(&self.device.0).falls(Fall::RefusedJoin);
             if self.has(Defect::RefusedJoinKeeps) {
                 let inbox = Arc::clone(&endpoint.inbox);
                 lock(&self.device.0).kept.push(inbox);
             }
             return Err(OpenError::HalvesNotJoined);
         }
+        lock(&self.device.0).falls(Fall::Join);
         endpoint.unsent = Some(tx.unsent);
         endpoint.leaks = tx.leaks;
         endpoint.stage = Stage::Joined;
@@ -764,7 +1084,19 @@ impl Backend for Cable {
         }
         // The old halves are gone, so only the endpoint uses its address.
         if request.local != endpoint.inbox.local {
+            if lock(&self.device.0).port && request.local.port() != 0 {
+                return Err(OpenError::InvalidConfig {
+                    field: "local",
+                    value: u64::from(request.local.port()),
+                });
+            }
             let bound = self.wire.bind(request.local, false);
+            if bound.is_err() && self.has(Defect::HidesInUse) {
+                return Err(OpenError::InvalidConfig {
+                    field: "local",
+                    value: u64::from(request.local.port()),
+                });
+            }
             if bound.is_err() && self.has(Defect::ReopenTakesEpoch) {
                 endpoint.epoch = endpoint.epoch.next()?;
             }
@@ -803,13 +1135,26 @@ impl Backend for Cable {
         self.give_back(endpoint, report, End::Retirement)
     }
 
+    /// An endpoint gets only what goes to its own address.
+    fn isolates_paths(&self) -> bool {
+        true
+    }
+
+    /// The other end has a datagram when the flush returns.
+    fn supports_managed_guards(&self) -> bool {
+        let device = lock(&self.device.0);
+        device.defect != Some(Defect::TakesPromiseBack) || device.opened.is_empty()
+    }
+
     fn poll(&mut self, now: u64) -> bool {
         let mut device = lock(&self.device.0);
         let stands = device.defect == Some(Defect::ClockOfTheHalves)
             && device.halves == 0
             && !device.trapped;
+        let step = now.saturating_sub(device.polled).min(MAX_STEP);
+        device.polled = now;
         if !stands {
-            device.now = now;
+            device.now = device.now.saturating_add(step);
         }
         let now = device.now;
         if let Some((began, why)) = device.waits
@@ -825,6 +1170,42 @@ impl Backend for Cable {
         device
             .ended
             .is_none_or(|end| device.defect == Some(Defect::SilentEnd(end)))
+    }
+
+    fn backend_counters(&self) -> Vec<BackendCounter> {
+        let device = lock(&self.device.0);
+        let same = device.defect == Some(Defect::SameName);
+        let mut counters = vec![
+            BackendCounter::event("datagrams sent"),
+            BackendCounter::event(if same {
+                "datagrams sent"
+            } else {
+                "datagrams received"
+            }),
+            BackendCounter::gauge("endpoints open"),
+            BackendCounter::gauge("counts overflowed"),
+        ];
+        if device.defect == Some(Defect::OtherOrder) && !device.opened.is_empty() {
+            counters.swap(0, 1);
+        }
+        counters
+    }
+
+    /// The device counts for its halves, so one that is gone leaves its part.
+    fn read_backend_counters(&mut self, values: &mut [u64]) {
+        let counts = &self.counts;
+        let now = [
+            &counts.sent,
+            &counts.received,
+            &counts.endpoints,
+            &counts.overflowed,
+        ];
+        for (value, now) in values.iter_mut().zip(now) {
+            *value = now.load(Ordering::Relaxed);
+        }
+        if counts.falls_next.swap(false, Ordering::Relaxed) {
+            Counts::take(&counts.sent);
+        }
     }
 }
 
@@ -844,6 +1225,15 @@ struct Common {
     /// `Send`, so that a driver which moves one does not compile.
     stays: PhantomData<Rc<()>>,
     failure: Cell<Option<BackendFailure>>,
+    closed: Cell<bool>,
+}
+
+impl Drop for Common {
+    fn drop(&mut self) {
+        if !self.closed.get() {
+            lock(&self.place.device.0).falls(Fall::Drop);
+        }
+    }
 }
 
 impl Common {
@@ -863,6 +1253,7 @@ impl Common {
             place,
             stays: PhantomData,
             failure: Cell::new(None),
+            closed: Cell::new(false),
         }
     }
 
@@ -885,6 +1276,7 @@ impl Common {
 
     /// [`Seat::close`]: the device can count its halves.
     fn close(&self) {
+        self.closed.set(true);
         let mut device = lock(&self.place.device.0);
         device.halves = device.halves.saturating_sub(1);
         let instance = self.place.snapshot.instance;
@@ -958,9 +1350,13 @@ impl Seat for TxSeat {
             free,
             missing,
             claims: 0,
+            asked: 0,
             carried: 0,
             late: Vec::new(),
             used: Vec::new(),
+            released: Vec::new(),
+            held: Vec::new(),
+            partial: 0,
             last: None,
         })
     }
@@ -990,17 +1386,25 @@ impl Seat for TxSeat {
             ..entry
         });
         let told = !half.common.place.device.has(Defect::ForgetsUnsent);
+        let mut unsent: Vec<_> = half
+            .queues
+            .iter()
+            .filter(|_| told)
+            .flat_map(|queue| &queue.pending)
+            .map(|item| item.entry(TxItemOutcome::Returned { reason }))
+            .chain(unproven)
+            .chain(half.held.iter().map(|entry| TxEntry {
+                outcome: TxItemOutcome::Unknown,
+                ..*entry
+            }))
+            .collect();
+        if half.common.place.device.has(Defect::BySlot) {
+            unsent.sort_by_key(|entry| entry.ticket.id().slot());
+        }
         Left {
             of: half.common.of(),
             leaks,
-            unsent: half
-                .queues
-                .iter()
-                .filter(|_| told)
-                .flat_map(|queue| &queue.pending)
-                .map(|item| item.entry(TxItemOutcome::Returned { reason }))
-                .chain(unproven)
-                .collect(),
+            unsent: unsent.into(),
         }
     }
 }
@@ -1050,6 +1454,10 @@ struct Queue {
     config: TxQueueConfig,
     destination: SocketAddr,
     pending: VecDeque<Pending>,
+    /// Its flushes, for an end that falters.
+    flushes: u32,
+    /// The gate permitted its last flush, for [`Untrue::Unasked`].
+    permitted: bool,
 }
 
 /// The TX half.
@@ -1067,12 +1475,20 @@ pub struct Tx {
     missing: Vec<u32>,
     /// Claims made: the generation of every slot.
     claims: u64,
+    /// Claims asked for, for an end that falters.
+    asked: u32,
     /// Datagrams sent.
     carried: u64,
     /// What [`Defect::LeavesLate`] sends with the next flush.
     late: Vec<(SocketAddr, Vec<u8>)>,
-    /// Slots of a port that wait for a poll of the completions.
+    /// Slots that wait for a poll of the completions.
     used: Vec<u32>,
+    /// The items that the next polls of the completions name as released.
+    released: Vec<(SubmissionId, SenderToken)>,
+    /// Datagrams whose memory an end that releases rarely still has.
+    held: Vec<TxEntry>,
+    /// Flushes that a gate permitted less than it was offered.
+    partial: u32,
     /// The last datagram that was submitted.
     last: Option<TxEntry>,
 }
@@ -1191,6 +1607,13 @@ impl TxFrame for Frame<'_> {
             bytes,
         });
         self.committed = true;
+        let mut device = lock(&self.tx.common.place.device.0);
+        if let Some(left) = device.commits {
+            let left = left.saturating_sub(1);
+            device.link_down |= left == 0;
+            device.commits = (left > 0).then_some(left);
+        }
+        drop(device);
         Ok(ticket)
     }
 }
@@ -1199,7 +1622,16 @@ impl TxBackend for Tx {
     type Frame<'a> = Frame<'a>;
 
     fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Frame<'_>, ClaimError> {
-        if self.common.place.device.link_down() {
+        if self
+            .common
+            .place
+            .device
+            .link_down(self.common.place.inbox.local)
+        {
+            return Err(ClaimError::NotActive);
+        }
+        self.asked = self.asked.wrapping_add(1);
+        if lock(&self.common.place.device.0).faltering && self.asked.is_multiple_of(3) {
             return Err(ClaimError::NotActive);
         }
         let open = self.queue(queue).map_err(|_| ClaimError::UnknownQueue)?;
@@ -1218,6 +1650,10 @@ impl TxBackend for Tx {
         }
         let next = self.claims.checked_add(1).and_then(NonZeroU64::new);
         let generation = next.ok_or(ClaimError::IdentityExhausted)?;
+        if lock(&self.common.place.device.0).port {
+            // The lowest one last.
+            self.free.sort_unstable_by(|one, other| other.cmp(one));
+        }
         let slot = self.free.pop().ok_or(ClaimError::PoolExhausted)?;
         self.claims = generation.get();
         Ok(Frame {
@@ -1260,7 +1696,16 @@ impl TxBackend for Tx {
             return outcome;
         }
         let device = &self.common.place.device;
-        let most = if device.has(Defect::IgnoresCount) {
+        let (one_by_one, faltering) = {
+            let device = lock(&device.0);
+            (device.one_by_one, device.faltering)
+        };
+        queue.flushes = queue.flushes.wrapping_add(1);
+        // Which of its five flushes this is.
+        let turn = if faltering { queue.flushes % 5 } else { 0 };
+        let most = if one_by_one {
+            1
+        } else if device.has(Defect::IgnoresCount) {
             TX_REPORT_CAPACITY
         } else {
             TX_REPORT_CAPACITY.min(usize::from(request.max_datagrams.get()))
@@ -1278,7 +1723,7 @@ impl TxBackend for Tx {
         }
         let offered = tokens.len();
         let asks = device.has(Defect::AsksWithoutLink) && offered > 0;
-        if device.link_down() && !asks {
+        if (device.link_down(source) || turn == 2) && !asks {
             let reason = ReturnReason::LinkDown;
             for item in queue.pending.drain(..offered) {
                 let entry = item.entry(TxItemOutcome::Returned { reason });
@@ -1309,17 +1754,23 @@ impl TxBackend for Tx {
             tokens.reverse();
             lengths.reverse();
         }
-        let decision = gate.check(&Exposure {
-            authority: if device.has(Defect::WrongAuthority) {
-                Authority::FIRST
-            } else {
-                queue.config.authority
-            },
-            route: queue.config.route,
-            epoch,
-            tokens: &tokens,
-            lengths: &lengths,
-        });
+        let unasked = device.has(Defect::Handoff(Untrue::Unasked)) && queue.permitted;
+        let all = u16::try_from(offered).ok().and_then(NonZeroU16::new);
+        let decision = match all {
+            Some(count) if unasked => GateDecision::Permit { count },
+            _ => gate.check(&Exposure {
+                authority: if device.has(Defect::WrongAuthority) {
+                    Authority::FIRST
+                } else {
+                    queue.config.authority
+                },
+                route: queue.config.route,
+                epoch,
+                tokens: &tokens,
+                lengths: &lengths,
+            }),
+        };
+        queue.permitted = !unasked && matches!(decision, GateDecision::Permit { .. });
         let permitted = match decision {
             // A broken gate: nothing is exposed, as after a denial.
             GateDecision::Permit { count } if usize::from(count.get()) > offered => {
@@ -1341,16 +1792,61 @@ impl TxBackend for Tx {
         };
         // The report has room for every candidate: at most its capacity.
         let tires = device.has(Defect::Tires);
-        let port = lock(&device.0).port;
-        let mut leaving = Vec::with_capacity(permitted);
-        for item in queue.pending.drain(..permitted) {
-            let entry = item.entry(TxItemOutcome::Submitted {
-                release: Release::AtSubmission,
-            });
+        let (port, later) = {
+            let device = lock(&device.0);
+            (device.port, device.later)
+        };
+        let release = if later {
+            Release::Deferred
+        } else {
+            Release::AtSubmission
+        };
+        let names = later || device.has(Defect::ReleasesAgain);
+        // What the device takes of the permitted head.
+        let mut taken = permitted;
+        let mut tells = !unasked;
+        if permitted > 0 && turn == 1 {
+            (taken, tells) = (0, false);
+        }
+        if permitted > 0 && permitted < offered {
+            let often_full = lock(&device.0).often_full;
+            self.partial = self.partial.wrapping_add(1);
+            if often_full {
+                if self.partial % 3 == 1 {
+                    (taken, tells) = (0, false);
+                } else {
+                    taken = 1;
+                }
+            }
+            if device.has(Defect::Handoff(Untrue::Stayed)) {
+                taken = 0;
+            }
+        }
+        if taken < permitted {
+            outcome.stop = FlushStop::WouldBlock;
+        }
+        let rarely = lock(&device.0).rarely;
+        let mut leaving = Vec::with_capacity(taken);
+        let mut unknown = None;
+        let unsure = taken > 1 && lock(&device.0).unsure;
+        for item in queue.pending.drain(..taken) {
+            if unsure && unknown.is_none() {
+                // Its slot does not come back before a reset.
+                unknown = Some(item.entry(TxItemOutcome::Unknown));
+                leaving.push(item.bytes);
+                continue;
+            }
+            let entry = item.entry(TxItemOutcome::Submitted { release });
             let _ = writer.push(entry);
+            if names {
+                self.released.push((entry.ticket.id(), entry.token));
+            }
+            if rarely {
+                self.held.push(entry);
+            }
             outcome.submitted = outcome.submitted.saturating_add(1);
             outcome.bytes = outcome.bytes.saturating_add(u32::from(entry.len));
-            if port {
+            if port || later {
                 self.used.push(entry.ticket.id().slot());
             } else {
                 self.free.push(entry.ticket.id().slot());
@@ -1376,6 +1872,9 @@ impl TxBackend for Tx {
                     .map(|item| item.bytes.clone()),
             );
         }
+        if permitted < offered && device.has(Defect::Handoff(Untrue::Lost)) {
+            leaving.clear();
+        }
         if device.has(Defect::LastFirst) {
             leaving.reverse();
         }
@@ -1390,7 +1889,7 @@ impl TxBackend for Tx {
         }
         {
             let mut device = lock(&device.0);
-            let others = device.endpoints > 1;
+            let others = device.counts.endpoints() > 1;
             let mute = device.defect == Some(Defect::MuteAfterReset)
                 && epoch != BackendEpoch::FIRST
                 && others;
@@ -1402,12 +1901,44 @@ impl TxBackend for Tx {
                 device.unproven = false;
             }
         }
+        let began = host_monotonic_ns();
         for bytes in leaving {
+            let mut recorder = lock(&device.0);
+            if recorder.records {
+                recorder.carried.push(Carried {
+                    from: source,
+                    to: queue.destination,
+                    bytes: bytes.clone(),
+                });
+            }
+            recorder.counts.add(&recorder.counts.sent);
+            drop(recorder);
             self.wire.carry(source, queue.destination, bytes);
         }
-        let cause = PendingCause::GateDenied;
-        for item in queue.pending.iter().take(offered.saturating_sub(permitted)) {
+        let handoff = Handoff {
+            t0: Some(began),
+            t1: Some(host_monotonic_ns()),
+            count: u16::try_from(permitted).unwrap_or(u16::MAX),
+        };
+        if tells {
+            device.tell(gate, handoff, offered, epoch);
+        }
+        let left = queue.pending.iter().take(offered.saturating_sub(taken));
+        for (at, item) in (taken..).zip(left) {
+            let cause = if at >= permitted {
+                PendingCause::GateDenied
+            } else if at == taken {
+                PendingCause::WouldBlock
+            } else {
+                PendingCause::NotAttempted
+            };
             let _ = writer.push(item.entry(TxItemOutcome::Pending { cause }));
+        }
+        if let Some(entry) = unknown {
+            let _ = writer.push(entry);
+        }
+        if device.has(Defect::FullAtOnce) && taken > 0 && queue.config.max_pending.get() == 1 {
+            outcome.stop = FlushStop::WouldBlock;
         }
         outcome.spent = Spent {
             datagrams: u32::from(outcome.submitted),
@@ -1428,12 +1959,25 @@ impl TxBackend for Tx {
 
     fn poll_completions<H: CompletionHandler>(
         &mut self,
-        _budget: Budget,
-        _handler: &mut H,
+        budget: Budget,
+        handler: &mut H,
     ) -> CompletionOutcome {
-        let mut device = lock(&self.common.place.device.0);
         let mut outcome = CompletionOutcome::default();
-        self.free.append(&mut self.used);
+        let mut most = usize::try_from(budget.datagrams()).unwrap_or(usize::MAX);
+        if lock(&self.common.place.device.0).rarely {
+            most = most.min(self.held.len().saturating_sub(HELD));
+            let _ = self.held.drain(..most);
+        }
+        for (id, token) in self.released.drain(..most.min(self.released.len())) {
+            handler.event(TxEvent::Released { id, token });
+            outcome.events = outcome.events.saturating_add(1);
+        }
+        let mut device = lock(&self.common.place.device.0);
+        device.asked(self.common.place.snapshot.instance);
+        // Each slot that comes back is a datagram of which the driver hears.
+        let back = most.min(self.used.len());
+        outcome.spent.datagrams = u32::try_from(back).unwrap_or(u32::MAX);
+        self.free.extend(self.used.drain(..back));
         if !device.unproven {
             self.free.append(&mut self.missing);
         } else if self.free.is_empty() {
@@ -1462,7 +2006,9 @@ impl TxBackend for Tx {
         {
             self.leak(open);
         }
-        self.give_back(queue, report, ReturnReason::Cancelled)
+        let mut outcome = self.give_back(queue, report, ReturnReason::Cancelled)?;
+        outcome.more |= self.common.place.device.has(Defect::EndlessCancel);
+        Ok(outcome)
     }
 }
 
@@ -1522,12 +2068,18 @@ impl TxHalf for Tx {
             return Err(QueueError::OverCommitted { requested, free });
         }
         let generation = self.generation().ok_or(QueueError::IdentityExhausted)?;
+        {
+            let mut device = lock(&self.common.place.device.0);
+            device.queues = device.queues.saturating_add(1);
+        }
         let id = TxQueueId::new(self.common.place.snapshot.epoch, 0, generation);
         self.queues.push(Queue {
             id,
             config,
             destination,
             pending: VecDeque::new(),
+            flushes: 0,
+            permitted: false,
         });
         Ok(id)
     }
@@ -1603,6 +2155,10 @@ impl RxBackend for Rx {
                 break;
             };
             outcome.delivered = outcome.delivered.saturating_add(1);
+            {
+                let device = lock(&device.0);
+                device.counts.add(&device.counts.received);
+            }
             outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
             let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             outcome.spent.bytes = outcome.spent.bytes.saturating_add(len);
@@ -1642,4 +2198,42 @@ impl RxHalf for Rx {
 
     /// Never called: the half does not share.
     fn shared_recv_failed(&mut self, _errno: Errno) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ADR-0148 rule 6: an agent can hold the lock of the device for as long as it
+    /// likes.
+    #[test]
+    fn a_read_of_the_counters_does_not_wait_for_an_agent() {
+        let (mut end, _other) = Cable::pair(Duration::from_secs(1));
+        let device = end.device.clone();
+        let held = lock(&device.0);
+        held.counts.add(&held.counts.sent);
+        let (done, read) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut values = [9; 4];
+            end.read_backend_counters(&mut values);
+            let _ = done.send(values);
+        });
+        let values = read.recv_timeout(Duration::from_secs(30));
+        drop(held);
+        reader.join().unwrap();
+        assert_eq!(values, Ok([1, 0, 0, 0]));
+    }
+
+    /// A total never falls, so it does not wrap either.
+    #[test]
+    fn a_total_at_the_top_stays_there_and_a_gauge_says_so() {
+        let (mut end, _other) = Cable::pair(Duration::from_secs(1));
+        end.counts.sent.store(u64::MAX - 1, Ordering::Relaxed);
+        for overflowed in [0, 1, 1] {
+            end.counts.add(&end.counts.sent);
+            let mut values = [9; 4];
+            end.read_backend_counters(&mut values);
+            assert_eq!(values, [u64::MAX, 0, 0, overflowed]);
+        }
+    }
 }

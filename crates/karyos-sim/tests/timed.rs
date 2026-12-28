@@ -189,12 +189,11 @@ impl Wire {
             .add_route(SocketAddr::from((Ipv4Addr::LOCALHOST, 7001)))
             .map_err(|error| format!("route: {error:?}"))?;
         let mut open = || {
-            tx.open_queue(TxQueueConfig {
-                authority: Authority::FIRST,
+            tx.open_queue(TxQueueConfig::new(
+                Authority::FIRST,
                 route,
-                max_pending: NonZeroU16::new(BOUND).ok_or("bound")?,
-                etf: None,
-            })
+                NonZeroU16::new(BOUND).ok_or("bound")?,
+            ))
             .map_err(|error| format!("queue: {error:?}"))
         };
         let queues = [open()?, open()?];

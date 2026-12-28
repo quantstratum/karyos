@@ -2064,6 +2064,20 @@ mod tests {
         }
     }
 
+    /// Waits until nobody listens on the socket in `dir`, which stays there as
+    /// a stale one, after this test has closed its listener. A child that
+    /// another test spawns holds a copy of the listener until its exec, and a
+    /// start meanwhile is right to find a live driver. With no listener left
+    /// in this process no later child gets a copy (karyos#1675).
+    fn wait_until_stale(dir: &std::path::Path) {
+        let address = unix_address(&dir.join(SOCKET_NAME)).unwrap();
+        let start = std::time::Instant::now();
+        while has_listener(&address).unwrap() {
+            assert!(start.elapsed().as_secs() < 10, "somebody still listens");
+            std::thread::sleep(core::time::Duration::from_micros(100));
+        }
+    }
+
     /// karyos#1626: the socket has its mode as soon as it is at its path,
     /// without the `chmod` that comes after.
     #[test]
@@ -2165,9 +2179,8 @@ mod tests {
                 let _client = connect(&dir, core::time::Duration::from_secs(1)).unwrap();
                 assert!(accept(drivers[0].as_fd()).unwrap().is_some());
                 drop(drivers);
-                // The next round finds the stale socket, once no child of
-                // another test holds a copy of the listener any more.
-                drop(listen_again(&dir));
+                // The next round finds the stale socket.
+                wait_until_stale(&dir);
             }
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -2185,6 +2198,8 @@ mod tests {
             let listener = listen_again(&dir);
             drop(connect(&dir, core::time::Duration::from_secs(1)).unwrap());
             assert!(accept(listener.as_fd()).unwrap().is_some());
+            drop(listener);
+            wait_until_stale(&dir);
         };
         // With the lock, before and after the stale socket is removed.
         drop(lock_dir(&dir).unwrap());

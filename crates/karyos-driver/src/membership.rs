@@ -660,6 +660,16 @@ impl Membership {
             .copied()
     }
 
+    /// The last accepted consumption of `lane` of the live active member bound
+    /// to `source` at `now`: a destination has everything below it.
+    #[must_use]
+    pub(crate) fn consumed_at(&self, source: SocketAddr, lane: Lane, now: u64) -> Option<u64> {
+        self.member_at(source, now)?
+            .consumption
+            .get(usize::from(lane.get()))
+            .copied()
+    }
+
     /// Whether the live active member bound to `source` at `now` bounds
     /// the strategy edge: every member under `min`, none under `max`, and
     /// the group's under `tagged` (design 4.5: such a destination bounds
@@ -758,7 +768,8 @@ impl Membership {
     }
 
     /// Raises `lane`'s `sent_high`, the highest position ever submitted on
-    /// any path (MC-9). Returns false, and counts, for a lower value or a
+    /// any path (MC-9), or left by its path for a repair to send
+    /// (karyos#1634, karyos#1661). Returns false, and counts, for a lower value or a
     /// lane outside the publication.
     pub fn advance_sent(&mut self, lane: Lane, sent_high: u64) -> bool {
         let at = usize::from(lane.get());

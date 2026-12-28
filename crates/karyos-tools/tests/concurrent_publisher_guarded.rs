@@ -669,6 +669,8 @@ mod linux_ipc {
             operation: u64,
             reply: mpsc::SyncSender<Result<(), DriverError>>,
         },
+        /// Answered between two cycles of the driver.
+        BetweenCycles { reply: mpsc::SyncSender<()> },
     }
 
     /// Panic-safe RAII runner for a Linux IPC `EmbeddedDriver<SharedTerms>`
@@ -746,6 +748,9 @@ mod linux_ipc {
                                 let res = driver.close_guard(guard, operation).map(|_| ());
                                 let _ = reply.send(res);
                             }
+                            DriverAction::BetweenCycles { reply } => {
+                                let _ = reply.send(());
+                            }
                         }
                     }
                     if driver.do_work()? == 0 {
@@ -796,6 +801,16 @@ mod linux_ipc {
                 })
                 .unwrap();
             rx.recv_timeout(TIMEOUT).unwrap().unwrap();
+        }
+
+        /// Waits until the driver has ended the cycle it was in, so that its
+        /// gauges tell all it has seen so far.
+        fn wait_cycle_end(&self) {
+            let (reply, ended) = mpsc::sync_channel(1);
+            self.actions
+                .send(DriverAction::BetweenCycles { reply })
+                .unwrap();
+            ended.recv_timeout(TIMEOUT).unwrap();
         }
 
         fn stop(mut self) {
@@ -1693,8 +1708,11 @@ mod linux_ipc {
             let start = Instant::now();
             with_claim(&mut publisher, length, |claim| claim.abort());
             with_claim(&mut publisher, length, |claim| drop(claim));
-            // Wait for the dropped claim to leave the driver's waiting gauge
-            // before taking the claim whose deadline must expire (#1530).
+            // The gauge must count nothing but the next claim, whose deadline
+            // must expire (#1530). A cycle that saw the dropped claim may not
+            // have written the gauge yet: it ends first, then 0 means that
+            // the driver waits for no claim.
+            fixture.wait_cycle_end();
             let _ = wait_counter(&fixture.counters, "claims waiting", |v| v == 0);
             let aborted = counter(&fixture.counters, "claims aborted at deadline");
             with_claim(&mut publisher, length, |claim| {

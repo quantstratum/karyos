@@ -1734,8 +1734,9 @@ fn an_authenticated_eos_is_the_bare_one_sealed() {
     let _ = path.serve(&mut tx, AUTH_BUDGET, None, 0).unwrap();
     let bare_before = bare_seen.lock().unwrap().len();
     let before = seen.lock().unwrap().len();
-    assert!(bare.write_heartbeat(&mut bare_tx, 0, 4096, true));
-    assert!(path.write_heartbeat(&mut tx, 0, 4096, true));
+    let sent = super::heartbeat::HeaderSent::Submitted;
+    assert_eq!(bare.write_heartbeat(&mut bare_tx, 0, 4096, true), sent);
+    assert_eq!(path.write_heartbeat(&mut tx, 0, 4096, true), sent);
     let bare_eos = bare_seen.lock().unwrap()[bare_before..]
         .last()
         .unwrap()
@@ -1802,15 +1803,7 @@ fn an_etf_head_goes_early_with_its_time_in_tai() {
         ..LatePolicy::default()
     };
     path.set_timed(&[policy], vec![None], 0).unwrap();
-    path.set_etf(
-        EtfQueue {
-            interface: 1,
-            priority: 3,
-            delta_ns: 20,
-        },
-        50,
-        false,
-    );
+    path.set_etf(EtfQueue::new(1, 3, 20), 50, false);
     path.set_monotonic(monotonic);
     assert!(matches!(
         log.publications[0]
@@ -1924,15 +1917,7 @@ impl EtfFixture {
             ..LatePolicy::default()
         };
         path.set_timed(&[policy], vec![None], 0).unwrap();
-        path.set_etf(
-            EtfQueue {
-                interface: 1,
-                priority: 3,
-                delta_ns: 20,
-            },
-            50,
-            cancel_on_deadline,
-        );
+        path.set_etf(EtfQueue::new(1, 3, 20), 50, cancel_on_deadline);
         path.set_monotonic(etf_monotonic);
         if reliable {
             let identity = Identity {
@@ -2470,4 +2455,294 @@ fn retained_encrypted_data_never_leaves_after_a_withdrawal() {
     assert_eq!(path.counters().submitted, 0);
     assert_eq!(path.sender.pending(0), Some(0));
     assert!(path.counters().seal_obsolete > 0);
+}
+
+/// An open guard whose rate is one message per second, `burst` at once.
+pub(super) fn rated_guard(burst: u64) -> super::GuardSpec {
+    use karyos_sys::rate_limit::{Rate, RatePolicy};
+
+    let word = Arc::new(karyos_client::HeapWords::zeroed(1));
+    word.words()[0].store(
+        karyos_sys::guard::created(),
+        karyos_sys::sync::Ordering::Release,
+    );
+    assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
+    super::GuardSpec {
+        lease: None,
+        handoff_bound: 0,
+        word: word as Arc<dyn karyos_client::SharedWords>,
+        cell: Arc::new(karyos_sys::applied_epoch::AppliedEpoch::new()),
+        epoch: 2,
+        empty_since: None,
+        rate: Some(RatePolicy {
+            messages: Rate {
+                per_second: 1,
+                burst,
+            },
+            bytes: None,
+        }),
+        reserve: None,
+        policy: None,
+        frontier: Default::default(),
+    }
+}
+
+/// karyos#1664: a lane that starts above zero did not send what lies below, so
+/// a repair there is checked as a first exposure. What it sent is not named.
+#[test]
+fn what_lies_below_where_the_lane_starts_is_unsent() {
+    let (mut tx, observer, _path, _log) = scripted(4, 1);
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let destination = SocketAddr::from(([127, 0, 0, 1], 41_000));
+    let (mut path, mut log) =
+        outbound_joined(EndpointId(1), AUTH_ALIAS, destination, term, 1, true, 2);
+    let start = path.readers()[0].position();
+    assert!(start > 0);
+    path.guard(rated_guard(2), 0).unwrap();
+    let _ = log.publications[0]
+        .append(&[1; 1000], AppendOptions::default())
+        .unwrap();
+    observer.push_send(SendResult::Sent {
+        sent: 1,
+        error: None,
+    });
+    let _ = path.serve(&mut tx, AUTH_BUDGET, None, 1).unwrap();
+    assert_eq!(observer.datagrams_offered(), 1);
+    let gate = path.guard_gate().unwrap();
+    assert_eq!(gate.unsent(0, 0, u64::MAX), Some((0, start)));
+    assert_eq!(gate.unpaid(0, 0, u64::MAX), Some((0, start)));
+    assert_eq!(gate.unsent(0, start, u64::MAX), None);
+}
+
+/// karyos#1644: a lane that the rate holds is held at the probe, not denied at
+/// a flush, and the first one held waits for the next token.
+#[test]
+fn the_rate_holds_a_lane_at_its_probe() {
+    let (mut tx, observer, _path, _log) = scripted(4, 1);
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let destination = SocketAddr::from(([127, 0, 0, 1], 41_000));
+    let (mut path, mut log) =
+        outbound_joined(EndpointId(1), AUTH_ALIAS, destination, term, 2, true, 0);
+    path.guard(rated_guard(1), 0).unwrap();
+    for publication in &mut log.publications {
+        for _ in 0..2 {
+            let _ = publication
+                .append(&[1; 1000], AppendOptions::default())
+                .unwrap();
+        }
+    }
+    for _ in 0..4 {
+        observer.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+    }
+    let _ = path.serve(&mut tx, AUTH_BUDGET, None, 1).unwrap();
+    assert_eq!(observer.datagrams_offered(), 1);
+    let checks = |path: &super::Outbound| path.guard_gate().unwrap().counts().checks;
+    let before = checks(&path);
+    let _ = path.serve(&mut tx, AUTH_BUDGET, None, 2).unwrap();
+    assert_eq!(checks(&path), before, "no flush without a token");
+    assert!(path.sender.drr().waiting().is_some());
+}
+
+/// karyos#1635, one path: the lane reads past a datagram that cannot be
+/// sealed, so only a repair can carry it. That repair pays the rate, once,
+/// though nothing was staged before it.
+#[test]
+fn a_datagram_that_was_not_sealed_pays_the_rate_as_a_repair() {
+    use crate::repair::scheduler::RepairBudget;
+    use crate::wire_enc::VmGenerationWatch;
+    use crate::wire_enc::vm_generation::{self, InjectedSignal};
+
+    let socket = ScriptedSocket::new();
+    let observer = socket.observer();
+    let local = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let endpoint = SocketsEndpoint::open(&local, InstanceId::FIRST, socket).unwrap();
+    let (mut tx, _rx) = endpoint.split().unwrap();
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1360,
+    };
+    let destination = SocketAddr::from(([127, 0, 0, 1], 41_000));
+    let (mut path, mut log) =
+        super::testing::outbound_wire(EndpointId(1), AUTH_ALIAS, destination, term, 1408, true);
+    let identity = karyos_protocol::network::Identity {
+        driver_id: [1, 2],
+        registration_id: 1,
+        incarnation: 1,
+    };
+    path.enable_repair(
+        &crate::agents::repair::RepairConfig::default(),
+        term.term_length,
+        identity,
+    )
+    .unwrap();
+    let _ = seal_auth(&mut path);
+    path.guard(rated_guard(2), 0).unwrap();
+    for i in 0..3u8 {
+        let _ = log.publications[0]
+            .append(&[i; 1000], AppendOptions::default())
+            .unwrap();
+    }
+    for _ in 0..64 {
+        observer.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+    }
+
+    vm_generation::register();
+    let (signal, injector) = InjectedSignal::new();
+    let mut watch = VmGenerationWatch::new(Box::new(signal));
+    injector.change();
+    let generation = watch.poll(0);
+    let _ = path.serve(&mut tx, AUTH_BUDGET, None, 1).unwrap();
+    assert_eq!(path.counters().seal_failures, 1);
+    vm_generation::redrawn(generation);
+    let _ = path.serve(&mut tx, AUTH_BUDGET, None, 2).unwrap();
+    assert_eq!(observer.datagrams_offered(), 2, "the two after it");
+    let tokens = |path: &super::Outbound| path.guard_gate().unwrap().message_tokens();
+    assert_eq!(tokens(&path), Some(0));
+
+    let nak = karyos_protocol::network::Nak {
+        alias: AUTH_ALIAS,
+        identity,
+        receiver: karyos_protocol::network::Receiver {
+            receiver_boot_id: [7, 8],
+            receiver_id: 1,
+        },
+        range: karyos_protocol::network::NakRange {
+            lane: karyos_protocol::frame::Lane::ZERO,
+            length: u32::try_from(FRAME).unwrap(),
+            start: 0,
+        },
+    };
+    let member = crate::repair::admission::Requester::Member {
+        join: 0,
+        consumption: 0,
+        window: 1 << 20,
+    };
+    let mut repair = |path: &mut super::Outbound, now: u64| {
+        let _ = path.nak_on(&nak, member, (0, true), now);
+        let served = path.serve_repair(&mut tx, &mut RepairBudget::default(), now);
+        (served, tokens(path))
+    };
+    assert_eq!(repair(&mut path, 10_000_000), (0, Some(0)));
+    assert_eq!(repair(&mut path, 1_010_000_000), (1, Some(0)), "one token");
+    assert_eq!(repair(&mut path, 1_020_000_000), (1, Some(0)), "sent once");
+}
+
+/// karyos#1638: one datagram never starts more messages than the burst, or
+/// its lane would stop for good: small messages that wait at once leave at
+/// the rate. So do those that left apart and that a reset has read again.
+#[test]
+fn small_messages_leave_at_a_small_burst_also_after_a_reset() {
+    let socket = ScriptedSocket::new();
+    let observer = socket.observer();
+    let local = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let endpoint = SocketsEndpoint::open(&local, InstanceId::FIRST, socket).unwrap();
+    let (mut tx, rx) = endpoint.split().unwrap();
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let destination = SocketAddr::from(([127, 0, 0, 1], 41_000));
+    let (mut path, mut log) = outbound(EndpointId(1), AUTH_ALIAS, destination, term, 1, true);
+    path.guard(rated_guard(1), 0).unwrap();
+    for length in [32, 32, 1, 1000, 32] {
+        let _ = log.publications[0]
+            .append(&vec![1; length], AppendOptions::default())
+            .unwrap();
+    }
+    for _ in 0..64 {
+        observer.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+    }
+    let half = 500_000_000;
+    let mut sent = Vec::new();
+    for tick in 0..10 {
+        let _ = path.serve(&mut tx, AUTH_BUDGET, None, tick * half).unwrap();
+        sent.push(observer.datagrams_offered());
+    }
+    assert_eq!(sent, [1, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+
+    let mut endpoint = SocketsEndpoint::join(tx, rx).ok().unwrap();
+    let mut report = karyos_io::backend::TxReport::new();
+    while endpoint.reset(&mut report).more {
+        while report.pop_front().is_some() {}
+    }
+    let _ = endpoint.reopen(&local).unwrap();
+    let (mut tx, _rx) = endpoint.split().unwrap();
+    let mut again = Vec::new();
+    for tick in 10..20 {
+        let _ = path.serve(&mut tx, AUTH_BUDGET, None, tick * half).unwrap();
+        again.push(observer.datagrams_offered());
+    }
+    // Read again, they were paid for (karyos#1664).
+    assert_eq!(again, [10; 10]);
+}
+
+/// karyos#1634: a head dropped at its flush moves the lane's frontier, so that
+/// repairs reach it and a removal can drain, and its timed message holds its
+/// entry until it is acknowledged. It is not a datagram sent; one taken back
+/// does none of this.
+#[test]
+fn a_dropped_head_is_lost_on_the_way_and_not_sent() {
+    use karyos_io::backend::{BackendEpoch, SubmissionId, TxTicket};
+    use karyos_io::lanes::{LaneGate, Left, Staged};
+
+    let alias = Alias {
+        session_id: 5,
+        stream_id: 6,
+    };
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let destination = SocketAddr::from(([127, 0, 0, 1], 41_000));
+    let ticket = TxTicket::new(SubmissionId::new(
+        InstanceId::FIRST,
+        BackendEpoch::FIRST,
+        1,
+        std::num::NonZeroU64::MIN,
+    ));
+    let staged = Staged {
+        ticket,
+        charge: 64,
+        len: 64,
+    };
+    for (how, high, ended) in [(Left::Dropped, 64, 1), (Left::Returned, 0, 0)] {
+        let (mut path, _log) = outbound(EndpointId(1), alias, destination, term, 1, false);
+        let track = &mut path.tracks[0];
+        track
+            .staged
+            .push_back((ticket, 64, super::SealStamp::default()));
+        track.ends.push_back(true);
+        let mut gate = super::DataGate {
+            lanes: &mut path.tracks,
+            held: false,
+            guard: None,
+            seal: None,
+            flushing: None,
+        };
+        gate.left(0, staged, how);
+        let track = &path.tracks[0];
+        assert_eq!((track.high, track.submitted), (high, None), "{how:?}");
+        assert!(track.unsent && !track.mismatched);
+        assert_eq!(track.left_ends.len(), ended, "{how:?}");
+    }
 }

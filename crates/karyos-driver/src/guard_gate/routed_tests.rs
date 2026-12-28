@@ -60,12 +60,11 @@ impl Route {
             .add_route(SocketAddr::from((Ipv4Addr::LOCALHOST, port + 1)))
             .unwrap();
         let queue = tx
-            .open_queue(TxQueueConfig {
-                authority: Authority::FIRST,
+            .open_queue(TxQueueConfig::new(
+                Authority::FIRST,
                 route,
-                max_pending: NonZeroU16::new(BOUND).unwrap(),
-                etf: None,
-            })
+                NonZeroU16::new(BOUND).unwrap(),
+            ))
             .unwrap();
         Self {
             tx,
@@ -260,6 +259,18 @@ impl Fixture {
     }
 }
 
+/// What the rate says of the head with `ticket`, whose lane `admits` lets
+/// through.
+fn rate_of(gate: &mut GuardGate, ticket: TxTicket) -> HeadRate {
+    assert!(gate.admits(0));
+    let head = Staged {
+        ticket,
+        charge: u64::from(FRAME),
+        len: FRAME,
+    };
+    gate.rate(0, head)
+}
+
 /// ACS 16510 (1): a close that lands between route 0's exposure and route
 /// 1's denies route 1 and aborts the lane. The position route 0 submitted
 /// before the close is the applied epoch's position; once route 1's copy is
@@ -341,7 +352,12 @@ fn another_routes_copy_of_an_exempt_position_is_not_charged() {
     f.gate.set_now(0);
     assert_eq!(f.gate.message_tokens(), Some(0), "adopted empty");
     assert_eq!(f.sender.pending(0, 1), Some(1), "route 1 holds its copy");
-    assert!(f.gate.admits(0), "exempt, not held for the empty bucket");
+    let copy = f.gate.lanes[0].heads[1].front().unwrap().ticket;
+    assert_eq!(
+        rate_of(&mut f.gate, copy),
+        HeadRate::Paid,
+        "exempt, not held for the empty bucket"
+    );
     assert_eq!(f.gate.counts().rate_held, 0);
     f.routes[1].accept(1);
     assert_eq!(f.catch_up(), 1, "route 1's copy went out");
@@ -583,4 +599,35 @@ fn a_later_routes_submission_above_a_hole_is_covered_by_sent_hi() {
             }
         )
     );
+}
+
+/// karyos#1644: a route behind the others holds a copy of a position that is
+/// paid, the lowest the gate records. The rate is asked about the next
+/// position, which the visit would send: with the bucket empty the lane is held
+/// at the probe and keeps its deficit, and with a token it goes.
+#[test]
+fn the_rate_answers_for_the_head_to_send_not_for_a_lagging_copy() {
+    let mut f = Fixture::new(Some(rate(1)));
+    let _ = f.stage(&[0, 1]);
+    let end = f.stage(&[0, 1]);
+    f.routes[0].accept(2);
+    // Route 1 has no room: it keeps its copy of the first position.
+    let report = f.serve();
+    assert_eq!(report.drr.lanes[0].served_bytes, u64::from(FRAME));
+    assert_eq!(f.sender.pending(0, 1), Some(2));
+    let front = |f: &Fixture, route: usize| f.gate.lanes[0].heads[route].front().unwrap().ticket;
+    let (next, lagging) = (front(&f, 0), front(&f, 1));
+    assert_eq!(rate_of(&mut f.gate, lagging), HeadRate::Paid);
+    assert_eq!(rate_of(&mut f.gate, next), HeadRate::Held);
+    let checks = f.gate.counts().checks;
+    let report = f.serve();
+    assert_eq!(f.gate.counts().checks, checks, "never flushed");
+    assert_eq!(report.drr.lanes[0].forfeited, 0);
+    assert_eq!(f.sender.drr().waiting(), Some(0));
+    f.gate.set_now(1_000_000_000);
+    assert_eq!(rate_of(&mut f.gate, next), HeadRate::Payable);
+    let report = f.serve();
+    assert_eq!(report.drr.lanes[0].served_bytes, u64::from(FRAME));
+    assert_eq!(report.drr.lanes[0].credits, 0, "the same visit");
+    assert_eq!(f.gate.last_submitted(Lane::ZERO), end);
 }

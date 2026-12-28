@@ -75,6 +75,7 @@
 //! | `capability fallback` | event | endpoint capabilities on a fallback, once per endpoint epoch (SPEC §16.8) |
 //! | `capability missing` | event | endpoint opens and reopens refused for a required capability (SPEC §16.8) |
 //! | `endpoint reopens waited` | event | endpoint resets that found their own port in use and waited for it, once per reset, whether the port was free in time or not (karyos#1580) |
+//! | `endpoint ports moved` | event | endpoint resets of a publisher on port 0 that found its port taken and went on at a new one; the error log has both ports (karyos#1636) |
 //! | `guard audit records overwritten` | event | guard audit ring records overwritten by newer ones |
 //! | `guard audit records dropped` | event | guard audit ring records dropped once its sequences were exhausted |
 //!
@@ -95,7 +96,9 @@
 //! `agents::SENDER_CELLS`, then `status messages refused boot changed` (a
 //! required receiver that restarted, karyos#1605) and `network late send
 //! failures` (datagrams, data too, that a device took and then did not send,
-//! karyos#1588; always 0 over sockets), ending with `sender counters
+//! karyos#1588; always 0 over sockets) and `network repair queues lost` (repair
+//! queues that only a reset of their endpoint brings back, which the sender asks
+//! for, karyos#1667), ending with `sender counters
 //! overflowed`, a gauge that is 1 once a sender or registration count saturated
 //! (karyos#977). Receiver: `datagrams received`, `datagrams dropped by backend`,
 //! `invalid frames received`, `status messages sent`, `images retired at
@@ -161,6 +164,18 @@
 //! one is not allocated, `counters unavailable` counts it, and it is not
 //! retried.
 //!
+//! A network backend may name counters of its own, at most 128 (R-CORE-5;
+//! `crate::backend_counters`). Their type ids are
+//! [`TYPE_BACKEND_EVENT`](karyos_sys::counters::TYPE_BACKEND_EVENT) and
+//! [`TYPE_BACKEND_GAUGE`](karyos_sys::counters::TYPE_BACKEND_GAUGE), their
+//! keys those of a driver-wide counter, and their labels the backend's names,
+//! which can be the same as labels above: find a counter of the driver by its
+//! type and keys as well as its label. They are allocated after the agents'
+//! cells, when the driver is created. For one without a free cell `counters
+//! unavailable` counts one, and it is never retried. The conductor stores their
+//! values when it samples the positions, before the pass, and once at the close
+//! of the network, which frees them.
+//!
 //! The cells are allocated once, when the driver is created. A reader
 //! keeps the region alive after the driver is dropped; the driver's
 //! counters then read as pending release with their last values, and
@@ -183,7 +198,7 @@ pub const TYPE_SPIN_TIME: u64 = 3;
 pub const TYPE_TIMESTAMP: u64 = karyos_sys::counters::TYPE_TIMESTAMP;
 
 /// Counters the driver allocates, in cell order.
-const LABELS: [(u64, &str); 82] = [
+const LABELS: [(u64, &str); 83] = [
     (TYPE_EVENTS, "clients admitted"),
     (TYPE_EVENTS, "clients retired"),
     (TYPE_EVENTS, "clients faulty"),
@@ -266,6 +281,7 @@ const LABELS: [(u64, &str); 82] = [
     (TYPE_EVENTS, "image start joins late"),
     (TYPE_EVENTS, "image start joins expired"),
     (TYPE_EVENTS, "endpoint reopens waited"),
+    (TYPE_EVENTS, "endpoint ports moved"),
 ];
 
 /// The fixed counters, which every counters region must hold: the labels,
@@ -527,6 +543,9 @@ pub(crate) enum Event {
     /// for it, each once, however the wait ended (karyos#1580). After the
     /// earlier counters, so none of their ids moves.
     EndpointReopensWaited,
+    /// Endpoint resets of a publisher on port 0 that found its port taken and
+    /// bound a new one (karyos#1636). Last, for the same reason.
+    EndpointPortsMoved,
 }
 
 /// The driver's counters region and its counter capabilities.
@@ -899,6 +918,7 @@ mod tests {
             (Event::ImageStartJoinsLate, "image start joins late"),
             (Event::ImageStartJoinsExpired, "image start joins expired"),
             (Event::EndpointReopensWaited, "endpoint reopens waited"),
+            (Event::EndpointPortsMoved, "endpoint ports moved"),
         ];
         assert_eq!(events.len(), LABELS.len());
         let reader = counters.reader();

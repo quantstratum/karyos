@@ -26,8 +26,8 @@ use karyos_protocol::lanes::drr::{
 };
 
 use crate::backend::{
-    BackendFailure, FlushRequest, FlushStop, PendingCause, QueueError, SenderGate, TxBackend,
-    TxItemOutcome, TxQueueId, TxReport, TxTicket,
+    BackendFailure, FlushRequest, FlushStop, PendingCause, QueueError, ReturnReason, SenderGate,
+    TxBackend, TxItemOutcome, TxQueueId, TxReport, TxTicket,
 };
 
 /// The driver's gate for a lane sender: the exposure-time
@@ -35,8 +35,21 @@ use crate::backend::{
 /// guard, lifecycle or flow window is closed is ineligible before any
 /// flush (lane-sender.md, "Probe").
 pub trait LaneGate: SenderGate {
-    /// Whether `lane` may send its head now.
+    /// Whether `lane` may send its head now, under every predicate but the
+    /// rate that its lanes share, which [`LaneGate::rate`] answers for.
     fn admits(&mut self, lane: usize) -> bool;
+
+    /// What the rate that the gate's lanes share says of `head`, the datagram
+    /// `lane` would send next, once [`LaneGate::admits`] let the lane through.
+    /// A lane that only the rate keeps back is held: it keeps its deficit and
+    /// its visit, and the sender keeps the turn of the lane that waits
+    /// (`karyos_protocol::lanes::drr`, "Held lanes"). The default is for a
+    /// gate with no rate; one that wraps another must pass its answer on, or
+    /// a lane the rate denies only at its flush forfeits its deficit.
+    fn rate(&mut self, lane: usize, head: Staged) -> HeadRate {
+        let _ = (lane, head);
+        HeadRate::Paid
+    }
 
     /// The sender is about to flush `lane`'s head: the next
     /// [`SenderGate::check`] is that lane's exposure, so a gate need not
@@ -63,15 +76,63 @@ pub trait LaneGate: SenderGate {
     }
 }
 
+/// What a rate says of a head ([`LaneGate::rate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadRate {
+    /// It takes no tokens: it is paid already or exempt, or there is no rate.
+    Paid,
+    /// It takes tokens, and the rate can pay them now, or the next part of
+    /// them.
+    Payable,
+    /// It takes tokens that cannot be paid now.
+    Held,
+}
+
+impl HeadRate {
+    /// The probe's answer for an eligible head of `charge` bytes.
+    fn probe(self, charge: u64) -> Probe {
+        match self {
+            Self::Paid => Probe::Eligible { charge },
+            Self::Payable => Probe::Payable { charge },
+            Self::Held => Probe::Held { charge },
+        }
+    }
+}
+
+/// Whether `gate`, which denied `head` at its exposure, has only the rate
+/// against it: every other predicate is asked again.
+fn held_at_flush<G: LaneGate>(gate: &mut G, lane: usize, head: Staged) -> bool {
+    gate.admits(lane) && gate.rate(lane, head) == HeadRate::Held
+}
+
 /// How a staged head left its queue ([`LaneGate::left`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Left {
     /// The backend submitted it.
     Submitted,
-    /// It left without exposure.
+    /// It left without exposure, taken back by its caller or its endpoint: a
+    /// cancel, a close or a reset.
     Returned,
     /// Its exposure is unproven: it may have been sent.
     Unknown,
+    /// A flush returned it without exposure, and its queue stays open: the
+    /// link was down, or the next hop was not resolved. For the stream it is
+    /// a datagram lost on the way.
+    Dropped,
+}
+
+impl Left {
+    /// How a head left that a flush returned for `reason`.
+    const fn returned(reason: ReturnReason) -> Self {
+        match reason {
+            ReturnReason::LinkDown
+            | ReturnReason::NeighbourUnresolved
+            | ReturnReason::NeighbourTableFull => Self::Dropped,
+            ReturnReason::Cancelled | ReturnReason::QueueClosed | ReturnReason::Reset => {
+                Self::Returned
+            }
+        }
+    }
 }
 
 /// One datagram committed to a lane's queue and not yet reported.
@@ -457,12 +518,11 @@ impl<B: TxBackend, G: LaneGate> LaneSource for Source<'_, B, G> {
         if entry.suspended || entry.control || entry.paused {
             return Probe::Ineligible;
         }
-        let Some(head) = entry.staged.front() else {
+        let Some(head) = entry.staged.front().copied() else {
             return Probe::Ineligible;
         };
-        let charge = head.charge;
         if self.gate.admits(lane) {
-            Probe::Eligible { charge }
+            self.gate.rate(lane, head).probe(head.charge)
         } else {
             Probe::Ineligible
         }
@@ -503,10 +563,10 @@ impl<B: TxBackend, G: LaneGate> LaneSource for Source<'_, B, G> {
                 self.gate.left(lane, head, Left::Submitted);
                 Service::Served
             }
-            TxItemOutcome::Returned { .. } => {
+            TxItemOutcome::Returned { reason } => {
                 // The item left its queue without exposure: not service.
                 entry.staged.pop_front();
-                self.gate.left(lane, head, Left::Returned);
+                self.gate.left(lane, head, Left::returned(reason));
                 Service::NotServed
             }
             TxItemOutcome::Unknown => {
@@ -520,6 +580,10 @@ impl<B: TxBackend, G: LaneGate> LaneSource for Source<'_, B, G> {
             }
             TxItemOutcome::Pending { cause } => match cause {
                 PendingCause::GateDenied => {
+                    // The rate alone: a head paid in parts, or a race.
+                    if held_at_flush(self.gate, lane, head) {
+                        return Service::Held;
+                    }
                     // The probe raced the exposure-time gate: the ordinary
                     // ineligibility, not a penalty.
                     entry.paused = true;
@@ -540,6 +604,11 @@ impl<B: TxBackend, G: LaneGate> LaneSource for Source<'_, B, G> {
                 PendingCause::Failed(_) => self.fail(SenderFailure::Backend { lane, stop }),
             },
         }
+    }
+
+    fn next_charge(&self, lane: usize) -> Option<u64> {
+        let head = self.lanes.get(lane)?.staged.front()?;
+        Some(head.charge)
     }
 }
 

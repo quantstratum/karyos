@@ -236,9 +236,11 @@ pub struct DriverConfig {
     /// Key reads and retries per [`ConflatedSubscription`] poll.
     pub conflated_subscription_budget: ConflationBudget,
     /// Cells of the counters region: the fixed driver counters plus the
-    /// per-stream and per-subscriber position cells. At least the number of
+    /// per-stream and per-subscriber position cells, those of the network and
+    /// at most 128 that its backend names. At least the number of
     /// fixed counters; positions that find no free cell are shown as
-    /// unavailable and counted in `counters unavailable`.
+    /// unavailable and counted in `counters unavailable`, and a counter of the
+    /// backend is left out and counted there.
     pub counters_capacity: usize,
     /// How often the driver samples stream positions into the counters
     /// region, in host `CLOCK_MONOTONIC` nanoseconds, the clock of
@@ -327,9 +329,11 @@ pub struct DriverConfig {
     /// it is still pending, never closed (guards-and-abort.md). Nonzero.
     pub guard_ack_timeout: u64,
     /// The declared bound `σ` on a managed guard's handoff to the kernel,
-    /// host nanoseconds (karyos#683; replicated-guards-delivery.md §4): a
-    /// handoff that takes longer, or returns at or past its batch's
-    /// cutoff, is a late exposure, and the driver latches. Nonzero.
+    /// host nanoseconds (karyos#683; replicated-guards-delivery.md §4), from
+    /// the clock reading of the guard's last check to the return of the send:
+    /// a handoff that takes longer, or returns at or past its batch's
+    /// cutoff, is a late exposure, and the driver latches. The time for which
+    /// the host stops the sender in between counts. Nonzero.
     pub managed_handoff_bound: u64,
     /// Late exposures within [`DriverConfig::managed_breach_window`] at
     /// which a managed guard is disabled: its reopens are refused until the
@@ -1418,6 +1422,26 @@ impl std::fmt::Debug for RetireAnnounceProbe {
     }
 }
 
+/// A close of the network whose agents were told to stop. Dropped with the
+/// `shutdown` still in it, by a panic of the backend that unwinds, it finishes the
+/// close and joins the late agents, so that none is detached (wiring note W-g).
+struct Closing<'a, T: StreamTerms, B: Backend> {
+    driver: &'a mut EmbeddedDriver<T, B>,
+    shutdown: Option<crate::net::NetworkShutdown<T, B>>,
+}
+
+impl<T: StreamTerms, B: Backend> Drop for Closing<'_, T, B> {
+    fn drop(&mut self) {
+        if let Some(mut shutdown) = self.shutdown.take() {
+            // The network goes first: a late agent exits once its rings are gone.
+            self.driver.finish_close(&mut shutdown);
+            for late in shutdown.late {
+                let _ = late.join();
+            }
+        }
+    }
+}
+
 /// Owns streams and clients and runs conductor duty on demand.
 ///
 /// `B`, the backend of its network, is unstable until R-CORE-26. A driver that
@@ -1787,8 +1811,10 @@ impl<B: Backend> EmbeddedDriver<HeapTerms, B> {
     ///
     /// # Errors
     ///
-    /// As [`EmbeddedDriver::with_config`], and
-    /// [`DriverError::BackendWithoutNetwork`] when `config` has no network.
+    /// As [`EmbeddedDriver::with_config`],
+    /// [`DriverError::BackendWithoutNetwork`] when `config` has no network, and
+    /// [`DriverError::BackendCounters`] when a driver does not take the counters
+    /// that the backend names.
     pub fn with_backend(
         config: DriverConfig,
         clock: Box<dyn MonotonicClock>,
@@ -1830,8 +1856,8 @@ impl<B: Backend> EmbeddedDriver<SharedTerms, B> {
     ///
     /// # Errors
     ///
-    /// As [`EmbeddedDriver::with_ipc`], and
-    /// [`DriverError::BackendWithoutNetwork`] when `config` has no network.
+    /// As [`EmbeddedDriver::with_ipc`], and the refusals of a backend as
+    /// [`EmbeddedDriver::with_backend`].
     pub fn with_ipc_backend(
         config: DriverConfig,
         ipc: crate::admission::IpcConfig,
@@ -2007,6 +2033,18 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .network
             .as_ref()
             .map(|network| network_cells(&mut counters, network.threading));
+        // The backend, with the cells of its own counters after all others. A
+        // set that it may not have is refused here, before any agent starts.
+        let network = config
+            .network
+            .as_ref()
+            .zip(network_cells)
+            .map(|(network, cells)| {
+                let backend = backend();
+                let own = crate::backend_counters::BackendCells::allocate(&backend, &mut counters)?;
+                Ok::<_, DriverError>((network, cells, backend, own))
+            })
+            .transpose()?;
         // The conductor loop's spin meter (M5), for whoever drives
         // `do_work`.
         let spin_word = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -2113,11 +2151,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             owned_refusals_overflowed: false,
             capabilities: crate::capabilities::CapabilityCells::default(),
             // Last: a driver that fails to build starts no agent.
-            net: config
-                .network
-                .as_ref()
-                .zip(network_cells)
-                .map(|(network, cells)| crate::net::Network::start(network, cells, backend()))
+            net: network
+                .map(|(network, cells, backend, own)| {
+                    crate::net::Network::start(network, cells, backend, own)
+                })
                 .transpose()?,
         })
     }
@@ -2295,7 +2332,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// Runs a positions sampling pass when `position_sample_interval` has
     /// elapsed (`quantstratum-docs: karyos/design/observability-and-tools.md`),
-    /// then records `now` as the end of this duty cycle.
+    /// with a read of the network backend's own counters before it, outside
+    /// the pass (ADR-0148), and records `now` as the end of this duty cycle.
     fn sample_positions(&mut self) {
         let now = karyos_sys::host_clock::host_monotonic_ns();
         self.counters.set(Event::ConductorDutyAt, now);
@@ -2303,6 +2341,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .positions
             .due(now, self.config.position_sample_interval)
         {
+            if let Some(net) = &mut self.net {
+                net.read_backend_counters();
+            }
             self.positions
                 .sample(now, &mut self.counters, &self.streams, &self.registrations);
         }
@@ -2725,7 +2766,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`EmbeddedDriver::managed_guard`]) and the driver's own latch. It
     /// starts closed and latched, with no cutoff; a local `close_guard`,
     /// `reopen_guard`, `GuardClose`, `GuardCloseAt` or `GuardReopen` on
-    /// it is refused [`DriverError::ManagedGuard`].
+    /// it is refused [`DriverError::ManagedGuard`]. It is added over every
+    /// backend; a network publication that names it needs one that bounds its
+    /// handoffs ([`Backend::supports_managed_guards`]).
     ///
     /// # Errors
     ///
@@ -3149,7 +3192,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         }
     }
 
-    /// Guards a stream with `guard` on the control path, before any
+    /// Guards a local stream with `guard` on the control path, before any
     /// publication handle is issued (`quantstratum-docs:
     /// karyos/design/guards-and-abort.md`, Admission, Local streams and
     /// Rate limits). Each handle issued later is bound to the guard's open
@@ -3162,8 +3205,19 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// slot count: its guarded handles share one outcome ring, each with
     /// its own quota of `messages` (ADR-0092).
     ///
+    /// It takes the lanes of [`EmbeddedDriver::add_stream`] and
+    /// [`EmbeddedDriver::add_aggregate`], and none of a network publication:
+    /// one takes its guard only at creation, when its sender gate is
+    /// configured, with
+    /// [`EmbeddedDriver::add_guarded_network_publication`] or
+    /// [`EmbeddedDriver::add_timed_network_publication`] (karyos#1701). One
+    /// with roles, a manual destination list or an allowlist cannot be added
+    /// with a guard.
+    ///
     /// # Errors
     ///
+    /// [`DriverError::GuardOnNetworkLane`] for a lane of a network
+    /// publication, guarded or not;
     /// [`DriverError::InvalidPublicationMode`] for an image;
     /// [`DriverError::InvalidConfig`] for a stream already guarded,
     /// one with an issued handle, a concurrent stream of more than 64
@@ -3196,6 +3250,12 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let registration = self.stream_ref(stream)?.aggregate.registration;
         let held = self.rate_policies.get(&registration).copied();
         let found = self.active_stream(stream)?;
+        // A network publication takes its guard only at creation, when its
+        // sender gate is configured. A lane that an add guards is not marked
+        // yet.
+        if found.network != NetworkLane::Local {
+            return Err(DriverError::GuardOnNetworkLane { stream: found.id });
+        }
         // A concurrent stream's handles share one ring of `H` slots, its
         // publisher slot count (ADR-0092 decision 3).
         let handles = match found.config.publication {
@@ -6121,11 +6181,16 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             Err(error) => (0, Some(error)),
         };
         // The endpoints' capabilities after their opens and resets (M3), and
-        // the resets that waited for their port.
-        let reopens_waited = net.reopens_waited();
+        // the resets that waited for their port or took a new one.
+        let (reopens_waited, ports_moved) = (net.reopens_waited(), net.ports_moved());
         let (snapshots, missing) = net.endpoint_capabilities();
-        self.capabilities
-            .sync(&mut self.counters, snapshots, missing, reopens_waited);
+        self.capabilities.sync(
+            &mut self.counters,
+            snapshots,
+            missing,
+            reopens_waited,
+            ports_moved,
+        );
         // Subscriptions created since the last cycle learn of the images
         // already there first; the cycle's image events then go to every
         // announced subscription, so none is told twice.
@@ -6141,6 +6206,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.record_etf_late_reports();
         self.record_failed_halves();
         self.record_overdue_halves();
+        self.record_moved_endpoints();
         self.record_failed_endpoints();
         self.record_network_end(served.1);
         served
@@ -6793,7 +6859,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// before any lane is built (no region, memfd or heap). Dropping
     /// the driver does the same, then joins any agent thread that did not
     /// stop in time (blocking: such a thread exits once its rings are
-    /// gone), so none is ever detached.
+    /// gone), so none is ever detached. When the backend panics in the last read
+    /// of its counters, the panic goes on to the caller, after the close was
+    /// finished and any late thread joined.
     ///
     /// It waits until the backend has finished every endpoint, or given up on
     /// it at its own bound (ADR-0145 rule 10): sockets are done at once. The
@@ -6805,10 +6873,38 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // An image still asked for at the close is refused: no region or
         // memory is spent on a network that stops.
         let mut lanes = crate::agents::images::LaneSource::closing();
-        let mut shutdown = net.close(&mut lanes);
-        for cell in net.take_cells() {
-            self.counters.free(cell);
+        let shutdown = net.close(&mut lanes);
+        // From here on a panic of the backend finishes the close as well.
+        let mut closing = Closing {
+            driver: self,
+            shutdown: Some(shutdown),
+        };
+        // The last values of the backend's own counters, after the endpoints
+        // were reclaimed as far as a late agent let them. Not while a panic
+        // unwinds through the owner of the driver: it may have come from this
+        // very call, and a second one would abort the process.
+        if !std::thread::panicking()
+            && let Some(net) = &mut closing.driver.net
+        {
+            net.read_backend_counters();
         }
+        let mut shutdown = closing.shutdown.take()?;
+        drop(closing);
+        self.finish_close(&mut shutdown);
+        Some(shutdown)
+    }
+
+    /// What a close still does once the agents have stopped, or are late.
+    fn finish_close(&mut self, shutdown: &mut crate::net::NetworkShutdown<T, B>) {
+        if let Some(net) = &mut self.net {
+            for cell in net.take_cells() {
+                self.counters.free(cell);
+            }
+            for cell in net.take_backend_cells() {
+                self.counters.free(cell);
+            }
+        }
+        self.record_failed_halves();
         self.record_failed_endpoints();
         self.capabilities.close(&mut self.counters);
         // The closed network released every tracked guard sender: none of
@@ -6817,7 +6913,6 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.net = None;
         // The agents stopped with their hooks: no network journal stays open.
         self.close_network_tracing();
-        Some(shutdown)
     }
 
     /// Records each late etf drop report the senders posted (ADR-0109
@@ -6857,9 +6952,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 crate::agents::AgentKind::Sender => ("sending", 1),
                 crate::agents::AgentKind::Receiver => ("receiving", 2),
             };
+            let then = if failed.resets {
+                "resets the endpoint"
+            } else {
+                "no longer resets the endpoint"
+            };
             let message = format!(
-                "the {half} half of network endpoint {endpoint} at {} stopped: {}; the driver \
-                 resets the endpoint",
+                "the {half} half of network endpoint {endpoint} at {} stopped: {}; the driver {then}",
                 failed.local, failed.failure
             );
             self.diagnostics.error(
@@ -6894,6 +6993,30 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 &mut self.counters,
                 crate::diagnostics::ErrorCode::EndpointHalfOverdue,
                 [u64::from(endpoint), key],
+                &message,
+            );
+        }
+    }
+
+    /// Records each publisher's endpoint that moved to a new port in the error
+    /// log (karyos#1636), keyed by its id and the new port. So moves to
+    /// different ports have a record each; two to the same port within
+    /// `error_dedup_window` are one record, with two occurrences.
+    fn record_moved_endpoints(&mut self) {
+        while let Some(moved) = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::pop_moved_endpoint)
+        {
+            let (endpoint, from, to) = (moved.endpoint.0, moved.from, moved.to);
+            let message = format!(
+                "network endpoint {endpoint} moved from {from} to {to}: port taken during a reset; \
+                 firewalls must allow the new one"
+            );
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::EndpointPortMoved,
+                [u64::from(endpoint), u64::from(to.port())],
                 &message,
             );
         }

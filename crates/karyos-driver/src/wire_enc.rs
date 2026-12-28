@@ -54,6 +54,9 @@ use crate::wire_keys::{Class, KEY_LEN, KeyFile, Material, Purpose, Scope};
 pub mod shards;
 pub mod verify_pool;
 pub mod vm_generation;
+/// The time a role waited for its shards and its jobs (tests).
+#[cfg(test)]
+pub(crate) mod waited;
 
 pub use shards::{
     DEFAULT_ENC_SHARD_RING, ENC_SHARD_IN_FLIGHT, EncShardConfig, MAX_ENC_SHARD_RING, MAX_ENC_SHARDS,

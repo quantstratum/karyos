@@ -18,6 +18,7 @@ use karyos_protocol::channel::{
 };
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::{Role, SealReason};
+use karyos_sys::sizing::DEFAULT_MTU;
 
 use super::{ANY_PORT, BUDGET, LOOPBACK, aggregate, bound, channel, driver, driver_with, pump};
 use crate::agents::ThreadingMode;
@@ -2312,5 +2313,117 @@ fn a_publisher_moving_four_times_in_three_seconds_does_not_stall_receiver() {
             );
         }
         assert_eq!(receivers[0].network_image(10, 3), Some(images[0]));
+    }
+}
+
+/// karyos#1639: a publisher that moves back to an earlier port, whose path its
+/// receivers still hold, goes on once they have challenged that silent path
+/// again, long before `path_liveness_timeout` ends it; the destination that
+/// bounds the stream holds the other one no longer than that, although its
+/// window is full at the return. A hole from before the return is asked for
+/// over the old path too, and nothing that the publisher sends meanwhile
+/// keeps that path from being silent.
+#[test]
+fn a_publisher_back_at_an_earlier_port_goes_on_before_its_old_path_ends() {
+    use std::time::{Duration, Instant};
+
+    /// Runs all drivers once; returns what was sent and seen so far.
+    type Turn<'a> = dyn FnMut(&mut EmbeddedDriver, &mut [EmbeddedDriver]) -> (u32, [u32; 2]) + 'a;
+
+    let mut a = driver(ThreadingMode::Shared);
+    let (mut receivers, addresses) = receivers_on(2, true);
+    let (publication, images) = connect(
+        &mut a,
+        &mut receivers,
+        &destinations(&addresses, true),
+        &addresses[..1],
+        None,
+    );
+    let (endpoint, alias) = a
+        .net
+        .as_ref()
+        .unwrap()
+        .publication_route(publication.registration())
+        .unwrap();
+    let address = |a: &EmbeddedDriver| a.net.as_ref().unwrap().endpoint_address(endpoint).unwrap();
+    let first = address(&a);
+    let mut readers: Vec<_> = receivers
+        .iter_mut()
+        .zip(&images)
+        .map(|(receiver, image)| receiver.subscribe_aggregate(image, Role::Required).unwrap())
+        .collect();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    let (mut sent, mut seen) = (0u32, [0u32; 2]);
+    let mut turn = |a: &mut EmbeddedDriver, receivers: &mut [EmbeddedDriver]| {
+        if let OfferOutcome::Accepted { .. } = lane.offer(&sent.to_le_bytes()).unwrap() {
+            sent += 1;
+        }
+        let _ = a.do_work().unwrap();
+        for ((receiver, reader), seen) in receivers.iter_mut().zip(&mut readers).zip(&mut seen) {
+            let _ = receiver.do_work().unwrap();
+            let _ = reader.poll(
+                |bytes, _, _| {
+                    let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                    assert_eq!(index, *seen, "in order, exactly once");
+                    *seen += 1;
+                },
+                BUDGET,
+            );
+        }
+        std::thread::sleep(Duration::from_micros(500));
+        (sent, seen)
+    };
+    // Turns until both receivers have what was sent before them and more.
+    let goes_on =
+        |turn: &mut Turn<'_>, a: &mut EmbeddedDriver, receivers: &mut [EmbeddedDriver]| {
+            let until = turn(a, receivers).0 + 16;
+            let began = Instant::now();
+            while turn(a, receivers).1.iter().any(|seen| *seen < until) {
+                assert!(began.elapsed() < Duration::from_secs(60), "not reached");
+            }
+            began.elapsed()
+        };
+    let moves = |a: &EmbeddedDriver| a.net.as_ref().unwrap().ports_moved();
+    let _ = goes_on(&mut turn, &mut a, &mut receivers);
+    a.net.as_mut().unwrap().occupy_ports_on_reset();
+    super::force_reset(&a, &publication);
+    pump(&mut [&mut a], |drivers| moves(drivers[0]) == 1);
+    assert_ne!(address(&a), first);
+    // Until the first path has been silent for longer than its limit.
+    let silent = Instant::now();
+    while silent.elapsed() < Duration::from_millis(1_200) {
+        let _ = goes_on(&mut turn, &mut a, &mut receivers);
+    }
+    // A hole in the first receiver that is not repaired before the return, then
+    // back to the first port.
+    a.net.as_mut().unwrap().sender_ignores_naks(true);
+    super::shared(&mut receivers[0]).receiver.drop_data(&[0]);
+    // The hole holds the reader of the required one, until its window is full.
+    let filling = Instant::now();
+    let (mut last, mut same) = (0, 0);
+    while same < 100 {
+        let now = turn(&mut a, &mut receivers).0;
+        same = if now == last { same + 1 } else { 0 };
+        last = now;
+        assert!(filling.elapsed() < Duration::from_secs(60), "never full");
+    }
+    let left = super::shared(&mut a).sender.destination_windows(0)[0];
+    // Full for the sender: no room for a datagram of the largest size.
+    assert!(left < u64::from(DEFAULT_MTU), "{left} left in its window");
+    drop(a.net.as_mut().unwrap().take_occupied());
+    a.net.as_mut().unwrap().move_ports_to(first.port());
+    super::force_reset(&a, &publication);
+    pump(&mut [&mut a], |drivers| moves(drivers[0]) == 2);
+    a.net.as_mut().unwrap().sender_ignores_naks(false);
+    assert_eq!(address(&a), first);
+    let waited = goes_on(&mut turn, &mut a, &mut receivers);
+    for (receiver, image) in receivers.iter_mut().zip(&images) {
+        assert_eq!(receiver.network_image(10, 3), Some(*image));
+        let (last, counters) = super::shared(receiver).receiver.path_state(first, alias);
+        assert!(last.is_some(), "the path was kept");
+        assert_eq!(counters.lost, 0, "after {waited:?}");
+        assert!(counters.renewed > 0);
     }
 }

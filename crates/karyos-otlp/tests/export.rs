@@ -293,6 +293,52 @@ fn the_prometheus_and_otlp_views_of_one_pass_agree() {
     export.shutdown().unwrap();
 }
 
+/// R-CORE-5: the name that a network backend gives a counter is an attribute as
+/// it stands, also where it looks like a label of the text format, and the two
+/// kinds are a sum and a gauge.
+#[test]
+fn a_backend_s_names_are_attributes() {
+    let odd = "a\\b\",driver=\"/x";
+    let family = |name, kind| MetricFamily {
+        name,
+        kind,
+        help: "A backend's.",
+        samples: vec![MetricSample {
+            labels: vec![("driver", "/d".to_owned()), ("name", odd.to_owned())],
+            value: MetricValue::Unsigned(9),
+        }],
+    };
+    let collector = Collector::start(0);
+    let export = OtlpExport::start(
+        &OtlpConfig::new(collector.address).with_interval(Duration::from_secs(3600)),
+    )
+    .unwrap();
+    export.publish(vec![
+        family("karyos_backend_events_total", MetricKind::Counter),
+        family("karyos_backend_gauge", MetricKind::Gauge),
+    ]);
+    export.flush().unwrap();
+    let (series, kinds) = otlp(&collector.bodies()[0]);
+    let labels = vec![
+        ("driver".to_owned(), "/d".to_owned()),
+        ("name".to_owned(), odd.to_owned()),
+    ];
+    assert_eq!(
+        series,
+        ["karyos_backend_events_total", "karyos_backend_gauge"]
+            .map(|name| (name.to_owned(), labels.clone(), "9".to_owned()))
+            .into()
+    );
+    assert_eq!(
+        kinds,
+        BTreeSet::from([
+            ("karyos_backend_events_total".to_owned(), "sum"),
+            ("karyos_backend_gauge".to_owned(), "gauge"),
+        ])
+    );
+    export.shutdown().unwrap();
+}
+
 /// An unavailable collector holds neither the agent nor memory: a
 /// publish returns at once while exports fail, each failed export is
 /// dropped rather than queued, and the first that succeeds afterwards

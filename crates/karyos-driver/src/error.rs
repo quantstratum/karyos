@@ -360,6 +360,12 @@ pub enum DriverError {
     /// (`EmbeddedDriver::is_terminal`).
     #[error("the network backend has nothing left to serve")]
     BackendEnded,
+    /// Unstable until R-CORE-26. The backend of the network names counters
+    /// that a driver does not take
+    /// (`karyos_io::backend::driver::check_backend_counters`). The driver was
+    /// not built: no agent started, and the backend was dropped.
+    #[error("the counters of the network backend are refused: {0}")]
+    BackendCounters(karyos_io::backend::driver::BackendCountersError),
     /// A `control-mode=dynamic` publication's registration settings are
     /// refused, the field at fault named (karyos#941 item 7).
     #[error(transparent)]
@@ -437,11 +443,25 @@ pub enum DriverError {
     /// A managed command named a guard that is not managed (karyos#683).
     #[error("the guard is not managed")]
     NotManaged,
-    /// A managed guard's publication selected a route whose handoff the
-    /// driver cannot bound: io_uring with SQPOLL or AF_XDP (karyos#683,
-    /// design §4). Never a silent fallback.
-    #[error("a managed guard cannot use this route: its handoff cannot be bounded")]
+    /// A network publication named a managed guard, and the backend does not
+    /// bound its handoffs
+    /// ([`Backend::supports_managed_guards`](karyos_io::backend::driver::Backend::supports_managed_guards);
+    /// karyos#683, design §4). Never a silent fallback.
+    #[error("a managed guard cannot use this backend: its handoffs cannot be bounded")]
     ManagedRouteUnsupported,
+    /// `guard_stream` named a lane of a network publication. A network
+    /// publication takes its guard only at creation, when its sender gate is
+    /// configured (karyos#1701), with
+    /// [`add_guarded_network_publication`](crate::EmbeddedDriver::add_guarded_network_publication)
+    /// or [`add_timed_network_publication`](crate::EmbeddedDriver::add_timed_network_publication).
+    #[error(
+        "stream {stream} is a lane of a network publication, which takes its guard when it is \
+         added: add_guarded_network_publication or add_timed_network_publication"
+    )]
+    GuardOnNetworkLane {
+        /// The stream id.
+        stream: u64,
+    },
     /// A guard of that name already exists.
     #[error("a guard of that name already exists")]
     DuplicateGuard,

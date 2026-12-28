@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod driver;
+pub mod gauges;
 
 // The handle table, the slot pool, the queue table and the ledger: the
 // building blocks of the sockets endpoint.
@@ -438,6 +439,7 @@ impl PathId {
 /// and one route, so every batch holds one incarnation, guard state and
 /// route by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TxQueueConfig {
     /// The sender gate key of every item of the queue.
     pub authority: Authority,
@@ -446,10 +448,24 @@ pub struct TxQueueConfig {
     /// Claimed plus pending frames this queue may hold.
     pub max_pending: NonZeroU16,
     /// The etf declaration of a queue of the `etf` route of timed sends
-    /// (ADR-0109 point 2), or `None` for an immediate queue. Only the
-    /// sockets backend opens one; every other backend refuses it with
+    /// (ADR-0109 point 2), or `None` for an immediate queue. A backend
+    /// without the timed route refuses a queue with one, with
     /// [`QueueError::EtfUnavailable`].
     pub etf: Option<EtfQueue>,
+}
+
+impl TxQueueConfig {
+    /// Unstable until R-CORE-26. An immediate queue of `authority` to
+    /// `route`, for at most `max_pending` frames.
+    #[must_use]
+    pub const fn new(authority: Authority, route: RouteId, max_pending: NonZeroU16) -> Self {
+        Self {
+            authority,
+            route,
+            max_pending,
+            etf: None,
+        }
+    }
 }
 
 /// The etf declaration of a TX queue (ADR-0109 point 2): where the
@@ -457,6 +473,7 @@ pub struct TxQueueConfig {
 /// datagrams. Karyos changes no qdisc and cannot probe one from a socket;
 /// the declaration is recorded, and only `priority` reaches the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EtfQueue {
     /// The index of the interface holding the `etf` leaf.
     pub interface: u32,
@@ -465,6 +482,20 @@ pub struct EtfQueue {
     pub priority: u32,
     /// The leaf's `delta`, in nanoseconds.
     pub delta_ns: u32,
+}
+
+impl EtfQueue {
+    /// Unstable until R-CORE-26. The leaf on the interface with the index
+    /// `interface`, for the socket priority `priority`, with a `delta` of
+    /// `delta_ns` nanoseconds.
+    #[must_use]
+    pub const fn new(interface: u32, priority: u32, delta_ns: u32) -> Self {
+        Self {
+            interface,
+            priority,
+            delta_ns,
+        }
+    }
 }
 
 /// A claimed, private TX frame. It borrows its backend, so only one frame
@@ -575,12 +606,23 @@ pub trait SenderGate {
     /// Decides how much of the candidate prefix may be exposed now.
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision;
 
-    /// The prefix the last [`SenderGate::check`] permitted was handed to
-    /// the kernel between host monotonic times `t0` and `t1`, read
-    /// immediately before the send and after it returned (karyos#683;
+    /// What the last [`SenderGate::check`] permitted was handed to the kernel
+    /// or the device between host monotonic times `t0` and `t1`, as far as
+    /// this flush exposed it (karyos#683;
     /// `quantstratum-docs: karyos/design/replicated-guards-delivery.md`
-    /// §4). Called by the sockets backend after every send that exposes,
-    /// whatever its result. The default does nothing.
+    /// §4). The default does nothing.
+    ///
+    /// A backend whose [`Backend::supports_managed_guards`](driver::Backend::supports_managed_guards)
+    /// is `true` calls it once for each permitted flush that exposes anything,
+    /// also when that is only a part of the prefix or the flush ends with an
+    /// error. The interval covers all that the flush exposed. For a permitted
+    /// flush that exposes nothing it may call it, once, or leave it out. After a
+    /// denial it does not call it. Another backend may call it or not: no managed
+    /// guard is behind its gates.
+    ///
+    /// The gate of a managed guard bounds the time from its own clock reading
+    /// in the check to `t1`. So what a backend does between the check and the
+    /// send counts too, and belongs before the check where that is possible.
     fn handed_over(&mut self, handoff: Handoff) {
         let _ = handoff;
     }
@@ -590,11 +632,14 @@ pub trait SenderGate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Handoff {
     /// Host monotonic time immediately before the send; `None` when the
-    /// clock could not be read.
+    /// clock could not be read. It is not where the gate begins to measure:
+    /// that it lies between the check and `t1` is a consistency check, which
+    /// another clock can pass too.
     pub t0: Option<u64>,
     /// Host monotonic time after the send returned; `None` likewise.
     pub t1: Option<u64>,
-    /// The datagrams permitted.
+    /// The length of the permitted prefix, also when fewer of its datagrams
+    /// left.
     pub count: u16,
 }
 
@@ -632,6 +677,11 @@ pub enum GateDecision {
 /// A call that fills a report refuses a report that is not empty, so unread
 /// `Submitted` evidence cannot be overwritten. [`TxReport::pop_front`] is
 /// the only way to empty it; there is no `clear`.
+///
+/// The items of one queue stand in the order of their commits, also over the
+/// several reports of one cancel, close, reset or retirement. An entry with
+/// [`TxItemOutcome::Unknown`] may stand anywhere, and there is no order between
+/// queues.
 #[derive(Debug)]
 pub struct TxReport {
     entries: [Option<TxEntry>; TX_REPORT_CAPACITY],
@@ -755,8 +805,19 @@ pub struct TxEntry {
 /// What one call established about one item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxItemOutcome {
-    /// Handed to the kernel. For sockets the storage was released when the
-    /// call returned (`Release::AtSubmission`).
+    /// Given to the kernel or the device: the item has left its queue, and no
+    /// later call reports it as [`Returned`](Self::Returned). Two other moments
+    /// are not this one:
+    ///
+    /// - **Taken:** the kernel or the device has read the item. For sockets that
+    ///   is over when the send call returns. A device can do it later or, when the
+    ///   operation is cancelled or fails, never, and no report says when. Only a
+    ///   managed guard needs to know
+    ///   ([`Backend::supports_managed_guards`](driver::Backend::supports_managed_guards)).
+    /// - **Released:** the backend, the kernel and the device can no longer reach
+    ///   the storage of the item, so it is free again, as `release` says. That
+    ///   can come without the item ever being read, and does not say that the
+    ///   datagram is on the wire.
     Submitted {
         /// When the item's storage is released.
         release: Release,
@@ -784,9 +845,10 @@ pub enum TxItemOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Release {
     /// At the submission itself: for copied sockets the kernel holds no
-    /// reference once the send call returns (decision O-10).
+    /// reference once the send call returns (decision O-10). The item gets no
+    /// [`TxEvent::Released`].
     AtSubmission,
-    /// By a later completion event of the backend.
+    /// By a later completion event of the backend, [`TxEvent::Released`].
     Deferred,
 }
 
@@ -828,7 +890,11 @@ pub enum PendingCause {
 }
 
 /// Why an item was returned without exposure: never handed to the
-/// device, its slot free again and its frame the caller's, intact.
+/// device, and its slot is free again.
+///
+/// The report names the item by its ticket and its token and gives no frame
+/// back: [`TxFrame::commit`] took it. A caller that still wants to send the
+/// bytes claims a new frame and writes them again.
 ///
 /// `#[non_exhaustive]` (karyos#770): the backend contract types have no
 /// stable contract version yet (R-CORE-26), so a backend contract may add
@@ -1106,7 +1172,9 @@ pub trait CompletionHandler {
 /// One TX completion event, keyed by the full submission identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxEvent {
-    /// The backend released the item's storage.
+    /// The backend released the item's storage, after a flush that reported the
+    /// item with [`Release::Deferred`]. One with [`Release::AtSubmission`] gets
+    /// no such event.
     Released {
         /// The submission.
         id: SubmissionId,
@@ -1290,6 +1358,7 @@ pub enum SendError {
 
 /// The endpoint cannot continue; the control path must reset it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum BackendFailure {
     /// A system call failed in a way that ends the endpoint.
     #[error("{operation} failed with os error {errno}")]
@@ -1565,6 +1634,7 @@ impl<'a> RxDatagram<'a> {
 
 /// A datagram the backend dropped before the handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RxDrop {
     /// Why it was dropped.
     pub reason: RxDropReason,
@@ -1572,10 +1642,20 @@ pub struct RxDrop {
     pub source: Option<SocketAddr>,
 }
 
+impl RxDrop {
+    /// Unstable until R-CORE-26. A datagram from `source`, dropped for
+    /// `reason`.
+    #[must_use]
+    pub const fn new(reason: RxDropReason, source: Option<SocketAddr>) -> Self {
+        Self { reason, source }
+    }
+}
+
 /// Why the backend dropped a datagram. Socket backends drop only for size
 /// and address family (ambiguity A-7); a backend that parses frames itself
 /// also drops malformed, foreign and corrupted ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RxDropReason {
     /// More than the datagram limit; `received` when the kernel says.
     ///
@@ -1636,6 +1716,7 @@ pub enum RxStop {
 /// An interval in one clock, as trace-clocks.md defines it:
 /// `[time_ns - uncertainty_ns, time_ns + uncertainty_ns]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Observation {
     /// Where the observation was taken.
     pub point: ObservationPoint,
@@ -1649,9 +1730,31 @@ pub struct Observation {
     pub uncertainty_ns: u64,
 }
 
+impl Observation {
+    /// Unstable until R-CORE-26. `time_ns`, give or take `uncertainty_ns`, of
+    /// the clock `domain` in `epoch`, taken at `point`.
+    #[must_use]
+    pub const fn new(
+        point: ObservationPoint,
+        domain: ClockDomain,
+        epoch: ClockEpoch,
+        time_ns: u64,
+        uncertainty_ns: u64,
+    ) -> Self {
+        Self {
+            point,
+            domain,
+            epoch,
+            time_ns,
+            uncertainty_ns,
+        }
+    }
+}
+
 /// Where an observation was taken. A userspace observation is never a
 /// kernel or wire time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ObservationPoint {
     /// After a send call returned, in userspace.
     SendReturn,
@@ -1669,6 +1772,7 @@ pub enum ObservationPoint {
 
 /// The clock an observation belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClockDomain {
     /// The host's monotonic clock (`host_monotonic_ns`).
     HostMonotonic,
@@ -1707,6 +1811,7 @@ impl ClockEpoch {
 /// A probed capability, one per capability state of the snapshot, plus the
 /// per route path MTU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Capability {
     /// Don't fragment (`IP_MTU_DISCOVER`).
     DontFragment,
@@ -1742,6 +1847,7 @@ pub enum Capability {
 
 /// The probed state of one capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CapabilityState {
     /// In use.
     Active,
@@ -1756,6 +1862,7 @@ pub enum CapabilityState {
 /// Why a capability is not active. No probe result is published as proof
 /// of absence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reason {
     /// The feature is not compiled in.
     NotBuilt,

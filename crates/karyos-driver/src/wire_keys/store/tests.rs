@@ -616,7 +616,8 @@ fn a_second_store_cannot_work_from_the_same_state() {
 /// karyos#1067: the state directory's lock, through `Files::lock` on a
 /// `SecureDir`, is never refused while other threads spawn children: a
 /// child's fork-to-exec window holds a closed handle's lock for a moment,
-/// and `SecureDir::lock_exclusive` outlasts it.
+/// and the retry of `SecureDir::lock_exclusive` outlasts it, unless a disk
+/// busy with syncs delays the exec beyond its window (karyos#1693).
 #[cfg(target_os = "linux")]
 #[test]
 #[cfg_attr(miri, ignore = "host syscalls")]

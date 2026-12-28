@@ -46,8 +46,11 @@ pub enum SecureDirError {
     /// The file does not exist.
     #[error("no such file")]
     NotFound,
-    /// Another open descriptor holds the directory's exclusive lock.
-    #[error("the directory is locked by another opener")]
+    /// The directory's exclusive lock is held: by another open descriptor,
+    /// or for a moment by a child of this process that shares one already
+    /// closed ([`crate::spawn_window`]). A caller that closed its own may
+    /// try again.
+    #[error("the directory is locked")]
     Locked,
     /// A name that is empty, holds `/` or NUL, or is `.` or `..`.
     #[error("bad file name")]
@@ -245,16 +248,20 @@ impl SecureDir {
         Ok(filled)
     }
 
-    /// Takes the exclusive `flock` of the directory on this descriptor,
-    /// without waiting. It is held until this [`SecureDir`] drops, so a
+    /// Takes the exclusive `flock` of the directory on this descriptor. While
+    /// it is held, it is tried again for at most
+    /// [`crate::spawn_window::LOCK_SPAWN_WINDOW`]; there is no longer wait.
+    /// It is held until this [`SecureDir`] drops, so a
     /// second opener of the same directory, in this process or another,
     /// gets [`SecureDirError::Locked`].
     ///
     /// # Errors
     ///
-    /// [`SecureDirError::Locked`] when another descriptor holds it for
-    /// longer than [`crate::spawn_window::LOCK_SPAWN_WINDOW`], and
-    /// [`SecureDirError::Os`] when the call fails otherwise.
+    /// [`SecureDirError::Locked`] when it stays held for longer than
+    /// [`crate::spawn_window::LOCK_SPAWN_WINDOW`]: by another descriptor,
+    /// or, on a disk busy with syncs, by a spawned child that still shares
+    /// one this process closed, so a caller that closed its own may try
+    /// again. [`SecureDirError::Os`] when the call fails otherwise.
     pub fn lock_exclusive(&self) -> Result<(), SecureDirError> {
         // Tried again within `LOCK_SPAWN_WINDOW` while held: a child
         // another thread spawns holds this descriptor's lock until its
