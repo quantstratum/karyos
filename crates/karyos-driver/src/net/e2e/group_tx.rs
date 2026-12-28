@@ -643,3 +643,56 @@ fn privileged_paths_on_one_interface_are_refused() {
     let _ = a.add_network_subscription(10, &channel).unwrap();
     assert_eq!(a.network_path_counters(), (3, 0));
 }
+
+/// The interface of an address is the one that has it and not the one that the
+/// routes name (karyos#1710), for paths to a group and for the priority that etf
+/// publications on one interface cannot share. `m0` and `m1` are in one subnet. The
+/// second address of `g0` is in the subnet of `g1`, then under another route to `g1`.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_an_address_is_on_its_interface_and_not_on_that_of_its_route() {
+    use crate::error::TimedNetworkUnsupported::EtfPriorityShared;
+    use karyos_client::schedule::{ScheduleOptions, TimedRoute};
+    use karyos_protocol::channel::{EtfDeclaration, Interface};
+
+    require_net();
+    ip("route add 192.0.2.0/24 dev g1");
+    let two = |first: &str, second: &str| {
+        let port = free_port();
+        let mut a = driver(ThreadingMode::Shared);
+        let paths = udp(&format!(
+            "karyos:udp?group=239.255.82.7:{port}|paths={first};{second}"
+        ));
+        let to_group = a.add_network_publication(aggregate(10, 3, 1), &paths);
+        let [one, other] = [first, second].map(|address: &str| {
+            let channel = UdpConfig {
+                interface: Some(Interface::Address(address.parse().unwrap())),
+                etf: Some(EtfDeclaration {
+                    priority: 3,
+                    delta: Duration::from_micros(100),
+                }),
+                ..udp(&format!("karyos:udp?endpoint=10.82.0.9:{port}"))
+            };
+            let mut config = aggregate(if address == first { 11 } else { 12 }, 3, 1);
+            config.stream.buffer.schedule_capacity = 4;
+            let options =
+                ScheduleOptions::default().with_route(TimedRoute::Etf { advance: 500_000 });
+            a.add_timed_network_publication(config, &channel, None, options)
+        });
+        let _ = one.unwrap();
+        (to_group.err(), other.err())
+    };
+    assert_eq!(two("10.78.0.1", "10.78.0.2"), (None, None));
+    let together = (
+        Some(DriverError::UnsupportedChannel),
+        Some(DriverError::TimedNetworkUnsupported {
+            reason: EtfPriorityShared,
+        }),
+    );
+    for address in ["10.82.0.5", "192.0.2.5"] {
+        on_g0("add", address);
+        assert_eq!(two("10.81.0.1", address), together, "{address}");
+        on_g0("del", address);
+    }
+    ip("route del 192.0.2.0/24 dev g1");
+}
