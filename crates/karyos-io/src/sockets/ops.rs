@@ -317,7 +317,8 @@ pub trait SocketOps: Sized {
     }
 
     /// Measures the route MTU towards `route` (4.5): `IP_MTU` or
-    /// `IPV6_MTU` on a connected temporary socket on Linux. `None` when it
+    /// `IPV6_MTU` on a connected temporary socket on Linux, for a group over the
+    /// interface that carries what this socket sends to it. `None` when it
     /// cannot be measured, always on macOS, which selects the declared
     /// fallback.
     fn route_mtu(&mut self, route: &RouteAddr) -> Option<u32>;

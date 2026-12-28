@@ -113,6 +113,15 @@ docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN \
         ip link set s0 up
         ip -n peer link set s1 up
         tc qdisc add dev s0 root tbf rate 100kbit burst 1600 limit 1000000
+        # g0 and g1: two interfaces of different MTU, for the route MTU of a
+        # group (karyos#1706). What they send ends at their other ends.
+        ip link add g0 mtu 1400 type veth peer name g0p mtu 1400
+        ip link add g1 mtu 1520 type veth peer name g1p mtu 1520
+        ip addr add 10.81.0.1/24 dev g0
+        ip addr add 10.82.0.1/24 dev g1
+        ip addr add fd81::1/64 dev g0 nodad
+        ip addr add fd82::1/64 dev g1 nodad
+        for link in g0 g0p g1 g1p; do ip link set "$link" up; done
         # e0 to e1 in peer: the etf route (karyos#625). Priority 3 maps to
         # band 0 (class 1:1), which holds an etf leaf on CLOCK_TAI with a
         # 300 ms delta; every other priority takes band 1.
@@ -134,7 +143,7 @@ docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN \
     ' sh "${test_args[@]}" 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 [ "$status" -eq 0 ] || exit "$status"
-check_ran "$log" network 4
+check_ran "$log" network 6
 check_ran "$log" "the driver's etf route and destroyed socket" 2
 
 for profile in enosys:38 eperm:1; do

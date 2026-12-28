@@ -18,6 +18,8 @@
 //! - `p0` fd78::1/64 to `p1` fd78::2/64 in `peer`, MTU 1280.
 //! - `s0` 10.79.0.1/24 to `s1` 10.79.0.2/24 in `peer`, behind a `tbf`
 //!   qdisc of 100 kbit/s, so a burst outruns the link.
+//! - `g0` 10.81.0.1/24, fd81::1/64, MTU 1400, and `g1` 10.82.0.1/24,
+//!   fd82::1/64, MTU 1520: two interfaces for the route MTU of a group.
 
 use std::num::NonZeroU32;
 
@@ -203,6 +205,155 @@ fn privileged_path_mtu_of_a_1280_byte_link() {
         }
     );
     node.shutdown();
+}
+
+/// One of the two links for the route MTU of a group.
+struct GroupLink {
+    name: &'static str,
+    mtu: u16,
+    v4: Ipv4Addr,
+    v6: std::net::Ipv6Addr,
+}
+
+const GROUP_LINKS: [GroupLink; 2] = [
+    GroupLink {
+        name: "g0",
+        mtu: 1400,
+        v4: Ipv4Addr::new(10, 81, 0, 1),
+        v6: std::net::Ipv6Addr::new(0xfd81, 0, 0, 0, 0, 0, 0, 1),
+    },
+    GroupLink {
+        name: "g1",
+        mtu: 1520,
+        v4: Ipv4Addr::new(10, 82, 0, 1),
+        v6: std::net::Ipv6Addr::new(0xfd82, 0, 0, 0, 0, 0, 0, 1),
+    },
+];
+
+/// The route of an endpoint on `local` to `to` has the MTU `mtu`: a datagram
+/// that fills it is accepted and leaves, and one of a byte more is
+/// `PathTooSmall`. The send is the control: the kernel refuses a datagram that
+/// is too large for the interface it really uses.
+fn assert_route_mtu(
+    local: IpAddr,
+    interface: Option<InterfaceSel>,
+    to: SocketAddr,
+    mtu: u16,
+    case: &str,
+) {
+    let overhead: u16 = if to.is_ipv4() { 28 } else { 48 };
+    let open = |max_datagram: u16| {
+        let mut config = os_config(SocketAddr::new(local, 0));
+        config.max_datagram = nz(max_datagram);
+        config.multicast = interface.map(|interface| {
+            let group: IpAddr = if to.is_ipv4() {
+                IpAddr::V4(GROUP_V4)
+            } else {
+                IpAddr::V6(GROUP_V6)
+            };
+            MulticastConfig::new(group, interface)
+        });
+        Node::open(&config)
+    };
+    let mut fitting = open(mtu - overhead);
+    let route = fitting.tx.add_route(to);
+    let route = route.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+    assert_eq!(
+        fitting.tx.route_info(route).unwrap(),
+        RouteInfo {
+            route_mtu: Some(u32::from(mtu)),
+            path_mtu: CapabilityState::Active,
+        },
+        "{case}"
+    );
+    let queue = fitting.queue_to(to);
+    let (outcome, entries) = fitting.send(queue, &[&vec![5_u8; usize::from(mtu - overhead)]]);
+    assert_eq!(outcome.submitted, 1, "{case}: {outcome:?}");
+    assert!(all_submitted(&entries), "{case}");
+    fitting.shutdown();
+
+    let mut large = open(mtu - overhead + 1);
+    assert_eq!(
+        large.tx.add_route(to),
+        Err(RouteError::PathTooSmall {
+            datagram: mtu - overhead + 1,
+            overhead,
+            route_mtu: u32::from(mtu),
+        }),
+        "{case}"
+    );
+    large.shutdown();
+}
+
+const GROUP_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 81, 1);
+const GROUP_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xff15, 0, 0, 0, 0, 0, 8, 1);
+
+/// karyos#1706: the route MTU of an IPv4 group is that of the interface which
+/// carries the endpoint's datagrams, whichever one the routing table prefers.
+/// The endpoint names it by index or by address when it joins, and without a
+/// join by the address it is bound to, as a publication of the driver does. A
+/// unicast route of the same endpoint is measured by its own destination.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_route_mtu_of_an_ipv4_group() {
+    require_net();
+    let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let to = SocketAddr::from((GROUP_V4, 9));
+    for table in &GROUP_LINKS {
+        ip(&["route", "replace", "239.255.81.1/32", "dev", table.name]);
+        for link in &GROUP_LINKS {
+            let case = |how| format!("table {}, group on {}, {how}", table.name, link.name);
+            let index = Some(InterfaceSel::Index(ifindex(link.name)));
+            let address = Some(InterfaceSel::Address(link.v4));
+            assert_route_mtu(any, index, to, link.mtu, &case("index"));
+            assert_route_mtu(any, address, to, link.mtu, &case("address"));
+            assert_route_mtu(link.v4.into(), None, to, link.mtu, &case("bound"));
+            // Nothing names an interface: the table decides, as for the send.
+            assert_route_mtu(any, None, to, table.mtu, &case("none"));
+            for peer in &GROUP_LINKS {
+                let [a, b, c, _] = peer.v4.octets();
+                let to = SocketAddr::from((Ipv4Addr::new(a, b, c, 9), 9));
+                assert_route_mtu(any, index, to, peer.mtu, &case("unicast"));
+            }
+        }
+    }
+    ip(&["route", "del", "239.255.81.1/32"]);
+}
+
+/// karyos#1706 for IPv6. Here the kernel does not choose by the bound address:
+/// without `IPV6_MULTICAST_IF` the table decides, for the send and so for the
+/// measured MTU.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_route_mtu_of_an_ipv6_group() {
+    require_net();
+    let any = IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+    let to = SocketAddr::from((GROUP_V6, 9));
+    for table in &GROUP_LINKS {
+        let route = [
+            "multicast",
+            "ff15::8:1/128",
+            "dev",
+            table.name,
+            "table",
+            "local",
+        ];
+        ip(&[["-6", "route", "add"].as_slice(), &route].concat());
+        for link in &GROUP_LINKS {
+            let case = |how| format!("table {}, group on {}, {how}", table.name, link.name);
+            let index = Some(InterfaceSel::Index(ifindex(link.name)));
+            assert_route_mtu(any, index, to, link.mtu, &case("index"));
+            assert_route_mtu(link.v6.into(), index, to, link.mtu, &case("bound, index"));
+            assert_route_mtu(link.v6.into(), None, to, table.mtu, &case("bound"));
+            for peer in &GROUP_LINKS {
+                let mut octets = peer.v6.octets();
+                octets[15] = 9;
+                let to = SocketAddr::from((octets, 9));
+                assert_route_mtu(any, index, to, peer.mtu, &case("unicast"));
+            }
+        }
+        ip(&[["-6", "route", "del"].as_slice(), &route].concat());
+    }
 }
 
 /// Section 12, MTU shrink: a route measured at `v0`'s 1,500 bytes sends a
