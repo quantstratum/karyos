@@ -612,6 +612,10 @@ pub trait SenderGate {
     /// `quantstratum-docs: karyos/design/replicated-guards-delivery.md`
     /// §4). Called by the sockets backend after every send that exposes,
     /// whatever its result. The default does nothing.
+    ///
+    /// The gate of a managed guard bounds the time from its own clock reading
+    /// in the check to `t1`. So what a backend does between the check and the
+    /// send counts too, and belongs before the check where that is possible.
     fn handed_over(&mut self, handoff: Handoff) {
         let _ = handoff;
     }
@@ -621,7 +625,9 @@ pub trait SenderGate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Handoff {
     /// Host monotonic time immediately before the send; `None` when the
-    /// clock could not be read.
+    /// clock could not be read. It is not where the gate begins to measure:
+    /// that it lies between the check and `t1` is a consistency check, which
+    /// another clock can pass too.
     pub t0: Option<u64>,
     /// Host monotonic time after the send returned; `None` likewise.
     pub t1: Option<u64>,

@@ -329,9 +329,11 @@ pub struct DriverConfig {
     /// it is still pending, never closed (guards-and-abort.md). Nonzero.
     pub guard_ack_timeout: u64,
     /// The declared bound `σ` on a managed guard's handoff to the kernel,
-    /// host nanoseconds (karyos#683; replicated-guards-delivery.md §4): a
-    /// handoff that takes longer, or returns at or past its batch's
-    /// cutoff, is a late exposure, and the driver latches. Nonzero.
+    /// host nanoseconds (karyos#683; replicated-guards-delivery.md §4), from
+    /// the clock reading of the guard's last check to the return of the send:
+    /// a handoff that takes longer, or returns at or past its batch's
+    /// cutoff, is a late exposure, and the driver latches. The time for which
+    /// the host stops the sender in between counts. Nonzero.
     pub managed_handoff_bound: u64,
     /// Late exposures within [`DriverConfig::managed_breach_window`] at
     /// which a managed guard is disabled: its reopens are refused until the
