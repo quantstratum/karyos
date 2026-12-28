@@ -3700,3 +3700,129 @@ fn refused_add_after_control_hold_releases_control_group_slot() {
     assert_eq!(b.network_control_groups_in_use(), 0);
     let _ = b.close_network();
 }
+
+/// #1606 R2: a pending later path retains its `later_controls` configuration
+/// so its NAK control group can still be joined when the later path retries.
+#[test]
+fn later_path_control_group_is_retained_for_retry() {
+    if !multicast_joins() {
+        return;
+    }
+    let data_port = free_port();
+    let ctrl_port = free_port();
+    let g1: SocketAddr = format!("239.1.2.9:{data_port}").parse().unwrap();
+    let control_group: SocketAddr = format!("239.1.2.11:{ctrl_port}").parse().unwrap();
+
+    let mut b = driver(ThreadingMode::Shared);
+    b.net.as_mut().unwrap().assume_isolated_paths();
+
+    let paired = UdpConfig {
+        destination: Destination::Multicast {
+            group: g1,
+            ttl: None,
+        },
+        interface: None,
+        paths: vec![
+            Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            Interface::Address(LOOPBACK),
+        ],
+        reliable: true,
+        nak_control: vec![control_group],
+        ..channel(g1)
+    };
+    let Ok(sub) = b.add_network_subscription(10, &paired) else {
+        crate::test_ports::skipped(
+            "host",
+            "later_path_control_group_is_retained_for_retry: no multicast on default interface",
+        );
+        let _ = b.close_network();
+        return;
+    };
+    let entry = &b.net.as_ref().unwrap().subscriptions[0];
+    let pending = entry.pending_later[0].as_ref().unwrap();
+    assert!(
+        pending.config.is_some(),
+        "later path multicast config must be retained for retry"
+    );
+    b.remove_network_subscription(sub).unwrap();
+    let _ = b.close_network();
+}
+
+/// #1606 R2: when the receiver ring is full during `Endpoints::open`,
+/// `add_network_subscription` returns `NetworkBusy` (not `NetworkEndpoint`).
+#[test]
+fn full_receiver_ring_on_endpoint_open_returns_network_busy() {
+    let s1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let p1 = s1.local_addr().unwrap();
+    drop(s1);
+
+    let mut b = driver(ThreadingMode::Shared);
+    assert!(b.net.as_ref().unwrap().fill_receiver_ring() > 0);
+    assert_eq!(
+        b.add_network_subscription(10, &channel(p1)),
+        Err(crate::DriverError::NetworkBusy)
+    );
+    assert_eq!(b.network_path_counters().1, 0);
+    let _ = b.close_network();
+}
+
+/// #1606 R2: a pending control group join holds its table slot while waiting
+/// so removing an earlier key does not drop the slot for another pending key.
+#[test]
+fn pending_control_group_holds_table_slot_until_removed() {
+    if !multicast_joins() {
+        return;
+    }
+    let data_port = free_port();
+    let ctrl_port = free_port();
+    let group: SocketAddr = format!("239.1.2.12:{data_port}").parse().unwrap();
+    let control_group: SocketAddr = format!("239.1.2.13:{ctrl_port}").parse().unwrap();
+
+    let mut b = driver(ThreadingMode::Shared);
+    let multicast = |group_addr, reliable, with_ctrl: bool| {
+        let mut cfg = UdpConfig {
+            destination: Destination::Multicast {
+                group: group_addr,
+                ttl: None,
+            },
+            interface: Some(Interface::Address(LOOPBACK)),
+            reliable,
+            ..channel(group_addr)
+        };
+        if with_ctrl {
+            cfg.nak_control = vec![control_group];
+        }
+        cfg
+    };
+
+    let temp = b
+        .add_network_subscription(94, &multicast(control_group, false, false))
+        .unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(temp).unwrap();
+    let _ = b.do_work().unwrap();
+
+    let sub1 = b
+        .add_network_subscription(10, &multicast(group, true, true))
+        .unwrap();
+    assert_eq!(b.network_control_groups_in_use(), 1);
+    let sub2 = b
+        .add_network_subscription(11, &multicast(group, true, true))
+        .unwrap();
+    assert_eq!(b.network_control_groups_in_use(), 1);
+
+    b.remove_network_subscription(sub1).unwrap();
+    for _ in 0..10 {
+        let _ = b.do_work().unwrap();
+    }
+    assert_eq!(b.network_control_groups_in_use(), 1);
+
+    b.remove_network_subscription(sub2).unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    assert_eq!(b.network_control_groups_in_use(), 0);
+    let _ = b.close_network();
+}
