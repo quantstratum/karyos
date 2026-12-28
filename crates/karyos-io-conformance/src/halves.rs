@@ -273,8 +273,7 @@ fn greet<S: Backend, R: Backend>(from: &mut Side<S>, to: &mut Side<R>) -> Done {
         if began.elapsed() >= from.limit {
             return Err(format!("no datagram arrives within {:?}", from.limit));
         }
-        has_slot(from, to, queue)?;
-        let _ = send(&mut from.tx, queue, 0, GREETING)?;
+        let _ = send_soon(from, to, queue, 0, GREETING)?;
         let _ = flush(&mut from.tx, queue, 1, &mut report);
         from.sent.extend(submitted(&mut report));
         let _ = from.tx.cancel_pending(queue, &mut report);
@@ -308,40 +307,82 @@ fn submitted_of(entries: &[TxEntry]) -> impl Iterator<Item = TxTicket> {
 
 const GREETING: &[u8] = b"greeting";
 
-/// Waits until `from` has a free slot. A new endpoint can begin without one, until
-/// a receiver has taken what an older one sent.
-fn has_slot<S: Backend, R: Backend>(
+/// Tries `attempt` until it gives something, for `from`'s limit at most, and drives
+/// both sides between two attempts. A step of its own for the watchdog.
+fn until<S: Backend, R: Backend, T>(
     from: &mut Side<S>,
     to: &mut Side<R>,
-    queue: TxQueueId,
-) -> Done {
+    what: &str,
+    mut attempt: impl FnMut(&mut Side<S>) -> Result<Option<T>, String>,
+) -> Result<T, String> {
+    step(what);
     let began = Instant::now();
-    while from.tx.claim_tx(queue, 1).err() == Some(ClaimError::PoolExhausted) {
+    loop {
+        if let Some(done) = attempt(from)? {
+            return Ok(done);
+        }
         if began.elapsed() >= from.limit {
-            return Err(format!("no slot is free within {:?}", from.limit));
+            return Err(format!("{what}: not within {:?}", from.limit));
         }
         from.drive()?;
         to.drive()?;
         std::thread::sleep(Duration::from_micros(100));
     }
-    Ok(())
 }
 
-/// What arrives before a last datagram, which this sends now.
+/// [`send`], or nothing while a later claim can succeed: no slot is free until a
+/// receiver has taken what an older endpoint sent, or the backend waits for its
+/// link.
+fn try_send(
+    tx: &mut impl TxHalf,
+    queue: TxQueueId,
+    token: u64,
+    bytes: &[u8],
+) -> Result<Option<TxTicket>, String> {
+    match tx.claim_tx(queue, bytes.len()) {
+        Ok(frame) => fill(frame, token, bytes).map(Some),
+        Err(ClaimError::PoolExhausted | ClaimError::NotActive) => Ok(None),
+        Err(error) => Err(format!("the claim for item {token} is refused: {error}")),
+    }
+}
+
+/// [`send`], once a claim succeeds.
+fn send_soon<S: Backend, R: Backend>(
+    from: &mut Side<S>,
+    to: &mut Side<R>,
+    queue: TxQueueId,
+    token: u64,
+    bytes: &[u8],
+) -> Result<TxTicket, String> {
+    until(from, to, "a claim succeeds", |from| {
+        try_send(&mut from.tx, queue, token, bytes)
+    })
+}
+
+/// What arrives before a last datagram, which this sends now. A flush that finds no
+/// room or no link for it is no failure: it is offered again, or queued again when
+/// it came back.
 fn before_the_last<S: Backend, R: Backend>(
     from: &mut Side<S>,
     to: &mut Side<R>,
 ) -> Result<Vec<Arrived>, String> {
     let (route, queue) = open_queue_of(&mut from.tx, to.local, 1)?;
-    has_slot(from, to, queue)?;
-    let _ = send(&mut from.tx, queue, u64::MAX, LAST)?;
-    let mut report = TxReport::new();
-    same(
-        "the stop of the last flush",
-        &flush(&mut from.tx, queue, 1, &mut report),
-        &FlushStop::Exposed,
-    )?;
-    from.sent.extend(submitted(&mut report));
+    let (mut waits, mut stop) = (false, None);
+    until(from, to, "the last datagram is sent", |from| {
+        if !waits && try_send(&mut from.tx, queue, u64::MAX, LAST)?.is_none() {
+            return Ok(None);
+        }
+        let mut report = TxReport::new();
+        stop = Some(flush(&mut from.tx, queue, 1, &mut report));
+        let entries = drain(&mut report);
+        waits = !entries
+            .iter()
+            .any(|entry| matches!(entry.outcome, TxItemOutcome::Returned { .. }));
+        let sent = from.sent.len();
+        from.sent.extend(submitted_of(&entries));
+        Ok((from.sent.len() > sent).then_some(()))
+    })
+    .map_err(|error| format!("{error}; its flush stopped with {stop:?}"))?;
     close_queue(&mut from.tx, route, queue)?;
     step("the last datagram arrives");
     let began = Instant::now();
@@ -436,9 +477,14 @@ fn send(
     token: u64,
     bytes: &[u8],
 ) -> Result<TxTicket, String> {
-    let mut frame = tx
+    let frame = tx
         .claim_tx(queue, bytes.len())
         .map_err(|error| format!("the claim for item {token} is refused: {error}"))?;
+    fill(frame, token, bytes)
+}
+
+/// Fills and commits a claimed frame.
+fn fill(mut frame: impl TxFrame, token: u64, bytes: &[u8]) -> Result<TxTicket, String> {
     for (to, from) in frame.bytes_mut().iter_mut().zip(bytes) {
         *to = *from;
     }
@@ -712,14 +758,7 @@ fn claims<H: Harness>(harness: &mut H) -> Done {
         &tx.remove_route(route),
         &Err(RouteError::InUse),
     )?;
-    let mut report = TxReport::new();
-    while tx
-        .close_queue(queue, &mut report)
-        .map_err(|error| format!("the queue does not close: {error}"))?
-        .more
-    {
-        let _ = drain(&mut report);
-    }
+    let _ = all_back(usize::from(PENDING), |report| tx.close_queue(queue, report))?;
     same(
         "a claim on a closed queue",
         &tx.claim_tx(queue, 8).err(),
@@ -773,6 +812,33 @@ fn returned(outcome: TxItemOutcome, wanted: ReturnReason) -> bool {
     outcome == TxItemOutcome::Returned { reason: wanted }
 }
 
+/// What a cancel or a close gives back, `most` items at most, one report at a time.
+fn all_back(
+    most: usize,
+    mut give_back: impl FnMut(&mut TxReport) -> Result<CancelOutcome, QueueError>,
+) -> Result<Vec<TxEntry>, String> {
+    let (mut found, mut report) = (Vec::new(), TxReport::new());
+    loop {
+        let outcome = give_back(&mut report)
+            .map_err(|error| format!("the items do not come back: {error}"))?;
+        let entries = drain(&mut report);
+        same(
+            "the count of returned items",
+            &usize::from(outcome.returned),
+            &entries.len(),
+        )?;
+        found.extend(entries);
+        holds("more items come back than were queued", found.len() <= most)?;
+        if !outcome.more {
+            return Ok(found);
+        }
+        holds(
+            "an empty report says that more follows",
+            outcome.returned > 0,
+        )?;
+    }
+}
+
 /// A cancel and a close return every item once and in order, also when one
 /// report cannot hold them.
 fn returns<H: Harness>(harness: &mut H) -> Done {
@@ -781,29 +847,13 @@ fn returns<H: Harness>(harness: &mut H) -> Done {
     let tx = &mut side.tx;
     for closes in [false, true] {
         let items = queued(tx, queue, MANY)?;
-        let (mut found, mut report) = (Vec::new(), TxReport::new());
-        loop {
-            let outcome = if closes {
-                tx.close_queue(queue, &mut report)
+        let found = all_back(MANY, |report| {
+            if closes {
+                tx.close_queue(queue, report)
             } else {
-                tx.cancel_pending(queue, &mut report)
+                tx.cancel_pending(queue, report)
             }
-            .map_err(|error| format!("the items do not come back: {error}"))?;
-            let entries = drain(&mut report);
-            same(
-                "the count of returned items",
-                &usize::from(outcome.returned),
-                &entries.len(),
-            )?;
-            found.extend(entries);
-            if !outcome.more {
-                break;
-            }
-            holds(
-                "an empty report says that more follows",
-                outcome.returned > 0,
-            )?;
-        }
+        })?;
         let reason = if closes {
             ReturnReason::QueueClosed
         } else {
@@ -1233,11 +1283,10 @@ fn in_order<H: Harness>(harness: &mut H) -> Done {
         let more = if round == 0 { EACH } else { EACH / 2 };
         for token in 1..=more {
             for (queue, items) in queues.into_iter().zip(&mut items) {
-                has_slot(&mut here, &mut there, queue)?;
                 let bytes = vec![token; usize::from(token % 7).saturating_add(1)];
                 let token = u64::from(token);
                 items.push(Item {
-                    ticket: send(&mut here.tx, queue, token, &bytes)?,
+                    ticket: send_soon(&mut here, &mut there, queue, token, &bytes)?,
                     token,
                     bytes,
                 });

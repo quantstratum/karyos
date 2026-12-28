@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -190,6 +190,8 @@ pub enum Defect {
     TakesPromiseBack,
     /// The gate learns wrongly of what was handed over.
     Handoff(Untrue),
+    /// A cancel always says that more follows, also with nothing to return.
+    EndlessCancel,
 }
 
 /// What [`Defect::Handoff`] tells the gate.
@@ -199,6 +201,11 @@ pub enum Untrue {
     Unsaid,
     /// Nothing in every epoch after the first.
     UnsaidLater,
+    /// Nothing when the gate permits all that it was offered.
+    UnsaidInFull,
+    /// Nothing of every second flush of a queue, which does not ask the gate and
+    /// takes the permit before it for all that it offers.
+    Unasked,
     /// Each handoff twice.
     Twice,
     /// Also one of nothing, when the gate permits nothing.
@@ -399,6 +406,10 @@ struct Device {
     rarely: bool,
     /// Behaves as [`Cable::often_full`] says.
     often_full: bool,
+    /// Behaves as [`Cable::one_by_one`] says.
+    one_by_one: bool,
+    /// Behaves as [`Cable::faltering`] says.
+    faltering: bool,
     /// The endpoints that opened, with their inboxes.
     opened: Vec<(InstanceId, Weak<Inbox>)>,
     /// A port has not seen yet that an endpoint which is gone left it nothing.
@@ -615,6 +626,7 @@ impl Handle {
         match untrue {
             Some(Untrue::Unsaid) => return,
             Some(Untrue::UnsaidLater) if epoch != BackendEpoch::FIRST => return,
+            Some(Untrue::UnsaidInFull) if usize::from(handoff.count) == offered => return,
             Some(Untrue::Twice) => gate.handed_over(handoff),
             Some(Untrue::Timeless) => (handoff.t0, handoff.t1) = (None, None),
             Some(Untrue::OtherClock) => (handoff.t0, handoff.t1) = (Some(now), Some(now)),
@@ -623,7 +635,15 @@ impl Handle {
                 handoff.t1 = handoff.t0.map(|t0| t0.saturating_sub(1));
             }
             Some(Untrue::Offered) => handoff.count = u16::try_from(offered).unwrap_or(u16::MAX),
-            Some(Untrue::UnsaidLater | Untrue::Denied | Untrue::Stayed | Untrue::Lost) | None => {}
+            Some(
+                Untrue::UnsaidLater
+                | Untrue::UnsaidInFull
+                | Untrue::Unasked
+                | Untrue::Denied
+                | Untrue::Stayed
+                | Untrue::Lost,
+            )
+            | None => {}
         }
         gate.handed_over(handoff);
     }
@@ -743,6 +763,23 @@ impl Cable {
     #[must_use]
     pub fn often_full(self) -> Self {
         lock(&self.device.0).often_full = true;
+        self
+    }
+
+    /// This end as a device that offers its gate one datagram for each flush.
+    #[must_use]
+    pub fn one_by_one(self) -> Self {
+        lock(&self.device.0).one_by_one = true;
+        self
+    }
+
+    /// This end as a device whose ring and link fail for a moment. Of every five
+    /// flushes of a queue the first one finds no room, if the gate permits it, and
+    /// does not tell the gate. The second one finds no link and returns what it
+    /// would offer. Every third claim finds no link either.
+    #[must_use]
+    pub fn faltering(self) -> Self {
+        lock(&self.device.0).faltering = true;
         self
     }
 
@@ -1299,6 +1336,7 @@ impl Seat for TxSeat {
             free,
             missing,
             claims: 0,
+            asked: 0,
             carried: 0,
             late: Vec::new(),
             used: Vec::new(),
@@ -1402,6 +1440,10 @@ struct Queue {
     config: TxQueueConfig,
     destination: SocketAddr,
     pending: VecDeque<Pending>,
+    /// Its flushes, for an end that falters.
+    flushes: u32,
+    /// The gate permitted its last flush, for [`Untrue::Unasked`].
+    permitted: bool,
 }
 
 /// The TX half.
@@ -1419,6 +1461,8 @@ pub struct Tx {
     missing: Vec<u32>,
     /// Claims made: the generation of every slot.
     claims: u64,
+    /// Claims asked for, for an end that falters.
+    asked: u32,
     /// Datagrams sent.
     carried: u64,
     /// What [`Defect::LeavesLate`] sends with the next flush.
@@ -1572,6 +1616,10 @@ impl TxBackend for Tx {
         {
             return Err(ClaimError::NotActive);
         }
+        self.asked = self.asked.wrapping_add(1);
+        if lock(&self.common.place.device.0).faltering && self.asked.is_multiple_of(3) {
+            return Err(ClaimError::NotActive);
+        }
         let open = self.queue(queue).map_err(|_| ClaimError::UnknownQueue)?;
         let (most, waiting) = (open.config.max_pending.get(), open.pending.len());
         if len == 0 {
@@ -1634,7 +1682,16 @@ impl TxBackend for Tx {
             return outcome;
         }
         let device = &self.common.place.device;
-        let most = if device.has(Defect::IgnoresCount) {
+        let (one_by_one, faltering) = {
+            let device = lock(&device.0);
+            (device.one_by_one, device.faltering)
+        };
+        queue.flushes = queue.flushes.wrapping_add(1);
+        // Which of its five flushes this is.
+        let turn = if faltering { queue.flushes % 5 } else { 0 };
+        let most = if one_by_one {
+            1
+        } else if device.has(Defect::IgnoresCount) {
             TX_REPORT_CAPACITY
         } else {
             TX_REPORT_CAPACITY.min(usize::from(request.max_datagrams.get()))
@@ -1652,7 +1709,7 @@ impl TxBackend for Tx {
         }
         let offered = tokens.len();
         let asks = device.has(Defect::AsksWithoutLink) && offered > 0;
-        if device.link_down(source) && !asks {
+        if (device.link_down(source) || turn == 2) && !asks {
             let reason = ReturnReason::LinkDown;
             for item in queue.pending.drain(..offered) {
                 let entry = item.entry(TxItemOutcome::Returned { reason });
@@ -1683,17 +1740,23 @@ impl TxBackend for Tx {
             tokens.reverse();
             lengths.reverse();
         }
-        let decision = gate.check(&Exposure {
-            authority: if device.has(Defect::WrongAuthority) {
-                Authority::FIRST
-            } else {
-                queue.config.authority
-            },
-            route: queue.config.route,
-            epoch,
-            tokens: &tokens,
-            lengths: &lengths,
-        });
+        let unasked = device.has(Defect::Handoff(Untrue::Unasked)) && queue.permitted;
+        let all = u16::try_from(offered).ok().and_then(NonZeroU16::new);
+        let decision = match all {
+            Some(count) if unasked => GateDecision::Permit { count },
+            _ => gate.check(&Exposure {
+                authority: if device.has(Defect::WrongAuthority) {
+                    Authority::FIRST
+                } else {
+                    queue.config.authority
+                },
+                route: queue.config.route,
+                epoch,
+                tokens: &tokens,
+                lengths: &lengths,
+            }),
+        };
+        queue.permitted = !unasked && matches!(decision, GateDecision::Permit { .. });
         let permitted = match decision {
             // A broken gate: nothing is exposed, as after a denial.
             GateDecision::Permit { count } if usize::from(count.get()) > offered => {
@@ -1727,7 +1790,10 @@ impl TxBackend for Tx {
         let names = later || device.has(Defect::ReleasesAgain);
         // What the device takes of the permitted head.
         let mut taken = permitted;
-        let mut tells = true;
+        let mut tells = !unasked;
+        if permitted > 0 && turn == 1 {
+            (taken, tells) = (0, false);
+        }
         if permitted > 0 && permitted < offered {
             let often_full = lock(&device.0).often_full;
             self.partial = self.partial.wrapping_add(1);
@@ -1741,9 +1807,9 @@ impl TxBackend for Tx {
             if device.has(Defect::Handoff(Untrue::Stayed)) {
                 taken = 0;
             }
-            if taken < permitted {
-                outcome.stop = FlushStop::WouldBlock;
-            }
+        }
+        if taken < permitted {
+            outcome.stop = FlushStop::WouldBlock;
         }
         let rarely = lock(&device.0).rarely;
         let mut leaving = Vec::with_capacity(taken);
@@ -1912,7 +1978,9 @@ impl TxBackend for Tx {
         {
             self.leak(open);
         }
-        self.give_back(queue, report, ReturnReason::Cancelled)
+        let mut outcome = self.give_back(queue, report, ReturnReason::Cancelled)?;
+        outcome.more |= self.common.place.device.has(Defect::EndlessCancel);
+        Ok(outcome)
     }
 }
 
@@ -1982,6 +2050,8 @@ impl TxHalf for Tx {
             config,
             destination,
             pending: VecDeque::new(),
+            flushes: 0,
+            permitted: false,
         });
         Ok(id)
     }

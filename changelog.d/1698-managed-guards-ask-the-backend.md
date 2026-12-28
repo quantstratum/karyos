@@ -15,6 +15,7 @@
   are not managed work over every backend as before (karyos#1698).
 - The conformance suite of the backend contract has two more cases: the answer
   does not change, and with `true` the gate learns once of each permitted flush
-  that exposes anything, with its times. `SenderGate::handed_over` says so too,
+  that exposes anything, with its times, and just the submitted part of what it
+  permitted arrives. `SenderGate::handed_over` says so too,
   and that `Handoff::count` is the length of the permitted prefix. A backend that
   answers `false` passes both cases (karyos#1698).

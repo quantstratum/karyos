@@ -46,17 +46,44 @@ fn answer<H: Harness>(harness: &mut H) -> Done {
     again(&ended(side, &[])?, "after a retirement")
 }
 
-/// A gate that reads the clock at its check, as that of a managed guard does.
-struct Measured {
-    permit: Permit,
-    checked: u64,
+/// How much of an offer a gate permits.
+#[derive(Debug, Clone, Copy)]
+enum Plan {
+    AtMost(u16),
+    All,
+    Nothing,
+}
+
+/// One answer of the gate: when it read the clock, what it was offered, and how
+/// many of these it permitted.
+struct Decision {
+    at: u64,
+    tokens: Vec<u64>,
+    permit: usize,
+}
+
+/// A gate that reads the clock at its check, as that of a managed guard does, and
+/// never permits more than it is offered. It keeps its answers and what it is told.
+struct Recorder {
+    plan: Plan,
+    decisions: Vec<Decision>,
     handoffs: Vec<Handoff>,
 }
 
-impl SenderGate for Measured {
+impl SenderGate for Recorder {
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
-        self.checked = host_monotonic_ns();
-        self.permit.check(candidate)
+        let at = host_monotonic_ns();
+        let tokens: Vec<_> = candidate.tokens.iter().map(|token| token.get()).collect();
+        let permit = match self.plan {
+            Plan::AtMost(most) => tokens.len().min(usize::from(most)),
+            Plan::All => tokens.len(),
+            Plan::Nothing => 0,
+        };
+        self.decisions.push(Decision { at, tokens, permit });
+        u16::try_from(permit)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .map_or(GateDecision::Deny, |count| GateDecision::Permit { count })
     }
 
     fn handed_over(&mut self, handoff: Handoff) {
@@ -64,154 +91,242 @@ impl SenderGate for Measured {
     }
 }
 
-/// Each permitted flush that exposes anything tells the gate once, with the
-/// length of the permitted prefix and times of the clock of the check that lie
-/// between the check and the end of the flush. One that is denied does not. In the
-/// first epoch and in the next.
+/// One flush: what its gate knows, what it reported, and when it was over.
+struct Flushed {
+    gate: Recorder,
+    entries: Vec<TxEntry>,
+    stop: FlushStop,
+    end: u64,
+}
+
+/// What everyone saw of one queue: the gates and the reports of its flushes, what a
+/// cancel gave back, and what arrived. [`agrees`](Self::agrees) compares them, and
+/// nothing before it judges a flush. So a flush may find no room or no link, may
+/// submit a part, and may offer one datagram at a time.
+#[derive(Default)]
+struct Record {
+    items: Vec<Item>,
+    flushes: Vec<Flushed>,
+    back: Vec<TxEntry>,
+    arrived: Vec<Arrived>,
+}
+
+/// Datagrams that wait before each flush.
+const WAITING: usize = 3;
+
+impl Record {
+    /// Offers the queue once more, with [`WAITING`] items in it. Gives something once
+    /// the gate has denied, for [`Plan::Nothing`], or a datagram was submitted.
+    /// `waiting` has the items that are still in the queue.
+    fn offer(
+        &mut self,
+        tx: &mut impl TxHalf,
+        queue: TxQueueId,
+        plan: Plan,
+        waiting: &mut Vec<TxTicket>,
+    ) -> Result<Option<Vec<TxTicket>>, String> {
+        while waiting.len() < WAITING {
+            let token = u64::try_from(self.items.len()).unwrap_or(u64::MAX);
+            let bytes = format!("measured {token}").into_bytes();
+            let Some(ticket) = try_send(tx, queue, token, &bytes)? else {
+                return Ok(None);
+            };
+            waiting.push(ticket);
+            self.items.push(Item {
+                ticket,
+                token,
+                bytes,
+            });
+        }
+        let request = FlushRequest {
+            queue,
+            max_datagrams: NonZeroU16::MAX,
+            max_bytes: u32::MAX,
+        };
+        let mut gate = Recorder {
+            plan,
+            decisions: Vec::new(),
+            handoffs: Vec::new(),
+        };
+        let mut report = TxReport::new();
+        let stop = tx.flush(request, &mut gate, &mut report).stop;
+        let end = host_monotonic_ns();
+        let entries = drain(&mut report);
+        waiting.retain(|ticket| {
+            !entries.iter().any(|entry| {
+                entry.ticket == *ticket && !matches!(entry.outcome, TxItemOutcome::Pending { .. })
+            })
+        });
+        let submitted: Vec<_> = submitted_of(&entries).collect();
+        let done = match plan {
+            Plan::Nothing => !gate.decisions.is_empty(),
+            Plan::AtMost(_) | Plan::All => !submitted.is_empty(),
+        };
+        self.flushes.push(Flushed {
+            gate,
+            entries,
+            stop,
+            end,
+        });
+        // Also when it is not what the plan waits for: a reset can name it.
+        Ok((done || !submitted.is_empty()).then_some(submitted))
+    }
+
+    /// How often `item` arrived.
+    fn arrivals(&self, item: &Item) -> usize {
+        self.arrived
+            .iter()
+            .filter(|came| came.bytes == item.bytes)
+            .count()
+    }
+
+    /// The one rule: what a report says was submitted is a head that the gate of the
+    /// same flush permitted, the gate learns of it once, and just that arrives.
+    fn agrees(&self) -> Done {
+        for flushed in &self.flushes {
+            self.flush_agrees(flushed)?;
+        }
+        let entries = || {
+            let of_flushes = self.flushes.iter().flat_map(|flushed| &flushed.entries);
+            of_flushes.chain(&self.back)
+        };
+        for item in &self.items {
+            // The last entry: before it the item was still in the queue.
+            let last = entries().rfind(|entry| entry.ticket == item.ticket);
+            let last = last.map(|entry| entry.outcome);
+            let arrived = self.arrivals(item);
+            let right = match last {
+                Some(TxItemOutcome::Submitted { .. }) => arrived == 1,
+                Some(TxItemOutcome::Unknown) => arrived <= 1,
+                Some(TxItemOutcome::Returned { .. } | TxItemOutcome::Pending { .. }) | None => {
+                    arrived == 0
+                }
+            };
+            holds(
+                &format!(
+                    "item {} arrived {arrived} times, and its last report is {last:?}",
+                    item.token
+                ),
+                right,
+            )?;
+        }
+        let known = |came: &&Arrived| self.items.iter().any(|item| item.bytes == came.bytes);
+        match self.arrived.iter().find(|came| !known(came)) {
+            Some(came) => Err(format!("something else arrived: {came:?}")),
+            None => Ok(()),
+        }
+    }
+
+    fn flush_agrees(&self, flushed: &Flushed) -> Done {
+        let Recorder {
+            plan,
+            decisions,
+            handoffs,
+        } = &flushed.gate;
+        let what = format!(
+            "a flush with a permit of {plan:?} that stops with {:?}",
+            flushed.stop
+        );
+        holds(
+            &format!("{what} asks the gate more than once"),
+            decisions.len() <= 1,
+        )?;
+        let decision = decisions.first();
+        let permitted = decision.map_or(&[][..], |asked| {
+            asked.tokens.get(..asked.permit).unwrap_or_default()
+        });
+        let left: Vec<_> = flushed
+            .entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.outcome,
+                    TxItemOutcome::Submitted { .. } | TxItemOutcome::Unknown
+                )
+            })
+            .collect();
+        let tokens: Vec<_> = left.iter().map(|entry| entry.token.get()).collect();
+        holds(
+            &format!("{what} submits {tokens:?}, and its gate permitted {permitted:?}"),
+            permitted.starts_with(&tokens),
+        )?;
+        // Of one that is unknown only its arrival shows that it was exposed.
+        let exposes = left.iter().any(|entry| {
+            let mut items = self.items.iter();
+            entry.outcome != TxItemOutcome::Unknown
+                || items.any(|item| item.ticket == entry.ticket && self.arrivals(item) > 0)
+        });
+        let told: Vec<_> = handoffs
+            .iter()
+            .map(|handoff| usize::from(handoff.count))
+            .collect();
+        // Of a permit that exposed nothing the gate may learn.
+        let silent = told.is_empty() && !exposes;
+        if !silent {
+            let once = if permitted.is_empty() {
+                Vec::new()
+            } else {
+                vec![permitted.len()]
+            };
+            same(&format!("the permits that {what} tells"), &told, &once)?;
+        }
+        for Handoff { t0, t1, .. } in handoffs {
+            let (Some(at), Some(t0), Some(t1)) = (decision.map(|asked| asked.at), *t0, *t1) else {
+                return Err(format!("{what} tells no times: {t0:?}, {t1:?}"));
+            };
+            let times = [at, t0, t1, flushed.end];
+            holds(
+                &format!("the check, t0, t1 and the end of {what} are not in order: {times:?}"),
+                times.is_sorted(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Each permitted flush that exposes anything tells the gate once, with the length
+/// of the permitted prefix and times of the clock of the check that lie between the
+/// check and the end of the flush. One that is denied exposes and tells nothing. In
+/// the first epoch and in the next.
 fn handoffs<H: Harness>(harness: &mut H) -> Done {
     let (mut here, mut there) = both(harness)?;
     if !here.backend.supports_managed_guards() {
         return Ok(());
     }
     for epoch in ["the first epoch", "the epoch after a reset"] {
-        let (route, queue) = open_queue(&mut here.tx, there.local)?;
-        let mut items = Vec::new();
-        let mut exposed = Vec::new();
-        for permit in [0, 1, 2] {
-            exposed.extend(
-                handed(&mut here, &mut there, queue, permit, &mut items).map_err(|error| {
-                    format!("a flush with a permit of {permit} in {epoch}: {error}")
-                })?,
-            );
-        }
-        while here
-            .tx
-            .cancel_pending(queue, &mut TxReport::new())
-            .map_err(|error| format!("the items do not come back: {error}"))?
-            .more
-        {}
-        // What else arrives is the matter of other cases.
-        let seen = before_the_last(&mut here, &mut there)?;
-        for ticket in exposed {
-            let arrived = items.iter().any(|item: &Item| {
-                item.ticket == ticket && seen.iter().any(|came| came.bytes == item.bytes)
-            });
-            holds(
-                &format!("a datagram that a flush submitted in {epoch} does not arrive"),
-                arrived,
-            )?;
-        }
-        close_queue(&mut here.tx, route, queue)?;
+        recorded(&mut here, &mut there)
+            .and_then(|record| record.agrees())
+            .map_err(|error| format!("in {epoch}: {error}"))?;
         here = turned(here, &[])?;
         greet(&mut here, &mut there).map_err(|error| format!("after a reset: {error}"))?;
     }
     Ok(())
 }
 
-/// Offers more than `permit` items until a flush exposes one of the permitted
-/// ones, and gives the tickets of what it exposed. A permit is no exposure: a
-/// flush can find no room, and the next one asks the gate again. With a permit of
-/// 0, until the gate denies. `items` gets what is queued for it.
-fn handed<S: Backend, R: Backend>(
+/// Flushes a new queue under each plan, cancels what is left and closes it. The
+/// denial comes last, so the cancel has something to give back.
+fn recorded<S: Backend, R: Backend>(
     here: &mut Side<S>,
     there: &mut Side<R>,
-    queue: TxQueueId,
-    permit: u16,
-    items: &mut Vec<Item>,
-) -> Result<Vec<TxTicket>, String> {
-    let began = Instant::now();
-    let mut waiting = Vec::new();
-    loop {
-        for _ in waiting.len()..3 {
-            has_slot(here, there, queue)?;
-            let token = u64::try_from(items.len()).unwrap_or(u64::MAX);
-            let bytes = format!("measured {token}").into_bytes();
-            let ticket = send(&mut here.tx, queue, token, &bytes)?;
-            waiting.push(ticket);
-            items.push(Item {
-                ticket,
-                token,
-                bytes,
-            });
-        }
-        let (stop, entries) = told(&mut here.tx, queue, permit)?;
-        waiting.retain(|ticket| {
-            !entries.iter().any(|entry| {
-                entry.ticket == *ticket && !matches!(entry.outcome, TxItemOutcome::Pending { .. })
-            })
-        });
-        let exposed: Vec<_> = submitted_of(&entries).collect();
-        here.sent.extend(&exposed);
-        match stop {
-            FlushStop::GateDenied if permit == 0 => return Ok(exposed),
-            FlushStop::Exposed
-            | FlushStop::ErrorLost
-            | FlushStop::PeerError
-            | FlushStop::WouldBlock
-            | FlushStop::NoBuffers
-            | FlushStop::Interrupted
-            | FlushStop::Queue(QueueError::NotActive)
-                if permit > 0 =>
-            {
-                if !exposed.is_empty() {
-                    return Ok(exposed);
-                }
-            }
-            FlushStop::Queue(QueueError::NotActive) => {}
-            other => return Err(format!("it stops with {other:?}")),
-        }
-        if began.elapsed() >= here.limit {
-            return Err(format!("nothing is exposed within {:?}", here.limit));
-        }
-        here.drive()?;
-        there.drive()?;
-        std::thread::sleep(Duration::from_micros(100));
+) -> Result<Record, String> {
+    let (route, queue) = open_queue(&mut here.tx, there.local)?;
+    let (mut record, mut waiting) = (Record::default(), Vec::new());
+    for plan in [Plan::AtMost(1), Plan::AtMost(2), Plan::All, Plan::Nothing] {
+        let what = format!("a flush does what a permit of {plan:?} lets it do");
+        until(here, there, &what, |here| {
+            let submitted = record.offer(&mut here.tx, queue, plan, &mut waiting)?;
+            here.sent.extend(submitted.iter().flatten());
+            Ok(submitted)
+        })
+        .map_err(|error| {
+            let stop = record.flushes.last().map(|flushed| flushed.stop);
+            format!("{error}; the last flush stopped with {stop:?}")
+        })?;
     }
-}
-
-/// One flush: how it stopped and what it reported. Its gate learns of one handoff
-/// if it exposed anything. Of a permit that exposed nothing it may learn.
-fn told(
-    tx: &mut impl TxHalf,
-    queue: TxQueueId,
-    permit: u16,
-) -> Result<(FlushStop, Vec<TxEntry>), String> {
-    let mut gate = Measured {
-        permit: Permit::new(permit),
-        checked: 0,
-        handoffs: Vec::new(),
-    };
-    let request = FlushRequest {
-        queue,
-        max_datagrams: NonZeroU16::MAX,
-        max_bytes: u32::MAX,
-    };
-    let mut report = TxReport::new();
-    let outcome = tx.flush(request, &mut gate, &mut report);
-    let end = host_monotonic_ns();
-    let entries = drain(&mut report);
-    let exposes = submitted_of(&entries).next().is_some() || outcome.submitted > 0;
-    let asked = gate.permit.asked.len();
-    holds("the gate is asked more than once", asked <= 1)?;
-    let counts: Vec<_> = gate.handoffs.iter().map(|handoff| handoff.count).collect();
-    let silent = counts.is_empty() && !exposes;
-    if !silent {
-        let wanted = if permit == 0 || asked == 0 {
-            Vec::new()
-        } else {
-            vec![permit]
-        };
-        same("the permits of the handoffs", &counts, &wanted)?;
-    }
-    for Handoff { t0, t1, .. } in gate.handoffs {
-        let (Some(t0), Some(t1)) = (t0, t1) else {
-            return Err(format!("a handoff without its times: {t0:?}, {t1:?}"));
-        };
-        let times = [gate.checked, t0, t1, end];
-        holds(
-            &format!("the check, t0, t1 and the end are not in this order: {times:?}"),
-            times.is_sorted(),
-        )?;
-    }
-    Ok((outcome.stop, entries))
+    record.back = all_back(waiting.len(), |report| {
+        here.tx.cancel_pending(queue, report)
+    })?;
+    record.arrived = before_the_last(here, there)?;
+    close_queue(&mut here.tx, route, queue)?;
+    Ok(record)
 }

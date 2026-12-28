@@ -37,6 +37,10 @@ struct Bench {
     rarely: bool,
     /// The ring of the backend under test is often full.
     often_full: bool,
+    /// The backend under test offers one datagram for each flush.
+    one_by_one: bool,
+    /// The ring and the link of the backend under test fail for a moment.
+    faltering: bool,
     /// Says that it causes the faults of the link, and does nothing.
     idle: bool,
     /// How long a reset or a retirement may wait.
@@ -60,6 +64,8 @@ impl Bench {
             later: false,
             rarely: false,
             often_full: false,
+            one_by_one: false,
+            faltering: false,
             idle: false,
             bound: BOUND,
             late: false,
@@ -91,6 +97,12 @@ impl Harness for Bench {
         }
         if self.often_full {
             cable = cable.often_full();
+        }
+        if self.one_by_one {
+            cable = cable.one_by_one();
+        }
+        if self.faltering {
+            cable = cable.faltering();
         }
         self.other = Some(other);
         self.handle = Some(cable.handle());
@@ -204,12 +216,35 @@ fn a_device_that_releases_rarely_passes() {
 /// tell the gate, and one that takes a part of them tells it of the whole permit.
 #[test]
 fn a_device_without_room_tells_the_gate_of_what_it_exposes() {
-    let mut suite = Suite::new(|| Bench {
+    learns_of_each_handoff(|| Bench {
         often_full: true,
         ..Bench::new()
     });
+}
+
+/// A permit is then never less than the offer.
+#[test]
+fn a_device_that_offers_one_datagram_tells_the_gate_of_it() {
+    learns_of_each_handoff(|| Bench {
+        one_by_one: true,
+        ..Bench::new()
+    });
+}
+
+/// A claim that is refused for a moment, a flush that returns its items and one that
+/// finds no room are no failure, for the last datagram neither.
+#[test]
+fn a_device_that_falters_tells_the_gate_of_what_it_exposes() {
+    learns_of_each_handoff(|| Bench {
+        faltering: true,
+        ..Bench::new()
+    });
+}
+
+/// The other cases ask these devices for more than the contract has them give.
+fn learns_of_each_handoff(make: impl FnMut() -> Bench) {
     let name = "managed_guards_learn_of_each_handoff";
-    let outcome = suite.run_one(name).unwrap().outcome;
+    let outcome = Suite::new(make).run_one(name).unwrap().outcome;
     assert!(matches!(outcome, Outcome::Passed), "{outcome:?}");
 }
 
@@ -285,7 +320,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 82] = [
+const DEFECTS: [(Defect, &[&str]); 85] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -325,7 +360,10 @@ const DEFECTS: [(Defect, &[&str]); 82] = [
     (Defect::BrokenGate, &["halves_expose_what_the_gate_permits"]),
     (
         Defect::SendsDenied,
-        &["halves_expose_what_the_gate_permits"],
+        &[
+            "halves_expose_what_the_gate_permits",
+            "managed_guards_learn_of_each_handoff",
+        ],
     ),
     (
         Defect::SendsAll,
@@ -333,11 +371,15 @@ const DEFECTS: [(Defect, &[&str]); 82] = [
             "halves_expose_what_the_gate_permits",
             // It sends the queue in several flushes.
             "halves_return_in_the_order_of_the_commits",
+            "managed_guards_learn_of_each_handoff",
         ],
     ),
     (
         Defect::WrongTokens,
-        &["halves_expose_what_the_gate_permits"],
+        &[
+            "halves_expose_what_the_gate_permits",
+            "managed_guards_learn_of_each_handoff",
+        ],
     ),
     (
         Defect::WrongAuthority,
@@ -383,6 +425,7 @@ const DEFECTS: [(Defect, &[&str]); 82] = [
         &[
             "halves_do_not_send_what_came_back",
             "halves_wait_for_the_link",
+            "managed_guards_learn_of_each_handoff",
         ],
     ),
     (
@@ -624,6 +667,28 @@ const DEFECTS: [(Defect, &[&str]); 82] = [
     (
         Defect::Handoff(Untrue::UnsaidLater),
         &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::UnsaidInFull),
+        &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Unasked),
+        &[
+            "managed_guards_learn_of_each_handoff",
+            "halves_expose_what_the_gate_permits",
+            "halves_stay_within_their_budgets",
+            "halves_return_in_the_order_of_the_commits",
+        ],
+    ),
+    (
+        Defect::EndlessCancel,
+        &[
+            "halves_return_what_they_did_not_send",
+            "managed_guards_learn_of_each_handoff",
+            "halves_do_not_send_what_came_back",
+            "halves_wait_for_the_link",
+        ],
     ),
     (
         Defect::Handoff(Untrue::Twice),
