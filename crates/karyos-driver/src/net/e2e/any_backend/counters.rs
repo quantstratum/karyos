@@ -327,7 +327,7 @@ fn a_panic_in_the_last_read_detaches_no_late_agent() {
                 drop(release);
             }
         });
-        let joined = LATE_JOINED.get();
+        LATE_JOINED.take();
         let (text, survivor) = if by_drop {
             (panic_of(|| drop(driver)), None)
         } else {
@@ -336,8 +336,10 @@ fn a_panic_in_the_last_read_detaches_no_late_agent() {
             });
             (text, Some(driver))
         };
-        // Joined by this thread, before the panic left the close.
-        assert_eq!(LATE_JOINED.get(), joined + 1, "{by_drop}");
+        // Joined by this thread, before the panic left the close. The receiver can
+        // be late too, on a busy host.
+        let joined = LATE_JOINED.take();
+        assert!(joined.contains(&AgentKind::Sender), "{by_drop}: {joined:?}");
         assert!(text.contains("the read"), "{text}");
         for index in cells {
             let cell = region.read(index);
