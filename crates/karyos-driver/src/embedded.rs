@@ -3188,7 +3188,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         }
     }
 
-    /// Guards a stream with `guard` on the control path, before any
+    /// Guards a local stream with `guard` on the control path, before any
     /// publication handle is issued (`quantstratum-docs:
     /// karyos/design/guards-and-abort.md`, Admission, Local streams and
     /// Rate limits). Each handle issued later is bound to the guard's open
@@ -3201,8 +3201,19 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// slot count: its guarded handles share one outcome ring, each with
     /// its own quota of `messages` (ADR-0092).
     ///
+    /// It takes the lanes of [`EmbeddedDriver::add_stream`] and
+    /// [`EmbeddedDriver::add_aggregate`], and none of a network publication:
+    /// the sender of one gets its gate when the publication is added, so the
+    /// guard is given there, with
+    /// [`EmbeddedDriver::add_guarded_network_publication`] or
+    /// [`EmbeddedDriver::add_timed_network_publication`] (karyos#1701). The
+    /// calls that add one with roles, required destinations or an allowlist
+    /// take no guard.
+    ///
     /// # Errors
     ///
+    /// [`DriverError::GuardOnNetworkLane`] for a lane of a network
+    /// publication, guarded or not;
     /// [`DriverError::InvalidPublicationMode`] for an image;
     /// [`DriverError::InvalidConfig`] for a stream already guarded,
     /// one with an issued handle, a concurrent stream of more than 64
@@ -3235,6 +3246,11 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let registration = self.stream_ref(stream)?.aggregate.registration;
         let held = self.rate_policies.get(&registration).copied();
         let found = self.active_stream(stream)?;
+        // Its sender is posted and runs without a gate. A lane that an add
+        // guards is not marked yet.
+        if found.network != NetworkLane::Local {
+            return Err(DriverError::GuardOnNetworkLane { stream: found.id });
+        }
         // A concurrent stream's handles share one ring of `H` slots, its
         // publisher slot count (ADR-0092 decision 3).
         let handles = match found.config.publication {
