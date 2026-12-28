@@ -448,6 +448,19 @@ pub enum DriverError {
     /// design §4). Never a silent fallback.
     #[error("a managed guard cannot use this route: its handoff cannot be bounded")]
     ManagedRouteUnsupported,
+    /// `guard_stream` named a lane of a network publication. A network
+    /// publication takes its guard only at creation, when its sender gate is
+    /// configured (karyos#1701), with
+    /// [`add_guarded_network_publication`](crate::EmbeddedDriver::add_guarded_network_publication)
+    /// or [`add_timed_network_publication`](crate::EmbeddedDriver::add_timed_network_publication).
+    #[error(
+        "stream {stream} is a lane of a network publication, which takes its guard when it is \
+         added: add_guarded_network_publication or add_timed_network_publication"
+    )]
+    GuardOnNetworkLane {
+        /// The stream id.
+        stream: u64,
+    },
     /// A guard of that name already exists.
     #[error("a guard of that name already exists")]
     DuplicateGuard,

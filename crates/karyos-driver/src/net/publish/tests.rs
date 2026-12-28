@@ -1880,6 +1880,13 @@ fn an_awaiting_sender_lane_is_refused_once_an_agent_failed() {
 fn a_refused_add_after_the_swap_is_retried() {
     let mut driver = reincarnating_driver(20_000_000, 64);
     let (handle, lane, _socket) = awaiting_sender(&mut driver);
+    // Its next sender is not there yet, and it takes no guard either (karyos#1701).
+    let guard = driver.guard("net").unwrap();
+    let id = driver.stream_ref(lane).unwrap().id;
+    assert_eq!(
+        driver.guard_stream(lane, guard, 2, None),
+        Err(DriverError::GuardOnNetworkLane { stream: id })
+    );
     let mut taken = None;
     until(&mut driver, |driver| match driver.publication(lane) {
         Err(DriverError::NetworkBusy) => false,
