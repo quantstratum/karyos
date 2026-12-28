@@ -10,7 +10,8 @@ use std::rc::Rc;
 use std::thread::ThreadId;
 
 use karyos_io::backend::driver::{
-    CapabilitySnapshot, ContractVersion, EndpointRequest, Progress, RxHalf, Seat, Seats, TxHalf,
+    BackendCounter, CapabilitySnapshot, ContractVersion, EndpointRequest, Progress, RxHalf, Seat,
+    Seats, TxHalf,
 };
 use karyos_io::backend::{
     BackendEpoch, Budget, CancelOutcome, ClaimError, CompletionHandler, CompletionOutcome,
@@ -50,6 +51,7 @@ pub(crate) enum Call {
     DropEndpoint,
     DropBackend,
     Poll,
+    ReadCounters,
 }
 
 /// The calls so far, each once with its thread, in the order of the first.
@@ -161,6 +163,16 @@ pub(crate) struct Device {
     /// says that these are done, once `landed` is set.
     pub(crate) in_flight: bool,
     pub(crate) landed: bool,
+    /// What the next read of the backend's own counters writes, each place
+    /// that has a value.
+    pub(crate) values: Vec<Option<u64>>,
+    /// The reads, what the last one found in its slice, and whether an
+    /// endpoint had been retired by then.
+    pub(crate) reads: usize,
+    pub(crate) found: Vec<u64>,
+    pub(crate) read_after_retire: bool,
+    /// The next read panics.
+    pub(crate) read_panics: bool,
 }
 
 impl Device {
@@ -172,6 +184,10 @@ impl Device {
 
     pub(crate) fn polls(device: &Mutex<Self>) -> usize {
         device.lock().unwrap().polls
+    }
+
+    pub(crate) fn reads(device: &Mutex<Self>) -> usize {
+        device.lock().unwrap().reads
     }
 
     pub(crate) fn joins(device: &Mutex<Self>) -> usize {
@@ -295,6 +311,8 @@ pub(crate) struct Local<O: SocketOps = S> {
     pub(crate) device: Arc<Mutex<Device>>,
     /// The answer of [`Backend::detach_bound`].
     pub(crate) detach_bound: Option<Duration>,
+    /// The answer of [`Backend::backend_counters`].
+    pub(crate) counters: Vec<BackendCounter>,
 }
 
 impl Local {
@@ -319,6 +337,7 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             refuse: None,
             device: Arc::default(),
             detach_bound: None,
+            counters: Vec::new(),
         }
     }
 
@@ -492,6 +511,29 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
 
     fn isolates_paths(&self) -> bool {
         self.isolates
+    }
+
+    fn backend_counters(&self) -> Vec<BackendCounter> {
+        self.counters.clone()
+    }
+
+    fn read_backend_counters(&mut self, values: &mut [u64]) {
+        self.calls.note(Call::ReadCounters);
+        let retired = !self.calls.threads(Call::Retire).is_empty();
+        let mut device = self.device.lock().unwrap();
+        device.reads += 1;
+        device.read_after_retire = retired;
+        device.found.clear();
+        device.found.extend_from_slice(values);
+        let panics = std::mem::take(&mut device.read_panics);
+        for (place, value) in values.iter_mut().zip(&device.values) {
+            if let Some(value) = value {
+                *place = *value;
+            }
+        }
+        // Not with the lock held, which the drop of the driver takes.
+        drop(device);
+        assert!(!panics, "the read of the counters panics");
     }
 }
 

@@ -236,9 +236,11 @@ pub struct DriverConfig {
     /// Key reads and retries per [`ConflatedSubscription`] poll.
     pub conflated_subscription_budget: ConflationBudget,
     /// Cells of the counters region: the fixed driver counters plus the
-    /// per-stream and per-subscriber position cells. At least the number of
+    /// per-stream and per-subscriber position cells, those of the network and
+    /// at most 128 that its backend names. At least the number of
     /// fixed counters; positions that find no free cell are shown as
-    /// unavailable and counted in `counters unavailable`.
+    /// unavailable and counted in `counters unavailable`, and a counter of the
+    /// backend is left out and counted there.
     pub counters_capacity: usize,
     /// How often the driver samples stream positions into the counters
     /// region, in host `CLOCK_MONOTONIC` nanoseconds, the clock of
@@ -1787,8 +1789,10 @@ impl<B: Backend> EmbeddedDriver<HeapTerms, B> {
     ///
     /// # Errors
     ///
-    /// As [`EmbeddedDriver::with_config`], and
-    /// [`DriverError::BackendWithoutNetwork`] when `config` has no network.
+    /// As [`EmbeddedDriver::with_config`],
+    /// [`DriverError::BackendWithoutNetwork`] when `config` has no network, and
+    /// [`DriverError::BackendCounters`] when a driver does not take the counters
+    /// that the backend names.
     pub fn with_backend(
         config: DriverConfig,
         clock: Box<dyn MonotonicClock>,
@@ -1830,8 +1834,8 @@ impl<B: Backend> EmbeddedDriver<SharedTerms, B> {
     ///
     /// # Errors
     ///
-    /// As [`EmbeddedDriver::with_ipc`], and
-    /// [`DriverError::BackendWithoutNetwork`] when `config` has no network.
+    /// As [`EmbeddedDriver::with_ipc`], and the refusals of a backend as
+    /// [`EmbeddedDriver::with_backend`].
     pub fn with_ipc_backend(
         config: DriverConfig,
         ipc: crate::admission::IpcConfig,
@@ -2007,6 +2011,18 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .network
             .as_ref()
             .map(|network| network_cells(&mut counters, network.threading));
+        // The backend, with the cells of its own counters after all others. A
+        // set that it may not have is refused here, before any agent starts.
+        let network = config
+            .network
+            .as_ref()
+            .zip(network_cells)
+            .map(|(network, cells)| {
+                let backend = backend();
+                let own = crate::backend_counters::BackendCells::allocate(&backend, &mut counters)?;
+                Ok::<_, DriverError>((network, cells, backend, own))
+            })
+            .transpose()?;
         // The conductor loop's spin meter (M5), for whoever drives
         // `do_work`.
         let spin_word = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -2113,11 +2129,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             owned_refusals_overflowed: false,
             capabilities: crate::capabilities::CapabilityCells::default(),
             // Last: a driver that fails to build starts no agent.
-            net: config
-                .network
-                .as_ref()
-                .zip(network_cells)
-                .map(|(network, cells)| crate::net::Network::start(network, cells, backend()))
+            net: network
+                .map(|(network, cells, backend, own)| {
+                    crate::net::Network::start(network, cells, backend, own)
+                })
                 .transpose()?,
         })
     }
@@ -2295,7 +2310,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// Runs a positions sampling pass when `position_sample_interval` has
     /// elapsed (`quantstratum-docs: karyos/design/observability-and-tools.md`),
-    /// then records `now` as the end of this duty cycle.
+    /// with a read of the network backend's own counters before it, outside
+    /// the pass (ADR-0148), and records `now` as the end of this duty cycle.
     fn sample_positions(&mut self) {
         let now = karyos_sys::host_clock::host_monotonic_ns();
         self.counters.set(Event::ConductorDutyAt, now);
@@ -2303,6 +2319,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .positions
             .due(now, self.config.position_sample_interval)
         {
+            if let Some(net) = &mut self.net {
+                net.read_backend_counters();
+            }
             self.positions
                 .sample(now, &mut self.counters, &self.streams, &self.registrations);
         }
@@ -6812,7 +6831,17 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // memory is spent on a network that stops.
         let mut lanes = crate::agents::images::LaneSource::closing();
         let mut shutdown = net.close(&mut lanes);
+        // The last values of the backend's own counters, after the endpoints
+        // were reclaimed as far as a late agent let them. Not while a panic
+        // unwinds through the owner of the driver: it may have come from this
+        // very call, and a second one would abort the process.
+        if !std::thread::panicking() {
+            net.read_backend_counters();
+        }
         for cell in net.take_cells() {
+            self.counters.free(cell);
+        }
+        for cell in net.take_backend_cells() {
             self.counters.free(cell);
         }
         self.record_failed_halves();

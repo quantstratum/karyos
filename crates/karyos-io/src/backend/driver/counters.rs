@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use karyos_sys::counters::MAX_LABEL_LENGTH;
+use karyos_sys::counters::{MAX_LABEL_LENGTH, TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE};
 
 /// Unstable until R-CORE-26. The most counters that one backend value may
 /// name: 128. A higher number is a new minor of the contract, and a lower one a
@@ -64,6 +64,18 @@ pub enum BackendCounterKind {
     Event,
     /// A current value.
     Gauge,
+}
+
+impl BackendCounterKind {
+    /// The type id of the cells of this kind in the counters region of a
+    /// driver, by which a tool knows them.
+    #[must_use]
+    pub const fn type_id(self) -> u64 {
+        match self {
+            Self::Event => TYPE_BACKEND_EVENT,
+            Self::Gauge => TYPE_BACKEND_GAUGE,
+        }
+    }
 }
 
 /// Unstable until R-CORE-26. Why a driver refuses the counters of a backend.

@@ -164,6 +164,18 @@
 //! one is not allocated, `counters unavailable` counts it, and it is not
 //! retried.
 //!
+//! A network backend may name counters of its own, at most 128 (R-CORE-5;
+//! `crate::backend_counters`). Their type ids are
+//! [`TYPE_BACKEND_EVENT`](karyos_sys::counters::TYPE_BACKEND_EVENT) and
+//! [`TYPE_BACKEND_GAUGE`](karyos_sys::counters::TYPE_BACKEND_GAUGE), their
+//! keys those of a driver-wide counter, and their labels the backend's names,
+//! which can be the same as labels above: find a counter of the driver by its
+//! type and keys as well as its label. They are allocated after the agents'
+//! cells, when the driver is created. For one without a free cell `counters
+//! unavailable` counts one, and it is never retried. The conductor stores their
+//! values when it samples the positions, before the pass, and once at the close
+//! of the network, which frees them.
+//!
 //! The cells are allocated once, when the driver is created. A reader
 //! keeps the region alive after the driver is dropped; the driver's
 //! counters then read as pending release with their last values, and
