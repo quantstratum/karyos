@@ -26,7 +26,7 @@
   `Backend::isolates_paths` has to name the interface of an endpoint for groups on a
   specified address in `CapabilitySnapshot::interface`: a path without it is treated
   as one on a shared interface. After a reset the paths are not compared again, as
-  before (karyos#1708, part of karyos#1710; the reset is karyos#1711).
+  before (karyos#1708, karyos#1710; the reset is karyos#1711).
 - **Breaking.** `karyos_io::sockets::path_interface` answers two questions with an
   index: `interface_index`, now the interface that has the address and not the one
   that the routes name, and the new `route_interface`. The function
@@ -34,8 +34,9 @@
   the `etf` route use these too: the interface of their source address is the one that
   has it. A paired path whose address only the loopback interface has, and whose
   datagrams leave over another one, is refused now with
-  `DriverError::UnsupportedChannel`. Both need the `AF_NETLINK` socket
-  (karyos#1708).
+  `DriverError::UnsupportedChannel`. Both need the `AF_NETLINK` socket.
+  The interface of an `etf` publication is looked up once: a second lookup that
+  failed would have sent its frames without their time (karyos#1710).
 - **Breaking.** An endpoint has to be opened for sends to groups:
   `EndpointRequest` and `SocketsConfig` have `group_tx` (`GroupTx`: the TTL and the
   loopback). Without it, or a joined group, `add_route` refuses a group with

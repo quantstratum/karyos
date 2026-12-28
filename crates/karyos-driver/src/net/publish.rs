@@ -792,15 +792,21 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 reason: crate::error::TimedNetworkUnsupported::EtfWithoutRoute,
             });
         }
-        if let Some(options) = timed {
-            let liveness = self.config.network.map(|network| {
-                (
-                    network.agents.image_liveness_timeout,
-                    network.agents.sender_heartbeat_interval,
-                )
-            });
-            timed_supported(channel, options, liveness)?;
-        }
+        // The etf queue is looked up here alone: a second answer could be none,
+        // and the frames would then leave without their time.
+        let etf = match timed {
+            Some(options) => {
+                let liveness = self.config.network.map(|network| {
+                    (
+                        network.agents.image_liveness_timeout,
+                        network.agents.sender_heartbeat_interval,
+                    )
+                });
+                let owner = karyos_io::sockets::path_interface::interface_index;
+                timed_supported(channel, options, liveness, owner)?
+            }
+            None => None,
+        };
         // Redundant paths need sockets isolated per interface; without it
         // they are refused and counted, as for subscriptions.
         if !channel.paths.is_empty() && !net.paths_isolated() {
@@ -942,7 +948,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             path_skew,
             registration,
             auth,
-            etf: etf_queue(channel).filter(|_| timed.is_some()),
+            etf,
         };
         let added = self.attach_sender(&handle, channel, FIRST_INCARNATION, false);
         if let Err(error) = added {
@@ -1646,21 +1652,25 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 }
 
 /// Refuses what a timed network publication does not support yet (P2.11
-/// PR1).
+/// PR1), and gives the etf queue of one on the `etf` route.
+/// `interface_index` names the interface that has an address.
 fn timed_supported(
     channel: &UdpConfig,
     options: karyos_client::schedule::ScheduleOptions,
     liveness: Option<(u64, u64)>,
-) -> Result<(), DriverError> {
+    interface_index: impl FnOnce(IpAddr) -> Option<u32>,
+) -> Result<Option<karyos_io::backend::EtfQueue>, DriverError> {
     use crate::error::TimedNetworkUnsupported as Unsupported;
 
-    let reason = if !channel.paths.is_empty() {
-        Some(Unsupported::Routed)
-    } else if let Some(reason) = etf_refused(channel, options) {
-        Some(reason)
-    } else if options.domain == karyos_client::schedule::ClockDomain::Tai {
-        Some(Unsupported::TaiDomain)
-    } else if liveness.is_some_and(|(liveness, heartbeat)| {
+    let refused = |reason| Err(DriverError::TimedNetworkUnsupported { reason });
+    if !channel.paths.is_empty() {
+        return refused(Unsupported::Routed);
+    }
+    let etf = etf_admitted(channel, options, interface_index).or_else(refused)?;
+    if options.domain == karyos_client::schedule::ClockDomain::Tai {
+        return refused(Unsupported::TaiDomain);
+    }
+    if liveness.is_some_and(|(liveness, heartbeat)| {
         // A lane's last heartbeat can come one interval before its held
         // head: the silence is up to the horizon plus that interval.
         options
@@ -1668,46 +1678,42 @@ fn timed_supported(
             .checked_add(heartbeat)
             .is_none_or(|silence| silence >= liveness)
     }) {
-        Some(Unsupported::HorizonPastLiveness)
-    } else {
-        None
-    };
-    reason.map_or(Ok(()), |reason| {
-        Err(DriverError::TimedNetworkUnsupported { reason })
-    })
+        return refused(Unsupported::HorizonPastLiveness);
+    }
+    Ok(etf)
 }
 
-/// What refuses the `etf` route of `options` on `channel` (ADR-0109
-/// points 2 and 5), if anything: a declaration and the route go together,
-/// on a unicast destination of a Linux driver, with the leaf's `delta` at
-/// most the declared advance. The priority's isolation is checked against
-/// the driver's other etf publications when the endpoint is held.
-fn etf_refused(
+/// The etf queue for the `etf` route of `options` on `channel`, `None`
+/// without that route, or what refuses it (ADR-0109 points 2 and 5): a
+/// declaration and the route go together, on a unicast destination of a
+/// Linux driver, with the leaf's `delta` at most the declared advance. The
+/// priority's isolation is checked against the driver's other etf
+/// publications when the endpoint is held.
+fn etf_admitted(
     channel: &UdpConfig,
     options: karyos_client::schedule::ScheduleOptions,
-) -> Option<crate::error::TimedNetworkUnsupported> {
+    interface_index: impl FnOnce(IpAddr) -> Option<u32>,
+) -> Result<Option<karyos_io::backend::EtfQueue>, crate::error::TimedNetworkUnsupported> {
     use crate::error::TimedNetworkUnsupported as Unsupported;
 
     let advance = options.route.etf_advance();
     match (advance, channel.etf) {
-        (0, None) => None,
-        (0, Some(_)) => Some(Unsupported::EtfWithoutRoute),
-        (_, None) => Some(Unsupported::EtfUndeclared),
+        (0, None) => Ok(None),
+        (0, Some(_)) => Err(Unsupported::EtfWithoutRoute),
+        (_, None) => Err(Unsupported::EtfUndeclared),
         (_, Some(_))
             if !cfg!(target_os = "linux")
                 || !matches!(channel.destination, Destination::Unicast(_)) =>
         {
-            Some(Unsupported::EtfUnavailable)
+            Err(Unsupported::EtfUnavailable)
         }
-        (advance, Some(etf)) => {
-            let delta = u64::try_from(etf.delta.as_nanos()).unwrap_or(u64::MAX);
-            if etf_queue(channel).is_none() {
-                Some(Unsupported::EtfDeclarationInvalid)
-            } else if delta > advance {
-                Some(Unsupported::EtfDeltaAboveAdvance)
-            } else {
-                None
+        (advance, Some(_)) => {
+            let queue =
+                etf_queue(channel, interface_index).ok_or(Unsupported::EtfDeclarationInvalid)?;
+            if u64::from(queue.delta_ns) > advance {
+                return Err(Unsupported::EtfDeltaAboveAdvance);
             }
+            Ok(Some(queue))
         }
     }
 }
@@ -1716,10 +1722,13 @@ fn etf_refused(
 /// the channel's declaration, with the index of the interface that owns
 /// the channel's `interface` address. `None` for a declaration a URI could
 /// not give (a zero `delta` or one of 2^32 ns or more, no interface
-/// address) or an address no interface of this host owns; [`etf_refused`]
-/// refuses those. The declaration is recorded; only the priority reaches
-/// the kernel.
-fn etf_queue(channel: &UdpConfig) -> Option<karyos_io::backend::EtfQueue> {
+/// address), or for an address that no interface of this host owns or whose
+/// owner cannot be asked for; [`etf_admitted`] refuses those. The
+/// declaration is recorded; only the priority reaches the kernel.
+fn etf_queue(
+    channel: &UdpConfig,
+    interface_index: impl FnOnce(IpAddr) -> Option<u32>,
+) -> Option<karyos_io::backend::EtfQueue> {
     let etf = channel.etf?;
     let Some(Interface::Address(address)) = channel.interface else {
         return None;
@@ -1728,7 +1737,7 @@ fn etf_queue(channel: &UdpConfig) -> Option<karyos_io::backend::EtfQueue> {
         .ok()
         .filter(|delta| *delta > 0)?;
     Some(karyos_io::backend::EtfQueue::new(
-        karyos_io::sockets::path_interface::interface_index(address)?,
+        interface_index(address)?,
         etf.priority,
         delta_ns,
     ))

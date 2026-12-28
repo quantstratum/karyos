@@ -3053,6 +3053,43 @@ fn the_etf_route_is_refused_without_its_declaration() {
     assert!(other.is_ok(), "{other:?}");
 }
 
+/// The interface of an etf publication is looked up once, and the queue that was
+/// checked is the one it gets: a later lookup can fail while the address is fine.
+/// One that fails at once refuses the publication.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_etf_publication_keeps_the_queue_that_was_checked() {
+    use karyos_client::schedule::{ScheduleOptions, TimedRoute};
+    use karyos_protocol::channel::EtfDeclaration;
+
+    let channel = UdpConfig {
+        interface: Some(Interface::Address(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+        etf: Some(EtfDeclaration {
+            priority: 3,
+            delta: Duration::from_nanos(100_000),
+        }),
+        ..channel(Destination::Unicast("127.0.0.1:9".parse().unwrap()))
+    };
+    let options = ScheduleOptions::default().with_route(TimedRoute::Etf { advance: 500_000 });
+    let mut asked = 0;
+    let mut once = |address| {
+        asked += 1;
+        assert_eq!(address, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        (asked == 1).then_some(7)
+    };
+    assert_eq!(
+        super::timed_supported(&channel, options, None, &mut once),
+        Ok(Some(karyos_io::backend::EtfQueue::new(7, 3, 100_000)))
+    );
+    assert_eq!(
+        super::timed_supported(&channel, options, None, &mut once),
+        Err(DriverError::TimedNetworkUnsupported {
+            reason: crate::error::TimedNetworkUnsupported::EtfDeclarationInvalid,
+        })
+    );
+    assert_eq!(asked, 2, "once for each publication");
+}
+
 /// ADR-0109 (#625): the `etf` route is set only by a network
 /// publication's creation, which checks it: the public `schedule_stream`
 /// refuses it, typed, on any lane.
