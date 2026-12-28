@@ -755,12 +755,11 @@ const LATER_RETRY_INTERVAL_NS: u64 = 10_000_000;
 /// later path or NAK control group before giving up and counting a failure.
 const LATER_RETRY_MAX_ATTEMPTS: u16 = 500;
 
-#[allow(
-    clippy::manual_saturating_arithmetic,
-    reason = "retry deadline clamps at u64::MAX if the monotonic clock is near overflow"
-)]
 fn retry_deadline(now: u64) -> u64 {
-    now.checked_add(LATER_RETRY_INTERVAL_NS).unwrap_or(u64::MAX)
+    let Some(deadline) = now.checked_add(LATER_RETRY_INTERVAL_NS) else {
+        return u64::MAX;
+    };
+    deadline
 }
 
 fn advance_retry(attempts: &mut u16, next_try_ns: &mut u64, now: u64) -> bool {
@@ -2229,7 +2228,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 return (DriverError::GroupTxUnsupported { field }, None);
             }
             let (errno, in_use) = match error {
-                crate::agents::endpoints::EndpointError::Agent(_) => {
+                crate::agents::endpoints::EndpointError::Agent(
+                    crate::agents::AgentError::Busy(_),
+                ) => {
                     return (DriverError::NetworkBusy, None);
                 }
                 crate::agents::endpoints::EndpointError::Open(open) => (

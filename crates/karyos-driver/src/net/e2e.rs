@@ -1883,6 +1883,144 @@ fn nak_copies_reach_the_control_group(name: &str, by_uri: bool) {
     assert!(b.group_nak_copies >= 2, "{b:?}");
 }
 
+/// #1606: when a receiver image already exists before a pending control group
+/// joins via `SetControlGroup`, existing images are updated to use the group
+/// and still receive NAK copies through it.
+#[test]
+#[cfg(target_os = "linux")]
+fn nak_copies_reach_control_group_when_image_exists_before_join() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    if let Err(why) = multicast_probe() {
+        crate::test_ports::skipped(
+            "host",
+            format_args!("nak_copies_reach_control_group_when_image_exists_before_join: {why}"),
+        );
+        return;
+    }
+
+    struct SharedStepClock(Arc<AtomicU64>);
+    impl crate::Clock for SharedStepClock {
+        fn now_ns(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 5)), free_port());
+    let control = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 6)), free_port());
+    let clock_ns = Arc::new(AtomicU64::new(1_000_000_000));
+    let mk_driver = || {
+        EmbeddedDriver::with_clock(
+            DriverConfig {
+                network: Some(NetworkConfig {
+                    threading: ThreadingMode::Shared,
+                    ..NetworkConfig::default()
+                }),
+                ..DriverConfig::default()
+            },
+            Box::new(SharedStepClock(Arc::clone(&clock_ns))),
+        )
+        .unwrap()
+    };
+
+    let channel_with_ctrl = UdpConfig {
+        retransmit_window: None,
+        nak_control: vec![control],
+        linger: None,
+        path_skew: None,
+        destination: Destination::Multicast { group, ttl: None },
+        interface: None,
+        paths: Vec::new(),
+        reliable: true,
+        flow_control: None,
+        security: Security::Trusted,
+        etf: None,
+    };
+    let ctrl_only = UdpConfig {
+        retransmit_window: None,
+        nak_control: Vec::new(),
+        linger: None,
+        path_skew: None,
+        destination: Destination::Multicast {
+            group: control,
+            ttl: None,
+        },
+        interface: None,
+        paths: Vec::new(),
+        reliable: false,
+        flow_control: None,
+        security: Security::Trusted,
+        etf: None,
+    };
+
+    let (mut a, mut b, mut c) = (mk_driver(), mk_driver(), mk_driver());
+
+    // Keep `control` retiring on `b` so `b`'s control group join is pending.
+    let temp = b.add_network_subscription(99, &ctrl_only).unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(temp).unwrap();
+    let _ = b.do_work().unwrap();
+
+    let _ = b.add_network_subscription(10, &channel_with_ctrl).unwrap();
+    assert!(
+        b.net.as_ref().unwrap().subscriptions[0].pending_controls[0].is_some(),
+        "control group should be pending retry on b"
+    );
+    let _ = c.add_network_subscription(10, &channel_with_ctrl).unwrap();
+    let publication = a
+        .add_network_publication(aggregate(10, 3, 1), &channel_with_ctrl)
+        .unwrap();
+
+    // Establish the image on `b` and `c` BEFORE `b`'s control group joins.
+    let mut image = None;
+    pump(&mut [&mut a, &mut b, &mut c], |drivers| {
+        image = drivers[1].network_image(10, 3);
+        image.is_some() && drivers[2].network_image(10, 3).is_some()
+    });
+    assert!(
+        b.net.as_ref().unwrap().subscriptions[0].pending_controls[0].is_some(),
+        "image should exist while control group is still pending"
+    );
+
+    // Advance the clock past the 10ms retry interval so `b`'s control group
+    // joins and sends `SetControlGroup` to update the existing image.
+    clock_ns.fetch_add(20_000_000, Ordering::Relaxed);
+    pump(&mut [&mut a, &mut b, &mut c], |drivers| {
+        drivers[1].net.as_ref().unwrap().subscriptions[0].pending_controls[0].is_none()
+    });
+    assert_eq!(b.network_control_join_failures(), 0);
+
+    let mut reader = b
+        .subscribe_aggregate(&image.unwrap(), Role::Required)
+        .unwrap();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    shared(&mut b).receiver.drop_data(&[1]);
+    shared(&mut a).sender.ignore_naks();
+    let mut sent = 0u32;
+    let counters =
+        |driver: &EmbeddedDriver| driver.net.as_ref().unwrap().receiver_counters().unwrap();
+    pump(&mut [&mut a, &mut b, &mut c], |drivers| {
+        while sent < 8
+            && matches!(
+                lane.offer(&[7u8; 1000]).unwrap(),
+                OfferOutcome::Accepted { .. }
+            )
+        {
+            sent += 1;
+        }
+        let _ = reader.poll(|_, _, _| {}, BUDGET);
+        let (b, c) = (counters(&*drivers[1]), counters(&*drivers[2]));
+        b.nak_cycles >= 2 && b.naks >= 2 && c.group_naks >= 1
+    });
+    let b = counters(&b);
+    assert!(b.group_nak_copies >= 2, "{b:?}");
+}
+
 mod linger;
 
 mod netem;

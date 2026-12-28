@@ -3656,3 +3656,47 @@ fn exhausted_later_path_retries_stop_and_count_failure() {
     b.remove_network_subscription(sub).unwrap();
     let _ = b.close_network();
 }
+
+/// #1606 R2: when a second `AddSubscription` on the same channel is refused
+/// because the receiver's ring is full (`NetworkBusy`), it must not leak a
+/// reference in the control group table; removing the first subscription drops
+/// `network_control_groups_in_use()` back to 0.
+#[test]
+fn refused_add_after_control_hold_releases_control_group_slot() {
+    if !multicast_joins() {
+        return;
+    }
+    let data_port = free_port();
+    let ctrl_port = free_port();
+    let group: SocketAddr = format!("239.1.2.7:{data_port}").parse().unwrap();
+    let control_group: SocketAddr = format!("239.1.2.8:{ctrl_port}").parse().unwrap();
+
+    let mut b = driver(ThreadingMode::Shared);
+    let mut cfg = UdpConfig {
+        destination: Destination::Multicast { group, ttl: None },
+        interface: Some(Interface::Address(LOOPBACK)),
+        reliable: true,
+        ..channel(group)
+    };
+    cfg.nak_control = vec![control_group];
+
+    let sub1 = b.add_network_subscription(10, &cfg).unwrap();
+    assert_eq!(b.network_control_groups_in_use(), 1);
+
+    assert!(b.net.as_ref().unwrap().fill_receiver_ring() > 0);
+    assert_eq!(
+        b.add_network_subscription(11, &cfg),
+        Err(crate::DriverError::NetworkBusy)
+    );
+
+    // Drain the full receiver ring before removing `sub1`.
+    for _ in 0..50 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(sub1).unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    assert_eq!(b.network_control_groups_in_use(), 0);
+    let _ = b.close_network();
+}

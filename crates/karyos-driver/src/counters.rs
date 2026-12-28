@@ -433,8 +433,9 @@ pub(crate) enum Event {
     /// Network trace journals whose agent may still append
     /// (`trace-network.md`, NT-3).
     NetworkTraceJournalsOpen,
-    /// Configured later paths of active subscriptions currently missing
-    /// (karyos#1606).
+    /// Driver-wide count of configured later paths of active subscriptions
+    /// that have not yet opened (excludes later paths whose endpoint fails
+    /// after opening and missing control groups) (karyos#1606).
     NetworkPathsMissing,
     /// Network trace journals refused: over `max_network_journal_bytes`,
     /// no free table entry (`trace-network.md` §4), or not taken by their
