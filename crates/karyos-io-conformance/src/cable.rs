@@ -205,6 +205,12 @@ pub enum Defect {
     NoDropsToTell,
     /// A queue goes on with claims and flushes while its close still returns items.
     ServesWhileClosing,
+    /// Releases later, and calls a pool without a free slot exhausted for good.
+    NamesNoWay,
+    /// Releases later, and once no slot was free none comes back before a reset.
+    StaysDry,
+    /// Every claim of a slot has the same generation.
+    SameGeneration,
 }
 
 /// What [`Defect::Handoff`] tells the gate.
@@ -725,7 +731,10 @@ impl Cable {
     /// An end with `defect`.
     #[must_use]
     pub fn with(self, defect: Defect) -> Self {
-        lock(&self.device.0).defect = Some(defect);
+        let mut device = lock(&self.device.0);
+        device.defect = Some(defect);
+        device.later |= matches!(defect, Defect::NamesNoWay | Defect::StaysDry);
+        drop(device);
         self
     }
 
@@ -1368,6 +1377,7 @@ impl Seat for TxSeat {
             held: Vec::new(),
             partial: 0,
             last: None,
+            dry: false,
         })
     }
 
@@ -1503,6 +1513,8 @@ pub struct Tx {
     partial: u32,
     /// The last datagram that was submitted.
     last: Option<TxEntry>,
+    /// A claim found no free slot, for [`Defect::StaysDry`].
+    dry: bool,
 }
 
 impl Tx {
@@ -1671,8 +1683,21 @@ impl TxBackend for Tx {
             // The lowest one last.
             self.free.sort_unstable_by(|one, other| other.cmp(one));
         }
-        let slot = self.free.pop().ok_or(ClaimError::PoolExhausted)?;
+        let dry = self.dry && self.common.place.device.has(Defect::StaysDry);
+        let Some(slot) = self.free.pop().filter(|_| !dry) else {
+            self.dry = true;
+            return Err(if self.common.place.device.has(Defect::NamesNoWay) {
+                ClaimError::IdentityExhausted
+            } else {
+                ClaimError::PoolExhausted
+            });
+        };
         self.claims = generation.get();
+        let generation = if self.common.place.device.has(Defect::SameGeneration) {
+            NonZeroU64::MIN
+        } else {
+            generation
+        };
         Ok(Frame {
             tx: self,
             queue,

@@ -1023,9 +1023,9 @@ pub trait TxBackend {
     /// # Errors
     ///
     /// Returns a [`ClaimError`], checked in this order: `NotActive`,
-    /// `UnknownQueue`, `Empty`, `TooLarge`, `QueueFull`; then
-    /// `IdentityExhausted` when no slot is free and slots were retired for
-    /// generation overflow, `PoolExhausted` otherwise.
+    /// `UnknownQueue`, `Empty`, `TooLarge`, `QueueFull`; then, when no slot is
+    /// free, `IdentityExhausted` or `PoolExhausted`, as [`ClaimError`] tells them
+    /// apart.
     fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Self::Frame<'_>, ClaimError>;
 
     /// Offers a head prefix of one queue to `gate` once and exposes at most
@@ -1242,11 +1242,10 @@ pub struct CancelOutcome {
 ///
 /// Checked in this order (3.6), which is not the declaration order:
 /// `NotActive`, `UnknownQueue`, `Empty`, `TooLarge`, `QueueFull`. If no
-/// slot is free after that, the result is `IdentityExhausted` when only
-/// slots retired for generation overflow keep the pool dry, and
-/// `PoolExhausted` when a reset would free a quarantined slot. Quarantined
-/// slots stay charged to their queue, so the pool runs dry only after
-/// retirement.
+/// slot is free after that, the result is `PoolExhausted` as long as a
+/// submitted item or a quarantined slot can give one back, and
+/// `IdentityExhausted` when slots were retired for generation overflow and
+/// neither can.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ClaimError {
@@ -1262,14 +1261,19 @@ pub enum ClaimError {
         max: u16,
     },
     /// The queue already holds `max_pending` claimed, pending and
-    /// quarantined slots.
+    /// quarantined slots. A backend may count here also the submitted items of the
+    /// queue whose storage it has not released yet; a completion then makes room.
     #[error("queue is full at {max_pending} claimed and pending frames")]
     QueueFull {
         /// The queue's capacity.
         max_pending: u16,
     },
-    /// No slot is free, but a reset would free a quarantined one.
-    /// Reachable only after slot retirement.
+    /// No slot is free now, and a later claim can succeed: the caller waits and
+    /// needs no reset. In a backend that releases storage later
+    /// ([`Release::Deferred`]) this is part of normal work: the submitted items have
+    /// all the slots, and the next completions free some. A quarantined slot comes
+    /// back with a reset only. A backend that releases at the submission gets here
+    /// only after slots were retired.
     #[error("tx slot pool exhausted")]
     PoolExhausted,
     /// The queue is closed or the handle is stale.
@@ -1279,8 +1283,10 @@ pub enum ClaimError {
     /// link to return ([`TxBackend`], "While the link is down").
     #[error("endpoint is not active")]
     NotActive,
-    /// No slot is free, slots were retired for generation overflow and
-    /// none is quarantined, so no reset frees one. A later release of a
+    /// No slot is free, slots were retired for generation overflow, and no
+    /// submitted item and no quarantined slot has one to give back, so neither a
+    /// completion nor a reset frees one. Never for a pool that is only in use:
+    /// that is [`PoolExhausted`](Self::PoolExhausted). A later release of a
     /// claimed or pending slot makes claims succeed again; the state is
     /// terminal only once every slot is retired (design 3.2 and 3.6).
     #[error("tx slot identities exhausted")]

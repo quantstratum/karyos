@@ -2,6 +2,7 @@
 
 //! The halves of an endpoint, and its life, without a driver.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::ops::ControlFlow;
@@ -63,6 +64,11 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         case("halves_expose_what_the_gate_permits", &[PEER], permits),
         case("halves_stay_within_their_budgets", &[PEER], budgets),
         case("halves_release_what_they_sent_once", &[PEER], releases),
+        case(
+            "halves_get_slots_back_without_a_reset",
+            &[PEER],
+            slots_come_back,
+        ),
         case("halves_do_not_send_what_came_back", &[PEER], came_back),
         case("halves_open_again_after_a_reset", &[PEER], reopens),
         case(
@@ -1252,6 +1258,64 @@ fn releases<H: Harness>(harness: &mut H) -> Done {
         std::thread::sleep(Duration::from_micros(100));
     }
     Ok(())
+}
+
+/// Whether a claim that fails so can succeed later without a reset, when the items
+/// before it were submitted.
+const fn waits(error: ClaimError) -> bool {
+    matches!(
+        error,
+        ClaimError::PoolExhausted | ClaimError::QueueFull { .. } | ClaimError::NotActive
+    )
+}
+
+/// Submitted items can have all the slots. A claim then says that it is a matter of
+/// time, and one succeeds later, with polls alone. In a backend that releases each
+/// item with its submission every claim succeeds. A slot that is used again gives
+/// another identity.
+fn slots_come_back<H: Harness>(harness: &mut H) -> Done {
+    let (mut here, mut there) = both(harness)?;
+    let slots = EndpointRequest::new(here.local).tx_slots.get();
+    let (route, queue) = open_queue_of(&mut here.tx, there.local, slots)?;
+    let mut identities = HashSet::new();
+    // Without a poll, so that no completion is seen meanwhile.
+    for token in 0..u64::from(slots).saturating_mul(2) {
+        let frame = match here.tx.claim_tx(queue, 8) {
+            Ok(frame) => frame,
+            Err(error) if waits(error) => break,
+            Err(error) => {
+                return Err(format!(
+                    "a claim fails while the slots are in use: {error}, after {token} items"
+                ));
+            }
+        };
+        let ticket = fill(frame, token, b"in use")?;
+        holds(
+            "two items have one identity",
+            identities.insert(ticket.id()),
+        )?;
+        let mut report = TxReport::new();
+        let stop = flush(&mut here.tx, queue, 1, &mut report);
+        if stop != FlushStop::Exposed {
+            // The device has no room or no link now: there is no more to fill.
+            let _ = here.tx.cancel_pending(queue, &mut TxReport::new());
+            break;
+        }
+    }
+    until(
+        &mut here,
+        &mut there,
+        "a slot comes back without a reset",
+        |from| match from.tx.claim_tx(queue, 8) {
+            Ok(frame) => {
+                drop(frame);
+                Ok(Some(()))
+            }
+            Err(error) if waits(error) => Ok(None),
+            Err(error) => Err(format!("a claim fails for good: {error}")),
+        },
+    )?;
+    close_queue(&mut here.tx, route, queue)
 }
 
 /// What a cancel and a close of a queue gave back never leaves.
