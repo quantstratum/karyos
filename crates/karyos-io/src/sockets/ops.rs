@@ -183,9 +183,9 @@ mod codes {
     pub(super) const ENOSYS: i32 = 78;
 }
 
-/// A receive handle of its own for one thread (ADR-0127): the batched
-/// receive of [`SocketOps::recv_batch`] on a duplicate of a socket's
-/// descriptor. Never allocates.
+/// A receive handle of its own for one thread (ADR-0127), as
+/// [`RxHalf::share_recv`](crate::backend::driver::RxHalf::share_recv) gives it.
+/// It never allocates. Over sockets it is a duplicate of the descriptor.
 pub trait SharedRecv: Send {
     /// Receives up to `results.len()` datagrams without waiting, the `i`th into
     /// the `i`th `stride` bytes of `slab`, and returns how many results it wrote,
@@ -444,7 +444,7 @@ pub enum SendResult {
     },
 }
 
-/// The result of one [`SocketOps::recv`].
+/// The result of one receive, of a [`SharedRecv`] or of [`SocketOps::recv`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvResult {
     /// One datagram; `len` bytes of `buffer` hold its start.

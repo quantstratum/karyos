@@ -475,7 +475,9 @@ impl TxQueueConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EtfQueue {
-    /// The index of the interface holding the `etf` leaf.
+    /// The index of the interface holding the `etf` leaf, as the operating
+    /// system numbers it. A later minor of the contract can let a backend
+    /// number its own interfaces; over one that does not, this stays.
     pub interface: u32,
     /// The `SO_PRIORITY` that the interface's root qdisc (`mqprio` or
     /// `taprio`) maps to the TX queue holding the leaf.
@@ -896,10 +898,9 @@ pub enum PendingCause {
 /// back: [`TxFrame::commit`] took it. A caller that still wants to send the
 /// bytes claims a new frame and writes them again.
 ///
-/// `#[non_exhaustive]` (karyos#770): the backend contract types have no
-/// stable contract version yet (R-CORE-26), so a backend contract may add
-/// reasons; a consumer handles a reason it does not know as any return,
-/// never as an exposure.
+/// `#[non_exhaustive]` (karyos#770): a minor of the backend contract may add
+/// reasons. A consumer handles a reason it does not know as any return, never
+/// as an exposure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReturnReason {
@@ -1075,9 +1076,10 @@ pub trait TxBackend {
     /// The optional borrowed-term TX operation (R-CORE-45; SPEC.md §16.6):
     /// queues the frames `lease` holds, as one datagram to `queue`'s route,
     /// instead of a frame the caller filled. A backend that borrows keeps
-    /// the lease, in a [`LeaseLedger`], until it no longer references the
-    /// bytes: through every pending, submitted, `Unknown` and reset state,
-    /// released only when its contract proves access ended.
+    /// the lease until it no longer references the bytes: through every
+    /// pending, submitted, `Unknown` and reset state, released only when its
+    /// contract proves access ended. How it keeps the lease is its own matter:
+    /// [`LeaseLedger`] is one way, and no part of the backend contract.
     ///
     /// The default stages, so every backend that does not borrow behaves
     /// exactly as before: it claims a frame of the lease's length, copies

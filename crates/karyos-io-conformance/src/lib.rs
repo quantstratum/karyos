@@ -22,7 +22,13 @@
 //! - a report that is not empty when a call gets it;
 //! - a commit of a frame that was claimed before the link went down;
 //! - `share_recv` and `shared_recv_failed`;
-//! - `submit_borrowed`, and a queue with the timed route;
+//! - `submit_borrowed`, and how long a backend that borrows keeps a lease;
+//! - a queue with the timed route: a case shows only that an endpoint without the
+//!   route refuses one, and none what `drain_etf` tells and `tai_now_ns` reads;
+//! - who says which interface has an address, for redundant paths and an `etf`
+//!   declaration (`isolates_paths`, `EtfQueue::interface`);
+//! - what the text leaves to the driver: how long it pauses between two rounds of a
+//!   stop (`Progress::NotYet`), and how it counts a `detach_bound`;
 //! - that an event releases each item which its flush reported with
 //!   `Release::Deferred`, and that only one does;
 //! - frames in flight at a close: that a reset names one of them is no failure,

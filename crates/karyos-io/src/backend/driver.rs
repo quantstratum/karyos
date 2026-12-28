@@ -35,7 +35,26 @@
 //! [`FlushRequest`](super::FlushRequest), [`Commit`](super::Commit),
 //! [`Exposure`](super::Exposure), [`Handoff`](super::Handoff), [`Seats`],
 //! [`TxEntry`](super::TxEntry) and [`TxEvent`](super::TxEvent). A new field or
-//! value there would be one that the other side passes over in silence.
+//! value there would be one that the other side passes over in silence. So are
+//! [`CommitRejected`](super::CommitRejected),
+//! [`BorrowRejected`](super::BorrowRejected) and
+//! [`RecvResult`](crate::sockets::ops::RecvResult).
+//!
+//! Most types are `Copy`, among them the capability snapshot, the requests and the
+//! errors, and to take that away is a new major. So none of them gets a field that
+//! owns memory, such as a `String` or a `Vec`: what needs one comes with a new
+//! method that has a default.
+//!
+//! **Where the items stand.** Most are here and in [`backend`](super). Some that
+//! the signatures lead to are elsewhere, and their paths belong to the contract too:
+//! [`MulticastConfig`] and [`EtfDrainError`] in
+//! [`sockets::endpoint`](crate::sockets::endpoint), [`ErrEntry`] and
+//! [`TxtimeCode`](crate::sockets::errqueue::TxtimeCode) in
+//! [`sockets::errqueue`](crate::sockets::errqueue), [`Errno`], [`SharedRecv`] and
+//! `RecvResult` in [`sockets::ops`](crate::sockets::ops), and
+//! [`ReadLease`](karyos_sys::log_buffer::ReadLease) and
+//! [`LeaseCopyError`](karyos_sys::log_buffer::LeaseCopyError) in `karyos_sys`. The
+//! rest of those modules is no part of it.
 //!
 //! **The version.** The contract has a version of its own, [`SERVED_CONTRACT`]
 //! ([`ContractVersion`] says what raises it). A backend names the one it is
@@ -263,21 +282,21 @@ pub trait Backend: 'static {
     /// for good. `None`, the default, waits without a bound. The driver asks
     /// once, when it starts.
     ///
-    /// The driver adds up its clock from one duty cycle to the next, from the
-    /// first one that finds the half out: a clock that steps back adds nothing,
-    /// and one that jumps ahead counts. A half that arrived in time is served
-    /// first, however late the duty cycle is. The endpoint fails at the earliest
-    /// in the duty cycle after that first one, also with a bound of zero. In
-    /// Shared mode the agents have run by then, so zero suits that mode alone.
+    /// This wait never fails an endpoint before the bound has passed on the driver's
+    /// clock since the driver wanted the half back, and a half that arrived in time
+    /// is served first. An agent that is only slow to open a seat, of an endpoint that
+    /// nobody wants back, has no bound. A bound of zero suits Shared mode alone,
+    /// where the agents run before the driver looks again.
     ///
-    /// The time also counts while the agent has no room for the call, or has not
-    /// opened its seat yet. It starts again when the agent has opened the seat,
-    /// or, while there is no room for the call, has taken a command, also when
-    /// others have filled its queue again: such an agent works, and has the whole
-    /// bound for the next step. One that hangs fails the endpoint one bound after
-    /// the last such sign. An agent that is only slow to open a seat, of an
-    /// endpoint that nobody wants back, has no bound. A reset that an agent asked
-    /// for counts as wanted until no agent is in its way.
+    /// How the driver counts beyond that is no part of the contract, and a later
+    /// release can give an agent more time. Today it adds up its clock from one
+    /// duty cycle to the next, from the first one that finds the half out: a clock
+    /// that steps back adds nothing, and one that jumps ahead counts. The time also
+    /// counts while the agent has no room for the call, or has not opened its seat
+    /// yet. It starts again when the agent has opened the seat, or, while there is
+    /// no room for the call, has taken a command, also when others have filled its
+    /// queue again. A reset that an agent asked for counts as wanted until no agent
+    /// is in its way.
     ///
     /// After the bound the driver drops the endpoint, while its agent can still
     /// use the half or open the seat. It calls the half back as soon as it can,
@@ -304,7 +323,9 @@ pub trait Backend: 'static {
     /// `true` does not make the driver take the backend's word for the
     /// addresses. For redundant paths and for an `etf` declaration it still
     /// asks the operating system which interface has an address, and refuses
-    /// a channel whose address only the backend knows (karyos#1603).
+    /// a channel whose address only the backend knows (karyos#1603). A later minor
+    /// of the contract can put these questions to the backend. For one that does
+    /// not answer them, this paragraph stays.
     #[must_use]
     fn isolates_paths(&self) -> bool {
         false
@@ -324,6 +345,8 @@ pub trait Backend: 'static {
     /// - [`Handoff::t0`](super::Handoff::t0) and
     ///   [`Handoff::t1`](super::Handoff::t1) are times of the clock that
     ///   [`host_monotonic_ns`](karyos_sys::host_clock::host_monotonic_ns) reads.
+    ///   That function belongs to the contract, although no signature leads to it:
+    ///   its path and its clock stay for the whole major.
     ///   `t0` lies between the check of the gate and the operation that exposes,
     ///   and `t1` is read right after that operation returned. The gate measures
     ///   from its own reading in the check, so an earlier delay is not hidden.
@@ -497,10 +520,11 @@ pub enum Progress {
     /// later one may give the endpoint up.
     ///
     /// When the driver stops there is no next duty cycle. It then asks all its
-    /// endpoints again once per millisecond, after a call of
-    /// [`Backend::poll`], and waits for the longest of these bounds. Meanwhile
-    /// it serves no client and its heartbeat stands still, so clients can take
-    /// it for dead. A short bound keeps a stop short.
+    /// endpoints again and again, each time after a call of [`Backend::poll`],
+    /// and waits for the longest of these bounds. It pauses between two rounds;
+    /// how long is no part of the contract (today it is one millisecond).
+    /// Meanwhile it serves no client and its heartbeat stands still, so clients
+    /// can take it for dead. A short bound keeps a stop short.
     NotYet,
     /// Finished.
     Done,
@@ -620,6 +644,10 @@ pub trait TxHalf: TxBackend {
     /// it wrote. The default refuses: only a backend with the timed route
     /// has them.
     ///
+    /// The entries have the form of the Linux error queue, and until now only the
+    /// sockets backend has them. A second form, for a device that tells of its
+    /// drops in another way, can come beside this one as a method with a default.
+    ///
     /// # Errors
     ///
     /// [`EtfDrainError::Queue`] with `NotActive`, `UnknownQueue`, or
@@ -636,6 +664,9 @@ pub trait TxHalf: TxBackend {
 
     /// `CLOCK_TAI` now, in nanoseconds, as the flushes of a timed queue
     /// read it (ADR-0109 point 3). The default has no such clock: `None`.
+    ///
+    /// Until now only the sockets backend has one. A timed route with another
+    /// clock can come beside this as a method with a default.
     fn tai_now_ns(&mut self) -> Option<u64> {
         None
     }
