@@ -819,21 +819,22 @@ fn two_ways<H: Harness>(harness: &mut H) -> Done {
 }
 
 /// An endpoint that is to send to groups takes a route to one, also after a reset,
-/// and sends to its peer as any other. Or the backend says that it cannot. The
-/// suite sends nothing to the group: it sees neither the interface nor the TTL.
+/// and sends to its peer as any other. Or the backend says that it cannot: at the
+/// open, or at the reopen, where it looks for the interface again and can find
+/// none. The suite sends nothing to the group: it sees neither the interface nor
+/// the TTL.
 fn groups<H: Harness>(harness: &mut H) -> Done {
     let mut backend = harness.backend()?;
     let mut request = EndpointRequest::new(SocketAddr::new(harness.address(), 0));
     request.group_tx = Some(GroupTx::new());
+    let refused = |error: OpenError, when: &str| match error {
+        OpenError::InvalidConfig { field, .. } if field.starts_with("group_tx") => Ok(()),
+        error => Err(format!(
+            "an endpoint that sends to groups is refused {when} as \"{error}\", which does not name group_tx"
+        )),
+    };
     let opened = match backend.open(&request, identity_of(1)) {
-        Err(OpenError::InvalidConfig { field, .. }) if field.starts_with("group_tx") => {
-            return Ok(());
-        }
-        Err(error) => {
-            return Err(format!(
-                "an endpoint that sends to groups is refused as \"{error}\", which does not name group_tx"
-            ));
-        }
+        Err(error) => return refused(error, "at the open"),
         Ok(opened) => Opened::of(opened)?,
     };
     let side = Side::with(backend, opened, harness.limit())?;
@@ -846,7 +847,10 @@ fn groups<H: Harness>(harness: &mut H) -> Done {
         greet(&mut here, &mut there).map_err(|error| format!("{turn}: {error}"))?;
         close_queue(&mut here.tx, route, queue)?;
         if turn == "at first" {
-            here = turned_as(here, &[], &request)?;
+            here = match turned_as(here, &[], &request)? {
+                Err(error) => return refused(error, "at the reopen"),
+                Ok(side) => side,
+            };
         }
     }
     Ok(())
@@ -1336,9 +1340,20 @@ fn next_epoch<B: Backend>(
     request: &EndpointRequest,
     epoch: BackendEpoch,
 ) -> Result<(TxOf<B>, RxOf<B>), String> {
-    let seats = backend
-        .reopen(endpoint, request)
-        .map_err(|error| format!("the endpoint does not open again: {error}"))?;
+    let seats = backend.reopen(endpoint, request).map_err(not_again)?;
+    in_next_epoch::<B>(seats, request, epoch)
+}
+
+fn not_again(error: OpenError) -> String {
+    format!("the endpoint does not open again: {error}")
+}
+
+/// The halves of `seats`, which an endpoint got at `request` after `epoch`.
+fn in_next_epoch<B: Backend>(
+    seats: Seats<B>,
+    request: &EndpointRequest,
+    epoch: BackendEpoch,
+) -> Result<(TxOf<B>, RxOf<B>), String> {
     let next = epoch
         .next()
         .map_err(|error| format!("no next epoch: {error}"))?;
@@ -1355,15 +1370,16 @@ fn next_epoch<B: Backend>(
 /// and opens it again.
 fn turned<B: Backend>(side: Side<B>, queues: &[&[Item]]) -> Result<Side<B>, String> {
     let request = EndpointRequest::new(side.local);
-    turned_as(side, queues, &request)
+    turned_as(side, queues, &request)?.map_err(not_again)
 }
 
-/// [`turned`], opened again as `request` says.
+/// [`turned`], opened again as `request` says. The inner error is that of the
+/// reopen.
 fn turned_as<B: Backend>(
     side: Side<B>,
     queues: &[&[Item]],
     request: &EndpointRequest,
-) -> Result<Side<B>, String> {
+) -> Result<Result<Side<B>, OpenError>, String> {
     side.is_quiet()?;
     let epoch = side.tx.capabilities().epoch;
     let Side {
@@ -1389,8 +1405,12 @@ fn turned_as<B: Backend>(
         backend.reset(&mut endpoint, report)
     })?;
     unsent_are(found, queues, sent)?;
-    let (tx, rx) = next_epoch(&mut backend, &mut endpoint, request, epoch)?;
-    Ok(Side {
+    let seats = match backend.reopen(&mut endpoint, request) {
+        Ok(seats) => seats,
+        Err(error) => return Ok(Err(error)),
+    };
+    let (tx, rx) = in_next_epoch::<B>(seats, request, epoch)?;
+    Ok(Ok(Side {
         tx,
         rx,
         endpoint,
@@ -1400,7 +1420,7 @@ fn turned_as<B: Backend>(
         limit,
         came,
         sent: Vec::new(),
-    })
+    }))
 }
 
 /// A reset returns the items that were not sent, once, and they never leave.

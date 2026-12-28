@@ -65,6 +65,8 @@ pub enum Defect {
     HidesGroupTx,
     /// An endpoint no longer sends to groups after a reset.
     ForgetsGroupTx,
+    /// A reopen that cannot send to groups any more names another field.
+    HidesGroupTxLater,
     /// A claimed slot that is dropped never comes back.
     SlotLost,
     /// Items that a full report has no room for are lost.
@@ -416,6 +418,8 @@ struct Device {
     later: bool,
     /// Behaves as [`Cable::releasing_rarely`] says.
     rarely: bool,
+    /// Behaves as [`Cable::losing_groups`] says.
+    losing_groups: bool,
     /// Behaves as [`Cable::often_full`] says.
     often_full: bool,
     /// Behaves as [`Cable::one_by_one`] says.
@@ -770,6 +774,14 @@ impl Cable {
         self.releasing_later()
     }
 
+    /// This end as a device that sends to groups in the first epoch of an endpoint
+    /// alone: the address has left every interface at the reopen, which says so.
+    #[must_use]
+    pub fn losing_groups(self) -> Self {
+        lock(&self.device.0).losing_groups = true;
+        self
+    }
+
     /// This end as a device whose ring is often full. Of the flushes that a gate
     /// permits less than it was offered, the first one of three exposes nothing and
     /// does not tell the gate, and the others expose the head alone, also when the
@@ -1098,6 +1110,13 @@ impl Backend for Cable {
         }
         if self.has(Defect::LosesItsShare) && lock(&self.device.0).full {
             return Err(OpenError::NoCapacity);
+        }
+        let hides = self.has(Defect::HidesGroupTxLater);
+        if request.group_tx.is_some() && (hides || lock(&self.device.0).losing_groups) {
+            return Err(OpenError::InvalidConfig {
+                field: if hides { "local" } else { "group_tx.interface" },
+                value: 0,
+            });
         }
         // The old halves are gone, so only the endpoint uses its address.
         if request.local != endpoint.inbox.local {
