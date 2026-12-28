@@ -447,6 +447,119 @@ fn privileged_group_tx_keeps_its_interface_for_the_epoch() {
     }
 }
 
+/// A sender to groups on `local` with datagrams of up to 1,200 bytes.
+fn group_sender(local: Ipv4Addr) -> SocketsConfig {
+    let mut config = os_config(SocketAddr::from((local, 0)));
+    config.max_datagram = nz(1200);
+    config.group_tx = Some(GroupTx::new());
+    config
+}
+
+/// The measured MTU of a new route of `node` to the group is that of the one link
+/// of `links` which then carries a datagram; returns its place.
+fn sends_as_measured(node: &mut Node, links: &[GroupLink], case: &str) -> usize {
+    let to = SocketAddr::from((GROUP_V4, 9));
+    let route = node.tx.add_route(to).unwrap();
+    let mtu = node.tx.route_info(route).unwrap().route_mtu;
+    let queue = node.queue_to(to);
+    let before: Vec<u64> = links.iter().map(received).collect();
+    let (outcome, _) = node.send(queue, &[&[7_u8; 1200]]);
+    assert_eq!(outcome.submitted, 1, "{case}: {outcome:?}");
+    std::thread::sleep(Duration::from_millis(200));
+    let carried: Vec<usize> = (0..links.len())
+        .filter(|&at| received(&links[at]) - before[at] >= 1200)
+        .collect();
+    assert_eq!(carried.len(), 1, "{case}: {carried:?}");
+    assert_eq!(mtu, Some(u32::from(links[carried[0]].mtu)), "{case}");
+    carried[0]
+}
+
+/// ADR-0150: an address that a local route covers and that no interface has can be
+/// bound, and `IP_MULTICAST_IF` by address takes it. The open refuses it by name,
+/// until an interface has it.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_group_tx_needs_an_interface_with_the_address() {
+    require_net();
+    let config = group_sender(Ipv4Addr::new(10, 86, 0, 1));
+    ip(&["route", "add", "local", "10.86.0.1", "dev", "lo"]);
+    let mut plain = config;
+    plain.group_tx = None;
+    Node::open(&plain).shutdown();
+    assert_eq!(
+        crate::sockets::linux::LinuxSocket::new().open(&config),
+        Err(OpenError::InvalidConfig {
+            field: "group_tx.interface",
+            value: 0,
+        })
+    );
+    ip(&["addr", "add", "10.86.0.1/24", "dev", "g1"]);
+    let mut node = Node::open(&config);
+    assert_eq!(sends_as_measured(&mut node, &GROUP_LINKS, "assigned"), 1);
+    node.shutdown();
+    ip(&["addr", "del", "10.86.0.1/24", "dev", "g1"]);
+    ip(&["route", "del", "local", "10.86.0.1", "dev", "lo"]);
+}
+
+/// The MTU of a group is measured on the interface that sends, also when a second
+/// interface gets the same address in the epoch, and again after a reset.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_group_tx_measures_the_interface_it_sends_over() {
+    require_net();
+    let [g0, g1] = GROUP_LINKS.each_ref().map(|link| link.name);
+    let address = "10.85.0.1/24";
+    for (at, first, second) in [(0, g0, g1), (1, g1, g0)] {
+        ip(&["addr", "add", address, "dev", first]);
+        let mut config = group_sender(Ipv4Addr::new(10, 85, 0, 1));
+        let mut node = Node::open(&config);
+        ip(&["addr", "add", address, "dev", second]);
+        assert_eq!(sends_as_measured(&mut node, &GROUP_LINKS, first), at);
+
+        config.local = node.local;
+        let mut endpoint = SocketsEndpoint::join(node.tx, node.rx).unwrap();
+        let _ = reset_all(&mut endpoint);
+        let local = endpoint.reopen(&config).unwrap().local;
+        let (tx, rx) = endpoint.split().unwrap();
+        let mut node = Node { tx, rx, local };
+        // Either one: the contract does not say which.
+        let _ = sends_as_measured(&mut node, &GROUP_LINKS, "after a reset");
+        node.shutdown();
+        ip(&["addr", "del", address, "dev", first]);
+        ip(&["addr", "del", address, "dev", second]);
+    }
+}
+
+/// Of two interfaces with the address, the first of which is down, the sender takes
+/// the one that is up.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_group_tx_takes_an_interface_that_is_up() {
+    require_net();
+    let address = Ipv4Addr::new(10, 87, 0, 1);
+    for name in ["h0", "h1"] {
+        let peer = format!("{name}p");
+        ip(&["link", "add", name, "type", "veth", "peer", "name", &peer]);
+        ip(&["addr", "add", "10.87.0.1/24", "dev", name]);
+    }
+    ip(&["link", "set", "h1", "up"]);
+    ip(&["link", "set", "h1p", "up"]);
+    let owners = crate::netlink::inet_owners(address).unwrap();
+    assert_eq!(owners, [ifindex("h0"), ifindex("h1")], "the first is down");
+    let links = [GroupLink {
+        name: "h1",
+        mtu: 1500,
+        v4: address,
+        v6: std::net::Ipv6Addr::UNSPECIFIED,
+    }];
+    let mut node = Node::open(&group_sender(address));
+    assert_eq!(sends_as_measured(&mut node, &links, "one is down"), 0);
+    node.shutdown();
+    for name in ["h0", "h1"] {
+        ip(&["link", "del", name]);
+    }
+}
+
 /// Waits until the other end of `link` received a datagram of 1,200 bytes since it
 /// had received `before` bytes.
 fn wait_for(link: &GroupLink, before: u64) {

@@ -338,10 +338,11 @@ pub trait SocketOps: Sized {
     /// declared fallback.
     ///
     /// The answer holds for that interface, that address and the destination, at
-    /// the time of the call. Two things can still give this socket another way
-    /// than the measured one: a routing rule that looks at the source port, which
-    /// the temporary socket does not share, and an IPv4 multicast interface named
-    /// by an address that has moved to another interface since the join.
+    /// the time of the call. A routing rule that looks at the source port, which
+    /// the temporary socket does not share, can still give this socket another way
+    /// than the measured one. So can, for a joined group alone, an interface named
+    /// by an IPv4 address that no interface has, or whose owner could not be asked
+    /// for: the kernel then resolves the address at each call.
     fn route_mtu(&mut self, route: &RouteAddr) -> Option<u32>;
 
     /// Opens the `etf` socket of the etf queue at table index `queue`

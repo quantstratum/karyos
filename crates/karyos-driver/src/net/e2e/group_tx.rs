@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use karyos_client::OfferOutcome;
 use karyos_protocol::channel::{ChannelConfig, Media, UdpConfig};
+use karyos_protocol::network::{Control, Datagram, classify};
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::Role;
 use rustix::fd::OwnedFd;
@@ -69,6 +70,43 @@ fn seen(link: usize, source: &str, ttl: u8) -> Seen {
     (LINKS[link], source.parse().unwrap(), ttl)
 }
 
+/// What a publication sends to its group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Setup,
+    Answer,
+    Data,
+    /// Data that left over the same link before.
+    Repair,
+    Heartbeat,
+    PathHeartbeat,
+    Other,
+}
+
+/// The kind of `payload`, sent over `link`. `sent` has the link, the term and the
+/// offset of the data seen so far.
+fn kind_of(
+    payload: &[u8],
+    link: &'static str,
+    sent: &mut BTreeSet<(&'static str, [u8; 4], [u8; 4])>,
+) -> Kind {
+    match classify(payload).unwrap() {
+        Datagram::DataBatch(data) => {
+            let field = |at: usize| data.bytes()[at..at + 4].try_into().unwrap();
+            if sent.insert((link, field(20), field(8))) {
+                Kind::Data
+            } else {
+                Kind::Repair
+            }
+        }
+        Datagram::Heartbeat(_) => Kind::Heartbeat,
+        Datagram::Control(Control::SetupAnnounce(_)) => Kind::Setup,
+        Datagram::Control(Control::SetupAnswer(_)) => Kind::Answer,
+        Datagram::Control(Control::PathHeartbeat(_)) => Kind::PathHeartbeat,
+        _ => Kind::Other,
+    }
+}
+
 /// Every frame of this namespace.
 struct Wire {
     socket: OwnedFd,
@@ -98,6 +136,14 @@ impl Wire {
 
     /// Adds what was sent to a group at `port` since the last call.
     fn read(&self, port: u16, into: &mut BTreeSet<Seen>) {
+        self.each(port, |seen, _| {
+            let _ = into.insert(seen);
+        });
+    }
+
+    /// Gives what was sent to a group at `port` since the last call, with its
+    /// payload, to `each`.
+    fn each(&self, port: u16, mut each: impl FnMut(Seen, &[u8])) {
         let mut frame = [0_u8; 2048];
         loop {
             let len = match rustix::net::recv(&self.socket, &mut frame, RecvFlags::empty()) {
@@ -106,17 +152,18 @@ impl Wire {
                 Err(Errno::INTR) => continue,
                 Err(error) => panic!("the packet socket: {error}"),
             };
-            if let Some((mac, source, ttl)) = to_a_group(&frame[..len], port) {
+            if let Some((mac, source, ttl, payload)) = to_a_group(&frame[..len], port) {
                 let link = self.links.iter().position(|link| *link == mac);
-                let _ = into.insert((link.map_or("another link", |at| LINKS[at]), source, ttl));
+                let link = link.map_or("another link", |at| LINKS[at]);
+                each((link, source, ttl), payload);
             }
         }
     }
 }
 
-/// The Ethernet source, the source and the TTL of `frame`, if it is UDP to a group
-/// at `port`. Neither IP header has options here.
-fn to_a_group(frame: &[u8], port: u16) -> Option<([u8; 6], IpAddr, u8)> {
+/// The Ethernet source, the source, the TTL and the payload of `frame`, if it is
+/// UDP to a group at `port`. Neither IP header has options here.
+fn to_a_group(frame: &[u8], port: u16) -> Option<([u8; 6], IpAddr, u8, &[u8])> {
     let mac = frame.get(6..12)?.try_into().ok()?;
     let packet = frame.get(14..)?;
     let (source, group, ttl, protocol, udp) = match frame.get(12..14)? {
@@ -137,8 +184,11 @@ fn to_a_group(frame: &[u8], port: u16) -> Option<([u8; 6], IpAddr, u8)> {
         _ => return None,
     };
     let to: [u8; 2] = udp.get(2..4)?.try_into().ok()?;
+    // A short frame has padding after the datagram.
+    let length: [u8; 2] = udp.get(4..6)?.try_into().ok()?;
+    let payload = udp.get(8..usize::from(u16::from_be_bytes(length)))?;
     (protocol == 17 && group.is_multicast() && u16::from_be_bytes(to) == port)
-        .then_some((mac, source, ttl))
+        .then_some((mac, source, ttl, payload))
 }
 
 /// What the publications of `uris`, streams 10 and up of one driver, send to groups
@@ -279,7 +329,8 @@ fn privileged_a_scope_names_the_interface() {
 }
 
 /// All that a publication sends to its group in a session leaves in the same way:
-/// SETUPs, their answers, data, heartbeats and repairs, over each of its paths.
+/// SETUPs, their answers, data, heartbeats and repairs, over each of its paths. Each
+/// kind has to be seen there, so none can hide behind another.
 #[test]
 #[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
 fn privileged_a_whole_session_is_sent_as_asked() {
@@ -296,7 +347,24 @@ fn privileged_a_whole_session_is_sent_as_asked() {
             "karyos:udp?group=239.255.82.3:{port}|{named}|ttl=3"
         ));
         let wire = Wire::open();
-        let mut found = BTreeSet::new();
+        let (mut found, mut before) = (BTreeSet::new(), BTreeSet::new());
+        let mut read_wire = |found: &mut BTreeSet<(Seen, Kind)>| {
+            wire.each(port, |seen, payload| {
+                let _ = found.insert((seen, kind_of(payload, seen.0, &mut before)));
+            });
+        };
+        let kinds = [
+            Kind::Setup,
+            Kind::Answer,
+            Kind::Data,
+            Kind::Repair,
+            Kind::Heartbeat,
+            Kind::PathHeartbeat,
+        ];
+        let expected: BTreeSet<(Seen, Kind)> = expected
+            .into_iter()
+            .flat_map(|seen| kinds.map(|kind| (seen, kind)))
+            .collect();
         let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
         let _ = b.add_network_subscription(10, &channel).unwrap();
         let publication = a
@@ -304,7 +372,7 @@ fn privileged_a_whole_session_is_sent_as_asked() {
             .unwrap();
         let mut image = None;
         pump(&mut [&mut a, &mut b], |drivers| {
-            wire.read(port, &mut found);
+            read_wire(&mut found);
             image = drivers[1].network_image(10, 3);
             image.is_some()
         });
@@ -318,7 +386,7 @@ fn privileged_a_whole_session_is_sent_as_asked() {
         shared(&mut b).receiver.drop_data(&[1, 2, 3, 4]);
         let (mut sent, mut read) = (0, 0);
         pump(&mut [&mut a, &mut b], |_| {
-            wire.read(port, &mut found);
+            read_wire(&mut found);
             while sent < 32
                 && matches!(
                     lane.offer(&[7u8; 1000]).unwrap(),
@@ -330,12 +398,17 @@ fn privileged_a_whole_session_is_sent_as_asked() {
             let _ = reader.poll(|_, _, _| read += 1, BUDGET);
             read == 32
         });
-        let quiet = Instant::now();
+        // Every kind, and then a while longer.
+        let mut since = None;
+        let began = Instant::now();
         pump(&mut [&mut a, &mut b], |_| {
-            wire.read(port, &mut found);
-            quiet.elapsed() >= SETTLE
+            read_wire(&mut found);
+            if since.is_none() && found.is_superset(&expected) {
+                since = Some(Instant::now());
+            }
+            since.is_some_and(|since: Instant| since.elapsed() >= SETTLE)
+                || began.elapsed() >= Duration::from_secs(5)
         });
-        let expected: BTreeSet<Seen> = expected.into_iter().collect();
         assert_eq!(found, expected, "{named}");
     }
 }
@@ -443,4 +516,73 @@ fn privileged_naks_to_a_control_group_have_the_ttl_of_the_subscription() {
     });
     let expected = BTreeSet::from([seen(1, "10.82.0.1", 2), seen(1, "10.82.0.1", 5)]);
     assert_eq!(found, expected);
+}
+
+/// `NetworkConfig::multicast_loopback` off at a subscriber: its NAKs leave to the
+/// control group, and another receiver on the host does not see them.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_without_loopback_a_nak_is_not_seen_on_the_host() {
+    require_net();
+    for loopback in [true, false] {
+        let (port, control) = (free_port(), free_port());
+        let channel = udp(&format!(
+            "karyos:udp?group=239.255.82.7:{port}|interface=10.82.0.1\
+             |nak-control=239.255.82.8:{control}"
+        ));
+        let wire = Wire::open();
+        let (mut a, mut c) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
+        let mut b = EmbeddedDriver::with_config(DriverConfig {
+            network: Some(NetworkConfig {
+                threading: ThreadingMode::Shared,
+                multicast_loopback: loopback,
+                ..NetworkConfig::default()
+            }),
+            ..DriverConfig::default()
+        })
+        .unwrap();
+        for subscriber in [&mut b, &mut c] {
+            let _ = subscriber.add_network_subscription(10, &channel).unwrap();
+            assert_eq!(subscriber.network_control_join_failures(), 0);
+        }
+        let publication = a
+            .add_network_publication(aggregate(10, 3, 1), &channel)
+            .unwrap();
+        pump(&mut [&mut a, &mut b, &mut c], |drivers| {
+            drivers[1].network_image(10, 3).is_some() && drivers[2].network_image(10, 3).is_some()
+        });
+        // Only `b` loses data, and nothing is repaired, so it asks again and again.
+        shared(&mut b).receiver.drop_data(&[1, 2, 3, 4]);
+        shared(&mut a).sender.ignore_naks();
+        let mut lane = a
+            .publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap();
+        let seen_by = |driver: &EmbeddedDriver| {
+            let net = driver.net.as_ref().unwrap();
+            net.receiver_counters().unwrap().group_naks
+        };
+        let (mut sent, mut found, mut since) = (0, BTreeSet::new(), None);
+        pump(&mut [&mut a, &mut b, &mut c], |drivers| {
+            while sent < 8
+                && matches!(
+                    lane.offer(&[7u8; 1000]).unwrap(),
+                    OfferOutcome::Accepted { .. }
+                )
+            {
+                sent += 1;
+            }
+            wire.read(control, &mut found);
+            if since.is_none() && !found.is_empty() {
+                since = Some(Instant::now());
+            }
+            let seen = seen_by(&*drivers[2]);
+            assert!(loopback || seen == 0, "a NAK without loopback");
+            if loopback {
+                seen >= 1 && since.is_some()
+            } else {
+                since.is_some_and(|since: Instant| since.elapsed() >= SETTLE)
+            }
+        });
+        assert_eq!(found, BTreeSet::from([seen(1, "10.82.0.1", 1)]), "it left");
+    }
 }

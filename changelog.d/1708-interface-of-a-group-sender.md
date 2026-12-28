@@ -8,6 +8,13 @@
   of wider scope is no longer ignored. A channel whose `interface` and scope ID name
   two interfaces is refused. The interface stays until the endpoint is opened again
   (karyos#1708).
+- A publication to an IPv4 group is refused if no interface has its `interface`
+  address, with `DriverError::GroupTxUnsupported`. An address that is only routed to
+  the host was taken before, such as `interface=127.0.0.2` where `lo` has
+  `127.0.0.1` alone. The interface now comes from the kernel's list of addresses, which
+  the driver reads over an `AF_NETLINK` socket: a sandbox around the driver has to
+  permit that. The route MTU of the group is measured on that same interface, also
+  when another one gets the address later (karyos#1708).
 - **Breaking.** An endpoint has to be opened for sends to groups:
   `EndpointRequest` and `SocketsConfig` have `group_tx` (`GroupTx`: the TTL and the
   loopback). Without it, or a joined group, `add_route` refuses a group with
@@ -16,7 +23,8 @@
   then answers `DriverError::GroupTxUnsupported` at the add (karyos#1708).
 - A multicast address in `endpoint`, in a destination of a multi-destination
   channel, in a paired path, in `control` or in `add_network_destination` is refused
-  with `DriverError::UnsupportedChannel`. Such a channel was taken and its receivers
-  could not work as documented (karyos#1708).
+  with `DriverError::UnsupportedChannel`, for a publication and for a subscription.
+  Such a channel was taken and its receivers could not work as documented
+  (karyos#1708).
 - A publication to a group has a send endpoint, and so a port and TX slots, apart
   from those of unicast publications on the same interface (karyos#1708).

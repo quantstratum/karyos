@@ -1053,7 +1053,10 @@ fn group_tx_sets_the_interface_the_ttl_and_the_loopback() {
         assert_eq!(sockopt::ip_ttl(fd), Ok(64));
         assert_eq!(
             socket.multicast_if,
-            Some(InterfaceSel::Address(Ipv4Addr::LOCALHOST))
+            Some(MulticastIf {
+                index: lo,
+                address: Ipv4Addr::LOCALHOST,
+            })
         );
 
         asked.local = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
@@ -1069,7 +1072,7 @@ fn group_tx_sets_the_interface_the_ttl_and_the_loopback() {
         assert_eq!(sockopt::ipv6_multicast_if(fd), Ok(lo));
         assert_eq!(sockopt::ipv6_multicast_hops(fd), Ok(u32::from(ttl)));
         assert_eq!(sockopt::ipv6_multicast_loop(fd), Ok(loopback));
-        assert_eq!(socket.multicast_if, Some(InterfaceSel::Index(lo)));
+        assert_eq!(socket.multicast_if, Some(MulticastIf::index(lo)));
         // A scope ID of a group has to name that interface.
         let group = |segment, scope| {
             std::net::SocketAddrV6::new(Ipv6Addr::new(segment, 0, 0, 0, 0, 0, 0, 1), 1, 0, scope)
@@ -1106,8 +1109,34 @@ fn group_tx_leaves_the_interface_of_an_unspecified_address_to_the_kernel() {
 
     asked.local = SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 1));
     socket.open(&asked).unwrap();
-    assert_eq!(socket.multicast_if, Some(InterfaceSel::Index(1)));
+    assert_eq!(socket.multicast_if, Some(MulticastIf::index(1)));
     assert!(socket.serves_scope(&group(0xff15)));
+}
+
+/// The kernel takes all of 127.0.0.0/8 as its own, for a bind and for
+/// `IP_MULTICAST_IF` by address, and `lo` has only one address of it. An address
+/// that no interface has is refused by name. A join by it stays as it was.
+#[test]
+fn group_tx_refuses_an_ipv4_address_that_is_only_routed_here() {
+    let address = Ipv4Addr::new(127, 45, 67, 89);
+    let mut asked = config(SocketAddr::from((address, 0)));
+    let mut socket = LinuxSocket::new();
+    let _ = socket.open(&asked).unwrap();
+    asked.group_tx = Some(GroupTx::new());
+    assert_eq!(
+        socket.open(&asked),
+        Err(OpenError::InvalidConfig {
+            field: "group_tx.interface",
+            value: 0,
+        })
+    );
+    assert!(!socket.is_open());
+
+    asked.group_tx = None;
+    let group = IpAddr::V4(Ipv4Addr::new(239, 255, 45, 67));
+    asked.multicast = Some(MulticastConfig::new(group, InterfaceSel::Address(address)));
+    let _ = socket.open(&asked).unwrap();
+    assert_eq!(socket.multicast_if, Some(MulticastIf { index: 0, address }));
 }
 
 /// A scope ID that names an interface without the address, or none at all, is

@@ -47,7 +47,10 @@
 //! from creation and every send and receive also passes `MSG_DONTWAIT`.
 //! The system calls the backend needs, for a seccomp profile, are
 //! `socket`, `bind`, `connect`, `getsockname`, `setsockopt`, `getsockopt`,
-//! `fcntl`, `sendmsg`, `sendmmsg`, `recvmsg`, `recvmmsg` and `close` (8.2).
+//! `fcntl`, `sendmsg`, `sendmmsg`, `recvmsg`, `recvmmsg` and `close` (8.2). An
+//! open that names an IPv4 interface by its address also asks the kernel for its
+//! list of addresses, with `sendto` and `recvfrom` on an `AF_NETLINK` socket, and
+//! one for sends to IPv6 groups reads `/proc/net/if_inet6`.
 
 #![forbid(unsafe_code)]
 
@@ -74,6 +77,7 @@ use super::ops::{
 use crate::backend::driver::GroupTx;
 use crate::backend::{CapabilityState, EtfQueue, OpenError, Reason};
 use crate::linux_sys::{RECV_BATCH, RecvMessage};
+use crate::netlink::NetlinkError;
 
 /// Entries of one `sendmmsg`: the stack arrays of one exposure, equal to
 /// [`SOCKETS_MAX_BATCH`] (checked below without a cast).
@@ -100,10 +104,26 @@ pub struct LinuxSocket {
     steered: bool,
     /// The multicast interface set on `fd`: `None` where the kernel chooses one
     /// for each send. Kept here because the kernel does not tell an index back for
-    /// IPv4. For one named by address the kernel holds the index of the open, and
-    /// this only the address: `path_interface` cannot tell the index, as it goes
-    /// by the routing table, where two interfaces can share a subnet.
-    multicast_if: Option<InterfaceSel>,
+    /// IPv4, so the probe of the route MTU measures the interface that sends.
+    multicast_if: Option<MulticastIf>,
+}
+
+/// What a socket gets as its multicast interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MulticastIf {
+    /// Its index. 0 for IPv4 is the one that the kernel finds by `address`.
+    index: u32,
+    /// For IPv4, the source address of what an unbound socket sends to groups.
+    address: Ipv4Addr,
+}
+
+impl MulticastIf {
+    const fn index(index: u32) -> Self {
+        Self {
+            index,
+            address: Ipv4Addr::UNSPECIFIED,
+        }
+    }
 }
 
 impl LinuxSocket {
@@ -283,21 +303,27 @@ fn buffer(
 
 /// Sets the interface that carries what `fd` sends to a group of `group`'s
 /// family. The kernel ignores it for unicast.
-fn set_multicast_if(
-    fd: &OwnedFd,
-    group: IpAddr,
-    interface: InterfaceSel,
-) -> rustix::io::Result<()> {
-    retry_intr(|| match (group, interface) {
-        (IpAddr::V4(_), InterfaceSel::Address(address)) => {
-            sockopt::set_ip_multicast_if(fd, &address)
-        }
-        (IpAddr::V4(group), InterfaceSel::Index(index)) => {
-            sockopt::set_ip_multicast_if_with_ifindex(fd, &group, &Ipv4Addr::UNSPECIFIED, index)
-        }
-        (IpAddr::V6(_), InterfaceSel::Index(index)) => sockopt::set_ipv6_multicast_if(fd, index),
-        // `join` refuses it before.
-        (IpAddr::V6(_), InterfaceSel::Address(_)) => Err(OsErrno::INVAL),
+fn set_multicast_if(fd: &OwnedFd, group: IpAddr, interface: MulticastIf) -> rustix::io::Result<()> {
+    let MulticastIf { index, address } = interface;
+    retry_intr(|| match group {
+        IpAddr::V4(group) => sockopt::set_ip_multicast_if_with_ifindex(fd, &group, &address, index),
+        IpAddr::V6(_) => sockopt::set_ipv6_multicast_if(fd, index),
+    })
+}
+
+/// [`inet_owner`](super::path_interface::inet_owner), its failure as one of the
+/// open.
+fn inet_owner(address: Ipv4Addr) -> Result<Option<u32>, OpenError> {
+    super::path_interface::inet_owner(address).map_err(|error| {
+        let (operation, errno) = match error {
+            NetlinkError::Os { operation, errno } => (operation, errno),
+            NetlinkError::Kernel { errno } => ("netlink RTM_GETADDR", errno),
+            // An answer that cannot be used says nothing about the address.
+            NetlinkError::Malformed | NetlinkError::Incomplete => {
+                ("netlink RTM_GETADDR", OsErrno::IO.raw_os_error())
+            }
+        };
+        OpenError::Os { operation, errno }
     })
 }
 
@@ -318,17 +344,17 @@ fn set_multicast_tx(fd: &OwnedFd, ipv4: bool, ttl: u8, loopback: bool) -> Result
 }
 
 /// Prepares `fd`, bound to `local`, for sends to groups that it does not join
-/// (ADR-0150), and returns the interface chosen: that of `local`, by its address
-/// for IPv4 and by its index for IPv6. `None` for the unspecified address
-/// without a scope ID, where the kernel chooses.
+/// (ADR-0150), and returns the interface chosen, that of `local`. `None` for the
+/// unspecified address without a scope ID, where the kernel chooses.
 ///
-/// For IPv4 the kernel looks for the interface that has the address. For IPv6 it
-/// wants the index, which comes from the kernel's list of addresses.
+/// The index comes from the kernel's list of addresses in both families.
+/// `IP_MULTICAST_IF` by address would also take an address that is only routed to
+/// this host and that no interface has.
 fn group_tx(
     fd: &OwnedFd,
     local: SocketAddr,
     group_tx: GroupTx,
-) -> Result<Option<InterfaceSel>, OpenError> {
+) -> Result<Option<MulticastIf>, OpenError> {
     // No interface has the address, or the scope ID names one that has not.
     let nowhere = OpenError::InvalidConfig {
         field: "group_tx.interface",
@@ -339,13 +365,21 @@ fn group_tx(
     };
     let interface = match local {
         SocketAddr::V4(local) if local.ip().is_unspecified() => None,
-        SocketAddr::V4(local) => Some(InterfaceSel::Address(*local.ip())),
+        SocketAddr::V4(local) => Some(MulticastIf {
+            index: inet_owner(*local.ip())?.ok_or(nowhere)?,
+            address: *local.ip(),
+        }),
         SocketAddr::V6(local) if local.ip().is_unspecified() => {
-            (local.scope_id() != 0).then_some(InterfaceSel::Index(local.scope_id()))
+            (local.scope_id() != 0).then_some(MulticastIf::index(local.scope_id()))
         }
         SocketAddr::V6(local) => {
-            let owner = super::path_interface::inet6_owner(*local.ip(), local.scope_id());
-            Some(InterfaceSel::Index(owner.ok_or(nowhere)?))
+            let owner = super::path_interface::inet6_owner(*local.ip(), local.scope_id()).map_err(
+                |error| OpenError::Os {
+                    operation: "read /proc/net/if_inet6",
+                    errno: error.raw_os_error().unwrap_or(0),
+                },
+            )?;
+            Some(MulticastIf::index(owner.ok_or(nowhere)?))
         }
     };
     if let Some(interface) = interface {
@@ -359,31 +393,36 @@ fn group_tx(
 }
 
 /// Joins the group and sets the multicast interface, TTL or hop limit and
-/// loop (4.1). An IPv6 group needs an interface index.
-fn join(fd: &OwnedFd, multicast: MulticastConfig) -> Result<Membership, OpenError> {
-    match (multicast.group, multicast.interface) {
+/// loop (4.1). An IPv6 group needs an interface index. The interface returned is
+/// the one set for sends, which the membership is on too.
+///
+/// An IPv4 address is resolved once for both. One that has no owner, or whose
+/// owner cannot be asked for, is left to the kernel, as a join has always been.
+fn join(fd: &OwnedFd, multicast: MulticastConfig) -> Result<(Membership, MulticastIf), OpenError> {
+    let interface = match (multicast.group, multicast.interface) {
         (IpAddr::V4(group), interface) => {
-            match interface {
-                InterfaceSel::Address(address) => {
-                    retry_intr(|| sockopt::set_ip_add_membership(fd, &group, &address))
-                        .map_err(os("setsockopt IP_ADD_MEMBERSHIP"))?;
-                }
-                InterfaceSel::Index(index) => {
-                    let any = Ipv4Addr::UNSPECIFIED;
-                    retry_intr(|| {
-                        sockopt::set_ip_add_membership_with_ifindex(fd, &group, &any, index)
-                    })
-                    .map_err(os("setsockopt IP_ADD_MEMBERSHIP"))?;
-                }
-            }
+            let interface = match interface {
+                InterfaceSel::Address(address) if address.is_unspecified() => MulticastIf::index(0),
+                InterfaceSel::Address(address) => MulticastIf {
+                    index: inet_owner(address).ok().flatten().unwrap_or(0),
+                    address,
+                },
+                InterfaceSel::Index(index) => MulticastIf::index(index),
+            };
+            let MulticastIf { index, address } = interface;
+            retry_intr(|| sockopt::set_ip_add_membership_with_ifindex(fd, &group, &address, index))
+                .map_err(os("setsockopt IP_ADD_MEMBERSHIP"))?;
             set_multicast_if(fd, multicast.group, interface)
                 .map_err(os("setsockopt IP_MULTICAST_IF"))?;
+            interface
         }
-        (IpAddr::V6(group), interface @ InterfaceSel::Index(index)) => {
+        (IpAddr::V6(group), InterfaceSel::Index(index)) => {
+            let interface = MulticastIf::index(index);
             retry_intr(|| sockopt::set_ipv6_add_membership(fd, &group, index))
                 .map_err(os("setsockopt IPV6_ADD_MEMBERSHIP"))?;
             set_multicast_if(fd, multicast.group, interface)
                 .map_err(os("setsockopt IPV6_MULTICAST_IF"))?;
+            interface
         }
         (IpAddr::V6(_), InterfaceSel::Address(_)) => {
             return Err(OpenError::InvalidConfig {
@@ -391,7 +430,7 @@ fn join(fd: &OwnedFd, multicast: MulticastConfig) -> Result<Membership, OpenErro
                 value: 0,
             });
         }
-    }
+    };
     set_multicast_tx(
         fd,
         multicast.group.is_ipv4(),
@@ -410,10 +449,11 @@ fn join(fd: &OwnedFd, multicast: MulticastConfig) -> Result<Membership, OpenErro
         ),
         multicast.group.is_ipv6(),
     )?;
-    Ok(Membership {
+    let membership = Membership {
         group: multicast.group,
         interface: multicast.interface,
-    })
+    };
+    Ok((membership, interface))
 }
 
 /// The outcome of setting the multicast-all option off. An IPv6 socket on a
@@ -451,7 +491,7 @@ fn probe_batch(fd: &OwnedFd) -> CapabilityState {
 /// (8.2).
 fn configure(
     config: &SocketsConfig,
-) -> Result<(OwnedFd, SocketProbes, Option<InterfaceSel>), OpenError> {
+) -> Result<(OwnedFd, SocketProbes, Option<MulticastIf>), OpenError> {
     let ipv4 = config.local.is_ipv4();
     let family = if ipv4 {
         AddressFamily::INET
@@ -484,22 +524,20 @@ fn configure(
     let dont_fragment = dont_fragment(&fd, ipv4);
     let send_buffer = buffer(&fd, config.send_buffer, Direction::Send)?;
     let recv_buffer = buffer(&fd, config.recv_buffer, Direction::Recv)?;
-    let multicast = match config.multicast {
-        Some(multicast) => Some(join(&fd, multicast)?),
-        None => None,
+    let (multicast, joined_if) = match config.multicast {
+        Some(multicast) => join(&fd, multicast).map(|(joined, on)| (Some(joined), Some(on)))?,
+        None => (None, None),
     };
     let multicast_if = match config.group_tx {
         // From the request: `getsockname` drops the scope ID of a global address.
         Some(asked) => group_tx(&fd, config.local, asked)?,
-        None => config.multicast.map(|multicast| multicast.interface),
+        None => joined_if,
     };
     let tx_batch = probe_batch(&fd);
     let local = rustix::net::getsockname(&fd)
         .and_then(SocketAddr::try_from)
         .map_err(os("getsockname"))?;
-    // `rustix` has no address to interface lookup (it needs netlink or
-    // `getifaddrs`); the index is known only when the configuration names
-    // one.
+    // Reported only when the configuration names an index.
     let interface = match config.multicast.map(|multicast| multicast.interface) {
         Some(InterfaceSel::Index(index)) if index != 0 => Some(index),
         _ => None,
@@ -727,7 +765,7 @@ impl SocketOps for LinuxSocket {
     fn serves_scope(&self, group: &std::net::SocketAddrV6) -> bool {
         match (group.scope_id(), self.multicast_if) {
             (0, _) => true,
-            (scope, Some(InterfaceSel::Index(index))) if index != 0 => scope == index,
+            (scope, Some(MulticastIf { index, .. })) if index != 0 => scope == index,
             _ => scope_chooses(group.ip()),
         }
     }
@@ -852,8 +890,8 @@ impl SocketOps for LinuxSocket {
             // The way to a group depends on the socket: on its multicast
             // interface, and for IPv4 without one on the address it is bound to
             // (karyos#1706). The probe takes both from this socket, or measures
-            // nothing. It does not take the port, and it resolves an interface
-            // named by address again: the limits in `SocketOps::route_mtu`.
+            // nothing. It does not take the port: the limit in
+            // `SocketOps::route_mtu`.
             let fd = self.fd.as_ref()?;
             let mut local = rustix::net::getsockname(fd)
                 .and_then(SocketAddr::try_from)

@@ -49,11 +49,16 @@ volumes=(
 )
 test_args=(-p karyos-io --lib --locked)
 
-# Each run's log must show exactly the expected number of tests passed,
-# so a test renamed out of the filter fails the gate.
+# check_ran LOG WHAT COUNT...: the log must show one test run for each COUNT, in
+# that order, each with exactly that number of tests passed and none failed, so a
+# test renamed out of the filter fails the gate, and no run stands in for another.
 check_ran() {
-    if ! grep -Eq "test result: ok\. $3 passed" "$1"; then
-        echo "FAILED: $2 did not pass exactly $3 privileged tests"
+    local log="$1" what="$2" runs passed
+    shift 2
+    runs="$(grep -c '^test result: ' "$log" || true)"
+    passed="$(sed -n 's/^test result: ok\. \([0-9]*\) passed; 0 failed;.*/\1/p' "$log" | tr '\n' ' ')"
+    if [ "$runs" -ne "$#" ] || [ "$passed" != "$* " ]; then
+        echo "FAILED: $what passed [$passed] privileged tests in $runs runs, not [$* ]"
         exit 4
     fi
 }
@@ -145,8 +150,9 @@ docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN \
     ' sh "${test_args[@]}" 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 [ "$status" -eq 0 ] || exit "$status"
-check_ran "$log" network 8
-check_ran "$log" "the driver's etf route, destroyed socket and group senders" 8
+# The sockets backend, then the driver: its etf route, its destroyed socket and
+# what it sends to groups.
+check_ran "$log" "network, the sockets and then the driver," 11 9
 
 for profile in enosys:38 eperm:1; do
     name="${profile%%:*}"

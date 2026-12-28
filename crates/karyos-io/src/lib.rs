@@ -36,6 +36,8 @@ pub mod lanes;
     reason = "the libc calls rustix has no API for (multicast-all off, the etf route's error queue recvmsg), behind a safe interface under the joint libc record (SPEC.md §14; owner items 12 and 29)"
 )]
 mod linux_sys;
+#[cfg(target_os = "linux")]
+pub mod netlink;
 pub mod sockets;
 #[cfg(test)]
 mod test_skip;

@@ -129,29 +129,70 @@ fn inet6_index(table: &str, address: std::net::Ipv6Addr) -> Option<u32> {
     })
 }
 
+/// The index of an interface that has the IPv4 `address`, for sends to groups
+/// (ADR-0150): from the kernel's list of addresses, as `/proc/net/route` and
+/// `IP_MULTICAST_IF` by address also know addresses that are only routed to this
+/// host. If several interfaces have it, one that can send now is preferred. `None`
+/// when none has it.
+///
+/// # Errors
+///
+/// [`NetlinkError`](crate::netlink::NetlinkError) when the list cannot be read.
+#[cfg(target_os = "linux")]
+pub(crate) fn inet_owner(address: Ipv4Addr) -> Result<Option<u32>, crate::netlink::NetlinkError> {
+    let owners = crate::netlink::inet_owners(address)?;
+    let up = match owners.as_slice() {
+        [] | [_] => None,
+        several => several.iter().find(|index| sends_to_groups(**index)),
+    };
+    Ok(up.or(owners.first()).copied())
+}
+
+/// Whether the interface `index` can send to IPv4 groups now: the kernel finds no
+/// way over one that is down. Connects a socket and sends nothing.
+#[cfg(target_os = "linux")]
+fn sends_to_groups(index: u32) -> bool {
+    use rustix::net::{AddressFamily, SocketType, connect, socket, sockopt};
+    let hosts = Ipv4Addr::new(224, 0, 0, 1);
+    socket(AddressFamily::INET, SocketType::DGRAM, None)
+        .and_then(|probe| {
+            let any = Ipv4Addr::UNSPECIFIED;
+            sockopt::set_ip_multicast_if_with_ifindex(&probe, &hosts, &any, index)?;
+            connect(&probe, &std::net::SocketAddrV4::new(hosts, 9))
+        })
+        .is_ok()
+}
+
 /// The index of an interface that has `address`, for sends to groups (ADR-0150):
 /// the one with the index `scope` if that is not 0, else any one. `None` when no
-/// such interface has it, or the list of addresses cannot be read.
+/// such interface has it.
+///
+/// # Errors
+///
+/// When the list of addresses cannot be read.
 #[cfg(target_os = "linux")]
-pub(crate) fn inet6_owner(address: std::net::Ipv6Addr, scope: u32) -> Option<u32> {
-    let table = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
-    owner_in(&table, address, scope)
+pub(crate) fn inet6_owner(address: std::net::Ipv6Addr, scope: u32) -> std::io::Result<Option<u32>> {
+    let table = std::fs::read("/proc/net/if_inet6")?;
+    Ok(owner_in(&table, address, scope))
 }
 
 /// [`inet6_owner`] in a `/proc/net/if_inet6` `table`: after the address and the
 /// index come the prefix length, the scope and the flags. An address that is
 /// still tentative, or that failed the check for duplicates, is not in use on
-/// its interface.
+/// its interface. The name at the end of a line can be any bytes and is not read.
 #[cfg(any(target_os = "linux", test))]
-fn owner_in(table: &str, address: std::net::Ipv6Addr, scope: u32) -> Option<u32> {
+fn owner_in(table: &[u8], address: std::net::Ipv6Addr, scope: u32) -> Option<u32> {
     /// `IFA_F_DADFAILED` and `IFA_F_TENTATIVE`.
     const NOT_IN_USE: u32 = 0x08 | 0x40;
     let wanted = u128::from(address);
-    table.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let listed = u128::from_str_radix(fields.next()?, 16).ok()?;
-        let index = u32::from_str_radix(fields.next()?, 16).ok()?;
-        let flags = u32::from_str_radix(fields.nth(2)?, 16).ok()?;
+    table.split(|byte| *byte == b'\n').find_map(|line| {
+        let mut fields = line
+            .split(u8::is_ascii_whitespace)
+            .filter(|field| !field.is_empty())
+            .map(|field| std::str::from_utf8(field).ok());
+        let listed = u128::from_str_radix(fields.next()??, 16).ok()?;
+        let index = u32::from_str_radix(fields.next()??, 16).ok()?;
+        let flags = u32::from_str_radix(fields.nth(2)??, 16).ok()?;
         (listed == wanted && (scope == 0 || scope == index) && flags & NOT_IN_USE == 0)
             .then_some(index)
     })
@@ -164,11 +205,13 @@ mod tests {
     use super::{inet6_index, owner_in, resolve};
 
     /// The scope ID chooses among the interfaces with the address, and an address
-    /// that is not in use on its interface does not count.
+    /// that is not in use on its interface does not count. The name of an interface
+    /// need not be UTF-8, neither the one of the owner nor another one.
     #[test]
     fn the_owner_of_an_ipv6_address_follows_the_scope() {
-        let table = "fd840000000000000000000000000001 02 40 00 c0       g0\n\
-                     fd840000000000000000000000000001 03 40 00 80       g1\n\
+        let table = b"fe800000000000000000000000000001 01 40 20 80       \xff\xfe\n\
+                     fd840000000000000000000000000001 02 40 00 c0       g0\n\
+                     fd840000000000000000000000000001 03 40 00 80       g\xe9\n\
                      fd840000000000000000000000000001 0a 40 00 80       g2\n\
                      fd840000000000000000000000000002 04 40 00 88       g3\n\
                      fd840000000000000000000000000001 05\n";
