@@ -626,7 +626,8 @@ pub trait SenderGate {
 pub struct Handoff {
     /// Host monotonic time immediately before the send; `None` when the
     /// clock could not be read. It is not where the gate begins to measure:
-    /// with `t1` it shows that the backend reads the clock of the check.
+    /// that it lies between the check and `t1` is a consistency check, which
+    /// another clock can pass too.
     pub t0: Option<u64>,
     /// Host monotonic time after the send returned; `None` likewise.
     pub t1: Option<u64>,

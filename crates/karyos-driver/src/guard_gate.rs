@@ -1960,8 +1960,9 @@ impl GuardGate {
     /// A managed gate's handoff (design §4): a late one stops the gate and
     /// is reported in the lease cell. It is measured from the reading of its
     /// check, so a sender held between the two is seen (karyos#1699). The
-    /// backend's own `t0` has to lie between that reading and `t1`: without it
-    /// the times are not those of one clock, and nothing is bounded.
+    /// backend's own `t0` has to lie between that reading and `t1`, a
+    /// consistency check: times that fail it bound nothing. It does not prove
+    /// that they are of one clock.
     fn judge_handoff(&mut self, handoff: karyos_io::backend::Handoff) {
         let (Some(lease), Some(checked)) = (self.lease.as_ref(), self.handoff.checked.take())
         else {
