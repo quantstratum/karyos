@@ -22,7 +22,11 @@
   name two. A subscription with such `paths` needs the `AF_NETLINK` socket too. The
   driver compares the opened endpoints as well: a path that a reset would open again
   on the interface of another path is lost, with `EndpointError::PathsShareInterface`
-  in the error log, and the publication goes on over the others. A path with the
+  in the error log, and the publication goes on over the others. A backend that says
+  `true` to `Backend::isolates_paths` has to name the interface of an endpoint for
+  groups on a specified address in `CapabilitySnapshot::interface`. Without it the
+  driver refuses such `paths`, and a path that loses it at a reset fails with
+  `EndpointError::PathInterfaceUnknown`. A path with the
   unspecified address is compared at the add alone (karyos#1708, part of
   karyos#1710).
 - **Breaking.** An endpoint has to be opened for sends to groups:

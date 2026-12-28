@@ -1708,6 +1708,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.endpoints.keep_apart(paths)
     }
 
+    /// Whether the path of a channel on `endpoint` cannot be told from another one
+    /// ([`crate::agents::endpoints::Endpoints::hides_interface`]).
+    pub(crate) fn hides_interface(&self, endpoint: EndpointId) -> bool {
+        self.endpoints.hides_interface(endpoint)
+    }
+
     /// Keeps `endpoint` at its address for good
     /// ([`crate::agents::endpoints::Endpoints::pin`]).
     pub(crate) fn pin_endpoint(&mut self, endpoint: EndpointId) {
@@ -1954,6 +1960,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let endpoint = self.hold_for(bind, multicast.into(), EndpointPurpose::Data, !ephemeral)?;
         // Publishers send to its address: a reset never moves it.
         self.endpoints.pin(endpoint);
+        if !later.is_empty() && names_address(multicast) && self.hides_interface(endpoint) {
+            release(&mut self.send_endpoints, endpoint);
+            self.count_paths_refused();
+            return Err(DriverError::UnsupportedChannel);
+        }
         let handle = NetworkSubscription {
             endpoint,
             stream_id,
@@ -2220,7 +2231,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 .chain(held_so_far.iter().copied())
                 .chain([path])
                 .collect();
-            if !self.endpoints.keep_apart(&paths) {
+            let hidden = names_address(*config) && self.hides_interface(path);
+            if hidden || !self.endpoints.keep_apart(&paths) {
                 release(&mut self.send_endpoints, path);
                 self.count_path_failure();
                 continue;
@@ -4943,6 +4955,16 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     pub(crate) fn endpoints_mut(&mut self) -> (&mut Endpoints<B>, &AgentLinks<B, T>) {
         (&mut self.endpoints, &self.links)
     }
+}
+
+/// Whether `multicast` is a group on a specified address, whose interface the
+/// endpoint then has to name.
+fn names_address(multicast: Option<MulticastConfig>) -> bool {
+    multicast.is_some_and(|config| match config.interface {
+        InterfaceSel::Address(address) => !address.is_unspecified(),
+        InterfaceSel::Index(index) => index != 0,
+        _ => true,
+    })
 }
 
 /// One publication less holds `endpoint` in `table`.

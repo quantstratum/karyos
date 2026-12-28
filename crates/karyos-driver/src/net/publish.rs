@@ -1435,7 +1435,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // Checked again on what was opened: an address can have moved since the
         // admission, and a shared endpoint is where it was opened.
         let paths: Vec<EndpointId> = held.iter().map(|(endpoint, _)| *endpoint).collect();
-        if !net.keep_paths_apart(&paths) {
+        let hidden = !paired
+            && binds.len() > 1
+            && binds
+                .iter()
+                .zip(&paths)
+                .any(|((bind, _), path)| !bind.ip().is_unspecified() && net.hides_interface(*path));
+        if hidden || !net.keep_paths_apart(&paths) {
             for endpoint in paths {
                 net.release_send_endpoint(endpoint);
             }

@@ -512,6 +512,42 @@ fn a_refused_path_names_the_address_that_the_system_does_not_know() {
     }
 }
 
+/// A backend that isolates paths has to say on which interface each path to a group
+/// is. Over one that does not, a channel that the system's sockets serve is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn paths_over_a_backend_that_hides_its_interfaces_are_refused() {
+    let mut paths = unknown_paths();
+    paths.paths = vec![
+        Interface::Address(LOOPBACK),
+        Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+    ];
+    let mut names = OsLocal::os();
+    names.isolates = true;
+    let mut driver = over(names, config(ThreadingMode::Shared)).unwrap();
+    if let Err(error) = driver.add_network_publication(aggregate(11, 3, 1), &paths) {
+        crate::test_ports::skipped("host", format!("no second path to a group: {error}"));
+        return;
+    }
+    let _ = driver.add_network_subscription(10, &paths).unwrap();
+    assert_eq!(driver.network_path_counters(), (0, 0));
+
+    let mut hides = Local::new();
+    hides.isolates = true;
+    let mut driver = EmbeddedDriver::with_backend(
+        config(ThreadingMode::Shared),
+        Box::new(SystemClock::new()),
+        hides,
+    )
+    .unwrap();
+    let refused = DriverError::UnsupportedChannel;
+    let added = driver.add_network_publication(aggregate(11, 3, 1), &paths);
+    assert_eq!(added.unwrap_err(), refused);
+    let added = driver.add_network_subscription(10, &paths);
+    assert_eq!(added.unwrap_err(), refused);
+    assert_eq!(driver.network_path_counters(), (2, 0));
+}
+
 /// An add at the address of an endpoint that fails for good is refused as
 /// retryable while a half of it is out, and opens a new endpoint once the
 /// failed one has gone.

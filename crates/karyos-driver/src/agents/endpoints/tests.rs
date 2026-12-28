@@ -532,7 +532,7 @@ fn a_reset_at_another_address_fails() {
 
 /// Paths of one channel are on interfaces of their own when they are opened, and a
 /// reset takes one to a new interface, but not to that of another path. Endpoints
-/// of other channels, and one that does not say its interface, are not compared.
+/// of other channels are not compared, nor is one that never said its interface.
 #[test]
 fn a_reset_keeps_paths_on_interfaces_of_their_own() {
     use karyos_io::sockets::scripted::default_probes;
@@ -560,10 +560,13 @@ fn a_reset_keeps_paths_on_interfaces_of_their_own() {
     let (second, observer) = open(Some(4));
     let (beside_first, beside) = open(Some(3));
     let (silent, _) = open(None);
+    let (third, falls_silent) = open(Some(6));
+    assert!(endpoints.hides_interface(silent) && !endpoints.hides_interface(first));
     assert!(!endpoints.keep_apart(&[first, beside_first]));
     assert!(!endpoints.keep_apart(&[silent, second, first, beside_first]));
     assert!(endpoints.keep_apart(&[first, first]));
     assert!(endpoints.keep_apart(&[first, silent, second]));
+    assert!(endpoints.keep_apart(&[first, third]));
 
     // A refused set leaves no trace: this one may join `first` on 3 again, and it
     // may go where `second` is.
@@ -593,8 +596,19 @@ fn a_reset_keeps_paths_on_interfaces_of_their_own() {
             },
         }]
     );
+    // One that named its interface before cannot be compared any more.
+    falls_silent.push_open(on(None));
+    endpoints.reset(&links, third).unwrap();
+    assert_eq!(
+        settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
+        [EndpointEvent::Failed {
+            endpoint: third,
+            error: EndpointError::PathInterfaceUnknown,
+        }]
+    );
     assert_eq!(endpoints.len(), 3);
     assert_eq!(observer.live_descriptors(), 0);
+    assert_eq!(falls_silent.live_descriptors(), 0);
 }
 
 /// The bind error of an address in use.

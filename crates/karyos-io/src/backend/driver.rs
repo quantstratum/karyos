@@ -313,6 +313,11 @@ pub trait Backend: 'static {
     /// addresses. For redundant paths and for an `etf` declaration it still
     /// asks the operating system which interface has an address, and refuses
     /// a channel whose address only the backend knows (karyos#1603).
+    ///
+    /// With `true`, an endpoint for groups on a specified address, joined or only
+    /// sent to, names its interface in [`CapabilitySnapshot::interface`]. The
+    /// driver compares those of redundant paths to a group and refuses the channel
+    /// if one is missing.
     #[must_use]
     fn isolates_paths(&self) -> bool {
         false

@@ -365,7 +365,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 90] = [
+const DEFECTS: [(Defect, &[&str]); 93] = [
     (
         Defect::TakesAnyGroup,
         &["halves_refuse_a_group_without_its_settings"],
@@ -380,6 +380,12 @@ const DEFECTS: [(Defect, &[&str]); 90] = [
         Defect::HidesGroupTxLater,
         &["halves_send_to_groups_or_say_so"],
     ),
+    (Defect::HidesInterface, &["halves_send_to_groups_or_say_so"]),
+    (
+        Defect::NamesNoInterface,
+        &["halves_send_to_groups_or_say_so"],
+    ),
+    (Defect::MovesInterface, &["halves_send_to_groups_or_say_so"]),
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],

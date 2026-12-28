@@ -166,6 +166,10 @@ pub enum EndpointError {
         /// The endpoint of the other path.
         other: EndpointId,
     },
+    /// A reset reopened the endpoint of one of several paths, and the backend no
+    /// longer says on which interface, so it cannot be told from the others.
+    #[error("the endpoint reopened on an interface that the backend does not name")]
+    PathInterfaceUnknown,
 }
 
 /// What [`Endpoints::poll`] reports.
@@ -660,8 +664,8 @@ impl<B: Backend> Endpoints<B> {
     /// that would bring two of them together fails
     /// ([`EndpointError::PathsShareInterface`]). It asks the endpoints and not the
     /// system, since one that is shared can be on an interface which its address
-    /// has left. One without a reported interface is not compared. The same
-    /// endpoint given twice is one path.
+    /// has left. One without a reported interface is not compared
+    /// ([`Endpoints::hides_interface`]). The same endpoint given twice is one path.
     #[must_use]
     pub fn keep_apart(&mut self, paths: &[EndpointId]) -> bool {
         let shared = paths.iter().any(|path| {
@@ -688,6 +692,32 @@ impl<B: Backend> Endpoints<B> {
             }
         }
         true
+    }
+
+    /// Whether the backend isolates paths and does not say on which interface
+    /// `endpoint` is, although it has to for groups on a specified address
+    /// ([`CapabilitySnapshot::interface`]). Over a backend that does not isolate
+    /// them there are no redundant paths to compare.
+    #[must_use]
+    pub fn hides_interface(&self, endpoint: EndpointId) -> bool {
+        self.isolates_paths
+            && self
+                .entries
+                .iter()
+                .any(|entry| entry.id == endpoint && entry.capabilities.interface.is_none())
+    }
+
+    /// Why the entry at `index`, reopened on `interface`, is no path of its own any
+    /// more, if so.
+    fn together(&self, index: usize, interface: Option<u32>) -> Option<EndpointError> {
+        let entry = self.entries.get(index)?;
+        let Some(interface) = interface else {
+            let named = entry.capabilities.interface.is_some();
+            let beside = self.entries.iter().any(|at| entry.apart.contains(&at.id));
+            return (named && beside).then_some(EndpointError::PathInterfaceUnknown);
+        };
+        self.holder_of(interface, entry.id, &entry.apart)
+            .map(|other| EndpointError::PathsShareInterface { interface, other })
     }
 
     /// The endpoint of `others`, not `own`, that is on `interface`.
@@ -1888,13 +1918,8 @@ impl<B: Backend> Endpoints<B> {
         };
         // The seats are dropped with the endpoint, never opened.
         if let Ok(seats) = &reopened
-            && let Some(interface) = seats.capabilities.interface
-            && let Some(other) = self
-                .entries
-                .get(index)
-                .and_then(|entry| self.holder_of(interface, id, &entry.apart))
+            && let Some(error) = self.together(index, seats.capabilities.interface)
         {
-            let error = EndpointError::PathsShareInterface { interface, other };
             self.fail(index, id, error, on_event);
             return;
         }

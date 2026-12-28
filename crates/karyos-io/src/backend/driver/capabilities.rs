@@ -236,9 +236,15 @@ pub struct CapabilitySnapshot {
     /// The bound local address.
     pub local: SocketAddr,
     /// Index of the interface that carries the endpoint's groups, joined or
-    /// only sent to, or that has `local`. `None` where the backend does not
-    /// know it or leaves the choice to the system. The driver refuses two
-    /// paths of one channel whose endpoints name the same one.
+    /// only sent to, or that has `local`; never 0. `None` where the backend does
+    /// not know it or leaves the choice to the system.
+    ///
+    /// The driver tells redundant paths apart by it, at the open and at each
+    /// reopen, and fails a path that is on the interface of another one. A
+    /// backend that says `true` to
+    /// [`isolates_paths`](super::Backend::isolates_paths) has to name it for
+    /// groups on a specified address: without it nothing can be compared, so the
+    /// driver refuses redundant paths to a group there.
     pub interface: Option<u32>,
     /// Sockets do not choose NIC queues: `KernelSelected`. A backend with
     /// queues of its own: `BackendAssigned`.

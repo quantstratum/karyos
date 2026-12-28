@@ -67,6 +67,12 @@ pub enum Defect {
     ForgetsGroupTx,
     /// A reopen that cannot send to groups any more names another field.
     HidesGroupTxLater,
+    /// An endpoint that sends to groups does not say on which interface.
+    HidesInterface,
+    /// It says 0, which is no interface.
+    NamesNoInterface,
+    /// It says another one after a reset, although its address has not moved.
+    MovesInterface,
     /// A claimed slot that is dropped never comes back.
     SlotLost,
     /// Items that a full report has no room for are lost.
@@ -835,7 +841,15 @@ impl Cable {
     }
 
     fn seats(&self, endpoint: &Endpoint) -> Seats<Self> {
-        let capabilities = snapshot(endpoint);
+        // The device has one interface.
+        let defect = lock(&self.device.0).defect;
+        let interface = match defect {
+            Some(Defect::HidesInterface) => None,
+            Some(Defect::NamesNoInterface) => Some(0),
+            Some(Defect::MovesInterface) if endpoint.epoch != BackendEpoch::FIRST => Some(2),
+            _ => Some(1),
+        };
+        let capabilities = snapshot(endpoint, interface);
         let place = || Place {
             inbox: Arc::clone(&endpoint.inbox),
             device: self.device.clone(),
@@ -974,7 +988,8 @@ impl Drop for Endpoint {
     }
 }
 
-fn snapshot(endpoint: &Endpoint) -> CapabilitySnapshot {
+/// The capabilities of `endpoint`, whose device names `interface` for groups.
+fn snapshot(endpoint: &Endpoint, interface: Option<u32>) -> CapabilitySnapshot {
     let mut snapshot = CapabilitySnapshot::new(
         endpoint.instance,
         endpoint.epoch,
@@ -983,6 +998,9 @@ fn snapshot(endpoint: &Endpoint) -> CapabilitySnapshot {
         ClockInfo::new(ClockDomain::HostMonotonic, ClockEpoch::new(1), 1),
     );
     snapshot.dont_fragment = CapabilityState::Active;
+    if endpoint.request.group_tx.is_some() {
+        snapshot.interface = interface;
+    }
     snapshot
 }
 
