@@ -105,9 +105,10 @@ const DATA_BUDGET: karyos_protocol::lanes::drr::Budget = karyos_protocol::lanes:
 /// What one TX half may complete in a cycle: as many datagrams as an endpoint
 /// can have slots (`EndpointTables::tx_slots`), whatever the control ring
 /// holds, so that the driver never makes them come back more slowly than the
-/// data leaves. The operations let a backend take them in batches of 64. The
-/// halves of `io_uring` and AF_XDP take one such batch in a call so far
-/// (karyos#1628).
+/// data leaves. The halves of `io_uring` and AF_XDP take them in batches of
+/// 64 until the budget is spent (karyos#1628). The operations bound the system
+/// calls: on AF_XDP also the wake-ups for frames that still wait to leave, of
+/// which 64 can move 2048 frames in one call (karyos#1653).
 const COMPLETION_BUDGET: Budget = Budget::new(4096, 1 << 28, 64);
 
 use super::repair::{NakOutcome as NakIntake, RepairConfig};
@@ -698,6 +699,9 @@ pub struct SenderCounters {
     /// Datagrams of any kind, data too, that a backend took and later
     /// reported as not sent. Sockets report none.
     pub sends_failed_late: u64,
+    /// Repair queues that only a reset of their endpoint brings back, which
+    /// the sender asks for (karyos#1667).
+    pub repair_queues_lost: u64,
     /// Controls for an endpoint whose TX half the sender does not hold.
     pub no_endpoint: u64,
     /// Answers the session table refused (see its counters).
@@ -733,9 +737,9 @@ pub struct SenderCounters {
     /// SMs from a further source of a bound receiver refused: its binding
     /// has `MAX_ADOPTIONS` adoptions already. They leave no state.
     pub bindings_adoption_refused: u64,
-    /// Publications whose endpoint needs a reset before they can send again
-    /// (a gauge, recomputed each cycle); each asks the endpoint table for
-    /// it (`AgentEvent::ResetRequested`).
+    /// Publications whose endpoint needs a reset before they can send or
+    /// repair again (a gauge, recomputed each cycle); each asks the endpoint
+    /// table for it (`AgentEvent::ResetRequested`).
     pub needs_reset: u64,
     /// Unconfirmed bindings evicted to make room for a new answer.
     pub bindings_evicted: u64,
@@ -3099,6 +3103,19 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 }
                 None
             }
+            AgentCommand::SetSolicitEndpoint {
+                endpoint,
+                stream_id,
+                solicit_from,
+                ..
+            } => {
+                self.solicit_from
+                    .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
+                if let Some(from) = solicit_from {
+                    self.solicit_from.push((endpoint, stream_id, from));
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -3314,6 +3331,25 @@ impl<T: StreamTerms> ReceiverRole<T> {
     #[cfg(test)]
     pub(crate) fn is_published(&self, endpoint: EndpointId, alias: Alias) -> bool {
         self.published.contains(&(endpoint, alias))
+    }
+
+    /// When the path from `source` for `alias` last had fresh evidence, and
+    /// the path counters (tests).
+    #[cfg(test)]
+    pub(crate) fn path_state(
+        &self,
+        source: SocketAddr,
+        alias: Alias,
+    ) -> (Option<u64>, crate::sessions::paths::PathCounters) {
+        let paths = self.sessions.paths();
+        let last = self.subscriptions.iter().find_map(|(endpoint, ..)| {
+            paths.last_fresh(BindingKey {
+                endpoint: *endpoint,
+                source,
+                alias,
+            })
+        });
+        (last, paths.counters())
     }
 
     /// Live paths of the image at `slot` (tests).
@@ -6796,9 +6832,12 @@ impl<T: StreamTerms> Intake<'_, T> {
                     alias: announce.alias,
                 };
                 let role = &mut *self.role;
+                // The trusted profile alone: a SETUP of an authenticated or
+                // an encrypted channel comes here only verified.
+                let renews = !role.verified_setup;
                 if let AnnounceOutcome::Challenge(challenge) =
                     role.sessions
-                        .announce(key, &announce, now, &mut role.nonces)
+                        .announce_with(key, &announce, now, &mut role.nonces, renews)
                 {
                     // Accepted: an encrypted one's publication is now a
                     // verified target (H8-26).
@@ -6974,8 +7013,14 @@ impl<T: StreamTerms> Intake<'_, T> {
                     self.role.count(|c| &mut c.create_image);
                     self.restart_register_backoff(endpoint, answer.alias.stream_id);
                 }
-                if let AnswerOutcome::PathBound { image, path } = outcome {
-                    self.role.count(|c| &mut c.paths_bound);
+                // A renewed path is taken as a new one in its old place: its
+                // publisher left it and came back (karyos#1639).
+                if let AnswerOutcome::PathBound { image, path }
+                | AnswerOutcome::PathRenewed { image, path } = outcome
+                {
+                    if matches!(outcome, AnswerOutcome::PathBound { .. }) {
+                        self.role.count(|c| &mut c.paths_bound);
+                    }
                     // The first later path: the path queues are allocated
                     // now, on the control path, and kept.
                     if self.role.path_intake.is_none() {
@@ -12217,6 +12262,7 @@ impl<T: StreamTerms> SenderRole<T> {
             if !outbound.repairs() || !established(&self.sessions, outbound) {
                 continue;
             }
+            let lost_before = outbound.repair_queues_lost();
             let routed = outbound.is_routed();
             let served = if routed {
                 // Every live route carries every repair (RP-11).
@@ -12244,6 +12290,11 @@ impl<T: StreamTerms> SenderRole<T> {
                 return Err(AgentError::CountOverflow(AgentKind::Sender));
             };
             submitted = total;
+            let lost = outbound.repair_queues_lost().checked_sub(lost_before);
+            match lost.and_then(|lost| self.counters.repair_queues_lost.checked_add(lost)) {
+                Some(total) => self.counters.repair_queues_lost = total,
+                None => self.counters.overflowed = true,
+            }
             if served > 0 {
                 for endpoint in outbound.route_endpoints() {
                     self.short_room.other(endpoint);

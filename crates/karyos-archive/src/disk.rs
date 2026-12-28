@@ -139,8 +139,10 @@ pub trait Disk {
     ///
     /// # Errors
     ///
-    /// [`io::ErrorKind::WouldBlock`] when another handle holds the lock;
-    /// otherwise the operating system's error.
+    /// [`io::ErrorKind::WouldBlock`] when the lock is held, by another
+    /// handle or for a moment after one closed
+    /// ([`karyos_sys::spawn_window`]); otherwise the operating system's
+    /// error.
     fn lock(&mut self, file: &Self::File) -> io::Result<()> {
         let _ = file;
         Ok(())

@@ -1236,6 +1236,8 @@ fn backend_admission_defaults_refuse() {
     struct DefaultStub;
 
     impl Backend for DefaultStub {
+        const CONTRACT: karyos_io::backend::driver::ContractVersion =
+            karyos_io::backend::driver::ContractVersion::new(1, 0);
         type TxSeat = <Sockets<OsSocket> as Backend>::TxSeat;
         type RxSeat = <Sockets<OsSocket> as Backend>::RxSeat;
         type Endpoint = <Sockets<OsSocket> as Backend>::Endpoint;
@@ -1244,7 +1246,10 @@ fn backend_admission_defaults_refuse() {
             &mut self,
             _request: &karyos_io::backend::driver::EndpointRequest,
             _id: karyos_io::backend::InstanceId,
-        ) -> Result<(Self::Endpoint, karyos_io::backend::driver::Seats<Self>), karyos_io::backend::OpenError> {
+        ) -> Result<
+            (Self::Endpoint, karyos_io::backend::driver::Seats<Self>),
+            karyos_io::backend::OpenError,
+        > {
             unreachable!()
         }
 
@@ -1269,7 +1274,8 @@ fn backend_admission_defaults_refuse() {
             &mut self,
             _endpoint: &mut Self::Endpoint,
             _request: &karyos_io::backend::driver::EndpointRequest,
-        ) -> Result<karyos_io::backend::driver::Seats<Self>, karyos_io::backend::OpenError> {
+        ) -> Result<karyos_io::backend::driver::Seats<Self>, karyos_io::backend::OpenError>
+        {
             unreachable!()
         }
 
@@ -1289,7 +1295,10 @@ fn backend_admission_defaults_refuse() {
     let stub = DefaultStub;
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
     assert!(!stub.owns_address(ip));
-    assert_eq!(stub.path_interface(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST), None);
+    assert_eq!(
+        stub.path_interface(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST),
+        None
+    );
     assert!(!stub.etf_supported());
     assert_eq!(stub.interface_index(ip), None);
 }
@@ -1928,6 +1937,13 @@ fn an_awaiting_sender_lane_is_refused_once_an_agent_failed() {
 fn a_refused_add_after_the_swap_is_retried() {
     let mut driver = reincarnating_driver(20_000_000, 64);
     let (handle, lane, _socket) = awaiting_sender(&mut driver);
+    // Its next sender is not there yet, and it takes no guard either (karyos#1701).
+    let guard = driver.guard("net").unwrap();
+    let id = driver.stream_ref(lane).unwrap().id;
+    assert_eq!(
+        driver.guard_stream(lane, guard, 2, None),
+        Err(DriverError::GuardOnNetworkLane { stream: id })
+    );
     let mut taken = None;
     until(&mut driver, |driver| match driver.publication(lane) {
         Err(DriverError::NetworkBusy) => false,
@@ -3022,6 +3038,8 @@ fn backend_interface_admission_uses_the_backend_over_non_host_interfaces() {
     struct VirtualBackend(Sockets<OsSocket>);
 
     impl Backend for VirtualBackend {
+        const CONTRACT: karyos_io::backend::driver::ContractVersion =
+            karyos_io::backend::driver::ContractVersion::new(1, 0);
         type TxSeat = <Sockets<OsSocket> as Backend>::TxSeat;
         type RxSeat = <Sockets<OsSocket> as Backend>::RxSeat;
         type Endpoint = <Sockets<OsSocket> as Backend>::Endpoint;
@@ -3172,10 +3190,6 @@ fn backend_interface_admission_uses_the_backend_over_non_host_interfaces() {
     assert_eq!(etf_refused(&etf_ch, options, &backend), None);
     assert_eq!(
         etf_queue(&etf_ch, &backend),
-        Some(EtfQueue {
-            interface: 10,
-            priority: 3,
-            delta_ns: 50_000,
-        })
+        Some(EtfQueue::new(10, 3, 50_000))
     );
 }

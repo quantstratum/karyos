@@ -1318,6 +1318,7 @@ impl Drop for TxCore {
 /// Why an etf queue's error queue was not drained
 /// ([`SocketsTx::drain_etf`](super::SocketsTx::drain_etf)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EtfDrainError {
     /// `NotActive`, `UnknownQueue`, or `EtfRefused` for a queue that is
     /// not an etf queue.

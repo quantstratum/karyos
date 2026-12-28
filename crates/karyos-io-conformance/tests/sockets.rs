@@ -58,6 +58,8 @@ fn the_sockets_pass_what_needs_no_fault() {
         name.starts_with("driver_exchanges")
             || name.starts_with("late_")
             || name.starts_with("seats_")
+            || name.starts_with("counters_")
+            || name.starts_with("managed_guards_")
             || (name.starts_with("halves_")
                 && !name.starts_with("halves_wait_for")
                 && name != "halves_open_again_without_room_for_another"

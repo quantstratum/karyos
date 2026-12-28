@@ -87,12 +87,11 @@ impl Fixture {
             .unwrap();
         let queues: Vec<TxQueueId> = (0..lanes)
             .map(|_| {
-                tx.open_queue(TxQueueConfig {
-                    authority: Authority::FIRST,
+                tx.open_queue(TxQueueConfig::new(
+                    Authority::FIRST,
                     route,
-                    max_pending: NonZeroU16::new(BOUND).unwrap(),
-                    etf: None,
-                })
+                    NonZeroU16::new(BOUND).unwrap(),
+                ))
                 .unwrap()
             })
             .collect();
@@ -520,6 +519,62 @@ fn an_exposed_head_never_misses() {
     assert!(!f.gate.deadline_missed(0));
 }
 
+/// karyos#1634: a head dropped at its flush could only go late. Under
+/// cancel-on-deadline the lane aborts at once, before its deadline; the inner
+/// gate hears that the head came back, so no repair sends it. A head that
+/// waits for no time does not abort the lane.
+#[test]
+fn a_dropped_head_is_a_missed_deadline() {
+    for (time, policy, missed) in [
+        (Some(NOW), cancel(), true),
+        (None, cancel(), false),
+        (Some(NOW), LatePolicy::default(), false),
+    ] {
+        let mut state = TimedState::new(&[policy], usize::from(BOUND), NOW);
+        let mut inner = Heard::default();
+        let mut f = Fixture::with_policy(1, None, policy);
+        let token = f.stage(0, time);
+        let ticket = f.last_ticket.unwrap();
+        let mut view = state.view(&mut inner);
+        view.stage(0, token, ticket, time, |_| Ok::<(), ()>(()))
+            .unwrap();
+        let staged = Staged {
+            ticket,
+            charge: u64::from(FRAME),
+            len: FRAME,
+        };
+        view.left(0, staged, Left::Dropped);
+        assert_eq!(state.deadline_missed(0), missed);
+        assert_eq!(state.counts().deadline_aborts, u64::from(missed));
+        let heard = if missed {
+            Left::Returned
+        } else {
+            Left::Dropped
+        };
+        assert_eq!(inner.0, [heard]);
+    }
+}
+
+/// How each head left, as an inner gate hears it.
+#[derive(Default)]
+struct Heard(Vec<Left>);
+
+impl SenderGate for Heard {
+    fn check(&mut self, _: &Exposure<'_>) -> GateDecision {
+        GateDecision::Deny
+    }
+}
+
+impl LaneGate for Heard {
+    fn admits(&mut self, _: usize) -> bool {
+        true
+    }
+
+    fn left(&mut self, _: usize, _: Staged, how: Left) {
+        self.0.push(how);
+    }
+}
+
 /// ACS 15455: the inner guard gate is not told of a deadline abort; its
 /// work in flight, which the close acknowledgement reads, is unchanged.
 #[test]
@@ -794,4 +849,42 @@ fn an_etf_head_is_eligible_its_advance_early() {
     // A time below the advance is eligible at once.
     assert_eq!(eligible_at(ADVANCE - 1, ADVANCE), 0);
     assert_eq!(eligible_at(FUTURE, 0), FUTURE);
+}
+
+/// karyos#1644: a head that waits for its time never waits for the rate, so it
+/// does not keep the tokens from another lane. One that waits for the rate and
+/// misses its deadline ends the wait with its lane.
+#[test]
+fn a_head_that_is_not_due_or_missed_never_waits_for_the_rate() {
+    let rate = RatePolicy {
+        messages: Rate {
+            per_second: 1_000_000_000 / FUTURE,
+            burst: 1,
+        },
+        bytes: None,
+    };
+    let mut f = Fixture::with_policy(2, Some(rate), cancel());
+    f.accept(4);
+    f.stage(1, None);
+    let report = f.serve(NOW);
+    assert_eq!(served(&report, 1), 64, "the token is gone");
+    f.stage(0, Some(FUTURE));
+    f.stage(1, None);
+    let _ = f.serve(NOW);
+    assert_eq!(f.sender.drr().waiting(), Some(1), "lane 0 is not due");
+    let report = f.serve(NOW + FUTURE);
+    assert_eq!(served(&report, 1), 64);
+    // Lane 0 is due now and waits for the rate; then its deadline passes.
+    let time = NOW + FUTURE;
+    let mut f = Fixture::with_policy(2, Some(rate), cancel());
+    f.accept(4);
+    f.stage(1, None);
+    let _ = f.serve(time);
+    f.stage(0, Some(time));
+    let _ = f.serve(time);
+    assert_eq!(f.sender.drr().waiting(), Some(0));
+    f.stage(1, None);
+    let report = f.serve(time + FUTURE);
+    assert!(f.gate.deadline_missed(0));
+    assert_eq!((served(&report, 0), served(&report, 1)), (0, 64));
 }

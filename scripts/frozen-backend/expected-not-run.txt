@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The cases of the suite that the frozen backend does not run, one name on a line.
+# The harness can cause every fault of today, so there is none. A new case with a
+# fault that it does not know gets its line here, or the harness learns the fault.

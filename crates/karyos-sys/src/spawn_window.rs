@@ -8,15 +8,22 @@
 //! `O_CLOEXEC` closes them. For that window, a lock this process released
 //! by closing its descriptor still looks held. On a loaded host about two
 //! thirds of reopens raced against a loop of spawns were refused that way
-//! (karyos#1067). The window ends with the child's exec, so a refusal that
-//! outlasts [`LOCK_SPAWN_WINDOW`] is another holder's, and only that is
-//! reported as held. What a lock excludes is unchanged; only how long a
-//! refusal takes.
+//! (karyos#1067). So a held lock is tried again for [`LOCK_SPAWN_WINDOW`]
+//! before it is reported as held.
+//!
+//! That makes a false refusal rare, not impossible: the child's hold ends
+//! with its exec, and a disk busy with syncs can delay the exec beyond the
+//! window (under such a load one start of a process took 1.7 s;
+//! karyos#1693). A lock still held after the window is most likely another
+//! holder's, but it can be one that this process closed a moment ago. A
+//! caller that closed its own handle may try again. What a lock excludes is
+//! unchanged; only how long a refusal takes.
 
 use core::time::Duration;
 
 /// How long a non-blocking lock is tried again while it is held, so that a
-/// spawned child's fork-to-exec window never reads as another holder.
+/// spawned child's fork-to-exec window rarely reads as another holder. It is
+/// not a bound of that window: see the [module](self).
 pub const LOCK_SPAWN_WINDOW: Duration = Duration::from_secs(1);
 
 /// The first pause between two tries.

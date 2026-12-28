@@ -6,13 +6,29 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use karyos_sys::counters::{CounterMetadata, KIND_SUBSCRIBER, TYPE_POSITION};
+use karyos_sys::counters::{
+    CounterKeys, CounterMetadata, KIND_SUBSCRIBER, TYPE_GAUGE, TYPE_POSITION, TYPE_TIMESTAMP,
+};
 use karyos_sys::host_clock::age_ns;
 
 use crate::api::{Counter, Feed, Lane, Sample, Subscriber};
 
 /// One allocated cell: its metadata and value.
 pub(crate) type Cell = (CounterMetadata, u64);
+
+/// Type and label of the driver's pass epoch.
+pub(crate) const EPOCH: (u64, &str) = (TYPE_GAUGE, "positions epoch");
+/// Type and label of the time of the driver's last pass.
+const SAMPLED_AT: (u64, &str) = (TYPE_TIMESTAMP, "positions sampled at");
+
+/// Whether `metadata` is that of the driver's own driver-wide counter of this
+/// type and label. A network backend can use the label too, with a type of its
+/// own (R-CORE-5).
+pub(crate) fn is_fixed(metadata: &CounterMetadata, (type_id, name): (u64, &str)) -> bool {
+    metadata.type_id == type_id
+        && metadata.keys == CounterKeys::DRIVER
+        && metadata.label() == name.as_bytes()
+}
 
 /// `a - b` as a signed difference, `None` when it does not fit.
 fn difference(a: u64, b: u64) -> Option<i64> {
@@ -162,14 +178,14 @@ pub(crate) fn sample(cells: &[Cell], consistent: bool, now: u64, changes: &mut C
         .filter(|(metadata, _)| metadata.type_id != karyos_sys::counters::TYPE_TRACE_POINT)
         .collect();
     let cells = cells.as_slice();
-    let fixed = |name: &str| {
+    let fixed = |wanted| {
         cells
             .iter()
-            .find(|(metadata, _)| metadata.label() == name.as_bytes() && metadata.keys.stream == 0)
+            .find(|(metadata, _)| is_fixed(metadata, wanted))
             .map(|(_, value)| *value)
     };
-    let sampled = fixed("positions epoch").is_some_and(|epoch| epoch > 0);
-    let sampled_at = fixed("positions sampled at");
+    let sampled = fixed(EPOCH).is_some_and(|epoch| epoch > 0);
+    let sampled_at = fixed(SAMPLED_AT);
     let age_ns = sampled_at.map(|at| age_ns(now, at));
     // A position's time is the driver's sampling time; a counter's, the
     // agent's read. An inconsistent pass may mix samples, so its position

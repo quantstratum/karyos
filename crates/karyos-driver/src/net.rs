@@ -25,6 +25,9 @@
 //! - **Backend (ADR-0145 rule 9).** The duty cycle ends with
 //!   `Backend::poll`, also after an agent has failed. `false` becomes
 //!   [`DriverError::BackendEnded`] once, and the driver's terminal state.
+//! - **The backend's own counters (ADR-0148).** The conductor reads them when
+//!   the positions are due, also after an agent has failed or the backend has
+//!   ended, and at the close after the endpoints are reclaimed.
 //! - **Shutdown (W-g).** `Network::close` stops the agents (their stop
 //!   cannot be refused), reclaims every endpoint half and drains the image
 //!   table. A thread that does not stop in time is kept, never detached,
@@ -73,6 +76,7 @@ use crate::sessions::send::Publication;
 
 use crate::agents::endpoints::Endpoints;
 use crate::agents::images::{ImageEvent, ImageTable, ImageTemplate, LaneSource};
+use crate::backend_counters::BackendCells;
 use karyos_sys::counters::Counter;
 
 use crate::agents::{
@@ -591,6 +595,21 @@ pub(crate) type KeyOptions = (
     Option<u64>,
 );
 
+/// Pending replacement state after a multicast `solicit` endpoint failed
+/// for good (karyos#1569).
+#[derive(Debug, Clone, Copy)]
+struct SolicitRetry {
+    /// Whether `SetSolicitEndpoint(None)` still needs to be posted once.
+    clear_pending: bool,
+    /// Driver clock (ns) of the last failed `hold_solicit_endpoint` attempt.
+    last_try_at: Option<u64>,
+    /// Pause (ns) before the next attempt, doubling from 10 ms to 1 s.
+    pause_ns: u64,
+}
+
+const SOLICIT_RETRY_INITIAL_NS: u64 = 10_000_000;
+const SOLICIT_RETRY_MAX_NS: u64 = 1_000_000_000;
+
 /// A network subscription of this driver (W3): the receiver holds one
 /// entry per endpoint and stream, so the handles of one key are counted
 /// (#283 P2).
@@ -606,6 +625,14 @@ struct NetSubscription {
     /// The driver's unicast control endpoint of the key's family, held by
     /// a multicast key: its SOLICITs leave from there (plan 164).
     solicit: Option<EndpointId>,
+    /// Address family of `solicit` (`true` for IPv6), kept in case the
+    /// primary data endpoint also failed for good (karyos#1569).
+    solicit_v6: bool,
+    /// Pending replacement state after `solicit` failed for good (karyos#1569).
+    solicit_retry: Option<SolicitRetry>,
+    /// Backoff `(pause_ns, active_since_ns)` carried across replacements
+    /// until the replacement has stayed active for `SOLICIT_RETRY_MAX_NS`.
+    solicit_backoff: Option<(u64, u64)>,
     /// The receiver identity every handle of this key shares (MC-1).
     identity: Option<crate::membership::ReceiverIdentity>,
     /// The conflated lane and the view's table configuration every handle
@@ -825,7 +852,7 @@ pub(crate) struct FailedEndpoint {
 }
 
 /// A half of an endpoint that stopped on a failure, for the conductor's error
-/// log (karyos#1572). The endpoint table resets the endpoint.
+/// log (karyos#1572).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FailedHalf {
     /// The endpoint.
@@ -836,6 +863,31 @@ pub(crate) struct FailedHalf {
     pub(crate) local: SocketAddr,
     /// Why it stopped.
     pub(crate) failure: karyos_io::backend::BackendFailure,
+    /// Whether the endpoint table resets the endpoint: no longer once an
+    /// agent has failed, or at the close (karyos#1585).
+    pub(crate) resets: bool,
+}
+
+impl FailedHalf {
+    /// The failed half that `event` reports, if it does.
+    fn of(event: &crate::agents::endpoints::EndpointEvent, resets: bool) -> Option<Self> {
+        let crate::agents::endpoints::EndpointEvent::HalfFailed {
+            endpoint,
+            agent,
+            local,
+            failure,
+        } = *event
+        else {
+            return None;
+        };
+        Some(Self {
+            endpoint,
+            agent,
+            local,
+            failure,
+            resets,
+        })
+    }
 }
 
 /// A half of an endpoint that was failing already and did not come back within
@@ -848,6 +900,18 @@ pub(crate) struct OverdueHalf {
     pub(crate) agent: AgentKind,
     /// The bound.
     pub(crate) bound: std::time::Duration,
+}
+
+/// A publisher's endpoint that moved to a new port at a reset, for the
+/// conductor's error log (karyos#1636).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MovedEndpoint {
+    /// The endpoint.
+    pub(crate) endpoint: EndpointId,
+    /// The address it was bound to.
+    pub(crate) from: SocketAddr,
+    /// The address it is bound to now.
+    pub(crate) to: SocketAddr,
 }
 
 impl ScheduleViolations {
@@ -979,6 +1043,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// The halves past the bound of the backend in the last cycle, for the
     /// conductor's error log: at most one per endpoint, reserved at start.
     overdue_halves: Vec<OverdueHalf>,
+    /// The endpoints that moved to a new port in the last cycle, for the
+    /// conductor's error log: at most the table's size, reserved at start.
+    moved_endpoints: Vec<MovedEndpoint>,
     subscriptions: Vec<NetSubscription>,
     /// Subscriptions whose removal found the receiver's ring full: retried
     /// each cycle.
@@ -1075,6 +1142,8 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     last_open_failure: Option<(SocketAddr, crate::agents::endpoints::EndpointError)>,
     /// [`Backend::isolates_paths`], read once at the start.
     paths_isolated: bool,
+    /// [`Backend::supports_managed_guards`], read once at the start.
+    managed_guards: bool,
     /// Channels with `paths` refused because they cannot be isolated.
     paths_refused: u64,
     /// Later paths of subscriptions that could not be held.
@@ -1085,6 +1154,8 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// The agents' CnC cells, taken back at the close for the conductor to
     /// free (M2).
     cells: Vec<Counter>,
+    /// The cells of the backend's own counters (R-CORE-5).
+    backend_cells: BackendCells,
     /// Whether `barrier_ack_timeout` fits an unreliable image's skip
     /// deadlines ([`crate::agents::BarrierAckBound::FarWindow`]), checked
     /// at start for the conflated subscriptions of unreliable channels.
@@ -1141,6 +1212,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         config: &NetworkConfig,
         cells: (AgentCells, AgentCells),
         backend: B,
+        backend_cells: BackendCells,
     ) -> Result<Self, DriverError>
     where
         T: 'static,
@@ -1179,6 +1251,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         Ok(Self {
             links,
             paths_isolated: endpoints.isolates_paths(),
+            managed_guards: endpoints.supports_managed_guards(),
             endpoints,
             images: ImageTable::new(config.agents.sessions.max_images, config.images),
             agents,
@@ -1192,6 +1265,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             failed_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             failed_halves: Vec::with_capacity(config.agents.max_endpoints.saturating_mul(2)),
             overdue_halves: Vec::with_capacity(config.agents.max_endpoints),
+            moved_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             subscriptions: Vec::with_capacity(config.agents.subscriptions),
             subscription_capacity: config.agents.subscriptions,
             pending_unsubscribe: Vec::with_capacity(config.agents.subscriptions),
@@ -1267,6 +1341,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             path_failures: 0,
             views: NetworkViewCounters::default(),
             cells: Vec::new(),
+            backend_cells,
             view_bound_inputs: (
                 config.agents.barrier_ack_timeout,
                 crate::agents::roles::receiver_path_config(&config.agents),
@@ -2109,6 +2184,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             reliable,
             control: control.map(|(control, _)| control),
             solicit,
+            solicit_v6: bind.is_ipv6(),
+            solicit_retry: None,
+            solicit_backoff: None,
             identity,
             conflated,
             register_at,
@@ -2332,6 +2410,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.endpoints.backend()
     }
 
+    /// Whether a publication may name a managed guard.
+    pub(crate) fn carries_managed_guards(&self) -> bool {
+        self.managed_guards
+    }
+
     /// Whether a conflated view of an unreliable channel may open: its
     /// `barrier_ack_timeout` fits the skip deadlines.
     ///
@@ -2398,11 +2481,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         config: MulticastConfig,
     ) -> Option<(EndpointId, SocketAddr)> {
         let (_, group) = self.control_group_of(bind, config)?;
-        let control = MulticastConfig {
-            group: group.ip(),
-            loopback: true,
-            ..config
-        };
+        let mut control = config;
+        control.group = group.ip();
+        control.loopback = true;
         let local = SocketAddr::new(bind.ip(), group.port());
         match self.hold_endpoint(local, Some(control)) {
             Ok(endpoint) => Some((endpoint, group)),
@@ -2502,6 +2583,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .filter_map(|endpoint| self.endpoints.local_address(endpoint))
     }
 
+    /// Tests: the `EndpointId` of the unicast SOLICIT control endpoint, if
+    /// any multicast subscription holds one.
+    #[cfg(test)]
+    pub(crate) fn solicit_endpoint_id(&self) -> Option<EndpointId> {
+        self.subscriptions.iter().find_map(|entry| entry.solicit)
+    }
+
     /// Tests: the address a new endpoint for `bind` binds: a port of
     /// [`crate::test_ports`] for an IPv4 loopback data endpoint on port 0
     /// once [`Self::pin_data_ports`] was called, `bind` otherwise.
@@ -2560,8 +2648,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.endpoints.occupy_on_reset();
     }
 
-    /// Endpoint resets that moved a publisher to a new port, for tests.
+    /// Tests: every later move of a publisher takes it to `port`
+    /// ([`crate::agents::endpoints::Endpoints::move_to`]).
     #[cfg(test)]
+    pub(crate) fn move_ports_to(&mut self, port: u16) {
+        self.endpoints.move_to(port);
+    }
+
+    /// Endpoint resets that moved a publisher to a new port
+    /// (`endpoint ports moved`).
     pub(crate) fn ports_moved(&self) -> u64 {
         self.endpoints.counters().ports_moved
     }
@@ -2585,9 +2680,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.endpoints.take_occupied()
     }
 
-    /// Tests: makes every later control endpoint creation fail (its e2e
-    /// case is Linux only).
-    #[cfg(all(test, target_os = "linux"))]
+    /// Tests: makes every later control endpoint creation fail.
+    #[cfg(test)]
     pub(crate) fn fail_control_endpoint(&mut self) {
         self.fail_control_endpoint = true;
     }
@@ -3517,6 +3611,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.overdue_halves.pop()
     }
 
+    /// The next endpoint that moved to a new port, for the conductor's error
+    /// log.
+    pub(crate) fn pop_moved_endpoint(&mut self) -> Option<MovedEndpoint> {
+        self.moved_endpoints.pop()
+    }
+
     /// The late etf drop reports of the publication `registration`
     /// (ADR-0109 point 7); `None` for no such network publication.
     pub(crate) fn etf_late_drop_reports(&self, registration: u64) -> Option<u64> {
@@ -4011,6 +4111,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// The part of [`Self::duty`] before the backend's.
     fn cycle(&mut self, now: u64, lanes: &mut LaneSource<'_>) -> Result<u32, DriverError> {
         if let Some(agent) = self.failed {
+            // The other agent can run on, on its own thread.
+            self.read_failed_halves();
             return Err(DriverError::NetworkAgent { agent });
         }
         self.wire_duty();
@@ -4046,7 +4148,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 // reads FAILED with Acquire, after its gate's last store.
                 let gates_stopped = match &self.agents {
                     Agents::Threads(runner) => runner.failed().contains(&AgentKind::Sender),
-                    Agents::Shared(_) => {
+                    Agents::Shared(agents) => {
+                        agents.last_reports(&mut self.shared_halves);
                         // Both give their halves back now, as on a shared
                         // runner thread (ADR-0145 rule 4).
                         self.returned_halves = self.shared_halves.take_halves();
@@ -4056,6 +4159,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 };
                 self.failed = Some(agent);
                 self.failure_unlogged = true;
+                self.read_failed_halves();
                 self.release_guard_senders(gates_stopped);
                 self.end_reincarnations();
                 return Err(DriverError::NetworkAgent { agent });
@@ -4075,6 +4179,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let failed_endpoints = &mut self.failed_endpoints;
         let failed_halves = &mut self.failed_halves;
         let overdue_halves = &mut self.overdue_halves;
+        let moved_endpoints = &mut self.moved_endpoints;
         let (publications, send_endpoints, released, trace_events, reincarnations, cells) = (
             &mut self.publications,
             &mut self.send_endpoints,
@@ -4101,20 +4206,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 ) {
                     reopened = reopened.and_then(|count| count.checked_add(1));
                 }
-                if let crate::agents::endpoints::EndpointEvent::HalfFailed {
-                    endpoint,
-                    agent,
-                    local,
-                    failure,
-                } = event
-                {
-                    failed_halves.push(FailedHalf {
-                        endpoint,
-                        agent,
-                        local,
-                        failure,
-                    });
-                }
+                failed_halves.extend(FailedHalf::of(&event, true));
                 if let crate::agents::endpoints::EndpointEvent::HalfOverdue {
                     endpoint,
                     agent,
@@ -4126,6 +4218,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                         agent,
                         bound,
                     });
+                }
+                if let crate::agents::endpoints::EndpointEvent::Moved { endpoint, from, to } = event
+                {
+                    moved_endpoints.push(MovedEndpoint { endpoint, from, to });
                 }
                 if let crate::agents::endpoints::EndpointEvent::Failed { endpoint, error } = event {
                     failed_endpoints.push(FailedEndpoint {
@@ -4208,6 +4304,125 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 }
                 !gone
             });
+            for entry in &mut self.subscriptions {
+                if entry.solicit.is_some()
+                    && let Some((_, active_since)) = entry.solicit_backoff
+                    && karyos_sys::host_clock::age_ns(now, active_since) >= SOLICIT_RETRY_MAX_NS
+                {
+                    entry.solicit_backoff = None;
+                }
+                if let Some(solicit) = entry.solicit
+                    && self
+                        .failed_endpoints
+                        .iter()
+                        .any(|held| held.endpoint == solicit)
+                {
+                    let pause_ns = entry.solicit_backoff.take().map_or(
+                        SOLICIT_RETRY_INITIAL_NS,
+                        |(prev, _)| {
+                            prev.checked_mul(2)
+                                .map_or(SOLICIT_RETRY_MAX_NS, |next| next.min(SOLICIT_RETRY_MAX_NS))
+                        },
+                    );
+                    entry.solicit = None;
+                    entry.solicit_retry = Some(SolicitRetry {
+                        clear_pending: true,
+                        last_try_at: Some(now),
+                        pause_ns,
+                    });
+                }
+            }
+        }
+        // Reopen any failed multicast SOLICIT control endpoint (with a
+        // doubling pause when opening fails) and update the receiver's
+        // `solicit_from` mapping once per change (karyos#1569).
+        for index in 0..self.subscriptions.len() {
+            let Some((endpoint, stream_id, later, current_solicit, solicit_v6, mut retry)) =
+                self.subscriptions.get(index).and_then(|entry| {
+                    entry.solicit_retry.map(|retry| {
+                        (
+                            entry.endpoint,
+                            entry.stream_id,
+                            entry.later,
+                            entry.solicit,
+                            entry.solicit_v6,
+                            retry,
+                        )
+                    })
+                })
+            else {
+                continue;
+            };
+            let mut replacement = current_solicit;
+            if replacement.is_none() {
+                let due = retry
+                    .last_try_at
+                    .is_none_or(|last| karyos_sys::host_clock::age_ns(now, last) >= retry.pause_ns);
+                if due {
+                    let bind = if solicit_v6 {
+                        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+                    } else {
+                        SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+                    };
+                    replacement = self.hold_solicit_endpoint(bind);
+                    if replacement.is_some() {
+                        retry.clear_pending = false;
+                    } else {
+                        retry.last_try_at = Some(now);
+                        retry.pause_ns = retry
+                            .pause_ns
+                            .checked_mul(2)
+                            .map_or(SOLICIT_RETRY_MAX_NS, |next| next.min(SOLICIT_RETRY_MAX_NS));
+                    }
+                }
+            }
+            let post_for = |solicit_from| {
+                let mut all_posted = self
+                    .links
+                    .receiver
+                    .post(|reply| AgentCommand::SetSolicitEndpoint {
+                        reply,
+                        endpoint,
+                        stream_id,
+                        solicit_from,
+                    })
+                    .is_ok();
+                for later_ep in later.into_iter().flatten() {
+                    if self
+                        .links
+                        .receiver
+                        .post(|reply| AgentCommand::SetSolicitEndpoint {
+                            reply,
+                            endpoint: later_ep,
+                            stream_id,
+                            solicit_from,
+                        })
+                        .is_err()
+                    {
+                        all_posted = false;
+                    }
+                }
+                all_posted
+            };
+            let (next_retry, next_backoff) = if let Some(new_ep) = replacement {
+                if post_for(Some(new_ep)) {
+                    (None, Some((retry.pause_ns, now)))
+                } else {
+                    (Some(retry), None)
+                }
+            } else {
+                if retry.clear_pending && post_for(None) {
+                    retry.clear_pending = false;
+                }
+                (Some(retry), None)
+            };
+            if let Some(entry) = self.subscriptions.get_mut(index) {
+                entry.solicit = replacement;
+                entry.solicit_retry = next_retry;
+                if next_backoff.is_some() {
+                    entry.solicit_backoff = next_backoff;
+                }
+            }
         }
         // A send endpoint no publication holds any more retires; one not
         // active yet is tried again next cycle.
@@ -4264,6 +4479,16 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .ok_or(overflow)
     }
 
+    /// Reads the failed halves that the agents have reported, once one of
+    /// them has failed: the endpoint table is polled no more. The report can
+    /// name the cause of that failure (karyos#1585).
+    fn read_failed_halves(&mut self) {
+        let failed_halves = &mut self.failed_halves;
+        self.endpoints.read_failed_halves(&self.links, |event| {
+            failed_halves.extend(FailedHalf::of(&event, false));
+        });
+    }
+
     /// Stops the agents, reclaims every endpoint and drains the image
     /// table at the network clock's reading (control path; at most once,
     /// later calls report nothing). It waits for the backend to finish the
@@ -4296,6 +4521,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     }) {
                         shutdown.failures.push(error);
                     }
+                    agents.last_reports(&mut self.shared_halves);
                 }
                 stopped_halves = core::mem::take(&mut self.returned_halves);
                 stopped_halves.extend(self.shared_halves.take_halves());
@@ -4314,7 +4540,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             self.cells.extend(agents.take_cells());
             shutdown.agents_stopped = agents.is_stopped();
             let failed = &mut self.failed_endpoints;
+            let failed_halves = &mut self.failed_halves;
             let on_event = |event| {
+                failed_halves.extend(FailedHalf::of(&event, false));
                 if let crate::agents::endpoints::EndpointEvent::Failed { endpoint, error } = event {
                     failed.push(FailedEndpoint {
                         endpoint,
@@ -4326,6 +4554,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             shutdown.endpoints_retired =
                 self.endpoints
                     .reclaim(&self.links, agents, stopped_halves, self.clock, on_event);
+        } else {
+            // An agent that did not stop in time: nothing is reclaimed.
+            self.read_failed_halves();
         }
         // At most the open ones retired.
         if let Some(dropped) = open.checked_sub(shutdown.endpoints_retired) {
@@ -4373,6 +4604,20 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let mut cells = core::mem::take(&mut self.cells);
         cells.extend(self.images.take_released());
         cells
+    }
+
+    /// Reads the backend's own counters into their cells
+    /// (`crate::backend_counters`), in every state of the network.
+    pub(crate) fn read_backend_counters(&mut self) {
+        let endpoints = &mut self.endpoints;
+        self.backend_cells
+            .read(|values| endpoints.read_backend_counters(values));
+    }
+
+    /// The cells of the backend's own counters, for the conductor to free at
+    /// the close; no later read is made.
+    pub(crate) fn take_backend_cells(&mut self) -> impl Iterator<Item = Counter> + use<T, B> {
+        self.backend_cells.take()
     }
 
     /// Moves the guard sender of every tracked publication to the released
@@ -4686,6 +4931,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     #[cfg(test)]
     pub(crate) fn send_endpoints(&self) -> usize {
         self.send_endpoints.len()
+    }
+
+    /// The agents whose thread has failed, without a cycle (tests).
+    #[cfg(test)]
+    pub(crate) fn failed_threads(&self) -> Vec<AgentKind> {
+        match &self.agents {
+            Agents::Threads(runner) => runner.failed(),
+            Agents::Shared(_) | Agents::Closed => Vec::new(),
+        }
     }
 
     /// The links, for tests that talk to the agents directly.

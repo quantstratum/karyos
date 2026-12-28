@@ -21,7 +21,7 @@ use super::endpoint::{
     Retired, SocketsConfig, SocketsEndpoint, SocketsRx, SocketsTx, SplitFailure,
 };
 use super::ops::SocketOps;
-use crate::backend::driver::{Backend, EndpointRequest, Progress, Seat, Seats};
+use crate::backend::driver::{Backend, ContractVersion, EndpointRequest, Progress, Seat, Seats};
 use crate::backend::{BackendEpoch, InstanceId, OpenError, TxReport};
 
 /// Unstable until R-CORE-26. The sockets backend: `make` gives the socket
@@ -104,6 +104,8 @@ where
     O: SocketOps + Send + 'static,
     F: FnMut() -> O + 'static,
 {
+    const CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+
     type Endpoint = SocketsHeld<O>;
     type TxSeat = Box<SocketsTx<O>>;
     type RxSeat = Box<SocketsRx<O>>;
@@ -197,6 +199,10 @@ where
 
     fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
         O::interface_index(address)
+    }
+
+    fn supports_managed_guards(&self) -> bool {
+        O::bounds_handoffs()
     }
 }
 

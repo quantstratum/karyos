@@ -88,8 +88,7 @@ fn opens_at_last<B: Backend>(rig: &mut Rig<B>, port: u16) -> Result<(), String> 
     let began = Instant::now();
     while !opens(rig, port)? {
         let _ = rig
-            .driver
-            .do_work()
+            .work()
             .map_err(|error| format!("a duty cycle failed: {error}"))?;
         if began.elapsed() >= rig.limit() {
             return failed(format!("it did not come to this: {what}"));

@@ -164,6 +164,10 @@ pub struct ScheduleOptions {
     pub lateness_tolerance: u64,
     /// Whether a head past its time plus the tolerance aborts the
     /// incarnation (G7) instead of being sent late.
+    ///
+    /// A message that is lost when it is due could only go late, so it aborts
+    /// the incarnation too. Over a backend that resolves neighbours itself
+    /// this can be the first message to a next hop that is not resolved yet.
     pub cancel_on_deadline: bool,
     /// The route to the wire (default [`TimedRoute::Software`]).
     pub route: TimedRoute,

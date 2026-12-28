@@ -11,7 +11,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use karyos_io::backend::driver::{
-    Backend, CapabilitySnapshot, EndpointRequest, Progress, RxBack, Seat, Seats, TxBack, TxHalf,
+    Backend, BackendCounter, CapabilitySnapshot, ContractVersion, EndpointRequest, Progress,
+    RxBack, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
     BackendFailure, BorrowRejected, Budget, CancelOutcome, ClaimError, CompletionHandler,
@@ -255,6 +256,7 @@ pub(crate) struct WatchedTx<H> {
     seen: Arc<Seen>,
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl<H: TxHalf> TxBackend for WatchedTx<H> {
     type Frame<'a>
         = H::Frame<'a>
@@ -309,6 +311,7 @@ impl<H: TxHalf> TxBackend for WatchedTx<H> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl<H: TxHalf> TxHalf for WatchedTx<H> {
     fn capabilities(&self) -> &CapabilitySnapshot {
         self.half.capabilities()
@@ -359,7 +362,10 @@ impl<H: TxHalf> TxHalf for WatchedTx<H> {
 
 /// Every method is here, also those with a default: one that is missing would
 /// hide the answer of the backend under test.
+#[deny(clippy::missing_trait_methods)]
 impl<B: Backend> Backend for Watched<B> {
+    const CONTRACT: ContractVersion = B::CONTRACT;
+
     type Endpoint = B::Endpoint;
     type TxSeat = WatchedTxSeat<B::TxSeat>;
     type RxSeat = WatchedRxSeat<B::RxSeat>;
@@ -445,5 +451,17 @@ impl<B: Backend> Backend for Watched<B> {
 
     fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
         self.backend.interface_index(address)
+    }
+
+    fn supports_managed_guards(&self) -> bool {
+        self.backend.supports_managed_guards()
+    }
+
+    fn backend_counters(&self) -> Vec<BackendCounter> {
+        self.backend.backend_counters()
+    }
+
+    fn read_backend_counters(&mut self, values: &mut [u64]) {
+        self.backend.read_backend_counters(values);
     }
 }

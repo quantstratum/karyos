@@ -14,15 +14,19 @@ use karyos_io::backend::driver::{
 use karyos_io::backend::{
     Authority, BackendEpoch, Budget, CancelOutcome, ClaimError, Commit, CommitError,
     CompletionHandler, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, InstanceId,
-    OpenError, PendingCause, QueueError, ReturnReason, RouteError, RouteId, RxBackend, RxDatagram,
-    RxDrop, RxHandler, SenderGate, SenderToken, Spent, TX_REPORT_CAPACITY, TxBackend, TxEntry,
-    TxEvent, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    OpenError, PendingCause, QueueError, Release, ReturnReason, RouteError, RouteId, RxBackend,
+    RxDatagram, RxDrop, RxHandler, SenderGate, SenderToken, Spent, SubmissionId,
+    TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame, TxItemOutcome, TxOptions,
+    TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 
 use crate::harness::{Fault, Harness, Need};
-use crate::rig::cause;
+use crate::rig::{beside, cause};
 use crate::step::step;
 use crate::suite::{Body, Case};
+
+mod counters;
+mod managed;
 
 type Done = Result<(), String>;
 
@@ -43,7 +47,7 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
     const BACK: Need = Need::Fault(Fault::MemoryBack);
     const TWO: Need = Need::TwoEndpoints;
     const PEER: Need = Need::Peer;
-    vec![
+    let mut cases = vec![
         case("halves_have_the_identity_and_the_address", &[], identity),
         case("halves_refuse_an_address_in_use", &[TWO], in_use),
         case("halves_refuse_bad_claims_and_commits", &[], claims),
@@ -51,8 +55,14 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         case("halves_carry_in_order", &[PEER], carry),
         case("halves_expose_what_the_gate_permits", &[PEER], permits),
         case("halves_stay_within_their_budgets", &[PEER], budgets),
+        case("halves_release_what_they_sent_once", &[PEER], releases),
         case("halves_do_not_send_what_came_back", &[PEER], came_back),
         case("halves_open_again_after_a_reset", &[PEER], reopens),
+        case(
+            "halves_return_in_the_order_of_the_commits",
+            &[PEER],
+            in_order,
+        ),
         case("halves_wait_for_their_memory", &[HELD, BACK], memory),
         case(
             "halves_go_on_while_another_endpoint_waits",
@@ -84,7 +94,10 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         case("halves_outlive_their_endpoint", &[TWO], outlives),
         case("seats_outlive_the_backend", &[], seats_outlive),
         case("halves_wait_for_the_link", &[PEER, DOWN, UP], link),
-    ]
+    ];
+    cases.extend(counters::cases());
+    cases.extend(managed::cases());
+    cases
 }
 
 /// An error that says what was expected, unless the two are equal.
@@ -260,8 +273,7 @@ fn greet<S: Backend, R: Backend>(from: &mut Side<S>, to: &mut Side<R>) -> Done {
         if began.elapsed() >= from.limit {
             return Err(format!("no datagram arrives within {:?}", from.limit));
         }
-        has_slot(from, to, queue)?;
-        let _ = send(&mut from.tx, queue, 0, GREETING)?;
+        let _ = send_soon(from, to, queue, 0, GREETING)?;
         let _ = flush(&mut from.tx, queue, 1, &mut report);
         from.sent.extend(submitted(&mut report));
         let _ = from.tx.cancel_pending(queue, &mut report);
@@ -282,49 +294,114 @@ fn greet<S: Backend, R: Backend>(from: &mut Side<S>, to: &mut Side<R>) -> Done {
 }
 
 /// The tickets of what a flush submitted.
-fn submitted(report: &mut TxReport) -> impl Iterator<Item = TxTicket> {
-    drain(report)
-        .into_iter()
+fn submitted(report: &mut TxReport) -> Vec<TxTicket> {
+    submitted_of(&drain(report)).collect()
+}
+
+fn submitted_of(entries: &[TxEntry]) -> impl Iterator<Item = TxTicket> {
+    entries
+        .iter()
         .filter(|entry| matches!(entry.outcome, TxItemOutcome::Submitted { .. }))
         .map(|entry| entry.ticket)
 }
 
 const GREETING: &[u8] = b"greeting";
 
-/// Waits until `from` has a free slot. A new endpoint can begin without one, until
-/// a receiver has taken what an older one sent.
-fn has_slot<S: Backend, R: Backend>(
+/// Tries `attempt` until it gives something, for `from`'s limit at most, and drives
+/// both sides between two attempts. A step of its own for the watchdog.
+fn until<S: Backend, R: Backend, T>(
     from: &mut Side<S>,
     to: &mut Side<R>,
-    queue: TxQueueId,
-) -> Done {
+    what: &str,
+    mut attempt: impl FnMut(&mut Side<S>) -> Result<Option<T>, String>,
+) -> Result<T, String> {
+    step(what);
     let began = Instant::now();
-    while from.tx.claim_tx(queue, 1).err() == Some(ClaimError::PoolExhausted) {
+    loop {
+        if let Some(done) = attempt(from)? {
+            return Ok(done);
+        }
         if began.elapsed() >= from.limit {
-            return Err(format!("no slot is free within {:?}", from.limit));
+            return Err(format!("{what}: not within {:?}", from.limit));
         }
         from.drive()?;
         to.drive()?;
         std::thread::sleep(Duration::from_micros(100));
     }
-    Ok(())
 }
 
-/// What arrives before a last datagram, which this sends now.
+/// [`send`], or nothing while a later claim can succeed: no slot is free until a
+/// receiver has taken what an older endpoint sent, or the backend waits for its
+/// link.
+fn try_send(
+    tx: &mut impl TxHalf,
+    queue: TxQueueId,
+    token: u64,
+    bytes: &[u8],
+) -> Result<Option<TxTicket>, String> {
+    match tx.claim_tx(queue, bytes.len()) {
+        Ok(frame) => fill(frame, token, bytes).map(Some),
+        Err(ClaimError::PoolExhausted | ClaimError::NotActive) => Ok(None),
+        Err(error) => Err(format!("the claim for item {token} is refused: {error}")),
+    }
+}
+
+/// [`send`], once a claim succeeds.
+fn send_soon<S: Backend, R: Backend>(
+    from: &mut Side<S>,
+    to: &mut Side<R>,
+    queue: TxQueueId,
+    token: u64,
+    bytes: &[u8],
+) -> Result<TxTicket, String> {
+    until(from, to, "a claim succeeds", |from| {
+        try_send(&mut from.tx, queue, token, bytes)
+    })
+}
+
+/// What arrives before a last datagram, which this sends now. A flush that cannot send
+/// it yet is no failure: it is offered again, or queued again when it came back.
 fn before_the_last<S: Backend, R: Backend>(
     from: &mut Side<S>,
     to: &mut Side<R>,
 ) -> Result<Vec<Arrived>, String> {
     let (route, queue) = open_queue_of(&mut from.tx, to.local, 1)?;
-    has_slot(from, to, queue)?;
-    let _ = send(&mut from.tx, queue, u64::MAX, LAST)?;
-    let mut report = TxReport::new();
-    same(
-        "the stop of the last flush",
-        &flush(&mut from.tx, queue, 1, &mut report),
-        &FlushStop::Exposed,
-    )?;
-    from.sent.extend(submitted(&mut report));
+    let (mut waiting, mut last) = (None, None);
+    until(from, to, "the last datagram is sent", |from| {
+        if waiting.is_none() {
+            waiting = try_send(&mut from.tx, queue, u64::MAX, LAST)?;
+        }
+        let Some(ticket) = waiting else {
+            return Ok(None);
+        };
+        let mut report = TxReport::new();
+        let stop = flush(&mut from.tx, queue, 1, &mut report);
+        let entries = drain(&mut report);
+        last = Some(stop);
+        match entries.as_slice() {
+            [entry] if entry.ticket == ticket => match entry.outcome {
+                TxItemOutcome::Submitted { .. } => {
+                    same("the stop of the last flush", &stop, &FlushStop::Exposed)?;
+                    from.sent.push(ticket);
+                    return Ok(Some(()));
+                }
+                TxItemOutcome::Pending { .. } if stays(stop) => return Ok(None),
+                TxItemOutcome::Returned { reason } if comes_back(reason, stop) => {
+                    waiting = None;
+                    return Ok(None);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Err(format!(
+            "the last flush stops with {stop:?} and reports {entries:?}"
+        ))
+    })
+    .map_err(|error| match last {
+        Some(stop) => format!("{error}; the last stop was {stop:?}"),
+        None => error,
+    })?;
     close_queue(&mut from.tx, route, queue)?;
     step("the last datagram arrives");
     let began = Instant::now();
@@ -345,6 +422,29 @@ fn before_the_last<S: Backend, R: Backend>(
             ));
         }
         std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// Whether a flush that stops so can leave an item in its queue for a moment only.
+const fn stays(stop: FlushStop) -> bool {
+    matches!(
+        stop,
+        FlushStop::WouldBlock
+            | FlushStop::NoBuffers
+            | FlushStop::Interrupted
+            | FlushStop::PeerError
+    )
+}
+
+/// Whether a flush that stops so can return an item for `reason`, for a moment only.
+/// The contract names the stop without a link, and none for a next hop.
+const fn comes_back(reason: ReturnReason, stop: FlushStop) -> bool {
+    match reason {
+        ReturnReason::LinkDown => matches!(stop, FlushStop::Queue(QueueError::NotActive)),
+        ReturnReason::NeighbourUnresolved | ReturnReason::NeighbourTableFull => {
+            !matches!(stop, FlushStop::Failed(_) | FlushStop::Faulted(_))
+        }
+        _ => false,
     }
 }
 
@@ -389,12 +489,11 @@ fn open_queue_of(
         .add_route(destination)
         .map_err(|error| format!("no route to {destination}: {error}"))?;
     let queue = tx
-        .open_queue(TxQueueConfig {
-            authority: authority(),
+        .open_queue(TxQueueConfig::new(
+            authority(),
             route,
-            max_pending: NonZeroU16::new(pending).unwrap_or(NonZeroU16::MIN),
-            etf: None,
-        })
+            NonZeroU16::new(pending).unwrap_or(NonZeroU16::MIN),
+        ))
         .map_err(|error| format!("no queue: {error}"))?;
     Ok((route, queue))
 }
@@ -420,9 +519,14 @@ fn send(
     token: u64,
     bytes: &[u8],
 ) -> Result<TxTicket, String> {
-    let mut frame = tx
+    let frame = tx
         .claim_tx(queue, bytes.len())
         .map_err(|error| format!("the claim for item {token} is refused: {error}"))?;
+    fill(frame, token, bytes)
+}
+
+/// Fills and commits a claimed frame.
+fn fill(mut frame: impl TxFrame, token: u64, bytes: &[u8]) -> Result<TxTicket, String> {
     for (to, from) in frame.bytes_mut().iter_mut().zip(bytes) {
         *to = *from;
     }
@@ -582,9 +686,10 @@ fn entries_are(
     }
 }
 
-/// A reset or a retirement reported just the `items` that were not sent. It can
-/// also name one of `sent` that it has no evidence of.
-fn unsent_are(entries: Vec<TxEntry>, items: &[Item], mut sent: Vec<TxTicket>) -> Done {
+/// A reset or a retirement reported just the items that were not sent, those of
+/// each of the `queues` in the order of their commits. It can also name one of
+/// `sent` that it has no evidence of.
+fn unsent_are(entries: Vec<TxEntry>, queues: &[&[Item]], mut sent: Vec<TxTicket>) -> Done {
     let mut left = Vec::new();
     for entry in entries {
         let known = sent.iter().position(|ticket| *ticket == entry.ticket);
@@ -595,9 +700,14 @@ fn unsent_are(entries: Vec<TxEntry>, items: &[Item], mut sent: Vec<TxTicket>) ->
             _ => left.push(entry),
         }
     }
-    entries_are(&left, items, |outcome| {
-        returned(outcome, ReturnReason::Reset)
-    })
+    for items in queues {
+        let (of, others) = left
+            .into_iter()
+            .partition::<Vec<_>, _>(|entry| items.iter().any(|item| item.ticket == entry.ticket));
+        entries_are(&of, items, |outcome| returned(outcome, ReturnReason::Reset))?;
+        left = others;
+    }
+    same("the entries of no item", &left, &Vec::new())
 }
 
 fn identity<H: Harness>(harness: &mut H) -> Done {
@@ -690,14 +800,7 @@ fn claims<H: Harness>(harness: &mut H) -> Done {
         &tx.remove_route(route),
         &Err(RouteError::InUse),
     )?;
-    let mut report = TxReport::new();
-    while tx
-        .close_queue(queue, &mut report)
-        .map_err(|error| format!("the queue does not close: {error}"))?
-        .more
-    {
-        let _ = drain(&mut report);
-    }
+    let _ = all_back(usize::from(PENDING), |report| tx.close_queue(queue, report))?;
     same(
         "a claim on a closed queue",
         &tx.claim_tx(queue, 8).err(),
@@ -751,6 +854,33 @@ fn returned(outcome: TxItemOutcome, wanted: ReturnReason) -> bool {
     outcome == TxItemOutcome::Returned { reason: wanted }
 }
 
+/// What a cancel or a close gives back, `most` items at most, one report at a time.
+fn all_back(
+    most: usize,
+    mut give_back: impl FnMut(&mut TxReport) -> Result<CancelOutcome, QueueError>,
+) -> Result<Vec<TxEntry>, String> {
+    let (mut found, mut report) = (Vec::new(), TxReport::new());
+    loop {
+        let outcome = give_back(&mut report)
+            .map_err(|error| format!("the items do not come back: {error}"))?;
+        let entries = drain(&mut report);
+        same(
+            "the count of returned items",
+            &usize::from(outcome.returned),
+            &entries.len(),
+        )?;
+        found.extend(entries);
+        holds("more items come back than were queued", found.len() <= most)?;
+        if !outcome.more {
+            return Ok(found);
+        }
+        holds(
+            "an empty report says that more follows",
+            outcome.returned > 0,
+        )?;
+    }
+}
+
 /// A cancel and a close return every item once and in order, also when one
 /// report cannot hold them.
 fn returns<H: Harness>(harness: &mut H) -> Done {
@@ -759,29 +889,13 @@ fn returns<H: Harness>(harness: &mut H) -> Done {
     let tx = &mut side.tx;
     for closes in [false, true] {
         let items = queued(tx, queue, MANY)?;
-        let (mut found, mut report) = (Vec::new(), TxReport::new());
-        loop {
-            let outcome = if closes {
-                tx.close_queue(queue, &mut report)
+        let found = all_back(MANY, |report| {
+            if closes {
+                tx.close_queue(queue, report)
             } else {
-                tx.cancel_pending(queue, &mut report)
+                tx.cancel_pending(queue, report)
             }
-            .map_err(|error| format!("the items do not come back: {error}"))?;
-            let entries = drain(&mut report);
-            same(
-                "the count of returned items",
-                &usize::from(outcome.returned),
-                &entries.len(),
-            )?;
-            found.extend(entries);
-            if !outcome.more {
-                break;
-            }
-            holds(
-                "an empty report says that more follows",
-                outcome.returned > 0,
-            )?;
-        }
+        })?;
         let reason = if closes {
             ReturnReason::QueueClosed
         } else {
@@ -985,6 +1099,69 @@ fn budgets<H: Harness>(harness: &mut H) -> Done {
     only(&mut there, &mut here, &[])
 }
 
+/// Hears whether an item of `done` is released once more.
+struct Releases {
+    /// The items whose storage was released with their submission.
+    done: Vec<SubmissionId>,
+    /// The first of them that an event names.
+    again: Option<(SubmissionId, SenderToken)>,
+}
+
+impl CompletionHandler for Releases {
+    fn event(&mut self, event: TxEvent) {
+        if let TxEvent::Released { id, token } = event
+            && self.done.contains(&id)
+        {
+            let _ = self.again.get_or_insert((id, token));
+        }
+    }
+}
+
+/// An item that a flush reported with [`Release::AtSubmission`] gets no
+/// [`TxEvent::Released`]: not until it arrived, and not in the next calls. An
+/// event after the last of these calls is not seen. For a backend that reports only
+/// [`Release::Deferred`] there is nothing to compare, and the case passes.
+fn releases<H: Harness>(harness: &mut H) -> Done {
+    /// Calls for the completions once everything arrived.
+    const MORE: u32 = 100;
+    let (mut here, mut there) = both(harness)?;
+    let (_, queue) = open_queue(&mut here.tx, there.local)?;
+    let items = queued(&mut here.tx, queue, 3)?;
+    let mut heard = Releases {
+        done: submit(&mut here, queue, &items)?
+            .iter()
+            .filter(|entry| {
+                let release = Release::AtSubmission;
+                entry.outcome == TxItemOutcome::Submitted { release }
+            })
+            .map(|entry| entry.ticket.id())
+            .collect(),
+        again: None,
+    };
+    step("the datagrams arrive");
+    let (began, mut more) = (Instant::now(), 0_u32);
+    while more < MORE {
+        // Not the poll of the side, which hears no event.
+        let _ = here.tx.poll_completions(PLENTY, &mut heard);
+        if let Some((id, token)) = heard.again {
+            return Err(format!(
+                "item {} was released at its submission, and an event releases it again: {id:?}",
+                token.get()
+            ));
+        }
+        let _ = here.rx.poll_rx(PLENTY, &mut here.came);
+        poll(&mut here.backend, here.began)?;
+        there.drive()?;
+        if there.came.0.len() >= items.len() {
+            more = more.saturating_add(1);
+        } else if began.elapsed() >= here.limit {
+            return Err(format!("no 3 datagrams arrive within {:?}", here.limit));
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    Ok(())
+}
+
 /// What a cancel and a close of a queue gave back never leaves.
 fn came_back<H: Harness>(harness: &mut H) -> Done {
     let (mut here, mut there) = both(harness)?;
@@ -1067,9 +1244,9 @@ fn next_epoch<B: Backend>(
     halves::<B>(seats)
 }
 
-/// Resets the endpoint of `side`, whose reset returns `items`, and opens it
-/// again.
-fn turned<B: Backend>(side: Side<B>, items: &[Item]) -> Result<Side<B>, String> {
+/// Resets the endpoint of `side`, whose reset returns the items of the `queues`,
+/// and opens it again.
+fn turned<B: Backend>(side: Side<B>, queues: &[&[Item]]) -> Result<Side<B>, String> {
     side.is_quiet()?;
     let epoch = side.tx.capabilities().epoch;
     let Side {
@@ -1094,7 +1271,7 @@ fn turned<B: Backend>(side: Side<B>, items: &[Item]) -> Result<Side<B>, String> 
     let found = steps(&mut backend, (began, limit), false, |backend, report| {
         backend.reset(&mut endpoint, report)
     })?;
-    unsent_are(found, items, sent)?;
+    unsent_are(found, queues, sent)?;
     let (tx, rx) = next_epoch(&mut backend, &mut endpoint, local, epoch)?;
     Ok(Side {
         tx,
@@ -1121,7 +1298,7 @@ fn reopens<H: Harness>(harness: &mut H) -> Done {
         } else {
             queued(&mut here.tx, queue, count)?
         };
-        here = turned(here, &items)?;
+        here = turned(here, &[&items])?;
         same(
             "a claim on a queue of an old epoch",
             &here.tx.claim_tx(queue, 8).err(),
@@ -1132,6 +1309,65 @@ fn reopens<H: Harness>(harness: &mut H) -> Done {
     }
     Ok(())
 }
+
+/// A reset returns the items of each queue in the order of their commits, also when
+/// the slots under them came back from datagrams that were sent, in another order.
+/// Each round sends a part of every queue and commits more behind the rest, until
+/// the slots of both queues are out of order.
+fn in_order<H: Harness>(harness: &mut H) -> Done {
+    let (mut here, mut there) = both(harness)?;
+    let (_, first) = open_queue(&mut here.tx, there.local)?;
+    let (_, second) = open_queue(&mut here.tx, there.local)?;
+    let queues = [first, second];
+    let mut items = [Vec::new(), Vec::new()];
+    for round in 0..ROUNDS {
+        // Behind those that the round before has left.
+        let more = if round == 0 { EACH } else { EACH / 2 };
+        for token in 1..=more {
+            for (queue, items) in queues.into_iter().zip(&mut items) {
+                let bytes = vec![token; usize::from(token % 7).saturating_add(1)];
+                let token = u64::from(token);
+                items.push(Item {
+                    ticket: send_soon(&mut here, &mut there, queue, token, &bytes)?,
+                    token,
+                    bytes,
+                });
+            }
+        }
+        let [of_first, of_second] = &items;
+        let mixed = |items: &[Item]| !items.is_sorted_by_key(|item| item.ticket.id().slot());
+        let last = round.saturating_add(1) == ROUNDS;
+        if last || round > 0 && mixed(of_first) && mixed(of_second) {
+            return turned(here, &[of_first, of_second]).map(|_| ());
+        }
+        for (queue, items) in queues.into_iter().zip(&mut items) {
+            // Not all of them: a backend that always takes its lowest free slot mixes
+            // the slots only behind items that wait.
+            let rest = items.split_off(usize::from(EACH / 2));
+            let sent = std::mem::replace(items, rest);
+            // Few at a time: a backend can offer fewer than the queue holds.
+            for some in sent.chunks(8) {
+                let permit = u16::try_from(some.len()).unwrap_or(u16::MAX);
+                let mut report = TxReport::new();
+                let stop = flush(&mut here.tx, queue, permit, &mut report);
+                same("the stop of a flush", &stop, &FlushStop::Exposed)?;
+                let tickets = submitted(&mut report);
+                let wanted: Vec<_> = some.iter().map(|item| item.ticket).collect();
+                same("what a flush submitted", &tickets, &wanted)?;
+                here.sent.extend(tickets);
+            }
+            only(&mut here, &mut there, &bytes_of(&sent))?;
+        }
+    }
+    Ok(())
+}
+
+/// Datagrams of [`in_order`] that wait in each of its two queues. Half of them
+/// leave in a round.
+const EACH: u8 = 40;
+/// A backend that takes its lowest free slot, or the one that came back last, needs
+/// two rounds. One that takes its slots in turn has to come to the end of them.
+const ROUNDS: usize = 8;
 
 /// A reset that waits is not done: the endpoint does not open again and does not
 /// retire meanwhile.
@@ -1289,24 +1525,17 @@ fn ended<B: Backend>(side: Side<B>, items: &[Item]) -> Result<B, String> {
     let found = steps(&mut backend, (began, limit), false, |backend, report| {
         backend.retire(&mut endpoint, report)
     })?;
-    unsent_are(found, items, sent)?;
+    unsent_are(found, &[items], sent)?;
     Ok(backend)
 }
 
 /// A second endpoint beside the one at `local`. Its port is named, as for the
 /// second endpoint of the cases with a driver.
 fn second<B: Backend>(backend: &mut B, local: SocketAddr) -> Result<Opened<B>, String> {
-    let mut refused = "no port is left above the first one".to_owned();
-    (local.port()..=u16::MAX)
-        .skip(1)
-        .take(64)
-        .find_map(|port| {
-            let request = EndpointRequest::new(SocketAddr::new(local.ip(), port));
-            Opened::new(backend, &request, 2)
-                .map_err(|error| refused = error)
-                .ok()
-        })
-        .ok_or_else(|| format!("no second endpoint: {refused}"))
+    beside(local.port(), |port| {
+        let request = EndpointRequest::new(SocketAddr::new(local.ip(), port));
+        Opened::new(backend, &request, 2)
+    })
 }
 
 /// An endpoint sends and receives as before while the reset of another one of its
@@ -1338,8 +1567,10 @@ fn others_go_on_meanwhile<H: Harness>(harness: &mut H) -> Done {
     goes_on(&mut here, &mut there, "is reset")
 }
 
-/// A reopen at an address in use is refused as that and takes no epoch: the
-/// endpoint opens at its own address in the next one, also after two of them.
+/// A reopen at the address of another endpoint is refused, as in use or, by a
+/// backend that never moves an endpoint, as no address for this one. It takes no
+/// epoch: the endpoint opens at its own address in the next one, also after two of
+/// them.
 fn reopen_in_use<H: Harness>(harness: &mut H) -> Done {
     let mut side = here(harness)?;
     let other = second(&mut side.backend, side.local)?;
@@ -1362,17 +1593,34 @@ fn reopen_in_use<H: Harness>(harness: &mut H) -> Done {
     let _ = steps(&mut backend, (began, limit), false, |backend, report| {
         backend.reset(&mut endpoint, report)
     })?;
+    let taken = EndpointRequest::new(other.local);
+    let mut stays = false;
     for _ in 0..2 {
-        match backend.reopen(&mut endpoint, &EndpointRequest::new(other.local)) {
+        match backend.reopen(&mut endpoint, &taken) {
             Err(error) if error.address_in_use() => {}
+            Err(OpenError::InvalidConfig { field: "local", .. }) => stays = true,
             Err(error) => {
                 return Err(format!(
-                    "a reopen at an address in use is refused as \"{error}\""
+                    "a reopen at the address of another endpoint is refused as \"{error}\""
                 ));
             }
             Ok(_) => return Err("a reopen took an address in use".to_owned()),
         }
         poll(&mut backend, began)?;
+    }
+    if stays {
+        // It has to be the address that it refuses, not that it is in use: only
+        // for that error does the driver try again.
+        drop(other);
+        poll(&mut backend, began)?;
+        let refused = backend.reopen(&mut endpoint, &taken).err();
+        holds(
+            "an address in use is refused as one that the endpoint cannot have",
+            matches!(
+                refused,
+                Some(OpenError::InvalidConfig { field: "local", .. })
+            ),
+        )?;
     }
     next_epoch(&mut backend, &mut endpoint, local, epoch).map(|_| ())
 }
@@ -1503,6 +1751,15 @@ fn sends<S: Backend, R: Backend>(
 
 /// Submits the `items` of `queue`.
 fn leave<S: Backend>(from: &mut Side<S>, queue: TxQueueId, items: &[Item]) -> Done {
+    submit(from, queue, items).map(drop)
+}
+
+/// [`leave`], with the entries of the report.
+fn submit<S: Backend>(
+    from: &mut Side<S>,
+    queue: TxQueueId,
+    items: &[Item],
+) -> Result<Vec<TxEntry>, String> {
     let permit = u16::try_from(items.len()).unwrap_or(u16::MAX);
     let mut report = TxReport::new();
     same(
@@ -1510,9 +1767,11 @@ fn leave<S: Backend>(from: &mut Side<S>, queue: TxQueueId, items: &[Item]) -> Do
         &flush(&mut from.tx, queue, permit, &mut report),
         &FlushStop::Exposed,
     )?;
-    entries_are(&drain(&mut report), items, |outcome| {
+    let entries = drain(&mut report);
+    entries_are(&entries, items, |outcome| {
         matches!(outcome, TxItemOutcome::Submitted { .. })
-    })
+    })?;
+    Ok(entries)
 }
 
 /// The halves of two endpoints do not join, whichever of the two is the foreign
@@ -1782,4 +2041,33 @@ fn link<H: Harness>(harness: &mut H) -> Done {
     }
     only(&mut here, &mut there, &after)?;
     same("the epoch", &here.tx.capabilities().epoch, &epoch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cable::Cable;
+
+    /// The first endpoint has the last port, or the last but one while the last is
+    /// taken. A backend without room for a second one still says why.
+    #[test]
+    fn a_second_endpoint_opens_beside_the_last_port() -> Done {
+        for (first, taken) in [(u16::MAX, None), (u16::MAX - 1, Some(u16::MAX))] {
+            let at = |port| EndpointRequest::new(SocketAddr::new(Cable::address(), port));
+            let (mut cable, mut other) = Cable::pair(Duration::from_secs(1));
+            let _taken = taken
+                .map(|port| Opened::new(&mut other, &at(port), 1))
+                .transpose()?;
+            let one = Opened::new(&mut cable, &at(first), 1)?;
+            let two = second(&mut cable, one.local)?;
+            let below = first - 1;
+            assert_eq!((one.local.port(), two.local.port()), (first, below));
+
+            cable.handle().cause(Fault::NoRoom)?;
+            let refused = second(&mut cable, one.local).err();
+            let why = format!("no second endpoint: no endpoint: {}", OpenError::NoCapacity);
+            assert_eq!(refused, Some(why));
+        }
+        Ok(())
+    }
 }

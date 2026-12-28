@@ -544,6 +544,12 @@ impl SocketOps for LinuxSocket {
         true
     }
 
+    /// `true`: the send calls are synchronous, so the kernel has taken the
+    /// datagrams when one returns (ADR-0128, decision 2).
+    fn bounds_handoffs() -> bool {
+        true
+    }
+
     fn send(&mut self, route: &RouteAddr, datagrams: &[&[u8]]) -> SendResult {
         self.send_counted(route, datagrams).result
     }

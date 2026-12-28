@@ -28,6 +28,7 @@ use crate::group::record::{
     Payload,
 };
 use crate::segment::SyncPolicy;
+use crate::test_wait::HANG_LIMIT;
 
 /// Recordings' positions: none here, as for recordings that ended.
 #[derive(Default)]
@@ -376,7 +377,7 @@ fn a_strict_group_ends_at_a_reference_never_covered() {
     assert_eq!(job.state(), GroupState::Ended);
     assert_eq!(sender.admit(), Err(Refusal::Ended));
     assert_eq!(
-        waiter.wait_durable(2, Duration::from_secs(5)),
+        waiter.wait_durable(2, HANG_LIMIT),
         Err(WaitError::Stopped {
             durable: 1,
             state: GroupState::Ended
@@ -413,7 +414,7 @@ fn a_failed_journal_fails_the_group() {
     assert_eq!(job.state(), GroupState::Failed);
     assert_eq!(sender.admit(), Err(Refusal::Failed));
     assert_eq!(
-        waiter.wait_durable(1, Duration::from_secs(5)),
+        waiter.wait_durable(1, HANG_LIMIT),
         Err(WaitError::Stopped {
             durable: 0,
             state: GroupState::Failed
@@ -837,7 +838,7 @@ fn a_waiter_woken_early_waits_on() {
     let none = Recordings::default();
     let (mut sender, mut job) = new(Capture::Strict, UNSYNCED, settings(4096, 400, 8));
     let waiter = sender.waiter();
-    let waiting = std::thread::spawn(move || waiter.wait_durable(2, Duration::from_secs(30)));
+    let waiting = std::thread::spawn(move || waiter.wait_durable(2, HANG_LIMIT));
     sender.send(&event(1, 10, None), 1).unwrap();
     job.duty(0, 16, &none).unwrap();
     std::thread::sleep(Duration::from_millis(50));

@@ -56,7 +56,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use karyos_io::backend::driver::{Backend, RxBack, RxHalf, Seat, TxBack, TxHalf};
-use karyos_io::backend::{BackendFailure, OpenError};
+use karyos_io::backend::{BackendFailure, OpenError, QueueError, TxQueueId};
 use ring::{PostError, Reservation, RingReceiver, RingSender};
 
 use crate::embedded::StreamTerms;
@@ -681,6 +681,15 @@ impl<B: Backend> std::fmt::Debug for HalfBack<B> {
     }
 }
 
+/// Whether only a reset of its endpoint brings `queue` back: its backend says
+/// so. A queue can fault after its flush, and one whose slots are held until the
+/// reset only looks full. One that is full, stale or of an endpoint that is not
+/// active is not lost. The question clears a send fault, so it is not for a
+/// queue whose sender still has to see one.
+fn only_reset_clears<X: TxHalf>(tx: &mut X, queue: TxQueueId) -> bool {
+    tx.retry_queue(queue) == Err(QueueError::NeedsReset)
+}
+
 /// Unstable until R-CORE-26. One half of an endpoint: the sender agent holds TX
 /// halves, the receiver agent RX halves. It opens and closes on the thread of
 /// its agent and never leaves it (ADR-0145 rule 4), so it need not be `Send`.
@@ -951,6 +960,20 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         lane: karyos_sys::frame::Lane,
         /// The recreated view's link.
         link: karyos_sys::freshness::FreshnessLink,
+    },
+    /// Receiver only: replace or clear the unicast control endpoint
+    /// (`solicit_from`) that `(endpoint, stream_id)` sends SOLICITs from
+    /// after its previous control endpoint failed for good (karyos#1569).
+    /// No reply: the unit is released.
+    SetSolicitEndpoint {
+        /// The reply's slot, unused.
+        reply: Reservation,
+        /// The subscription's endpoint.
+        endpoint: EndpointId,
+        /// The subscribed stream.
+        stream_id: i32,
+        /// The new control endpoint, or `None` to fall back to `endpoint`.
+        solicit_from: Option<EndpointId>,
     },
     /// Close journal `number`, of `lane` of `publication`. Answer
     /// [`AgentEvent::NetworkJournalClosed`]. The number, not the
@@ -1716,7 +1739,8 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
                 | AgentCommand::OpenNetworkJournal { .. }
                 | AgentCommand::CloseNetworkJournal { .. }
                 | AgentCommand::AttachImageCells { .. }
-                | AgentCommand::RelinkView { .. }) => {
+                | AgentCommand::RelinkView { .. }
+                | AgentCommand::SetSolicitEndpoint { .. }) => {
                     if let Some((reply, event)) = role(command)
                         && self.reply(reply, event)?
                     {
@@ -1777,6 +1801,17 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
         }
     }
 
+    /// Reports the halves that stopped and are not reported yet, once the
+    /// agent runs no more cycles: one that ends with an error or a panic does
+    /// not get to its reports (karyos#1585). A half that panics here loses
+    /// only the reports.
+    fn last_reports(&self, halves: &mut AgentHalves<B>) {
+        let _ = guarded(self.kind, || {
+            halves.report_failures(self.kind, &self.events);
+            Ok(0)
+        });
+    }
+
     /// Drops the commands still unread in the command ring.
     fn drop_unread(&mut self) {
         while let Ok(Some(command)) = self.commands.try_take() {
@@ -1798,13 +1833,14 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
 /// unsent replies, the bindings kept for required ids, the CHALLENGEs
 /// left unanswered, then the status messages of a restarted required
 /// receiver (karyos#1605), the datagrams that a device took and did not send
-/// (karyos#1588), and a gauge (0 or 1) for the sticky `overflowed`
+/// (karyos#1588), the repair queues that only a reset brings back
+/// (karyos#1667), and a gauge (0 or 1) for the sticky `overflowed`
 /// flag of either counter set. The two pending-table drop cells stay in place,
 /// though they can no longer grow: the bounds replace an entry since
 /// karyos#940 and never drop. The ids follow the order of the cells: a new
 /// one moves those after it by one, the gauge and [`RECEIVER_CELLS`] too, so
 /// a reader finds a cell by its label.
-pub(crate) const SENDER_CELLS: [&str; 37] = [
+pub(crate) const SENDER_CELLS: [&str; 38] = [
     "network controls sent",
     "network control send failures",
     "naks received",
@@ -1841,6 +1877,7 @@ pub(crate) const SENDER_CELLS: [&str; 37] = [
     "challenges unbound",
     "status messages refused boot changed",
     "network late send failures",
+    "network repair queues lost",
     "sender counters overflowed",
 ];
 
@@ -1988,6 +2025,7 @@ fn sender_values(
         counters.challenges_unbound,
         counters.sm_boot_changed,
         counters.sends_failed_late,
+        counters.repair_queues_lost,
         u64::from(counters.overflowed || registrations.overflowed),
     ]
 }
@@ -2193,6 +2231,17 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
         self.role.session_counters()
     }
 
+    /// When the path from `source` for `alias` last had fresh evidence, and
+    /// the path counters (tests).
+    #[cfg(test)]
+    pub(crate) fn path_state(
+        &self,
+        source: std::net::SocketAddr,
+        alias: karyos_protocol::network::Alias,
+    ) -> (Option<u64>, crate::sessions::paths::PathCounters) {
+        self.role.path_state(source, alias)
+    }
+
     /// How often each reason made the receive sessions ignore a control
     /// (tests).
     #[cfg(test)]
@@ -2359,6 +2408,16 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
     #[cfg(test)]
     pub(crate) fn reset_bindings(&self) -> Vec<std::net::SocketAddr> {
         self.role.reset_bindings()
+    }
+
+    /// What the windows of its `index`-th publication's destinations have
+    /// left on lane 0 (tests).
+    #[cfg(test)]
+    pub(crate) fn destination_windows(&self, index: usize) -> Vec<u64> {
+        self.role
+            .outbound(index)
+            .map(data::Outbound::destination_windows)
+            .unwrap_or_default()
     }
 
     /// The per-destination counters of its `index`-th publication (tests).
@@ -2711,6 +2770,14 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
             .ok_or(AgentError::CountOverflow(AgentKind::Sender))
     }
 
+    /// Reports the halves of both agents that stopped and are not reported
+    /// yet. To call when neither runs another cycle, before the halves are
+    /// taken (karyos#1585).
+    pub(crate) fn last_reports(&self, halves: &mut NetworkHalves<B>) {
+        self.receiver.core.last_reports(&mut halves.receiver);
+        self.sender.core.last_reports(&mut halves.sender);
+    }
+
     /// Whether both agents stopped.
     #[must_use]
     pub fn is_stopped(&self) -> bool {
@@ -3028,6 +3095,16 @@ impl<B: Backend, T: StreamTerms> Work<B, T> {
         }
     }
 
+    /// [`NetworkAgents::last_reports`] for the agents of this thread.
+    fn last_reports(&self, halves: &mut WorkHalves<B>) {
+        match (self, halves) {
+            (Work::Sender(agent), WorkHalves::Sender(h)) => agent.core.last_reports(h),
+            (Work::Receiver(agent), WorkHalves::Receiver(h)) => agent.core.last_reports(h),
+            (Work::Both(agents), WorkHalves::Both(h)) => agents.last_reports(h),
+            _ => {}
+        }
+    }
+
     fn is_stopped(&self) -> bool {
         match self {
             Work::Sender(agent) => agent.is_stopped(),
@@ -3185,6 +3262,13 @@ impl<B: Backend, T: StreamTerms> Stopped<B, T> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The late agents that this thread has joined, in order.
+    pub(crate) static LATE_JOINED: std::cell::RefCell<Vec<AgentKind>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Unstable until R-CORE-26. A runner thread that did not stop within the
 /// timeout.
 pub struct LateAgent<B: Backend, T: StreamTerms = HeapTerms> {
@@ -3207,8 +3291,12 @@ impl<B: Backend, T: StreamTerms> LateAgent<B, T> {
     /// Waits for it to stop and takes its agents back.
     #[must_use]
     pub fn join(self) -> Stopped<B, T> {
+        #[cfg(test)]
+        let kinds: Vec<AgentKind> = self.kinds().to_vec();
         let mut stopped = Stopped::default();
         stopped.absorb(self.thread);
+        #[cfg(test)]
+        LATE_JOINED.with_borrow_mut(|joined| joined.extend(kinds));
         stopped
     }
 }
@@ -3378,7 +3466,9 @@ impl<B: Backend, T: StreamTerms> AgentRunner<B, T> {
     }
 }
 
-/// A runner thread's loop: duty cycles until the agents stop or fail; the
+/// A runner thread's loop: duty cycles until the agents stop or fail. The
+/// halves that stopped are reported before the state says so, for the
+/// conductor to read them once it has seen the state (karyos#1585). The
 /// thread closes its halves on exit (ADR-0145 rule 4) and hands them back
 /// with the agents and any failure.
 fn run<B: Backend, T: StreamTerms, I: IdleStrategy>(
@@ -3391,11 +3481,13 @@ fn run<B: Backend, T: StreamTerms, I: IdleStrategy>(
         let now = karyos_sys::host_clock::host_monotonic_ns();
         match work.do_work(&mut halves, now) {
             Ok(_) if work.is_stopped() => {
+                work.last_reports(&mut halves);
                 state.store(STOPPED, Ordering::Release);
                 return (work, halves.take_all(), None);
             }
             Ok(count) => idle.idle(count),
             Err(error) => {
+                work.last_reports(&mut halves);
                 state.store(FAILED, Ordering::Release);
                 return (work, halves.take_all(), Some(error));
             }

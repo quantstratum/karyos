@@ -17,8 +17,8 @@
 //!   first, to object storage; `restore` brings them back from the one just
 //!   below the start downward; `verify` checks every remote object and
 //!   downgrades a missing or corrupt copy.
-//! - The directory's locks are taken without waiting: a running `karyosd`
-//!   makes the run refuse, changing nothing.
+//! - The directory's locks are tried for about a second each: a running
+//!   `karyosd` makes the run refuse, with nothing tiered.
 //! - Configuration comes only from these flags and the credentials from
 //!   the file `--credentials` names (its first line the access key id, its
 //!   second the secret), never from the environment.

@@ -58,7 +58,7 @@ use std::sync::Arc;
 use core::num::NonZeroU16;
 
 use karyos_io::backend::{Exposure, GateDecision, SenderGate, SenderToken, TxTicket};
-use karyos_io::lanes::{LaneGate, Left, Staged};
+use karyos_io::lanes::{HeadRate, LaneGate, Left, Staged};
 use karyos_sys::counters::Counter;
 use karyos_sys::error::SysError;
 use karyos_sys::log_buffer::{BufferOwner, Conductor, SealReason, SealState};
@@ -576,11 +576,12 @@ impl TimedState {
         forgotten
     }
 
-    /// Aborts `lane` for a missed deadline seen outside the gate (an `etf`
-    /// drop under cancel-on-deadline, ADR-0109 point 8): as a miss before
-    /// exposure, for good, counted once; a lane already missed, or one its
-    /// inner gate aborts (`inner_aborting`), changes nothing. Returns
-    /// whether it aborted the lane now.
+    /// Aborts `lane` for a missed deadline that no clock showed (an `etf`
+    /// drop, or a head dropped at its flush, under cancel-on-deadline,
+    /// ADR-0109 point 8): as a miss before exposure, for good, counted once;
+    /// a lane already missed, or one its inner gate aborts
+    /// (`inner_aborting`), changes nothing. Returns whether it aborted the
+    /// lane now.
     pub fn miss(&mut self, lane: usize, inner_aborting: bool) -> bool {
         let Some(state) = self.lanes.get_mut(lane) else {
             return false;
@@ -825,6 +826,12 @@ impl<G: LaneGate> LaneGate for TimedView<'_, G> {
         inner && due
     }
 
+    fn rate(&mut self, lane: usize, head: Staged) -> HeadRate {
+        // Asked only once `admits` let the lane through: a head that is not due,
+        // or that missed its deadline, never waits for the rate.
+        self.inner.rate(lane, head)
+    }
+
     fn aborting(&self, lane: usize) -> bool {
         self.state.deadline_missed(lane) || self.inner.aborting(lane)
     }
@@ -835,6 +842,21 @@ impl<G: LaneGate> LaneGate for TimedView<'_, G> {
     }
 
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
+        // Lost at its flush, it could only go late, as a repair: under
+        // cancel-on-deadline a miss (ADR-0109 point 8). The inner gate takes
+        // it back like the lane's other heads, so that no repair sends it.
+        let timed = self
+            .state
+            .lanes
+            .get(lane)
+            .and_then(|state| state.heads.front())
+            .is_some_and(|head| head.ticket == staged.ticket && head.time.is_some());
+        let how =
+            if how == Left::Dropped && timed && self.state.miss(lane, self.inner.aborting(lane)) {
+                Left::Returned
+            } else {
+                how
+            };
         let Some(state) = self.state.lanes.get_mut(lane) else {
             bump(
                 &mut self.state.counts.faults,
@@ -904,7 +926,7 @@ impl<G: LaneGate> LaneGate for TimedView<'_, G> {
                 time: Some(_),
                 ends: true,
                 ..
-            }) if how == Left::Returned
+            }) if matches!(how, Left::Returned | Left::Dropped)
                 && (!self.state.resends_returned || self.inner.aborting(lane)) =>
             {
                 bump(
@@ -931,6 +953,10 @@ impl<G: LaneGate> SenderGate for TimedGate<G> {
 impl<G: LaneGate> LaneGate for TimedGate<G> {
     fn admits(&mut self, lane: usize) -> bool {
         self.view().admits(lane)
+    }
+
+    fn rate(&mut self, lane: usize, head: Staged) -> HeadRate {
+        self.view().rate(lane, head)
     }
 
     fn aborting(&self, lane: usize) -> bool {

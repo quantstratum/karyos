@@ -481,10 +481,8 @@ mod kernel {
         std::env::var_os("KARYOS_XDP_REQUIRED").is_some()
     }
 
-    #[test]
-    fn a_datagram_loops_through_the_copy_mode_backend_and_teardown_releases_the_umem() {
-        let _umem = umem_lock();
-        let ifindex = rustix::net::netdevice::name_to_index(
+    fn lo() -> u32 {
+        rustix::net::netdevice::name_to_index(
             rustix::net::socket(
                 rustix::net::AddressFamily::INET,
                 rustix::net::SocketType::DGRAM,
@@ -493,22 +491,51 @@ mod kernel {
             .unwrap(),
             "lo",
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A socket on queue 0 of `lo`, or `None`, reported as a skip, where
+    /// AF_XDP is missing and not required. The kernel gives a queue back in
+    /// deferred work after the socket on it is closed
+    /// (`xp_release_deferred`), so a bind right after another test's teardown
+    /// can answer `EBUSY` for some milliseconds: it is tried again, for that
+    /// error only and two seconds at most.
+    fn open_lo(tx_frames: u16) -> Option<OsXsk> {
+        let sizes = XskSizes {
+            frame_len: FRAME,
+            tx_frames,
+            rx_frames: RX,
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match OsXsk::open(lo(), 0, sizes) {
+                Ok(xsk) => return Some(xsk),
+                Err(crate::backend::OpenError::Os {
+                    operation: "xsk_bind",
+                    errno: 16,
+                }) if Instant::now() < deadline => {
+                    // The UMEM of a failed try is given back in deferred work
+                    // too: tries without a pause run into the memlock limit.
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => {
+                    assert!(!required(), "AF_XDP is required here: {error}");
+                    crate::test_skip::skipped("xdp", format_args!("AF_XDP unavailable: {error}"));
+                    return None;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_datagram_loops_through_the_copy_mode_backend_and_teardown_releases_the_umem() {
+        let _umem = umem_lock();
+        let ifindex = lo();
         let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 47_001));
         // The port reservation socket of design 7.6.
         let reservation = UdpSocket::bind(local).unwrap();
-        let sizes = XskSizes {
-            frame_len: FRAME,
-            tx_frames: TX,
-            rx_frames: RX,
-        };
-        let xsk = match OsXsk::open(ifindex, 0, sizes) {
-            Ok(xsk) => xsk,
-            Err(error) if !required() => {
-                crate::test_skip::skipped("xdp", format_args!("AF_XDP unavailable: {error}"));
-                return;
-            }
-            Err(error) => panic!("open: {error}"),
+        let Some(xsk) = open_lo(TX) else {
+            return;
         };
         let mut attachment = match XdpAttachment::attach(ifindex, AttachMode::Generic, &[local]) {
             Ok(attachment) => attachment,
@@ -802,6 +829,27 @@ mod kernel {
         }
     }
 
+    /// The kernel takes a bounded number of descriptors in a kick (32 on
+    /// Linux 6.8): two flushes and one poll a cycle still send 128 datagrams
+    /// in that cycle, so none stays behind (karyos#1653).
+    #[test]
+    fn a_poll_takes_what_the_flushes_left_in_the_ring() {
+        let _umem = umem_lock();
+        let Some(xsk) = open_lo(256) else {
+            return;
+        };
+        let to = SocketAddr::from((Ipv4Addr::LOCALHOST, 47_004));
+        let mut f = wide_fixture(xsk, to, [0; 6], to, [0; 6], 256);
+        for cycle in 0..16 {
+            fill_ring(&mut f, 128);
+            let outcome = f
+                .endpoint
+                .poll_completions(Budget::new(256, u64::MAX, 8), &mut Events::default());
+            assert!(outcome.spent.ops <= 8);
+            assert_eq!(f.endpoint.submitted(), 0, "cycle {cycle}: {outcome:?}");
+        }
+    }
+
     /// Under Docker's default capabilities (no `CAP_BPF`, no
     /// `CAP_NET_ADMIN`; the default job of CI) loading the program is
     /// denied with `EPERM`, reported as a denial, never as absence. Without
@@ -860,4 +908,321 @@ fn an_etf_queue_is_an_unavailable_capability() {
             reason: crate::backend::Reason::Platform
         })
     );
+}
+
+#[test]
+fn poll_completions_drains_more_than_reap_batch_within_budget() {
+    let tx_frames = 160u16;
+    let mut cfg = config(local(), MAC_LOCAL);
+    cfg.max_batch = nz(64);
+    let mut endpoint = XdpEndpoint::open(
+        cfg,
+        InstanceId::new(NonZeroU32::MIN),
+        ScriptedXsk::new(FRAME, tx_frames, RX, 256),
+    )
+    .unwrap();
+    let route = endpoint.add_route(peer(), MAC_PEER).unwrap();
+    let queue = endpoint
+        .open_queue(TxQueueConfig {
+            authority: Authority::new(NonZeroU64::MIN),
+            route,
+            max_pending: nz(tx_frames),
+            etf: None,
+        })
+        .unwrap();
+    let mut f = Fixture { endpoint, queue };
+
+    for _ in 0..4 {
+        for i in 0..128u64 {
+            send(&mut f, b"karyos", i);
+        }
+        let mut report = TxReport::new();
+        for _ in 0..2 {
+            let flushed = f.endpoint.flush(
+                FlushRequest {
+                    queue: f.queue,
+                    max_datagrams: nz(64),
+                    max_bytes: u32::MAX,
+                },
+                &mut Permit,
+                &mut report,
+            );
+            assert_eq!(flushed.submitted, 64);
+            drain(&mut report);
+        }
+        f.endpoint.xsk_mut().unwrap().transmit();
+
+        let mut events = Events::default();
+        let outcome = f
+            .endpoint
+            .poll_completions(Budget::new(128, u64::MAX, 8), &mut events);
+        assert_eq!(outcome.spent.datagrams, 128);
+        assert_eq!(outcome.events, 128);
+        assert_eq!(f.endpoint.submitted(), 0);
+    }
+}
+
+#[test]
+fn poll_completions_stops_at_smaller_budget_above_reap_batch() {
+    let tx_frames = 160u16;
+    let mut cfg = config(local(), MAC_LOCAL);
+    cfg.max_batch = nz(64);
+    let mut endpoint = XdpEndpoint::open(
+        cfg,
+        InstanceId::new(NonZeroU32::MIN),
+        ScriptedXsk::new(FRAME, tx_frames, RX, 256),
+    )
+    .unwrap();
+    let route = endpoint.add_route(peer(), MAC_PEER).unwrap();
+    let queue = endpoint
+        .open_queue(TxQueueConfig {
+            authority: Authority::new(NonZeroU64::MIN),
+            route,
+            max_pending: nz(tx_frames),
+            etf: None,
+        })
+        .unwrap();
+    let mut f = Fixture { endpoint, queue };
+
+    for i in 0..128u64 {
+        send(&mut f, b"karyos", i);
+    }
+    let mut report = TxReport::new();
+    for _ in 0..2 {
+        f.endpoint.flush(
+            FlushRequest {
+                queue: f.queue,
+                max_datagrams: nz(64),
+                max_bytes: u32::MAX,
+            },
+            &mut Permit,
+            &mut report,
+        );
+        drain(&mut report);
+    }
+    f.endpoint.xsk_mut().unwrap().transmit();
+
+    let mut events = Events::default();
+    let first = f
+        .endpoint
+        .poll_completions(Budget::new(80, u64::MAX, 8), &mut events);
+    assert_eq!(first.spent.datagrams, 80);
+    assert_eq!(f.endpoint.submitted(), 48);
+
+    let second = f
+        .endpoint
+        .poll_completions(Budget::new(80, u64::MAX, 8), &mut events);
+    assert_eq!(second.spent.datagrams, 48);
+    assert_eq!(f.endpoint.submitted(), 0);
+}
+
+/// An endpoint of `slots` slots that flushes 64 datagrams at a time.
+fn wide_fixture<O: XskOps>(
+    xsk: O,
+    local: SocketAddr,
+    local_mac: [u8; 6],
+    to: SocketAddr,
+    next_hop: [u8; 6],
+    slots: u16,
+) -> Fixture<O> {
+    let mut cfg = config(local, local_mac);
+    cfg.max_batch = nz(64);
+    let mut endpoint = XdpEndpoint::open(cfg, InstanceId::new(NonZeroU32::MIN), xsk).unwrap();
+    let route = endpoint.add_route(to, next_hop).unwrap();
+    let queue = endpoint
+        .open_queue(TxQueueConfig {
+            authority: Authority::new(NonZeroU64::MIN),
+            route,
+            max_pending: nz(slots),
+            etf: None,
+        })
+        .unwrap();
+    Fixture { endpoint, queue }
+}
+
+/// Over a scripted kernel that takes `per_kick` descriptors in a kick.
+fn bounded_kernel(per_kick: usize) -> Fixture<ScriptedXsk> {
+    let mut xsk = ScriptedXsk::new(FRAME, 256, RX, 256);
+    xsk.take_per_kick(per_kick);
+    wide_fixture(xsk, local(), MAC_LOCAL, peer(), MAC_PEER, 256)
+}
+
+/// Sends `datagrams` in flushes of 64, each of which kicks once.
+fn fill_ring<O: XskOps>(f: &mut Fixture<O>, datagrams: u64) {
+    for token in 0..datagrams {
+        send(f, b"karyos", token);
+    }
+    let mut report = TxReport::new();
+    for _ in 0..datagrams.div_ceil(64) {
+        f.endpoint.flush(request(f.queue), &mut Permit, &mut report);
+        drain(&mut report);
+    }
+}
+
+fn poll_ops(f: &mut Fixture<ScriptedXsk>, ops: u32) -> u32 {
+    let before = f.endpoint.xsk().unwrap().kicks();
+    let outcome = f
+        .endpoint
+        .poll_completions(Budget::new(256, u64::MAX, ops), &mut Events::default());
+    let kicks = f.endpoint.xsk().unwrap().kicks() - before;
+    assert_eq!(outcome.spent.ops, kicks, "each kick is counted");
+    kicks
+}
+
+#[test]
+fn a_poll_kicks_until_the_ring_is_empty() {
+    let mut f = bounded_kernel(32);
+    for cycle in 0..40 {
+        // Two flushes make the kernel take 64 of the 128.
+        fill_ring(&mut f, 128);
+        assert_eq!(poll_ops(&mut f, 8), 2, "cycle {cycle}");
+        assert_eq!(f.endpoint.submitted(), 0, "cycle {cycle}");
+    }
+}
+
+#[test]
+fn a_poll_kicks_no_more_than_its_budget_allows() {
+    let mut f = bounded_kernel(32);
+    fill_ring(&mut f, 256);
+    // Four flushes made the kernel take 128.
+    assert_eq!(poll_ops(&mut f, 0), 0);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 128);
+    assert_eq!(poll_ops(&mut f, 1), 1);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 96);
+    assert_eq!(poll_ops(&mut f, 2), 2);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 32);
+    assert_eq!(poll_ops(&mut f, 8), 1);
+    assert_eq!(f.endpoint.submitted(), 0);
+}
+
+#[test]
+fn a_poll_does_not_kick_for_an_empty_ring() {
+    let mut f = bounded_kernel(32);
+    assert_eq!(poll_ops(&mut f, 8), 0, "nothing was sent");
+    // The kick of the flush emptied the ring; the completions are due.
+    fill_ring(&mut f, 32);
+    assert_eq!(f.endpoint.submitted(), 32);
+    assert_eq!(poll_ops(&mut f, 8), 0);
+    assert_eq!(f.endpoint.submitted(), 0);
+}
+
+#[test]
+fn a_poll_does_not_kick_a_ring_that_asks_for_none() {
+    let mut f = bounded_kernel(32);
+    fill_ring(&mut f, 128);
+    f.endpoint.xsk_mut().unwrap().set_need_wakeup(false);
+    assert_eq!(poll_ops(&mut f, 8), 0);
+}
+
+#[test]
+fn a_kernel_that_takes_nothing_bounds_the_kicks_of_a_poll() {
+    let mut f = bounded_kernel(0);
+    fill_ring(&mut f, 100);
+    // As many as 100 descriptors need, not all that the budget allows.
+    assert_eq!(poll_ops(&mut f, 64), 4);
+    assert_eq!(f.endpoint.submitted(), 100);
+}
+
+#[test]
+fn a_poll_stops_when_the_device_drops_a_frame() {
+    let mut f = bounded_kernel(32);
+    f.endpoint.xsk_mut().unwrap().drop_frames(true);
+    fill_ring(&mut f, 64);
+    // The kick of the flush lost one of the 64. A poll loses one more, not
+    // the rest: the queue of the device is full.
+    assert_eq!(poll_ops(&mut f, 64), 1);
+    assert_eq!(f.endpoint.counters().tx_dropped, 2);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 62);
+    // The queue has room again: the frames that waited are sent.
+    f.endpoint.xsk_mut().unwrap().drop_frames(false);
+    assert_eq!(poll_ops(&mut f, 64), 2);
+    assert_eq!(f.endpoint.submitted(), 0);
+    assert_eq!(f.endpoint.counters().tx_dropped, 2);
+}
+
+#[test]
+fn a_full_send_buffer_gets_the_kicks_that_its_completions_make_room_for() {
+    let mut f = bounded_kernel(32);
+    f.endpoint.xsk_mut().unwrap().bound_send_buffer(64);
+    // The flushes fill the buffer; 192 frames wait and the consumer shows none
+    // of the 64 taken.
+    fill_ring(&mut f, 256);
+    assert_eq!(poll_ops(&mut f, 64), 8, "every kick that the ring needs");
+    assert_eq!(poll_ops(&mut f, 64), 1, "the buffer is full");
+    assert_eq!(poll_ops(&mut f, 64), 1, "and nothing came back");
+    let xsk = f.endpoint.xsk_mut().unwrap();
+    assert_eq!(xsk.tx_outstanding(), 192);
+    xsk.complete_sent(64);
+    assert_eq!(poll_ops(&mut f, 0), 0, "takes the 64 back");
+    assert_eq!(poll_ops(&mut f, 64), 2);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 128);
+    // Room that comes back is used by this poll and the next one.
+    f.endpoint.xsk_mut().unwrap().complete_sent(64);
+    assert_eq!(poll_ops(&mut f, 64), 1);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 96);
+    assert_eq!(poll_ops(&mut f, 64), 2);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 64);
+}
+
+#[test]
+fn a_full_send_buffer_shows_over_polls_that_end_at_their_budget() {
+    let mut f = bounded_kernel(32);
+    f.endpoint.xsk_mut().unwrap().bound_send_buffer(64);
+    fill_ring(&mut f, 256);
+    // The ring needs eight kicks, and a poll may make three.
+    let kicks: Vec<u32> = (0..5).map(|_| poll_ops(&mut f, 3)).collect();
+    assert_eq!(kicks, [3, 3, 2, 1, 1]);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 192);
+}
+
+#[test]
+fn a_flush_adds_to_the_kicks_that_a_poll_left() {
+    let mut f = bounded_kernel(0);
+    fill_ring(&mut f, 64);
+    f.endpoint.xsk_mut().unwrap().take_per_kick(32);
+    assert_eq!(poll_ops(&mut f, 1), 1, "one of the two that the ring needs");
+    f.endpoint.xsk_mut().unwrap().take_per_kick(0);
+    fill_ring(&mut f, 64);
+    f.endpoint.xsk_mut().unwrap().take_per_kick(32);
+    assert_eq!(poll_ops(&mut f, 64), 3);
+    assert_eq!(f.endpoint.submitted(), 0);
+}
+
+#[test]
+fn the_end_of_the_ring_ends_the_wait_for_a_full_send_buffer() {
+    let mut f = bounded_kernel(32);
+    f.endpoint.xsk_mut().unwrap().bound_send_buffer(64);
+    fill_ring(&mut f, 128);
+    assert_eq!(poll_ops(&mut f, 64), 4, "the buffer is full");
+    // It grows, and nothing comes back: one kick a poll, up to the end.
+    f.endpoint.xsk_mut().unwrap().bound_send_buffer(512);
+    assert_eq!(poll_ops(&mut f, 64), 1);
+    assert_eq!(poll_ops(&mut f, 64), 1);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 0);
+    fill_ring(&mut f, 128);
+    assert_eq!(poll_ops(&mut f, 64), 2, "as many as the ring needs again");
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 0);
+}
+
+#[test]
+fn a_poll_stops_at_a_kick_that_fails() {
+    // ENOBUFS, EINTR, ENETDOWN.
+    for errno in [105, 4, 100] {
+        let mut f = bounded_kernel(32);
+        fill_ring(&mut f, 128);
+        f.endpoint.xsk_mut().unwrap().fail_next_kick(errno);
+        assert_eq!(poll_ops(&mut f, 8), 1, "errno {errno}");
+        assert_eq!(f.endpoint.failure().is_some(), errno == 100);
+    }
+}
+
+#[test]
+fn a_poll_does_not_kick_for_quarantined_items() {
+    let mut f = bounded_kernel(32);
+    fill_ring(&mut f, 128);
+    f.endpoint.xsk_mut().unwrap().complete_addr(1);
+    poll_ops(&mut f, 0);
+    assert_eq!(f.endpoint.submitted(), 0);
+    assert_eq!(f.endpoint.xsk().unwrap().tx_outstanding(), 64);
+    assert_eq!(poll_ops(&mut f, 8), 0);
 }

@@ -192,17 +192,6 @@ impl Disk for Dying {
     }
 }
 
-/// Waits until `done`, at most five seconds.
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..5000 {
-        if done() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    panic!("{what}");
-}
-
 /// Every record of the catalog log in `dir`, read from the file by the
 /// envelope of ADR-0093, decision 0: its kind, the recording it is about (0
 /// for the id watermark), its offset and the digest of its bytes.

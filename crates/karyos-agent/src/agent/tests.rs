@@ -279,6 +279,45 @@ fn a_streams_holders_are_its_lanes_publications() {
     assert_eq!((seen.holders, seen.shared()), (Some(2), Some(true)));
 }
 
+/// R-CORE-5: a network backend may name its counters as the cells that say who
+/// holds a stream. They give no stream a holder and make none unknown.
+#[test]
+fn the_counters_of_a_backend_change_no_stream_s_holders() {
+    use karyos_sys::counters::{
+        LABEL_EMBEDDED_PUBLICATIONS, LABEL_PUBLICATION, LABEL_STREAM_WIRE_ID, TYPE_BACKEND_EVENT,
+        TYPE_BACKEND_GAUGE, wire_stream_id_value,
+    };
+
+    let driver = vec![
+        cell(LABEL_STREAM_WIRE_ID, 11, 0, wire_stream_id_value(7)),
+        cell(LABEL_PUBLICATION, 11, 0, 900),
+    ];
+    for type_id in [TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE] {
+        let mut counters: Vec<_> = [
+            (LABEL_STREAM_WIRE_ID, wire_stream_id_value(8)),
+            (LABEL_PUBLICATION, 901),
+            (LABEL_EMBEDDED_PUBLICATIONS, 5),
+            ("counters unavailable", 3),
+        ]
+        .into_iter()
+        .map(|(label, value)| crate::api::Counter {
+            type_id,
+            ..cell(label, 0, 0, value)
+        })
+        .collect();
+        counters.extend(driver.clone());
+        for key in ["7", "8"] {
+            assert_eq!(
+                stream_presence(true, Some(&sample(counters.clone())), key),
+                stream_presence(true, Some(&sample(driver.clone())), key),
+                "{key}"
+            );
+        }
+        let seen = stream_presence(true, Some(&sample(counters)), "7");
+        assert_eq!((seen.present, seen.holders), (Some(true), Some(1)));
+    }
+}
+
 /// karyos#885: the conditions under which a stream's holders are unknown,
 /// never undercounted: a cell the driver could not allocate, no pass of
 /// the driver yet, a count that overflows, no sample of the agent yet,
@@ -290,7 +329,10 @@ fn a_streams_holders_are_unknown_while_cells_are_missing() {
     };
 
     let counters = vec![
-        cell("counters unavailable", 0, 0, 1),
+        crate::api::Counter {
+            type_id: karyos_sys::counters::TYPE_EVENT,
+            ..cell("counters unavailable", 0, 0, 1)
+        },
         cell(LABEL_STREAM_WIRE_ID, 11, 0, wire_stream_id_value(7)),
         cell(LABEL_PUBLICATION, 11, 0, 900),
     ];

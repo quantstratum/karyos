@@ -409,7 +409,8 @@ impl<'s> Sim<'s> {
                 matches!(
                     counters.read(index),
                     CellRead::Allocated { metadata, .. }
-                        if metadata.label() == b"conductor duty at"
+                        if metadata.type_id == karyos_sys::counters::TYPE_TIMESTAMP
+                            && metadata.label() == b"conductor duty at"
                 )
             })
             .ok_or_else(|| fail("no conductor duty at cell".into()))?;

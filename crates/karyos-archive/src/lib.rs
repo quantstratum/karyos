@@ -42,6 +42,8 @@ pub mod recorder;
 pub mod replication;
 pub mod segment;
 pub mod server;
+#[cfg(test)]
+mod test_wait;
 
 pub use segment::replay;
 pub mod source;

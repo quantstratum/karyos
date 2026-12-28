@@ -46,38 +46,6 @@ use karyos_sys::sync::AtomicU64;
 
 pub use karyos_protocol::cnc::{ManagedCommand, ManagedView};
 
-/// A route's kind of handoff to the kernel (design §4, "Which routes can
-/// carry a managed guard").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HandoffRoute {
-    /// UDP sockets (`sendmmsg`): the kernel takes the batch in the call.
-    Sockets,
-    /// io_uring without SQPOLL, `t1` read after `io_uring_enter`.
-    Uring,
-    /// io_uring with SQPOLL: the kernel consumes the ring after the call.
-    UringSqpoll,
-    /// AF_XDP: the kernel consumes the ring after the call.
-    Xdp,
-}
-
-impl HandoffRoute {
-    /// Whether a managed guard may select it: only where the measured call
-    /// completes the handoff.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::error::DriverError::ManagedRouteUnsupported`] for io_uring
-    /// with SQPOLL and AF_XDP.
-    pub const fn carries_managed(self) -> Result<(), crate::error::DriverError> {
-        match self {
-            Self::Sockets | Self::Uring => Ok(()),
-            Self::UringSqpoll | Self::Xdp => {
-                Err(crate::error::DriverError::ManagedRouteUnsupported)
-            }
-        }
-    }
-}
-
 /// Why a managed command was not applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {

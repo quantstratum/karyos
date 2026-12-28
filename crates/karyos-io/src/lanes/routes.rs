@@ -27,7 +27,7 @@
 //!   and the head is uncertain only when no route served it; a route
 //!   without room makes the call stop as backpressure only when no route
 //!   served it either. A copy the gate denies pauses its route's queue for
-//!   the call.
+//!   the call, unless only the rate denied it: then the lane is held.
 //! - **Per socket.** Each route is its own endpoint. A route that would
 //!   block, or whose endpoint is resetting or retired, takes no more
 //!   flushes in the call, on any lane; the call reports
@@ -64,8 +64,8 @@ use karyos_protocol::lanes::drr::{
 
 use super::{LaneGate, Left, SenderFailure, SenderReport, StageError, Staged};
 use crate::backend::{
-    BackendFailure, FlushRequest, FlushStop, PendingCause, QueueError, TxBackend, TxItemOutcome,
-    TxQueueId, TxReport,
+    BackendFailure, FlushRequest, FlushStop, PendingCause, QueueError, ReturnReason, TxBackend,
+    TxItemOutcome, TxQueueId, TxReport,
 };
 
 /// The most routes of one sender: the channel URI allows four paths.
@@ -180,10 +180,10 @@ struct Lane {
 
 impl Lane {
     /// The head (module docs): the lowest position not yet debited on any
-    /// live route, with its charge, when a route not in `out` holds it at
+    /// live route, as a route holds it, when a route not in `out` holds it at
     /// its front and may send it now. A route out of the live set holds no
     /// position back (RP-8).
-    fn head(&self, out: &[bool; MAX_ROUTES], live: &[bool; MAX_ROUTES]) -> Option<(u64, u64)> {
+    fn head(&self, out: &[bool; MAX_ROUTES], live: &[bool; MAX_ROUTES]) -> Option<RoutedStaged> {
         let lowest = self
             .routes
             .iter()
@@ -198,7 +198,7 @@ impl Lane {
             .filter(|(route, out)| route.sendable() && !**out)
             .filter_map(|(route, _)| route.staged.front())
             .find(|copy| copy.position == lowest)
-            .map(|copy| (copy.position, copy.staged.charge))
+            .copied()
     }
 }
 
@@ -767,10 +767,10 @@ impl RoutedLaneSender {
                                 count_submitted(counters, head.staged.len);
                             }
                         }
-                        Flushed::Returned => {
+                        Flushed::Returned(reason) => {
                             again = true;
                             queue.staged.pop_front();
-                            gate.left(lane, head.staged, Left::Returned);
+                            gate.left(lane, head.staged, Left::returned(reason));
                             if let Some(route) = blocked.get_mut(index) {
                                 *route = false;
                             }
@@ -888,7 +888,8 @@ impl Failure {
 /// What one flush of one copy did.
 enum Flushed {
     Submitted,
-    Returned,
+    /// Returned without exposure, for this reason.
+    Returned(ReturnReason),
     Unknown,
     /// The gate denied it at exposure.
     Denied,
@@ -943,7 +944,7 @@ fn flush_one<B: TxBackend, G: LaneGate>(
     }
     match item.outcome {
         TxItemOutcome::Submitted { .. } => Flushed::Submitted,
-        TxItemOutcome::Returned { .. } => Flushed::Returned,
+        TxItemOutcome::Returned { reason } => Flushed::Returned(reason),
         TxItemOutcome::Unknown => Flushed::Unknown,
         TxItemOutcome::Pending { cause } => match cause {
             PendingCause::GateDenied => Flushed::Denied,
@@ -996,7 +997,7 @@ impl<R: Routes, G: LaneGate> LaneSource for Source<'_, R, G> {
         if self.failure.is_some() || self.all_inactive() {
             return Probe::Ineligible;
         }
-        let Some((_, charge)) = self
+        let Some(RoutedStaged { staged: head, .. }) = self
             .lanes
             .get(lane)
             .and_then(|entry| entry.head(&self.out, &self.live))
@@ -1004,7 +1005,9 @@ impl<R: Routes, G: LaneGate> LaneSource for Source<'_, R, G> {
             return Probe::Ineligible;
         };
         if self.gate.admits(lane) {
-            Probe::Eligible { charge }
+            // The head the visit would send, not the lowest copy some route
+            // still holds: a route that lags may hold one that is paid.
+            self.gate.rate(lane, head).probe(head.charge)
         } else {
             Probe::Ineligible
         }
@@ -1014,10 +1017,13 @@ impl<R: Routes, G: LaneGate> LaneSource for Source<'_, R, G> {
         let Some(entry) = self.lanes.get_mut(lane) else {
             return Service::NotServed;
         };
-        let Some((position, _)) = entry.head(&self.out, &self.live) else {
+        let Some(RoutedStaged { position, .. }) = entry.head(&self.out, &self.live) else {
             return Service::NotServed;
         };
         let (mut served, mut uncertain, mut blocked) = (false, false, false);
+        // The routes whose copy the gate denied, and one of the copies.
+        let mut denied = [false; MAX_ROUTES];
+        let mut denied_copy = None;
         for (index, queue) in entry.routes.iter_mut().enumerate() {
             let (Some(out), Some(inactive)) =
                 (self.out.get_mut(index), self.inactive.get_mut(index))
@@ -1053,9 +1059,9 @@ impl<R: Routes, G: LaneGate> LaneSource for Source<'_, R, G> {
                     }
                     served = true;
                 }
-                Flushed::Returned => {
+                Flushed::Returned(reason) => {
                     queue.staged.pop_front();
-                    self.gate.left(lane, head.staged, Left::Returned);
+                    self.gate.left(lane, head.staged, Left::returned(reason));
                     if let Some(route) = self.blocked.get_mut(index) {
                         *route = false;
                     }
@@ -1069,8 +1075,14 @@ impl<R: Routes, G: LaneGate> LaneSource for Source<'_, R, G> {
                         *route = false;
                     }
                 }
-                // The probe raced the exposure-time gate.
-                Flushed::Denied => queue.paused = true,
+                // The rate, or the probe raced the exposure-time gate.
+                Flushed::Denied => {
+                    queue.paused = true;
+                    denied_copy = Some(head.staged);
+                    if let Some(denied) = denied.get_mut(index) {
+                        *denied = true;
+                    }
+                }
                 // The socket answered without blocking.
                 Flushed::Again => {
                     if let Some(route) = self.blocked.get_mut(index) {
@@ -1120,7 +1132,21 @@ impl<R: Routes, G: LaneGate> LaneSource for Source<'_, R, G> {
         if blocked {
             return Service::Backpressure;
         }
+        if let Some(copy) = denied_copy
+            && super::held_at_flush(self.gate, lane, copy)
+        {
+            // Held by the rate alone, not ineligible for the call.
+            for (queue, denied) in entry.routes.iter_mut().zip(denied) {
+                queue.paused &= !denied;
+            }
+            return Service::Held;
+        }
         Service::NotServed
+    }
+
+    fn next_charge(&self, lane: usize) -> Option<u64> {
+        let head = self.lanes.get(lane)?.head(&self.out, &self.live)?;
+        Some(head.staged.charge)
     }
 }
 

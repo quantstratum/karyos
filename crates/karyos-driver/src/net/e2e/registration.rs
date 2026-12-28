@@ -1205,6 +1205,108 @@ fn a_silent_receiver_is_removed_and_registers_again() {
     drop(b);
 }
 
+/// A dynamic publication refuses a `control` address with port 0
+/// (`DriverError::UnsupportedChannel`), so it always binds a fixed port
+/// and cannot move to another ephemeral port on reset (karyos#1598).
+#[test]
+fn a_dynamic_publication_refuses_port_zero_control() {
+    let mut a = driver(ThreadingMode::Shared);
+    let zero_port = SocketAddr::new(LOOPBACK, 0);
+    assert!(matches!(
+        a.add_dynamic_network_publication(
+            aggregate(10, 3, 1),
+            &reliable(zero_port),
+            allowlist([127, 0, 0, 0], 8),
+            None,
+        ),
+        Err(DriverError::UnsupportedChannel)
+    ));
+}
+
+/// A registered receiver whose publisher stops sending (no heartbeats)
+/// waits for `image_liveness_timeout` plus `alias_quarantine`, then
+/// re-registers at `control` and receives data again (karyos#1598).
+///
+/// Both `image_liveness_timeout` (10 s default) and `alias_quarantine`
+/// (10 s default) are shortened here so the test runs in < 2 s.
+#[test]
+fn a_registered_receiver_re_registers_after_publisher_silence() {
+    let mut quick = AgentConfig {
+        image_liveness_timeout: 500_000_000,
+        sender_heartbeat_interval: 100_000_000,
+        ..AgentConfig::default()
+    };
+    quick.sessions.alias_quarantine = 1_000_000;
+    let mut a = driver_with(ThreadingMode::Shared, quick);
+    let mut b = driver_with(ThreadingMode::Shared, quick);
+    let control = SocketAddr::new(LOOPBACK, free_port());
+    let publication = a
+        .add_dynamic_network_publication(
+            aggregate(10, 3, 1),
+            &reliable(control),
+            allowlist([127, 0, 0, 0], 8),
+            None,
+        )
+        .unwrap();
+    let _subscription = b
+        .add_dynamic_network_subscription(10, &subscribed(control), as_receiver(1))
+        .unwrap();
+    let image = image_of(&mut a, &mut b, 10);
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    let mut lane = a
+        .publication(publication.lane(karyos_sys::frame::Lane::ZERO).unwrap())
+        .unwrap();
+    // 1. 16 messages before publisher silence.
+    super::exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..16);
+    let before_registered = registrations(&a).registered;
+    let registers_before = receiver(&b).registers_sent;
+    // 2. Brief silence (< image_liveness_timeout) sends no new REGISTER.
+    let short_end = std::time::Instant::now() + std::time::Duration::from_millis(150);
+    while std::time::Instant::now() < short_end {
+        let _ = b.do_work().unwrap();
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+    assert_eq!(
+        receiver(&b).registers_sent,
+        registers_before,
+        "re-registered before image_liveness_timeout elapsed"
+    );
+    // 3. Continue silence past image_liveness_timeout (500 ms).
+    let gap_end = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < gap_end {
+        let _ = b.do_work().unwrap();
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+    // 4. Resume both pumps. B re-registers at control, A acknowledges with
+    //    a fresh ANNOUNCE, and data arrives again.
+    pump(&mut [&mut a, &mut b], |drivers| {
+        registrations(drivers[0]).registered > before_registered
+    });
+    assert!(
+        registrations(&a).registered > before_registered,
+        "re-registration did not happen"
+    );
+    drop(reader);
+    let new_image = image_of(&mut a, &mut b, 10);
+    let mut new_reader = b.subscribe_aggregate(&new_image, Role::Required).unwrap();
+    let mut next_msg = 16u32;
+    let mut got = 0u32;
+    pump(&mut [&mut a, &mut b], |_| {
+        if next_msg < 32
+            && matches!(
+                lane.offer(&next_msg.to_le_bytes()).unwrap(),
+                karyos_client::OfferOutcome::Accepted { .. }
+            )
+        {
+            next_msg += 1;
+        }
+        let _ = new_reader.poll(|_, _, _| got += 1, super::BUDGET);
+        got >= 16
+    });
+    assert_eq!(got, 16, "did not receive 16 messages after re-registration");
+    let _ = (publication, lane, new_reader, new_image);
+}
+
 /// The rejoin test's network clock (karyos#1067): the host's monotonic
 /// time until held, then only the value the test sets, until released,
 /// from where it runs on with the host. Never goes back. One test uses it.
