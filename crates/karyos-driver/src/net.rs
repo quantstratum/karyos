@@ -1702,6 +1702,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.endpoints.allow_move(endpoint);
     }
 
+    /// Whether the `paths` of one channel are on interfaces of their own, which
+    /// they then keep ([`crate::agents::endpoints::Endpoints::keep_apart`]).
+    pub(crate) fn keep_paths_apart(&mut self, paths: &[EndpointId]) -> bool {
+        self.endpoints.keep_apart(paths)
+    }
+
     /// Keeps `endpoint` at its address for good
     /// ([`crate::agents::endpoints::Endpoints::pin`]).
     pub(crate) fn pin_endpoint(&mut self, endpoint: EndpointId) {
@@ -2173,6 +2179,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         // publication (RP-1). A path that cannot open or be posted leaves
         // the subscription with the paths it has, counted.
         let mut held = [None; LATER_PATHS];
+        let mut held_so_far = Vec::with_capacity(later.len());
         let mut later_routes = [None; LATER_PATHS];
         let mut later_controls = [None; LATER_PATHS];
         let mut control_admitted: ControlAdmitted = [None; LATER_PATHS + 1];
@@ -2202,6 +2209,18 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     .iter()
                     .any(|entry| entry.serves(path, stream_id))
             {
+                release(&mut self.send_endpoints, path);
+                self.count_path_failure();
+                continue;
+            }
+            // On the interface of a path that is held already, as when the
+            // endpoint is shared and its address has moved since: one
+            // physical path would count twice.
+            let paths: Vec<EndpointId> = std::iter::once(endpoint)
+                .chain(held_so_far.iter().copied())
+                .chain([path])
+                .collect();
+            if !self.endpoints.keep_apart(&paths) {
                 release(&mut self.send_endpoints, path);
                 self.count_path_failure();
                 continue;
@@ -2244,6 +2263,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 continue;
             }
             *slot = Some(path);
+            held_so_far.push(path);
             if let Some(at) = path_slot {
                 control_group::hold_slot(&mut self.control_group_uses, &mut control_held, at);
             }

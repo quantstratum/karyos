@@ -343,6 +343,18 @@ fn set_multicast_tx(fd: &OwnedFd, ipv4: bool, ttl: u8, loopback: bool) -> Result
     }
 }
 
+/// The refusal of a sender to groups on `local`: no interface has the address, or
+/// the scope ID names one that has not.
+fn nowhere(local: SocketAddr) -> OpenError {
+    OpenError::InvalidConfig {
+        field: "group_tx.interface",
+        value: match local {
+            SocketAddr::V4(_) => 0,
+            SocketAddr::V6(local) => u64::from(local.scope_id()),
+        },
+    }
+}
+
 /// Prepares `fd`, bound to `local`, for sends to groups that it does not join
 /// (ADR-0150), and returns the interface chosen, that of `local`. `None` for the
 /// unspecified address without a scope ID, where the kernel chooses.
@@ -355,14 +367,7 @@ fn group_tx(
     local: SocketAddr,
     group_tx: GroupTx,
 ) -> Result<Option<MulticastIf>, OpenError> {
-    // No interface has the address, or the scope ID names one that has not.
-    let nowhere = OpenError::InvalidConfig {
-        field: "group_tx.interface",
-        value: match local {
-            SocketAddr::V4(_) => 0,
-            SocketAddr::V6(local) => u64::from(local.scope_id()),
-        },
-    };
+    let nowhere = nowhere(local);
     let interface = match local {
         SocketAddr::V4(local) if local.ip().is_unspecified() => None,
         SocketAddr::V4(local) => Some(MulticastIf {
@@ -520,7 +525,15 @@ fn configure(
         retry_intr(|| sockopt::set_socket_reuseport(&fd, true))
             .map_err(os("setsockopt SO_REUSEPORT"))?;
     }
-    retry_intr(|| rustix::net::bind(&fd, &config.local)).map_err(os("bind"))?;
+    retry_intr(|| rustix::net::bind(&fd, &config.local)).map_err(|error| {
+        // Most hosts refuse the address here, before the search for its interface.
+        let named = config.group_tx.is_some() && !config.local.ip().is_unspecified();
+        if named && error == OsErrno::ADDRNOTAVAIL {
+            nowhere(config.local)
+        } else {
+            os("bind")(error)
+        }
+    })?;
     let dont_fragment = dont_fragment(&fd, ipv4);
     let send_buffer = buffer(&fd, config.send_buffer, Direction::Send)?;
     let recv_buffer = buffer(&fd, config.recv_buffer, Direction::Recv)?;
@@ -537,11 +550,9 @@ fn configure(
     let local = rustix::net::getsockname(&fd)
         .and_then(SocketAddr::try_from)
         .map_err(os("getsockname"))?;
-    // Reported only when the configuration names an index.
-    let interface = match config.multicast.map(|multicast| multicast.interface) {
-        Some(InterfaceSel::Index(index)) if index != 0 => Some(index),
-        _ => None,
-    };
+    // Only what was set for groups: a unicast endpoint does not look it up, and
+    // index 0 leaves the choice to the kernel.
+    let interface = multicast_if.map(|on| on.index).filter(|index| *index != 0);
     let probes = SocketProbes {
         local,
         interface,

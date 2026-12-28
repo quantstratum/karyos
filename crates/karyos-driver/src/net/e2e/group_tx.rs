@@ -263,6 +263,15 @@ fn privileged_a_group_is_sent_by_the_owner_of_the_address() {
         port,
         &[seen(0, "10.83.0.1", 1), seen(1, "10.83.0.2", 1)],
     );
+    // So they can be the paths of one channel.
+    let port = free_port();
+    assert_sent(
+        &[format!(
+            "karyos:udp?group=239.255.82.2:{port}|paths=10.83.0.1;10.83.0.2"
+        )],
+        port,
+        &[seen(0, "10.83.0.1", 1), seen(1, "10.83.0.2", 1)],
+    );
     for (link, address) in LINKS.iter().zip(["10.83.0.1", "10.83.0.2"]) {
         ip(&format!("addr del {address}/24 dev {link}"));
     }
@@ -585,4 +594,110 @@ fn privileged_without_loopback_a_nak_is_not_seen_on_the_host() {
         });
         assert_eq!(found, BTreeSet::from([seen(1, "10.82.0.1", 1)]), "it left");
     }
+}
+
+/// Adds `address` to `g0`, whose own is another one, or takes it away.
+fn on_g0(what: &str, address: &str) {
+    ip(&format!("addr {what} {address}/32 dev g0"));
+}
+
+const PATHS: &str = "paths=10.81.0.1;10.82.0.1";
+
+/// Both interfaces have the address of the second path, and the sockets take the one
+/// of the first path for it: one physical path would count twice. The channel is
+/// refused, for a publication and for a subscription, also where the routes name
+/// two interfaces. So is one whose second path would share an endpoint that was
+/// opened there and stays when the address has gone.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_paths_on_one_interface_are_refused() {
+    require_net();
+    let group = "karyos:udp?group=239.255.82.5";
+    let port = free_port();
+    let channel = udp(&format!("{group}:{port}|{PATHS}"));
+    let mut a = driver(ThreadingMode::Shared);
+    on_g0("add", "10.82.0.1");
+    let refused = |added: Option<DriverError>, a: &EmbeddedDriver, count: u64| {
+        assert_eq!(added, Some(DriverError::UnsupportedChannel), "{count}");
+        assert_eq!(a.network_path_counters(), (count, 0));
+    };
+    let added = a.add_network_publication(aggregate(10, 3, 1), &channel);
+    refused(added.err(), &a, 1);
+    let added = a.add_network_subscription(10, &channel);
+    refused(added.err(), &a, 2);
+
+    let one = udp(&format!("{group}:{port}|interface=10.82.0.1"));
+    let single = a
+        .add_network_publication(aggregate(11, 3, 1), &one)
+        .unwrap();
+    on_g0("del", "10.82.0.1");
+    let added = a.add_network_publication(aggregate(10, 3, 1), &channel);
+    refused(added.err(), &a, 3);
+    a.remove_aggregate(&single).unwrap();
+    pump(&mut [&mut a], |drivers| {
+        drivers[0].net.as_ref().unwrap().send_endpoints() == 0
+    });
+    let _ = a
+        .add_network_publication(aggregate(10, 3, 1), &channel)
+        .unwrap();
+    let _ = a.add_network_subscription(10, &channel).unwrap();
+    assert_eq!(a.network_path_counters(), (3, 0));
+}
+
+/// A reset that finds the address of one path on the interface of the other one is
+/// refused by name: that path is lost, and the publication goes on over the other,
+/// whose own reset still works.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_a_reset_does_not_bring_two_paths_together() {
+    require_net();
+    let port = free_port();
+    let channel = udp(&format!("karyos:udp?group=239.255.82.6:{port}|{PATHS}"));
+    let wire = Wire::open();
+    let mut a = driver(ThreadingMode::Shared);
+    let publication = a
+        .add_network_publication(aggregate(10, 3, 1), &channel)
+        .unwrap();
+    let mut sent = BTreeSet::new();
+    let both = BTreeSet::from([seen(0, "10.81.0.1", 1), seen(1, "10.82.0.1", 1)]);
+    pump(&mut [&mut a], |_| {
+        wire.read(port, &mut sent);
+        sent == both
+    });
+    let net = a.net.as_ref().unwrap();
+    let paths = net.publication_paths(publication.registration());
+    let reset = |a: &mut EmbeddedDriver, path| {
+        let (endpoints, links) = a.net.as_mut().unwrap().endpoints_mut();
+        endpoints.reset(links, path).unwrap();
+    };
+    on_g0("add", "10.82.0.1");
+    reset(&mut a, paths[0]);
+    pump(&mut [&mut a], |drivers| {
+        drivers[0].net.as_ref().unwrap().reopened() == 1
+    });
+    reset(&mut a, paths[1]);
+    pump(&mut [&mut a], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints_failed() == 1
+    });
+    on_g0("del", "10.82.0.1");
+    let mut why = Vec::new();
+    let _ = a.error_log().scan(&mut 0, |record| {
+        why.push(record.message.to_string());
+    });
+    assert!(
+        why.iter().any(|why| why.contains("which another path has")),
+        "{why:?}"
+    );
+    assert_eq!(
+        a.network_publication_state(&publication),
+        Some(crate::net::NetworkPublicationState::Active)
+    );
+    // What was sent before the reset is read, then only the first path is left.
+    wire.read(port, &mut BTreeSet::new());
+    let (mut after, began) = (BTreeSet::new(), Instant::now());
+    pump(&mut [&mut a], |_| {
+        wire.read(port, &mut after);
+        began.elapsed() >= SETTLE && !after.is_empty()
+    });
+    assert_eq!(after, BTreeSet::from([seen(0, "10.81.0.1", 1)]));
 }

@@ -2920,7 +2920,7 @@ fn paths_resolving_to_one_interface_are_refused() {
     assert_eq!(
         paths_on_distinct_interfaces_with(
             &channel(vec![any, Interface::Address(LOOPBACK)]),
-            |_, _| None
+            |_, _| None::<u32>
         ),
         Err(crate::error::DriverError::UnsupportedChannel)
     );

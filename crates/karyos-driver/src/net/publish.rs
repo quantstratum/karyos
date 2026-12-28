@@ -1432,6 +1432,16 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 }
             }
         }
+        // Checked again on what was opened: an address can have moved since the
+        // admission, and a shared endpoint is where it was opened.
+        let paths: Vec<EndpointId> = held.iter().map(|(endpoint, _)| *endpoint).collect();
+        if !net.keep_paths_apart(&paths) {
+            for endpoint in paths {
+                net.release_send_endpoint(endpoint);
+            }
+            net.count_paths_refused();
+            return Err(DriverError::UnsupportedChannel);
+        }
         let &(endpoint, _) = held.first().ok_or(DriverError::InvalidConfig)?;
         // The family of every destination: the shared endpoint's own. An
         // endpoint of unknown address is not taken for IPv4: its

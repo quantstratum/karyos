@@ -1047,6 +1047,7 @@ fn group_tx_sets_the_interface_the_ttl_and_the_loopback() {
         let mut socket = LinuxSocket::new();
         let probes = socket.open(&asked).unwrap();
         assert_eq!(probes.multicast, None, "it joins nothing");
+        assert_eq!(probes.interface, Some(lo));
         let fd = socket.fd.as_ref().unwrap();
         assert_eq!(sockopt::ip_multicast_ttl(fd), Ok(u32::from(ttl)));
         assert_eq!(sockopt::ip_multicast_loop(fd), Ok(loopback));
@@ -1093,7 +1094,7 @@ fn group_tx_leaves_the_interface_of_an_unspecified_address_to_the_kernel() {
     let mut asked = config(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
     asked.group_tx = Some(GroupTx::new());
     let mut socket = LinuxSocket::new();
-    socket.open(&asked).unwrap();
+    assert_eq!(socket.open(&asked).unwrap().interface, None);
     assert_eq!(socket.multicast_if, None);
 
     asked.local = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
@@ -1137,6 +1138,56 @@ fn group_tx_refuses_an_ipv4_address_that_is_only_routed_here() {
     asked.multicast = Some(MulticastConfig::new(group, InterfaceSel::Address(address)));
     let _ = socket.open(&asked).unwrap();
     assert_eq!(socket.multicast_if, Some(MulticastIf { index: 0, address }));
+}
+
+/// An address that no interface has and no local route covers (RFC 5737, RFC 3849):
+/// the bind refuses it before the interface is looked for, and a sender to groups
+/// gets the same refusal by name, at the open and at a reopen. Another endpoint
+/// gets the error of the bind, and so does a sender whose port is taken.
+#[test]
+fn group_tx_names_an_address_that_cannot_be_bound() {
+    use crate::backend::{InstanceId, TxReport};
+    use crate::sockets::endpoint::SocketsEndpoint;
+
+    let refused = Err(OpenError::InvalidConfig {
+        field: "group_tx.interface",
+        value: 0,
+    });
+    let mut sender = config(ipv4_any_port());
+    sender.group_tx = Some(GroupTx::new());
+    for address in [
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x99)),
+    ] {
+        let mut asked = config(SocketAddr::new(address, 0));
+        match LinuxSocket::new().open(&asked).map(|_| ()) {
+            Err(OpenError::Os {
+                operation: "bind",
+                errno,
+            }) if errno == OsErrno::ADDRNOTAVAIL.raw_os_error() => {}
+            other => {
+                skip(&format!("{address} is not refused by the bind: {other:?}"));
+                continue;
+            }
+        }
+        asked.group_tx = Some(GroupTx::new());
+        assert_eq!(LinuxSocket::new().open(&asked).map(|_| ()), refused);
+
+        let mut endpoint =
+            SocketsEndpoint::open(&sender, InstanceId::FIRST, LinuxSocket::new()).unwrap();
+        while endpoint.reset(&mut TxReport::new()).more {}
+        assert_eq!(endpoint.reopen(&asked).map(|_| ()), refused);
+    }
+
+    let taken = std::net::UdpSocket::bind(ipv4_any_port()).unwrap();
+    sender.local = taken.local_addr().unwrap();
+    assert_eq!(
+        LinuxSocket::new().open(&sender).map(|_| ()),
+        Err(OpenError::Os {
+            operation: "bind",
+            errno: OsErrno::ADDRINUSE.raw_os_error(),
+        })
+    );
 }
 
 /// A scope ID that names an interface without the address, or none at all, is

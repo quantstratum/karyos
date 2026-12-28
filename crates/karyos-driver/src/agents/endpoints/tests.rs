@@ -530,6 +530,73 @@ fn a_reset_at_another_address_fails() {
     assert!(endpoints.is_empty());
 }
 
+/// Paths of one channel are on interfaces of their own when they are opened, and a
+/// reset takes one to a new interface, but not to that of another path. Endpoints
+/// of other channels, and one that does not say its interface, are not compared.
+#[test]
+fn a_reset_keeps_paths_on_interfaces_of_their_own() {
+    use karyos_io::sockets::scripted::default_probes;
+
+    let agent_config = AgentConfig::default();
+    let (mut agents, links, mut endpoints) = table(&agent_config);
+    let mut halves = NetworkHalves::for_agents(&agents);
+    let on = |interface| {
+        let mut probes = default_probes(&config());
+        probes.interface = interface;
+        Ok(probes)
+    };
+    let mut open = |interface| {
+        let socket = ScriptedSocket::new();
+        let observer = socket.observer();
+        observer.push_open(on(interface));
+        let id = endpoints.open_over(&links, request(), socket).unwrap();
+        assert_eq!(
+            settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
+            [EndpointEvent::Opened(id)]
+        );
+        (id, observer)
+    };
+    let (first, _) = open(Some(3));
+    let (second, observer) = open(Some(4));
+    let (beside_first, beside) = open(Some(3));
+    let (silent, _) = open(None);
+    assert!(!endpoints.keep_apart(&[first, beside_first]));
+    assert!(!endpoints.keep_apart(&[silent, second, first, beside_first]));
+    assert!(endpoints.keep_apart(&[first, first]));
+    assert!(endpoints.keep_apart(&[first, silent, second]));
+
+    // A refused set leaves no trace: this one may join `first` on 3 again, and it
+    // may go where `second` is.
+    for interface in [3, 4] {
+        beside.push_open(on(Some(interface)));
+        endpoints.reset(&links, beside_first).unwrap();
+        assert!(matches!(
+            settle(&mut agents, &mut halves, &links, &mut endpoints, 1).as_slice(),
+            [EndpointEvent::Reopened { .. }]
+        ));
+    }
+    observer.push_open(on(Some(5)));
+    endpoints.reset(&links, second).unwrap();
+    assert!(matches!(
+        settle(&mut agents, &mut halves, &links, &mut endpoints, 1).as_slice(),
+        [EndpointEvent::Reopened { .. }]
+    ));
+    observer.push_open(on(Some(3)));
+    endpoints.reset(&links, second).unwrap();
+    assert_eq!(
+        settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
+        [EndpointEvent::Failed {
+            endpoint: second,
+            error: EndpointError::PathsShareInterface {
+                interface: 3,
+                other: first,
+            },
+        }]
+    );
+    assert_eq!(endpoints.len(), 3);
+    assert_eq!(observer.live_descriptors(), 0);
+}
+
 /// The bind error of an address in use.
 const IN_USE: OpenError = OpenError::Os {
     operation: "bind",

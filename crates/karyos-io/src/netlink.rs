@@ -17,7 +17,7 @@
 #![forbid(unsafe_code)]
 
 use std::net::Ipv4Addr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bytes of `struct nlmsghdr`.
 pub const NLMSG_HDR: usize = 16;
@@ -44,7 +44,7 @@ pub(crate) const AF_INET: u8 = 2;
 const RECV_BUFFER: usize = 16384;
 const MAX_RECVS: u32 = 64;
 const MAX_MESSAGES: u32 = 4096;
-const RECV_TIMEOUT: Duration = Duration::from_millis(500);
+const DUMP_TIMEOUT: Duration = Duration::from_millis(500);
 /// How often an incomplete dump of the addresses is asked for: the kernel
 /// interrupts one when an address changes meanwhile.
 const DUMPS: u32 = 3;
@@ -246,7 +246,8 @@ pub(crate) fn absorb(
                     .payload
                     .get(..4)
                     .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
-                    .map_or(0, i32::from_ne_bytes);
+                    .map(i32::from_ne_bytes)
+                    .ok_or(NetlinkError::Malformed)?;
                 if status != 0 {
                     return Err(NetlinkError::Kernel {
                         errno: status.checked_neg().unwrap_or(i32::MAX),
@@ -301,12 +302,6 @@ pub(crate) fn dump(
     )
     .map_err(os("netlink_socket"))?;
     rustix::net::bind(&socket, &SocketAddrNetlink::new(0, 0)).map_err(os("netlink_bind"))?;
-    rustix::net::sockopt::set_socket_timeout(
-        &socket,
-        rustix::net::sockopt::Timeout::Recv,
-        Some(RECV_TIMEOUT),
-    )
-    .map_err(os("netlink_timeout"))?;
     rustix::net::sendto(
         &socket,
         request,
@@ -316,7 +311,19 @@ pub(crate) fn dump(
     .map_err(os("netlink_send"))?;
     let mut buffer = vec![0_u8; RECV_BUFFER];
     let mut messages_seen = 0;
+    let began = Instant::now();
     for _ in 0..MAX_RECVS {
+        // One bound for the whole dump: each receive gets what is left of it.
+        let left = DUMP_TIMEOUT.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            return Err(NetlinkError::Incomplete);
+        }
+        rustix::net::sockopt::set_socket_timeout(
+            &socket,
+            rustix::net::sockopt::Timeout::Recv,
+            Some(left),
+        )
+        .map_err(os("netlink_timeout"))?;
         // MSG_TRUNC makes the kernel report the datagram's real length, so
         // a reply larger than the buffer is caught, never read short.
         let (len, total, from) = match rustix::net::recvfrom(&socket, &mut buffer, RecvFlags::TRUNC)
@@ -501,6 +508,10 @@ pub(crate) mod tests {
         assert_eq!(absorb(&failed), Err(NetlinkError::Kernel { errno: 16 }));
         let done = message(NLMSG_DONE, 2, 7, &[0; 4]);
         assert_eq!(absorb(&done), Ok(true));
+        for short in [&[][..], &[0; 3]] {
+            let short = message(NLMSG_DONE, 2, 7, short);
+            assert_eq!(absorb(&short), Err(NetlinkError::Malformed));
+        }
         let of_another = message(NLMSG_DONE, 2, 6, &[0; 4]);
         assert_eq!(absorb(&of_another), Ok(false));
     }

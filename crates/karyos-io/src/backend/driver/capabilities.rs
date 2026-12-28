@@ -235,7 +235,10 @@ pub struct CapabilitySnapshot {
     pub copy_mode: CopyMode,
     /// The bound local address.
     pub local: SocketAddr,
-    /// Index of the interface owning `local`; `None` for a wildcard.
+    /// Index of the interface that carries the endpoint's groups, joined or
+    /// only sent to, or that has `local`. `None` where the backend does not
+    /// know it or leaves the choice to the system. The driver refuses two
+    /// paths of one channel whose endpoints name the same one.
     pub interface: Option<u32>,
     /// Sockets do not choose NIC queues: `KernelSelected`. A backend with
     /// queues of its own: `BackendAssigned`.

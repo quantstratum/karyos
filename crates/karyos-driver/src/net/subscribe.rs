@@ -66,17 +66,20 @@ use karyos_sys::log_buffer::Role;
 /// routes through, would hold two memberships on that interface, so each
 /// socket receives every datagram even with `IP_MULTICAST_ALL` off and one
 /// physical path looks like two. Such a channel is refused, as is one whose
-/// path cannot be resolved where the isolation is real (Linux). The same
-/// address given twice shares one endpoint and is skipped as before.
+/// path cannot be resolved where the isolation is real (Linux). The interface
+/// is that of the sockets, which have the same lookup: if several have the
+/// address, the one that they take now. What they took is compared once they are
+/// open ([`crate::agents::endpoints::Endpoints::keep_apart`]). The same address
+/// given twice shares one endpoint and is skipped as before.
 /// Runs on the control path, so it may allocate.
 pub(super) fn paths_on_distinct_interfaces(channel: &UdpConfig) -> Result<(), DriverError> {
-    paths_on_distinct_interfaces_with(channel, karyos_io::sockets::path_interface::path_interface)
+    paths_on_distinct_interfaces_with(channel, karyos_io::sockets::path_interface::group_interface)
 }
 
 /// [`paths_on_distinct_interfaces`] with the resolver given (tests).
-pub(super) fn paths_on_distinct_interfaces_with(
+pub(super) fn paths_on_distinct_interfaces_with<I: PartialEq>(
     channel: &UdpConfig,
-    resolve: impl Fn(Ipv4Addr, Ipv4Addr) -> Option<String>,
+    resolve: impl Fn(Ipv4Addr, Ipv4Addr) -> Option<I>,
 ) -> Result<(), DriverError> {
     if channel.paths.len() < 2 || !cfg!(target_os = "linux") {
         return Ok(());
@@ -88,7 +91,7 @@ pub(super) fn paths_on_distinct_interfaces_with(
     let IpAddr::V4(group) = group.ip() else {
         return Ok(());
     };
-    let mut seen: Vec<(Ipv4Addr, String)> = Vec::with_capacity(channel.paths.len());
+    let mut seen: Vec<(Ipv4Addr, I)> = Vec::with_capacity(channel.paths.len());
     for path in &channel.paths {
         let Interface::Address(IpAddr::V4(address)) = path else {
             return Ok(());
@@ -96,11 +99,11 @@ pub(super) fn paths_on_distinct_interfaces_with(
         if seen.iter().any(|(held, _)| held == address) {
             continue;
         }
-        let name = resolve(*address, group).ok_or(DriverError::UnsupportedChannel)?;
-        if seen.iter().any(|(_, held)| *held == name) {
+        let interface = resolve(*address, group).ok_or(DriverError::UnsupportedChannel)?;
+        if seen.iter().any(|(_, held)| *held == interface) {
             return Err(DriverError::UnsupportedChannel);
         }
-        seen.push((*address, name));
+        seen.push((*address, interface));
     }
     Ok(())
 }

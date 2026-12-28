@@ -421,7 +421,8 @@ pub trait SocketOps: Sized {
 pub struct SocketProbes {
     /// The bound local address, with the port the kernel chose for port 0.
     pub local: SocketAddr,
-    /// Index of the interface owning `local`; `None` for a wildcard.
+    /// Index of the interface set for groups, joined or only sent to. `None`
+    /// for a unicast endpoint, and where the kernel chooses.
     pub interface: Option<u32>,
     /// `IP_MTU_DISCOVER` set to `Do` and read back.
     pub dont_fragment: CapabilityState,

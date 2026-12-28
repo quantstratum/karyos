@@ -1333,6 +1333,21 @@ fn each_ttl_has_a_send_endpoint_of_its_own() {
     assert!(hold(fixed, Some(1)).is_ok());
 }
 
+/// A publication to a group over an address that no interface has (RFC 5737) is
+/// refused by the name of the field, also where the bind refuses it first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_group_over_an_address_of_no_interface_is_refused_by_name() {
+    let channel = udp("karyos:udp?group=239.255.82.9:4000|interface=192.0.2.99");
+    let refused = driver().add_network_publication(aggregate(10, 1), &channel);
+    assert_eq!(
+        refused.err(),
+        Some(DriverError::GroupTxUnsupported {
+            field: "group_tx.interface"
+        })
+    );
+}
+
 /// Only the error for an address that no interface has says so: a process out
 /// of descriptors is not told that its interface is unknown.
 #[test]
