@@ -139,7 +139,7 @@ pub(crate) struct ClientSlot<T: StreamTerms> {
     /// `None` once the client is retired; the slot itself stays until the
     /// client's producer is known to be detached (its close flag).
     consumer: Option<RingConsumer>,
-    link: Arc<ClientLink<T>>,
+    pub(crate) link: Arc<ClientLink<T>>,
     /// The client heartbeat last seen and the driver time it was first
     /// seen at; `None` until the first sample.
     seen: Option<(u64, u64)>,
@@ -3110,21 +3110,32 @@ fn issue_refusal(error: &karyos_sys::error::SysError) -> ErrorCode {
     }
 }
 
+/// What a driver leaves behind once its network is closed. It is a guard, so that a
+/// client which lives on learns of the end when the backend panics in that close.
+struct Leaving<'a, T: StreamTerms, B: Backend>(&'a mut EmbeddedDriver<T, B>);
+
+impl<T: StreamTerms, B: Backend> Drop for Leaving<'_, T, B> {
+    fn drop(&mut self) {
+        let driver = &mut *self.0;
+        // Position cells are released in a final pass, not left to their
+        // owners' drops outside any pass.
+        driver.positions.close(&mut driver.counters);
+        driver.broadcast.close();
+        for slot in &driver.clients {
+            slot.link.drop_all(true);
+        }
+    }
+}
+
 impl<T: StreamTerms, B: Backend> Drop for EmbeddedDriver<T, B> {
     fn drop(&mut self) {
+        let leaving = Leaving(self);
         // The agents stop first: nothing may still send from the logs. A
         // late thread is joined, never detached (wiring note W-g).
-        if let Some(shutdown) = self.close_network() {
+        if let Some(shutdown) = leaving.0.close_network() {
             for late in shutdown.late {
                 let _ = late.join();
             }
-        }
-        // Position cells are released in a final pass, not left to their
-        // owners' drops outside any pass.
-        self.positions.close(&mut self.counters);
-        self.broadcast.close();
-        for slot in &self.clients {
-            slot.link.drop_all(true);
         }
     }
 }

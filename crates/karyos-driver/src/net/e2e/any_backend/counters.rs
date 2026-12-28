@@ -9,9 +9,12 @@ use std::time::Instant;
 
 use karyos_io::backend::driver::{BackendCounter, BackendCountersError};
 use karyos_sys::alloc_count::count_allocations;
-use karyos_sys::counters::{CellRead, CounterKeys, TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE};
+use karyos_sys::counters::{
+    CellRead, CounterKeys, CountersReader, TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE,
+};
 
 use super::*;
+use crate::agents::LATE_JOINED;
 
 /// A total and a gauge.
 fn two() -> Vec<BackendCounter> {
@@ -288,6 +291,12 @@ fn a_close_with_a_late_agent_reads_once_more() {
     assert_eq!(own(&driver), []);
 }
 
+/// The text of the panic with which `run` ends.
+fn panic_of(run: impl FnOnce()) -> String {
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    (*unwound.unwrap_err().downcast::<&str>().unwrap()).to_owned()
+}
+
 /// The backend panics in the last read, while an agent is late: the panic goes on,
 /// and only after the agent was joined and every cell freed.
 #[test]
@@ -297,44 +306,83 @@ fn a_panic_in_the_last_read_detaches_no_late_agent() {
         let reads = Device::reads(&device);
         device.lock().unwrap().read_panics = true;
         let region = driver.counters();
-        let gate = Arc::clone(&release.0);
-        let released = std::thread::spawn({
+        let cells: Vec<usize> = (0..region.capacity())
+            .filter(|index| match region.read(*index) {
+                CellRead::Allocated { metadata, .. } => {
+                    [TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE].contains(&metadata.type_id)
+                }
+                _ => false,
+            })
+            .collect();
+        assert_eq!(cells.len(), 2);
+        // The agent can go on once the stop has found it late, which is before the
+        // read. The close waits for it from then on.
+        let releaser = std::thread::spawn({
             let device = Arc::clone(&device);
             move || {
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while Device::reads(&device) == reads && Instant::now() < deadline {
                     std::thread::yield_now();
                 }
-                // Long after a driver that waits for nobody has returned.
-                std::thread::sleep(Duration::from_millis(200));
-                let now = Instant::now();
                 drop(release);
-                now
             }
         });
-        let close = std::panic::AssertUnwindSafe(|| {
-            if by_drop {
-                drop(driver);
-                None
-            } else {
+        let joined = LATE_JOINED.get();
+        let (text, survivor) = if by_drop {
+            (panic_of(|| drop(driver)), None)
+        } else {
+            let text = panic_of(|| {
                 let _ = driver.close_network();
-                Some(driver)
-            }
-        });
-        let panic = std::panic::catch_unwind(close).err();
-        let returned = Instant::now();
-        let released = released.join().unwrap();
-        assert!(returned >= released, "a late agent was detached: {by_drop}");
-        let text = *panic.unwrap().downcast::<&str>().unwrap();
+            });
+            (text, Some(driver))
+        };
+        // Joined by this thread, before the panic left the close.
+        assert_eq!(LATE_JOINED.get(), joined + 1, "{by_drop}");
         assert!(text.contains("the read"), "{text}");
+        for index in cells {
+            let cell = region.read(index);
+            assert!(matches!(cell, CellRead::Free), "{by_drop}: {cell:?}");
+        }
+        if let Some(mut driver) = survivor {
+            assert!(driver.net.is_none());
+            assert!(driver.close_network().is_none());
+            let _ = driver.do_work().unwrap();
+        }
         assert_eq!(Device::reads(&device), reads + 1, "{by_drop}");
-        // The agent is gone, with the command that held the gate.
-        assert_eq!(Arc::strong_count(&gate), 1, "{by_drop}");
-        let own = (0..region.capacity()).any(|index| {
-            matches!(region.read(index), CellRead::Allocated { metadata, release_pending: false, .. }
-                if [TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE].contains(&metadata.type_id))
-        });
-        assert!(!own, "{by_drop}");
+        releaser.join().unwrap();
+    }
+}
+
+/// The backend panics in the last read of a driver that is dropped: a client that
+/// lives on learns of the end all the same, and the positions get their last pass.
+#[test]
+fn a_panic_in_the_last_read_leaves_no_client_open() {
+    for mode in MODES {
+        let (mut driver, device) = naming(two(), eager(mode));
+        let client = driver.connect().unwrap();
+        let link = Arc::clone(&driver.clients[0].link);
+        let broadcast = driver.broadcast.receiver();
+        let _ = driver.add_stream(aggregate(10, 1, 1).stream).unwrap();
+        let _ = driver.do_work().unwrap();
+        let epoch = |cells: &CountersReader| {
+            (0..cells.capacity()).find_map(|index| match cells.read(index) {
+                CellRead::Allocated {
+                    metadata, value, ..
+                } if metadata.label() == b"positions epoch" => Some(value),
+                _ => None,
+            })
+        };
+        let region = driver.counters();
+        let before = epoch(&region).unwrap();
+        assert!(!link.driver_gone() && !broadcast.is_closed(), "{mode:?}");
+        device.lock().unwrap().read_panics = true;
+
+        let text = panic_of(|| drop(driver));
+        assert!(text.contains("the read"), "{text}");
+        assert!(link.driver_gone(), "{mode:?}");
+        assert!(broadcast.is_closed(), "{mode:?}");
+        assert_eq!(epoch(&region), Some(before + 2), "{mode:?}");
+        drop(client);
     }
 }
 
