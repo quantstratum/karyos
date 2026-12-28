@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use frozen_backend::port::{Network, Port};
 use karyos_client::OfferOutcome;
 use karyos_driver::embedded::StreamTerms;
-use karyos_driver::net::NetworkConfig;
+use karyos_driver::net::{NetworkConfig, NetworkGuard};
 use karyos_driver::{
-    AggregateConfig, DriverConfig, EmbeddedDriver, LossPolicy, StreamConfig, SystemClock,
+    AggregateConfig, DriverConfig, DriverError, EmbeddedDriver, LossPolicy, StreamConfig,
+    SystemClock,
 };
 use karyos_protocol::channel::{Destination, Interface, Security, UdpConfig};
 use karyos_protocol::lanes::drr::Budget;
@@ -108,6 +109,23 @@ fn exchange<T: StreamTerms>(from: &mut EmbeddedDriver<T, Port>, to: &mut Embedde
         let _ = (from.do_work().unwrap(), to.do_work().unwrap());
         let _ = reader.poll(|_, _, _| seen += 1, budget);
     }
+}
+
+/// The device does not bound its handoffs, so a managed guard is no use over it.
+#[test]
+fn a_driver_refuses_a_publication_with_a_managed_guard() {
+    let clock = Box::new(SystemClock::new());
+    let network = Network::default();
+    let mut driver = EmbeddedDriver::with_backend(config(), clock, network.port(BOUND)).unwrap();
+    let guard = driver.add_managed_guard("managed").unwrap();
+    let guarded = NetworkGuard {
+        guard,
+        messages: 2,
+        rate: None,
+    };
+    let to = channel(SocketAddr::new(HERE, 40_000));
+    let added = driver.add_guarded_network_publication(publication(), &to, guarded);
+    assert_eq!(added.unwrap_err(), DriverError::ManagedRouteUnsupported);
 }
 
 #[test]

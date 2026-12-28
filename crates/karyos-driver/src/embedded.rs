@@ -329,9 +329,11 @@ pub struct DriverConfig {
     /// it is still pending, never closed (guards-and-abort.md). Nonzero.
     pub guard_ack_timeout: u64,
     /// The declared bound `σ` on a managed guard's handoff to the kernel,
-    /// host nanoseconds (karyos#683; replicated-guards-delivery.md §4): a
-    /// handoff that takes longer, or returns at or past its batch's
-    /// cutoff, is a late exposure, and the driver latches. Nonzero.
+    /// host nanoseconds (karyos#683; replicated-guards-delivery.md §4), from
+    /// the clock reading of the guard's last check to the return of the send:
+    /// a handoff that takes longer, or returns at or past its batch's
+    /// cutoff, is a late exposure, and the driver latches. The time for which
+    /// the host stops the sender in between counts. Nonzero.
     pub managed_handoff_bound: u64,
     /// Late exposures within [`DriverConfig::managed_breach_window`] at
     /// which a managed guard is disabled: its reopens are refused until the
@@ -2764,7 +2766,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`EmbeddedDriver::managed_guard`]) and the driver's own latch. It
     /// starts closed and latched, with no cutoff; a local `close_guard`,
     /// `reopen_guard`, `GuardClose`, `GuardCloseAt` or `GuardReopen` on
-    /// it is refused [`DriverError::ManagedGuard`].
+    /// it is refused [`DriverError::ManagedGuard`]. It is added over every
+    /// backend; a network publication that names it needs one that bounds its
+    /// handoffs ([`Backend::supports_managed_guards`]).
     ///
     /// # Errors
     ///
@@ -3188,7 +3192,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         }
     }
 
-    /// Guards a stream with `guard` on the control path, before any
+    /// Guards a local stream with `guard` on the control path, before any
     /// publication handle is issued (`quantstratum-docs:
     /// karyos/design/guards-and-abort.md`, Admission, Local streams and
     /// Rate limits). Each handle issued later is bound to the guard's open
@@ -3201,8 +3205,19 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// slot count: its guarded handles share one outcome ring, each with
     /// its own quota of `messages` (ADR-0092).
     ///
+    /// It takes the lanes of [`EmbeddedDriver::add_stream`] and
+    /// [`EmbeddedDriver::add_aggregate`], and none of a network publication:
+    /// one takes its guard only at creation, when its sender gate is
+    /// configured, with
+    /// [`EmbeddedDriver::add_guarded_network_publication`] or
+    /// [`EmbeddedDriver::add_timed_network_publication`] (karyos#1701). One
+    /// with roles, a manual destination list or an allowlist cannot be added
+    /// with a guard.
+    ///
     /// # Errors
     ///
+    /// [`DriverError::GuardOnNetworkLane`] for a lane of a network
+    /// publication, guarded or not;
     /// [`DriverError::InvalidPublicationMode`] for an image;
     /// [`DriverError::InvalidConfig`] for a stream already guarded,
     /// one with an issued handle, a concurrent stream of more than 64
@@ -3235,6 +3250,12 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let registration = self.stream_ref(stream)?.aggregate.registration;
         let held = self.rate_policies.get(&registration).copied();
         let found = self.active_stream(stream)?;
+        // A network publication takes its guard only at creation, when its
+        // sender gate is configured. A lane that an add guards is not marked
+        // yet.
+        if found.network != NetworkLane::Local {
+            return Err(DriverError::GuardOnNetworkLane { stream: found.id });
+        }
         // A concurrent stream's handles share one ring of `H` slots, its
         // publisher slot count (ADR-0092 decision 3).
         let handles = match found.config.publication {

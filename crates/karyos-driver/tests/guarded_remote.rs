@@ -44,9 +44,13 @@ fn dir(name: &str) -> PathBuf {
 }
 
 fn driver(dir: &Path) -> IpcDriver {
+    driver_with(dir, DriverConfig::default())
+}
+
+fn driver_with(dir: &Path, config: DriverConfig) -> IpcDriver {
     let timeout = 5_000_000_000;
     EmbeddedDriver::with_ipc(
-        DriverConfig::default(),
+        config,
         IpcConfig {
             dir: dir.to_path_buf(),
             max_pending_hellos: 2,
@@ -989,6 +993,82 @@ fn a_remote_concurrent_publisher_keeps_each_refusal_typed_and_uses_lane_zero_alo
         assert_eq!(client.publication_releases_failed(), 0);
         client
     });
+    drop(client);
+    serve_until(&mut driver, |driver| driver.clients() == 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1701: a lane of a network publication takes no guard after its add, so a
+/// remote client that publishes on it gets no guard either. Before, the client
+/// read `Submitted` for messages that left after the close.
+#[test]
+fn a_remote_client_of_a_network_lane_gets_no_guard_that_its_sender_lacks() {
+    use karyos_protocol::channel::{Destination, Interface, Security, UdpConfig};
+
+    let dir = dir("lane");
+    let network = karyos_driver::net::NetworkConfig {
+        threading: karyos_driver::agents::ThreadingMode::Shared,
+        ..Default::default()
+    };
+    let mut driver = driver_with(
+        &dir,
+        DriverConfig {
+            network: Some(network),
+            ..DriverConfig::default()
+        },
+    );
+    let nobody = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let there = nobody.local_addr().unwrap();
+    let channel = UdpConfig {
+        retransmit_window: None,
+        nak_control: Vec::new(),
+        linger: None,
+        path_skew: None,
+        destination: Destination::Unicast(there),
+        interface: Some(Interface::Address(there.ip())),
+        paths: Vec::new(),
+        reliable: true,
+        flow_control: None,
+        security: Security::Trusted,
+        etf: None,
+    };
+    let guard = driver.add_guard("orders").unwrap();
+    assert_eq!(driver.reopen_guard(guard, 1, 1), Ok(2));
+    let mut stream = stream_config();
+    stream.buffer.spare_slots = 4;
+    let config = karyos_driver::AggregateConfig {
+        stream,
+        quanta: vec![u64::from(DEFAULT_MTU) * 4],
+    };
+    let publication = driver.add_network_publication(config, &channel).unwrap();
+    let lane = publication.lane(Lane::ZERO).unwrap();
+    assert!(matches!(
+        driver.guard_stream(lane, guard, 4, None),
+        Err(karyos_driver::DriverError::GuardOnNetworkLane { .. })
+    ));
+
+    let mut client = attach_serving(&mut driver, &dir).unwrap();
+    let (client, mut publication) = serve_while(&mut driver, move || {
+        let _ = client.add_publication(KEY, true).unwrap();
+        let mut fetchable = None;
+        let start = Instant::now();
+        while fetchable.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5), "no completion");
+            let _ = client.poll(usize::MAX, |completion| match completion.outcome {
+                Outcome::Fetchable(grant) => fetchable = Some(grant),
+                other => panic!("expected a fetchable grant, got {other:?}"),
+            });
+        }
+        let publication = client.take_publication(&fetchable.unwrap()).unwrap();
+        (client, publication)
+    });
+    assert!(publication.guard().is_none());
+    let _ = driver.close_guard(guard, 2).unwrap();
+    assert!(matches!(
+        publication.offer(b"unguarded").unwrap(),
+        OfferOutcome::Accepted { .. }
+    ));
+    drop(publication);
     drop(client);
     serve_until(&mut driver, |driver| driver.clients() == 0);
     let _ = std::fs::remove_dir_all(&dir);

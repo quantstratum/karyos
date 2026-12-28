@@ -15,10 +15,10 @@ use karyos_io::backend::driver::{
 };
 use karyos_io::backend::{
     BackendEpoch, Budget, CancelOutcome, ClaimError, CompletionHandler, CompletionOutcome,
-    FlushOutcome, FlushRequest, FlushStop, InstanceId, OpenError, QueueError, ReturnReason,
-    RouteError, RouteId, RxBackend, RxHandler, RxOutcome, SenderGate, SenderToken, Spent,
-    SubmissionId, TxBackend, TxEntry, TxEvent, TxItemOutcome, TxQueueConfig, TxQueueId, TxReport,
-    TxTicket,
+    Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, Handoff, InstanceId, OpenError,
+    QueueError, ReturnReason, RouteError, RouteId, RxBackend, RxHandler, RxOutcome, SenderGate,
+    SenderToken, Spent, SubmissionId, TxBackend, TxEntry, TxEvent, TxItemOutcome, TxQueueConfig,
+    TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::backend::{Sockets, SocketsHeld};
@@ -173,6 +173,26 @@ pub(crate) struct Device {
     pub(crate) read_after_retire: bool,
     /// The next read panics.
     pub(crate) read_panics: bool,
+    /// The TX halves do not tell the gate of a handoff
+    /// ([`SenderGate::handed_over`]) and keep it here.
+    pub(crate) silent: bool,
+    pub(crate) withheld: Vec<Handoff>,
+}
+
+/// A gate that is told of no handoff.
+struct Silent<'a, G> {
+    gate: &'a mut G,
+    withheld: Vec<Handoff>,
+}
+
+impl<G: SenderGate> SenderGate for Silent<'_, G> {
+    fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
+        self.gate.check(candidate)
+    }
+
+    fn handed_over(&mut self, handoff: Handoff) {
+        self.withheld.push(handoff);
+    }
 }
 
 impl Device {
@@ -509,6 +529,11 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         self.detach_bound
     }
 
+    /// Not when the halves keep their handoffs to themselves.
+    fn supports_managed_guards(&self) -> bool {
+        self.sockets.supports_managed_guards() && !self.device.lock().unwrap().silent
+    }
+
     fn isolates_paths(&self) -> bool {
         self.isolates
     }
@@ -679,8 +704,19 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
                 FlushStop::Faulted(karyos_io::backend::SendError::Unreachable { errno: 101 });
             return outcome;
         }
-        let flushed = self.used().flush(request, gate, report);
+        let silent = self.device.lock().unwrap().silent;
+        let (flushed, withheld) = if silent {
+            let mut gate = Silent {
+                gate,
+                withheld: Vec::new(),
+            };
+            let flushed = self.used().flush(request, &mut gate, report);
+            (flushed, gate.withheld)
+        } else {
+            (self.used().flush(request, gate, report), Vec::new())
+        };
         let mut device = self.device.lock().unwrap();
+        device.withheld.extend(withheld);
         device.submitted(queue, usize::from(flushed.submitted));
         flushed
     }

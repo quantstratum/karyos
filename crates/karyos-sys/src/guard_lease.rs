@@ -61,12 +61,12 @@ pub struct LeaseState {
     pub generation: u64,
 }
 
-/// A late exposure a sender reported (design §4): the handoff began at
-/// `t0` and returned at `t1`, under `cutoff`; a reading that could not be
+/// A late exposure a sender reported (design §4): checked at `t0` under
+/// `cutoff`, and the send returned at `t1`; a reading that could not be
 /// taken is `u64::MAX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Breach {
-    /// Host time before the send.
+    /// Host time of the check that permitted the batch.
     pub t0: u64,
     /// Host time after it returned.
     pub t1: u64,

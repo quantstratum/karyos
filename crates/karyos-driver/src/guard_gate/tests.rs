@@ -1613,7 +1613,9 @@ fn a_managed_gate_stops_at_the_cutoff_and_aborts_on_the_latch() {
     f.stage(0);
     f.accept(1);
     LEASE_CLOCK.store(50, Ordering::Relaxed);
+    f.socket.push_monotonic_ns(&[50, 51]);
     assert_eq!(served(&f.serve(0), 0), 64, "before the cutoff");
+    assert!(!f.gate.breached());
     f.stage(0);
     // The cycle's timestamp is early; the check's own reading is not.
     LEASE_CLOCK.store(100, Ordering::Relaxed);
@@ -1638,17 +1640,23 @@ fn a_managed_gate_stops_at_the_cutoff_and_aborts_on_the_latch() {
 
 /// karyos#683 (design §4, late submission): the backend reports each
 /// handoff's times. One that returns at or past the batch's cutoff, or
-/// takes longer than `σ`, is a late exposure: the gate exposes nothing
-/// more and reports it in the lease cell, with its times and cutoff.
+/// longer than `σ` after its check, is a late exposure: the gate exposes
+/// nothing more and reports it in the lease cell, with its times and cutoff.
 #[test]
 fn a_late_handoff_stops_the_gate_and_is_reported() {
     for (readings, bound, late) in [
         // Within σ and before the cutoff.
         ([10, 20], 50, false),
-        // Returned at the cutoff.
-        ([90, 100], 50, true),
+        // Returned at the cutoff, within σ.
+        ([90, 100], 100, true),
         // Took longer than σ.
         ([10, 70], 50, true),
+        // Exactly σ after the check at 5, and one more.
+        ([10, 55], 50, false),
+        ([10, 56], 50, true),
+        // Inconsistent times: before the check, or out of order.
+        ([4, 20], 50, true),
+        ([30, 20], 50, true),
     ] {
         let mut f = Fixture::new(1, None);
         let lease = live_lease(&f, 100);
@@ -1666,7 +1674,7 @@ fn a_late_handoff_stops_the_gate_and_is_reported() {
             assert_eq!(
                 breach,
                 karyos_sys::guard_lease::Breach {
-                    t0: readings[0],
+                    t0: 5,
                     t1: readings[1],
                     cutoff: 100,
                 }
@@ -1681,6 +1689,56 @@ fn a_late_handoff_stops_the_gate_and_is_reported() {
             assert_eq!(count, 0);
         }
     }
+}
+
+/// ADR-0128 (design §4, how the handoff is measured): the bound runs from the
+/// clock reading that the cutoff was compared with. A sender held between that
+/// comparison and the send is a late exposure, also when the send itself is
+/// short and returns before the cutoff.
+#[test]
+fn a_sender_held_after_its_check_is_a_late_exposure() {
+    // Checked at 5 under a cutoff of 1000, with a bound of 50.
+    let judged = |readings: [u64; 2]| {
+        let mut f = Fixture::new(1, None);
+        let lease = live_lease(&f, 1_000);
+        f.gate.set_lease(Some(Arc::clone(&lease)), 50);
+        f.gate.set_lease_clock(|| 5);
+        f.socket.push_monotonic_ns(&readings);
+        f.stage(0);
+        f.accept(1);
+        assert_eq!(served(&f.serve(0), 0), 64, "{readings:?}");
+        (f.gate.breached(), lease.breaches().0)
+    };
+    let short = judged([10, 20]);
+    let held = judged([200, 210]);
+
+    // The same, and the driver latches meanwhile, closing the word.
+    let mut f = Fixture::new(1, None);
+    let lease = live_lease(&f, 1_000);
+    f.gate.set_lease(Some(Arc::clone(&lease)), 50);
+    f.gate.set_lease_clock(|| 5);
+    let (token, _, _) = f.stage(0);
+    assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
+    lease.write(f.word.cell(), |word, state| {
+        let _ = guard::close(word).unwrap();
+        let latched = karyos_sys::guard_lease::LeaseState {
+            cutoff: None,
+            latched: true,
+            generation: state.generation + 1,
+        };
+        (latched, ())
+    });
+    f.gate.handed_over(karyos_io::backend::Handoff {
+        t0: Some(200),
+        t1: Some(210),
+        count: 1,
+    });
+    let latched = (f.gate.breached(), lease.breaches().0);
+    assert_eq!(
+        [short, held, latched],
+        [(false, 0), (true, 1), (true, 1)],
+        "[a short handoff, one held for 205, one held over a latch]"
+    );
 }
 
 /// A handoff whose times could not be read cannot be bounded: a late
