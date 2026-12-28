@@ -90,6 +90,13 @@ pub trait XskOps {
     /// The Release store of the TX producer: the exposure point (7.3).
     fn publish_tx(&mut self);
 
+    /// Published TX descriptors that the kernel has not been seen to take.
+    /// In copy mode a kick that stops on its budget may leave the consumer
+    /// where it was, so the count can hold descriptors already sent; it is
+    /// never less than what waits, and zero once the kernel has reached the
+    /// end of the ring.
+    fn tx_waiting(&mut self) -> u32;
+
     /// Whether the TX ring asks for a kick (`XDP_RING_NEED_WAKEUP`), read
     /// after the producer store.
     fn tx_needs_wakeup(&mut self) -> bool;

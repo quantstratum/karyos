@@ -200,8 +200,15 @@ struct Job {
     key: JobKey,
     /// The first position not yet submitted.
     cursor: u64,
-    /// Its order of creation, for first-come service.
+    /// Its order of creation, for first-come service; a path that refuses it
+    /// puts it behind the others ([`Jobs::refused`]).
     order: u64,
+    /// It waits for the rate of its guard: passed over until the next call
+    /// of the scheduler.
+    waits: bool,
+    /// The rate could not pay for its next head when it was last asked for,
+    /// and nothing of the job left since.
+    unpaid: bool,
 }
 
 /// A linger entry: the key of a job done at `since`.
@@ -228,6 +235,7 @@ pub struct Jobs {
     config: JobsConfig,
     slots: Vec<Slot>,
     lingers: Vec<Option<Linger>>,
+    /// Above every order in use.
     next_order: u64,
     counts: JobsCounts,
     /// Per lane, the end of what catch-up jobs have submitted: the
@@ -401,13 +409,18 @@ impl Jobs {
             key,
             cursor: key.start,
             order,
+            waits: false,
+            unpaid: false,
         });
         let generation = slot.generation;
-        // At its end the order stays: later jobs tie, served by slot, and
-        // the sticky flag shows it.
-        match order.checked_add(1) {
-            Some(next) => self.next_order = next,
-            None => self.counts.overflowed = true,
+        // One that took the order of a later job leaves the next order as it
+        // is: that stays above every order in use. At its end it stays too:
+        // later jobs tie, served by slot, and the sticky flag shows it.
+        if first_order.is_none() {
+            match order.checked_add(1) {
+                Some(next) => self.next_order = next,
+                None => self.counts.overflowed = true,
+            }
         }
         self.counts.bump(|c| &mut c.created);
         match evicted {
@@ -464,6 +477,8 @@ impl Jobs {
             key,
             cursor: key.start,
             order,
+            waits: false,
+            unpaid: false,
         });
         let generation = slot.generation;
         match order.checked_add(1) {
@@ -481,21 +496,108 @@ impl Jobs {
     }
 
     /// The oldest pending job of `lane`, for the scheduler; on a tie, the
-    /// lowest start (karyos#650).
+    /// lowest start (karyos#650). One that waits for the rate goes before the
+    /// others (karyos#1635).
     #[must_use]
     pub fn next_for_lane(&self, lane: u8) -> Option<Pending> {
+        self.next_where(lane, |_| true)
+    }
+
+    /// [`Jobs::next_for_lane`] among the jobs that do not wait
+    /// ([`Jobs::wait`]).
+    pub(super) fn next_ready(&self, lane: u8) -> Option<Pending> {
+        self.next_where(lane, |job| !job.waits)
+    }
+
+    /// Passes over `job`, and every job of its lane whose cursor lies between
+    /// `start` and `end`, until [`Jobs::end_waits`]. Each keeps its cursor
+    /// and its order.
+    pub(super) fn wait(&mut self, job: JobRef, (start, end): (u64, u64)) {
+        let Some(lane) = self.job(job).map(|job| job.key.lane) else {
+            return;
+        };
+        for held in self.slots.iter_mut().filter_map(|slot| slot.job.as_mut()) {
+            if held.key.lane == lane && (start..end).contains(&held.cursor) {
+                held.waits = true;
+            }
+        }
+        if let Some(job) = self.job_mut(job) {
+            job.waits = true;
+        }
+    }
+
+    /// The rate could not pay for `job`'s next head.
+    pub(super) fn unpaid(&mut self, job: JobRef) {
+        if let Some(job) = self.job_mut(job) {
+            job.unpaid = true;
+        }
+    }
+
+    /// It is not the rate that `job`'s next head waits for.
+    pub(super) fn not_unpaid(&mut self, job: JobRef) {
+        if let Some(job) = self.job_mut(job) {
+            job.unpaid = false;
+        }
+    }
+
+    /// A path refused `job` as it is: it goes behind every other job there
+    /// is now, so it does not keep those of its lane from being asked.
+    pub(super) fn refused(&mut self, job: JobRef) {
+        let order = self.next_order;
+        let Some(job) = self.job_mut(job) else {
+            return;
+        };
+        job.order = order;
+        match order.checked_add(1) {
+            Some(next) => self.next_order = next,
+            None => self.counts.overflowed = true,
+        }
+    }
+
+    /// No job counts as waiting for the rate until it is asked for again.
+    /// `None`: the repair queue is broken, so none can leave. A `lane`: a
+    /// job of it was refused, and holds up those that this call did not come
+    /// to.
+    pub(super) fn forget_unpaid(&mut self, lane: Option<u8>) {
+        for job in self.slots.iter_mut().filter_map(|slot| slot.job.as_mut()) {
+            if lane.is_none_or(|lane| job.key.lane == lane && !job.waits) {
+                job.unpaid = false;
+            }
+        }
+    }
+
+    /// Whether a pending job waits for the rate, whether or not the last call
+    /// of the scheduler came to it. One that left, ended or was cancelled
+    /// does not.
+    pub(crate) fn any_unpaid(&self) -> bool {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.job.as_ref())
+            .any(|job| job.unpaid)
+    }
+
+    /// No job is passed over any more.
+    pub(super) fn end_waits(&mut self) {
+        for job in self.slots.iter_mut().filter_map(|slot| slot.job.as_mut()) {
+            job.waits = false;
+        }
+    }
+
+    fn next_where(&self, lane: u8, ready: impl Fn(&Job) -> bool) -> Option<Pending> {
         self.slots
             .iter()
             .enumerate()
             .filter_map(|(at, slot)| {
                 slot.job
                     .as_ref()
-                    .filter(|job| job.key.lane == lane)
+                    .filter(|job| job.key.lane == lane && ready(job))
                     .map(|job| (at, slot.generation, job))
             })
-            // A tie in order is an earliest hole served before its
-            // receiver's later ones: lower start first.
-            .min_by_key(|(_, _, job)| (job.order, job.key.start))
+            // One that waits for the rate goes first: it holds up the first
+            // sends, and a new job may take an order before it. A tie in
+            // order is an earliest hole served before its receiver's later
+            // ones: lower start first.
+            .min_by_key(|(_, _, job)| (!job.unpaid, job.order, job.key.start))
             .map(|(at, generation, job)| Pending {
                 job: job_ref(at, generation),
                 key: job.key,
@@ -535,6 +637,7 @@ impl Jobs {
             return;
         };
         job.cursor = job.cursor.max(through.min(end));
+        job.unpaid = false;
         if job.key.domain == Domain::CatchUp {
             let (lane, cursor) = (job.key.lane, job.cursor);
             self.note_catch_up(lane, cursor);

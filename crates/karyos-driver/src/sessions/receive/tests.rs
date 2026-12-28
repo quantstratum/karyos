@@ -99,6 +99,7 @@ fn accepted(outcome: AnswerOutcome) -> SlotRef {
     match outcome {
         AnswerOutcome::CreateImage { slot, .. } => slot,
         AnswerOutcome::PathBound { .. } => panic!("bound as a path"),
+        AnswerOutcome::PathRenewed { .. } => panic!("renewed a path"),
         AnswerOutcome::Dropped(reason) => panic!("dropped: {reason:?}"),
     }
 }
@@ -1775,4 +1776,380 @@ fn the_authenticated_ceilings_are_checked() {
         assert!(ReceiveSessions::new(above, BOOT).is_ok());
         assert!(!above.within_auth_ceilings(), "{above:?}");
     }
+}
+
+/// karyos#1610: when all `max_paths` places are occupied, a new address of
+/// the same image evicts the longest-silent place once it has been silent
+/// for `path_evict_silent` and reports it as lost; when all places are
+/// live, a new address is still refused with `Ignored::PathsFull`.
+#[test]
+fn a_silent_path_is_evicted_on_announce_and_answer_when_full() {
+    let mut sessions = table(SessionConfig {
+        max_paths: 4,
+        path_liveness_timeout: 10_000 * MS,
+        path_evict_silent: 1_000 * MS,
+        ..SessionConfig::default()
+    });
+    let mut nonces = Counter::default();
+    let image = install_on_key_one(&mut sessions, &mut nonces);
+    for (k, at) in [(2, 100 * MS), (3, 200 * MS), (4, 300 * MS)] {
+        let nonce = challenged(sessions.announce(key(k), &announce(1), at, &mut nonces))
+            .challenge
+            .nonce;
+        assert!(matches!(
+            sessions.answer(key(k), &answer(1, nonce), at + MS, || true),
+            AnswerOutcome::PathBound { image: got, .. } if got == image
+        ));
+    }
+    // Keep paths 1..=3 live within `path_evict_silent` while key(1) stays silent since 1 * MS.
+    for k in [2, 3, 4] {
+        assert!(sessions.paths_mut().path_hb(key(k), 900 * MS).is_some());
+    }
+    // Before 1 s has passed for key(1), a 5th address is refused with PathsFull.
+    assert_eq!(
+        sessions.announce(key(5), &announce(1), 950 * MS, &mut nonces),
+        AnnounceOutcome::Dropped(Ignored::PathsFull)
+    );
+    // Once key(1) has been silent for >= 1 s, key(5) is challenged and evicts key(1).
+    let nonce = challenged(sessions.announce(key(5), &announce(1), 1_050 * MS, &mut nonces))
+        .challenge
+        .nonce;
+    let mut lost = Vec::new();
+    let outcome = sessions.answer_with(
+        key(5),
+        &answer(1, nonce),
+        1_060 * MS,
+        || true,
+        |slot, path, k| lost.push((slot, path, k)),
+    );
+    assert_eq!(outcome, AnswerOutcome::PathBound { image, path: 0 });
+    assert_eq!(lost, vec![(image, 0, key(1))]);
+    assert_eq!(sessions.paths().lookup(key(1)), None);
+    assert_eq!(sessions.paths().lookup(key(5)), Some((image, 0)));
+
+    // With all 4 paths live again, a 6th address is refused with PathsFull and loses no path.
+    for k in [2, 3, 4, 5] {
+        assert!(sessions.paths_mut().path_hb(key(k), 1_200 * MS).is_some());
+    }
+    assert_eq!(
+        sessions.announce(key(6), &announce(1), 1_300 * MS, &mut nonces),
+        AnnounceOutcome::Dropped(Ignored::PathsFull)
+    );
+    assert_eq!(sessions.paths().live(image), 4);
+}
+
+/// karyos#1610: on 4 paths, moving 1 path or moving all 4 paths rebinds
+/// after `path_evict_silent` while keeping the same image.
+#[test]
+fn four_path_one_move_and_all_move_keep_same_image() {
+    let mut sessions = table(SessionConfig {
+        max_paths: 4,
+        path_liveness_timeout: 10_000 * MS,
+        path_evict_silent: 1_000 * MS,
+        ..SessionConfig::default()
+    });
+    let mut nonces = Counter::default();
+    let image = install_on_key_one(&mut sessions, &mut nonces);
+    for k in 2..=4 {
+        let nonce = challenged(sessions.announce(key(k), &announce(1), 10 * MS, &mut nonces))
+            .challenge
+            .nonce;
+        assert!(matches!(
+            sessions.answer(key(k), &answer(1, nonce), 11 * MS, || true),
+            AnswerOutcome::PathBound { .. }
+        ));
+    }
+    // 1 path moves: key(1) goes silent while 2, 3, 4 stay live; after 1 s, key(10) rebinds.
+    for k in 2..=4 {
+        assert!(sessions.paths_mut().path_hb(key(k), 900 * MS).is_some());
+    }
+    let nonce = challenged(sessions.announce(key(10), &announce(1), 1_050 * MS, &mut nonces))
+        .challenge
+        .nonce;
+    assert_eq!(
+        sessions.answer(key(10), &answer(1, nonce), 1_051 * MS, || true),
+        AnswerOutcome::PathBound { image, path: 0 }
+    );
+    // All 4 paths move together: after 1 s of silence, 4 new addresses replace them on the same image.
+    for (idx, k) in (11..=14).enumerate() {
+        let nonce = challenged(sessions.announce(key(k), &announce(1), 2_100 * MS, &mut nonces))
+            .challenge
+            .nonce;
+        let outcome = sessions.answer(key(k), &answer(1, nonce), 2_101 * MS, || true);
+        assert!(
+            matches!(
+                outcome,
+                AnswerOutcome::PathBound { image: got, path } if got == image && path < 4
+            ),
+            "move {idx}: {outcome:?}"
+        );
+        assert_eq!(sessions.paths().lookup(key(k)).map(|(i, _)| i), Some(image));
+    }
+    assert_eq!(sessions.counters().installed, 1);
+    assert_eq!(sessions.paths().live(image), 4);
+}
+
+/// An image on `key(1)` and `key(2)`, of which only the later one had a
+/// PATH_HB at `SECOND`: the first path is silent from then on.
+fn with_a_silent_path(config: SessionConfig) -> (ReceiveSessions, Counter, SlotRef) {
+    let mut sessions = table(config);
+    let mut nonces = Counter::default();
+    let image = install_on_key_one(&mut sessions, &mut nonces);
+    let nonce = challenged(sessions.announce(key(2), &announce(1), 2 * MS, &mut nonces))
+        .challenge
+        .nonce;
+    assert_eq!(
+        sessions.answer(key(2), &answer(1, nonce), 3 * MS, || true),
+        AnswerOutcome::PathBound { image, path: 1 }
+    );
+    assert!(sessions.paths_mut().path_hb(key(2), SECOND).is_some());
+    (sessions, nonces, image)
+}
+
+/// karyos#1639: a SETUP from a path that has been silent for
+/// `path_evict_silent` is challenged; the SETUP renews nothing, and the
+/// answer renews the path in its place. A path with evidence is not
+/// challenged, nor is one before its limit.
+#[test]
+fn only_the_answer_to_a_fresh_challenge_renews_a_silent_path() {
+    let (mut sessions, mut nonces, image) = with_a_silent_path(SessionConfig::default());
+    let bound = AnnounceOutcome::Dropped(Ignored::BoundSameIdentity);
+    // Its last evidence was at 1 ms.
+    let early = sessions.announce(key(1), &announce(1), SECOND, &mut nonces);
+    assert_eq!(early, bound, "not silent for long enough");
+    let at = SECOND + MS;
+    let healthy = sessions.announce(key(2), &announce(1), at, &mut nonces);
+    assert_eq!(healthy, bound, "a path with evidence");
+    let nonce = challenged(sessions.announce(key(1), &announce(1), at, &mut nonces))
+        .challenge
+        .nonce;
+    assert_eq!(sessions.paths().last_fresh(key(1)), Some(MS), "by a SETUP");
+    let mut reserved = false;
+    let answered = sessions.answer(key(1), &answer(1, nonce), at + MS, || {
+        reserved = true;
+        true
+    });
+    assert_eq!(answered, AnswerOutcome::PathRenewed { image, path: 0 });
+    assert!(!reserved, "a path reserves no chain");
+    assert_eq!(sessions.paths().last_fresh(key(1)), Some(at + MS));
+    assert_eq!(sessions.paths().live(image), 2);
+    let counters = sessions.paths().counters();
+    assert_eq!((counters.bound, counters.renewed), (2, 1));
+    assert_eq!(counters.lost, 0);
+    // The nonce is spent, and the path is not silent any more.
+    let again = sessions.answer(key(1), &answer(1, nonce), at + 2 * MS, || true);
+    assert_eq!(again, AnswerOutcome::Dropped(Ignored::NoChallenge));
+    let healthy = sessions.announce(key(1), &announce(1), at + 2 * MS, &mut nonces);
+    assert_eq!(healthy, bound);
+}
+
+/// karyos#1639: PATH_HBs alone keep an idle path from being challenged, for
+/// much longer than `path_evict_silent` and with one of them lost at times.
+#[test]
+fn an_idle_path_with_path_heartbeats_is_not_challenged() {
+    let mut sessions = table(SessionConfig::default());
+    let mut nonces = Counter::default();
+    let image = install_on_key_one(&mut sessions, &mut nonces);
+    for tick in 1..=50 {
+        let at = tick * 100 * MS;
+        // Asked just before the evidence, when the path has been quiet longest.
+        assert_eq!(
+            sessions.announce(key(1), &announce(1), at, &mut nonces),
+            AnnounceOutcome::Dropped(Ignored::BoundSameIdentity),
+            "tick {tick}"
+        );
+        if tick % 7 != 0 {
+            assert_eq!(sessions.paths_mut().path_hb(key(1), at), Some((image, 0)));
+        }
+    }
+    assert_eq!(sessions.counters().challenges, 1, "the first one only");
+}
+
+/// karyos#1639: SETUPs without a right answer keep no silent path alive: it
+/// ends at `path_liveness_timeout` as before. Another identity, other term
+/// parameters or lanes get no challenge at all.
+#[test]
+fn a_silent_path_ends_without_a_right_answer() {
+    let (mut sessions, mut nonces, image) = with_a_silent_path(SessionConfig::default());
+    let at = SECOND + MS;
+    let mut lanes = announce(1);
+    lanes.lane_count += 1;
+    let mut geometry = announce(1);
+    geometry.term.term_length *= 2;
+    // The publisher's driver after a restart: only its driver id differs.
+    let mut restarted = announce(1);
+    restarted.identity.driver_id[1] ^= 1;
+    for (other, reason) in [
+        (restarted, Ignored::BoundOtherIdentity),
+        (announce(2), Ignored::BoundOtherIdentity),
+        (lanes, Ignored::BoundSameIdentity),
+        (geometry, Ignored::BoundSameIdentity),
+    ] {
+        let outcome = sessions.announce(key(1), &other, at, &mut nonces);
+        assert_eq!(outcome, AnnounceOutcome::Dropped(reason));
+    }
+    let nonce = challenged(sessions.announce(key(1), &announce(1), at, &mut nonces))
+        .challenge
+        .nonce;
+    let mut boot = answer(1, nonce);
+    boot.challenge.receiver_boot_id[0] ^= 1;
+    for wrong in [answer(1, [nonce[0] ^ 1, nonce[1]]), answer(2, nonce), boot] {
+        let outcome = sessions.answer(key(1), &wrong, at + MS, || true);
+        assert_eq!(outcome, AnswerOutcome::Dropped(Ignored::Mismatch));
+    }
+    let late = sessions.answer(key(1), &answer(1, nonce), at + SECOND, || true);
+    assert_eq!(late, AnswerOutcome::Dropped(Ignored::Expired));
+    assert_eq!(sessions.paths().last_fresh(key(1)), Some(MS));
+    // A SETUP every 100 ms up to the end.
+    for tick in 21..100 {
+        let _ = sessions.announce(key(1), &announce(1), tick * 100 * MS, &mut nonces);
+    }
+    assert!(sessions.paths_mut().path_hb(key(2), 9 * SECOND).is_some());
+    let _ = sessions.timers(10 * SECOND + MS);
+    assert_eq!(sessions.paths().lookup(key(1)), None);
+    assert_eq!(sessions.paths().live(image), 1);
+    assert_eq!(sessions.paths().counters().renewed, 0);
+}
+
+/// karyos#1639: a path that ended while its challenge was out is bound by the
+/// answer as any new one, not renewed.
+#[test]
+fn a_path_that_ended_before_its_answer_is_bound_as_a_new_one() {
+    let (mut sessions, mut nonces, image) = with_a_silent_path(SessionConfig::default());
+    let at = 10 * SECOND;
+    let nonce = challenged(sessions.announce(key(1), &announce(1), at, &mut nonces))
+        .challenge
+        .nonce;
+    assert!(sessions.paths_mut().path_hb(key(2), at).is_some());
+    let _ = sessions.timers(at + MS);
+    assert_eq!(sessions.paths().lookup(key(1)), None);
+    assert_eq!(
+        sessions.answer(key(1), &answer(1, nonce), at + 2 * MS, || true),
+        AnswerOutcome::PathBound { image, path: 0 }
+    );
+    let counters = sessions.paths().counters();
+    assert_eq!((counters.bound, counters.renewed), (3, 0));
+}
+
+/// karyos#1639: a renewed path has the joins of its new answer, and the other
+/// path keeps its own.
+#[test]
+fn a_renewed_path_records_its_new_joins() {
+    let (mut sessions, mut nonces, image) = with_a_silent_path(SessionConfig::default());
+    let at = SECOND + MS;
+    let nonce = challenged(sessions.announce(key(1), &announce(1), at, &mut nonces))
+        .challenge
+        .nonce;
+    let joins = Lanes::new(&[4096, 8192]).unwrap();
+    let renewing = SetupAnswer {
+        joins,
+        ..answer(1, nonce)
+    };
+    assert_eq!(
+        sessions.answer(key(1), &renewing, at + MS, || true),
+        AnswerOutcome::PathRenewed { image, path: 0 }
+    );
+    assert_eq!(sessions.paths().joins(image, 0), Some(joins));
+    assert_eq!(sessions.paths().joins(image, 1), Lanes::new(&[0, 0]).ok());
+}
+
+/// karyos#1639: once the image has retired, the answer to the challenge of
+/// its silent path binds nothing: the old identity is in its quarantine.
+#[test]
+fn a_silent_paths_answer_after_its_image_retired_is_refused() {
+    let (mut sessions, mut nonces, image) = with_a_silent_path(SessionConfig::default());
+    let at = 3 * SECOND;
+    let nonce = challenged(sessions.announce(key(1), &announce(1), at, &mut nonces))
+        .challenge
+        .nonce;
+    assert!(sessions.retire(image, at + MS));
+    assert_eq!(
+        sessions.answer(key(1), &answer(1, nonce), at + 2 * MS, || true),
+        AnswerOutcome::Dropped(Ignored::Quarantined)
+    );
+    assert_eq!(sessions.paths().lookup(key(1)), None);
+    assert_eq!(sessions.paths().counters().renewed, 0);
+}
+
+/// karyos#1639: a renewed path needs no free place and takes nobody else's.
+#[test]
+fn a_silent_path_is_renewed_when_the_paths_are_full() {
+    let (mut sessions, mut nonces, image) = with_a_silent_path(SessionConfig {
+        max_paths: 2,
+        ..SessionConfig::default()
+    });
+    let at = 3 * SECOND;
+    let nonce = challenged(sessions.announce(key(1), &announce(1), at, &mut nonces))
+        .challenge
+        .nonce;
+    let mut lost = 0;
+    let outcome = sessions.answer_with(
+        key(1),
+        &answer(1, nonce),
+        at + MS,
+        || true,
+        |_, _, _| lost += 1,
+    );
+    assert_eq!(outcome, AnswerOutcome::PathRenewed { image, path: 0 });
+    assert_eq!(lost, 0);
+    // The other one, silent too, still has its place.
+    assert_eq!(sessions.paths().lookup(key(2)), Some((image, 1)));
+}
+
+/// karyos#1639: one challenge at a time for an identity, for a silent path
+/// too; and an encrypted image's SETUP asks for none.
+#[test]
+fn a_silent_path_keeps_the_other_refusals() {
+    let (mut sessions, mut nonces, _) = with_a_silent_path(SessionConfig::default());
+    let at = 2 * SECOND;
+    let encrypted = sessions.announce_with(key(1), &announce(1), at, &mut nonces, false);
+    assert_eq!(
+        encrypted,
+        AnnounceOutcome::Dropped(Ignored::BoundSameIdentity)
+    );
+    let _ = challenged(sessions.announce(key(3), &announce(1), at, &mut nonces));
+    let second = sessions.announce(key(1), &announce(1), at, &mut nonces);
+    assert_eq!(second, AnnounceOutcome::Dropped(Ignored::DuplicateIdentity));
+    // Until that one expires.
+    let _ = sessions.timers(at + SECOND);
+    let _ = challenged(sessions.announce(key(1), &announce(1), at + SECOND, &mut nonces));
+}
+
+/// karyos#1639: two publications of one source address have a path each. The
+/// evidence of one keeps the other's from nothing, and so does its renewal.
+#[test]
+fn the_silence_of_a_path_is_its_own_publications() {
+    let mut sessions = table(SessionConfig::default());
+    let mut nonces = Counter::default();
+    let _ = install_on_key_one(&mut sessions, &mut nonces);
+    let second = BindingKey {
+        alias: other_key().alias,
+        ..key(1)
+    };
+    let setup = SetupAnnounce {
+        alias: second.alias,
+        ..announce(2)
+    };
+    let nonce = challenged(sessions.announce(second, &setup, 0, &mut nonces))
+        .challenge
+        .nonce;
+    let reply = SetupAnswer {
+        alias: second.alias,
+        ..answer(2, nonce)
+    };
+    let pending = accepted(sessions.answer(second, &reply, MS, || true));
+    let _ = sessions.image_ready(pending, MS);
+    let at = 2 * SECOND;
+    assert!(sessions.paths_mut().path_hb(second, at).is_some());
+    let healthy = sessions.announce(second, &setup, at, &mut nonces);
+    assert_eq!(
+        healthy,
+        AnnounceOutcome::Dropped(Ignored::BoundSameIdentity)
+    );
+    let nonce = challenged(sessions.announce(key(1), &announce(1), at, &mut nonces))
+        .challenge
+        .nonce;
+    let _ = sessions.answer(key(1), &answer(1, nonce), at + MS, || true);
+    assert_eq!(sessions.paths().last_fresh(key(1)), Some(at + MS));
+    assert_eq!(sessions.paths().last_fresh(second), Some(at));
 }

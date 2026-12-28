@@ -21,26 +21,27 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use karyos_io::backend::driver::{
-    Backend, BufferSize, CapabilitySnapshot, ClockInfo, CopyMode, EndpointRequest,
-    ObservationPoints, Platform, Progress, QueueAssignment, RxBack, RxHalf, Seat, Seats, TxBack,
-    TxHalf,
+    Backend, CapabilitySet, CapabilitySnapshot, ClockInfo, ContractVersion, EndpointRequest,
+    Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
-    Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
-    ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler,
-    CompletionOutcome, EtfQueue, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision,
-    InstanceId, OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason,
-    RouteError, RouteId, RxBackend, RxDatagram, RxDrop, RxHandler, RxOutcome, RxStop, SenderGate,
-    SenderToken, Spent, SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxFrame,
-    TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    Authority, BackendEpoch, BackendFailure, BorrowRejected, Budget, CancelOutcome, Capability,
+    CapabilityState, ClaimError, ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected,
+    CompletionHandler, CompletionOutcome, EtfQueue, Exposure, FlushOutcome, FlushRequest,
+    FlushStop, GateDecision, InstanceId, OpenError, PathId, PendingCause, QueueError, Reason,
+    Release, ReturnReason, RouteError, RouteId, RxBackend, RxDatagram, RxDrop, RxHandler,
+    RxOutcome, RxStop, SenderGate, SenderToken, Spent, SubmissionId, TX_REPORT_CAPACITY, TxBackend,
+    TxEntry, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::lanes::routes::{RoutedLaneSender, RoutedStaged, Routes};
 use karyos_io::lanes::{LaneGate, LaneSender, Left, SenderReport, Staged};
 use karyos_io::sockets::SocketsBackend;
 use karyos_io::sockets::backend::Sockets;
 use karyos_io::sockets::endpoint::{EtfDrainError, SocketsConfig};
-use karyos_io::sockets::ops::Errno;
+use karyos_io::sockets::errqueue::ErrEntry;
+use karyos_io::sockets::ops::{Errno, RecvResult, SharedRecv};
 use karyos_protocol::lanes::drr;
+use karyos_sys::log_buffer::ReadLease;
 
 const MAX_DATAGRAM: u16 = 256;
 const LOCAL: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 4001);
@@ -90,38 +91,14 @@ struct Frame<'a> {
 }
 
 fn halves() -> (Tx, Rx) {
-    let snapshot = CapabilitySnapshot {
-        instance: InstanceId::FIRST,
-        epoch: BackendEpoch::FIRST,
-        platform: Platform::current(),
-        copy_mode: CopyMode::Staged,
-        local: LOCAL,
-        interface: None,
-        queue_assignment: QueueAssignment::KernelSelected,
-        max_datagram: MAX_DATAGRAM,
-        observation_points: ObservationPoints {
-            send_return: false,
-            recv_return: false,
-        },
-        clock: ClockInfo {
-            domain: ClockDomain::HostMonotonic,
-            epoch: ClockEpoch::new(1),
-            granularity_ns: 1,
-        },
-        dont_fragment: CapabilityState::Active,
-        tx_batch: CapabilityState::NotRequested,
-        rx_batch: CapabilityState::NotRequested,
-        gso: CapabilityState::NotRequested,
-        gro: CapabilityState::NotRequested,
-        kernel_stamps: CapabilityState::NotRequested,
-        hardware_stamps: CapabilityState::NotRequested,
-        busy_poll: CapabilityState::NotRequested,
-        user_observations: CapabilityState::NotRequested,
-        send_buffer: BufferSize::NOT_REQUESTED,
-        recv_buffer: BufferSize::NOT_REQUESTED,
-        multicast: None,
-        enobufs_reported: false,
-    };
+    let mut snapshot = CapabilitySnapshot::new(
+        InstanceId::FIRST,
+        BackendEpoch::FIRST,
+        LOCAL,
+        MAX_DATAGRAM,
+        ClockInfo::new(ClockDomain::HostMonotonic, ClockEpoch::new(1), 1),
+    );
+    snapshot.dont_fragment = CapabilityState::Active;
     let wire = Wire::default();
     let tx = Tx {
         snapshot,
@@ -496,12 +473,11 @@ impl RxHandler for Seen {
 /// Opens a route and a queue as an agent does, through the trait only.
 fn open_queue(tx: &mut impl TxHalf, destination: SocketAddr) -> TxQueueId {
     let route = tx.add_route(destination).unwrap();
-    tx.open_queue(TxQueueConfig {
-        authority: Authority::FIRST,
+    tx.open_queue(TxQueueConfig::new(
+        Authority::FIRST,
         route,
-        max_pending: NonZeroU16::new(100).unwrap(),
-        etf: None,
-    })
+        NonZeroU16::new(100).unwrap(),
+    ))
     .unwrap()
 }
 
@@ -670,18 +646,11 @@ fn the_defaults_refuse_the_timed_route_and_the_receive_shards() {
     assert_eq!(TxHalf::capabilities(&tx), RxHalf::capabilities(&rx));
     assert_eq!(rx.max_datagram(), MAX_DATAGRAM);
 
-    let etf = EtfQueue {
-        interface: 1,
-        priority: 1,
-        delta_ns: 1,
-    };
+    let etf = EtfQueue::new(1, 1, 1);
     let route = tx.route.unwrap();
-    let timed = tx.open_queue(TxQueueConfig {
-        authority: Authority::FIRST,
-        route,
-        max_pending: NonZeroU16::MIN,
-        etf: Some(etf),
-    });
+    let mut timed = TxQueueConfig::new(Authority::FIRST, route, NonZeroU16::MIN);
+    timed.etf = Some(etf);
+    let timed = tx.open_queue(timed);
     assert!(matches!(timed, Err(QueueError::EtfUnavailable { .. })));
 }
 
@@ -768,6 +737,8 @@ impl Seat for RxSeat {
 }
 
 impl Backend for Port {
+    const CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+
     type Endpoint = Option<Unsent>;
     type TxSeat = TxSeat;
     type RxSeat = RxSeat;
@@ -1006,7 +977,7 @@ fn a_wait_for_the_link_asks_for_no_reset_and_sending_goes_on_after_it() {
         assert_eq!(tx.claim_tx(queue, 5).err(), Some(ClaimError::NotActive));
     }
     assert_eq!(gate.asked, 0, "nothing is exposed");
-    let returned = lost.map(|staged| (staged.ticket, Left::Returned));
+    let returned = lost.map(|staged| (staged.ticket, Left::Dropped));
     assert_eq!(gate.left, returned);
     assert_eq!(lanes.pending(0), Some(0));
 
@@ -1033,7 +1004,7 @@ fn a_route_that_waits_for_its_link_asks_for_no_reset_and_goes_on_after_it() {
     let report = lanes.serve(&mut OneRoute(&mut tx), &mut gate, SERVE);
     assert_eq!(served(report), 0);
     assert_eq!(lanes.needs_control(0, 0), Some(false));
-    assert_eq!(gate.left, [(lost.ticket, Left::Returned)]);
+    assert_eq!(gate.left, [(lost.ticket, Left::Dropped)]);
 
     tx.link_down = false;
     let staged = stage(&mut tx, queue, 2);
@@ -1089,4 +1060,182 @@ fn during_a_wait_for_the_link_every_other_call_goes_on() {
     assert_eq!(flush(&mut tx, queue, 1, &mut report), FlushStop::Exposed);
     assert_eq!(poll(&mut rx, &mut seen).delivered, 1);
     assert_eq!(TxHalf::capabilities(&tx).epoch, epoch);
+}
+
+/// A half around another one that writes every method of its traits, those with a
+/// default too: each type in a signature has a public name.
+struct Through<H>(H);
+
+impl<H: TxHalf> TxBackend for Through<H> {
+    type Frame<'a>
+        = H::Frame<'a>
+    where
+        Self: 'a;
+
+    fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<H::Frame<'_>, ClaimError> {
+        self.0.claim_tx(queue, len)
+    }
+
+    fn flush<G: SenderGate>(
+        &mut self,
+        request: FlushRequest,
+        gate: &mut G,
+        report: &mut TxReport,
+    ) -> FlushOutcome {
+        self.0.flush(request, gate, report)
+    }
+
+    fn poll_completions<C: CompletionHandler>(
+        &mut self,
+        budget: Budget,
+        handler: &mut C,
+    ) -> CompletionOutcome {
+        self.0.poll_completions(budget, handler)
+    }
+
+    fn cancel_pending(
+        &mut self,
+        queue: TxQueueId,
+        report: &mut TxReport,
+    ) -> Result<CancelOutcome, QueueError> {
+        self.0.cancel_pending(queue, report)
+    }
+
+    fn submit_borrowed(
+        &mut self,
+        queue: TxQueueId,
+        lease: ReadLease,
+        token: SenderToken,
+        options: TxOptions,
+    ) -> Result<TxTicket, BorrowRejected> {
+        self.0.submit_borrowed(queue, lease, token, options)
+    }
+}
+
+impl<H: TxHalf> TxHalf for Through<H> {
+    fn capabilities(&self) -> &CapabilitySnapshot {
+        self.0.capabilities()
+    }
+
+    fn failure(&self) -> Option<BackendFailure> {
+        self.0.failure()
+    }
+
+    fn add_route(&mut self, destination: SocketAddr) -> Result<RouteId, RouteError> {
+        self.0.add_route(destination)
+    }
+
+    fn remove_route(&mut self, route: RouteId) -> Result<(), RouteError> {
+        self.0.remove_route(route)
+    }
+
+    fn open_queue(&mut self, config: TxQueueConfig) -> Result<TxQueueId, QueueError> {
+        self.0.open_queue(config)
+    }
+
+    fn close_queue(
+        &mut self,
+        queue: TxQueueId,
+        report: &mut TxReport,
+    ) -> Result<CancelOutcome, QueueError> {
+        self.0.close_queue(queue, report)
+    }
+
+    fn retry_queue(&mut self, queue: TxQueueId) -> Result<(), QueueError> {
+        self.0.retry_queue(queue)
+    }
+
+    /// An answer of its own: a queue without a report.
+    fn drain_etf(
+        &mut self,
+        _queue: TxQueueId,
+        _out: &mut [ErrEntry],
+    ) -> Result<usize, EtfDrainError> {
+        Ok(0)
+    }
+
+    fn tai_now_ns(&mut self) -> Option<u64> {
+        Some(7)
+    }
+}
+
+impl<H: RxHalf> RxBackend for Through<H> {
+    fn poll_rx<R: RxHandler>(&mut self, budget: Budget, handler: &mut R) -> RxOutcome {
+        self.0.poll_rx(budget, handler)
+    }
+}
+
+impl<H: RxHalf> RxHalf for Through<H> {
+    fn capabilities(&self) -> &CapabilitySnapshot {
+        self.0.capabilities()
+    }
+
+    fn failure(&self) -> Option<BackendFailure> {
+        self.0.failure()
+    }
+
+    fn max_datagram(&self) -> u16 {
+        self.0.max_datagram()
+    }
+
+    fn share_recv(&self) -> Result<Box<dyn SharedRecv>, Errno> {
+        Ok(Box::new(Broken))
+    }
+
+    fn shared_recv_failed(&mut self, errno: Errno) {
+        self.0.shared_recv_failed(errno);
+    }
+}
+
+/// A receive handle whose every receive fails.
+struct Broken;
+
+impl SharedRecv for Broken {
+    fn recv_batch(
+        &mut self,
+        _slab: &mut [u8],
+        _stride: usize,
+        results: &mut [RecvResult],
+    ) -> usize {
+        let Some(first) = results.first_mut() else {
+            return 0;
+        };
+        *first = RecvResult::Error(Errno::NOSYS);
+        1
+    }
+}
+
+#[test]
+fn an_outside_half_can_write_every_method() {
+    let (tx, rx) = halves();
+    let (mut tx, rx) = (Through(tx), Through(rx));
+    let queue = open_queue(&mut tx, LOCAL);
+    let _ = send(&mut tx, queue, 1, b"through");
+    let mut report = TxReport::new();
+    assert_eq!(flush(&mut tx, queue, 1, &mut report), FlushStop::Exposed);
+    assert_eq!(tx.drain_etf(queue, &mut []), Ok(0));
+    assert_eq!(tx.tai_now_ns(), Some(7));
+    let mut results = [RecvResult::Error(Errno::ADDRINUSE)];
+    let received = rx
+        .share_recv()
+        .unwrap()
+        .recv_batch(&mut [], 1, &mut results);
+    assert_eq!((received, results[0]), (1, RecvResult::Error(Errno::NOSYS)));
+}
+
+/// A backend whose capability has no field in the snapshot reports it, and an
+/// endpoint can require it.
+#[test]
+fn an_outside_backend_reports_a_capability_without_a_field() {
+    let mut snapshot = halves().0.snapshot;
+    let require = CapabilitySet::EMPTY.with(Capability::XdpSocket);
+    assert_eq!(
+        snapshot.check_required(require),
+        Err(OpenError::RequiredCapability {
+            capability: Capability::XdpSocket,
+            state: CapabilityState::NotRequested,
+        })
+    );
+    snapshot.set_state(Capability::XdpSocket, CapabilityState::Active);
+    assert_eq!(snapshot.check_required(require), Ok(()));
 }

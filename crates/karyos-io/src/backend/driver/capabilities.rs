@@ -18,6 +18,7 @@ use crate::backend::{
 
 /// The interface of a multicast membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InterfaceSel {
     /// An IPv4 interface address.
     Address(Ipv4Addr),
@@ -30,42 +31,37 @@ pub enum InterfaceSel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct CapabilitySet(u16);
 
-/// Every capability, in declaration order; its position is its bit.
-const ALL_CAPABILITIES: [Capability; 14] = [
-    Capability::DontFragment,
-    Capability::TxBatch,
-    Capability::RxBatch,
-    Capability::Gso,
-    Capability::Gro,
-    Capability::KernelStamps,
-    Capability::HardwareStamps,
-    Capability::BusyPoll,
-    Capability::UserObservations,
-    Capability::SendBuffer,
-    Capability::RecvBuffer,
-    Capability::PathMtu,
-    Capability::UringRing,
-    Capability::XdpSocket,
-];
+/// Makes the table of every capability and its bit from one list. The match
+/// has no wildcard, so a capability that is not in the list does not build.
+macro_rules! capabilities {
+    ($($name:ident = $position:literal),+ $(,)?) => {
+        /// Every capability, in declaration order; its position is its bit.
+        const ALL_CAPABILITIES: [Capability; [$($position),+].len()] =
+            [$(Capability::$name),+];
 
-const fn bit(capability: Capability) -> u16 {
-    let shift = match capability {
-        Capability::DontFragment => 0,
-        Capability::TxBatch => 1,
-        Capability::RxBatch => 2,
-        Capability::Gso => 3,
-        Capability::Gro => 4,
-        Capability::KernelStamps => 5,
-        Capability::HardwareStamps => 6,
-        Capability::BusyPoll => 7,
-        Capability::UserObservations => 8,
-        Capability::SendBuffer => 9,
-        Capability::RecvBuffer => 10,
-        Capability::PathMtu => 11,
-        Capability::UringRing => 12,
-        Capability::XdpSocket => 13,
+        const fn bit(capability: Capability) -> u16 {
+            1 << match capability {
+                $(Capability::$name => $position),+
+            }
+        }
     };
-    1 << shift
+}
+
+capabilities! {
+    DontFragment = 0,
+    TxBatch = 1,
+    RxBatch = 2,
+    Gso = 3,
+    Gro = 4,
+    KernelStamps = 5,
+    HardwareStamps = 6,
+    BusyPoll = 7,
+    UserObservations = 8,
+    SendBuffer = 9,
+    RecvBuffer = 10,
+    PathMtu = 11,
+    UringRing = 12,
+    XdpSocket = 13,
 }
 
 impl CapabilitySet {
@@ -94,6 +90,7 @@ impl CapabilitySet {
 
 /// The platform of the endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Platform {
     /// Linux, through `rustix`.
     Linux,
@@ -115,6 +112,7 @@ impl Platform {
 
 /// The copy mode of the backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CopyMode {
     /// Copied staging: C1 to C5 of SPEC.md §16.7.
     Staged,
@@ -122,13 +120,19 @@ pub enum CopyMode {
 
 /// How NIC queues are assigned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QueueAssignment {
     /// Sockets do not choose NIC queues.
     KernelSelected,
+    /// Unstable until R-CORE-26. The backend gives each endpoint its queues
+    /// itself, for example those of a port that it drives.
+    BackendAssigned,
 }
 
-/// The observation points an endpoint supports.
+/// The observation points an endpoint supports. A backend outside this crate
+/// takes [`NONE`](Self::NONE) and sets the points it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ObservationPoints {
     /// Userspace, after a send call returned. `false` for sockets: no TX
     /// path produces a `SendReturn` observation yet.
@@ -137,8 +141,17 @@ pub struct ObservationPoints {
     pub recv_return: bool,
 }
 
+impl ObservationPoints {
+    /// Unstable until R-CORE-26. The endpoint observes no point.
+    pub const NONE: Self = Self {
+        send_return: false,
+        recv_return: false,
+    };
+}
+
 /// The clock of the endpoint's observations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ClockInfo {
     /// The clock domain.
     pub domain: ClockDomain,
@@ -149,8 +162,23 @@ pub struct ClockInfo {
     pub granularity_ns: u64,
 }
 
-/// A kernel buffer size request and its read back.
+impl ClockInfo {
+    /// Unstable until R-CORE-26. The clock `domain` in `epoch`, read in steps
+    /// of `granularity_ns`, at least 1.
+    #[must_use]
+    pub const fn new(domain: ClockDomain, epoch: ClockEpoch, granularity_ns: u64) -> Self {
+        Self {
+            domain,
+            epoch,
+            granularity_ns,
+        }
+    }
+}
+
+/// A kernel buffer size request and its read back. A backend outside this
+/// crate takes [`NOT_REQUESTED`](Self::NOT_REQUESTED) and sets what differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BufferSize {
     /// The requested size, if any.
     pub requested: Option<NonZeroU32>,
@@ -171,6 +199,7 @@ impl BufferSize {
 
 /// The joined multicast group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Membership {
     /// The group.
     pub group: IpAddr,
@@ -178,9 +207,23 @@ pub struct Membership {
     pub interface: InterfaceSel,
 }
 
+impl Membership {
+    /// Unstable until R-CORE-26. `group`, joined on `interface`.
+    #[must_use]
+    pub const fn new(group: IpAddr, interface: InterfaceSel) -> Self {
+        Self { group, interface }
+    }
+}
+
 /// The effective capabilities of one epoch (8.1), built at `open` and
 /// `reopen` and immutable for the epoch.
+///
+/// A backend outside this crate begins with [`new`](Self::new), sets the
+/// fields that differ, and gives the state of a capability by its field or
+/// with [`set_state`](Self::set_state). A capability that it says nothing
+/// about, also one that a later release adds, is `NotRequested`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CapabilitySnapshot {
     /// The endpoint instance.
     pub instance: InstanceId,
@@ -194,7 +237,8 @@ pub struct CapabilitySnapshot {
     pub local: SocketAddr,
     /// Index of the interface owning `local`; `None` for a wildcard.
     pub interface: Option<u32>,
-    /// Sockets do not choose NIC queues: `KernelSelected`.
+    /// Sockets do not choose NIC queues: `KernelSelected`. A backend with
+    /// queues of its own: `BackendAssigned`.
     pub queue_assignment: QueueAssignment,
     /// The datagram limit in bytes.
     pub max_datagram: u16,
@@ -230,11 +274,65 @@ pub struct CapabilitySnapshot {
     /// `false`: `IP_RECVERR` is not set, so local `ENOBUFS` drops are not
     /// reported (S-9).
     pub enobufs_reported: bool,
+    /// The path MTU, for [`state`](Self::state) alone: a route has its own.
+    pub(crate) path_mtu: CapabilityState,
+    /// The `io_uring` ring, for [`state`](Self::state) alone.
+    pub(crate) uring_ring: CapabilityState,
+    /// The AF_XDP socket, for [`state`](Self::state) alone.
+    pub(crate) xdp_socket: CapabilityState,
 }
 
 impl CapabilitySnapshot {
+    /// Unstable until R-CORE-26. The snapshot of one epoch of the endpoint
+    /// `instance`, bound to `local`, with a datagram limit of
+    /// `max_datagram` bytes and observations on `clock`.
+    ///
+    /// Everything else says that the backend has nothing to report: this
+    /// platform, staged copies, queues that the kernel selects, no
+    /// interface, observation point or group, `ENOBUFS` drops not reported,
+    /// and every capability `NotRequested`.
+    #[must_use]
+    pub const fn new(
+        instance: InstanceId,
+        epoch: BackendEpoch,
+        local: SocketAddr,
+        max_datagram: u16,
+        clock: ClockInfo,
+    ) -> Self {
+        Self {
+            instance,
+            epoch,
+            platform: Platform::current(),
+            copy_mode: CopyMode::Staged,
+            local,
+            interface: None,
+            queue_assignment: QueueAssignment::KernelSelected,
+            max_datagram,
+            observation_points: ObservationPoints::NONE,
+            clock,
+            dont_fragment: CapabilityState::NotRequested,
+            tx_batch: CapabilityState::NotRequested,
+            rx_batch: CapabilityState::NotRequested,
+            gso: CapabilityState::NotRequested,
+            gro: CapabilityState::NotRequested,
+            kernel_stamps: CapabilityState::NotRequested,
+            hardware_stamps: CapabilityState::NotRequested,
+            busy_poll: CapabilityState::NotRequested,
+            user_observations: CapabilityState::NotRequested,
+            send_buffer: BufferSize::NOT_REQUESTED,
+            recv_buffer: BufferSize::NOT_REQUESTED,
+            multicast: None,
+            enobufs_reported: false,
+            path_mtu: CapabilityState::NotRequested,
+            uring_ring: CapabilityState::NotRequested,
+            xdp_socket: CapabilityState::NotRequested,
+        }
+    }
+
     /// The state of `capability`. [`Capability::PathMtu`] is per route
-    /// ([`RouteInfo`](crate::sockets::endpoint::RouteInfo)); here it is `NotRequested`.
+    /// ([`RouteInfo`](crate::sockets::endpoint::RouteInfo)): the sockets
+    /// backend leaves it `NotRequested` here, and
+    /// [`check_required`](Self::check_required) does not look at it.
     #[must_use]
     pub const fn state(&self, capability: Capability) -> CapabilityState {
         match capability {
@@ -249,11 +347,37 @@ impl CapabilitySnapshot {
             Capability::UserObservations => self.user_observations,
             Capability::SendBuffer => self.send_buffer.state,
             Capability::RecvBuffer => self.recv_buffer.state,
-            Capability::PathMtu => CapabilityState::NotRequested,
-            // The sockets backend has no ring.
-            Capability::UringRing => CapabilityState::NotRequested,
-            Capability::XdpSocket => CapabilityState::NotRequested,
+            Capability::PathMtu => self.path_mtu,
+            Capability::UringRing => self.uring_ring,
+            Capability::XdpSocket => self.xdp_socket,
         }
+    }
+
+    /// Unstable until R-CORE-26. Sets what [`state`](Self::state) answers
+    /// for `capability`, also for one without a field of its own. The sizes
+    /// of a buffer stay as they are.
+    ///
+    /// The driver has no gauge for a capability without a field, and does not
+    /// count its fallback. Only [`state`](Self::state) and
+    /// [`check_required`](Self::check_required) see it.
+    pub const fn set_state(&mut self, capability: Capability, state: CapabilityState) {
+        let held = match capability {
+            Capability::DontFragment => &mut self.dont_fragment,
+            Capability::TxBatch => &mut self.tx_batch,
+            Capability::RxBatch => &mut self.rx_batch,
+            Capability::Gso => &mut self.gso,
+            Capability::Gro => &mut self.gro,
+            Capability::KernelStamps => &mut self.kernel_stamps,
+            Capability::HardwareStamps => &mut self.hardware_stamps,
+            Capability::BusyPoll => &mut self.busy_poll,
+            Capability::UserObservations => &mut self.user_observations,
+            Capability::SendBuffer => &mut self.send_buffer.state,
+            Capability::RecvBuffer => &mut self.recv_buffer.state,
+            Capability::PathMtu => &mut self.path_mtu,
+            Capability::UringRing => &mut self.uring_ring,
+            Capability::XdpSocket => &mut self.xdp_socket,
+        };
+        *held = state;
     }
 
     /// Checks that every capability `require` names, except the per route
@@ -276,3 +400,6 @@ impl CapabilitySnapshot {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

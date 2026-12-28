@@ -58,6 +58,10 @@ config = 1
 # name `main` with an older column were observed while `main` had this
 # tuple, and stay as written (karyos/design/versions.md, "Not covered": a
 # main snapshot other than the one the matrix was written at).
+# 0.1.0-alpha.9 was released with the tuple of `main` below, and
+# 0.1.0-alpha.10 has it too, so `main` is both releases: the two-build gate
+# of 0.1.0-alpha.10 runs against v0.1.0-alpha.9 with `main` as the old
+# column.
 [[column]]
 name = "0.1.0-alpha.5"
 [column.versions]

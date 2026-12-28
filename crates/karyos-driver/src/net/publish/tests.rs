@@ -615,7 +615,7 @@ fn a_key_still_being_removed_is_refused_until_it_is_gone() {
 
 /// A publication the sender refuses (its table full) releases its endpoint
 /// and leaves its alias stale, so the receiver forgets it; re-adding the
-/// key before that removal is posted drops it from the queue.
+/// key while that removal waits for room drops it from the queue.
 #[test]
 fn a_refused_publication_releases_its_endpoint_and_alias() {
     use karyos_protocol::network::{Alias, Identity, TermParams};
@@ -693,8 +693,16 @@ fn a_refused_publication_releases_its_endpoint_and_alias() {
         1,
         "the refusal released its endpoint"
     );
-    assert_eq!(net.stale_queued(), 1, "its alias is stale");
-    // Re-adding the key before the stale alias is posted supersedes it.
+    assert_eq!(net.stale_queued(), 0, "the removal of its alias is posted");
+    let entry = net
+        .publications
+        .iter()
+        .find(|entry| entry.state == NetworkPublicationState::Refused)
+        .unwrap();
+    let stale = (entry.endpoint, entry.alias);
+    // As a full ring leaves it. Re-adding the key before the stale alias is
+    // posted supersedes it.
+    driver.net.as_mut().unwrap().stale_aliases.push(stale);
     driver.remove_aggregate(&refused).unwrap();
     driver.free_retired_streams();
     assert_eq!(driver.network_publication_state(&refused), None);
@@ -1215,6 +1223,27 @@ fn a_paired_path_sends_from_its_interface_to_its_endpoint() {
         super::route(&short, false),
         Err(DriverError::UnsupportedChannel)
     );
+}
+
+/// Only the error for an address that no interface has says so: a process out
+/// of descriptors is not told that its interface is unknown.
+#[test]
+fn only_an_address_not_available_is_unassigned() {
+    use karyos_io::sockets::ops::Errno;
+
+    let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77));
+    let says = |errno: i32| {
+        super::unassigned_with(address, |_| {
+            Err::<(), _>(std::io::Error::from_raw_os_error(errno))
+        })
+    };
+    assert!(says(Errno::ADDRNOTAVAIL.raw()));
+    // EMFILE, the same number on Linux and macOS.
+    assert!(!says(24));
+    for other in [Errno::NOBUFS, Errno::ACCES, Errno::ADDRINUSE] {
+        assert!(!says(other.raw()), "{other:?}");
+    }
+    assert!(!super::unassigned_with(address, |_| Ok(())));
 }
 
 /// karyos#1043: a paired path whose interface address this host does not
@@ -1851,6 +1880,13 @@ fn an_awaiting_sender_lane_is_refused_once_an_agent_failed() {
 fn a_refused_add_after_the_swap_is_retried() {
     let mut driver = reincarnating_driver(20_000_000, 64);
     let (handle, lane, _socket) = awaiting_sender(&mut driver);
+    // Its next sender is not there yet, and it takes no guard either (karyos#1701).
+    let guard = driver.guard("net").unwrap();
+    let id = driver.stream_ref(lane).unwrap().id;
+    assert_eq!(
+        driver.guard_stream(lane, guard, 2, None),
+        Err(DriverError::GuardOnNetworkLane { stream: id })
+    );
     let mut taken = None;
     until(&mut driver, |driver| match driver.publication(lane) {
         Err(DriverError::NetworkBusy) => false,

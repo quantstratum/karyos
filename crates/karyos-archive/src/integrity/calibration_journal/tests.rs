@@ -421,7 +421,8 @@ fn a_lock_held_for_a_moment_is_waited_for() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A lock still held after the spawn window is another writer's: `Locked`.
+/// A lock still held after the spawn window, whoever holds it, is refused:
+/// `Locked`.
 #[test]
 fn a_lock_held_past_the_window_is_locked() {
     let dir = temp_dir("lock-past");

@@ -678,6 +678,126 @@ fn a_required_loss_holds_the_incarnation() {
     );
 }
 
+/// `receiver`'s binding at the destination `10.0.0.host:40000`.
+fn at_destination(receiver: Receiver, host: u8) -> SmKey {
+    SmKey {
+        source: SocketAddr::from(([10, 0, 0, host], 40_000)),
+        ..path(receiver, 1)
+    }
+}
+
+/// Offers `receiver`'s SM at `10.0.0.host:40000`, which `would_accept`
+/// decides as `status` does.
+fn offered(table: &mut Membership, receiver: Receiver, host: u8, now: u64) -> StatusOutcome {
+    let key = at_destination(receiver, host);
+    let sm = sm_from(receiver, 0, &[(0, 100)]);
+    let would = table.would_accept(&key, &sm, now);
+    let outcome = table.status(&key, &sm, now);
+    match outcome {
+        StatusOutcome::Accepted { .. } => assert_eq!(would, Ok(())),
+        StatusOutcome::Rejected(reason) => assert_eq!(would, Err(reason)),
+    }
+    outcome
+}
+
+/// karyos#1605: receivers of one id at different destinations are not one
+/// receiver that restarted: a required destination joins whoever else has
+/// its id, an optional member, another required one or a tombstone.
+#[test]
+fn a_required_destination_joins_beside_another_receiver_of_its_id() {
+    let required = [2, 3].map(|host| SocketAddr::from(([10, 0, 0, host], 40_000)));
+    let mut table = table(config(1), &Roles::default());
+    table.set_required_sources(&required);
+    accepted(offered(&mut table, receiver(1, 1), 1, 0));
+    assert_eq!(table.admission(0), Admission::NotJoined);
+    accepted(offered(&mut table, receiver(1, 2), 2, 0));
+    assert_eq!(table.admission(0), Admission::NotJoined);
+    // The optional one leaves a tombstone meanwhile.
+    assert!(table.release_source(SocketAddr::from(([10, 0, 0, 1], 40_000)), 0));
+    let expected = at_destination(receiver(1, 3), 3);
+    table.expect(&expected, &[0], 0).unwrap();
+    accepted(offered(&mut table, receiver(1, 3), 3, 0));
+    assert_eq!(table.admission(0), Admission::Open);
+    assert_eq!(table.counters().boot_changed, 0);
+}
+
+/// Owner decision M4 for a destination required by its endpoint
+/// (karyos#1605): once a receiver joined there, another boot is refused
+/// for the incarnation, with the same receiver id or another, while the
+/// member is live, once its last binding is gone and once it is lost. The
+/// same boot goes on.
+#[test]
+fn a_restart_at_a_required_destination_is_refused_for_the_incarnation() {
+    let first = receiver(1, 1);
+    let refused = |table: &mut Membership, now| {
+        for restarted in [receiver(1, 2), receiver(7, 2)] {
+            assert_eq!(
+                rejected(offered(table, restarted, 2, now)),
+                StatusRejected::BootChanged
+            );
+            assert_eq!(
+                table.expect(&at_destination(restarted, 2), &[0], now),
+                Err(StatusRejected::BootChanged)
+            );
+        }
+    };
+    for binding_goes in [false, true] {
+        let mut table = table(config(1), &Roles::default());
+        table.set_required_sources(&[SocketAddr::from(([10, 0, 0, 2], 40_000))]);
+        // Expected there too, but the first one joins before it.
+        let expected = receiver(9, 2);
+        table.expect(&at_destination(expected, 2), &[0], 0).unwrap();
+        accepted(offered(&mut table, first, 2, 0));
+        assert_eq!(
+            rejected(offered(&mut table, expected, 2, 0)),
+            StatusRejected::BootChanged
+        );
+        refused(&mut table, 0);
+        accepted(offered(&mut table, first, 2, SECOND));
+        let mut now = SECOND;
+        if binding_goes {
+            assert_eq!(
+                table.binding_gone(&at_destination(first, 2), now),
+                Gone::Lost
+            );
+        } else {
+            now += TIMEOUT;
+            table.timers(now, 64);
+        }
+        for now in [now, now + 100 * TIMEOUT] {
+            assert_eq!(table.admission(now), Admission::LostRequired);
+            refused(&mut table, now);
+        }
+        assert_eq!(table.counters().boot_changed, 13);
+    }
+}
+
+/// A receiver required by its id keeps the rule of the whole table: its
+/// second boot is refused at any endpoint, a required destination that
+/// nobody joined yet included (karyos#1605).
+#[test]
+fn a_receiver_required_by_its_id_does_not_restart_at_another_endpoint() {
+    let mut table = table(
+        config(1),
+        &Roles {
+            required: &[1],
+            tags: &[],
+        },
+    );
+    table.set_required_sources(&[SocketAddr::from(([10, 0, 0, 2], 40_000))]);
+    accepted(offered(&mut table, receiver(1, 1), 1, 0));
+    for now in [0, 2 * TIMEOUT] {
+        for host in [1, 2, 3] {
+            assert_eq!(
+                rejected(offered(&mut table, receiver(1, 2), host, now)),
+                StatusRejected::BootChanged
+            );
+        }
+        table.timers(2 * TIMEOUT, 64);
+    }
+    assert_eq!(table.admission(2 * TIMEOUT), Admission::LostRequired);
+}
+
 /// A required receiver that never joins keeps admission closed and is
 /// reported once after `join_timeout`; an expected entry without an SM is
 /// removed then.

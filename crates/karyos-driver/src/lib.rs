@@ -27,6 +27,7 @@
 pub mod admission;
 pub mod agents;
 pub mod authority;
+mod backend_counters;
 mod capabilities;
 mod client_counters;
 pub mod clock;

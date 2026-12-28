@@ -329,6 +329,7 @@ fn sockets_always_have_something_to_serve_and_wait_for_halves_without_a_bound() 
     assert_eq!(backend.detach_bound(), None);
     // The socket's answer, not the default of the trait.
     assert!(backend.isolates_paths());
+    assert!(backend.supports_managed_guards());
 }
 
 /// The driver over sockets stays `Send`.

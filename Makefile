@@ -4,13 +4,18 @@ CARGO ?= cargo
 # Pinned nightly for Miri: rustc 1.101.0-nightly (6f5da406b 2026-10-10).
 MIRI_TOOLCHAIN ?= nightly-2026-10-11
 
-.PHONY: fmt fmt-check lint doc test netem privileged loom loom-full sim sim-arch sim-arch-check unsafe-report bench soak soak-smoke measure timing-build-check miri miri-sys-log-buffer miri-sys-log-buffer-1 miri-sys-log-buffer-2 miri-sys-log-buffer-3 miri-sys-log-buffer-4 miri-sys-rest miri-ffi miri-parts-check build-release libkaryos libkaryos-static-check libkaryos-copies-check cluster-c-check libkaryos-testkit libkaryos-release-check sign-release-check release-checks-selftest release-notices-check abi-manifest-check xdp-manifest-check header-check header test-hooks-absent-check deny deps-inventory deps-check shipped-graph-check control-plane-graph-check otlp-graph-check cluster-backup-graph-check cluster-sim-graph-check codec-derive-check sbe-graph-check facade-surface-check raft-eval lint-sync changelog-check lint-linux linux-gate linux-gate-check pre-push
+.PHONY: fmt fmt-check lint doc test netem privileged loom loom-full sim sim-arch sim-arch-check unsafe-report bench soak soak-smoke measure timing-build-check miri miri-sys-log-buffer miri-sys-log-buffer-1 miri-sys-log-buffer-2 miri-sys-log-buffer-3 miri-sys-log-buffer-4 miri-sys-rest miri-ffi miri-parts-check build-release libkaryos libkaryos-static-check libkaryos-copies-check cluster-c-check libkaryos-testkit libkaryos-release-check sign-release-check release-checks-selftest release-notices-check abi-manifest-check xdp-manifest-check header-check header test-hooks-absent-check deny deps-inventory deps-check shipped-graph-check control-plane-graph-check otlp-graph-check cluster-backup-graph-check cluster-sim-graph-check codec-derive-check sbe-graph-check facade-surface-check backend-contract-check frozen-backend-check raft-eval lint-sync changelog-check lint-linux linux-gate linux-gate-check pre-push
+
+# The frozen backend stands outside the workspace, so cargo does not find it.
+FROZEN_BACKEND = scripts/frozen-backend/src/lib.rs scripts/frozen-backend/tests/gate/main.rs
 
 fmt:
 	$(CARGO) fmt --all
+	rustfmt --edition 2024 $(FROZEN_BACKEND)
 
 fmt-check:
 	$(CARGO) fmt --all -- --check
+	rustfmt --edition 2024 --check $(FROZEN_BACKEND)
 
 lint:
 	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
@@ -248,10 +253,11 @@ cluster-backup-graph-check:
 # karyos-cluster never reaches karyos-sim or karyos-cluster-sim, which
 # drive it (karyos#713, karyos#748), and karyos-cluster-sim reaches only
 # published crates; so does karyos-driver, published from 0.1.0-alpha.8
-# (karyos#1447).
+# (karyos#1447). The published crates require each other at the exact version.
 cluster-sim-graph-check:
 	scripts/check-cluster-sim-graph.sh
 	python3 -I scripts/check-published-graph.py karyos-driver
+	python3 -I scripts/check-published-graph.py --exact
 	scripts/check-published-graph-selftest.sh
 
 # The codec derive's crates stay compiler-side and add no `syn` major
@@ -265,6 +271,18 @@ codec-derive-check:
 sbe-graph-check:
 	CARGO="$(CARGO)" python3 scripts/check-sbe-graph.py
 	CARGO="$(CARGO)" scripts/check-sbe-graph-selftest.sh
+
+# A driver and the conformance suite over a backend for another version of the
+# backend contract do not build, and the message names both versions
+# (karyos#1673), with its control.
+backend-contract-check:
+	CARGO="$(CARGO)" scripts/check-backend-contract.sh
+
+# A backend that was written for the first version of the served major of the
+# backend contract still builds, passes the conformance suite, and runs in a
+# driver and, on Linux, in a daemon (karyos#1673), with its self test.
+frozen-backend-check:
+	CARGO="$(CARGO)" scripts/check-frozen-backend.sh
 
 # Every type a top-level signature of the karyos facade names is nameable
 # through karyos (karyos#1357); with its negative controls. Reads the
@@ -318,4 +336,4 @@ linux-gate:
 linux-gate-check:
 	scripts/linux-gate-selftest.sh
 
-pre-push: fmt-check changelog-check sign-release-check release-checks-selftest lint-sync linux-gate-check sim-arch-check deps-check release-notices-check shipped-graph-check control-plane-graph-check otlp-graph-check tiering-graph-check cluster-backup-graph-check cluster-sim-graph-check header-check codec-derive-check sbe-graph-check facade-surface-check abi-manifest-check xdp-manifest-check lint lint-linux doc test miri-parts-check raft-eval loom build-release test-hooks-absent-check timing-build-check
+pre-push: fmt-check changelog-check sign-release-check release-checks-selftest lint-sync linux-gate-check sim-arch-check deps-check release-notices-check shipped-graph-check control-plane-graph-check otlp-graph-check tiering-graph-check cluster-backup-graph-check cluster-sim-graph-check header-check codec-derive-check sbe-graph-check facade-surface-check abi-manifest-check xdp-manifest-check lint lint-linux doc test backend-contract-check frozen-backend-check miri-parts-check raft-eval loom build-release test-hooks-absent-check timing-build-check

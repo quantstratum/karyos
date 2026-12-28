@@ -3,7 +3,7 @@
 //! `karyosd`: one dedicated Karyos driver (`quantstratum-docs:
 //! karyos/design/observability-and-tools.md`, Binaries). See `--help`.
 //!
-//! `SIGTERM` and `SIGINT` only set a flag (`signal_hook::flag`), which the
+//! `SIGTERM` and `SIGINT` only set a flag (`karyos_tools::signals`), which the
 //! duty cycle loop polls. A configuration or startup error prints one line
 //! on standard error, before the log subscriber exists, and exits with
 //! status 2. A start that is not complete at `--startup-timeout` is one
@@ -12,12 +12,9 @@
 
 use std::io::Write;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
-use karyos_tools::args::{self, Command, LogLevel};
-use karyos_tools::daemon::{self, Daemon, EXIT_STARTUP};
-use signal_hook::consts::signal::{SIGINT, SIGTERM};
+use karyos_tools::args::{self, Command, LogLevel, Options};
+use karyos_tools::daemon::{self, EXIT_STARTUP};
 
 fn main() -> ExitCode {
     // R-CORE-33: `--versions` before anything else, touching no driver.
@@ -43,16 +40,20 @@ fn main() -> ExitCode {
     };
     // Registered before the driver exists, so a signal during startup
     // starts the shutdown at once.
-    let stop = Arc::new(AtomicBool::new(false));
-    for signal in [SIGTERM, SIGINT] {
-        if let Err(error) = signal_hook::flag::register(signal, Arc::clone(&stop)) {
+    let stop = match karyos_tools::signals::stop_flag() {
+        Ok(stop) => stop,
+        Err(error) => {
             return fail(&format_args!("signal handler registration failed: {error}"));
         }
-    }
-    let daemon = match Daemon::start(&options) {
-        Ok(daemon) => daemon,
-        Err(error) => return fail(&error),
     };
+    match daemon::run_karyosd(&options, &stop, install_log) {
+        Ok(shutdown) => ExitCode::from(shutdown.code()),
+        Err(error) => fail(&error),
+    }
+}
+
+/// Installs the log subscriber, once the driver has started.
+fn install_log(options: &Options) -> Result<(), String> {
     let level = match options.log_level {
         LogLevel::Error => tracing::Level::ERROR,
         LogLevel::Warn => tracing::Level::WARN,
@@ -60,15 +61,11 @@ fn main() -> ExitCode {
         LogLevel::Debug => tracing::Level::DEBUG,
         LogLevel::Trace => tracing::Level::TRACE,
     };
-    let installed = tracing_subscriber::fmt()
+    tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_max_level(level)
-        .try_init();
-    if let Err(error) = installed {
-        return fail(&format_args!("log subscriber installation failed: {error}"));
-    }
-    daemon.log_started(&options);
-    ExitCode::from(daemon.run(&stop).code())
+        .try_init()
+        .map_err(|error| format!("log subscriber installation failed: {error}"))
 }
 
 /// Prints the single startup error line and returns status 2.

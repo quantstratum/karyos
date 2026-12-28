@@ -187,7 +187,12 @@ mod codes {
 /// receive of [`SocketOps::recv_batch`] on a duplicate of a socket's
 /// descriptor. Never allocates.
 pub trait SharedRecv: Send {
-    /// As [`SocketOps::recv_batch`].
+    /// Receives up to `results.len()` datagrams without waiting, the `i`th into
+    /// the `i`th `stride` bytes of `slab`, and returns how many results it wrote,
+    /// from the first. Each result is what a single receive into a buffer of
+    /// `stride` bytes gives, and an `Error` is always the last one written, also
+    /// the one that says that nothing waits. It writes at least one result unless
+    /// `results` is empty, `stride` is 0 or `slab` holds less than one `stride`.
     fn recv_batch(&mut self, slab: &mut [u8], stride: usize, results: &mut [RecvResult]) -> usize;
 }
 
@@ -253,12 +258,24 @@ pub trait SocketOps: Sized {
     /// interface: a datagram arriving on one path's interface is never
     /// received by another path's socket (`quantstratum-docs:
     /// karyos/design/redundant-paths.md`). Without it every datagram would
-    /// count on every path, so the driver refuses a channel with `paths`.
+    /// count on every path, so the driver refuses a channel with `paths`. It
+    /// also says that such sockets can share the port of their group.
     /// `false` unless a backend guarantees it: the Linux backend does, with
     /// `IP_MULTICAST_ALL` off per joined socket (owner item 12); macOS stays
     /// refused until an equivalent isolation test passes there.
     #[must_use]
     fn isolates_paths() -> bool {
+        false
+    }
+
+    /// Whether the kernel has taken the datagrams of a [`send`](Self::send) and
+    /// the one of a [`send_etf`](Self::send_etf) when it returns, and [`monotonic_now_ns`](Self::monotonic_now_ns) reads the
+    /// clock of the driver's gates around it. The driver refuses a managed guard
+    /// without it
+    /// ([`Backend::supports_managed_guards`](crate::backend::driver::Backend::supports_managed_guards)).
+    /// The Linux backend does both. The portable one reads no clock.
+    #[must_use]
+    fn bounds_handoffs() -> bool {
         false
     }
 

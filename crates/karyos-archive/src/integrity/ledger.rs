@@ -73,8 +73,9 @@ impl<D: Disk, const N: usize> Ledger<D, N> {
     /// # Errors
     ///
     /// [`IntegrityError::ForeignLedger`] for a `name` that is not a plain
-    /// file name; [`IntegrityError::Locked`] when another handle holds the
-    /// file; [`IntegrityError::Io`] for the operating system's error.
+    /// file name; [`IntegrityError::Locked`] when the file's lock stays held,
+    /// by another handle or for a moment after one closed;
+    /// [`IntegrityError::Io`] for the operating system's error.
     pub fn open(mut disk: D, dir: &Path, name: &str) -> Result<Self, IntegrityError> {
         // A plain file name of `dir`: never a path that reaches a file of
         // another directory while the handle claims this one.

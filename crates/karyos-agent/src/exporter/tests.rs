@@ -45,6 +45,8 @@ fn view() -> AgentView {
                 counter("spin time", TYPE_SPIN_TIME, 900),
                 counter("conductor duty at", TYPE_TIMESTAMP, 12),
                 counter("odd\nlabel", 99, 1),
+                counter("frames sent", TYPE_BACKEND_EVENT, 21),
+                counter("a\\b\",driver=\"/x", TYPE_BACKEND_GAUGE, 5),
             ],
             lanes: vec![Lane {
                 sampled_ns: None,
@@ -352,6 +354,52 @@ fn application_counters_have_their_own_families_and_escaped_names() {
                 .all(|(labels, _)| label(labels, "participant") != Some("11")),
             "{family}"
         );
+    }
+}
+
+/// R-CORE-5: the counters of a network backend have two families of their own,
+/// labelled with the driver and the name alone, which is escaped even where it
+/// looks like a label. Two drivers with the same names stay apart, and a client
+/// cell of these types is none of the backend's.
+#[test]
+fn the_counters_of_a_backend_have_their_own_families() {
+    let mut view = view();
+    view.drivers[0]
+        .client_counters
+        .push(counter("frames sent", TYPE_BACKEND_EVENT, 77));
+    let mut other = view.drivers[0].clone();
+    other.dir = PathBuf::from("/run/karyos/other");
+    other.sample.as_mut().unwrap().counters = vec![counter("frames sent", TYPE_BACKEND_EVENT, 4)];
+    view.drivers.push(other);
+    let text = render(&view);
+    let families = parse(&text);
+    let named = |name: &str, driver: &str| {
+        vec![
+            ("driver".to_owned(), driver.to_owned()),
+            ("name".to_owned(), name.to_owned()),
+        ]
+    };
+    let (kind, events) = &families["karyos_backend_events_total"];
+    assert_eq!(kind, "counter");
+    assert_eq!(
+        *events,
+        [
+            (named("frames sent", "/run/karyos/\"a\"\\b"), 21.0),
+            (named("frames sent", "/run/karyos/other"), 4.0)
+        ]
+    );
+    let (kind, gauges) = &families["karyos_backend_gauge"];
+    assert_eq!(kind, "gauge");
+    let odd = "a\\b\",driver=\"/x";
+    assert_eq!(*gauges, [(named(odd, "/run/karyos/\"a\"\\b"), 5.0)]);
+    assert!(text.contains(r#",name="a\\b\",driver=\"/x"} 5"#), "{text}");
+    for (family, (_, samples)) in &families {
+        let unknown = samples
+            .iter()
+            .filter(|(labels, _)| label(labels, "name") == Some("frames sent"))
+            .filter(|(labels, _)| label(labels, "source") != Some("client"));
+        let own = family.starts_with("karyos_backend_");
+        assert_eq!(unknown.count() > 0, own && family != "karyos_backend_gauge");
     }
 }
 

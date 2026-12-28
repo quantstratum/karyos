@@ -23,7 +23,10 @@
 //!   queue and submitted alone (RC-13 allows the staged copy). The repair
 //!   queue is opened with the lane queues, outside the lane sender, so a
 //!   repair never touches the data DRR. A head still pending after its
-//!   flush is cancelled: it was not submitted.
+//!   flush is cancelled: it was not submitted. When only a reset of the
+//!   endpoint brings the queue back, the path keeps that until it gets the
+//!   queue of the next epoch, and the publication asks for the reset
+//!   (karyos#1667).
 //! - **ERRs.** Step 8 refusals go through admission's ERR linger, as an
 //!   admission refusal does, and wait in a bounded list for the sender
 //!   agent, which sends each to its requester's bound source; a full list
@@ -36,7 +39,7 @@
 //! Nothing allocates after construction; counts are checked and sticky on
 //! overflow.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroU16;
 
 use karyos_io::backend::driver::TxHalf;
@@ -53,13 +56,14 @@ use karyos_protocol::network::{
 use karyos_sys::log_buffer::{NakRead, ReadError, ReadOutcome};
 use karyos_sys::sizing::align_frame;
 
-use super::data::LaneReader;
+use super::data::{LaneReader, messages_within};
 use crate::embedded::StreamTerms;
+use crate::guard_gate::GuardGate;
 use crate::repair::absorb::{Absorb, AbsorbCounts, CopyKey};
 use crate::repair::admission::{Admission, AdmissionError, Admitted, NakContext, Requester};
 use crate::repair::jobs::{Domain, JobKey, JobRef, Jobs, JobsConfig, JobsError, Joined};
 use crate::repair::scheduler::{
-    Head, RepairBudget, RepairRead, RepairReadError, RepairSubmit, Scheduler, Submit,
+    Head, RepairBudget, RepairRead, RepairReadError, RepairSubmit, Scheduler, Submit, Waiting,
 };
 use crate::wire_enc::DatagramSeal;
 
@@ -178,6 +182,9 @@ pub struct RepairCounts {
     /// Bytes a catch-up could not repair, being below the retention floor:
     /// lost for the destination, as a NAK for them would be.
     pub catch_up_lost: u64,
+    /// Repair queues that only a reset of their endpoint brings back, each
+    /// once per queue (karyos#1667).
+    pub queues_lost: u64,
     /// An increment did not apply (sticky).
     pub overflowed: bool,
 }
@@ -263,6 +270,9 @@ pub struct RepairPath {
     /// The repair queue of each route's current endpoint epoch; one path
     /// uses route 0.
     queues: [Option<TxQueueId>; MAX_ROUTES],
+    /// The routes whose repair queue only a reset of their endpoint brings
+    /// back: its next queue clears it.
+    lost: [bool; MAX_ROUTES],
     /// What each route counted.
     route_counts: [RouteRepairCounts; MAX_ROUTES],
     /// The absorption of NAK copies across routes; empty on one path.
@@ -327,6 +337,7 @@ impl RepairPath {
                 staged: None,
             }),
             queues: [None; MAX_ROUTES],
+            lost: [false; MAX_ROUTES],
             route_counts: [RouteRepairCounts::default(); MAX_ROUTES],
             absorb: Absorb::new(0, 0),
             replies: Vec::with_capacity(config.replies),
@@ -381,6 +392,12 @@ impl RepairPath {
     #[must_use]
     pub fn queue_on(&self, route: usize) -> Option<TxQueueId> {
         self.queues.get(route).copied().flatten()
+    }
+
+    /// Whether only a reset of `route`'s endpoint brings its repair queue
+    /// back (karyos#1667).
+    pub(crate) fn queue_lost(&self, route: usize) -> bool {
+        self.lost.get(route) == Some(&true)
     }
 
     /// What `route` counted; `None` past [`MAX_ROUTES`].
@@ -477,6 +494,9 @@ impl RepairPath {
     pub fn reopened_route(&mut self, route: usize, queue: Option<TxQueueId>) {
         if let Some(slot) = self.queues.get_mut(route) {
             *slot = queue;
+        }
+        if let Some(lost) = self.lost.get_mut(route) {
+            *lost = false;
         }
         if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
             scratch.staged = None;
@@ -582,11 +602,12 @@ impl RepairPath {
         self.absorb.counts()
     }
 
-    /// Serves its pending jobs on `tx` within `budget`, which it spends
-    /// (bytes and word 0 loads), reading `readers` below each lane's NAK
-    /// bound in `sent_high`, at `now`. A lane in `closed` (its guard closed:
-    /// nothing more leaves the sender, GC-6) reads nothing: its jobs are
-    /// dropped, with no ERR. Returns the DRR report.
+    /// Serves its pending jobs on `tx` within `budget`, which it spends (bytes
+    /// and word 0 loads), reading `readers` below each lane's NAK bound in
+    /// `sent_high`, at `now`. A lane in `closed` (its guard closed: nothing
+    /// more leaves the sender, GC-6) reads nothing: its jobs are dropped, with
+    /// no ERR. Returns the DRR report. `X`, the TX half, is unstable until
+    /// R-CORE-26.
     pub fn serve<X: TxHalf, T: StreamTerms>(
         &mut self,
         tx: &mut X,
@@ -614,24 +635,49 @@ impl RepairPath {
 
     /// [`RepairPath::serve`] over the live routes of a routed publication
     /// (RP-11): `routes` holds, by route, the TX half of each live route
-    /// (`None` for one out of the live set or not open). Each repair
-    /// datagram is read once and submitted on every one of them, debited
-    /// once, at its first submission; a route that cannot take it skips
-    /// it, counted, and its receivers ask again by NAK. The job completes
-    /// once every live route has submitted or skipped each datagram. An
-    /// authenticated publication passes its `seal`: each copy is sealed in
-    /// its own TX frame, under a fresh envelope sequence (ADR-0086 section
-    /// 6), never on the shared read.
+    /// (`None` for one out of the live set or not open). Each repair datagram
+    /// is read once and submitted on every one of them, debited once, at its
+    /// first submission; a route that cannot take it skips it, counted, and its
+    /// receivers ask again by NAK. The job completes once every live route has
+    /// submitted or skipped each datagram. An authenticated publication passes
+    /// its `seal`: each copy is sealed in its own TX frame, under a fresh
+    /// envelope sequence (ADR-0086 section 6), never on the shared read. `X`,
+    /// the TX half, is unstable until R-CORE-26.
     pub fn serve_routes<X: TxHalf, T: StreamTerms>(
+        &mut self,
+        routes: &mut [Option<&mut X>],
+        readers: &mut [LaneReader<T>],
+        limits: (&[u64], &[bool]),
+        budget: &mut RepairBudget,
+        now: u64,
+        seal: Option<&mut (dyn DatagramSeal + 'static)>,
+    ) -> Report {
+        self.serve_guarded(routes, readers, limits, budget, now, (seal, None))
+    }
+
+    /// [`RepairPath::serve_routes`] of a publication whose first sends pass
+    /// `guard`. A datagram that has not provably left passes it too, at its
+    /// exposure on each route, and pays its rate once (karyos#1635), unless it
+    /// was paid for before (karyos#1664). One that
+    /// the rate cannot pay for waits with its cursor, and so do the lane's
+    /// other jobs in the same unsent range, and the first sends of every
+    /// lane, until it leaves or ends; other repairs go on.
+    pub(crate) fn serve_guarded<X: TxHalf, T: StreamTerms>(
         &mut self,
         routes: &mut [Option<&mut X>],
         readers: &mut [LaneReader<T>],
         (sent_high, closed): (&[u64], &[bool]),
         budget: &mut RepairBudget,
         now: u64,
-        seal: Option<&mut (dyn DatagramSeal + 'static)>,
+        (seal, guard): (
+            Option<&mut (dyn DatagramSeal + 'static)>,
+            Option<&mut GuardGate>,
+        ),
     ) -> Report {
+        let guard = RefCell::new(guard);
+        let waiting = Cell::new(None);
         let mut read = ReadView {
+            guard: &guard,
             readers,
             sent_high,
             closed,
@@ -639,9 +685,12 @@ impl RepairPath {
             loads: budget.loads,
         };
         let mut submit = SubmitView {
+            guard: &guard,
+            waiting: &waiting,
             routes,
             seal,
             queues: self.queues,
+            lost: &mut self.lost,
             route_counts: &mut self.route_counts,
             scratch: &self.scratch,
             report: &mut self.report,
@@ -653,9 +702,12 @@ impl RepairPath {
             counts: &mut self.counts,
             now,
         };
-        let report = self
-            .scheduler
-            .serve(&mut self.jobs, *budget, &mut read, &mut submit, now);
+        let report = self.scheduler.serve_waiting(
+            &mut self.jobs,
+            *budget,
+            (&mut read, &mut submit, &waiting),
+            now,
+        );
         // Served bytes never exceed the budget the call was given.
         let bytes = report.lanes.iter().try_fold(0u64, |sum, lane| {
             sum.checked_add(lane.served_bytes)?
@@ -665,6 +717,11 @@ impl RepairPath {
             .and_then(|bytes| budget.bytes.checked_sub(bytes))
             .unwrap_or(0);
         budget.loads = read.loads;
+        // A call that its budget or backpressure ended may not have come to
+        // a repair that waits: its wait goes on.
+        if let Some(guard) = guard.into_inner() {
+            guard.end_repairs(self.jobs.any_unpaid());
+        }
         report
     }
 
@@ -693,7 +750,8 @@ impl RepairPath {
 }
 
 /// The lane reads of one call.
-struct ReadView<'a, T: StreamTerms> {
+struct ReadView<'a, 'g, T: StreamTerms> {
+    guard: &'a RefCell<Option<&'g mut GuardGate>>,
     readers: &'a mut [LaneReader<T>],
     sent_high: &'a [u64],
     /// Lanes whose guard closed.
@@ -703,7 +761,34 @@ struct ReadView<'a, T: StreamTerms> {
     loads: u32,
 }
 
-impl<T: StreamTerms> RepairRead for ReadView<'_, T> {
+impl<T: StreamTerms> ReadView<'_, '_, T> {
+    /// The leading whole frames of `bytes`, read at `from` on `lane`, that
+    /// one repair may hold: all of them, unless they may be a first exposure
+    /// that starts more messages than the rate ever grants at once.
+    fn payable(&self, lane: usize, (from, next): (u64, u64), bytes: &[u8]) -> (usize, u64) {
+        let whole = (bytes.len(), next);
+        let Ok(guard) = self.guard.try_borrow() else {
+            return whole;
+        };
+        let Some(burst) = guard
+            .as_deref()
+            .filter(|guard| guard.unsent(lane, from, next).is_some())
+            .and_then(GuardGate::message_burst)
+        else {
+            return whole;
+        };
+        let (_, end) = messages_within(bytes, burst);
+        if end >= bytes.len() {
+            return whole;
+        }
+        u64::try_from(end)
+            .ok()
+            .and_then(|end| from.checked_add(end))
+            .map_or(whole, |next| (end, next))
+    }
+}
+
+impl<T: StreamTerms> RepairRead for ReadView<'_, '_, T> {
     fn head(&mut self, lane: u8, from: u64, end: Option<u64>) -> Result<Head, RepairReadError> {
         let index = usize::from(lane);
         if self.closed.get(index).copied().unwrap_or(false) {
@@ -748,6 +833,9 @@ impl<T: StreamTerms> RepairRead for ReadView<'_, T> {
         };
         let (len, head) = match result {
             Ok(ReadOutcome::Copied { len, next }) => {
+                let (len, next) = scratch.bytes.get(..len).map_or((len, next), |bytes| {
+                    self.payable(index, (from, next), bytes)
+                });
                 let aligned = u32::try_from(len)
                     .ok()
                     .and_then(|len| align_frame(len).ok())
@@ -793,12 +881,17 @@ impl<T: StreamTerms> RepairRead for ReadView<'_, T> {
 }
 
 /// The repair queues and the ERR list of one call.
-struct SubmitView<'a, 'b, X: TxHalf> {
+struct SubmitView<'a, 'b, 'g, X: TxHalf> {
+    guard: &'a RefCell<Option<&'g mut GuardGate>>,
+    /// Where a submission says why its datagram was not sent.
+    waiting: &'a Cell<Option<Waiting>>,
     /// The live routes' TX halves, by route.
     routes: &'a mut [Option<&'b mut X>],
     /// An authenticated publication's sealer.
     seal: Option<&'a mut (dyn DatagramSeal + 'static)>,
     queues: [Option<TxQueueId>; MAX_ROUTES],
+    /// See [`RepairPath::queue_lost`].
+    lost: &'a mut [bool; MAX_ROUTES],
     route_counts: &'a mut [RouteRepairCounts; MAX_ROUTES],
     scratch: &'a RefCell<Scratch>,
     report: &'a mut TxReport,
@@ -811,14 +904,40 @@ struct SubmitView<'a, 'b, X: TxHalf> {
     now: u64,
 }
 
-/// The gate of repair traffic: every candidate is permitted. A guarded
-/// publication's close holds its repairs before this gate: the lanes in
-/// `closed`, read from a fresh load of the guard word each cycle, read
-/// nothing (GC-6).
-struct RepairGate;
+/// A repair that may be the first exposure of what it holds.
+struct FirstExposure<'a> {
+    guard: &'a mut GuardGate,
+    lane: usize,
+    /// Its bytes and the messages it starts, as a first send is charged.
+    cost: (u64, u64),
+    /// It takes tokens: it was not paid for before.
+    charge: bool,
+    /// It was paid for before, or a copy on an earlier route paid.
+    paid: bool,
+}
 
-impl SenderGate for RepairGate {
+/// The gate of repair traffic: every candidate is permitted, unless it may
+/// be a first exposure, which passes its guard as a first send does. A
+/// guarded publication's close holds the others before this gate: the lanes
+/// in `closed`, read from a fresh load of the guard word each cycle, read
+/// nothing (GC-6).
+struct RepairGate<'a, 'g>(Option<&'a mut FirstExposure<'g>>);
+
+impl SenderGate for RepairGate<'_, '_> {
+    fn handed_over(&mut self, handoff: karyos_io::backend::Handoff) {
+        if let Some(first) = self.0.as_deref_mut() {
+            first.guard.handed_over(handoff);
+        }
+    }
+
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
+        if let Some(first) = self.0.as_deref_mut()
+            && !first
+                .guard
+                .check_repair(first.lane, first.cost, &mut first.paid)
+        {
+            return GateDecision::Deny;
+        }
         match u16::try_from(candidate.tokens.len())
             .ok()
             .and_then(NonZeroU16::new)
@@ -855,14 +974,16 @@ fn cancel<X: TxHalf>(
 
 /// Copies `bytes` into `queue` on `tx`, sealed under `seal` when the
 /// publication is authenticated, and submits it: one route's submission of
-/// a repair datagram.
+/// a repair datagram. `refused` is set when it was not the moment that kept
+/// it back (the gate, no room, an interrupted call, an earlier datagram's
+/// error, a link that is down): it may never leave as it is.
 fn submit_on<X: TxHalf>(
     tx: &mut X,
     queue: TxQueueId,
     bytes: &[u8],
     seal: Option<&mut (dyn DatagramSeal + 'static)>,
-    report: &mut TxReport,
-    counts: &mut RepairCounts,
+    first: Option<&mut FirstExposure<'_>>,
+    (report, counts, refused): (&mut TxReport, &mut RepairCounts, &mut bool),
 ) -> Submit {
     let frames = bytes.len();
     // A sealer at its usage limit sends nothing; the job keeps its cursor.
@@ -886,7 +1007,10 @@ fn submit_on<X: TxHalf>(
     let len = match seal {
         Some(seal) => match seal.seal_datagram(frame.bytes_mut(), frames) {
             Some(len) => len,
-            None => return Submit::NotSubmitted,
+            None => {
+                *refused = true;
+                return Submit::NotSubmitted;
+            }
         },
         None => frames,
     };
@@ -898,6 +1022,7 @@ fn submit_on<X: TxHalf>(
         })
         .is_err()
     {
+        *refused = true;
         return Submit::NotSubmitted;
     }
     let _ = tx.flush(
@@ -906,7 +1031,7 @@ fn submit_on<X: TxHalf>(
             max_datagrams: NonZeroU16::MIN,
             max_bytes: u32::MAX,
         },
-        &mut RepairGate,
+        &mut RepairGate(first),
         report,
     );
     let mut outcome = None;
@@ -920,6 +1045,14 @@ fn submit_on<X: TxHalf>(
         // Not taken now: cancelled, so no stale repair waits; the job keeps
         // its cursor. A queue left faulted is retried.
         Some(TxItemOutcome::Pending { cause }) => {
+            *refused |= !matches!(
+                cause,
+                PendingCause::GateDenied
+                    | PendingCause::WouldBlock
+                    | PendingCause::NoBuffers
+                    | PendingCause::Interrupted
+                    | PendingCause::PeerError
+            );
             if !cancel(tx, queue, report, counts) {
                 return Submit::Broken;
             }
@@ -932,6 +1065,19 @@ fn submit_on<X: TxHalf>(
         None => {
             let _ = cancel(tx, queue, report, counts);
             Submit::Broken
+        }
+    }
+}
+
+/// Whether only a reset brings `queue` back, after a submission on it with
+/// `outcome`. An item of unknown exposure faults its queue for good. Otherwise
+/// the backend says so ([`super::only_reset_clears`]).
+fn is_lost<X: TxHalf>(tx: &mut X, queue: TxQueueId, outcome: Submit) -> bool {
+    match outcome {
+        Submit::Submitted => false,
+        Submit::Uncertain => true,
+        Submit::NotSubmitted | Submit::NoRoom | Submit::Broken => {
+            super::only_reset_clears(tx, queue)
         }
     }
 }
@@ -960,8 +1106,8 @@ fn rank(outcome: Submit) -> u8 {
     }
 }
 
-impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, X> {
-    fn submit(&mut self, lane: u8, _job: JobRef, from: u64, _head: Head) -> Submit {
+impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
+    fn submit(&mut self, lane: u8, _job: JobRef, from: u64, head: Head) -> Submit {
         let Ok(scratch) = self.scratch.try_borrow() else {
             return Submit::Broken;
         };
@@ -976,7 +1122,43 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, X> {
         let Some(bytes) = scratch.bytes.get(..len) else {
             return Submit::Broken;
         };
+        let Ok(mut guard) = self.guard.try_borrow_mut() else {
+            return Submit::Broken;
+        };
+        let mut first = None;
+        let index = usize::from(lane);
+        if let Some(guard) = guard.as_deref_mut()
+            && guard.unsent(index, from, head.next()).is_some()
+        {
+            if !guard.can_note(index, from, head.next()) {
+                self.waiting
+                    .set(from.checked_add(1).map(|end| Waiting::Gate((from, end))));
+                return Submit::NotSubmitted;
+            }
+            // A canonical record starts no message, as in a first send.
+            let messages = match head {
+                Head::Data { .. } => messages_within(bytes, u64::MAX).0,
+                Head::Record { .. } => 0,
+            };
+            let cost = (u64::try_from(len).unwrap_or(u64::MAX), messages);
+            // What may have left was paid for (karyos#1664).
+            let unpaid = guard.unpaid(index, from, head.next());
+            if let Some(range) = unpaid
+                && !guard.affords_repair(cost.0, cost.1)
+            {
+                self.waiting.set(Some(Waiting::Rate(range)));
+                return Submit::NotSubmitted;
+            }
+            first = Some(FirstExposure {
+                guard,
+                lane: index,
+                cost,
+                charge: unpaid.is_some(),
+                paid: unpaid.is_none(),
+            });
+        }
         let mut best: Option<Submit> = None;
+        let mut refused = false;
         for (index, tx) in self.routes.iter_mut().enumerate() {
             let queue = self.queues.get(index).copied().flatten();
             let (Some(tx), Some(queue)) = (tx.as_deref_mut(), queue) else {
@@ -993,9 +1175,16 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, X> {
                 queue,
                 bytes,
                 self.seal.as_deref_mut(),
-                self.report,
-                self.counts,
+                first.as_mut(),
+                (self.report, self.counts, &mut refused),
             );
+            if let Some(lost) = self.lost.get_mut(index)
+                && !*lost
+                && is_lost(tx, queue, outcome)
+            {
+                *lost = true;
+                self.counts.bump(|c| &mut c.queues_lost);
+            }
             if let Some(counts) = self.route_counts.get_mut(index) {
                 match outcome {
                     Submit::Submitted => counts.bump(|c| &mut c.submitted),
@@ -1012,8 +1201,19 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, X> {
         }
         // No live route with a repair queue: as one path without one.
         let outcome = best.unwrap_or(Submit::Broken);
-        if outcome == Submit::Submitted {
-            self.counts.bump(|c| &mut c.submitted);
+        if let Some(first) = first {
+            if matches!(outcome, Submit::Submitted | Submit::Uncertain) {
+                let left = outcome == Submit::Submitted;
+                let range = (from, head.next());
+                first.guard.repaired(first.lane, range, left);
+            } else if first.charge && first.paid {
+                first.guard.refund_repair(first.cost.0, first.cost.1);
+            }
+        }
+        match outcome {
+            Submit::Submitted => self.counts.bump(|c| &mut c.submitted),
+            Submit::NotSubmitted if refused => self.waiting.set(Some(Waiting::Refused)),
+            _ => {}
         }
         outcome
     }

@@ -29,9 +29,9 @@ use std::sync::{Arc, Mutex};
 
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
-    Authority, BackendEpoch, Commit, Exposure, FlushRequest, FlushStop, GateDecision, PendingCause,
-    RouteId, SenderGate, SenderToken, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId,
-    TxReport,
+    Authority, BackendEpoch, ClaimError, Commit, Exposure, FlushRequest, FlushStop, GateDecision,
+    PendingCause, QueueError, RouteId, SenderGate, SenderToken, TxFrame, TxItemOutcome, TxOptions,
+    TxQueueConfig, TxQueueId, TxReport,
 };
 use karyos_protocol::network::{Control, MAX_CONTROL_LENGTH};
 
@@ -349,6 +349,11 @@ pub enum ControlSendError {
     Claim,
     /// The kernel did not take it.
     Unsent,
+    /// The send buffer had no room for it, nor for any other.
+    NoRoom,
+    /// The kernel had no buffers for it (`ENOBUFS`). That can be so for one
+    /// destination alone.
+    NoBuffers,
     /// Its exposure is unknown: the backend reported a result outside its
     /// documented range (it may have left).
     Uncertain,
@@ -884,6 +889,14 @@ impl ControlRoutes {
             .map(|epoch| (epoch, refusal))
     }
 
+    /// The open queue to `address` (tests).
+    #[cfg(test)]
+    pub(crate) fn queue_to(&self, address: SocketAddr) -> Option<TxQueueId> {
+        let mut open = self.entries.iter().filter(|entry| !entry.closing);
+        open.find(|entry| entry.address == address)
+            .map(|entry| entry.queue)
+    }
+
     /// The cached destinations, oldest use first (tests).
     #[cfg(test)]
     pub(crate) fn cached(&self) -> Vec<SocketAddr> {
@@ -931,13 +944,13 @@ impl ControlRoutes {
         }
     }
 
-    /// The sender's duty at `now`: closes again the entries evicted with
-    /// frames in flight (each cycle, however many controls it sends). One
-    /// that closes leaves the cache; a close error, or
-    /// [`CONTROL_CLOSE_TIMEOUT`] in flight from the first duty that found
-    /// it so, counts as a failed close; otherwise it keeps its place. Then
-    /// the controls waiting go, in order. A half of another epoch dropped
-    /// them all in its reset.
+    /// The sender's duty at `now`: closes again the entries evicted with frames
+    /// in flight (each cycle, however many controls it sends). One that closes
+    /// leaves the cache; a close error, or [`CONTROL_CLOSE_TIMEOUT`] in flight
+    /// from the first duty that found it so, counts as a failed close;
+    /// otherwise it keeps its place. Then the controls waiting go, in order. A
+    /// half of another epoch dropped them all in its reset. `X`, the TX half,
+    /// is unstable until R-CORE-26.
     pub fn close_lingering<X: TxHalf>(&mut self, tx: &mut X, now: u64) {
         if self.epoch != Some(tx.capabilities().epoch) {
             self.entries.clear();
@@ -1184,12 +1197,11 @@ impl ControlRoutes {
             ControlSendError::Route
         })?;
         let queue = tx
-            .open_queue(TxQueueConfig {
-                authority: Authority::FIRST,
+            .open_queue(TxQueueConfig::new(
+                Authority::FIRST,
                 route,
-                max_pending: NonZeroU16::new(CONTROL_QUEUE_DEPTH).unwrap_or(NonZeroU16::MIN),
-                etf: None,
-            })
+                NonZeroU16::new(CONTROL_QUEUE_DEPTH).unwrap_or(NonZeroU16::MIN),
+            ))
             .map_err(|error| {
                 if super::data::fanout::queue_limit(error) {
                     self.refusal.limited = true;
@@ -1224,7 +1236,7 @@ impl ControlRoutes {
     ///
     /// The controls waiting go first, so none to the same destination is
     /// overtaken: a receiver never sees a control before the ANNOUNCE it
-    /// refers to (#847).
+    /// refers to (#847). `X`, the TX half, is unstable until R-CORE-26.
     ///
     /// # Errors
     ///
@@ -1244,11 +1256,12 @@ impl ControlRoutes {
         self.send_now(tx, address, control, false)
     }
 
-    /// [`ControlRoutes::send`] of a reply to a REGISTER or to a
-    /// registrant's first SM: its route, when it opens one, is transient
-    /// (karyos#977). Transient routes hold at most half the cache, at
-    /// least one, and make room only by evicting the least recently used
-    /// transient route; with none to evict the reply is refused `Blocked`.
+    /// [`ControlRoutes::send`] of a reply to a REGISTER or to a registrant's
+    /// first SM: its route, when it opens one, is transient (karyos#977).
+    /// Transient routes hold at most half the cache, at least one, and make
+    /// room only by evicting the least recently used transient route; with none
+    /// to evict the reply is refused `Blocked`. `X`, the TX half, is unstable
+    /// until R-CORE-26.
     ///
     /// # Errors
     ///
@@ -1266,11 +1279,11 @@ impl ControlRoutes {
         self.send_now(tx, address, control, true)
     }
 
-    /// [`ControlRoutes::send`], except that a control refused because
-    /// every cached route is closing waits, in order behind those already
-    /// waiting, and goes at the next send or duty (#838): every
-    /// destination gets it. `Ok(false)` when it waits; one past the
-    /// waiting queue's room is dropped and counted, `Blocked`.
+    /// [`ControlRoutes::send`], except that a control refused because every
+    /// cached route is closing waits, in order behind those already waiting,
+    /// and goes at the next send or duty (#838): every destination gets it.
+    /// `Ok(false)` when it waits; one past the waiting queue's room is dropped
+    /// and counted, `Blocked`. `X`, the TX half, is unstable until R-CORE-26.
     ///
     /// # Errors
     ///
@@ -1311,13 +1324,13 @@ impl ControlRoutes {
         }
     }
 
-    /// [`ControlRoutes::send`] of a control on an authenticated channel:
-    /// sealed by `seal` in the domain its kind belongs to (ADR-0086
-    /// section 7a), encoded and sealed afresh at the send, so every
-    /// transmission takes a fresh envelope sequence. A sealed control never
-    /// waits for a later cycle; while another control to `address` waits
-    /// it is refused `Blocked`, and one that cannot be sealed is refused
-    /// `Encode` without anything being queued.
+    /// [`ControlRoutes::send`] of a control on an authenticated channel: sealed
+    /// by `seal` in the domain its kind belongs to (ADR-0086 section 7a),
+    /// encoded and sealed afresh at the send, so every transmission takes a
+    /// fresh envelope sequence. A sealed control never waits for a later cycle;
+    /// while another control to `address` waits it is refused `Blocked`, and
+    /// one that cannot be sealed is refused `Encode` without anything being
+    /// queued. `X`, the TX half, is unstable until R-CORE-26.
     ///
     /// # Errors
     ///
@@ -1373,8 +1386,9 @@ impl ControlRoutes {
         self.send_bytes(tx, address, encoded, transient)
     }
 
-    /// Sends prepared datagram bytes to `address`: a control sealed or
-    /// signed by its owner, never encoded here.
+    /// Sends prepared datagram bytes to `address`: a control sealed or signed
+    /// by its owner, never encoded here. `X`, the TX half, is unstable until
+    /// R-CORE-26.
     ///
     /// # Errors
     ///
@@ -1407,8 +1421,12 @@ impl ControlRoutes {
                 .iter()
                 .any(|entry| entry.address == address && !entry.closing && !entry.transient);
         let queue = self.queue(tx, address, transient)?;
+        // A half that waits for its link, or for the end of its reset, which
+        // drops every queue anyway (karyos#1631).
+        let mut inactive = false;
         let claimed = tx
             .claim_tx(queue, encoded.len())
+            .map_err(|error| inactive = error == ClaimError::NotActive)
             .ok()
             .and_then(|mut frame| {
                 frame
@@ -1424,8 +1442,10 @@ impl ControlRoutes {
                     .ok()
             });
         if claimed.is_none() {
-            // Nothing was queued: a protected route stays as it was.
-            if !protected {
+            // Nothing was queued: a protected route stays as it was, unless
+            // only a reset brings its queue back (karyos#1669), and so does any
+            // while the half is not active.
+            if !inactive && (!protected || super::only_reset_clears(tx, queue)) {
                 self.evict(tx, queue);
             }
             return Err(ControlSendError::Claim);
@@ -1443,14 +1463,28 @@ impl ControlRoutes {
         // which a cancellation does not clear: the next control on it
         // would stop at the fault and be dropped (karyos#1016). Such a
         // queue is evicted even on a protected route; only ordinary
-        // backpressure keeps the queue and cancels in place.
-        let mut faulted = matches!(
-            flushed.stop,
-            FlushStop::Faulted(_) | FlushStop::Queue(_) | FlushStop::Failed(_)
-        );
+        // backpressure keeps the queue and cancels in place. So does a half
+        // that waits for its link, on any route: the flush returned the
+        // control (karyos#1631).
+        let inactive = flushed.stop == FlushStop::Queue(QueueError::NotActive);
+        let mut faulted = !inactive
+            && matches!(
+                flushed.stop,
+                FlushStop::Faulted(_) | FlushStop::Queue(_) | FlushStop::Failed(_)
+            );
         let (mut sent, mut unknown) = (false, false);
+        let mut waits = None;
         while let Some(entry) = self.report.pop_front() {
             sent |= matches!(entry.outcome, TxItemOutcome::Submitted { .. });
+            match entry.outcome {
+                TxItemOutcome::Pending {
+                    cause: PendingCause::WouldBlock,
+                } => waits = Some(ControlSendError::NoRoom),
+                TxItemOutcome::Pending {
+                    cause: PendingCause::NoBuffers,
+                } => waits = Some(ControlSendError::NoBuffers),
+                _ => {}
+            }
             unknown |= matches!(entry.outcome, TxItemOutcome::Unknown);
             faulted |= matches!(
                 entry.outcome,
@@ -1466,7 +1500,7 @@ impl ControlRoutes {
         // backpressure a protected route keeps its queue and route, and
         // the unsent reply is cancelled in place; otherwise the queue is
         // evicted, so no stale control waits.
-        if protected && !faulted {
+        if (protected || inactive) && !faulted {
             self.discard(tx, queue);
         } else {
             self.evict(tx, queue);
@@ -1474,7 +1508,7 @@ impl ControlRoutes {
         Err(if unknown {
             ControlSendError::Uncertain
         } else {
-            ControlSendError::Unsent
+            waits.unwrap_or(ControlSendError::Unsent)
         })
     }
 }

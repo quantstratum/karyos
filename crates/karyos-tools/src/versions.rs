@@ -12,9 +12,11 @@
 //! (a closed pipe) is a nonzero exit, never a panic.
 //!
 //! Each version carries the id of the rule a reader compares it under,
-//! defined in `versions.md`: `exact` (the same number on both sides) and
+//! defined in `versions.md`: `exact` (the same number on both sides),
 //! `exact-0y-min-patch` (owner item 48: the exact `0.y` line and a
-//! library patch at least the header's). A new field is additive and
+//! library patch at least the header's) and `exact-major-min-minor` (the
+//! same major, and a minor of the core at least the backend's; ADR-0147). A
+//! new field is additive and
 //! keeps [`SCHEMA_VERSION`]; removing a field or changing its meaning
 //! increments it.
 
@@ -22,6 +24,10 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::ExitCode;
+
+use karyos_io::backend::driver::{ContractVersion, SERVED_CONTRACT, SERVED_CONTRACT_RELEASED};
+
+use crate::config::IoSchema;
 
 /// The name of the output's own schema.
 pub const SCHEMA: &str = "karyos-versions";
@@ -68,18 +74,31 @@ pub struct Versions {
     pub archive_durable: u16,
     /// The `karyosd` configuration file schema version.
     pub config: u32,
+    /// Unstable until R-CORE-26. The version of the contract that the core
+    /// serves a backend of another crate on.
+    pub backend_contract: ContractVersion,
+    /// Unstable until R-CORE-26. Whether that version is released: until then
+    /// the contract can change under the same number.
+    pub backend_contract_released: bool,
     /// The backends the core knows, compiled or not.
     pub backends: [Backend; 5],
     /// The cargo features of this crate enabled in the build.
     pub features: &'static [&'static str],
 }
 
-/// The versions of this build, from their source constants.
+/// The versions of this build, from their source constants. The backends are
+/// what `karyosd` can select (sockets, on Linux and macOS).
 #[must_use]
 pub fn current() -> Versions {
-    // What this build's daemon can select: the backends its schema
-    // registers (the sockets backend on Linux and macOS).
-    let registered = crate::config::IoSchema::core().names();
+    current_with(&IoSchema::core())
+}
+
+/// Unstable until R-CORE-26. [`current`] for a driver binary with backends of
+/// its own: a backend of [`BACKENDS`] is compiled when `schema` registers it,
+/// and one of another name is not listed.
+#[must_use]
+pub fn current_with(schema: &IoSchema) -> Versions {
+    let registered = schema.names();
     Versions {
         core: karyos::CORE_VERSION,
         admission: karyos::PROTOCOL_VERSION,
@@ -95,6 +114,8 @@ pub fn current() -> Versions {
         capture_contract: karyos_archive::group::record::CONTRACT_VERSION,
         archive_durable: karyos_archive::durable::VERSION,
         config: crate::config::SCHEMA_VERSION,
+        backend_contract: SERVED_CONTRACT,
+        backend_contract_released: SERVED_CONTRACT_RELEASED,
         backends: BACKENDS.map(|name| Backend {
             name,
             compiled: registered.contains(&name),
@@ -122,6 +143,7 @@ impl Versions {
                 r#""c_abi":{{"version":"{}.{}.{}","rule":"exact-0y-min-patch"}},"#,
                 r#""wire":{{"frame":{},"archive_control":{},"cluster_log":{},"group_record":{},"capture_contract":{},"archive_durable":{},"rule":"exact"}},"#,
                 r#""config":{{"schema_version":{},"rule":"exact"}},"#,
+                r#""backend_contract":{{"version":"{}","released":{},"rule":"exact-major-min-minor"}},"#,
                 r#""backends":["#
             ),
             SCHEMA,
@@ -139,6 +161,8 @@ impl Versions {
             self.capture_contract,
             self.archive_durable,
             self.config,
+            self.backend_contract,
+            self.backend_contract_released,
         );
         for (index, backend) in self.backends.iter().enumerate() {
             let separator = if index == 0 { "" } else { "," };
@@ -175,12 +199,22 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    intercept_with(args, &IoSchema::core())
+}
+
+/// Unstable until R-CORE-26. [`intercept`] with the versions of
+/// [`current_with`].
+pub fn intercept_with<I, S>(args: I, schema: &IoSchema) -> Option<ExitCode>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     if !asked(args) {
         return None;
     }
     let mut out = std::io::stdout().lock();
     let written = out
-        .write_all(current().json().as_bytes())
+        .write_all(current_with(schema).json().as_bytes())
         .and_then(|()| out.flush());
     Some(if written.is_ok() {
         ExitCode::SUCCESS
@@ -216,6 +250,8 @@ mod tests {
         );
         assert_eq!(versions.archive_durable, karyos_archive::durable::VERSION);
         assert_eq!(versions.config, crate::config::SCHEMA_VERSION);
+        assert_eq!(versions.backend_contract, SERVED_CONTRACT);
+        assert_eq!(versions.backend_contract_released, SERVED_CONTRACT_RELEASED);
     }
 
     /// The C ABI version is the header's, as the package script reads it.
@@ -253,6 +289,7 @@ mod tests {
             r#"{"name":"ef_vi","compiled":false}"#,
             r#"{"name":"dpdk","compiled":false}"#,
             r#""config":{"schema_version":1,"rule":"exact"}"#,
+            r#""backend_contract":{"version":"1.0","released":false,"rule":"exact-major-min-minor"}"#,
         ] {
             assert!(json.contains(field), "{field} in {json}");
         }
@@ -271,6 +308,30 @@ mod tests {
             json.contains(r#"{"name":"sockets","compiled":true}"#),
             "{json}"
         );
+    }
+
+    /// With a schema, the backends are those that it registers.
+    #[test]
+    fn a_schema_names_the_compiled_backends() {
+        struct Dpdk;
+        impl crate::config::IoBackend for Dpdk {
+            const NAME: &'static str = "dpdk";
+            type Table = ();
+            fn validate((): &()) -> Result<(), crate::config::TableError> {
+                Ok(())
+            }
+            fn capabilities() -> &'static [&'static str] {
+                &[]
+            }
+        }
+        let mut schema = IoSchema::empty();
+        schema.register::<Dpdk>().unwrap();
+        let versions = current_with(&schema);
+        for backend in versions.backends {
+            assert_eq!(backend.compiled, backend.name == "dpdk", "{backend:?}");
+        }
+        assert_eq!(versions.core, current().core);
+        assert!(!current().backends[4].compiled);
     }
 
     #[test]

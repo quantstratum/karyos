@@ -11,6 +11,8 @@
 //!   pass, or are marked inconsistent after a bounded number of attempts.
 //! - The driver counters, grouped by their key words: the driver-wide
 //!   ones first, then those of each stream lane.
+//! - The counters that the driver's network backend names, when it has any
+//!   (R-CORE-5).
 //! - Per stream lane, the limit, head and floor, the publisher headroom
 //!   (limit minus head), and each subscriber's position and lag (head minus
 //!   position). Differences are checked and signed, so a mixed sample
@@ -21,9 +23,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use karyos_sys::counters::{
-    CellRead, CounterMetadata, CountersReader, KIND_CLIENT, KIND_PUBLICATION, KIND_SUBSCRIBER,
-    PassRead, TYPE_APPLICATION_EVENT, TYPE_APPLICATION_GAUGE, TYPE_POSITION, TYPE_TRACE_POINT,
-    read_pass,
+    CellRead, CounterKeys, CounterMetadata, CountersReader, KIND_CLIENT, KIND_PUBLICATION,
+    KIND_SUBSCRIBER, PassRead, TYPE_APPLICATION_EVENT, TYPE_APPLICATION_GAUGE, TYPE_BACKEND_EVENT,
+    TYPE_BACKEND_GAUGE, TYPE_GAUGE, TYPE_POSITION, TYPE_TIMESTAMP, TYPE_TRACE_POINT, read_pass,
 };
 use karyos_sys::host_clock::age_ns;
 
@@ -76,11 +78,23 @@ fn label(metadata: &CounterMetadata) -> String {
     String::from_utf8_lossy(metadata.label()).into_owned()
 }
 
-/// The index of the driver-wide cell labelled `name`.
-fn fixed(reader: &CountersReader, name: &str) -> Option<usize> {
+/// Type and label of the driver's pass epoch, and of the time of its last pass.
+const EPOCH: (u64, &str) = (TYPE_GAUGE, "positions epoch");
+const SAMPLED_AT: (u64, &str) = (TYPE_TIMESTAMP, "positions sampled at");
+
+/// Whether `metadata` is that of the driver's own driver-wide counter of this
+/// type and label. A backend can use the label too, with a type of its own.
+fn is_fixed(metadata: &CounterMetadata, (type_id, name): (u64, &str)) -> bool {
+    metadata.type_id == type_id
+        && metadata.keys == CounterKeys::DRIVER
+        && metadata.label() == name.as_bytes()
+}
+
+/// The index of the driver-wide cell `wanted`.
+fn fixed(reader: &CountersReader, wanted: (u64, &str)) -> Option<usize> {
     (0..reader.capacity()).find(|&index| {
         matches!(reader.read(index), CellRead::Allocated { metadata, .. }
-            if metadata.label() == name.as_bytes() && metadata.keys.stream == 0)
+            if is_fixed(&metadata, wanted))
     })
 }
 
@@ -108,7 +122,7 @@ struct Positions {
 #[must_use]
 pub fn report(counters: &CountersReader, client_counters: &CountersReader, now: u64) -> String {
     let mut out = String::new();
-    let epoch = fixed(counters, "positions epoch");
+    let epoch = fixed(counters, EPOCH);
     let read = read_pass(
         // No epoch cell (a region from before positions): one read, shown
         // consistent, as nothing can be mixed.
@@ -127,14 +141,14 @@ pub fn report(counters: &CountersReader, client_counters: &CountersReader, now: 
     // Read with the cells, inside the pass. A completed pass has a
     // positive epoch. A timestamp ahead of the reader's clock has age zero
     // ("Timestamps"), never an underflow.
-    let fixed_value = |name: &str| {
+    let fixed_value = |wanted| {
         cells
             .iter()
-            .find(|(metadata, _)| metadata.label() == name.as_bytes() && metadata.keys.stream == 0)
+            .find(|(metadata, _)| is_fixed(metadata, wanted))
             .map(|(_, value)| *value)
     };
-    let sampled = fixed_value("positions epoch").is_some_and(|epoch| epoch > 0);
-    let age = fixed_value("positions sampled at").map(|at| age_ns(now, at));
+    let sampled = fixed_value(EPOCH).is_some_and(|epoch| epoch > 0);
+    let age = fixed_value(SAMPLED_AT).map(|at| age_ns(now, at));
     let _ = writeln!(
         out,
         "sample: {}, {}",
@@ -153,11 +167,16 @@ pub fn report(counters: &CountersReader, client_counters: &CountersReader, now: 
 
     let mut groups: BTreeMap<Keys, Group> = BTreeMap::new();
     let mut lanes: BTreeMap<Lane, Positions> = BTreeMap::new();
+    let mut backend = Group::new();
     for (metadata, value) in &cells {
         let keys = metadata.keys;
         // The driver's copy of a trace point (karyos#869) is a name, not a
         // counter: its value is an id.
         if metadata.type_id == TYPE_TRACE_POINT {
+            continue;
+        }
+        if matches!(metadata.type_id, TYPE_BACKEND_EVENT | TYPE_BACKEND_GAUGE) {
+            backend.push((label(metadata), *value));
             continue;
         }
         if metadata.type_id != TYPE_POSITION {
@@ -190,6 +209,13 @@ pub fn report(counters: &CountersReader, client_counters: &CountersReader, now: 
             );
         }
         for (label, value) in counters {
+            let _ = writeln!(out, "    {label:<40} {value}");
+        }
+    }
+
+    if !backend.is_empty() {
+        let _ = writeln!(out, "backend counters:");
+        for (label, value) in &backend {
             let _ = writeln!(out, "    {label:<40} {value}");
         }
     }
@@ -310,6 +336,52 @@ mod tests {
             on_required_loss: LossPolicy::Hold,
             conflation: None,
         }
+    }
+
+    /// R-CORE-5: the counters of a backend have a heading of their own, and only
+    /// when there are any. Names that the driver uses too change nothing else,
+    /// also when the backend's cells come first in the region.
+    #[test]
+    fn a_report_shows_the_counters_of_a_backend_apart() {
+        let clients = karyos_sys::counters::counters(1).unwrap().1;
+        let made = |names: &[(u64, &str)]| {
+            let (mut manager, reader) = karyos_sys::counters::counters(8).unwrap();
+            let own: Vec<_> = names
+                .iter()
+                .map(|(type_id, name)| manager.allocate(*type_id, name).unwrap())
+                .collect();
+            for cell in &own {
+                cell.set(7);
+            }
+            let epoch = manager.allocate(TYPE_GAUGE, "positions epoch").unwrap();
+            let at = manager
+                .allocate(TYPE_TIMESTAMP, "positions sampled at")
+                .unwrap();
+            epoch.set(2);
+            at.set(1_000);
+            report(&reader, &clients, 3_000)
+        };
+        let usual = made(&[]);
+        assert!(
+            usual.starts_with("sample: age 0.002000 ms, consistent\n"),
+            "{usual}"
+        );
+        assert!(!usual.contains("backend counters:"), "{usual}");
+
+        // Read as the epoch, the 7 would make every pass inconsistent.
+        let shown = made(&[
+            (TYPE_BACKEND_GAUGE, "positions epoch"),
+            (TYPE_BACKEND_EVENT, "positions sampled at"),
+            (TYPE_BACKEND_EVENT, "frames sent"),
+        ]);
+        let (before, rest) = shown.split_once("backend counters:\n").unwrap();
+        let (own, after) = rest.split_once("streams:\n").unwrap();
+        assert_eq!(format!("{before}streams:\n{after}"), usual);
+        let expected: String = ["positions epoch", "positions sampled at", "frames sent"]
+            .iter()
+            .map(|name| format!("    {name:<40} 7\n"))
+            .collect();
+        assert_eq!(own, expected);
     }
 
     #[test]

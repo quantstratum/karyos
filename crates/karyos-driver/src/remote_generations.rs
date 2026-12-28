@@ -16,6 +16,7 @@
 //! charged. A fenced grant is never moved by a later cutover: its
 //! participant never reached that generation.
 
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::cnc::{CutoverState, Event as DriverEvent, StreamKey};
 use karyos_sys::log_buffer::{LossPolicy, SealState};
 use karyos_sys::registration;
@@ -23,7 +24,7 @@ use karyos_sys::registration;
 use crate::embedded::{EmbeddedDriver, StreamTerms};
 use crate::ledger::{Grant, GrantState, Participant};
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Reserves the successor of every sent remote grant of `stream`'s
     /// generation `predecessor`, after its cutover opened at `now`.
     pub(crate) fn open_remote_successors(&mut self, stream: u64, predecessor: u32, now: u64) {

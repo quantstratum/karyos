@@ -22,15 +22,25 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+
+/// The counts that a ring's ends share.
+#[derive(Debug, Default)]
+struct Slots {
+    /// The slots in use: occupied, or reserved.
+    used: AtomicUsize,
+    /// The items that the consumer has taken since the ring's creation,
+    /// modulo 2^64.
+    taken: AtomicU64,
+}
 
 /// A ring's producer. A ring may have several producer handles
 /// ([`RingSender::clone_sender`]) sharing its slots.
 #[derive(Debug)]
 pub struct RingSender<T> {
     channel: SyncSender<T>,
-    used: Arc<AtomicUsize>,
+    slots: Arc<Slots>,
     capacity: usize,
 }
 
@@ -38,7 +48,7 @@ pub struct RingSender<T> {
 #[derive(Debug)]
 pub struct RingReceiver<T> {
     channel: Receiver<T>,
-    used: Arc<AtomicUsize>,
+    slots: Arc<Slots>,
 }
 
 /// Every producer of a ring is gone.
@@ -62,7 +72,7 @@ pub enum PostError<T> {
 /// One slot of one ring, held for one item.
 #[derive(Debug)]
 pub struct Reservation {
-    used: Arc<AtomicUsize>,
+    slots: Arc<Slots>,
     spent: bool,
 }
 
@@ -71,16 +81,16 @@ pub struct Reservation {
 pub fn ring<T>(capacity: NonZeroUsize) -> (RingSender<T>, RingReceiver<T>) {
     let capacity = capacity.get();
     let (channel, receiver) = sync_channel(capacity);
-    let used = Arc::new(AtomicUsize::new(0));
+    let slots = Arc::new(Slots::default());
     (
         RingSender {
             channel,
-            used: Arc::clone(&used),
+            slots: Arc::clone(&slots),
             capacity,
         },
         RingReceiver {
             channel: receiver,
-            used,
+            slots,
         },
     )
 }
@@ -89,16 +99,18 @@ impl<T> RingSender<T> {
     /// Holds one slot for a later item; `None` when every slot is used.
     #[must_use]
     pub fn reserve(&self) -> Option<Reservation> {
-        let mut used = self.used.load(Ordering::Acquire);
+        let mut used = self.slots.used.load(Ordering::Acquire);
         loop {
             let next = used.checked_add(1).filter(|&next| next <= self.capacity)?;
-            match self
-                .used
-                .compare_exchange_weak(used, next, Ordering::Acquire, Ordering::Acquire)
-            {
+            match self.slots.used.compare_exchange_weak(
+                used,
+                next,
+                Ordering::Acquire,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => {
                     return Some(Reservation {
-                        used: Arc::clone(&self.used),
+                        slots: Arc::clone(&self.slots),
                         spent: false,
                     });
                 }
@@ -115,7 +127,7 @@ impl<T> RingSender<T> {
     /// freed), [`PostError::Gone`] when the consumer was dropped and
     /// [`PostError::Full`] for a broken invariant; the item comes back.
     pub fn post(&self, mut reservation: Reservation, item: T) -> Result<(), PostError<T>> {
-        if !Arc::ptr_eq(&reservation.used, &self.used) {
+        if !Arc::ptr_eq(&reservation.slots, &self.slots) {
             return Err(PostError::Foreign(item));
         }
         match self.channel.try_send(item) {
@@ -150,7 +162,7 @@ impl<T> RingSender<T> {
     pub fn clone_sender(&self) -> Self {
         Self {
             channel: self.channel.clone(),
-            used: Arc::clone(&self.used),
+            slots: Arc::clone(&self.slots),
             capacity: self.capacity,
         }
     }
@@ -161,12 +173,20 @@ impl<T> RingSender<T> {
         self.capacity
     }
 
+    /// How many items the consumer has taken so far, modulo 2^64. A producer
+    /// that found the slot of an item free again sees that item counted.
+    #[must_use]
+    pub(super) fn taken(&self) -> u64 {
+        self.slots.taken.load(Ordering::Relaxed)
+    }
+
     /// Slots neither occupied nor reserved (tests); `None` would be a
     /// count above the capacity.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn available(&self) -> Option<usize> {
-        self.capacity.checked_sub(self.used.load(Ordering::Acquire))
+        self.capacity
+            .checked_sub(self.slots.used.load(Ordering::Acquire))
     }
 }
 
@@ -179,7 +199,10 @@ impl<T> RingReceiver<T> {
     pub fn try_take(&self) -> Result<Option<T>, Disconnected> {
         match self.channel.try_recv() {
             Ok(item) => {
-                self.used.fetch_sub(1, Ordering::Release);
+                // Before the slot is free: a producer that fills the slot again
+                // also sees the item as taken.
+                self.slots.taken.fetch_add(1, Ordering::Relaxed);
+                self.slots.used.fetch_sub(1, Ordering::Release);
                 Ok(Some(item))
             }
             Err(TryRecvError::Empty) => Ok(None),
@@ -191,7 +214,7 @@ impl<T> RingReceiver<T> {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if !self.spent {
-            self.used.fetch_sub(1, Ordering::Release);
+            self.slots.used.fetch_sub(1, Ordering::Release);
         }
     }
 }

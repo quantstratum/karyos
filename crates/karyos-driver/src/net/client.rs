@@ -43,6 +43,7 @@
 use std::sync::Arc;
 
 use karyos_client::link::ClientLink;
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::channel::{ChannelConfig, CommonConfig, Media};
 use karyos_protocol::cnc::{
     Command, ErrorCode, Event as DriverEvent, RequestId, Response, StreamKey, SubscriberRole,
@@ -216,7 +217,7 @@ pub(crate) fn valid_network(network: &crate::net::NetworkConfig, max_clients: us
         })
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Serves `AddNetworkPublication` (W5b): with `concurrent`, a
     /// concurrent handle on lane 0 of a `karyos:ipc` stream (M11). With
     /// `roles` (`AddNetworkPublicationWithRoles`, karyos#637), a network

@@ -56,7 +56,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use karyos_io::backend::driver::{Backend, RxBack, RxHalf, Seat, TxBack, TxHalf};
-use karyos_io::backend::{BackendFailure, OpenError};
+use karyos_io::backend::{BackendFailure, OpenError, QueueError, TxQueueId};
 use ring::{PostError, Reservation, RingReceiver, RingSender};
 
 use crate::embedded::StreamTerms;
@@ -681,9 +681,18 @@ impl<B: Backend> std::fmt::Debug for HalfBack<B> {
     }
 }
 
-/// One half of an endpoint: the sender agent holds TX halves, the receiver
-/// agent RX halves. It opens and closes on the thread of its agent and never
-/// leaves it (ADR-0145 rule 4), so it need not be `Send`.
+/// Whether only a reset of its endpoint brings `queue` back: its backend says
+/// so. A queue can fault after its flush, and one whose slots are held until the
+/// reset only looks full. One that is full, stale or of an endpoint that is not
+/// active is not lost. The question clears a send fault, so it is not for a
+/// queue whose sender still has to see one.
+fn only_reset_clears<X: TxHalf>(tx: &mut X, queue: TxQueueId) -> bool {
+    tx.retry_queue(queue) == Err(QueueError::NeedsReset)
+}
+
+/// Unstable until R-CORE-26. One half of an endpoint: the sender agent holds TX
+/// halves, the receiver agent RX halves. It opens and closes on the thread of
+/// its agent and never leaves it (ADR-0145 rule 4), so it need not be `Send`.
 pub enum Half<B: Backend> {
     /// The TX half.
     Tx(TxOf<B>),
@@ -731,7 +740,8 @@ pub(crate) const BLOCK_ENTERED: u8 = 1;
 #[cfg(test)]
 pub(crate) const BLOCK_RELEASED: u8 = 2;
 
-/// A conductor command. Each carries the reservation of its reply.
+/// Unstable until R-CORE-26. A conductor command. Each carries the reservation
+/// of its reply.
 #[derive(Debug)]
 pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
     /// Answer with [`AgentEvent::Pong`] carrying `token`.
@@ -1080,7 +1090,7 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
     },
 }
 
-/// An agent's event to the conductor.
+/// Unstable until R-CORE-26. An agent's event to the conductor.
 #[derive(Debug)]
 pub enum AgentEvent<B: Backend, T: StreamTerms = HeapTerms> {
     /// The reply to a ping.
@@ -1433,7 +1443,8 @@ enum HalfStep {
 #[cfg(test)]
 type HalfRecord = Arc<std::sync::Mutex<Vec<(AgentKind, HalfStep, std::thread::ThreadId)>>>;
 
-/// Endpoint halves kept on one agent's thread (ADR-0145 rule 4).
+/// Unstable until R-CORE-26. Endpoint halves kept on one agent's thread
+/// (ADR-0145 rule 4).
 ///
 /// Pre-allocated with `max_endpoints` capacity when the thread starts so
 /// attach and detach do not allocate on the hot path.
@@ -1450,7 +1461,8 @@ pub struct AgentHalves<B: Backend> {
 }
 
 impl<B: Backend> AgentHalves<B> {
-    /// Allocates storage for up to `max_endpoints` halves on this thread.
+    /// Unstable until R-CORE-26. Allocates storage for up to `max_endpoints`
+    /// halves on this thread.
     #[must_use]
     pub fn new(max_endpoints: usize) -> Self {
         Self {
@@ -1506,9 +1518,9 @@ impl<B: Backend> AgentHalves<B> {
         Some(self.halves.swap_remove(index).1.close())
     }
 
-    /// Closes every half held on this thread and hands back what each gives.
-    /// A half that the caller does not take from the iterator is dropped: it
-    /// closes too, but gives nothing back.
+    /// Unstable until R-CORE-26. Closes every half held on this thread and
+    /// hands back what each gives. A half that the caller does not take from
+    /// the iterator is dropped: it closes too, but gives nothing back.
     pub fn take_halves(&mut self) -> impl Iterator<Item = (EndpointId, HalfBack<B>)> + '_ {
         self.failures_reported.clear();
         #[cfg(test)]
@@ -1520,13 +1532,13 @@ impl<B: Backend> AgentHalves<B> {
             .map(|(endpoint, half)| (endpoint, half.close()))
     }
 
-    /// Returns whether no halves are currently held.
+    /// Unstable until R-CORE-26. Returns whether no halves are currently held.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.halves.is_empty()
     }
 
-    /// Returns how many halves are currently held.
+    /// Unstable until R-CORE-26. Returns how many halves are currently held.
     #[must_use]
     pub fn len(&self) -> usize {
         self.halves.len()
@@ -1560,8 +1572,9 @@ impl<B: Backend> AgentHalves<B> {
     }
 }
 
-/// Endpoint halves for both network agents when driven on one thread
-/// (`ThreadingMode::Shared` or `ThreadingMode::SharedNetwork`).
+/// Unstable until R-CORE-26. Endpoint halves for both network agents when
+/// driven on one thread (`ThreadingMode::Shared` or
+/// `ThreadingMode::SharedNetwork`).
 #[derive(Debug)]
 pub struct NetworkHalves<B: Backend> {
     /// Halves held for the sender agent.
@@ -1571,7 +1584,8 @@ pub struct NetworkHalves<B: Backend> {
 }
 
 impl<B: Backend> NetworkHalves<B> {
-    /// Pre-allocates thread-local half tables for `agents`.
+    /// Unstable until R-CORE-26. Pre-allocates thread-local half tables for
+    /// `agents`.
     #[must_use]
     pub fn for_agents<T: StreamTerms>(agents: &NetworkAgents<B, T>) -> Self {
         Self {
@@ -1580,7 +1594,8 @@ impl<B: Backend> NetworkHalves<B> {
         }
     }
 
-    /// Closes every half held for both agents and hands back what each gives.
+    /// Unstable until R-CORE-26. Closes every half held for both agents and
+    /// hands back what each gives.
     pub fn take_halves(&mut self) -> Vec<(EndpointId, HalfBack<B>)> {
         #[allow(clippy::manual_saturating_arithmetic)]
         // Checked arithmetic rule: avoid saturating_add.
@@ -1614,6 +1629,9 @@ struct AgentCore<B: Backend, T: StreamTerms = HeapTerms> {
     /// Test only: records the halves of the tables made for the agent.
     #[cfg(test)]
     record: Option<HalfRecord>,
+    /// Test only: runs when the agent is dropped.
+    #[cfg(test)]
+    on_drop: Option<test_backend::OnDrop>,
 }
 
 impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
@@ -1783,6 +1801,17 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
         }
     }
 
+    /// Reports the halves that stopped and are not reported yet, once the
+    /// agent runs no more cycles: one that ends with an error or a panic does
+    /// not get to its reports (karyos#1585). A half that panics here loses
+    /// only the reports.
+    fn last_reports(&self, halves: &mut AgentHalves<B>) {
+        let _ = guarded(self.kind, || {
+            halves.report_failures(self.kind, &self.events);
+            Ok(0)
+        });
+    }
+
     /// Drops the commands still unread in the command ring.
     fn drop_unread(&mut self) {
         while let Ok(Some(command)) = self.commands.try_take() {
@@ -1802,11 +1831,16 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
 /// and what registrants' first SMs did. The cells of karyos#977 come
 /// last: the drops and replacements added by karyos#940 and #941, the
 /// unsent replies, the bindings kept for required ids, the CHALLENGEs
-/// left unanswered, and a gauge (0 or 1) for the sticky `overflowed` flag
-/// of either counter set. The two pending-table drop cells stay in place,
-/// so no existing cell moves, though they can no longer grow: the bounds
-/// replace an entry since karyos#940 and never drop.
-pub(crate) const SENDER_CELLS: [&str; 35] = [
+/// left unanswered, then the status messages of a restarted required
+/// receiver (karyos#1605), the datagrams that a device took and did not send
+/// (karyos#1588), the repair queues that only a reset brings back
+/// (karyos#1667), and a gauge (0 or 1) for the sticky `overflowed`
+/// flag of either counter set. The two pending-table drop cells stay in place,
+/// though they can no longer grow: the bounds replace an entry since
+/// karyos#940 and never drop. The ids follow the order of the cells: a new
+/// one moves those after it by one, the gauge and [`RECEIVER_CELLS`] too, so
+/// a reader finds a cell by its label.
+pub(crate) const SENDER_CELLS: [&str; 38] = [
     "network controls sent",
     "network control send failures",
     "naks received",
@@ -1841,6 +1875,9 @@ pub(crate) const SENDER_CELLS: [&str; 35] = [
     "registration replies unsent",
     "receiver bindings reserved",
     "challenges unbound",
+    "status messages refused boot changed",
+    "network late send failures",
+    "network repair queues lost",
     "sender counters overflowed",
 ];
 
@@ -1986,6 +2023,9 @@ fn sender_values(
         counters.registration_replies_unsent,
         counters.bindings_reserved,
         counters.challenges_unbound,
+        counters.sm_boot_changed,
+        counters.sends_failed_late,
+        counters.repair_queues_lost,
         u64::from(counters.overflowed || registrations.overflowed),
     ]
 }
@@ -2139,8 +2179,8 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
     }
 }
 
-/// The sender agent (`driver-network-agents.md` §3.1). This phase serves
-/// conductor commands only.
+/// Unstable until R-CORE-26. The sender agent (`driver-network-agents.md`
+/// §3.1). This phase serves conductor commands only.
 #[derive(Debug)]
 pub struct SenderAgent<B: Backend, T: StreamTerms = HeapTerms> {
     core: AgentCore<B, T>,
@@ -2148,8 +2188,8 @@ pub struct SenderAgent<B: Backend, T: StreamTerms = HeapTerms> {
     cells: AgentCells,
 }
 
-/// The receiver agent (`driver-network-agents.md` §3.2). This phase
-/// serves conductor commands only.
+/// Unstable until R-CORE-26. The receiver agent (`driver-network-agents.md`
+/// §3.2). This phase serves conductor commands only.
 #[derive(Debug)]
 pub struct ReceiverAgent<B: Backend, T: StreamTerms = HeapTerms> {
     core: AgentCore<B, T>,
@@ -2189,6 +2229,17 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
     #[cfg(test)]
     pub(crate) fn session_counters(&self) -> crate::sessions::receive::SessionCounters {
         self.role.session_counters()
+    }
+
+    /// When the path from `source` for `alias` last had fresh evidence, and
+    /// the path counters (tests).
+    #[cfg(test)]
+    pub(crate) fn path_state(
+        &self,
+        source: std::net::SocketAddr,
+        alias: karyos_protocol::network::Alias,
+    ) -> (Option<u64>, crate::sessions::paths::PathCounters) {
+        self.role.path_state(source, alias)
     }
 
     /// How often each reason made the receive sessions ignore a control
@@ -2333,6 +2384,40 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
         self.role
             .outbound(index)
             .and_then(data::Outbound::etf_counts)
+    }
+
+    /// The destinations publication `index` announces to again (tests).
+    #[cfg(test)]
+    pub(crate) fn destinations_not_live(&self, index: usize) -> Vec<std::net::SocketAddr> {
+        self.role
+            .outbound(index)
+            .map(|outbound| outbound.destinations_not_live().collect())
+            .unwrap_or_default()
+    }
+
+    /// The lowest position of lane 0 that publication `index` can still send
+    /// again (tests).
+    #[cfg(test)]
+    pub(crate) fn retention_floor(&self, index: usize) -> Option<u64> {
+        let reader = self.role.outbound(index)?.readers().first()?;
+        Some(reader.floor())
+    }
+
+    /// Where the receivers answered again that sent no SM since are
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn reset_bindings(&self) -> Vec<std::net::SocketAddr> {
+        self.role.reset_bindings()
+    }
+
+    /// What the windows of its `index`-th publication's destinations have
+    /// left on lane 0 (tests).
+    #[cfg(test)]
+    pub(crate) fn destination_windows(&self, index: usize) -> Vec<u64> {
+        self.role
+            .outbound(index)
+            .map(data::Outbound::destination_windows)
+            .unwrap_or_default()
     }
 
     /// The per-destination counters of its `index`-th publication (tests).
@@ -2638,9 +2723,9 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
     }
 }
 
-/// Both network agents, driven together: the Shared mode's object, and
-/// the Shared network mode's thread. The receiver runs first, so control
-/// it posts leaves in the same iteration.
+/// Unstable until R-CORE-26. Both network agents, driven together: the Shared
+/// mode's object, and the Shared network mode's thread. The receiver runs
+/// first, so control it posts leaves in the same iteration.
 #[derive(Debug)]
 pub struct NetworkAgents<B: Backend, T: StreamTerms = HeapTerms> {
     /// The sender agent.
@@ -2685,6 +2770,14 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
             .ok_or(AgentError::CountOverflow(AgentKind::Sender))
     }
 
+    /// Reports the halves of both agents that stopped and are not reported
+    /// yet. To call when neither runs another cycle, before the halves are
+    /// taken (karyos#1585).
+    pub(crate) fn last_reports(&self, halves: &mut NetworkHalves<B>) {
+        self.receiver.core.last_reports(&mut halves.receiver);
+        self.sender.core.last_reports(&mut halves.sender);
+    }
+
     /// Whether both agents stopped.
     #[must_use]
     pub fn is_stopped(&self) -> bool {
@@ -2707,7 +2800,8 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
     }
 }
 
-/// The conductor's end of one agent's rings and its stop flag.
+/// Unstable until R-CORE-26. The conductor's end of one agent's rings and its
+/// stop flag.
 #[derive(Debug)]
 pub struct AgentLink<B: Backend, T: StreamTerms = HeapTerms> {
     kind: AgentKind,
@@ -2795,6 +2889,13 @@ impl<B: Backend, T: StreamTerms> AgentLink<B, T> {
         self.events.try_post(event).is_ok()
     }
 
+    /// How many commands the agent has taken so far, modulo 2^64: a change shows
+    /// that it works, also when the ring is full again.
+    #[must_use]
+    fn commands_taken(&self) -> u64 {
+        self.commands.taken()
+    }
+
     /// Takes the agent's oldest event.
     #[must_use]
     pub fn take_event(&self) -> Option<AgentEvent<B, T>> {
@@ -2815,7 +2916,7 @@ pub struct Prepared {
     slot: Reservation,
 }
 
-/// The conductor's links to both agents.
+/// Unstable until R-CORE-26. The conductor's links to both agents.
 #[derive(Debug)]
 pub struct AgentLinks<B: Backend, T: StreamTerms = HeapTerms> {
     /// The sender agent's link.
@@ -2830,8 +2931,8 @@ pub struct AgentLinks<B: Backend, T: StreamTerms = HeapTerms> {
     pub key_fence: Arc<crate::wire_auth::KeyGeneration>,
 }
 
-/// Creates both agents and the conductor's links to them. Every ring is
-/// allocated here; the duty cycles allocate nothing.
+/// Unstable until R-CORE-26. Creates both agents and the conductor's links to
+/// them. Every ring is allocated here; the duty cycles allocate nothing.
 ///
 /// # Errors
 ///
@@ -2842,7 +2943,8 @@ pub fn network_agents<B: Backend>(
     network_agents_over::<B, HeapTerms>(config)
 }
 
-/// As [`network_agents`], for streams over the term backing `T`.
+/// Unstable until R-CORE-26. As [`network_agents`], for streams over the term
+/// backing `T`.
 ///
 /// # Errors
 ///
@@ -2871,6 +2973,8 @@ pub fn network_agents_over<B: Backend, T: StreamTerms>(
             calls: None,
             #[cfg(test)]
             record: None,
+            #[cfg(test)]
+            on_drop: None,
         };
         let link = AgentLink {
             kind,
@@ -2991,6 +3095,16 @@ impl<B: Backend, T: StreamTerms> Work<B, T> {
         }
     }
 
+    /// [`NetworkAgents::last_reports`] for the agents of this thread.
+    fn last_reports(&self, halves: &mut WorkHalves<B>) {
+        match (self, halves) {
+            (Work::Sender(agent), WorkHalves::Sender(h)) => agent.core.last_reports(h),
+            (Work::Receiver(agent), WorkHalves::Receiver(h)) => agent.core.last_reports(h),
+            (Work::Both(agents), WorkHalves::Both(h)) => agents.last_reports(h),
+            _ => {}
+        }
+    }
+
     fn is_stopped(&self) -> bool {
         match self {
             Work::Sender(agent) => agent.is_stopped(),
@@ -3012,26 +3126,25 @@ type RunOutput<B, T> = (
 type ThreadResult<B, T> = Option<RunOutput<B, T>>;
 
 /// One runner thread: the agents it drives and its state cell.
-#[derive(Debug)]
 struct AgentThread<B: Backend, T: StreamTerms = HeapTerms> {
     kinds: Vec<AgentKind>,
     state: Arc<AtomicU8>,
     handle: JoinHandle<ThreadResult<B, T>>,
 }
 
-/// The threads of the Dedicated and Shared network modes (DN-2).
+/// Unstable until R-CORE-26. The threads of the Dedicated and Shared network
+/// modes (DN-2).
 ///
 /// Dropping it without [`AgentRunner::stop`] asks the agents to stop and does
 /// not wait: each thread ends after its cycle and closes its halves itself.
-#[derive(Debug)]
 pub struct AgentRunner<B: Backend, T: StreamTerms = HeapTerms> {
     threads: Vec<AgentThread<B, T>>,
     stops: [Arc<AtomicBool>; 2],
     stop_timeout: Duration,
 }
 
-/// Why [`AgentRunner::start`] failed. The agents come back, unstarted.
-#[derive(Debug)]
+/// Unstable until R-CORE-26. Why [`AgentRunner::start`] failed. The agents come
+/// back, unstarted.
 pub struct StartError<B: Backend, T: StreamTerms = HeapTerms> {
     /// What failed.
     pub error: AgentError,
@@ -3039,8 +3152,7 @@ pub struct StartError<B: Backend, T: StreamTerms = HeapTerms> {
     pub agents: Stopped<B, T>,
 }
 
-/// What [`AgentRunner::stop`] got back.
-#[derive(Debug)]
+/// Unstable until R-CORE-26. What [`AgentRunner::stop`] got back.
 pub struct Stopped<B: Backend, T: StreamTerms = HeapTerms> {
     /// The sender agent, unless its thread is late or lost it.
     pub sender: Option<SenderAgent<B, T>>,
@@ -3054,6 +3166,52 @@ pub struct Stopped<B: Backend, T: StreamTerms = HeapTerms> {
     /// Threads still running after the timeout, for the conductor to wait
     /// on or abandon.
     pub late: Vec<LateAgent<B, T>>,
+}
+
+// `Debug` by hand: a backend need not have it.
+impl<B: Backend, T: StreamTerms> std::fmt::Debug for AgentRunner<B, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRunner")
+            .field(
+                "threads",
+                &self
+                    .threads
+                    .iter()
+                    .map(|thread| &thread.kinds)
+                    .collect::<Vec<_>>(),
+            )
+            .field("stop_timeout", &self.stop_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend, T: StreamTerms> std::fmt::Debug for StartError<B, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend, T: StreamTerms> std::fmt::Debug for Stopped<B, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stopped")
+            .field("sender", &self.sender.is_some())
+            .field("receiver", &self.receiver.is_some())
+            .field("halves", &self.halves)
+            .field("failures", &self.failures)
+            .field("late", &self.late)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend, T: StreamTerms> std::fmt::Debug for LateAgent<B, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LateAgent")
+            .field("kinds", &self.thread.kinds)
+            .field("finished", &self.is_finished())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<B: Backend, T: StreamTerms> Default for Stopped<B, T> {
@@ -3104,8 +3262,15 @@ impl<B: Backend, T: StreamTerms> Stopped<B, T> {
     }
 }
 
-/// A runner thread that did not stop within the timeout.
-#[derive(Debug)]
+#[cfg(test)]
+thread_local! {
+    /// The late agents that this thread has joined, in order.
+    pub(crate) static LATE_JOINED: std::cell::RefCell<Vec<AgentKind>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Unstable until R-CORE-26. A runner thread that did not stop within the
+/// timeout.
 pub struct LateAgent<B: Backend, T: StreamTerms = HeapTerms> {
     thread: AgentThread<B, T>,
 }
@@ -3126,8 +3291,12 @@ impl<B: Backend, T: StreamTerms> LateAgent<B, T> {
     /// Waits for it to stop and takes its agents back.
     #[must_use]
     pub fn join(self) -> Stopped<B, T> {
+        #[cfg(test)]
+        let kinds: Vec<AgentKind> = self.kinds().to_vec();
         let mut stopped = Stopped::default();
         stopped.absorb(self.thread);
+        #[cfg(test)]
+        LATE_JOINED.with_borrow_mut(|joined| joined.extend(kinds));
         stopped
     }
 }
@@ -3297,7 +3466,9 @@ impl<B: Backend, T: StreamTerms> AgentRunner<B, T> {
     }
 }
 
-/// A runner thread's loop: duty cycles until the agents stop or fail; the
+/// A runner thread's loop: duty cycles until the agents stop or fail. The
+/// halves that stopped are reported before the state says so, for the
+/// conductor to read them once it has seen the state (karyos#1585). The
 /// thread closes its halves on exit (ADR-0145 rule 4) and hands them back
 /// with the agents and any failure.
 fn run<B: Backend, T: StreamTerms, I: IdleStrategy>(
@@ -3310,11 +3481,13 @@ fn run<B: Backend, T: StreamTerms, I: IdleStrategy>(
         let now = karyos_sys::host_clock::host_monotonic_ns();
         match work.do_work(&mut halves, now) {
             Ok(_) if work.is_stopped() => {
+                work.last_reports(&mut halves);
                 state.store(STOPPED, Ordering::Release);
                 return (work, halves.take_all(), None);
             }
             Ok(count) => idle.idle(count),
             Err(error) => {
+                work.last_reports(&mut halves);
                 state.store(FAILED, Ordering::Release);
                 return (work, halves.take_all(), Some(error));
             }
@@ -3325,4 +3498,4 @@ fn run<B: Backend, T: StreamTerms, I: IdleStrategy>(
 #[cfg(test)]
 pub(crate) mod test_backend;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

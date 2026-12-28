@@ -20,6 +20,7 @@
 
 use std::sync::Arc;
 
+use karyos_io::backend::driver::Backend;
 use karyos_sys::applied_epoch::{Applied, AppliedEpoch};
 use karyos_sys::frame::Lane;
 use karyos_sys::guard::{GuardError, GuardState};
@@ -204,7 +205,7 @@ fn read(cell: &AppliedEpoch) -> Option<Applied> {
     (0..ACK_READ_ATTEMPTS).find_map(|_| cell.try_read())
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Registers a sender gate serving `guard` (phase 7 of
     /// driver-network-agents.md wires it from `AddSenderSession`): the
     /// returned cell is the gate's, written by it alone, and read by

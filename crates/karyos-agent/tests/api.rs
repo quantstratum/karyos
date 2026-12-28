@@ -424,6 +424,244 @@ fn the_socket_is_private_never_taken_over_and_cleaned_up() {
     let _server = Server::bind(config()).unwrap();
 }
 
+/// karyos#1629: an agent that died at any step of its start does not keep
+/// the next one from starting, with or without a relay group. The steps
+/// leave the directory in either mode and the socket, on which nobody
+/// listens, with the mode of the umask, closed, or opened to the group.
+#[test]
+fn a_start_goes_on_from_whatever_a_dead_start_left() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let _serial = serial();
+    let dir = dir("dead-start");
+    let path = dir.join("agent.sock");
+    let set = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let mut failed = Vec::new();
+    for dir_mode in [0o700, 0o710] {
+        for socket_mode in [
+            None,
+            Some(0o755),
+            Some(0o775),
+            Some(0o777),
+            Some(0o700),
+            Some(0o600),
+            Some(0o660),
+        ] {
+            for relay in [false, true] {
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir(&dir).unwrap();
+                set(&dir, dir_mode);
+                if let Some(socket_mode) = socket_mode {
+                    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+                    set(&path, socket_mode);
+                }
+                let gid = std::fs::metadata(&dir).unwrap().gid();
+                let mut config = ApiConfig::new(dir.clone(), vec![(own(), Role::Viewer)]);
+                let mut modes = (0o700, 0o600);
+                if relay {
+                    config = config.with_relay_group(gid);
+                    modes = (0o710, 0o660);
+                }
+                match Server::bind(config) {
+                    Ok(server) => {
+                        assert_eq!((mode(&dir), mode(server.path())), modes);
+                        let _ = UnixStream::connect(&path).unwrap();
+                    }
+                    Err(error) => {
+                        let socket = socket_mode.map(|mode| format!("{mode:o}"));
+                        failed.push(format!("{dir_mode:o} {socket:?} relay {relay}: {error}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A socket at `path` as an agent that was killed leaves it.
+fn stale(path: &Path) {
+    drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+}
+
+/// karyos#1629: of several agents that start at once, with or without a
+/// stale socket, exactly one serves, it is the one that clients reach, and
+/// the others name it.
+#[test]
+fn of_agents_that_start_at_once_exactly_one_serves() {
+    const AGENTS: usize = 8;
+    let _serial = serial();
+    let dir = dir("at-once");
+    let path = dir.join("agent.sock");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    for round in 0..200 {
+        if round % 2 == 0 {
+            stale(&path);
+        }
+        let gate = std::sync::Barrier::new(AGENTS);
+        let start = || {
+            let config = ApiConfig::new(dir.clone(), vec![(own(), Role::Viewer)]);
+            let _ = gate.wait();
+            Server::bind(config)
+        };
+        let started: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..AGENTS).map(|_| scope.spawn(start)).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let live = started.iter().filter(|s| s.is_ok()).count();
+        assert_eq!(live, 1, "round {round}: {started:?}");
+        assert!(
+            started
+                .iter()
+                .all(|s| matches!(s, Ok(_) | Err(ServeError::Live(_)))),
+            "round {round}: {started:?}"
+        );
+        let _ = UnixStream::connect(&path).unwrap();
+        drop(started);
+        assert!(!path.exists(), "round {round}");
+    }
+}
+
+/// karyos#1629: an agent that ends removes its socket, and it does that
+/// without the lock. A start that meets it then finds the live agent or no
+/// socket: it never fails for a socket that is gone.
+#[test]
+fn a_start_while_the_agent_before_ends_finds_it_or_no_socket() {
+    let _serial = serial();
+    let dir = dir("handover");
+    let start = || Server::bind(ApiConfig::new(dir.clone(), vec![(own(), Role::Viewer)]));
+    let spin = |turns: u32| (0..turns).for_each(|_| std::hint::spin_loop());
+    for round in 0..4000u32 {
+        let old = start().unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let new = std::thread::scope(|scope| {
+            let new = scope.spawn(|| {
+                let _ = gate.wait();
+                spin(round % 40 * 10);
+                start()
+            });
+            let _ = gate.wait();
+            spin(round / 40 % 50 * 40);
+            drop(old);
+            new.join().unwrap()
+        });
+        match new {
+            Ok(server) => {
+                let _ = UnixStream::connect(server.path()).unwrap();
+            }
+            Err(ServeError::Live(_)) => {}
+            Err(error) => panic!("round {round}: {error:?}"),
+        }
+    }
+}
+
+/// karyos#1629: a start waits for another one that has the directory's
+/// lock. If the lock does not come, it fails, names the live agent if
+/// there is one, and leaves the socket alone.
+#[test]
+fn a_start_waits_for_the_lock_of_the_directory() {
+    let _serial = serial();
+    let dir = dir("locked");
+    let config = || ApiConfig::new(dir.clone(), vec![(own(), Role::Viewer)]);
+    drop(Server::bind(config()).unwrap());
+    let path = dir.join("agent.sock");
+    let lock = std::fs::File::open(&dir).unwrap();
+
+    // Locked for good over a stale socket: refused, and it stays.
+    stale(&path);
+    lock.lock().unwrap();
+    match Server::bind(config()) {
+        Err(ServeError::Io(error)) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+        other => panic!("{other:?}"),
+    }
+    assert!(path.exists());
+
+    // Locked for a moment: the start goes on once it is free.
+    std::thread::scope(|scope| {
+        let start = scope.spawn(|| Server::bind(config()));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!start.is_finished());
+        lock.unlock().unwrap();
+        let server = start.join().unwrap().unwrap();
+        // Locked for good while an agent serves: the agent is named.
+        lock.lock().unwrap();
+        assert!(matches!(Server::bind(config()), Err(ServeError::Live(_))));
+        drop(server);
+    });
+}
+
+/// karyos#1640: an agent that does not accept, and whose queue is full, is
+/// named by a start at once, and also by one that does not get the lock of
+/// the directory. Neither waits for it.
+#[test]
+fn a_start_names_an_agent_whose_queue_is_full() {
+    let _serial = serial();
+    let dir = dir("full-queue");
+    let live = Server::bind(ApiConfig::new(dir.clone(), vec![(own(), Role::Viewer)])).unwrap();
+    // The queue holds one connection more than the kernel's limit, to which
+    // the standard library's backlog is cut. A closed one keeps its place.
+    let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+    for _ in 0..=limit.trim().parse::<u32>().unwrap() {
+        drop(UnixStream::connect(live.path()).unwrap());
+    }
+    // Not joined: without the fix it never ends.
+    let start = || {
+        let (ended, end) = std::sync::mpsc::channel();
+        let config = ApiConfig::new(dir.clone(), vec![(own(), Role::Viewer)]);
+        let _ = std::thread::spawn(move || ended.send(Server::bind(config)));
+        end.recv_timeout(Duration::from_secs(10))
+    };
+    let free = start();
+    assert!(matches!(free, Ok(Err(ServeError::Live(_)))), "{free:?}");
+    let lock = std::fs::File::open(&dir).unwrap();
+    lock.lock().unwrap();
+    let locked = start();
+    assert!(matches!(locked, Ok(Err(ServeError::Live(_)))), "{locked:?}");
+    assert!(live.path().exists());
+}
+
+/// karyos#1629: whatever its mode, only a socket of this uid is replaced: a
+/// file, a symbolic link, also one to a stale socket, and a socket of
+/// another uid stay as they are. The last needs root, as in the Docker
+/// runs, and is left out elsewhere.
+#[test]
+fn what_is_not_a_socket_of_this_uid_is_left_alone() {
+    let _serial = serial();
+    let dir = dir("foreign");
+    let config = || ApiConfig::new(dir.clone(), vec![(own(), Role::Viewer)]);
+    drop(Server::bind(config()).unwrap());
+    let path = dir.join("agent.sock");
+    let refused = |what: &str| {
+        let before = std::fs::symlink_metadata(&path).unwrap();
+        assert!(
+            matches!(Server::bind(config()), Err(ServeError::NotPrivate(_))),
+            "{what}"
+        );
+        let after = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::ino(&before),
+            std::os::unix::fs::MetadataExt::ino(&after),
+            "{what}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    };
+    std::fs::write(&path, b"kept").unwrap();
+    refused("file");
+    let stale = dir.join("stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    std::os::unix::fs::symlink(&stale, &path).unwrap();
+    refused("link");
+    assert!(stale.exists());
+    if own() == 0 {
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        std::os::unix::fs::chown(&path, Some(64_000), None).unwrap();
+        refused("socket of another uid");
+    }
+}
+
 /// karyos#708: an API directory left by a run without a relay group is
 /// brought to the group's modes when the next run has one, and back when
 /// it has none; a mode neither run uses is still refused.

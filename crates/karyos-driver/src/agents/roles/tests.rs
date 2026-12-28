@@ -785,55 +785,54 @@ fn an_unsent_reply_keeps_the_destinations_route() {
 
     use super::super::control::{ControlRoutes, ControlSendError};
 
-    let socket = ScriptedSocket::new();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let record = Arc::clone(&seen);
-    socket
-        .observer()
-        .set_send_hook(Box::new(move |_, datagrams| {
-            for datagram in datagrams {
-                record.lock().unwrap().push(datagram.to_vec());
-            }
-        }));
-    // The destination's control, then the reply that would block, then
-    // the destination's next control.
-    socket.push_send(SendResult::Sent {
-        sent: 1,
-        error: None,
-    });
-    socket.push_send(SendResult::Error(Errno::AGAIN));
-    socket.push_send(SendResult::Sent {
-        sent: 1,
-        error: None,
-    });
-    let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
-    let (mut tx, _rx) = endpoint.split().unwrap();
-    let mut routes = ControlRoutes::new(4);
-    let destination = SocketAddr::from(([127, 0, 0, 1], 41_001));
-    routes
-        .send(&mut tx, destination, &challenge_with(1))
-        .unwrap();
-    let before = routes.entries();
-    let reply = routes.send_reply(&mut tx, destination, &challenge_with(2));
-    assert!(
-        matches!(
-            reply,
-            Err(ControlSendError::Unsent | ControlSendError::Uncertain)
-        ),
-        "{reply:?}"
-    );
-    assert_eq!(routes.cached(), [destination]);
-    assert_eq!(routes.entries(), before, "no entry evicted or added");
-    assert_eq!(routes.lingering(), 0);
-    routes
-        .send(&mut tx, destination, &challenge_with(3))
-        .unwrap();
-    assert_eq!(routes.cached(), [destination]);
-    // The cancelled reply is gone (karyos#1016): the last datagram
-    // submitted is the destination's next control, not the stale reply.
-    let last = seen.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(last, encoded(&challenge_with(3)));
-    assert_ne!(last, encoded(&challenge_with(2)));
+    for (full, error) in [
+        (Errno::AGAIN, ControlSendError::NoRoom),
+        (Errno::NOBUFS, ControlSendError::NoBuffers),
+    ] {
+        let socket = ScriptedSocket::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        socket
+            .observer()
+            .set_send_hook(Box::new(move |_, datagrams| {
+                for datagram in datagrams {
+                    record.lock().unwrap().push(datagram.to_vec());
+                }
+            }));
+        // The destination's control, then the reply that would block, then
+        // the destination's next control.
+        socket.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+        socket.push_send(SendResult::Error(full));
+        socket.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+        let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
+        let (mut tx, _rx) = endpoint.split().unwrap();
+        let mut routes = ControlRoutes::new(4);
+        let destination = SocketAddr::from(([127, 0, 0, 1], 41_001));
+        routes
+            .send(&mut tx, destination, &challenge_with(1))
+            .unwrap();
+        let before = routes.entries();
+        let reply = routes.send_reply(&mut tx, destination, &challenge_with(2));
+        assert_eq!(reply, Err(error));
+        assert_eq!(routes.cached(), [destination]);
+        assert_eq!(routes.entries(), before, "no entry evicted or added");
+        assert_eq!(routes.lingering(), 0);
+        routes
+            .send(&mut tx, destination, &challenge_with(3))
+            .unwrap();
+        assert_eq!(routes.cached(), [destination]);
+        // The cancelled reply is gone (karyos#1016): the last datagram
+        // submitted is the destination's next control, not the stale reply.
+        let last = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last, encoded(&challenge_with(3)));
+        assert_ne!(last, encoded(&challenge_with(2)));
+    }
 }
 
 /// karyos#1016: a reply on a destination's own route whose send latches a
@@ -885,6 +884,55 @@ fn a_faulted_reply_does_not_leave_the_destinations_queue_faulted() {
     assert_eq!(routes.cached(), [destination]);
     let last = seen.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last, encoded(&challenge_with(3)));
+}
+
+/// karyos#1631: a control that its full queue refuses takes the queue with it,
+/// so the next one leaves on a fresh one. A reply on the route of a destination
+/// leaves the queue in place.
+#[test]
+fn a_control_that_a_full_queue_refuses_closes_it() {
+    use karyos_io::backend::{Commit, InstanceId, SenderToken, TxBackend, TxFrame, TxOptions};
+    use karyos_io::sockets::endpoint::SocketsEndpoint;
+    use karyos_io::sockets::ops::SendResult;
+    use karyos_io::sockets::scripted::ScriptedSocket;
+
+    use super::super::control::{CONTROL_QUEUE_DEPTH, ControlRoutes, ControlSendError};
+
+    let socket = ScriptedSocket::new();
+    for _ in 0..2 {
+        socket.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+    }
+    let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
+    let (mut tx, _rx) = endpoint.split().unwrap();
+    let mut routes = ControlRoutes::new(4);
+    let destination = SocketAddr::from(([127, 0, 0, 1], 41_001));
+    routes
+        .send(&mut tx, destination, &challenge_with(1))
+        .unwrap();
+    let queue = routes.queue_to(destination).unwrap();
+    for _ in 0..CONTROL_QUEUE_DEPTH {
+        let frame = tx.claim_tx(queue, 1).unwrap();
+        let _ = frame
+            .commit(Commit {
+                len: 1,
+                token: SenderToken::new(0),
+                options: TxOptions::none(),
+            })
+            .unwrap();
+    }
+    let reply = routes.send_reply(&mut tx, destination, &challenge_with(2));
+    assert_eq!(reply, Err(ControlSendError::Claim));
+    assert_eq!(routes.queue_to(destination), Some(queue));
+    let refused = routes.send(&mut tx, destination, &challenge_with(3));
+    assert_eq!(refused, Err(ControlSendError::Claim));
+    assert_eq!(routes.queue_to(destination), None);
+    routes
+        .send(&mut tx, destination, &challenge_with(4))
+        .unwrap();
+    assert_ne!(routes.queue_to(destination), Some(queue));
 }
 
 /// P1-2: after A is reset, the sender's controls on A go out on the new
@@ -1247,6 +1295,8 @@ fn a_fresh_answer_lets_an_adopted_image_bind_its_new_receiver_id() {
         .unwrap();
     assert_eq!(adopted.sm_source, Some(b));
     assert_eq!(adopted.receiver_id, Some(3));
+    // It was answered when its parent was (karyos#1594).
+    assert_eq!(sender.last_answered(adopted), 3);
     assert_eq!(adopted.lanes.unwrap().as_slice()[0].consumption, 8192);
     assert_eq!(sender.bindings.len(), 2);
 }
@@ -1414,6 +1464,103 @@ fn accepted_sms_and_gone_bindings_reach_the_membership() {
     );
     assert_eq!(sender.counters().bindings_evicted, 1);
     assert_eq!(member(&mut sender, 4, t + 4), Requester::Unknown);
+}
+
+/// karyos#1594: after the publisher moved to a new port, the reset row of a
+/// listed destination lives until `receiver_timeout` after the last SM of
+/// its member. A receiver not known before, a row reset without a move, one
+/// whose member is gone and one that sent an SM since the move keep the time
+/// of an unconfirmed row, whatever another destination or publication does.
+#[test]
+fn a_row_reset_after_a_move_lives_as_long_as_its_member() {
+    use karyos_protocol::network::{LaneStatus, Receiver, SetupAnswer, StatusMessage};
+
+    use crate::membership::{Membership, MembershipConfig, Roles};
+
+    let config = AgentConfig::default();
+    let endpoint = EndpointId(1);
+    let receiver: SocketAddr = "10.0.0.9:5000".parse().unwrap();
+    let answer = SetupAnswer {
+        alias: alias(),
+        identity: identity(),
+        term: publication(endpoint).term,
+        challenge: ChallengeBlock {
+            receiver_boot_id: [7, 8],
+            nonce: [9, 9],
+        },
+        joins: Lanes::new(&[0]).unwrap(),
+    };
+    let status = StatusMessage {
+        alias: alias(),
+        identity: identity(),
+        receiver: Receiver {
+            receiver_boot_id: [7, 8],
+            receiver_id: 1,
+        },
+        group_tag: 0,
+        lanes: Lanes::new(&[LaneStatus {
+            consumption: 0,
+            window: 32_768,
+        }])
+        .unwrap(),
+    };
+    let unconfirmed = config.sessions.setup_challenge_timeout;
+    // Shorter than a confirmed row lives, so each time is seen apart.
+    let timeout = 5 * unconfirmed;
+    assert!(timeout < config.image_liveness_timeout);
+    let gone = 1 + timeout;
+    // Never answers after the move.
+    let silent: SocketAddr = "10.0.0.8:5000".parse().unwrap();
+    for (case, known, moved, answered, expires) in [
+        ("after a move", true, true, 10, 1 + timeout),
+        ("no move", true, false, 10, 10 + unconfirmed),
+        ("not known", false, true, 10, 10 + unconfirmed),
+        ("member gone", true, true, gone, gone + unconfirmed),
+        ("back since the move", true, true, 10, 10 + unconfirmed),
+    ] {
+        let (mut sender, _receiver) = super::roles(&config).unwrap();
+        sender.sessions.add(publication(endpoint)).unwrap();
+        // Another publication on the endpoint, which awaits nobody.
+        let (other, _other_log) = super::super::data::testing::outbound(
+            endpoint,
+            Alias {
+                session_id: alias().session_id + 1,
+                ..alias()
+            },
+            receiver,
+            publication(endpoint).term,
+            1,
+            false,
+        );
+        sender.publications.push(other);
+        let (mut path, _log) = outbound(endpoint, receiver);
+        path.set_destinations(4, &[silent, receiver], &[], Some(true))
+            .unwrap();
+        let mut settings = MembershipConfig::new(1, 1408, 32_768);
+        settings.receiver_timeout = timeout;
+        settings.pause_timeout = timeout;
+        path.attach_membership(Box::new(
+            Membership::new(settings, identity(), alias(), &Roles::default(), 0).unwrap(),
+        ));
+        sender.publications.push(path);
+        sender.bind(endpoint, receiver, &answer, None, 0);
+        sender.status(endpoint, receiver, &status, 1);
+        if !known {
+            sender.bindings[0].receiver_id = None;
+        }
+        if moved {
+            sender.publications[1].destinations_moved(2);
+        }
+        if case == "back since the move" {
+            sender.bind(endpoint, receiver, &answer, None, 3);
+            sender.status(endpoint, receiver, &status, 4);
+        }
+        sender.bind(endpoint, receiver, &answer, None, answered);
+        sender.expire_bindings(expires - 1);
+        assert_eq!(sender.bindings.len(), 1, "{case}");
+        sender.expire_bindings(expires);
+        assert!(sender.bindings.is_empty(), "{case}");
+    }
 }
 
 /// A publication's membership follows the driver's SM cadence and image
@@ -1785,6 +1932,35 @@ fn sm_status(boot_id: [u64; 2], consumption: u64) -> karyos_protocol::network::S
     }
 }
 
+/// karyos#1605: `sm_boot_changed` counts the SMs of a restarted required
+/// receiver, not those that the membership refuses for another reason.
+#[test]
+fn an_sm_refused_for_another_reason_is_no_restart() {
+    use crate::membership::{Membership, MembershipConfig, Roles};
+
+    let mut sender = sm_sender();
+    sender.publications[0].attach_membership(Box::new(
+        Membership::new(
+            MembershipConfig::new(1, 1408, 32_768),
+            identity(),
+            alias(),
+            &Roles::default(),
+            0,
+        )
+        .unwrap(),
+    ));
+    let endpoint = EndpointId(1);
+    let receiver: SocketAddr = "10.0.0.9:5000".parse().unwrap();
+    sender.bind(endpoint, receiver, &sm_answer([7, 8], 0), None, 0);
+    sender.status(endpoint, receiver, &sm_status([7, 8], 0), 1);
+    // Nothing was sent, so this consumption is beyond it.
+    sender.status(endpoint, receiver, &sm_status([7, 8], 8192), 2);
+    let membership = *sender.publications[0].membership_mut().unwrap().counters();
+    assert_eq!((membership.joins, membership.beyond), (1, 1));
+    assert_eq!(membership.boot_changed, 0);
+    assert_eq!(sender.counters().sm_boot_changed, 0);
+}
+
 #[test]
 fn a_rebind_never_moves_a_reliable_position_back() {
     let mut sender = sm_sender();
@@ -2036,6 +2212,253 @@ fn rttm_probes_measure_bound_paths() {
         1,
         "stale report ignored"
     );
+}
+
+/// karyos#1639: a SETUP from a silent path is challenged and its answer renews
+/// the path, on unicast and, from the control endpoint, on multicast. A SETUP
+/// that verified under a channel key, of an authenticated or an encrypted
+/// channel, asks for no challenge.
+#[test]
+fn only_a_trusted_silent_path_is_challenged_again() {
+    use karyos_protocol::network::{ChallengeBlock, SetupAnnounce, SetupAnswer};
+
+    use crate::sessions::NonceSource;
+    use crate::sessions::receive::{AnnounceOutcome, AnswerOutcome, ReadyOutcome};
+
+    struct One;
+    impl NonceSource for One {
+        fn nonce(&mut self) -> Option<[u64; 2]> {
+            Some([1, 1])
+        }
+    }
+
+    for multicast in [false, true] {
+        let (_sender, mut role) = receiver_with(AgentConfig::default());
+        let (mut image, _) = installed_image();
+        let (key, identity) = (image.key, image.identity);
+        let term = TermParams {
+            term_length: 65_536,
+            initial_term_id: 9,
+            mtu: 1408,
+        };
+        let announce = SetupAnnounce {
+            alias: key.alias,
+            identity,
+            term,
+            lane_count: 1,
+        };
+        let receiver_boot_id = role.sessions.boot_id();
+        let answer_for = |nonce| SetupAnswer {
+            alias: key.alias,
+            identity,
+            term,
+            challenge: ChallengeBlock {
+                receiver_boot_id,
+                nonce,
+            },
+            joins: Lanes::new(&[0]).unwrap(),
+        };
+        let AnnounceOutcome::Challenge(_) = role.sessions.announce(key, &announce, 0, &mut One)
+        else {
+            panic!("expected a challenge");
+        };
+        let AnswerOutcome::CreateImage { slot, .. } =
+            role.sessions.answer(key, &answer_for([1, 1]), 1, || true)
+        else {
+            panic!("expected an image");
+        };
+        let ReadyOutcome::Installed(slot) = role.sessions.image_ready(slot, 2) else {
+            panic!("expected an installed image");
+        };
+        image.slot = slot;
+        role.images.push(image);
+        role.subscriptions
+            .push((key.endpoint, key.alias.stream_id, 65_536, true, multicast));
+        let control = EndpointId(key.endpoint.0 + 1);
+        if multicast {
+            role.solicit_from
+                .push((key.endpoint, key.alias.stream_id, control));
+        }
+        let (events, _link) = event_ring();
+        let setup = Control::SetupAnnounce(announce);
+
+        intake(&mut role, &events, 900_000_000).control(key.source, setup);
+        assert!(role.posted_challenges.is_empty(), "not silent yet");
+        role.verified_setup = true;
+        intake(&mut role, &events, 1_500_000_000).control(key.source, setup);
+        assert!(role.posted_challenges.is_empty(), "not trusted");
+        role.verified_setup = false;
+        intake(&mut role, &events, 1_500_000_000).control(key.source, setup);
+        let (from, Control::Challenge(challenge)) = role.posted_challenges.pop().unwrap() else {
+            panic!("expected a challenge");
+        };
+        assert_eq!(from, if multicast { control } else { key.endpoint });
+        intake(&mut role, &events, 1_500_000_001).control(
+            key.source,
+            Control::SetupAnswer(answer_for(challenge.challenge.nonce)),
+        );
+        let paths = role.sessions.paths();
+        assert_eq!(paths.last_fresh(key), Some(1_500_000_001));
+        assert_eq!((paths.live(slot), paths.counters().renewed), (1, 1));
+        assert_eq!(role.counters().paths_bound, 0, "no new path");
+    }
+}
+
+/// karyos#1610: evicting a silent path when `max_paths` are full (both via
+/// ANNOUNCE and via SOLICIT) reports the loss to `ReceiverRole::mark_path_lost`
+/// so the path's RTT state is rebound.
+#[test]
+fn evicting_a_silent_path_by_announce_or_solicit_reports_loss_to_receiver() {
+    use std::sync::atomic::Ordering;
+
+    use karyos_protocol::network::{ChallengeBlock, SetupAnnounce, SetupAnswer};
+
+    use crate::sessions::NonceSource;
+    use crate::sessions::receive::{AnnounceOutcome, AnswerOutcome, BindingKey, ReadyOutcome};
+
+    struct SeqNonce(u64);
+    impl NonceSource for SeqNonce {
+        fn nonce(&mut self) -> Option<[u64; 2]> {
+            self.0 += 1;
+            Some([self.0, 1])
+        }
+    }
+
+    RTT_CLOCK.store(0, Ordering::Relaxed);
+    let config = AgentConfig::default();
+    let (_sender, mut role) = receiver_with(config);
+    role.clock = rtt_clock;
+    let (mut image, _) = installed_image();
+    let (key, identity) = (image.key, image.identity);
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let announce = SetupAnnounce {
+        alias: key.alias,
+        identity,
+        term,
+        lane_count: 1,
+    };
+    let mut nonces = SeqNonce(0);
+    let AnnounceOutcome::Challenge(challenge) =
+        role.sessions.announce(key, &announce, 0, &mut nonces)
+    else {
+        panic!("expected challenge");
+    };
+    let boot_id = role.sessions.boot_id();
+    let answer_for = |nonce| SetupAnswer {
+        alias: key.alias,
+        identity,
+        term,
+        challenge: ChallengeBlock {
+            receiver_boot_id: boot_id,
+            nonce,
+        },
+        joins: Lanes::new(&[0]).unwrap(),
+    };
+    let AnswerOutcome::CreateImage { slot, .. } =
+        role.sessions
+            .answer(key, &answer_for(challenge.challenge.nonce), 1, || true)
+    else {
+        panic!("expected CreateImage");
+    };
+    let ReadyOutcome::Installed(slot) = role.sessions.image_ready(slot, 2) else {
+        panic!("expected Installed");
+    };
+    image.slot = slot;
+    role.images.push(image);
+    role.subscriptions
+        .push((key.endpoint, key.alias.stream_id, 65_536, true, false));
+
+    let (events, _link) = event_ring();
+    let src = |port: u16| SocketAddr::from((std::net::Ipv4Addr::new(10, 0, 0, 1), port));
+
+    // Bind paths 1..=3 via intake ANNOUNCE + ANSWER.
+    for (idx, port) in [4001u16, 4002, 4003].into_iter().enumerate() {
+        let at = 10_000_000 * (u64::try_from(idx).unwrap() + 1);
+        intake(&mut role, &events, at).control(src(port), Control::SetupAnnounce(announce));
+        let (_, Control::Challenge(ch)) = role.posted_challenges.pop().unwrap() else {
+            panic!("expected RspChallenge");
+        };
+        intake(&mut role, &events, at + 1).control(
+            src(port),
+            Control::SetupAnswer(answer_for(ch.challenge.nonce)),
+        );
+    }
+    assert_eq!(role.sessions.paths().live(slot), 4);
+
+    // Give path 0 and path 1 non-initial RTT samples so `mark_path_lost` is observable.
+    for path in [0usize, 1] {
+        let probe = role.images[0].rtt.due(path, 1_000).unwrap();
+        role.images[0].rtt.submitted(probe, 1_000);
+        let _ = role.images[0]
+            .rtt
+            .reply(path, probe.generation, probe.probe_id, 4_001_000);
+        assert_ne!(role.images[0].rtt.estimate(path), config.rtt.rtt_initial);
+    }
+
+    // Keep paths 1..=3 fresh at 900 ms so path 0 (silent since 1 ns) is evicted by ANNOUNCE at 1.5 s.
+    for port in [4001u16, 4002, 4003] {
+        let k = BindingKey {
+            endpoint: key.endpoint,
+            source: src(port),
+            alias: key.alias,
+        };
+        assert!(role.sessions.paths_mut().path_hb(k, 900_000_000).is_some());
+    }
+    intake(&mut role, &events, 1_500_000_000).control(src(4004), Control::SetupAnnounce(announce));
+    let (_, Control::Challenge(ch)) = role.posted_challenges.pop().unwrap() else {
+        panic!("expected RspChallenge");
+    };
+    intake(&mut role, &events, 1_500_000_001).control(
+        src(4004),
+        Control::SetupAnswer(answer_for(ch.challenge.nonce)),
+    );
+    assert_eq!(
+        role.images[0].rtt.estimate(0),
+        config.rtt.rtt_initial,
+        "ANNOUNCE eviction must call mark_path_lost and rebind RTT"
+    );
+    assert_eq!(role.images[0].stats.inconsistent(), 0);
+
+    // Now keep paths 0 (4004), 2 (4002), 3 (4003) fresh at 2.4 s so path 1 (4001) is silent longest,
+    // and evict path 1 via SOLICIT + ANSWER at 3.0 s.
+    for port in [4004u16, 4002, 4003] {
+        let k = BindingKey {
+            endpoint: key.endpoint,
+            source: src(port),
+            alias: key.alias,
+        };
+        assert!(
+            role.sessions
+                .paths_mut()
+                .path_hb(k, 2_400_000_000)
+                .is_some()
+        );
+    }
+    let solicit_key = BindingKey {
+        endpoint: key.endpoint,
+        source: src(4005),
+        alias: key.alias,
+    };
+    let crate::sessions::receive::SolicitOutcome::Solicit(sol) =
+        role.sessions
+            .solicit(solicit_key, 3_000_000_000, &mut nonces)
+    else {
+        panic!("expected Solicit");
+    };
+    intake(&mut role, &events, 3_000_000_001).control(
+        src(4005),
+        Control::SetupAnswer(answer_for(sol.challenge.nonce)),
+    );
+    assert_eq!(
+        role.images[0].rtt.estimate(1),
+        config.rtt.rtt_initial,
+        "SOLICIT eviction must call mark_path_lost and rebind RTT"
+    );
+    assert_eq!(role.images[0].stats.inconsistent(), 0);
 }
 
 /// The sender's clock in the RTT tests.
@@ -4829,12 +5252,11 @@ fn a_retired_destinations_pending_items_return_queue_closed() {
     };
     let route = tx.add_route("10.0.0.9:5000".parse().unwrap()).unwrap();
     let queue = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::new(4).unwrap(),
-            etf: None,
-        })
+            std::num::NonZeroU16::new(4).unwrap(),
+        ))
         .unwrap();
     let frame = tx.claim_tx(queue, 32).unwrap();
     let _ticket = frame
@@ -4969,12 +5391,11 @@ fn a_close_without_its_tx_half_is_dropped_once() {
     };
     let route = tx.add_route("10.0.0.9:5000".parse().unwrap()).unwrap();
     let queue = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::MIN,
-            etf: None,
-        })
+            std::num::NonZeroU16::MIN,
+        ))
         .unwrap();
     let mut queues = [None; super::super::data::OPENED_QUEUES];
     queues[0] = Some(queue);
@@ -5569,7 +5990,7 @@ fn a_returning_route_holding_a_copy_bounds_the_heartbeat() {
 /// L1 (#842, QS-COORDINATOR): route 2 holds a copy, its half goes away
 /// in a reset that does not complete, and it leaves the live set: it can
 /// send nothing, so it bounds nothing, and route 1's heartbeat moves on to
-/// its own next position. Back, route 2 sends what it kept.
+/// its own next position. Back in a new epoch, route 2 holds nothing of it.
 #[test]
 fn a_left_route_with_its_half_away_bounds_nothing() {
     use karyos_io::sockets::ops::{Errno, SendResult};
@@ -5577,7 +5998,7 @@ fn a_left_route_with_its_half_away_bounds_nothing() {
 
     let interval = AgentConfig::default().sender_heartbeat_interval;
     let (mut sender, mut log, mut halves, frames, _data, rx_two) =
-        routed_lane(&[SendResult::Error(Errno::AGAIN)]);
+        routed_lane(&[SendResult::Error(Errno::AGAIN); 2]);
     for byte in [2, 3] {
         let _ = log.publications[0]
             .append(&[byte; 1000], AppendOptions::default())
@@ -5608,9 +6029,10 @@ fn a_left_route_with_its_half_away_bounds_nothing() {
         beats.iter().all(|(_, offset, _)| *offset == 3 * 1056),
         "at route 1's own position: {beats:?}"
     );
-    assert!(
-        sender.publications[0].first_held(0, 1).is_some(),
-        "route 2 still holds its copy"
+    assert_eq!(
+        sender.publications[0].first_held(0, 1),
+        None,
+        "given up for a repair (karyos#1663)"
     );
     // Its endpoint's reset completes: back in a new epoch, the copy is
     // dropped, and the halves drop clean.
@@ -5654,7 +6076,7 @@ fn a_route_whose_half_is_away_bounds_nothing() {
 
     let interval = AgentConfig::default().sender_heartbeat_interval;
     let (mut sender, mut log, mut halves, frames, _data, _rx_two) =
-        routed_lane(&[SendResult::Error(Errno::AGAIN)]);
+        routed_lane(&[SendResult::Error(Errno::AGAIN); 2]);
     for byte in [2, 3] {
         let _ = log.publications[0]
             .append(&[byte; 1000], AppendOptions::default())
@@ -5674,9 +6096,10 @@ fn a_route_whose_half_is_away_bounds_nothing() {
         Some(false),
         "not left"
     );
-    assert!(
-        sender.publications[0].first_held(0, 1).is_some(),
-        "still holds"
+    assert_eq!(
+        sender.publications[0].first_held(0, 1),
+        None,
+        "given up for a repair (karyos#1663)"
     );
     let beats = frames[0].lock().unwrap().clone();
     assert!(!beats.is_empty(), "route 1 heartbeats");
@@ -5684,7 +6107,8 @@ fn a_route_whose_half_is_away_bounds_nothing() {
         beats.iter().all(|(_, offset, _)| *offset == 3 * 1056),
         "at route 1's own position: {beats:?}"
     );
-    // Back in the same epoch (this test's shortcut): it sends its copy.
+    // Back in the same epoch (this test's shortcut): its copy was given up,
+    // and it holds nothing more.
     halves.push(away);
     let mut now = 6 + 4 * interval;
     while sender.publications[0].first_held(0, 1).is_some() && now < 6 + 64 * interval {
@@ -5705,7 +6129,7 @@ fn a_route_back_in_a_new_epoch_but_not_reopened_bounds_nothing() {
 
     let interval = AgentConfig::default().sender_heartbeat_interval;
     let (mut sender, mut log, mut halves, frames, _data, rx_two) =
-        routed_lane(&[SendResult::Error(Errno::AGAIN)]);
+        routed_lane(&[SendResult::Error(Errno::AGAIN); 2]);
     for byte in [2, 3] {
         let _ = log.publications[0]
             .append(&[byte; 1000], AppendOptions::default())
@@ -5735,9 +6159,10 @@ fn a_route_back_in_a_new_epoch_but_not_reopened_bounds_nothing() {
     for step in 1..=3 {
         let _ = sender.duty(&mut halves, 6 + step * interval).unwrap();
     }
-    assert!(
-        sender.publications[0].first_held(0, 1).is_some(),
-        "route 2 still lists its old epoch's copy"
+    assert_eq!(
+        sender.publications[0].first_held(0, 1),
+        None,
+        "its old epoch's copy is given up for a repair (karyos#1663)"
     );
     let beats = frames[0].lock().unwrap().clone();
     assert!(!beats.is_empty(), "route 1 heartbeats");
@@ -5822,12 +6247,11 @@ fn a_route_in_use_counts_once_and_resets_nothing() {
     };
     let route = tx.add_route("10.0.0.9:5000".parse().unwrap()).unwrap();
     let open = |tx: &mut Box<karyos_io::sockets::endpoint::SocketsTx<_>>| {
-        tx.open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        tx.open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::MIN,
-            etf: None,
-        })
+            std::num::NonZeroU16::MIN,
+        ))
         .unwrap()
     };
     // A queue that stays open on the route, and a stale one in the entry.
@@ -5875,12 +6299,11 @@ fn a_close_of_handles_already_gone_asks_no_reset() {
     };
     let route = tx.add_route("10.0.0.9:5000".parse().unwrap()).unwrap();
     let queue = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::MIN,
-            etf: None,
-        })
+            std::num::NonZeroU16::MIN,
+        ))
         .unwrap();
     let _ = tx.close_queue(queue, &mut TxReport::new());
     let _ = tx.remove_route(route);
@@ -5990,12 +6413,11 @@ fn limit_after(case: LimitCase) -> (usize, bool) {
     // The endpoint's one route, kept in use.
     let route = tx.add_route("10.0.0.8:5000".parse().unwrap()).unwrap();
     let _keeper = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::MIN,
-            etf: None,
-        })
+            std::num::NonZeroU16::MIN,
+        ))
         .unwrap();
     let epoch = tx.capabilities().epoch;
     let mut halves: Halves = vec![(EndpointId(1), super::super::Half::tx(tx))];
@@ -6294,12 +6716,11 @@ fn a_real_error_at_the_re_close_fails_at_once() {
     let route = tx.add_route("10.0.0.8:5000".parse().unwrap()).unwrap();
     // A queue the entry does not list keeps the route in use.
     let _keeper = tx
-        .open_queue(TxQueueConfig {
-            authority: Authority::FIRST,
+        .open_queue(TxQueueConfig::new(
+            Authority::FIRST,
             route,
-            max_pending: std::num::NonZeroU16::MIN,
-            etf: None,
-        })
+            std::num::NonZeroU16::MIN,
+        ))
         .unwrap();
     let epoch = tx.capabilities().epoch;
     sender.closing.push(super::super::data::Opened {
@@ -6354,12 +6775,11 @@ fn control_routes_report_limits_and_failed_closes() {
         let mut tx = if queue_limit { open(2, 1) } else { open(1, 1) };
         let route = tx.add_route(at(41_009)).unwrap();
         let _keeper = tx
-            .open_queue(TxQueueConfig {
-                authority: Authority::FIRST,
+            .open_queue(TxQueueConfig::new(
+                Authority::FIRST,
                 route,
-                max_pending: std::num::NonZeroU16::MIN,
-                etf: None,
-            })
+                std::num::NonZeroU16::MIN,
+            ))
             .unwrap();
         let mut routes = ControlRoutes::new(2);
         assert!(
@@ -7280,6 +7700,7 @@ fn a_plain_send_never_overtakes_a_waiting_control() {
 }
 
 mod registration;
+mod send_order;
 
 /// On an authenticated channel a control goes sealed: it opens under its
 /// domain's key, holds the bare control's bytes, and a control that cannot
@@ -7804,3 +8225,14 @@ mod invariants;
 /// Trusted guarded publications emit no control frames after effective guard
 /// close (karyos#1483).
 mod trusted_guard_close;
+
+/// The completions come before everything that closes or sends (karyos#1588).
+mod completion_order;
+
+/// Sockets complete a datagram in its flush, so an idle sender finds no work.
+#[test]
+fn idle_sender_poll_completions_reports_zero_work_on_sockets() {
+    let (mut agents, mut halves, _links, _endpoints, _a, _b) = two_endpoints();
+    let work = agents.sender.do_work(&mut halves.sender, 0).unwrap();
+    assert_eq!(work, 0, "idle sender with no completion work returns 0");
+}

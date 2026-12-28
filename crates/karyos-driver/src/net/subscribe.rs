@@ -44,6 +44,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use karyos_io::backend::driver::Backend;
 use karyos_io::sockets::endpoint::{InterfaceSel, MulticastConfig};
 use karyos_protocol::channel::{ControlMode, Destination, Interface, UdpConfig};
 
@@ -102,6 +103,30 @@ pub(super) fn paths_on_distinct_interfaces_with(
         seen.push((*address, name));
     }
     Ok(())
+}
+
+/// The answer for a `channel` whose paths the operating system refused with
+/// `error`. A backend other than the default one can have an interface that
+/// the operating system does not know, so its caller is told of the first
+/// path address that no interface of this host has. The default one keeps
+/// `error`.
+pub(super) fn path_refusal<B: Backend>(channel: &UdpConfig, error: DriverError) -> DriverError {
+    use std::any::TypeId;
+
+    if TypeId::of::<B>() == TypeId::of::<super::DefaultBackend>() {
+        return error;
+    }
+    let unknown = channel.paths.iter().find_map(|path| match path {
+        Interface::Address(address)
+            if !address.is_unspecified() && super::publish::unassigned(*address) =>
+        {
+            Some(*address)
+        }
+        _ => None,
+    });
+    unknown.map_or(error, |interface| DriverError::UnknownInterface {
+        interface,
+    })
 }
 
 /// A paired unicast paths publication (owner item 11, karyos#1043) whose
@@ -289,7 +314,7 @@ fn register_at(channel: &UdpConfig) -> Option<SocketAddr> {
     }
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Subscribes `stream_id` on `channel` (control path): its images,
     /// once installed, are streams of this driver
     /// ([`EmbeddedDriver::network_image`]).
@@ -604,7 +629,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
 
 /// The driver's own network subscription calls, which the public ones
 /// above and the client's URI path go through.
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Tests only, not part of the API: the address the endpoint of
     /// `stream_id`'s network subscription is bound to, so a test can
     /// subscribe on port 0 and publish to the port the kernel chose,
@@ -677,6 +702,19 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// The one call that subscribes in dynamic mode: the other
     /// subscription calls carry no registration and refuse it with
     /// [`DriverError::DynamicRegistrationUnsupported`] (karyos#644).
+    ///
+    /// **Publisher silence and reset**: a dynamic publication binds `control`
+    /// itself as a fixed port (port 0 and `interface` are refused with
+    /// [`DriverError::UnsupportedChannel`]), so it does not move ports on
+    /// reset. If another socket holds that fixed port at reset, the driver
+    /// retries for `REOPEN_BOUND` (1 s) and then the endpoint fails;
+    /// registering again does not help. When the publisher stops sending
+    /// (including heartbeats; an idle publisher still sends heartbeats and
+    /// a shorter silence loses no image), the receiver's image ends after
+    /// `image_liveness_timeout` (10 s by default), and the same publication
+    /// is taken again only after `alias_quarantine` more (10 s by default),
+    /// so about 20 s with the defaults plus up to one REGISTER interval
+    /// (karyos#1598).
     ///
     /// # Errors
     ///
@@ -760,7 +798,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         }
         if let Err(error) = paths_on_distinct_interfaces(channel) {
             net.count_paths_refused();
-            return Err(error);
+            return Err(path_refusal::<B>(channel, error));
         }
         // A conflated view of an unreliable channel needs its fail-safe to
         // close the view before the far-window close ends the image

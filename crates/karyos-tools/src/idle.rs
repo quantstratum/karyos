@@ -165,8 +165,9 @@ mod tests {
             .find_map(|index| match reader.read(index) {
                 karyos_sys::counters::CellRead::Allocated {
                     metadata, value, ..
-                } if metadata.label() == b"conductor spin time" => {
-                    assert_eq!(metadata.type_id, karyos_driver::counters::TYPE_SPIN_TIME);
+                } if metadata.type_id == karyos_driver::counters::TYPE_SPIN_TIME
+                    && metadata.label() == b"conductor spin time" =>
+                {
                     Some(value)
                 }
                 _ => None,

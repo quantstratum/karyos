@@ -68,7 +68,7 @@ use karyos_io::backend::{
     TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::lanes::routes::MAX_ROUTES;
-use karyos_io::lanes::{LaneGate, LaneSender, Left, SenderFailure, Staged};
+use karyos_io::lanes::{HeadRate, LaneGate, LaneSender, Left, SenderFailure, Staged};
 use karyos_protocol::lanes::drr::{Budget, DrrConfig};
 use karyos_protocol::network::{Alias, Identity, Lanes, MAX_LANES, Nak, NakReply};
 use karyos_sys::log_buffer::{
@@ -239,6 +239,12 @@ impl LaneGate for DataGate<'_> {
         guarded && !self.held && self.sealed_head_admits(lane)
     }
 
+    fn rate(&mut self, lane: usize, head: Staged) -> HeadRate {
+        self.guard
+            .as_deref_mut()
+            .map_or(HeadRate::Paid, |guard| guard.rate(lane, head))
+    }
+
     // Read by a gate that wraps this one (a timed gate, G7); the lane
     // sender itself does not ask.
     fn aborting(&self, lane: usize) -> bool {
@@ -268,6 +274,10 @@ impl LaneGate for DataGate<'_> {
             Some((ticket, next, _)) if ticket == staged.ticket => {
                 match how {
                     Left::Submitted => track.submitted = Some(next),
+                    Left::Dropped => {
+                        track.high = track.high.max(next);
+                        track.unsent = true;
+                    }
                     Left::Returned | Left::Unknown => track.unsent = true,
                 }
                 left_at = Some(next);
@@ -275,14 +285,14 @@ impl LaneGate for DataGate<'_> {
             _ => track.mismatched = true,
         }
         // A timed message's last fragment left (ScheduleConsumer::
-        // message_left): sent or maybe sent, at the position its message
-        // ends, which a reliable lane releases once acknowledged; returned
-        // unsent, which an unreliable lane never sends again.
-        let sent = matches!(how, Left::Submitted | Left::Unknown);
+        // message_left): sent, maybe sent or lost on the way, at the position
+        // its message ends, which a reliable lane releases once acknowledged;
+        // returned unsent, which an unreliable lane never sends again.
+        let sent = how != Left::Returned;
         track.started = !ends && (sent || track.started);
         if ends {
             match (how, left_at) {
-                (Left::Submitted | Left::Unknown, Some(end))
+                (Left::Submitted | Left::Unknown | Left::Dropped, Some(end))
                     if track.left_ends.len() < track.left_ends.capacity() =>
                 {
                     track.left_ends.push_back(end);
@@ -310,11 +320,12 @@ struct LaneTrack {
     staged: VecDeque<(TxTicket, u64, SealStamp)>,
     /// The position the last submitted head reached, this call.
     submitted: Option<u64>,
-    /// The highest position any submitted head reached: a reliable lane's
-    /// registered position follows the receivers' consumption up to it,
-    /// also in cycles that submit nothing.
+    /// The highest position any head reached that was submitted, or dropped
+    /// at its flush ([`Left::Dropped`]), which a repair sends (karyos#1634): a
+    /// reliable lane's registered position follows the receivers' consumption
+    /// up to it, also in cycles that submit nothing.
     high: u64,
-    /// A head was returned or of unknown exposure, this call.
+    /// A head was returned, dropped or of unknown exposure, this call.
     unsent: bool,
     /// A head left out of staging order, this call.
     mismatched: bool,
@@ -381,7 +392,7 @@ pub struct OutboundCounters {
     pub bytes: u64,
     /// Datagrams the backend submitted.
     pub submitted: u64,
-    /// Calls in which a head was returned or of unknown exposure.
+    /// Calls in which a head was returned, dropped or of unknown exposure.
     pub unsent: u64,
     /// Calls in which a head left out of staging order: a broken
     /// invariant, counted.
@@ -397,7 +408,9 @@ pub struct OutboundCounters {
     /// own path (karyos#859), which never count against the destination
     /// (they are in `route_failures` or `queue_failures` too).
     pub endpoint_limits: u64,
-    /// Send faults reported for a lane's head.
+    /// Send faults reported for a lane's head or met by its heartbeat or its
+    /// EOS, and lanes found lost at a claim: only a reset brings their queue
+    /// back.
     pub send_faults: u64,
     /// Invariant, sender or DRR failures.
     pub send_failures: u64,
@@ -442,6 +455,9 @@ pub struct OutboundCounters {
     /// Faulted destination queues that refused their retry: the control
     /// path resets the endpoint for a required one (MD-12).
     pub retries_refused: u64,
+    /// Repair queues, of any route or destination, that only a reset of
+    /// their endpoint brings back: it is asked for (karyos#1667).
+    pub repair_queues_lost: u64,
     /// Removed destinations retired: their queues and route closed and
     /// their slot freed (karyos#630, design 3.7).
     pub destinations_retired: u64,
@@ -561,6 +577,9 @@ pub struct Outbound<T: StreamTerms = HeapTerms> {
     /// On one path, when it last submitted DATA or a PATH_HB: its PATH_HB
     /// is due `path_heartbeat_interval` later (RP-3, karyos#859).
     path_sent: Option<u64>,
+    /// The endpoints on which its first sends submitted DATA, or its removal
+    /// an EOS, since the last [`Outbound::take_first_sends`] (karyos#1619).
+    first_sends: FirstSends,
     /// Its removal linger, once removing (driver-network-agents.md §7).
     removal: Option<Box<removal::Removal>>,
     /// A timed publication's schedule ([`Outbound::set_timed`]).
@@ -668,10 +687,44 @@ fn data_frame(bytes: &[u8], position: u64) -> LaneFrame {
     }
 }
 
+/// Reads the lane at its cursor `from` into `out`, no more than a guard's
+/// rate pays for at once: a datagram that starts more messages than `burst`
+/// would wait for good. No message is empty, so the frame that starts one
+/// takes at least 64 bytes, which bounds the messages by the bytes; the first
+/// frame goes whole.
+fn read_payable<T: StreamTerms>(
+    reader: &mut LaneReader<T>,
+    from: u64,
+    out: &mut [u8],
+    burst: Option<u64>,
+) -> Result<ReadOutcome, ReadError> {
+    let bound = burst
+        .and_then(|burst| usize::try_from(burst).ok())
+        .and_then(|burst| burst.checked_mul(64))
+        .filter(|bound| *bound < out.len());
+    if let Some(few) = bound.and_then(|bound| out.get_mut(..bound)) {
+        match reader.read_committed(from, ReadOrigin::Cursor, few) {
+            Err(ReadError::TooSmall { needed }) => {
+                let room = needed.min(out.len());
+                let first = out.get_mut(..room).unwrap_or_default();
+                return reader.read_committed(from, ReadOrigin::Cursor, first);
+            }
+            read => return read,
+        }
+    }
+    reader.read_committed(from, ReadOrigin::Cursor, out)
+}
+
 /// The messages a datagram of whole frames starts: its DATA frames with the
 /// begin flag. A malformed header ends the count (the read validated every
 /// frame, so it does not happen).
 fn messages_started(bytes: &[u8]) -> u64 {
+    messages_within(bytes, u64::MAX).0
+}
+
+/// [`messages_started`] by the leading frames that start at most `most`
+/// messages, and where those frames end.
+pub(super) fn messages_within(bytes: &[u8], most: u64) -> (u64, usize) {
     use karyos_sys::frame::{FrameType, Word0};
 
     let mut count = 0u64;
@@ -694,6 +747,9 @@ fn messages_started(bytes: &[u8]) -> u64 {
         };
         let data = FrameType::try_from_code(word.frame_type_code()) == Ok(FrameType::Data);
         if data && word.flags().begin() {
+            if count == most {
+                break;
+            }
             // At most one per 32 bytes of the datagram.
             let Some(next) = count.checked_add(1) else {
                 break;
@@ -705,7 +761,7 @@ fn messages_started(bytes: &[u8]) -> u64 {
         };
         at = next;
     }
-    count
+    (count, at)
 }
 
 /// Why an outbound publication was refused.
@@ -765,11 +821,13 @@ impl<T: StreamTerms> Outbound<T> {
         let bound = usize::from(STAGED_PER_LANE);
         let drr = config;
         let sender = LaneSender::new(config, &queues, bound).map_err(|_| OutboundError::Lanes)?;
-        let tracks = (0..lanes)
-            .map(|_| LaneTrack {
+        let tracks = readers
+            .iter()
+            .map(|reader| LaneTrack {
                 staged: VecDeque::with_capacity(bound),
                 submitted: None,
-                high: 0,
+                // Where the lane begins: nothing below it is sent here.
+                high: reader.position(),
                 unsent: false,
                 mismatched: false,
                 waiting: false,
@@ -826,6 +884,7 @@ impl<T: StreamTerms> Outbound<T> {
             limit_state: None,
             limit_unreported: None,
             path_sent: None,
+            first_sends: [None; MAX_ROUTES],
             removal: None,
             timed: None,
             etf: None,
@@ -1067,6 +1126,9 @@ impl<T: StreamTerms> Outbound<T> {
             )?,
         };
         let mut gate = gate;
+        for (lane, reader) in self.readers.iter().enumerate() {
+            gate.start_at(lane, reader.position());
+        }
         gate.set_lease(spec.lease, spec.handoff_bound);
         if let Some(since) = spec.empty_since {
             gate.empty_bucket_since(since, now);
@@ -1351,6 +1413,11 @@ impl<T: StreamTerms> Outbound<T> {
         self.repair.as_deref()
     }
 
+    /// See [`OutboundCounters::repair_queues_lost`].
+    pub(crate) fn repair_queues_lost(&self) -> u64 {
+        self.counters.repair_queues_lost
+    }
+
     /// Gives its repair path the publication's fresh identity (ADR-0114
     /// section 10 step 3).
     pub(crate) fn set_repair_identity(&mut self, identity: Identity) {
@@ -1433,9 +1500,10 @@ impl<T: StreamTerms> Outbound<T> {
             .unwrap_or(0)
     }
 
-    /// Serves its repairs on `tx` within `budget`, which it spends, at
-    /// `now`; returns the heads submitted. Step 8 ERRs wait for
-    /// [`Outbound::drain_repair_replies`].
+    /// Serves its repairs on `tx` within `budget`, which it spends, at `now`;
+    /// returns the heads submitted. Step 8 ERRs wait for
+    /// [`Outbound::drain_repair_replies`]. `X`, the TX half, is unstable until
+    /// R-CORE-26.
     pub fn serve_repair<X: TxHalf>(
         &mut self,
         tx: &mut X,
@@ -1495,14 +1563,28 @@ impl<T: StreamTerms> Outbound<T> {
         let Some(repair) = self.repair.as_deref_mut() else {
             return 0;
         };
-        let report = repair.serve_routes(
+        let lost_before = repair.counts().queues_lost;
+        let report = repair.serve_guarded(
             routes,
             &mut self.readers,
             (&sent_high, &closed),
             budget,
             now,
-            self.auth.sealer(),
+            (self.auth.sealer(), self.guard.as_deref_mut()),
         );
+        // A repair queue that only a reset brings back asks for the reset of
+        // its own endpoint, as a lane's queue does (karyos#1667).
+        let lost = repair.counts().queues_lost.saturating_sub(lost_before);
+        self.counters.bump(|c| &mut c.repair_queues_lost, lost);
+        for (route, lent) in routes.iter().enumerate() {
+            if lent.is_none() || !repair.queue_lost(route) {
+                continue;
+            }
+            match self.routed.as_deref_mut() {
+                Some(routed) => routed.repair_lost(route),
+                None => self.needs_reset = true,
+            }
+        }
         let frames = report
             .lanes
             .iter()
@@ -1607,11 +1689,16 @@ impl<T: StreamTerms> Outbound<T> {
             .fanout
             .as_deref_mut()
             .map_or(0, fanout::Fanout::cancel_repairs);
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.end_repairs(false);
+        }
         own.saturating_add(fanout)
     }
 
-    /// `lane`'s submitted high-water mark: the highest end handed to the
-    /// backend; `None` for a lane it does not have.
+    /// `lane`'s sent frontier: the highest end handed to the backend, or
+    /// left by its path for a repair to send, dropped at its flush
+    /// (karyos#1634) or abandoned (karyos#1661). `None` for a lane it does
+    /// not have.
     #[must_use]
     pub fn submitted_high(&self, lane: usize) -> Option<u64> {
         self.tracks.get(lane).map(|track| track.high)
@@ -1702,12 +1789,10 @@ impl<T: StreamTerms> Outbound<T> {
         // All or nothing: a partial open is closed again, so a failing
         // endpoint does not leak a route and queues every cycle.
         for lane in 0..self.queues.len() {
-            let opened = tx.open_queue(TxQueueConfig {
-                authority: Authority::FIRST,
-                route,
-                max_pending: NonZeroU16::new(STAGED_PER_LANE).unwrap_or(NonZeroU16::MIN),
-                etf: self.etf,
-            });
+            let max_pending = NonZeroU16::new(STAGED_PER_LANE).unwrap_or(NonZeroU16::MIN);
+            let mut config = TxQueueConfig::new(Authority::FIRST, route, max_pending);
+            config.etf = self.etf;
+            let opened = tx.open_queue(config);
             let opened = match opened {
                 Ok(opened) => opened,
                 Err(error) => {
@@ -1741,7 +1826,7 @@ impl<T: StreamTerms> Outbound<T> {
         }
         for (lane, queue) in self.queues.iter().enumerate() {
             // A guarded lane reopens through its gate, which refunds what
-            // the old queue held.
+            // the old queue held and never exposed.
             match self.guard.as_deref_mut() {
                 Some(guard) => guard.reopen(&mut self.sender, lane, *queue, rewound),
                 None => self.sender.reopen(lane, *queue),
@@ -1752,12 +1837,7 @@ impl<T: StreamTerms> Outbound<T> {
         // wait (their submissions report the queue broken).
         if let Some(repair) = self.repair.as_deref_mut() {
             let queue = tx
-                .open_queue(TxQueueConfig {
-                    authority: Authority::FIRST,
-                    route,
-                    max_pending: NonZeroU16::MIN,
-                    etf: None,
-                })
+                .open_queue(TxQueueConfig::new(Authority::FIRST, route, NonZeroU16::MIN))
                 .ok();
             if queue.is_none() {
                 self.counters.bump(|c| &mut c.queue_failures, 1);
@@ -2133,11 +2213,11 @@ impl<T: StreamTerms> Outbound<T> {
         self.timed.as_deref().map(|timed| timed.state.counts())
     }
 
-    /// One cycle: stage what each lane has committed, serve the lanes
-    /// within `budget`, and move each reader's registered position.
-    /// `consumption` gives, per lane, the least position every bound
-    /// receiver consumed: a reliable lane's restart position follows it
-    /// (it bounds nothing). Returns the work done.
+    /// One cycle: stage what each lane has committed, serve the lanes within
+    /// `budget`, and move each reader's registered position. `consumption`
+    /// gives, per lane, the least position every bound receiver consumed: a
+    /// reliable lane's restart position follows it (it bounds nothing). Returns
+    /// the work done. `X`, the TX half, is unstable until R-CORE-26.
     ///
     /// # Errors
     ///
@@ -2254,11 +2334,21 @@ impl<T: StreamTerms> Outbound<T> {
                 // does its path's PATH_HB.
                 *idle = Some(now);
                 self.path_sent = Some(now);
+                if let Some(slot) = self.first_sends.first_mut() {
+                    *slot = Some(self.endpoint);
+                }
             }
         }
         self.advance_registered(consumption);
         self.release_acknowledged();
         Ok(work)
+    }
+
+    /// The endpoints on which its first sends submitted DATA, or its removal
+    /// an EOS, since the last call: whose turn the sender ends there
+    /// (karyos#1619).
+    pub(crate) fn take_first_sends(&mut self) -> FirstSends {
+        std::mem::replace(&mut self.first_sends, [None; MAX_ROUTES])
     }
 
     /// A timed message of `lane` whose last fragment never reached the
@@ -2426,13 +2516,21 @@ impl<T: StreamTerms> Outbound<T> {
             // The hold only grows (`SenderRead::hold_at`); below the
             // window's first bytes it stays at the publication's start,
             // where it was admitted.
-            if let Some(held) = retransmit_window.and_then(|window| submitted.checked_sub(window)) {
+            let held = retransmit_window.and_then(|window| match self.fanout.as_deref() {
+                Some(fanout) => fanout.hold(lane, submitted, window),
+                None => submitted.checked_sub(window),
+            });
+            if let Some(held) = held {
                 let held = retention.map_or(held, |retained| held.min(retained));
                 let _ = reader.hold_at(held);
             }
             // With no bound receiver the restart stays at the hold.
-            if let Some(consumed) = consumption.and_then(|positions| positions.get(lane)) {
+            let consumed = consumption.and_then(|positions| positions.get(lane));
+            if let Some(consumed) = consumed {
                 let _ = reader.restart_at(*consumed);
+            }
+            if let Some(guard) = self.guard.as_deref_mut() {
+                guard.consumed(lane, consumed.map_or(0, |at| *at).max(reader.floor()));
             }
         }
     }
@@ -2518,8 +2616,9 @@ impl<T: StreamTerms> Outbound<T> {
     }
 
     /// Whether the endpoint needs a reset before this publication can send
-    /// again (a send fault that cannot be retried, an invariant, or an item
-    /// of unknown exposure). A new endpoint epoch clears it.
+    /// or repair again (a send fault that cannot be retried, an invariant, or
+    /// an item of unknown exposure, a repair too). A new endpoint epoch
+    /// clears it.
     /// Over redundant paths, whether any route's endpoint needs one.
     #[must_use]
     pub fn needs_reset(&self) -> bool {
@@ -2528,6 +2627,20 @@ impl<T: StreamTerms> Outbound<T> {
                 .routed
                 .as_deref()
                 .is_some_and(|routed| routed.routes_needing_reset().next().is_some())
+    }
+
+    /// For a publication not served: its `endpoint` is held in `epoch`, so a
+    /// reset it needed in the earlier epoch it is open in is done. Serving
+    /// it would open it in the new one and end the need there; until a
+    /// receiver answers it would ask for another reset, and each one
+    /// interrupts the answer (karyos#1594). A need of `epoch` itself stays.
+    pub(crate) fn reset_done(&mut self, endpoint: EndpointId, epoch: BackendEpoch) {
+        if let Some(routed) = self.routed.as_deref_mut() {
+            routed.reset_done(endpoint, epoch);
+        } else if self.endpoint == endpoint && self.opened.is_some_and(|opened| opened != epoch) {
+            self.needs_reset = false;
+            self.reset_requested = None;
+        }
     }
 
     /// Posts, through `post` (which says whether the request was posted),
@@ -2704,12 +2817,30 @@ impl<T: StreamTerms> Outbound<T> {
                 inner_mtu
             };
             let Ok(mut frame) = tx.claim_tx(queue, self.mtu) else {
+                // With nothing staged no flush tells that the queue is lost,
+                // for example when late faults hold all its slots
+                // (karyos#1669). A lane with a send fault keeps its head
+                // staged, so it is not asked here.
+                if !self.needs_reset
+                    && self.sender.pending(lane) == Some(0)
+                    && super::only_reset_clears(tx, queue)
+                {
+                    self.counters.bump(|c| &mut c.send_faults, 1);
+                    self.needs_reset = true;
+                }
                 break;
             };
             let Some(out) = frame.bytes_mut().get_mut(..cap) else {
                 break;
             };
-            let (len, next, record) = match reader.read_committed(from, ReadOrigin::Cursor, out) {
+            // One frame starts one message at most: a timed lane needs no
+            // bound.
+            let burst = self
+                .guard
+                .as_deref()
+                .filter(|_| !timed)
+                .and_then(GuardGate::message_burst);
+            let (len, next, record) = match read_payable(reader, from, out, burst) {
                 Ok(ReadOutcome::Copied { len, next }) => (len, next, None),
                 Ok(ReadOutcome::Canonical { next, record }) => (32, next, Some(record)),
                 // Dropping the unused frame frees its slot.
@@ -3265,6 +3396,18 @@ pub(crate) mod testing {
         lanes: u8,
         reliable: bool,
     ) -> (Box<Outbound>, TestLog) {
+        outbound_routed_joined(routes, alias, term, (lanes, 0), reliable)
+    }
+
+    /// [`outbound_routed`], whose readers join each lane after `before`
+    /// messages of 1000 bytes.
+    pub(crate) fn outbound_routed_joined(
+        routes: &[(EndpointId, SocketAddr)],
+        alias: Alias,
+        term: TermParams,
+        (lanes, before): (u8, u8),
+        reliable: bool,
+    ) -> (Box<Outbound>, TestLog) {
         let (endpoint, destination) = routes[0];
         build(
             endpoint,
@@ -3273,7 +3416,7 @@ pub(crate) mod testing {
             term,
             lanes,
             reliable,
-            0,
+            before,
             Some(routes),
             None,
             0,
@@ -3291,6 +3434,10 @@ const _: () = assert!(
 /// The endpoints that refused a route or a queue for their limit, each
 /// with the epoch it refused in.
 pub(crate) type Limited = [Option<(EndpointId, BackendEpoch)>; MAX_ROUTES];
+
+/// The endpoints on which a publication submitted DATA or an EOS
+/// ([`Outbound::take_first_sends`]), one per route.
+pub(crate) type FirstSends = [Option<EndpointId>; MAX_ROUTES];
 
 /// The endpoint limit a queue refusal names (karyos#859).
 pub(super) const fn endpoint_limit(

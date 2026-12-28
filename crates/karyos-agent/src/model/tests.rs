@@ -6,7 +6,10 @@
     reason = "test helpers, as ADR-0007 allows in tests"
 )]
 
-use karyos_sys::counters::{CounterKeys, KIND_PUBLICATION, TYPE_EVENT, TYPE_TIMESTAMP};
+use karyos_sys::counters::{
+    CounterKeys, KIND_PUBLICATION, TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE, TYPE_EVENT,
+    TYPE_TIMESTAMP,
+};
 
 use super::*;
 
@@ -45,10 +48,49 @@ fn lane(stream: u64, lane: u8, kind: u8, participant: u64) -> CounterKeys {
     }
 }
 
+/// R-CORE-5: the counters of a network backend are in the sample with their
+/// type, and one with the label of a driver's own is never read in its place,
+/// though it comes first.
+#[test]
+fn a_backend_counter_with_the_label_of_the_driver_s_changes_no_answer() {
+    let usual = vec![
+        cell("positions epoch", TYPE_GAUGE, CounterKeys::DRIVER, 4),
+        cell(
+            "positions sampled at",
+            TYPE_TIMESTAMP,
+            CounterKeys::DRIVER,
+            900,
+        ),
+    ];
+    let named = |type_id, value| {
+        ["positions epoch", "positions sampled at"]
+            .map(|name| cell(name, type_id, CounterKeys::DRIVER, value))
+            .to_vec()
+    };
+    let backend = [named(TYPE_BACKEND_GAUGE, 0), named(TYPE_BACKEND_EVENT, 100)].concat();
+    let read = |cells: &[Cell]| sample(cells, true, 1_000, &mut Changes::default());
+    let pass = read(&[backend.clone(), usual].concat());
+    assert_eq!((pass.sampled, pass.age_ns), (true, Some(100)));
+    let mut types: Vec<u64> = pass
+        .counters
+        .iter()
+        .map(|counter| counter.type_id)
+        .collect();
+    types.sort_unstable();
+    let (event, gauge) = (TYPE_BACKEND_EVENT, TYPE_BACKEND_GAUGE);
+    assert_eq!(
+        types,
+        [TYPE_GAUGE, TYPE_TIMESTAMP, event, event, gauge, gauge]
+    );
+    // They alone are no pass of the driver.
+    let pass = read(&backend);
+    assert_eq!((pass.sampled, pass.age_ns), (false, None));
+}
+
 #[test]
 fn a_pass_groups_counters_and_computes_headroom_and_lag() {
     let cells = vec![
-        cell("positions epoch", TYPE_EVENT, CounterKeys::DRIVER, 4),
+        cell("positions epoch", TYPE_GAUGE, CounterKeys::DRIVER, 4),
         cell(
             "positions sampled at",
             TYPE_TIMESTAMP,
@@ -182,7 +224,7 @@ fn find<'s>(sample: &'s Sample, label: &str, type_id: u64) -> &'s Counter {
 
 fn pass(commands: u64, sub: u64, sampled_at: u64) -> Vec<Cell> {
     vec![
-        cell("positions epoch", TYPE_EVENT, CounterKeys::DRIVER, 1),
+        cell("positions epoch", TYPE_GAUGE, CounterKeys::DRIVER, 1),
         cell(
             "positions sampled at",
             TYPE_TIMESTAMP,
