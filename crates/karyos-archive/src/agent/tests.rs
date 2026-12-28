@@ -3120,9 +3120,8 @@ mod groups {
         released.store(2, Ordering::Release);
         let event = agent.event(HANG_LIMIT);
         assert!(matches!(event, Some(Event::Failed { .. })), "{event:?}");
-        wait_until("the group did not end", || {
-            sender.state() == GroupState::Ended
-        });
+        // The agent settles the group before it reports the failure.
+        assert_eq!(sender.state(), GroupState::Ended);
         drop(agent);
         std::fs::remove_dir_all(&dir).unwrap();
     }
