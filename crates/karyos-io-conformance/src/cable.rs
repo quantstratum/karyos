@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use karyos_driver::agents::AgentKind;
 use karyos_io::backend::driver::{
-    Backend, CapabilitySnapshot, ClockInfo, ContractVersion, EndpointRequest, Progress, RxBack,
-    RxHalf, Seat, Seats, TxBack, TxHalf,
+    Backend, BackendCounter, CapabilitySnapshot, ClockInfo, ContractVersion, EndpointRequest,
+    Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
@@ -176,6 +176,27 @@ pub enum Defect {
     /// a stop, so a bound that counts on it never passes there. After an agent
     /// failed the clock goes on.
     ClockOfTheHalves,
+    /// Two counters have the same name.
+    SameName,
+    /// Two counters change their places once an endpoint was open.
+    OtherOrder,
+    /// A total is one lower after this.
+    TotalFalls(Fall),
+}
+
+/// Where [`Defect::TotalFalls`] shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fall {
+    /// Halves join.
+    Join,
+    /// A join is refused.
+    RefusedJoin,
+    /// A reset is done.
+    Reset,
+    /// A retirement is done.
+    Retirement,
+    /// A half is dropped without a close.
+    Drop,
 }
 
 /// Why an end has nothing left to serve.
@@ -287,6 +308,9 @@ struct Device {
     /// Keeps what the TX halves carry, for [`Handle::carried`].
     records: bool,
     carried: Vec<Carried>,
+    /// Datagrams that the TX halves sent, and that the RX halves handed over.
+    sent: u64,
+    received: u64,
     /// Queues that the TX halves opened.
     queues: u64,
     /// The next poll of the completions of a TX half has work to do.
@@ -342,6 +366,13 @@ impl Device {
     /// A call of the endpoint `instance` gives back what waited for one.
     fn called(&mut self, instance: InstanceId) {
         self.waiting.retain(|(of, _)| *of == instance);
+    }
+
+    /// Forgets a datagram, for a defect.
+    fn falls(&mut self, at: Fall) {
+        if self.defect == Some(Defect::TotalFalls(at)) {
+            self.sent = self.sent.saturating_sub(1);
+        }
     }
 
     /// The TX half of the endpoint `instance` was asked for its completions.
@@ -653,6 +684,11 @@ impl Cable {
             device.alone = waits.then_some(endpoint.instance);
         }
         if !waits {
+            device.falls(if why == End::Reset {
+                Fall::Reset
+            } else {
+                Fall::Retirement
+            });
             if device.defect == Some(Defect::StopsOthers(why)) {
                 device.alone = Some(endpoint.instance);
             }
@@ -824,12 +860,14 @@ impl Backend for Cable {
         let mine = (endpoint.instance, endpoint.epoch);
         let refused = rx != mine || tx.of != mine && !self.has(Defect::JoinsAnyTx);
         if refused && !self.has(Defect::JoinsAny) {
+            lock(&self.device.0).falls(Fall::RefusedJoin);
             if self.has(Defect::RefusedJoinKeeps) {
                 let inbox = Arc::clone(&endpoint.inbox);
                 lock(&self.device.0).kept.push(inbox);
             }
             return Err(OpenError::HalvesNotJoined);
         }
+        lock(&self.device.0).falls(Fall::Join);
         endpoint.unsent = Some(tx.unsent);
         endpoint.leaks = tx.leaks;
         endpoint.stage = Stage::Joined;
@@ -940,6 +978,34 @@ impl Backend for Cable {
             .ended
             .is_none_or(|end| device.defect == Some(Defect::SilentEnd(end)))
     }
+
+    fn backend_counters(&self) -> Vec<BackendCounter> {
+        let device = lock(&self.device.0);
+        let same = device.defect == Some(Defect::SameName);
+        let mut counters = vec![
+            BackendCounter::event("datagrams sent"),
+            BackendCounter::event(if same {
+                "datagrams sent"
+            } else {
+                "datagrams received"
+            }),
+            BackendCounter::gauge("endpoints open"),
+        ];
+        if device.defect == Some(Defect::OtherOrder) && !device.opened.is_empty() {
+            counters.swap(0, 1);
+        }
+        counters
+    }
+
+    /// The device counts for its halves, so one that is gone leaves its part.
+    fn read_backend_counters(&mut self, values: &mut [u64]) {
+        let device = lock(&self.device.0);
+        let endpoints = u64::try_from(device.endpoints).unwrap_or(u64::MAX);
+        let now = [device.sent, device.received, endpoints];
+        for (value, now) in values.iter_mut().zip(now) {
+            *value = now;
+        }
+    }
 }
 
 /// What a seat carries to the thread of its agent.
@@ -958,6 +1024,15 @@ struct Common {
     /// `Send`, so that a driver which moves one does not compile.
     stays: PhantomData<Rc<()>>,
     failure: Cell<Option<BackendFailure>>,
+    closed: Cell<bool>,
+}
+
+impl Drop for Common {
+    fn drop(&mut self) {
+        if !self.closed.get() {
+            lock(&self.place.device.0).falls(Fall::Drop);
+        }
+    }
 }
 
 impl Common {
@@ -977,6 +1052,7 @@ impl Common {
             place,
             stays: PhantomData,
             failure: Cell::new(None),
+            closed: Cell::new(false),
         }
     }
 
@@ -999,6 +1075,7 @@ impl Common {
 
     /// [`Seat::close`]: the device can count its halves.
     fn close(&self) {
+        self.closed.set(true);
         let mut device = lock(&self.place.device.0);
         device.halves = device.halves.saturating_sub(1);
         let instance = self.place.snapshot.instance;
@@ -1558,6 +1635,7 @@ impl TxBackend for Tx {
                     bytes: bytes.clone(),
                 });
             }
+            recorder.sent = recorder.sent.saturating_add(1);
             drop(recorder);
             self.wire.carry(source, queue.destination, bytes);
         }
@@ -1772,6 +1850,10 @@ impl RxBackend for Rx {
                 break;
             };
             outcome.delivered = outcome.delivered.saturating_add(1);
+            {
+                let mut device = lock(&device.0);
+                device.received = device.received.saturating_add(1);
+            }
             outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
             let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             outcome.spent.bytes = outcome.spent.bytes.saturating_add(len);

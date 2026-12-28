@@ -16,3 +16,7 @@
   driver uses too changes no answer of these tools. Tools of an earlier release
   can mistake such a counter for the driver's: update the agent before a driver
   whose backend names counters. (#1688)
+- The conformance suite of the backend contract has four more cases: a driver
+  takes the counters of the backend and they stay the same set, and no total
+  falls when halves join, are refused, are reset, retire or are dropped. A
+  backend without counters passes them. (#1688)

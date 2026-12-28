@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use karyos_io_conformance::cable::{Cable, Defect, End, Handle};
+use karyos_io_conformance::cable::{Cable, Defect, End, Fall, Handle};
 use karyos_io_conformance::{Fault, Harness, Need, Outcome, Report, Suite, UnknownCase};
 
 /// Long enough for an agent to fail meanwhile, on a loaded host too.
@@ -187,6 +187,43 @@ fn a_second_release_is_named() {
     assert!(error.starts_with("item 1 was released"), "{error}");
 }
 
+/// A total that falls is named, with the step and both values.
+#[test]
+fn a_total_that_falls_is_named() {
+    for (fall, name, step) in [
+        (Fall::Join, "when_an_endpoint_ends", "a join"),
+        (Fall::Reset, "when_an_endpoint_ends", "a reset"),
+        (Fall::Retirement, "when_an_endpoint_ends", "a retirement"),
+        (Fall::RefusedJoin, "after_a_refused_join", "a refused join"),
+        (
+            Fall::Drop,
+            "when_halves_are_dropped",
+            "the drop of a TX half",
+        ),
+    ] {
+        let mut suite = Suite::new(|| Bench::with(Defect::TotalFalls(fall)));
+        let name = format!("counters_keep_their_totals_{name}");
+        let Outcome::Failed(error) = suite.run_one(&name).unwrap().outcome else {
+            panic!("{fall:?} is not seen");
+        };
+        assert!(
+            error.starts_with("the total \"datagrams sent\" fell from ")
+                && error.ends_with(&format!(" over {step}")),
+            "{error}"
+        );
+    }
+}
+
+/// No driver starts over a set that it refuses, so the case says why.
+#[test]
+fn a_set_that_no_driver_takes_is_seen() {
+    let mut suite = Suite::new(|| Bench::with(Defect::SameName));
+    let name = "counters_stay_the_set_that_they_were";
+    let outcome = suite.run_one(name).unwrap().outcome;
+    let why = "a driver refuses the counters: counter 1 has the name of an earlier one";
+    assert_eq!(outcome, Outcome::Failed(why.to_owned()));
+}
+
 /// The order of the commits is also held over a device that always takes its lowest
 /// free slot.
 #[test]
@@ -201,7 +238,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 64] = [
+const DEFECTS: [(Defect, &[&str]); 70] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -330,6 +367,7 @@ const DEFECTS: [(Defect, &[&str]); 64] = [
         &[
             "halves_open_again_without_room_for_another",
             "halves_open_again_after_a_reset",
+            "counters_stay_the_set_that_they_were",
             "halves_wait_for_their_memory",
             "halves_go_on_while_another_endpoint_ends",
         ],
@@ -495,6 +533,30 @@ const DEFECTS: [(Defect, &[&str]); 64] = [
         &["stop_over_a_backend_that_never_finishes"],
     ),
     (Defect::LeavesWork, &["driver_lets_an_idle_half_work"]),
+    (
+        Defect::OtherOrder,
+        &["counters_stay_the_set_that_they_were"],
+    ),
+    (
+        Defect::TotalFalls(Fall::Join),
+        &["counters_keep_their_totals_when_an_endpoint_ends"],
+    ),
+    (
+        Defect::TotalFalls(Fall::RefusedJoin),
+        &["counters_keep_their_totals_after_a_refused_join"],
+    ),
+    (
+        Defect::TotalFalls(Fall::Reset),
+        &["counters_keep_their_totals_when_an_endpoint_ends"],
+    ),
+    (
+        Defect::TotalFalls(Fall::Retirement),
+        &["counters_keep_their_totals_when_an_endpoint_ends"],
+    ),
+    (
+        Defect::TotalFalls(Fall::Drop),
+        &["counters_keep_their_totals_when_halves_are_dropped"],
+    ),
 ];
 
 /// The name of a case without its threading mode.

@@ -4,6 +4,7 @@
 //! daemon. This is the integration of somebody else's backend, which may follow
 //! the core (ADR-0147 rules 8 and 10): the contract does not cover it.
 
+mod counters;
 #[cfg(target_os = "linux")]
 mod daemon;
 mod driver;

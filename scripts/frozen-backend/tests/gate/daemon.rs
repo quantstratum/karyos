@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 
 use frozen_backend::port::Network;
 use karyos_client::ipc::RemoteClient;
+use karyos_client::tool::attach_tool;
 use karyos_client::{Client, Context, MessageLimit, OfferError, StreamId};
 use karyos_tools::args::{self, Command, Options};
 use karyos_tools::config::{IoBackend, IoSchema, TableError};
 use karyos_tools::daemon::{Daemon, EXIT_CLEAN};
-use karyos_tools::signals;
+use karyos_tools::{signals, stat};
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -84,6 +85,38 @@ fn exchange(client: &mut Client<RemoteClient>) {
     }
 }
 
+/// Waits until `karyos-stat` shows the counters of the backend, apart from those of
+/// the driver.
+fn shows_the_counters(dir: &Path) {
+    let tool = attach_tool(dir, Duration::from_secs(5)).unwrap();
+    let began = Instant::now();
+    loop {
+        let now = karyos_sys::host_clock::host_monotonic_ns();
+        let text = stat::report(tool.counters(), tool.client_counters(), now);
+        let shown = text
+            .split_once("backend counters:\n")
+            .and_then(|(_, rest)| rest.split_once("streams:\n"))
+            .map_or(Vec::new(), |(own, _)| own.lines().collect());
+        let value = |name: &str| {
+            shown
+                .iter()
+                .find_map(|line| line.trim().strip_prefix(name)?.trim().parse::<u64>().ok())
+        };
+        let carried = [value("datagrams sent"), value("datagrams received")];
+        if carried
+            .iter()
+            .all(|total| total.is_some_and(|total| total > 0))
+        {
+            assert_eq!(shown.len(), 4, "{text}");
+            assert!(value("datagrams waiting").is_some(), "{text}");
+            assert_eq!(value("counters overflowed"), Some(0), "{text}");
+            return;
+        }
+        assert!(began.elapsed() < LIMIT, "{text}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn a_daemon_serves_a_client() {
     let dir = std::env::temp_dir().join(format!("karyos-frozen-{}", std::process::id()));
@@ -101,6 +134,7 @@ fn a_daemon_serves_a_client() {
     });
     let mut client = connect(&dir.join("ipc"));
     exchange(&mut client);
+    shows_the_counters(&dir.join("ipc"));
     drop(client);
     stop.store(true, Ordering::Release);
     assert_eq!(told.recv_timeout(LIMIT).unwrap(), EXIT_CLEAN);
