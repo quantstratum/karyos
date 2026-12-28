@@ -1095,13 +1095,15 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// The admission state of the network publication `aggregate`, as its
     /// sender last observed it (owner item 7, karyos#637): `Open`,
-    /// `NotJoined` while a configured required receiver has not joined, or
-    /// `LostRequired` once one is lost. `None` before the sender's first
-    /// cycle, and for an aggregate that is not a network publication. It is
-    /// the last state observed, not a list of transitions: the membership
-    /// counters count those. Offers keep the existing outcome mapping:
-    /// under `NotJoined` and `LostRequired` the sender stages nothing, so
-    /// the publication fills its window and offers answer `BackPressured`.
+    /// `NotJoined` while a configured required receiver has not joined,
+    /// `LostRequired` once one is lost, or `EndpointFailed` once every
+    /// path's endpoint has failed for good (karyos#1571). `None` before
+    /// the sender's first cycle, and for an aggregate that is not a network
+    /// publication. It is the last state observed, not a list of transitions:
+    /// the membership counters count those. Offers keep the existing outcome
+    /// mapping: under `NotJoined` and `LostRequired` the sender stages
+    /// nothing, so the publication fills its window and offers answer
+    /// `BackPressured`.
     #[must_use]
     pub fn network_publication_admission(
         &self,

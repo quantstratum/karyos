@@ -4553,12 +4553,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             &self.links,
             now,
             |event| {
-                #[cfg(test)]
-                if matches!(
-                    event,
-                    crate::agents::endpoints::EndpointEvent::Reopened { .. }
-                ) {
-                    reopened = reopened.and_then(|count| count.checked_add(1));
+                if let crate::agents::endpoints::EndpointEvent::Reopened {
+                    endpoint, local, ..
+                } = event
+                {
+                    moved_endpoints.push((endpoint, local));
+                    #[cfg(test)]
+                    {
+                        reopened = reopened.and_then(|count| count.checked_add(1));
+                    }
                 }
                 failed_halves.extend(FailedHalf::of(&event, true));
                 if let crate::agents::endpoints::EndpointEvent::HalfOverdue {
@@ -4649,6 +4652,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             self.reopened = count;
         }
         self.subscription_refusals = refusals;
+        // Sync the local address for endpoints that moved to a new port on
+        // reset (karyos#1571): the Reopened event carries the new address.
+        for (id, local) in moved_endpoints {
+            if let Some(row) = self.send_endpoints.iter_mut().find(|r| r.endpoint == id) {
+                row.local = local;
+            }
+        }
         // An endpoint that failed for good is gone from the table: nothing
         // shares it any more, and the next hold of its address opens a new
         // one (karyos#1567). Its users' releases then find no row.

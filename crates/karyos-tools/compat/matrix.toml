@@ -76,12 +76,12 @@ archive_durable = 1
 config = 1
 
 # karyos#1571 makes main's C ABI 0.1.11 (endpoint-failed admission and
-# subscription endpoint-failed query; ABI 0.1.11), the first difference
-# from that tuple since karyos#1433 (0.1.10, a subscription's lanes): the
-# column below, copied from `main` as it was, is the column of
-# 0.1.0-alpha.9 and 0.1.0-alpha.10 (same versions, one column). The entries
-# between 0.1.0-alpha.5 and main were observed with a library and header of
-# 0.1.10; 0.1.11 since karyos#1571 pending observation.
+# subscription endpoint-failed query), the first protocol difference from
+# karyos#1433 (0.1.10, a subscription's lanes). The column below is
+# 0.1.0-alpha.9 (= 0.1.0-alpha.10, same versions, one column); alpha.10
+# was main before karyos#1571 merged. All entries from 0.1.0-alpha.5
+# through this column were observed at that point; the alpha.9/10 ↔
+# main (post-karyos#1571) pair has no entries yet and is not observed.
 [[column]]
 name = "0.1.0-alpha.9"
 [column.versions]

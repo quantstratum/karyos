@@ -194,7 +194,7 @@ pub const KARYOS_ADMISSION_OPEN: u32 = 1;
 pub const KARYOS_ADMISSION_NOT_JOINED: u32 = 2;
 /// A network publication's admission state: lost required (see the group above).
 pub const KARYOS_ADMISSION_LOST_REQUIRED: u32 = 3;
-/// A network publication's admission state (karyos#1571): every send
+/// A network publication's admission state (ABI 0.1.11, karyos#1571): every
 /// endpoint of this publication has failed for good; the publication can no
 /// longer deliver frames.
 pub const KARYOS_ADMISSION_ENDPOINT_FAILED: u32 = 4;

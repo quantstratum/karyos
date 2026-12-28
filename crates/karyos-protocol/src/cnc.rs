@@ -3660,8 +3660,8 @@ pub enum Event {
     /// good (karyos#1571): it receives nothing more. Remove the subscription
     /// and add it again to recover.
     SubscriptionEndpointFailed {
-        /// The subscription's stream and session (the first image's stream,
-        /// since the subscription owns no stream of its own).
+        /// The subscription's stream and session (session is always 0: the
+        /// subscription owns no stream of its own).
         stream: StreamKey,
         /// The network subscription's registration.
         registration: u64,

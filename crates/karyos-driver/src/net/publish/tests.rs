@@ -3122,9 +3122,9 @@ fn schedule_stream_refuses_the_etf_route() {
 }
 
 /// karyos#1571: `publication_admission` does not return `EndpointFailed` for a
-/// publication in `Refused` state (whose paths never opened). The
-/// `state == Active` guard prevents misreporting slow or refused
-/// publications as failed.
+/// publication in `Refused` state even when its shared endpoint subsequently
+/// fails. The `state == Active` guard prevents misreporting the refusal as a
+/// failed endpoint.
 #[test]
 fn a_refused_publication_does_not_report_endpoint_failed_admission() {
     use karyos_protocol::network::{Alias, Identity, TermParams};
@@ -3139,6 +3139,9 @@ fn a_refused_publication_does_not_report_endpoint_failed_admission() {
         ..DriverConfig::default()
     })
     .unwrap();
+    // Pin data ports so endpoint resets fail permanently (occupy_ports_on_reset
+    // fills the same fixed address), making local_address None on the endpoint.
+    driver.net.as_mut().unwrap().pin_data_ports();
     let socket = receiver();
     let destination = Destination::Unicast(socket.local_addr().unwrap());
     let term = TermParams {
@@ -3198,13 +3201,29 @@ fn a_refused_publication_does_not_report_endpoint_failed_admission() {
     until(&mut driver, |driver| {
         driver.network_publication_state(&refused) == Some(NetworkPublicationState::Refused)
     });
-    // A refused publication (paths never opened, local_address == None for all
-    // paths) must NOT report EndpointFailed: the state == Active guard applies.
+    // Both publications share the same endpoint (same destination + pin_data_ports).
+    // Reset it so local_address becomes None; then first reads EndpointFailed.
+    // Without the state == Active guard, refused would also read EndpointFailed.
+    {
+        let net = driver.net.as_mut().unwrap();
+        let endpoint = net
+            .publications
+            .iter()
+            .find(|entry| entry.registration == refused.registration())
+            .and_then(|entry| entry.paths().next())
+            .unwrap();
+        net.occupy_ports_on_reset();
+        let (endpoints, links) = net.endpoints_mut();
+        endpoints.reset(links, endpoint).unwrap();
+    }
+    until(&mut driver, |driver| {
+        driver.network_publication_state(&first) == Some(NetworkPublicationState::EndpointFailed)
+    });
     let net = driver.net.as_ref().unwrap();
     let admission = net.publication_admission(refused.registration());
     assert_ne!(
         admission,
         Some(karyos_protocol::cnc::NetworkAdmission::EndpointFailed),
-        "refused publication must not report EndpointFailed"
+        "refused publication must not report EndpointFailed even after the endpoint fails"
     );
 }

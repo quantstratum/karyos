@@ -2345,7 +2345,8 @@ impl<C: Connection> Client<C> {
     /// Whether the driver reported that the network subscription whose grant
     /// is `registration` has failed for good (karyos#1571): `true` once the
     /// driver broadcasts `SubscriptionEndpointFailed` and the client polled
-    /// it; `false` before that.
+    /// it; `false` before that, after a lap until the driver answers again,
+    /// or with a driver that predates ABI 0.1.11.
     #[must_use]
     pub fn network_subscription_endpoint_failed_of(&self, registration: u64) -> bool {
         self.connection

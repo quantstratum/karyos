@@ -7103,10 +7103,11 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                     "network endpoint {endpoint} failed for good: {error}; opened for {local}, \
                      users {users}: remove and add them again"
                 ),
-                // The endpoint failed while retiring; at close there may still
-                // be users, but the endpoint is gone regardless.
+                // The endpoint failed while retiring (no held row in
+                // send_endpoints), or at open (never entered send_endpoints).
+                // At close there may still be users, but the endpoint is gone.
                 None => {
-                    format!("network endpoint {endpoint} failed while retiring: {error}")
+                    format!("network endpoint {endpoint} failed for good: {error}")
                 }
             };
             self.diagnostics.error(

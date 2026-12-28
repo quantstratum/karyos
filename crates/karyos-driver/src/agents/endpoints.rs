@@ -168,6 +168,9 @@ pub enum EndpointEvent {
         endpoint: EndpointId,
         /// TX items the reset reported ([`EndpointEvent::Returned`]).
         returned: u32,
+        /// The address the endpoint is now bound to (may differ from the
+        /// address at open time when the endpoint moved to a new port).
+        local: std::net::SocketAddr,
     },
     /// A retirement finished: the socket is closed, the entry gone.
     Retired {
@@ -1580,6 +1583,7 @@ impl<B: Backend> Endpoints<B> {
             return;
         };
         let id = entry.id;
+        let local = entry.local;
         match &mut entry.state {
             State::Attaching {
                 sender: Answer::Attached,
@@ -1591,6 +1595,7 @@ impl<B: Backend> Endpoints<B> {
                     Some(returned) => EndpointEvent::Reopened {
                         endpoint: id,
                         returned: *returned,
+                        local,
                     },
                 };
                 entry.state = State::Active;

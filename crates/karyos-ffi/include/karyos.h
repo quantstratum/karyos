@@ -478,7 +478,7 @@ extern "C" {
 #define KARYOS_ADMISSION_LOST_REQUIRED 3
 
 /**
- * A network publication's admission state (karyos#1571): every send
+ * A network publication's admission state (ABI 0.1.11, karyos#1571): every
  * endpoint of this publication has failed for good; the publication can no
  * longer deliver frames.
  */
@@ -2803,9 +2803,11 @@ int32_t karyos_publication_network_admission(uint64_t publication,
 
 /**
  * Writes whether the network subscription's endpoint failed for good
- * (karyos#1571) through `failed` (a writable `uint8_t`, 1 = true,
- * 0 = false): once the driver reports it, every later poll confirms it;
- * `false` while not yet reported or the subscription is not a network one.
+ * (ABI 0.1.11, karyos#1571) through `failed` (a writable `uint8_t`,
+ * 1 = true, 0 = false): once the driver reports it, every later poll
+ * confirms it; `false` while not yet reported, after a lap until the
+ * driver answers, with a driver of ABI 0.1.10 or earlier, or when the
+ * subscription is not a network one.
  * A null `failed` returns `KARYOS_E_INVALID_ARGUMENT`.
  *
  * # Safety

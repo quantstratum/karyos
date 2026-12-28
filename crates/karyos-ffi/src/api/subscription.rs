@@ -785,10 +785,10 @@ pub(crate) fn next_image_change(
     })
 }
 
-/// Whether the network subscription `subscription` had its send endpoint
-/// fail for good (karyos#1571): `true` once every endpoint its matching
-/// publication used is gone, `false` while none has or the state is not
-/// yet reported.
+/// Whether the network subscription `subscription` had its receive endpoint
+/// fail for good (karyos#1571): `true` once every path's endpoint is gone,
+/// `false` while none has, after a lap until the driver answers, or with a
+/// driver of ABI 0.1.10 or earlier.
 ///
 /// # Errors
 ///
