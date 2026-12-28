@@ -187,7 +187,12 @@ mod codes {
 /// receive of [`SocketOps::recv_batch`] on a duplicate of a socket's
 /// descriptor. Never allocates.
 pub trait SharedRecv: Send {
-    /// As [`SocketOps::recv_batch`].
+    /// Receives up to `results.len()` datagrams without waiting, the `i`th into
+    /// the `i`th `stride` bytes of `slab`, and returns how many results it wrote,
+    /// from the first. Each result is what a single receive into a buffer of
+    /// `stride` bytes gives, and an `Error` is always the last one written, also
+    /// the one that says that nothing waits. It writes at least one result unless
+    /// `results` is empty, `stride` is 0 or `slab` holds less than one `stride`.
     fn recv_batch(&mut self, slab: &mut [u8], stride: usize, results: &mut [RecvResult]) -> usize;
 }
 

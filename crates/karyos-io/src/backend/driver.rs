@@ -31,6 +31,12 @@
 //! backend has to give each number: with a constructor it could leave a new one
 //! unset without noticing.
 //!
+//! What one side writes and the other has to act on is closed for the same reason:
+//! [`FlushRequest`](super::FlushRequest), [`Commit`](super::Commit),
+//! [`Exposure`](super::Exposure), [`Handoff`](super::Handoff), [`Seats`],
+//! [`TxEntry`](super::TxEntry) and [`TxEvent`](super::TxEvent). A new field or
+//! value there would be one that the other side passes over in silence.
+//!
 //! **The version.** The contract has a version of its own, [`SERVED_CONTRACT`]
 //! ([`ContractVersion`] says what raises it). A backend names the one it is
 //! written for in [`Backend::CONTRACT`], and a driver over a backend that does
@@ -440,11 +446,11 @@ pub trait Seat: Send + 'static {
     /// the sockets backend keep the port in use until then: a reopen can
     /// find the address in use, and the driver tries it again.
     ///
-    /// The receiver agent drops the handles later in the duty cycle in which
-    /// it closes the half, and at a stop before the endpoint retires. When
-    /// that agent, or the other one on its thread, ends with an error or a
-    /// panic, they live until the stop, which drops them before it goes on
-    /// with any reset or retirement.
+    /// The driver drops every handle without waiting for the backend, so an
+    /// answer of [`Progress::NotYet`] does not keep one alive. A stop drops those
+    /// that are left before it asks for any reset or retirement, and asks for
+    /// none when an agent does not stop in time. When exactly a handle goes
+    /// before that is not promised.
     fn close(half: Self::Half) -> Self::Back;
 }
 
@@ -475,7 +481,15 @@ pub enum Progress {
     More,
     /// Nothing more to do now, for example while a handle of
     /// [`RxHalf::share_recv`] still lives ([`Seat::close`]): call again in
-    /// the next duty cycle. The backend bounds how long it answers this.
+    /// the next duty cycle. The backend bounds how long it answers this, and
+    /// then answers [`Done`](Self::Done) or an error.
+    ///
+    /// The driver has no bound of its own for it
+    /// ([`Backend::detach_bound`] is about halves that do not come back). Over a
+    /// backend that never ends, the endpoint stays in its reset or retirement
+    /// and keeps its address, and a stop of the driver does not return. Such a
+    /// backend breaks this rule, so what the driver does then is no promise: a
+    /// later one may give the endpoint up.
     ///
     /// When the driver stops there is no next duty cycle. It then asks all its
     /// endpoints again once per millisecond, after a call of

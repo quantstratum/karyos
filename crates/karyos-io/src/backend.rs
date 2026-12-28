@@ -448,8 +448,8 @@ pub struct TxQueueConfig {
     /// Claimed plus pending frames this queue may hold.
     pub max_pending: NonZeroU16,
     /// The etf declaration of a queue of the `etf` route of timed sends
-    /// (ADR-0109 point 2), or `None` for an immediate queue. Only the
-    /// sockets backend opens one; every other backend refuses it with
+    /// (ADR-0109 point 2), or `None` for an immediate queue. A backend
+    /// without the timed route refuses a queue with one, with
     /// [`QueueError::EtfUnavailable`].
     pub etf: Option<EtfQueue>,
 }
@@ -800,8 +800,17 @@ pub struct TxEntry {
 /// What one call established about one item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxItemOutcome {
-    /// Handed to the kernel. For sockets the storage was released when the
-    /// call returned (`Release::AtSubmission`).
+    /// Given to the kernel or the device: the item has left its queue, and no
+    /// later call reports it as [`Returned`](Self::Returned). Two other moments
+    /// are not this one:
+    ///
+    /// - **Taken:** the kernel or the device has read the item. For sockets that
+    ///   is over when the send call returns. A device can do it later, and no
+    ///   report says when. Only a managed guard needs to know
+    ///   ([`Backend::supports_managed_guards`](driver::Backend::supports_managed_guards)).
+    /// - **Released:** the storage of the item is free again, as `release` says.
+    ///   It comes with the taking or after it, and does not say that the
+    ///   datagram is on the wire.
     Submitted {
         /// When the item's storage is released.
         release: Release,
@@ -874,7 +883,11 @@ pub enum PendingCause {
 }
 
 /// Why an item was returned without exposure: never handed to the
-/// device, its slot free again and its frame the caller's, intact.
+/// device, and its slot is free again.
+///
+/// The report names the item by its ticket and its token and gives no frame
+/// back: [`TxFrame::commit`] took it. A caller that still wants to send the
+/// bytes claims a new frame and writes them again.
 ///
 /// `#[non_exhaustive]` (karyos#770): the backend contract types have no
 /// stable contract version yet (R-CORE-26), so a backend contract may add
