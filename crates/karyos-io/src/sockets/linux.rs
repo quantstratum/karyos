@@ -25,7 +25,7 @@
 //! - `split` duplicates with `fcntl_dupfd_cloexec` (3.10); `add_route`
 //!   measures `IP_MTU` or `IPV6_MTU` on a temporary connected socket (4.5),
 //!   which for a group has the local address and the multicast interface of
-//!   this one, so the kernel takes the same way for both (karyos#1706).
+//!   this one (karyos#1706; the limits are in [`SocketOps::route_mtu`]).
 //! - Probes (8.2): `sendmmsg` with zero messages, the buffer and don't
 //!   fragment read backs. RX batching is `Active`: every batched receive
 //!   is one `recvmmsg`. The capabilities `rustix` 1.1.5 has no API for
@@ -97,7 +97,9 @@ pub struct LinuxSocket {
     steered: bool,
     /// The multicast interface set on `fd`: `None` for one that joined no
     /// group. Kept here because the kernel does not tell an index back for
-    /// IPv4.
+    /// IPv4. For one named by address the kernel holds the index of the join, and
+    /// this only the address: `path_interface` cannot tell the index, as it goes
+    /// by the routing table, where two interfaces can share a subnet.
     multicast_if: Option<InterfaceSel>,
 }
 
@@ -778,7 +780,8 @@ impl SocketOps for LinuxSocket {
             // The way to a group depends on the socket: on its multicast
             // interface, and for IPv4 without one on the address it is bound to
             // (karyos#1706). The probe takes both from this socket, or measures
-            // nothing.
+            // nothing. It does not take the port, and it resolves an interface
+            // named by address again: the limits in `SocketOps::route_mtu`.
             let fd = self.fd.as_ref()?;
             let mut local = rustix::net::getsockname(fd)
                 .and_then(SocketAddr::try_from)

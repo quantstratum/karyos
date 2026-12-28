@@ -230,17 +230,30 @@ const GROUP_LINKS: [GroupLink; 2] = [
     },
 ];
 
-/// The route of an endpoint on `local` to `to` has the MTU `mtu`: a datagram
+/// The bytes that the other end of `link` received.
+fn received(link: &GroupLink) -> u64 {
+    let path = format!("/sys/class/net/{}p/statistics/rx_bytes", link.name);
+    std::fs::read_to_string(path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// The route of an endpoint on `local` to `to` has the MTU of `by`: a datagram
 /// that fills it is accepted and leaves, and one of a byte more is
 /// `PathTooSmall`. The send is the control: the kernel refuses a datagram that
-/// is too large for the interface it really uses.
+/// is too large for the interface it really uses, and for a group the other end of
+/// `by` counts it. A unicast one waits there for a neighbour that nobody answers
+/// for.
 fn assert_route_mtu(
     local: IpAddr,
     interface: Option<InterfaceSel>,
     to: SocketAddr,
-    mtu: u16,
+    by: &GroupLink,
     case: &str,
 ) {
+    let mtu = by.mtu;
     let overhead: u16 = if to.is_ipv4() { 28 } else { 48 };
     let open = |max_datagram: u16| {
         let mut config = os_config(SocketAddr::new(local, 0));
@@ -267,9 +280,23 @@ fn assert_route_mtu(
         "{case}"
     );
     let queue = fitting.queue_to(to);
+    let before = GROUP_LINKS.each_ref().map(received);
     let (outcome, entries) = fitting.send(queue, &[&vec![5_u8; usize::from(mtu - overhead)]]);
     assert_eq!(outcome.submitted, 1, "{case}: {outcome:?}");
     assert!(all_submitted(&entries), "{case}");
+    if to.ip().is_multicast() {
+        // By bytes, so the few small datagrams that the kernel sends by itself
+        // are not taken for this one.
+        let deadline = Instant::now() + PATIENCE;
+        let carried = |at: usize| received(&GROUP_LINKS[at]) - before[at] >= u64::from(mtu);
+        while !carried(0) && !carried(1) {
+            assert!(Instant::now() < deadline, "{case}: no link carried it");
+            std::thread::yield_now();
+        }
+        for (at, link) in GROUP_LINKS.iter().enumerate() {
+            assert_eq!(carried(at), link.name == by.name, "{case}: {}", link.name);
+        }
+    }
     fitting.shutdown();
 
     let mut large = open(mtu - overhead + 1);
@@ -305,15 +332,15 @@ fn privileged_route_mtu_of_an_ipv4_group() {
             let case = |how| format!("table {}, group on {}, {how}", table.name, link.name);
             let index = Some(InterfaceSel::Index(ifindex(link.name)));
             let address = Some(InterfaceSel::Address(link.v4));
-            assert_route_mtu(any, index, to, link.mtu, &case("index"));
-            assert_route_mtu(any, address, to, link.mtu, &case("address"));
-            assert_route_mtu(link.v4.into(), None, to, link.mtu, &case("bound"));
+            assert_route_mtu(any, index, to, link, &case("index"));
+            assert_route_mtu(any, address, to, link, &case("address"));
+            assert_route_mtu(link.v4.into(), None, to, link, &case("bound"));
             // Nothing names an interface: the table decides, as for the send.
-            assert_route_mtu(any, None, to, table.mtu, &case("none"));
+            assert_route_mtu(any, None, to, table, &case("none"));
             for peer in &GROUP_LINKS {
                 let [a, b, c, _] = peer.v4.octets();
                 let to = SocketAddr::from((Ipv4Addr::new(a, b, c, 9), 9));
-                assert_route_mtu(any, index, to, peer.mtu, &case("unicast"));
+                assert_route_mtu(any, index, to, peer, &case("unicast"));
             }
         }
     }
@@ -342,14 +369,14 @@ fn privileged_route_mtu_of_an_ipv6_group() {
         for link in &GROUP_LINKS {
             let case = |how| format!("table {}, group on {}, {how}", table.name, link.name);
             let index = Some(InterfaceSel::Index(ifindex(link.name)));
-            assert_route_mtu(any, index, to, link.mtu, &case("index"));
-            assert_route_mtu(link.v6.into(), index, to, link.mtu, &case("bound, index"));
-            assert_route_mtu(link.v6.into(), None, to, table.mtu, &case("bound"));
+            assert_route_mtu(any, index, to, link, &case("index"));
+            assert_route_mtu(link.v6.into(), index, to, link, &case("bound, index"));
+            assert_route_mtu(link.v6.into(), None, to, table, &case("bound"));
             for peer in &GROUP_LINKS {
                 let mut octets = peer.v6.octets();
                 octets[15] = 9;
                 let to = SocketAddr::from((octets, 9));
-                assert_route_mtu(any, index, to, peer.mtu, &case("unicast"));
+                assert_route_mtu(any, index, to, peer, &case("unicast"));
             }
         }
         ip(&[["-6", "route", "del"].as_slice(), &route].concat());
