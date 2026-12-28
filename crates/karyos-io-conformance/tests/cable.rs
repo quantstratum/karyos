@@ -33,6 +33,10 @@ struct Bench {
     port: bool,
     /// Both ends release the memory of a datagram after its flush.
     later: bool,
+    /// Holds the memory of the last datagrams until more follow.
+    rarely: bool,
+    /// The ring of the backend under test is often full.
+    often_full: bool,
     /// Says that it causes the faults of the link, and does nothing.
     idle: bool,
     /// How long a reset or a retirement may wait.
@@ -54,6 +58,8 @@ impl Bench {
             single: false,
             port: false,
             later: false,
+            rarely: false,
+            often_full: false,
             idle: false,
             bound: BOUND,
             late: false,
@@ -79,6 +85,12 @@ impl Harness for Bench {
         }
         if self.later {
             (cable, other) = (cable.releasing_later(), other.releasing_later());
+        }
+        if self.rarely {
+            (cable, other) = (cable.releasing_rarely(), other.releasing_rarely());
+        }
+        if self.often_full {
+            cable = cable.often_full();
         }
         self.other = Some(other);
         self.handle = Some(cable.handle());
@@ -176,6 +188,31 @@ fn a_device_that_releases_later_passes() {
     assert!(report.is_good() && report.not_run() == 0, "{report}");
 }
 
+/// One that holds the last datagrams reports them all as unknown at a reset, also
+/// those of a gate that measures.
+#[test]
+fn a_device_that_releases_rarely_passes() {
+    let report = Suite::new(|| Bench {
+        rarely: true,
+        ..Bench::new()
+    })
+    .run();
+    assert!(report.is_good() && report.not_run() == 0, "{report}");
+}
+
+/// A permit is no exposure: a device without room keeps the datagrams and need not
+/// tell the gate, and one that takes a part of them tells it of the whole permit.
+#[test]
+fn a_device_without_room_tells_the_gate_of_what_it_exposes() {
+    let mut suite = Suite::new(|| Bench {
+        often_full: true,
+        ..Bench::new()
+    });
+    let name = "managed_guards_learn_of_each_handoff";
+    let outcome = suite.run_one(name).unwrap().outcome;
+    assert!(matches!(outcome, Outcome::Passed), "{outcome:?}");
+}
+
 /// A second release of an item is seen, and the failure names the item.
 #[test]
 fn a_second_release_is_named() {
@@ -248,7 +285,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 80] = [
+const DEFECTS: [(Defect, &[&str]); 82] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -611,6 +648,22 @@ const DEFECTS: [(Defect, &[&str]); 80] = [
     (
         Defect::Handoff(Untrue::Offered),
         &["managed_guards_learn_of_each_handoff"],
+    ),
+    (
+        Defect::Handoff(Untrue::Stayed),
+        &[
+            "halves_expose_what_the_gate_permits",
+            "halves_return_in_the_order_of_the_commits",
+            "managed_guards_learn_of_each_handoff",
+        ],
+    ),
+    (
+        Defect::Handoff(Untrue::Lost),
+        &[
+            "halves_expose_what_the_gate_permits",
+            "halves_return_in_the_order_of_the_commits",
+            "managed_guards_learn_of_each_handoff",
+        ],
     ),
 ];
 

@@ -1647,14 +1647,14 @@ fn a_late_handoff_stops_the_gate_and_is_reported() {
     for (readings, bound, late) in [
         // Within σ and before the cutoff.
         ([10, 20], 50, false),
-        // Returned at the cutoff.
-        ([90, 100], 50, true),
+        // Returned at the cutoff, within σ.
+        ([90, 100], 100, true),
         // Took longer than σ.
         ([10, 70], 50, true),
         // Exactly σ after the check at 5, and one more.
         ([10, 55], 50, false),
         ([10, 56], 50, true),
-        // Not the clock of the check: before it, or out of order.
+        // Inconsistent times: before the check, or out of order.
         ([4, 20], 50, true),
         ([30, 20], 50, true),
     ] {

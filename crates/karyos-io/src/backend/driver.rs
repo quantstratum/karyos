@@ -316,17 +316,21 @@ pub trait Backend: 'static {
     /// guards, and a managed guard over local streams alone, do not need it.
     ///
     /// `true` promises, for every route on which a TX half can send, also after
-    /// a reopen, and for each flush that a gate permitted something:
+    /// a reopen:
     ///
     /// - The half calls [`SenderGate::handed_over`](super::SenderGate::handed_over)
-    ///   once before it returns, whatever the send answered. It may leave the call
-    ///   out only when it handed nothing to the kernel or the device.
+    ///   once for each permitted flush that exposes anything, also in part or with
+    ///   an error, before the flush returns.
     /// - [`Handoff::t0`](super::Handoff::t0) and
     ///   [`Handoff::t1`](super::Handoff::t1) are times of the clock that
     ///   [`host_monotonic_ns`](karyos_sys::host_clock::host_monotonic_ns) reads.
+    ///   `t0` lies between the check of the gate and the operation that exposes,
+    ///   and `t1` is read right after that operation returned. The gate measures
+    ///   from its own reading in the check, so an earlier delay is not hidden.
     /// - At `t1` the kernel or the device has taken every datagram that this flush
     ///   gives it. A route on which it takes them from a ring at a time that the
     ///   half does not see gives no such time.
+    /// - What a flush did not expose leaves only after a new check of the gate.
     ///
     /// A backend for which one of its routes cannot keep this answers `false`.
     ///

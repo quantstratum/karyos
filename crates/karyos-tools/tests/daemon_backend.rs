@@ -132,6 +132,10 @@ impl Backend for Own {
         !self.seen.end.load(Ordering::SeqCst)
     }
 
+    fn supports_managed_guards(&self) -> bool {
+        self.sockets.supports_managed_guards()
+    }
+
     fn backend_counters(&self) -> Vec<BackendCounter> {
         // The second is a name of the driver's too.
         vec![

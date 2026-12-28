@@ -268,8 +268,8 @@ pub trait SocketOps: Sized {
         false
     }
 
-    /// Whether the kernel has taken the datagrams of a [`send`](Self::send) when
-    /// it returns, and [`monotonic_now_ns`](Self::monotonic_now_ns) reads the
+    /// Whether the kernel has taken the datagrams of a [`send`](Self::send) and
+    /// the one of a [`send_etf`](Self::send_etf) when it returns, and [`monotonic_now_ns`](Self::monotonic_now_ns) reads the
     /// clock of the driver's gates around it. The driver refuses a managed guard
     /// without it
     /// ([`Backend::supports_managed_guards`](crate::backend::driver::Backend::supports_managed_guards)).

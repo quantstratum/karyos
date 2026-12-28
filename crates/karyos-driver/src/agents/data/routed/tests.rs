@@ -2273,7 +2273,8 @@ fn a_consumed_datagram_is_unsent_no_longer() {
 }
 
 /// A late handoff of a repair that is a first exposure is a breach of the
-/// lease, as a first send's.
+/// lease, as a first send's. It is late by the time since its check: the send
+/// alone is within the bound (karyos#1699).
 #[test]
 fn a_late_first_exposure_as_a_repair_is_a_breach() {
     use crate::repair::scheduler::RepairBudget;
@@ -2298,12 +2299,13 @@ fn a_late_first_exposure_as_a_repair_is_a_breach() {
     gate.set_lease(Some(Arc::clone(&lease)), 50);
     gate.set_lease_clock(|| 5);
     let _ = outbound.nak_on(&first_nak(), MEMBER, (0, true), now);
-    observer_a.push_monotonic_ns(&[10, 70]);
+    observer_a.push_monotonic_ns(&[60, 70]);
     sent(&observer_a, 1);
     let mut budget = RepairBudget::default();
     let served = outbound.serve_repair_routes(&mut halves, &mut budget, now + 3_000_000_000);
     assert_eq!(served, 1);
     assert!(outbound.guard_gate().unwrap().breached());
+    assert_eq!(lease.breaches().1.t0, 5, "the time of the check");
 }
 
 /// karyos#1635: a repair whose cost is more than the rate gives between two

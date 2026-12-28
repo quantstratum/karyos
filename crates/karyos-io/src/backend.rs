@@ -606,16 +606,19 @@ pub trait SenderGate {
     /// Decides how much of the candidate prefix may be exposed now.
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision;
 
-    /// The prefix the last [`SenderGate::check`] permitted was handed to
-    /// the kernel between host monotonic times `t0` and `t1`, read
-    /// immediately before the send and after it returned (karyos#683;
+    /// What the last [`SenderGate::check`] permitted was handed to the kernel
+    /// or the device between host monotonic times `t0` and `t1`, as far as
+    /// this flush exposed it (karyos#683;
     /// `quantstratum-docs: karyos/design/replicated-guards-delivery.md`
     /// §4). The default does nothing.
     ///
     /// A backend whose [`Backend::supports_managed_guards`](driver::Backend::supports_managed_guards)
-    /// is `true` calls it after every send that exposes, whatever its result,
-    /// and once for each check that permitted something. Another one may call it
-    /// or not: no managed guard is behind its gates.
+    /// is `true` calls it once for each permitted flush that exposes anything,
+    /// also when that is only a part of the prefix or the flush ends with an
+    /// error. The interval covers all that the flush exposed. For a permitted
+    /// flush that exposes nothing it may call it, once, or leave it out. After a
+    /// denial it does not call it. Another backend may call it or not: no managed
+    /// guard is behind its gates.
     ///
     /// The gate of a managed guard bounds the time from its own clock reading
     /// in the check to `t1`. So what a backend does between the check and the
@@ -630,11 +633,13 @@ pub trait SenderGate {
 pub struct Handoff {
     /// Host monotonic time immediately before the send; `None` when the
     /// clock could not be read. It is not where the gate begins to measure:
-    /// with `t1` it shows that the backend reads the clock of the check.
+    /// that it lies between the check and `t1` is a consistency check, which
+    /// another clock can pass too.
     pub t0: Option<u64>,
     /// Host monotonic time after the send returned; `None` likewise.
     pub t1: Option<u64>,
-    /// The datagrams permitted.
+    /// The length of the permitted prefix, also when fewer of its datagrams
+    /// left.
     pub count: u16,
 }
 
