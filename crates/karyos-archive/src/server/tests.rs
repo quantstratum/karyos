@@ -1740,16 +1740,22 @@ fn a_version_1_replay_and_a_version_2_page_share_one_archive() {
         rig.request(&start(index as u64 + 1));
     }
     // Their signals come from the Archive's agent thread, which a loaded
-    // host slows: wait on the signals themselves, bounded by a deadline
-    // far above any load seen, not by a count of duties (karyos#967).
-    let deadline = std::time::Instant::now() + Duration::from_secs(300);
-    while rig.responses.sent.lock().unwrap().len() < 3 * RECORDINGS
-        && std::time::Instant::now() < deadline
-    {
+    // host slows, and each recording is synced to the disk, which takes
+    // some ten times longer on a slow one. So the wait has no limit in all,
+    // only one without progress: the test fails when no new signal comes
+    // for a minute, not by a count of duties (karyos#967, #1690).
+    const STALLED: Duration = Duration::from_secs(60);
+    let mut before = 0;
+    let mut progress = std::time::Instant::now();
+    while before < 3 * RECORDINGS && progress.elapsed() < STALLED {
         rig.server.duty();
         std::thread::sleep(Duration::from_micros(200));
+        let sent = rig.responses.sent.lock().unwrap().len();
+        if sent > before {
+            before = sent;
+            progress = std::time::Instant::now();
+        }
     }
-    let before = rig.responses.sent.lock().unwrap().len();
     assert_eq!(before, 3 * RECORDINGS, "the recordings started and stopped");
     let shared = |next| Reader {
         sent: Arc::clone(&rig.responses.sent),
