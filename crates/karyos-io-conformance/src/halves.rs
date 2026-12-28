@@ -69,6 +69,11 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
             &[PEER],
             slots_come_back,
         ),
+        case(
+            "halves_keep_a_new_queue_from_late_completions",
+            &[PEER],
+            late_completions,
+        ),
         case("halves_do_not_send_what_came_back", &[PEER], came_back),
         case("halves_open_again_after_a_reset", &[PEER], reopens),
         case(
@@ -1308,14 +1313,81 @@ fn slots_come_back<H: Harness>(harness: &mut H) -> Done {
         "a slot comes back without a reset",
         |from| match from.tx.claim_tx(queue, 8) {
             Ok(frame) => {
-                drop(frame);
+                let ticket = fill(frame, u64::MAX, b"in use")?;
+                holds(
+                    "an item after a completion has the identity of an earlier one",
+                    identities.insert(ticket.id()),
+                )?;
                 Ok(Some(()))
             }
             Err(error) if waits(error) => Ok(None),
             Err(error) => Err(format!("a claim fails for good: {error}")),
         },
     )?;
-    close_queue(&mut here.tx, route, queue)
+    let _ = all_back(1, |report| here.tx.close_queue(queue, report))?;
+    same(
+        "the removal of its route",
+        &here.tx.remove_route(route),
+        &Ok(()),
+    )
+}
+
+/// A queue closes while its items are in flight, and another one opens, perhaps in its
+/// place. The completions that come then make no room in the new one, release none of its
+/// items and take none away.
+fn late_completions<H: Harness>(harness: &mut H) -> Done {
+    /// Items of each queue, and all that it has room for.
+    const ROOM: u16 = 4;
+    /// Calls for the completions once everything arrived.
+    const MORE: u32 = 100;
+    let (mut here, mut there) = both(harness)?;
+    let (route, first) = open_queue_of(&mut here.tx, there.local, ROOM)?;
+    let sent = queued(&mut here.tx, first, ROOM.into())?;
+    // No poll from here to the new queue: its items wait before the completions come.
+    leave(&mut here, first, &sent)?;
+    let found = here.tx.close_queue(first, &mut TxReport::new());
+    holds(
+        "submitted items do not delay a close",
+        found.is_ok_and(|outcome| outcome.returned == 0 && !outcome.more),
+    )?;
+    let room = NonZeroU16::new(ROOM).unwrap_or(NonZeroU16::MIN);
+    let second = here
+        .tx
+        .open_queue(TxQueueConfig::new(authority(), route, room))
+        .map_err(|error| format!("no queue after a close: {error}"))?;
+    let items = queued(&mut here.tx, second, ROOM.into())?;
+    let mut heard = Releases {
+        done: items.iter().map(|item| item.ticket.id()).collect(),
+        again: None,
+    };
+    step("the datagrams of the closed queue arrive");
+    let (began, mut more) = (Instant::now(), 0_u32);
+    while more < MORE {
+        let _ = here.tx.poll_completions(PLENTY, &mut heard);
+        same("the release of a pending item", &heard.again, &None)?;
+        same(
+            "a claim on a full queue after late completions",
+            &here.tx.claim_tx(second, 8).err(),
+            &Some(ClaimError::QueueFull { max_pending: ROOM }),
+        )?;
+        let _ = here.rx.poll_rx(PLENTY, &mut here.came);
+        poll(&mut here.backend, here.began)?;
+        there.drive()?;
+        if there.came.0.len() >= sent.len() {
+            more = more.saturating_add(1);
+        } else if began.elapsed() >= here.limit {
+            return Err(format!(
+                "the datagrams of a closed queue do not arrive within {:?}",
+                here.limit
+            ));
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let found = all_back(ROOM.into(), |report| here.tx.close_queue(second, report))?;
+    entries_are(&found, &items, |outcome| {
+        returned(outcome, ReturnReason::QueueClosed)
+    })?;
+    only(&mut here, &mut there, &bytes_of(&sent))
 }
 
 /// What a cancel and a close of a queue gave back never leaves.

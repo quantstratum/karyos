@@ -348,7 +348,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 92] = [
+const DEFECTS: [(Defect, &[&str]); 93] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -387,6 +387,10 @@ const DEFECTS: [(Defect, &[&str]); 92] = [
         Defect::SameGeneration,
         &["halves_get_slots_back_without_a_reset"],
     ),
+    (
+        Defect::LateDischarge,
+        &["halves_keep_a_new_queue_from_late_completions"],
+    ),
     (Defect::StaysDry, &["halves_get_slots_back_without_a_reset"]),
     (
         Defect::ServesWhileClosing,
@@ -399,6 +403,7 @@ const DEFECTS: [(Defect, &[&str]); 92] = [
     (
         Defect::LastFirst,
         &[
+            "halves_keep_a_new_queue_from_late_completions",
             "halves_carry_in_order",
             "halves_return_in_the_order_of_the_commits",
             "halves_stay_within_their_budgets",

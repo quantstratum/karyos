@@ -8,7 +8,8 @@
   `CapabilitySnapshot::clock` is the base clock and `ClockInfo::granularity_ns` the step in
   which it is read; each `Observation` has its own clock and uncertainty, and these
   count. `WouldBlock`, `NoBuffers` and `ErrorLost` are told without a system call, and
-  `FlushStop` says how a burst is reported that is taken in part.
+  `FlushStop` says how a burst is reported that is taken in part, and after which
+  stop its items are offered again.
   `Backend::isolates_paths` names what the driver asks the operating system on Linux and
   what it asks elsewhere. That a panic of a `SenderGate` leaves nothing changed holds for
   `check` alone: `handed_over` must not panic (karyos#1673).

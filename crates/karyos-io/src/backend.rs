@@ -962,11 +962,17 @@ pub struct FlushOutcome {
 /// was not taken stays pending with the cause, such as [`PendingCause::WouldBlock`]
 /// for a full ring, and the flush stops with the value of the same name:
 /// [`WouldBlock`](Self::WouldBlock), [`NoBuffers`](Self::NoBuffers) and so on, or
-/// [`ErrorLost`](Self::ErrorLost) when the reason is lost. Those behind it are
-/// [`PendingCause::NotAttempted`]. The queue has a fault only with
-/// [`Faulted`](Self::Faulted), and otherwise the next flush offers the same items
-/// again. A backend can also look for room first and offer its gate no more than that:
-/// then nothing was taken in part.
+/// [`ErrorLost`](Self::ErrorLost) when the reason is lost. Within the permitted prefix,
+/// items behind the first known unaccepted item are [`PendingCause::NotAttempted`].
+///
+/// A transient stop leaves the unaccepted items eligible for another flush after a new
+/// gate check. [`Faulted`](Self::Faulted) requires
+/// [`retry_queue`](driver::TxHalf::retry_queue) or closure. [`Failed`](Self::Failed)
+/// requires reset. Items whose exposure cannot be established are
+/// [`TxItemOutcome::Unknown`] and are never retried.
+///
+/// A backend can also look for room first and offer its gate no more than that: then
+/// nothing was taken in part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushStop {
     /// The permitted prefix was submitted; the queue may hold more.
@@ -1295,12 +1301,11 @@ pub enum ClaimError {
         /// The queue's capacity.
         max_pending: u16,
     },
-    /// No slot is free now, and a later claim can succeed: the caller waits and
-    /// needs no reset. In a backend that releases storage later
-    /// ([`Release::Deferred`]) this is part of normal work: the submitted items have
-    /// all the slots, and the next completions free some. A quarantined slot comes
-    /// back with a reset only. A backend that releases at the submission gets here
-    /// only after slots were retired.
+    /// No slot is free now, but at least one can become available through
+    /// completion of a submitted item or through reset of a quarantined slot. When
+    /// submitted items hold all the usable slots, completions can make room without
+    /// a reset. When only quarantined slots can become available, a reset is
+    /// required.
     #[error("tx slot pool exhausted")]
     PoolExhausted,
     /// The queue is closed or the handle is stale.

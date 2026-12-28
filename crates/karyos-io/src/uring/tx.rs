@@ -608,6 +608,10 @@ impl<R: RingOps> UringTx<R> {
         if more {
             return Ok(CancelOutcome { returned, more });
         }
+        // Not the rule of the backend contract, whose `TxHalf::close_queue` does
+        // not wait for submitted items: to implement it, the endpoint and not the
+        // queue has to hold their charges.
+        //
         // Submitted items stay charged to the queue until their terminal
         // completions release them; the queue closes only after that, so
         // no slot is stranded by queue turnover.

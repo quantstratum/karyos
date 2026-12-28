@@ -211,6 +211,9 @@ pub enum Defect {
     StaysDry,
     /// Every claim of a slot has the same generation.
     SameGeneration,
+    /// Releases later, and the completions of a closed queue make room in the newest
+    /// one.
+    LateDischarge,
 }
 
 /// What [`Defect::Handoff`] tells the gate.
@@ -733,7 +736,10 @@ impl Cable {
     pub fn with(self, defect: Defect) -> Self {
         let mut device = lock(&self.device.0);
         device.defect = Some(defect);
-        device.later |= matches!(defect, Defect::NamesNoWay | Defect::StaysDry);
+        device.later |= matches!(
+            defect,
+            Defect::NamesNoWay | Defect::StaysDry | Defect::LateDischarge
+        );
         drop(device);
         self
     }
@@ -1378,6 +1384,7 @@ impl Seat for TxSeat {
             partial: 0,
             last: None,
             dry: false,
+            orphans: 0,
         })
     }
 
@@ -1476,6 +1483,8 @@ struct Queue {
     pending: VecDeque<Pending>,
     /// A close has begun and has items left to return.
     closing: bool,
+    /// Room beyond its own, for [`Defect::LateDischarge`].
+    extra: usize,
     /// Its flushes, for an end that falters.
     flushes: u32,
     /// The gate permitted its last flush, for [`Untrue::Unasked`].
@@ -1515,6 +1524,8 @@ pub struct Tx {
     last: Option<TxEntry>,
     /// A claim found no free slot, for [`Defect::StaysDry`].
     dry: bool,
+    /// Items in flight of queues that are closed, for [`Defect::LateDischarge`].
+    orphans: usize,
 }
 
 impl Tx {
@@ -1664,7 +1675,8 @@ impl TxBackend for Tx {
             return Err(ClaimError::NotActive);
         }
         let open = self.queue(queue).map_err(|_| ClaimError::UnknownQueue)?;
-        let (most, waiting) = (open.config.max_pending.get(), open.pending.len());
+        let most = open.config.max_pending.get();
+        let waiting = open.pending.len().saturating_sub(open.extra);
         if len == 0 {
             return Err(ClaimError::Empty);
         }
@@ -2021,6 +2033,11 @@ impl TxBackend for Tx {
         let back = most.min(self.used.len());
         outcome.spent.datagrams = u32::try_from(back).unwrap_or(u32::MAX);
         self.free.extend(self.used.drain(..back));
+        let late = back.min(self.orphans);
+        self.orphans = self.orphans.saturating_sub(late);
+        if let Some(newest) = self.queues.last_mut() {
+            newest.extra = newest.extra.saturating_add(late);
+        }
         if !device.unproven {
             self.free.append(&mut self.missing);
         } else if self.free.is_empty() {
@@ -2125,6 +2142,7 @@ impl TxHalf for Tx {
             destination,
             pending: VecDeque::new(),
             closing: false,
+            extra: 0,
             flushes: 0,
             permitted: false,
         });
@@ -2139,6 +2157,9 @@ impl TxHalf for Tx {
         let outcome = self.give_back(queue, report, ReturnReason::QueueClosed)?;
         if !outcome.more {
             self.queues.retain(|open| open.id != queue);
+            if self.common.place.device.has(Defect::LateDischarge) {
+                self.orphans = self.used.len();
+            }
         } else if !self.common.place.device.has(Defect::ServesWhileClosing)
             && let Some(open) = self.queues.iter_mut().find(|open| open.id == queue)
         {

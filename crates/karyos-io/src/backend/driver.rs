@@ -647,6 +647,12 @@ pub trait TxHalf: TxBackend {
     /// From the first call on the queue takes no claim, commit or flush: each is
     /// refused with `UnknownQueue`, and no gate is asked.
     ///
+    /// `more` is true exactly when pending items remain, and then `returned` is
+    /// positive. Submitted items do not delay the close. They remain the endpoint's
+    /// responsibility under [`poll_completions`](TxBackend::poll_completions), reset
+    /// and retirement. Closing the queue does not release their storage, and their
+    /// completions change nothing in a queue that is opened later.
+    ///
     /// # Errors
     ///
     /// Returns `ReportNotEmpty` before any change, then `NotActive` or
