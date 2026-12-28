@@ -734,6 +734,8 @@ struct Queue {
     config: TxQueueConfig,
     destination: SocketAddr,
     pending: VecDeque<Pending>,
+    /// A close has begun and has items left to return.
+    closing: bool,
 }
 
 /// The TX half.
@@ -754,10 +756,11 @@ pub struct Tx {
 }
 
 impl Tx {
+    /// The queue `id`, unless it is closed or closing.
     fn queue(&mut self, id: TxQueueId) -> Result<&mut Queue, QueueError> {
         self.queues
             .iter_mut()
-            .find(|queue| queue.id == id)
+            .find(|queue| queue.id == id && !queue.closing)
             .ok_or(QueueError::UnknownQueue)
     }
 
@@ -933,7 +936,8 @@ impl TxBackend for Tx {
             outcome.stop = FlushStop::ReportNotEmpty;
             return outcome;
         };
-        let Some(queue) = self.queues.iter_mut().find(|open| open.id == queue) else {
+        let mut open = self.queues.iter_mut();
+        let Some(queue) = open.find(|open| open.id == queue && !open.closing) else {
             outcome.stop = FlushStop::Queue(QueueError::UnknownQueue);
             return outcome;
         };
@@ -1061,6 +1065,9 @@ impl TxBackend for Tx {
         queue: TxQueueId,
         report: &mut TxReport,
     ) -> Result<CancelOutcome, QueueError> {
+        if report.is_empty() {
+            let _ = self.queue(queue)?;
+        }
         self.give_back(queue, report, ReturnReason::Cancelled)
     }
 
@@ -1153,6 +1160,7 @@ impl TxHalf for Tx {
             config,
             destination,
             pending: VecDeque::new(),
+            closing: false,
         });
         Ok(id)
     }
@@ -1165,6 +1173,8 @@ impl TxHalf for Tx {
         let outcome = self.give_back(queue, report, ReturnReason::QueueClosed)?;
         if !outcome.more {
             self.queues.retain(|open| open.id != queue);
+        } else if let Some(open) = self.queues.iter_mut().find(|open| open.id == queue) {
+            open.closing = true;
         }
         Ok(outcome)
     }

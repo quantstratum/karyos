@@ -203,6 +203,8 @@ pub enum Defect {
     ForgetsSendTime,
     /// A queue that is not timed says that it has no drops to tell.
     NoDropsToTell,
+    /// A queue goes on with claims and flushes while its close still returns items.
+    ServesWhileClosing,
 }
 
 /// What [`Defect::Handoff`] tells the gate.
@@ -1462,6 +1464,8 @@ struct Queue {
     config: TxQueueConfig,
     destination: SocketAddr,
     pending: VecDeque<Pending>,
+    /// A close has begun and has items left to return.
+    closing: bool,
     /// Its flushes, for an end that falters.
     flushes: u32,
     /// The gate permitted its last flush, for [`Untrue::Unasked`].
@@ -1502,10 +1506,11 @@ pub struct Tx {
 }
 
 impl Tx {
+    /// The queue `id`, unless it is closed or closing.
     fn queue(&mut self, id: TxQueueId) -> Result<&mut Queue, QueueError> {
         self.queues
             .iter_mut()
-            .find(|queue| queue.id == id)
+            .find(|queue| queue.id == id && !queue.closing)
             .ok_or(QueueError::UnknownQueue)
     }
 
@@ -1698,7 +1703,8 @@ impl TxBackend for Tx {
             outcome.stop = FlushStop::ReportNotEmpty;
             return outcome;
         };
-        let found = self.queues.iter_mut().find(|open| open.id == request.queue);
+        let mut open = self.queues.iter_mut();
+        let found = open.find(|open| open.id == request.queue && !open.closing);
         let Some(queue) = found else {
             outcome.stop = FlushStop::Queue(QueueError::UnknownQueue);
             return outcome;
@@ -2018,6 +2024,9 @@ impl TxBackend for Tx {
         {
             self.leak(open);
         }
+        if report.is_empty() {
+            let _ = self.queue(queue)?;
+        }
         let mut outcome = self.give_back(queue, report, ReturnReason::Cancelled)?;
         outcome.more |= self.common.place.device.has(Defect::EndlessCancel);
         Ok(outcome)
@@ -2090,6 +2099,7 @@ impl TxHalf for Tx {
             config,
             destination,
             pending: VecDeque::new(),
+            closing: false,
             flushes: 0,
             permitted: false,
         });
@@ -2104,6 +2114,10 @@ impl TxHalf for Tx {
         let outcome = self.give_back(queue, report, ReturnReason::QueueClosed)?;
         if !outcome.more {
             self.queues.retain(|open| open.id != queue);
+        } else if !self.common.place.device.has(Defect::ServesWhileClosing)
+            && let Some(open) = self.queues.iter_mut().find(|open| open.id == queue)
+        {
+            open.closing = true;
         }
         Ok(outcome)
     }

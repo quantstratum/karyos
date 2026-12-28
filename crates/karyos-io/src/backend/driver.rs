@@ -623,7 +623,8 @@ pub trait TxHalf: TxBackend {
 
     /// Returns the pending items of `queue` with `QueueClosed`, up to the
     /// report capacity, then closes it; call again while `more` is true.
-    /// Until then the queue takes no claim, commit or flush.
+    /// From the first call on the queue takes no claim, commit or flush: each is
+    /// refused with `UnknownQueue`, and no gate is asked.
     ///
     /// # Errors
     ///

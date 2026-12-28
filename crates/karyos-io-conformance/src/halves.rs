@@ -945,21 +945,49 @@ fn all_back(
     }
 }
 
+/// A queue that closes takes no claim and no flush, and its gate is not asked.
+fn is_closing(tx: &mut impl TxHalf, queue: TxQueueId) -> Done {
+    same(
+        "a claim between two calls of a close",
+        &tx.claim_tx(queue, 8).err(),
+        &Some(ClaimError::UnknownQueue),
+    )?;
+    let (mut gate, mut report) = (Permit::new(1), TxReport::new());
+    let outcome = ask(tx, queue, &mut gate, &mut report);
+    same(
+        "the stop of a flush between two calls of a close",
+        &outcome.stop,
+        &FlushStop::Queue(QueueError::UnknownQueue),
+    )?;
+    counts("that flush", &outcome, &[])?;
+    holds(
+        "a flush between two calls of a close asks its gate or reports an item",
+        gate.asked.is_empty() && report.is_empty(),
+    )
+}
+
 /// A cancel and a close return every item once and in order, also when one
-/// report cannot hold them.
+/// report cannot hold them. Between two calls of the close the queue is closed for
+/// everything else.
 fn returns<H: Harness>(harness: &mut H) -> Done {
     let mut side = here(harness)?;
     let (_, queue) = open_queue(&mut side.tx, side.local)?;
     let tx = &mut side.tx;
     for closes in [false, true] {
         let items = queued(tx, queue, MANY)?;
+        let (mut calls, mut between) = (0_u32, Ok(()));
         let found = all_back(MANY, |report| {
             if closes {
+                if calls > 0 && between.is_ok() {
+                    between = is_closing(tx, queue);
+                }
+                calls = calls.saturating_add(1);
                 tx.close_queue(queue, report)
             } else {
                 tx.cancel_pending(queue, report)
             }
         })?;
+        between?;
         let reason = if closes {
             ReturnReason::QueueClosed
         } else {

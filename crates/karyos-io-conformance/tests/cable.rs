@@ -348,7 +348,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 88] = [
+const DEFECTS: [(Defect, &[&str]); 89] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -378,6 +378,10 @@ const DEFECTS: [(Defect, &[&str]); 88] = [
     (
         Defect::NoDropsToTell,
         &["halves_refuse_a_send_time_without_the_timed_route"],
+    ),
+    (
+        Defect::ServesWhileClosing,
+        &["halves_return_what_they_did_not_send"],
     ),
     (
         Defect::LostInReport,
