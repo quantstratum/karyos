@@ -3203,12 +3203,12 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ///
     /// It takes the lanes of [`EmbeddedDriver::add_stream`] and
     /// [`EmbeddedDriver::add_aggregate`], and none of a network publication:
-    /// the sender of one gets its gate when the publication is added, so the
-    /// guard is given there, with
+    /// one takes its guard only at creation, when its sender gate is
+    /// configured, with
     /// [`EmbeddedDriver::add_guarded_network_publication`] or
-    /// [`EmbeddedDriver::add_timed_network_publication`] (karyos#1701). The
-    /// calls that add one with roles, required destinations or an allowlist
-    /// take no guard.
+    /// [`EmbeddedDriver::add_timed_network_publication`] (karyos#1701). One
+    /// with roles, a manual destination list or an allowlist cannot be added
+    /// with a guard.
     ///
     /// # Errors
     ///
@@ -3246,8 +3246,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let registration = self.stream_ref(stream)?.aggregate.registration;
         let held = self.rate_policies.get(&registration).copied();
         let found = self.active_stream(stream)?;
-        // Its sender is posted and runs without a gate. A lane that an add
-        // guards is not marked yet.
+        // A network publication takes its guard only at creation, when its
+        // sender gate is configured. A lane that an add guards is not marked
+        // yet.
         if found.network != NetworkLane::Local {
             return Err(DriverError::GuardOnNetworkLane { stream: found.id });
         }
