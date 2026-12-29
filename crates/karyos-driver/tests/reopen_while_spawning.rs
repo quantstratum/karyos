@@ -94,7 +94,6 @@ fn no_endpoint_is_lost_while_the_process_starts_others() {
         let reopened = EndpointEvent::Reopened {
             endpoint: id,
             returned: 0,
-            local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
         };
         assert_eq!(outcomes, vec![reopened; RESETS]);
     });

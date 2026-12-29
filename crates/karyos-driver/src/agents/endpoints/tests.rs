@@ -93,7 +93,6 @@ fn open_reset_and_retire() {
         [EndpointEvent::Reopened {
             endpoint: id,
             returned: 0,
-            local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
         }]
     );
     assert!(endpoints.is_active(id));
@@ -444,7 +443,6 @@ fn a_loopback_endpoint_opens_resets_and_retires() {
             [EndpointEvent::Reopened {
                 endpoint: id,
                 returned: 0,
-                local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
             }]
         );
         assert_eq!(endpoints.local_address(id), Some(bound));
@@ -760,7 +758,6 @@ fn a_late_poll_tries_again_before_it_gives_up() {
             EndpointEvent::Reopened {
                 endpoint: id,
                 returned: 0,
-                local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
             }
         } else {
             EndpointEvent::Failed {
@@ -976,7 +973,6 @@ fn a_reset_waits_for_its_address_and_counts_once() {
         [EndpointEvent::Reopened {
             endpoint: id,
             returned: 0,
-            local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
         }]
     );
     assert_eq!(now, 10 * SEC + SEC / 5, "20 tries in vain, 10 ms apart");

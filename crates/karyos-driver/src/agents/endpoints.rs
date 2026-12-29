@@ -157,7 +157,7 @@ pub enum EndpointError {
 }
 
 /// What [`Endpoints::poll`] reports.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointEvent {
     /// Both halves are attached: the endpoint is active.
     Opened(EndpointId),
@@ -168,9 +168,6 @@ pub enum EndpointEvent {
         endpoint: EndpointId,
         /// TX items the reset reported ([`EndpointEvent::Returned`]).
         returned: u32,
-        /// The address the endpoint is now bound to (may differ from the
-        /// address at open time when the endpoint moved to a new port).
-        local: std::net::SocketAddr,
     },
     /// A retirement finished: the socket is closed, the entry gone.
     Retired {
@@ -233,86 +230,6 @@ pub enum EndpointEvent {
     },
 }
 
-impl PartialEq for EndpointEvent {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Opened(a), Self::Opened(b)) => a == b,
-            // `local` is OS-assigned and not compared: tests that check
-            // endpoint identity and returned count do not know the port.
-            (
-                Self::Reopened {
-                    endpoint: a,
-                    returned: b,
-                    ..
-                },
-                Self::Reopened {
-                    endpoint: c,
-                    returned: d,
-                    ..
-                },
-            ) => a == c && b == d,
-            (
-                Self::Retired {
-                    endpoint: a,
-                    returned: b,
-                },
-                Self::Retired {
-                    endpoint: c,
-                    returned: d,
-                },
-            ) => a == c && b == d,
-            (
-                Self::Returned {
-                    endpoint: a,
-                    entry: b,
-                },
-                Self::Returned {
-                    endpoint: c,
-                    entry: d,
-                },
-            ) => a == c && b == d,
-            (
-                Self::HalfFailed {
-                    endpoint: a,
-                    agent: b,
-                    local: c,
-                    failure: d,
-                },
-                Self::HalfFailed {
-                    endpoint: e,
-                    agent: f,
-                    local: g,
-                    failure: h,
-                },
-            ) => a == e && b == f && c == g && d == h,
-            (
-                Self::HalfOverdue {
-                    endpoint: a,
-                    agent: b,
-                    bound: c,
-                },
-                Self::HalfOverdue {
-                    endpoint: d,
-                    agent: e,
-                    bound: f,
-                },
-            ) => a == d && b == e && c == f,
-            (
-                Self::Failed {
-                    endpoint: a,
-                    error: b,
-                },
-                Self::Failed {
-                    endpoint: c,
-                    error: d,
-                },
-            ) => a == c && b == d,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for EndpointEvent {}
 
 /// What a hand back is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

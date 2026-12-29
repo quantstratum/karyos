@@ -1015,7 +1015,6 @@ fn each_call_is_made_on_its_own_thread() {
         let reopened = EndpointEvent::Reopened {
             endpoint: id,
             returned: 0,
-            local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
         };
         assert_eq!(rig.next(), reopened, "{mode:?}");
 
@@ -1119,7 +1118,6 @@ fn a_busy_endpoint_is_asked_again_in_the_next_cycle() {
             Call::Reset => EndpointEvent::Reopened {
                 endpoint: id,
                 returned: 3,
-                local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
             },
             _ => EndpointEvent::Retired {
                 endpoint: id,
@@ -1315,7 +1313,6 @@ fn a_bound_of_zero_gives_the_agents_their_turn() {
     let reopened = EndpointEvent::Reopened {
         endpoint: id,
         returned: 0,
-        local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
     };
     assert_eq!(rig.next(), reopened);
     assert_eq!(rig.endpoints.counters().resets, 1);
@@ -2399,7 +2396,6 @@ fn a_reopen_waits_for_its_address_and_takes_no_other() {
     let reopened = EndpointEvent::Reopened {
         endpoint: id,
         returned: 0,
-        local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
     };
     assert_eq!(events, [reopened]);
     assert_eq!(rig.endpoints.counters().reopens_waited, 1);
@@ -2439,7 +2435,6 @@ fn a_second_shard_error_keeps_the_first_failure() {
     let reopened = EndpointEvent::Reopened {
         endpoint: id,
         returned: 0,
-        local: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
     };
     assert_eq!(rig.next(), reopened);
     assert_eq!(rig.endpoints.counters().resets, 1);

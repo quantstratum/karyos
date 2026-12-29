@@ -903,10 +903,10 @@ pub(crate) struct FailedEndpoint {
     pub(crate) endpoint: EndpointId,
     /// Why it failed.
     pub(crate) error: crate::agents::endpoints::EndpointError,
-    /// The address it was opened for, the address the OS actually bound, and
-    /// how many holds publications and subscriptions had on it; `None` when
-    /// it failed while retiring with none left, or at the close.
-    pub(crate) held: Option<(SocketAddr, SocketAddr, usize)>,
+    /// The address the OS bound it to, and how many holds publications and
+    /// subscriptions had on it; `None` when it failed while retiring with
+    /// none left, or at the close.
+    pub(crate) held: Option<(SocketAddr, usize)>,
 }
 
 /// A half of an endpoint that stopped on a failure, for the conductor's error
@@ -3247,6 +3247,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.endpoints.local_address(endpoint)
     }
 
+    /// The `local` address stored in the send-endpoint row for `endpoint`
+    /// (the OS-assigned address at open or the last reset); `None` when the
+    /// endpoint has no row (failed, retiring, or not yet held).
+    #[cfg(test)]
+    pub(crate) fn send_endpoint_local(&self, endpoint: EndpointId) -> Option<SocketAddr> {
+        self.send_endpoints
+            .iter()
+            .find(|r| r.endpoint == endpoint)
+            .map(|r| r.local)
+    }
+
     /// The bound local address of the endpoint `stream_id`'s first
     /// subscription path is on, in its current epoch (a port 0 bind
     /// resolved by the kernel); `None` without such a subscription. One
@@ -4553,11 +4564,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             &self.links,
             now,
             |event| {
-                if let crate::agents::endpoints::EndpointEvent::Reopened {
-                    endpoint, local, ..
-                } = event
-                {
-                    moved_endpoints.push((endpoint, local));
+                if let crate::agents::endpoints::EndpointEvent::Reopened { endpoint, .. } = event {
                     #[cfg(test)]
                     {
                         reopened = reopened.and_then(|count| count.checked_add(1));
@@ -4653,10 +4660,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         }
         self.subscription_refusals = refusals;
         // Sync the local address for endpoints that moved to a new port on
-        // reset (karyos#1571): the Reopened event carries the new address.
-        for (id, local) in moved_endpoints {
-            if let Some(row) = self.send_endpoints.iter_mut().find(|r| r.endpoint == id) {
-                row.local = local;
+        // reset (karyos#1571): self.moved_endpoints is populated by poll.
+        for moved in &self.moved_endpoints {
+            if let Some(row) = self.send_endpoints.iter_mut().find(|r| r.endpoint == moved.endpoint) {
+                row.local = moved.to;
             }
         }
         // An endpoint that failed for good is gone from the table: nothing
@@ -4668,7 +4675,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 let failure = failed.iter_mut().find(|held| held.endpoint == row.endpoint);
                 let gone = failure.is_some();
                 if let Some(failure) = failure {
-                    failure.held = Some((row.bind, row.local, row.users));
+                    failure.held = Some((row.local, row.users));
                 }
                 !gone
             });
