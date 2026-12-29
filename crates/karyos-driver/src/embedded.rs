@@ -2033,6 +2033,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .network
             .as_ref()
             .map(|network| network_cells(&mut counters, network.threading));
+        let capabilities = match config.network {
+            Some(_) => crate::capabilities::CapabilityCells::of_network(&mut counters),
+            None => crate::capabilities::CapabilityCells::default(),
+        };
         // The backend, with the cells of its own counters after all others. A
         // set that it may not have is refused here, before any agent starts.
         let network = config
@@ -2149,7 +2153,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             adopted_start: false,
             owned_refusals: 0,
             owned_refusals_overflowed: false,
-            capabilities: crate::capabilities::CapabilityCells::default(),
+            capabilities,
             // Last: a driver that fails to build starts no agent.
             net: network
                 .map(|(network, cells, backend, own)| {
@@ -6191,6 +6195,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             reopens_waited,
             ports_moved,
         );
+        let not_apart = net.channels_not_apart();
+        self.capabilities.set_not_apart(not_apart);
         // Subscriptions created since the last cycle learn of the images
         // already there first; the cycle's image events then go to every
         // announced subscription, so none is told twice.
@@ -6207,6 +6213,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.record_failed_halves();
         self.record_overdue_halves();
         self.record_moved_endpoints();
+        self.record_paths_not_apart();
         self.record_failed_endpoints();
         self.record_network_end(served.1);
         served
@@ -7018,6 +7025,23 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 crate::diagnostics::ErrorCode::EndpointPortMoved,
                 [u64::from(endpoint), u64::from(to.port())],
                 &message,
+            );
+        }
+    }
+
+    /// Records in the error log each new finding on the paths of a channel, keyed by
+    /// the channel and the finding (karyos#1711).
+    fn record_paths_not_apart(&mut self) {
+        while let Some(report) = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::pop_path_report)
+        {
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::PathsNotApart,
+                report.key(),
+                &report.to_string(),
             );
         }
     }

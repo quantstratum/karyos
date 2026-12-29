@@ -4,7 +4,7 @@
 //! one (ADR-0145 step 4, karyos#1566): its halves are not `Send`, its seats can
 //! refuse to open and its resets and retirements can take several cycles.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU64};
 use std::rc::Rc;
 use std::thread::ThreadId;
@@ -22,7 +22,9 @@ use karyos_io::backend::{
 };
 use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::backend::{Sockets, SocketsHeld};
-use karyos_io::sockets::endpoint::{SocketsConfig, SocketsEndpoint, SocketsRx, SocketsTx};
+use karyos_io::sockets::endpoint::{
+    InterfaceSel, SocketsConfig, SocketsEndpoint, SocketsRx, SocketsTx,
+};
 use karyos_io::sockets::ops::{Errno, SocketOps};
 use karyos_io::sockets::scripted::default_probes;
 
@@ -138,6 +140,11 @@ pub(crate) struct Device {
     pub(crate) busy: Option<(Call, Result<(), OpenError>)>,
     /// How often that call was made.
     pub(crate) asked: usize,
+    /// The port of the endpoint for groups on this address is in use at each reopen.
+    pub(crate) taken: Option<IpAddr>,
+    /// The interface of the endpoints for groups on each address, from their next
+    /// open or reopen on.
+    pub(crate) interfaces: Vec<(IpAddr, u32)>,
     /// What the next reset or retirement returns, whatever it answers.
     pub(crate) owed: Vec<TxEntry>,
     /// Nothing is left to serve: [`Backend::poll`] answers `false`.
@@ -394,9 +401,14 @@ impl<O: SocketOps + Send + 'static> Local<O> {
         (self.tx_half(tx), rx)
     }
 
-    fn seats(&self, seats: Seats<Sockets<O>>) -> Seats<Self> {
+    fn seats(&self, seats: Seats<Sockets<O>>, request: &EndpointRequest) -> Seats<Self> {
         let mut capabilities = seats.capabilities;
-        capabilities.interface = self.interface.or(capabilities.interface);
+        let address = group_address(request);
+        let device = self.device.lock().unwrap();
+        let mut named = device.interfaces.iter();
+        let named = named.find(|(of, _)| *of == address).map(|(_, at)| *at);
+        drop(device);
+        capabilities.interface = self.interface.or(named).or(capabilities.interface);
         Seats {
             tx: LocalSeat {
                 half: seats.tx,
@@ -418,6 +430,14 @@ impl<O: SocketOps + Send + 'static> Local<O> {
 impl<O: SocketOps> Drop for Local<O> {
     fn drop(&mut self) {
         self.calls.note(Call::DropBackend);
+    }
+}
+
+/// The address that `request` has for groups, if it is for some.
+fn group_address(request: &EndpointRequest) -> IpAddr {
+    match request.multicast.map(|config| config.interface) {
+        Some(InterfaceSel::Address(address)) => address.into(),
+        _ => request.local.ip(),
     }
 }
 
@@ -458,7 +478,7 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
             calls: self.calls.clone(),
             began: None,
         };
-        Ok((endpoint, self.seats(seats)))
+        Ok((endpoint, self.seats(seats, request)))
     }
 
     fn join(
@@ -503,9 +523,15 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
             device.asked += 1;
             return Err(error);
         }
+        if device.taken == Some(group_address(request)) {
+            return Err(OpenError::Os {
+                operation: "bind",
+                errno: Errno::ADDRINUSE.raw(),
+            });
+        }
         drop(device);
         let seats = self.sockets.reopen(&mut endpoint.held, request)?;
-        Ok(self.seats(seats))
+        Ok(self.seats(seats, request))
     }
 
     fn retire(

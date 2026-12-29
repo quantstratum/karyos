@@ -696,3 +696,74 @@ fn privileged_an_address_is_on_its_interface_and_not_on_that_of_its_route() {
     }
     ip("route del 192.0.2.0/24 dev g1");
 }
+
+/// The address of the second path moves to the interface of the first, and the
+/// endpoints of that path are reset (karyos#1711). The paths stay and both send there;
+/// the error log and the gauge show it, for a publication and a subscription, and not
+/// for a publication with that path alone. Once the address is back it ends.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_paths_that_meet_after_a_reset_stay_and_are_reported() {
+    use super::{cells, paths_after_reset::records};
+    use crate::capabilities::NOT_APART_LABEL;
+
+    require_net();
+    let group = "karyos:udp?group=239.255.82.9";
+    let port = free_port();
+    let channel = udp(&format!("{group}:{port}|{PATHS}"));
+    let mut a = driver(ThreadingMode::Shared);
+    let _ = a.add_network_subscription(10, &channel).unwrap();
+    let _ = a
+        .add_network_publication(aggregate(10, 3, 1), &channel)
+        .unwrap();
+    let one = udp(&format!("{group}:{port}|interface=10.82.0.1"));
+    let _ = a
+        .add_network_publication(aggregate(11, 3, 1), &one)
+        .unwrap();
+    let net = a.net.as_ref().unwrap();
+    let second = [
+        net.publications[0].later[0].unwrap(),
+        net.subscriptions[0].later[0].unwrap(),
+    ];
+    assert_eq!(net.publications[1].endpoint, second[0], "shared");
+    let active = |a: &EmbeddedDriver| {
+        let net = a.net.as_ref().unwrap();
+        second.iter().all(|path| net.endpoints.is_active(*path))
+    };
+    pump(&mut [&mut a], |drivers| active(drivers[0]));
+    let not_apart = |a: &EmbeddedDriver| cells(a, NOT_APART_LABEL)[0].0;
+    assert_eq!((not_apart(&a), records(&a).len()), (0, 0));
+
+    let wire = Wire::open();
+    for (link, expected) in [(0, 2), (1, 0)] {
+        on_g0(if link == 0 { "add" } else { "del" }, "10.82.0.1");
+        let reopened = a.net.as_ref().unwrap().reopened();
+        let (endpoints, links) = a.net.as_mut().unwrap().endpoints_mut();
+        for path in second {
+            endpoints.reset(links, path).unwrap();
+        }
+        pump(&mut [&mut a], |drivers| {
+            active(drivers[0]) && drivers[0].net.as_ref().unwrap().reopened() == reopened + 2
+        });
+        // What was sent before the reset.
+        wire.read(port, &mut BTreeSet::new());
+        let both = BTreeSet::from([seen(0, "10.81.0.1", 1), seen(link, "10.82.0.1", 1)]);
+        let mut found = BTreeSet::new();
+        pump(&mut [&mut a], |_| {
+            wire.read(port, &mut found);
+            found.is_superset(&both)
+        });
+        assert_eq!(found, both);
+        assert_eq!(not_apart(&a), expected);
+        let messages: Vec<_> = records(&a).into_iter().map(|(.., text)| text).collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        let index = of_link("g0", "ifindex");
+        for (message, kind) in messages.iter().zip(["publication", "subscription"]) {
+            let paths = format!("paths 10.81.0.1 and 10.82.0.1 share interface {index}:");
+            assert!(
+                message.starts_with(kind) && message.contains(&paths),
+                "{message}"
+            );
+        }
+    }
+}

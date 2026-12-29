@@ -75,6 +75,7 @@ use crate::agents::{AgentCommand, AgentEvent, EndpointId};
 use crate::sessions::send::Publication;
 
 use crate::agents::endpoints::Endpoints;
+use crate::agents::endpoints::paths::{Finding, MAX_PATHS, PathWatch, names_address};
 use crate::agents::images::{ImageEvent, ImageTable, ImageTemplate, LaneSource};
 use crate::backend_counters::BackendCells;
 use karyos_sys::counters::Counter;
@@ -416,6 +417,8 @@ struct NetPublication {
     /// The endpoints of its later paths (redundant-paths.md): each holds a
     /// send endpoint and the receiver's published alias, as `endpoint` does.
     later: [Option<EndpointId>; LATER_PATHS],
+    /// What the last comparison of its paths found (karyos#1711).
+    watch: PathWatch,
     alias: Alias,
     state: NetworkPublicationState,
     /// Whether `RemovePublication` is posted; retried while the ring is
@@ -701,6 +704,8 @@ struct NetSubscription {
     /// own receiver entry (redundant-paths.md; the first path is
     /// `endpoint`).
     later: [Option<EndpointId>; LATER_PATHS],
+    /// What the last comparison of its paths found (karyos#1711).
+    watch: PathWatch,
     /// Each later path's NAK control group endpoint, joined from the
     /// driver's table for that path's interface (RC-15; karyos#1064).
     later_controls: [Option<EndpointId>; LATER_PATHS],
@@ -823,7 +828,7 @@ impl NetworkViewCounters {
 
 /// The later paths a network subscription holds beside its first: the
 /// channel URI allows four paths (karyos-protocol `channel.rs`).
-pub(crate) const LATER_PATHS: usize = 3;
+pub(crate) const LATER_PATHS: usize = MAX_PATHS - 1;
 
 /// A later path's local bind and the multicast group it joins there; none
 /// for a paired unicast path, which receives at its own endpoint
@@ -964,6 +969,89 @@ pub(crate) struct MovedEndpoint {
     pub(crate) to: SocketAddr,
 }
 
+/// A channel with several paths, as the conductor's error log names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathChannel {
+    /// A publication.
+    Publication {
+        /// Its aggregate's registration.
+        registration: u64,
+        /// Its session and stream.
+        alias: Alias,
+    },
+    /// The subscriptions to one stream on one first path.
+    Subscription {
+        /// The endpoint of the first path.
+        endpoint: EndpointId,
+        /// The stream.
+        stream_id: i32,
+    },
+}
+
+/// A new finding on the paths of a channel, for the conductor's error log
+/// (karyos#1711).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PathReport {
+    /// The channel.
+    pub(crate) channel: PathChannel,
+    /// What was found.
+    pub(crate) finding: Finding,
+    /// The address of the path, or of the first of the two.
+    pub(crate) address: IpAddr,
+    /// The address of the other path on the same interface.
+    pub(crate) other: Option<IpAddr>,
+    /// The interface; `None` if it is not known.
+    pub(crate) interface: Option<u32>,
+}
+
+impl PathReport {
+    /// The key of its record: the channel, then its kind (1 a publication, 2 a
+    /// subscription) in the low byte and the number of the finding above it.
+    pub(crate) fn key(&self) -> [u64; 2] {
+        let (channel, kind) = match self.channel {
+            PathChannel::Publication { registration, .. } => (registration, 1),
+            PathChannel::Subscription {
+                endpoint,
+                stream_id,
+            } => (
+                u64::from(endpoint.0) << 32 | u64::from(stream_id.cast_unsigned()),
+                2,
+            ),
+        };
+        // Below 10: it fits.
+        let finding = u64::try_from(self.finding.number()).unwrap_or(0);
+        [channel, finding << 8 | kind]
+    }
+}
+
+impl std::fmt::Display for PathReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.channel {
+            PathChannel::Publication { alias, .. } => write!(
+                f,
+                "publication of stream {}, session {}: ",
+                alias.stream_id, alias.session_id
+            )?,
+            PathChannel::Subscription { stream_id, .. } => {
+                write!(f, "subscription to stream {stream_id}: ")?;
+            }
+        }
+        let address = self.address;
+        match (self.other, self.interface) {
+            (Some(other), Some(interface)) => write!(
+                f,
+                "paths {address} and {other} share interface {interface}: both work, but are not \
+                 redundant"
+            ),
+            _ => write!(
+                f,
+                "the interface of path {address} is not known: it cannot be told apart from the \
+                 others"
+            ),
+        }
+    }
+}
+
 impl ScheduleViolations {
     fn push(&mut self, violation: ScheduleViolation) {
         if self.pending.len() < self.pending.capacity() {
@@ -1096,6 +1184,14 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// The endpoints that moved to a new port in the last cycle, for the
     /// conductor's error log: at most the table's size, reserved at start.
     moved_endpoints: Vec<MovedEndpoint>,
+    /// A channel was added or went: the paths are compared after the next poll of
+    /// the endpoint table, as when an endpoint became active or stopped being so.
+    compare_paths: bool,
+    /// The last comparison found something new, not all of it taken yet
+    /// ([`Self::pop_path_report`]).
+    path_reports: bool,
+    /// The channels whose paths are not all on interfaces of their own.
+    channels_not_apart: u64,
     subscriptions: Vec<NetSubscription>,
     /// Subscriptions whose removal found the receiver's ring full: retried
     /// each cycle.
@@ -1318,6 +1414,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             failed_halves: Vec::with_capacity(config.agents.max_endpoints.saturating_mul(2)),
             overdue_halves: Vec::with_capacity(config.agents.max_endpoints),
             moved_endpoints: Vec::with_capacity(config.agents.max_endpoints),
+            compare_paths: false,
+            path_reports: false,
+            channels_not_apart: 0,
             subscriptions: Vec::with_capacity(config.agents.subscriptions),
             subscription_capacity: config.agents.subscriptions,
             pending_unsubscribe: Vec::with_capacity(config.agents.subscriptions),
@@ -2294,6 +2393,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             *control_slot = path_control.map(|(control, _)| control);
             *admitted = Some(path_control.map(|(_, group)| group));
         }
+        self.compare_paths = true;
         self.subscriptions.push(NetSubscription {
             endpoint,
             stream_id,
@@ -2310,6 +2410,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             ttl,
             registration,
             later: held,
+            watch: PathWatch::default(),
             later_controls,
             later_routes,
             control_held,
@@ -2895,6 +2996,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     })
                     .map_err(|_| DriverError::NetworkBusy)?;
                 let entry = self.subscriptions.swap_remove(index);
+                self.compare_paths = true;
                 self.release_control_groups(&entry.control_held);
                 if let Some(control) = entry.control {
                     release(&mut self.send_endpoints, control);
@@ -3627,10 +3729,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
             return Err(DriverError::NetworkBusy);
         }
+        self.compare_paths = true;
         self.publications.push(NetPublication {
             registration,
             endpoint,
             later,
+            watch: PathWatch::default(),
             alias,
             state: NetworkPublicationState::Adding,
             remove_posted: false,
@@ -3732,6 +3836,83 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// log.
     pub(crate) fn pop_moved_endpoint(&mut self) -> Option<MovedEndpoint> {
         self.moved_endpoints.pop()
+    }
+
+    /// The next finding on the paths of a channel, for the conductor's error log
+    /// (karyos#1711).
+    pub(crate) fn pop_path_report(&mut self) -> Option<PathReport> {
+        if !self.path_reports {
+            return None;
+        }
+        let publications = self.publications.iter_mut().map(|entry| {
+            let channel = PathChannel::Publication {
+                registration: entry.registration,
+                alias: entry.alias,
+            };
+            (channel, entry.endpoint, entry.later, &mut entry.watch)
+        });
+        let subscriptions = self.subscriptions.iter_mut().map(|entry| {
+            let channel = PathChannel::Subscription {
+                endpoint: entry.endpoint,
+                stream_id: entry.stream_id,
+            };
+            (channel, entry.endpoint, entry.later, &mut entry.watch)
+        });
+        for (channel, first, later, watch) in publications.chain(subscriptions) {
+            while let Some(finding) = watch.report() {
+                let place = |place: usize| {
+                    let path = path_endpoints(first, &later).nth(place)?;
+                    self.endpoints.path_place(path)
+                };
+                let (one, other) = finding.places();
+                if let Some((address, interface)) = place(one) {
+                    return Some(PathReport {
+                        channel,
+                        finding,
+                        address,
+                        other: other.and_then(place).map(|(address, _)| address),
+                        interface,
+                    });
+                }
+            }
+        }
+        self.path_reports = false;
+        None
+    }
+
+    /// The channels whose paths are not all on interfaces of their own now.
+    pub(crate) const fn channels_not_apart(&self) -> u64 {
+        self.channels_not_apart
+    }
+
+    /// Compares the paths of every channel to a group, by the interfaces that its
+    /// active endpoints report (karyos#1711). It takes nothing away: both paths of
+    /// one interface still work.
+    fn compare_paths(&mut self) {
+        self.compare_paths = false;
+        let (endpoints, mut not_apart) = (&self.endpoints, 0_u64);
+        let mut compare =
+            |first, later: &[Option<EndpointId>; LATER_PATHS], watch: &mut PathWatch| {
+                let mut paths = [None; MAX_PATHS];
+                for (path, endpoint) in paths.iter_mut().zip(path_endpoints(first, later)) {
+                    *path = endpoints.active_group_path(endpoint);
+                }
+                watch.compare(&paths, endpoints.isolates_paths());
+                not_apart = not_apart.saturating_add(u64::from(watch.affected()));
+            };
+        for entry in &mut self.publications {
+            // A refused one has given its endpoints back.
+            if entry.state == NetworkPublicationState::Refused {
+                entry.watch.clear();
+            } else {
+                compare(entry.endpoint, &entry.later, &mut entry.watch);
+            }
+        }
+        for entry in &mut self.subscriptions {
+            compare(entry.endpoint, &entry.later, &mut entry.watch);
+        }
+        self.channels_not_apart = not_apart;
+        self.path_reports = not_apart > 0;
     }
 
     /// The late etf drop reports of the publication `registration`
@@ -4303,6 +4484,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let failed_halves = &mut self.failed_halves;
         let overdue_halves = &mut self.overdue_halves;
         let moved_endpoints = &mut self.moved_endpoints;
+        let compare_paths = &mut self.compare_paths;
         let (publications, send_endpoints, released, trace_events, reincarnations, cells) = (
             &mut self.publications,
             &mut self.send_endpoints,
@@ -4370,6 +4552,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 else {
                     return;
                 };
+                *compare_paths |= matches!(
+                    event,
+                    AgentEvent::PublicationRefused { .. } | AgentEvent::PublicationRemoved { .. }
+                );
                 // What the trace journals need of a publication's answer:
                 // its activation, and its identity once it is gone.
                 let added = match &event {
@@ -4414,6 +4600,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             self.reopened = count;
         }
         self.subscription_refusals = refusals;
+        let changed = self.endpoints.activity_changed();
+        if changed || self.compare_paths {
+            self.compare_paths();
+        }
         // An endpoint that failed for good is gone from the table: nothing
         // shares it any more, and the next hold of its address opens a new
         // one (karyos#1567). Its users' releases then find no row.
@@ -5097,14 +5287,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     }
 }
 
-/// Whether `multicast` is a group on a specified address, whose interface the
-/// endpoint then has to name.
-fn names_address(multicast: Option<MulticastConfig>) -> bool {
-    multicast.is_some_and(|config| match config.interface {
-        InterfaceSel::Address(address) => !address.is_unspecified(),
-        InterfaceSel::Index(index) => index != 0,
-        _ => true,
-    })
+/// The endpoint of each path of a channel, `first` before the `later` ones.
+fn path_endpoints(
+    first: EndpointId,
+    later: &[Option<EndpointId>; LATER_PATHS],
+) -> impl Iterator<Item = EndpointId> + use<> {
+    core::iter::once(first).chain((*later).into_iter().flatten())
 }
 
 /// One publication less holds `endpoint` in `table`.
@@ -5241,7 +5429,7 @@ impl Stale<'_> {
 impl NetPublication {
     /// The endpoint of each of its paths, the founding one first.
     fn paths(&self) -> impl Iterator<Item = EndpointId> + '_ {
-        core::iter::once(self.endpoint).chain(self.later.into_iter().flatten())
+        path_endpoints(self.endpoint, &self.later)
     }
 
     /// Takes `need` more of `endpoint` into its demand (`take`), or gives

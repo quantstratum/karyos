@@ -81,7 +81,10 @@
 //!
 //! With a network, each endpoint's effective capabilities are gauges keyed
 //! by participant kind endpoint and its instance id (`crate::capabilities`,
-//! M3), written by the conductor.
+//! M3), written by the conductor. The driver-wide gauge `network channels with
+//! paths not apart` counts the channels to a group that have two paths on one
+//! interface now, or one whose interface is not known; the error log names them
+//! (karyos#1711).
 //!
 //! With a network, the agents' system counters are driver-wide event
 //! cells (`quantstratum-docs: karyos/design/management-agent-gap-analysis.md`,

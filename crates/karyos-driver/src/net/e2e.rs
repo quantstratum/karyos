@@ -1888,6 +1888,7 @@ mod linger;
 mod netem;
 
 mod any_backend;
+mod paths_after_reset;
 
 mod bind_time;
 

@@ -25,8 +25,7 @@
   which `network_path_counters` counts. A backend that says `true` to
   `Backend::isolates_paths` has to name the interface of an endpoint for groups on a
   specified address in `CapabilitySnapshot::interface`: a path without it is treated
-  as one on a shared interface. After a reset the paths are not compared again, as
-  before (karyos#1708, karyos#1710; the reset is karyos#1711).
+  as one on a shared interface (karyos#1708, karyos#1710).
 - **Breaking.** `karyos_io::sockets::path_interface` answers two questions with an
   index: `interface_index`, now the interface that has the address and not the one
   that the routes name, and the new `route_interface`. The function

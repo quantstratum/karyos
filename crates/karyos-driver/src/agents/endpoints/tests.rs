@@ -564,6 +564,38 @@ fn paths_are_told_apart_by_the_interface_they_report() {
     assert!(!endpoints.paths_apart(&[(first, true), (beside_first, false)]));
 }
 
+/// The table tells once that an endpoint became active, stopped being so, was reset
+/// or is gone, also if it was opened and went between two calls.
+#[test]
+fn a_change_of_what_is_active_is_told_once() {
+    let agent_config = AgentConfig::default();
+    let (mut agents, links, mut endpoints) = table(&agent_config);
+    let mut halves = NetworkHalves::for_agents(&agents);
+    let told = |endpoints: &mut Endpoints<Scripted>| {
+        let first = endpoints.activity_changed();
+        assert!(!endpoints.activity_changed(), "told twice");
+        first
+    };
+    let socket = ScriptedSocket::new();
+    let observer = socket.observer();
+    let id = endpoints.open_over(&links, request(), socket).unwrap();
+    assert!(!told(&mut endpoints), "not attached yet");
+    settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
+    assert!(told(&mut endpoints), "opened");
+    endpoints.reset(&links, id).unwrap();
+    assert!(told(&mut endpoints), "away");
+    settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
+    assert!(told(&mut endpoints), "back");
+    endpoints.reset(&links, id).unwrap();
+    settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
+    assert!(told(&mut endpoints), "away and back");
+    observer.push_open(Err(OpenError::BoundExpired));
+    endpoints.reset(&links, id).unwrap();
+    let events = settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
+    assert!(matches!(events[..], [EndpointEvent::Failed { .. }]));
+    assert!(endpoints.is_empty() && told(&mut endpoints), "gone");
+}
+
 /// The bind error of an address in use.
 const IN_USE: OpenError = OpenError::Os {
     operation: "bind",

@@ -994,4 +994,4 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

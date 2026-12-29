@@ -1373,7 +1373,11 @@ fn a_shared_key_with_other_paths_is_refused() {
 
 /// A subscription table entry of `stream_id` on endpoint `first`, with
 /// later paths on `later` (tests of the table's rules).
-fn entry(first: u32, stream_id: i32, later: &[u32]) -> crate::net::NetSubscription {
+pub(in crate::net) fn entry(
+    first: u32,
+    stream_id: i32,
+    later: &[u32],
+) -> crate::net::NetSubscription {
     let mut paths = [None; crate::net::LATER_PATHS];
     for (slot, path) in paths.iter_mut().zip(later) {
         *slot = Some(crate::agents::EndpointId(*path));
@@ -1390,6 +1394,7 @@ fn entry(first: u32, stream_id: i32, later: &[u32]) -> crate::net::NetSubscripti
         solicit_retry: None,
         solicit_backoff: None,
         later: paths,
+        watch: crate::agents::endpoints::paths::PathWatch::default(),
         later_routes: [None; crate::net::LATER_PATHS],
         later_controls: [None; crate::net::LATER_PATHS],
         control_held: [false; crate::net::MAX_CONTROL_GROUPS],
