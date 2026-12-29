@@ -240,18 +240,29 @@ pub struct CapabilitySnapshot {
     /// The bound local address.
     pub local: SocketAddr,
     /// Index of the interface that carries the endpoint's groups, joined or
-    /// only sent to, or that has `local`; never 0. `None` where the backend does
-    /// not know it or leaves the choice to the system.
+    /// only sent to, or that has `local`: the one that is really used in this epoch.
+    /// Never 0, and never a guess. `None` where the backend does not know it or leaves
+    /// the choice to the system.
     ///
     /// A backend that says `true` to
-    /// [`isolates_paths`](super::Backend::isolates_paths) has to name it for
-    /// groups on a specified address, in each epoch the one of that epoch. The driver
-    /// tells redundant paths to a group apart by it. Two paths on one interface cannot
-    /// be told apart, and neither can one on a specified address without it: at the add
-    /// a publication is refused, and a later path of a subscription is skipped and
-    /// counted. What the driver does with such paths after a reset is no promise. Today
-    /// it compares them again, keeps them, and reports them in its error log and in a
-    /// gauge.
+    /// [`isolates_paths`](super::Backend::isolates_paths) names it in each epoch if the
+    /// request selects an interface for groups:
+    ///
+    /// - With [`group_tx`](super::EndpointRequest::group_tx), a specified address in
+    ///   `local` selects it. There is always one to name: an open or a reopen that
+    ///   finds none is refused.
+    /// - With [`multicast`](super::EndpointRequest::multicast), a specified
+    ///   [`InterfaceSel::Address`] or an [`InterfaceSel::Index`] other than 0 selects
+    ///   it, whatever `local` is. A backend that joined the group and cannot find out
+    ///   the index says `None`.
+    ///
+    /// The driver tells redundant paths to a group apart by it. It cannot do so for two
+    /// paths on one interface, nor for a path whose request selects one while this is
+    /// `None`. What it does with such paths is no promise, neither when it adds the
+    /// channel nor after a reset. Today, when it compares the snapshots at the add, it
+    /// refuses a publication, and skips and counts a later path of a subscription; an
+    /// earlier check of the channel can refuse all of it. After a reset it compares them
+    /// again, keeps them, and reports them in its error log and in a gauge.
     pub interface: Option<u32>,
     /// Sockets do not choose NIC queues: `KernelSelected`. A backend with
     /// queues of its own: `BackendAssigned`.

@@ -1136,7 +1136,8 @@ fn group_tx_refuses_an_ipv4_address_that_is_only_routed_here() {
     asked.group_tx = None;
     let group = IpAddr::V4(Ipv4Addr::new(239, 255, 45, 67));
     asked.multicast = Some(MulticastConfig::new(group, InterfaceSel::Address(address)));
-    let _ = socket.open(&asked).unwrap();
+    // The kernel finds an interface for it, and nobody says which: no guess.
+    assert_eq!(socket.open(&asked).unwrap().interface, None);
     assert_eq!(socket.multicast_if, Some(MulticastIf { index: 0, address }));
 }
 

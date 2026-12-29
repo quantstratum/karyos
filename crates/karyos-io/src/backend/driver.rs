@@ -354,16 +354,12 @@ pub trait Backend: 'static {
     ///
     /// Where the driver is not on Linux it makes none of these other checks.
     ///
-    /// On every system, an endpoint for groups on a specified address, joined or only
-    /// sent to, names its interface in [`CapabilitySnapshot::interface`] when this is
-    /// `true`, also after a reset. The driver compares those of the redundant paths of a
-    /// multicast channel when it adds the channel. Two on one interface cannot be told
-    /// apart, and neither can one on a specified address without it: a publication is
-    /// refused, and a later path of a subscription is skipped and counted. What the
-    /// driver does with such paths after a reset is no promise
-    /// ([`CapabilitySnapshot::interface`] says what it does today). For a destination
-    /// for each path there is no such comparison. Off Linux `true` alone vouches for
-    /// those.
+    /// On every system, a backend that says `true` names the interface of an endpoint
+    /// for groups in [`CapabilitySnapshot::interface`], also after a reset. That text
+    /// says for which requests, what holds if the backend cannot find it, and what the
+    /// driver does today with redundant paths to a group that it cannot tell apart,
+    /// which is no promise. For a destination for each path there is no such
+    /// comparison. Off Linux `true` alone vouches for those.
     ///
     /// A later minor of the contract can put these questions to the backend. For one
     /// that does not answer them, this stays.

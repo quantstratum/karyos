@@ -28,7 +28,9 @@
 //! - who says which interface has an address, for redundant paths and an `etf`
 //!   declaration (`isolates_paths`, `EtfQueue::interface`);
 //! - what the text leaves to the driver: how long it pauses between two rounds of a
-//!   stop (`Progress::NotYet`), and how it counts a `detach_bound`;
+//!   stop (`Progress::NotYet`), how it counts a `detach_bound`, and what it does with
+//!   redundant paths to a group that it cannot tell apart, when it adds the channel
+//!   or after a reset (`CapabilitySnapshot::interface`);
 //! - what a datagram to a group is on the wire, as the suite has one address and
 //!   joins nothing: that it leaves over the interface that has the local address,
 //!   with this address as its source and with the TTL and the loopback of
@@ -36,11 +38,10 @@
 //!   interface, when that one can no longer send;
 //! - that the index which a backend names for groups is that of this interface:
 //!   the suite sees that there is one and that it is not 0, also after a reset;
-//! - what an endpoint that joins a group names as its interface, and how it sends to
-//!   this group and to others: over the interface of the join, with its TTL and its
-//!   loopback;
-//! - what the driver does with the interfaces of redundant paths to a group when it
-//!   adds the channel: the suite has no driver. After a reset that is no promise;
+//! - what an endpoint that joins a group names as its interface: that of the join, or
+//!   none if the backend cannot find it, and never a guess;
+//! - how such an endpoint sends to this group and to others: over the interface of the
+//!   join, with its TTL and its loopback;
 //! - a scope ID in the local address or in a group, also after a reset;
 //! - that no join is needed or made to send to a group;
 //! - that an event releases each item which its flush reported with

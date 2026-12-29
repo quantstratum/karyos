@@ -734,14 +734,18 @@ pub const fn handed(
     )
 }
 
+/// The values of a sender to groups that names none.
+pub const GROUP_TX: GroupTx = GroupTx::new();
+const _: () = assert!(GROUP_TX.ttl == 1 && GROUP_TX.loopback);
+
 /// Requests of endpoints that send to groups: with the values of a sender that names
 /// none, by both ways to get them, and with a TTL of its own.
 #[must_use]
 pub fn to_groups(local: SocketAddr, ttl: u8) -> [EndpointRequest; 3] {
-    let mut own = GroupTx::new();
+    let mut own = GROUP_TX;
     own.ttl = ttl;
     own.loopback = false;
-    [GroupTx::new(), GroupTx::default(), own].map(|group_tx| {
+    [GROUP_TX, GroupTx::default(), own].map(|group_tx| {
         let mut request = EndpointRequest::new(local);
         request.group_tx = Some(group_tx);
         request
