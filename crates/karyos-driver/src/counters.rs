@@ -123,10 +123,12 @@
 //! 0) and written the same way by its agent. Publication: `network frames
 //! sent`, `network bytes sent`, `network retransmits`, `network naks
 //! received`, `network admission` (a gauge), `network rate policies
-//! refused` and `network duplicate receiver`. With a list of destinations the
+//! refused` and `network duplicate receiver`. The bytes include the envelope of
+//! a protected channel (karyos#1724). With a list of destinations the
 //! retransmits and the NAKs are sums over them, those that left included
-//! (karyos#1720). Then its sender gate's rate limiters (R-CORE-40, karyos#741;
-//! all 0 without a guard's gate): `network rate limiters`, a gauge of
+//! (karyos#1720), and a frame and its bytes count once. Then its sender
+//! gate's rate limiters (R-CORE-40, karyos#741; all 0 without a guard's
+//! gate): `network rate limiters`, a gauge of
 //! which buckets exist (bit 1 the publication's, 2 its byte limit, 4 the
 //! control reserve's, 8 its byte limit), `network rate policy version`, a
 //! gauge of the published policy version the gate applies (0 for the

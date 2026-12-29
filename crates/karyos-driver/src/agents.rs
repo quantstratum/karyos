@@ -1884,10 +1884,11 @@ pub(crate) const SENDER_CELLS: [&str; 38] = [
 /// A network publication's counters in the CnC, in [`AgentCells`] order
 /// (`quantstratum-docs: karyos/design/management-agent-gap-analysis.md`,
 /// M2b), keyed by its stream's registration: datagrams and their bytes
-/// staged for sending (PAD and ABORTED records included), repair
-/// datagrams submitted, and NAKs received. With a list of destinations the
-/// last two are sums over them, those that left included (karyos#1720), and
-/// a datagram is counted as staged once, not once for each.
+/// staged for sending (PAD and ABORTED records included; the bytes with the
+/// envelope of a protected channel, karyos#1724), repair datagrams submitted,
+/// and NAKs received. With a list of destinations the last two are sums over
+/// them, those that left included (karyos#1720), and a datagram and its bytes
+/// are counted as staged once, not once for each.
 pub(crate) const PUBLICATION_CELLS: [&str; 19] = [
     "network frames sent",
     "network bytes sent",

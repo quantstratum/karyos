@@ -388,7 +388,9 @@ pub struct OutboundCounters {
     pub staged: u64,
     /// Canonical PAD or ABORTED records staged.
     pub records: u64,
-    /// Bytes of the datagrams and records staged (M2b).
+    /// Bytes of the datagrams and records staged (M2b), each with the
+    /// envelope of a protected channel. With a list of destinations a
+    /// datagram counts once, when it is read for them (karyos#1724).
     pub bytes: u64,
     /// Datagrams the backend submitted.
     pub submitted: u64,

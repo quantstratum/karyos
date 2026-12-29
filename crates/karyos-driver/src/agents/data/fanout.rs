@@ -1947,8 +1947,13 @@ impl<T: StreamTerms> Outbound<T> {
                     },
                     1,
                 );
+                // With the envelope of the publication's protection, as
+                // without a list: each destination's copy grows by it when
+                // it is sealed below (karyos#1724). Not a sealed copy's
+                // length: a seal can fail and be tried again.
+                let sent_len = len.saturating_add(self.auth.envelope());
                 self.counters
-                    .bump(|c| &mut c.bytes, u64::try_from(len).unwrap_or(0));
+                    .bump(|c| &mut c.bytes, u64::try_from(sent_len).unwrap_or(0));
             }
             let Some(pending) = fanout.pending.get(lane).copied().flatten() else {
                 return Ok(staged);
