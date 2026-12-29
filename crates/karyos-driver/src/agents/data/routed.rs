@@ -1947,6 +1947,9 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 },
                 1,
             );
+            // Once, as the datagram: each path's copies have counters of their
+            // own (karyos#1738).
+            counters.bump(|c| &mut c.bytes, u64::from(len16));
             staged = staged.checked_add(1).ok_or(overflow.clone())?;
         }
         // With nothing staged on a route, no flush tells that the queue which

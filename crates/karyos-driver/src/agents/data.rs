@@ -390,7 +390,9 @@ pub struct OutboundCounters {
     pub records: u64,
     /// Bytes of the datagrams and records staged (M2b), each with the
     /// envelope of a protected channel. With a list of destinations a
-    /// datagram counts once, when it is read for them (karyos#1724).
+    /// datagram counts once, when it is read for them (karyos#1724), and with
+    /// redundant paths once, when at least one of them took a copy
+    /// (karyos#1738).
     pub bytes: u64,
     /// Datagrams the backend submitted.
     pub submitted: u64,
