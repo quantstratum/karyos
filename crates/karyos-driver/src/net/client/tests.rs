@@ -2825,7 +2825,7 @@ fn concurrent_ipc_lane_mismatch_consumes_no_registration() {
 /// closing after a remove carries `4 << 56 | stream_id` in the detail word so
 /// the caller can distinguish a transient busy from a port held by another
 /// program.  The subscriber binds to the fixed port in the URI, so a second add
-/// on the same URI during linger hits `retiring_at` and returns `NetworkBusy`.
+/// on the same URI during linger is refused with `NetworkBusy`.
 #[test]
 fn network_busy_detail_marks_the_top_byte() {
     let stream_id = 10i32;
@@ -2847,9 +2847,9 @@ fn network_busy_detail_marks_the_top_byte() {
     };
 
     // Remove it; the endpoint's socket lingers at the bind address until the
-    // retirement finishes.  During that window a new add on the same URI hits
-    // `retiring_at` and returns `NetworkBusy`, which `refusal_detail` encodes
-    // as `4 << 56 | stream_id` (karyos#1578).
+    // retirement finishes.  During that window a new add on the same URI is
+    // refused with `NetworkBusy`, which `refusal_detail` encodes with top byte 4
+    // and `stream_id` in the low 32 bits (karyos#1578).
     let remove_seq = client.remove_network_subscription(registration).unwrap();
     complete(&mut driver, &mut client, remove_seq);
 
@@ -2899,4 +2899,43 @@ fn network_busy_detail_marks_the_top_byte() {
         saw_busy,
         "never observed NetworkBusy during endpoint linger"
     );
+}
+
+/// karyos#1578: when another program holds the port, `add_network_subscription`
+/// refuses with `ResourcesUnavailable` and no `NetworkBusy` mark (`detail >> 56 != 4`).
+#[test]
+fn other_program_port_has_no_network_busy_mark() {
+    let stream_id = 10i32;
+    let mut driver = driver();
+    let _ = driver
+        .add_stream(crate::net::e2e_config(stream_id))
+        .unwrap();
+    let mut client = driver.connect().unwrap();
+    let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let p = held.local_addr().unwrap().port();
+    let uri = format!("karyos:udp?endpoint=127.0.0.1:{p}");
+
+    let seq = client
+        .add_network_subscription(&uri, stream_id, SubscriberRole::Optional)
+        .unwrap();
+    match complete(&mut driver, &mut client, seq) {
+        Outcome::Refused {
+            code: ErrorCode::ResourcesUnavailable,
+            detail,
+        } => {
+            assert_ne!(
+                detail >> 56,
+                4,
+                "must not mark NetworkBusy for external port"
+            );
+            assert!(
+                !karyos_client::ClientError::Refused {
+                    code: ErrorCode::ResourcesUnavailable,
+                    detail,
+                }
+                .is_network_busy()
+            );
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
 }

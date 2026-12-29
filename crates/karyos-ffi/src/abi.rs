@@ -556,9 +556,9 @@ pub extern "C" fn karyos_client_close(client: u64) -> i32 {
 /// ended, which frees its room. A network agent that is busy because the
 /// endpoint's address is still closing, or its command ring is full
 /// (karyos#1578), is also KARYOS_E_REFUSED, detail code 4, with
-/// detail.value = 4 << 56 | stream_id: the top byte 4 distinguishes it
-/// from an endpoint limit (top bytes 1-3); a retry once the removal ends
-/// succeeds. A channel
+/// detail.value >> 56 == 4 and the low 32 bits holding stream_id as
+/// uint32_t: the top byte 4 distinguishes it from an endpoint limit (top
+/// bytes 1-3); a retry can succeed a little later. A channel
 /// the driver does not serve (CnC code 13) is
 /// KARYOS_E_UNSUPPORTED_CHANNEL, with 0 in detail.code and the driver's
 /// detail in detail.value, the stream id.
@@ -1475,8 +1475,9 @@ fn message_info(info: &karyos_client::MessageInfo) -> MessageInfo {
 /// waits for the driver up to the client's timeout and holds the client
 /// handle meanwhile. A failure opens nothing and fills detail (may be
 /// null). A network agent that is busy (karyos#1578) is KARYOS_E_REFUSED,
-/// detail code 4, with detail.value = 4 << 56 | stream_id; see
-/// karyos_client_add_publication for the full encoding.
+/// detail code 4, with detail.value >> 56 == 4 and the low 32 bits holding
+/// stream_id as uint32_t; see karyos_client_add_publication for the full
+/// encoding.
 ///
 /// # Safety
 ///
