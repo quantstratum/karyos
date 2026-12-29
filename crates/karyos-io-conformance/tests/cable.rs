@@ -365,7 +365,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 93] = [
+const DEFECTS: [(Defect, &[&str]); 101] = [
     (
         Defect::TakesAnyGroup,
         &["halves_refuse_a_group_without_its_settings"],
@@ -405,12 +405,42 @@ const DEFECTS: [(Defect, &[&str]); 93] = [
     ),
     (Defect::SlotLost, &["halves_refuse_bad_claims_and_commits"]),
     (
+        Defect::OpensTimed,
+        &["halves_refuse_a_send_time_without_the_timed_route"],
+    ),
+    (
+        Defect::ForgetsSendTime,
+        &["halves_refuse_a_send_time_without_the_timed_route"],
+    ),
+    (
+        Defect::NoDropsToTell,
+        &["halves_refuse_a_send_time_without_the_timed_route"],
+    ),
+    (
+        Defect::NamesNoWay,
+        &["halves_get_slots_back_without_a_reset"],
+    ),
+    (
+        Defect::SameGeneration,
+        &["halves_get_slots_back_without_a_reset"],
+    ),
+    (
+        Defect::LateDischarge,
+        &["halves_keep_a_new_queue_from_late_completions"],
+    ),
+    (Defect::StaysDry, &["halves_get_slots_back_without_a_reset"]),
+    (
+        Defect::ServesWhileClosing,
+        &["halves_return_what_they_did_not_send"],
+    ),
+    (
         Defect::LostInReport,
         &["halves_return_what_they_did_not_send"],
     ),
     (
         Defect::LastFirst,
         &[
+            "halves_keep_a_new_queue_from_late_completions",
             "halves_carry_in_order",
             "halves_return_in_the_order_of_the_commits",
             "halves_stay_within_their_budgets",

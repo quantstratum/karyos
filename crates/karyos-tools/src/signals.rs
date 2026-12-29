@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 
-/// Unstable until R-CORE-26. A flag that `SIGTERM` and `SIGINT` set, for
+/// A flag that `SIGTERM` and `SIGINT` set, for
 /// [`Daemon::run`](crate::daemon::Daemon::run).
 ///
 /// Call it before the driver exists, so that a signal during the startup
@@ -18,6 +18,9 @@ use signal_hook::consts::signal::{SIGINT, SIGTERM};
 /// by itself, not even a second one: the process has to poll the flag. The
 /// handlers stay until it ends. Each call gives a flag of its own, and a
 /// signal sets them all.
+///
+/// This entry point has no version, unlike the backend contract: a release may
+/// change it, and its changelog says what to write instead (ADR-0147).
 ///
 /// # Errors
 ///

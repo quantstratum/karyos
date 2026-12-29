@@ -312,6 +312,33 @@ fn only_the_publication_of_a_managed_guard_needs_bounded_handoffs() {
     a.guard_stream(stream, managed, 2, None).unwrap();
 }
 
+/// ADR-0149: the gate of a managed guard has a clock on Linux alone. Elsewhere the
+/// driver refuses the publication, also over a backend that answers `true`: it would
+/// never send.
+#[test]
+fn a_managed_guard_needs_a_host_clock_whatever_the_backend_answers() {
+    use karyos_io::backend::driver::Backend;
+
+    let backend = OsLocal::os();
+    backend.device.lock().unwrap().bounds = true;
+    assert!(backend.supports_managed_guards());
+    let mut a = over(backend, config(ThreadingMode::Shared)).unwrap();
+    let there = channel(silent().local_addr().unwrap(), true);
+    let guard = crate::net::NetworkGuard {
+        guard: a.add_managed_guard("managed").unwrap(),
+        messages: 2,
+        rate: None,
+    };
+    let mut lanes = aggregate(10, 3, 2);
+    lanes.stream.buffer.spare_slots = 4;
+    let added = a.add_guarded_network_publication(lanes, &there, guard);
+    if cfg!(target_os = "linux") {
+        let _ = added.unwrap();
+    } else {
+        assert_eq!(added.unwrap_err(), DriverError::ManagedRouteUnsupported);
+    }
+}
+
 /// A publication to `there` behind an open managed guard.
 #[cfg(target_os = "linux")]
 fn managed_publication(

@@ -2,6 +2,7 @@
 
 //! The halves of an endpoint, and its life, without a driver.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::ops::ControlFlow;
@@ -14,13 +15,14 @@ use karyos_io::backend::driver::{
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, Budget, CancelOutcome, ClaimError, Commit, CommitError,
-    CompletionHandler, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, InstanceId,
-    OpenError, PendingCause, QueueError, Release, ReturnReason, RouteError, RouteId, RxBackend,
-    RxDatagram, RxDrop, RxHandler, SenderGate, SenderToken, Spent, SubmissionId,
+    CompletionHandler, EtfQueue, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision,
+    InstanceId, OpenError, PendingCause, QueueError, Release, ReturnReason, RouteError, RouteId,
+    RxBackend, RxDatagram, RxDrop, RxHandler, SenderGate, SenderToken, Spent, SubmissionId,
     TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame, TxItemOutcome, TxOptions,
     TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
-use karyos_io::sockets::endpoint::MulticastConfig;
+use karyos_io::sockets::endpoint::{EtfDrainError, MulticastConfig};
+use karyos_io::sockets::errqueue::ErrEntry;
 
 use crate::harness::{Fault, Harness, Need};
 use crate::rig::{beside, cause};
@@ -53,6 +55,11 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         case("halves_have_the_identity_and_the_address", &[], identity),
         case("halves_refuse_an_address_in_use", &[TWO], in_use),
         case("halves_refuse_bad_claims_and_commits", &[], claims),
+        case(
+            "halves_refuse_a_send_time_without_the_timed_route",
+            &[],
+            untimed,
+        ),
         case("halves_return_what_they_did_not_send", &[], returns),
         case("halves_refuse_a_group_without_its_settings", &[], no_group),
         case("halves_refuse_two_ways_to_send_to_groups", &[], two_ways),
@@ -61,6 +68,16 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         case("halves_expose_what_the_gate_permits", &[PEER], permits),
         case("halves_stay_within_their_budgets", &[PEER], budgets),
         case("halves_release_what_they_sent_once", &[PEER], releases),
+        case(
+            "halves_get_slots_back_without_a_reset",
+            &[PEER],
+            slots_come_back,
+        ),
+        case(
+            "halves_keep_a_new_queue_from_late_completions",
+            &[PEER],
+            late_completions,
+        ),
         case("halves_do_not_send_what_came_back", &[PEER], came_back),
         case("halves_open_again_after_a_reset", &[PEER], reopens),
         case(
@@ -941,6 +958,63 @@ fn claims<H: Harness>(harness: &mut H) -> Done {
     )
 }
 
+/// An endpoint that was not opened for the timed route opens no timed queue, and its
+/// other queues take no send time and have no drops to tell. What is refused leaves
+/// nothing behind.
+fn untimed<H: Harness>(harness: &mut H) -> Done {
+    let mut side = here(harness)?;
+    let local = side.local;
+    let tx = &mut side.tx;
+    let route = tx
+        .add_route(local)
+        .map_err(|error| format!("no route to {local}: {error}"))?;
+    let mut config = TxQueueConfig::new(authority(), route, NonZeroU16::MIN);
+    config.etf = Some(EtfQueue::new(1, 3, 1_000));
+    match tx.open_queue(config) {
+        Err(QueueError::EtfRefused | QueueError::EtfUnavailable { .. }) => {}
+        other => {
+            return Err(format!(
+                "a timed queue on an endpoint without the timed route: {other:?}"
+            ));
+        }
+    }
+    same(
+        "the removal of the route of a refused queue",
+        &tx.remove_route(route),
+        &Ok(()),
+    )?;
+
+    let (route, queue) = open_queue_of(tx, local, 1)?;
+    let frame = tx
+        .claim_tx(queue, 1)
+        .map_err(|error| format!("no claim: {error}"))?;
+    let timed = Commit {
+        options: TxOptions::txtime(1),
+        ..commit(1, 1)
+    };
+    let ticket = match frame.commit(timed) {
+        Err(rejected) => {
+            same(
+                "a send time on a queue without the timed route",
+                &rejected.error,
+                &CommitError::UnsupportedOption,
+            )?;
+            // The frame is as good as before.
+            fill(rejected.frame, 2, b"2")?
+        }
+        Ok(_) => return Err("a queue without the timed route takes a send time".to_owned()),
+    };
+    same(
+        "the drops of a queue without the timed route",
+        &tx.drain_etf(queue, &mut [ErrEntry::Truncated]),
+        &Err(EtfDrainError::Queue(QueueError::EtfRefused)),
+    )?;
+    let found = all_back(1, |report| tx.close_queue(queue, report))?;
+    let tickets: Vec<_> = found.iter().map(|entry| entry.ticket).collect();
+    same("what the queue held", &tickets, &vec![ticket])?;
+    same("the removal of its route", &tx.remove_route(route), &Ok(()))
+}
+
 /// A datagram in a queue.
 #[derive(Debug, Clone)]
 struct Item {
@@ -1004,21 +1078,49 @@ fn all_back(
     }
 }
 
+/// A queue that closes takes no claim and no flush, and its gate is not asked.
+fn is_closing(tx: &mut impl TxHalf, queue: TxQueueId) -> Done {
+    same(
+        "a claim between two calls of a close",
+        &tx.claim_tx(queue, 8).err(),
+        &Some(ClaimError::UnknownQueue),
+    )?;
+    let (mut gate, mut report) = (Permit::new(1), TxReport::new());
+    let outcome = ask(tx, queue, &mut gate, &mut report);
+    same(
+        "the stop of a flush between two calls of a close",
+        &outcome.stop,
+        &FlushStop::Queue(QueueError::UnknownQueue),
+    )?;
+    counts("that flush", &outcome, &[])?;
+    holds(
+        "a flush between two calls of a close asks its gate or reports an item",
+        gate.asked.is_empty() && report.is_empty(),
+    )
+}
+
 /// A cancel and a close return every item once and in order, also when one
-/// report cannot hold them.
+/// report cannot hold them. Between two calls of the close the queue is closed for
+/// everything else.
 fn returns<H: Harness>(harness: &mut H) -> Done {
     let mut side = here(harness)?;
     let (_, queue) = open_queue(&mut side.tx, side.local)?;
     let tx = &mut side.tx;
     for closes in [false, true] {
         let items = queued(tx, queue, MANY)?;
+        let (mut calls, mut between) = (0_u32, Ok(()));
         let found = all_back(MANY, |report| {
             if closes {
+                if calls > 0 && between.is_ok() {
+                    between = is_closing(tx, queue);
+                }
+                calls = calls.saturating_add(1);
                 tx.close_queue(queue, report)
             } else {
                 tx.cancel_pending(queue, report)
             }
         })?;
+        between?;
         let reason = if closes {
             ReturnReason::QueueClosed
         } else {
@@ -1283,6 +1385,131 @@ fn releases<H: Harness>(harness: &mut H) -> Done {
         std::thread::sleep(Duration::from_micros(100));
     }
     Ok(())
+}
+
+/// Whether a claim that fails so can succeed later without a reset, when the items
+/// before it were submitted.
+const fn waits(error: ClaimError) -> bool {
+    matches!(
+        error,
+        ClaimError::PoolExhausted | ClaimError::QueueFull { .. } | ClaimError::NotActive
+    )
+}
+
+/// Submitted items can have all the slots. A claim then says that it is a matter of
+/// time, and one succeeds later, with polls alone. In a backend that releases each
+/// item with its submission every claim succeeds. A slot that is used again gives
+/// another identity.
+fn slots_come_back<H: Harness>(harness: &mut H) -> Done {
+    let (mut here, mut there) = both(harness)?;
+    let slots = EndpointRequest::new(here.local).tx_slots.get();
+    let (route, queue) = open_queue_of(&mut here.tx, there.local, slots)?;
+    let mut identities = HashSet::new();
+    // Without a poll, so that no completion is seen meanwhile.
+    for token in 0..u64::from(slots).saturating_mul(2) {
+        let frame = match here.tx.claim_tx(queue, 8) {
+            Ok(frame) => frame,
+            Err(error) if waits(error) => break,
+            Err(error) => {
+                return Err(format!(
+                    "a claim fails while the slots are in use: {error}, after {token} items"
+                ));
+            }
+        };
+        let ticket = fill(frame, token, b"in use")?;
+        holds(
+            "two items have one identity",
+            identities.insert(ticket.id()),
+        )?;
+        let mut report = TxReport::new();
+        let stop = flush(&mut here.tx, queue, 1, &mut report);
+        if stop != FlushStop::Exposed {
+            // The device has no room or no link now: there is no more to fill.
+            let _ = here.tx.cancel_pending(queue, &mut TxReport::new());
+            break;
+        }
+    }
+    until(
+        &mut here,
+        &mut there,
+        "a slot comes back without a reset",
+        |from| match from.tx.claim_tx(queue, 8) {
+            Ok(frame) => {
+                let ticket = fill(frame, u64::MAX, b"in use")?;
+                holds(
+                    "an item after a completion has the identity of an earlier one",
+                    identities.insert(ticket.id()),
+                )?;
+                Ok(Some(()))
+            }
+            Err(error) if waits(error) => Ok(None),
+            Err(error) => Err(format!("a claim fails for good: {error}")),
+        },
+    )?;
+    let _ = all_back(1, |report| here.tx.close_queue(queue, report))?;
+    same(
+        "the removal of its route",
+        &here.tx.remove_route(route),
+        &Ok(()),
+    )
+}
+
+/// A queue closes while its items are in flight, and another one opens, perhaps in its
+/// place. The completions that come then make no room in the new one, release none of its
+/// items and take none away.
+fn late_completions<H: Harness>(harness: &mut H) -> Done {
+    /// Items of each queue, and all that it has room for.
+    const ROOM: u16 = 4;
+    /// Calls for the completions once everything arrived.
+    const MORE: u32 = 100;
+    let (mut here, mut there) = both(harness)?;
+    let (route, first) = open_queue_of(&mut here.tx, there.local, ROOM)?;
+    let sent = queued(&mut here.tx, first, ROOM.into())?;
+    // No poll from here to the new queue: its items wait before the completions come.
+    leave(&mut here, first, &sent)?;
+    let found = here.tx.close_queue(first, &mut TxReport::new());
+    holds(
+        "submitted items do not delay a close",
+        found.is_ok_and(|outcome| outcome.returned == 0 && !outcome.more),
+    )?;
+    let room = NonZeroU16::new(ROOM).unwrap_or(NonZeroU16::MIN);
+    let second = here
+        .tx
+        .open_queue(TxQueueConfig::new(authority(), route, room))
+        .map_err(|error| format!("no queue after a close: {error}"))?;
+    let items = queued(&mut here.tx, second, ROOM.into())?;
+    let mut heard = Releases {
+        done: items.iter().map(|item| item.ticket.id()).collect(),
+        again: None,
+    };
+    step("the datagrams of the closed queue arrive");
+    let (began, mut more) = (Instant::now(), 0_u32);
+    while more < MORE {
+        let _ = here.tx.poll_completions(PLENTY, &mut heard);
+        same("the release of a pending item", &heard.again, &None)?;
+        same(
+            "a claim on a full queue after late completions",
+            &here.tx.claim_tx(second, 8).err(),
+            &Some(ClaimError::QueueFull { max_pending: ROOM }),
+        )?;
+        let _ = here.rx.poll_rx(PLENTY, &mut here.came);
+        poll(&mut here.backend, here.began)?;
+        there.drive()?;
+        if there.came.0.len() >= sent.len() {
+            more = more.saturating_add(1);
+        } else if began.elapsed() >= here.limit {
+            return Err(format!(
+                "the datagrams of a closed queue do not arrive within {:?}",
+                here.limit
+            ));
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let found = all_back(ROOM.into(), |report| here.tx.close_queue(second, report))?;
+    entries_are(&found, &items, |outcome| {
+        returned(outcome, ReturnReason::QueueClosed)
+    })?;
+    only(&mut here, &mut there, &bytes_of(&sent))
 }
 
 /// What a cancel and a close of a queue gave back never leaves.

@@ -371,19 +371,18 @@ pub enum DriverError {
     /// A control-channel limit or size is invalid.
     #[error("invalid driver configuration")]
     InvalidConfig,
-    /// Unstable until R-CORE-26. `EmbeddedDriver::with_backend` or
-    /// `with_ipc_backend` got a configuration without a network
-    /// (`DriverConfig::network`), which would never use the backend.
+    /// `EmbeddedDriver::with_backend` or `with_ipc_backend` got a
+    /// configuration without a network (`DriverConfig::network`), which would
+    /// never use the backend.
     #[error("invalid driver configuration: a backend was given, but the network is off")]
     BackendWithoutNetwork,
-    /// Unstable until R-CORE-26. The backend of the network says that nothing
-    /// is left to serve (`karyos_io::backend::driver::Backend::poll`). The
-    /// duty cycle returns it once, and the driver is in its terminal state
+    /// The backend of the network says that nothing is left to serve
+    /// (`karyos_io::backend::driver::Backend::poll`). The duty cycle returns
+    /// it once, and the driver is in its terminal state
     /// (`EmbeddedDriver::is_terminal`).
     #[error("the network backend has nothing left to serve")]
     BackendEnded,
-    /// Unstable until R-CORE-26. The backend of the network names counters
-    /// that a driver does not take
+    /// The backend of the network names counters that a driver does not take
     /// (`karyos_io::backend::driver::check_backend_counters`). The driver was
     /// not built: no agent started, and the backend was dropped.
     #[error("the counters of the network backend are refused: {0}")]
@@ -468,7 +467,8 @@ pub enum DriverError {
     /// A network publication named a managed guard, and the backend does not
     /// bound its handoffs
     /// ([`Backend::supports_managed_guards`](karyos_io::backend::driver::Backend::supports_managed_guards);
-    /// karyos#683, design §4). Never a silent fallback.
+    /// karyos#683, design §4), or the host is not Linux: the gate of a managed
+    /// guard has no clock there. Never a silent fallback.
     #[error("a managed guard cannot use this backend: its handoffs cannot be bounded")]
     ManagedRouteUnsupported,
     /// `guard_stream` named a lane of a network publication. A network

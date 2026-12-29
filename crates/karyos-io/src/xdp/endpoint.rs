@@ -1044,6 +1044,10 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
                         ..FREE_META
                     };
                 }
+                // This discharges the queue of the send. In a backend of the
+                // contract that queue can be closed by now, and another one can
+                // have its index (`TxHalf::close_queue`): then the endpoint and not
+                // the queue has to hold the charge.
                 if !self.ledger.release_pending(queue, slot) {
                     self.broken();
                 }
