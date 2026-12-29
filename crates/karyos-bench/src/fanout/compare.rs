@@ -17,14 +17,18 @@
 //! is slower by one figure is slower.
 //!
 //! The records say which build made them and which run they are of. A file is
-//! refused as a whole if a line is not one complete record that agrees with itself,
-//! or if it names no clean commit, no host or no processor, or a build that is not
-//! for timing. So are files that share a run or are not three sets of two builds.
+//! refused as a whole if a line is not one record with every field that a run
+//! writes (`FIELDS`, `COUNTED`, `CLOSED`), or if it names no clean commit, no
+//! host or no processor, or a build that is not for timing. A run that counts has to
+//! agree with its own reason, duration, load of others, copies, order of the
+//! quantiles for each copy, cycle times and copies after a close; other values are
+//! not checked. Files that share a run or are not three sets of two builds are
+//! refused too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use super::{MIN_MEASURED, quiet};
+use super::{Kind, MIN_MEASURED, quiet};
 use crate::analyze::{Json, Object, parse_object};
 use crate::workloads::BenchError;
 
@@ -56,6 +60,69 @@ const STRINGS: [&str; 11] = [
     "profile",
     "build",
 ];
+
+/// The fields of every record, besides those of [`NUMBERS`] and [`STRINGS`].
+pub(super) const FIELDS: [&str; 13] = [
+    "run",
+    "commit",
+    "counts",
+    "decides_a_target",
+    "copies",
+    "measured_ns",
+    "datagrams_per_second",
+    "cycles_worked",
+    "cycles_worked_ns",
+    "cycles_idle",
+    "cycles_idle_ns",
+    "sender_cpu_ns",
+    "rejected",
+];
+
+/// Those that a run has once it measured something, as each that counts did.
+pub(super) const COUNTED: [&str; 22] = [
+    "copy_p50_ps",
+    "copy_p99_ps",
+    "copy_p999_ps",
+    "copy_max_ps",
+    "backend_p50_ps",
+    "backend_p99_ps",
+    "backend_p999_ps",
+    "backend_max_ps",
+    "spread_p50_ns",
+    "spread_p99_ns",
+    "spread_p999_ns",
+    "spread_max_ns",
+    "last_p50_ns",
+    "last_p99_ns",
+    "last_p999_ns",
+    "last_max_ns",
+    "sender_ps_per_copy",
+    "sender_whole_ps_per_copy",
+    "others_counted_percent",
+    "others_system_percent",
+    "others_steal_percent",
+    "others_interrupts_percent",
+];
+
+/// Those of the close, which a guarded run that counts has besides.
+pub(super) const CLOSED: [&str; 4] = [
+    "close_queued",
+    "close_applied_ns",
+    "close_effective_ns",
+    "close_late_copies",
+];
+
+/// The names of the fields of a record.
+pub(super) fn names(counts: bool, guarded: bool) -> impl Iterator<Item = &'static str> {
+    let when = |wanted: bool, names: &'static [&'static str]| if wanted { names } else { &[] };
+    NUMBERS
+        .iter()
+        .chain(&STRINGS)
+        .chain(&FIELDS)
+        .chain(when(counts, &COUNTED))
+        .chain(when(counts && guarded, &CLOSED))
+        .copied()
+}
 
 /// The only build that is timed ([`crate::wire::stage::BUILD`]).
 pub(super) const TIMING: &str = "timing";
@@ -185,6 +252,10 @@ fn record(line: &str) -> Result<Option<Record>, BenchError> {
     if counts != object.string("rejected")?.is_empty() || object.boolean("decides_a_target")? {
         return refuse("the record contradicts itself on what it is worth".to_string());
     }
+    let guarded = object.string("kind")? == Kind::Guarded.name();
+    for name in names(counts, guarded) {
+        let _ = object.get(name)?;
+    }
     Ok(Some(Record {
         run: object.string("run")?.to_string(),
         commit: commit.to_string(),
@@ -221,7 +292,20 @@ fn figures(object: &Object) -> Result<[u64; 3], BenchError> {
     if each(worked) != Some(sender) || whole.and_then(each) != Some(sender_whole) {
         return Err(refuse("its sender times are not those of its cycles"));
     }
-    Ok([object.number("copy_p50_ps")?, sender, sender_whole])
+    let copy = object.number("copy_p50_ps")?;
+    let quantiles = [
+        copy,
+        object.number("copy_p99_ps")?,
+        object.number("copy_p999_ps")?,
+        object.number("copy_max_ps")?,
+    ];
+    if !quantiles.is_sorted() {
+        return Err(refuse("its times for each copy are not in order"));
+    }
+    if object.get("close_late_copies").is_ok() && object.number("close_late_copies")? > 0 {
+        return Err(refuse("a copy left after its close"));
+    }
+    Ok([copy, sender, sender_whole])
 }
 
 /// The records of the set `name`.
@@ -391,6 +475,13 @@ mod tests {
     /// so that ns of all are ps of each.
     fn line(id: &str, commit: &str, [copy, sender, whole]: [u64; 3]) -> String {
         let idle = whole - sender;
+        // What the comparison only asks to be there.
+        let rest: String = COUNTED
+            .iter()
+            .filter(|name| !name.starts_with("copy_") && !name.starts_with("sender_"))
+            .filter(|name| **name != "others_counted_percent")
+            .map(|name| format!("\"{name}\":1,"))
+            .collect();
         format!(
             "{{\"kind\":\"fanout\",\"run\":\"{id}\",\"commit\":\"{commit}\",\"destinations\":4,\
              \"message\":1024,\"messages\":250,\"warmup\":25,\"rate\":\"max\",\"term\":65536,\
@@ -398,7 +489,10 @@ mod tests {
              \"host\":\"h\",\"cpu\":\"c 1\",\"os\":\"linux\",\"arch\":\"x86_64\",\"profile\":\"release\",\
              \"build\":\"timing\",\"environment\":\"E1 ineligible\",\"counts\":true,\
              \"decides_a_target\":false,\"copies\":1100,\"measured_ns\":2000000000,\
-             \"cycles_worked_ns\":{sender},\"cycles_idle_ns\":{idle},\"copy_p50_ps\":{copy},\
+             \"cycles_worked_ns\":{sender},\"cycles_idle_ns\":{idle},\"cycles_worked\":1,\
+             \"cycles_idle\":1,\"datagrams_per_second\":1,\"sender_cpu_ns\":null,{rest}\
+             \"copy_p50_ps\":{copy},\"copy_p99_ps\":{copy},\"copy_p999_ps\":{copy},\
+             \"copy_max_ps\":{copy},\
              \"sender_ps_per_copy\":{sender},\"sender_whole_ps_per_copy\":{whole},\
              \"others_counted_percent\":10.0,\"rejected\":\"\"}}\n"
         )
@@ -574,18 +668,16 @@ mod tests {
             ("\"measured_ns\":2000000000", "\"measured_ns\":1999999999"),
             ("_percent\":10.0", "_percent\":10.1"),
             ("_percent\":10.0", "_percent\":NaN"),
-            ("\"others_counted_percent\":10.0,", ""),
             ("\"copies\":1100", "\"copies\":1099"),
             ("\"cycles_worked_ns\":1000", "\"cycles_worked_ns\":1001"),
             ("\"cycles_idle_ns\":500", "\"cycles_idle_ns\":400"),
-            ("\"copy_p50_ps\":1000,", ""),
-            ("\"arch\":\"x86_64\",", ""),
+            ("\"copy_p50_ps\":1000", "\"copy_p50_ps\":1100"),
+            ("\"copy_max_ps\":1000", "\"copy_max_ps\":999"),
             ("\"messages\":250", "\"messages\":\"250\""),
             ("\"host\":\"h\"", "\"host\":\"unknown\""),
             ("\"cpu\":\"c 1\"", "\"cpu\":\"unknown\""),
             ("\"build\":\"timing\"", "\"build\":\"timing+synthetic\""),
             ("\"build\":\"timing\"", "\"build\":\"alloc-count\""),
-            ("\"kind\":\"fanout\",", ""),
         ] {
             let bad = good.replace(from, to);
             assert_ne!(bad, good, "{from}");
@@ -596,6 +688,49 @@ mod tests {
         assert!(read("x", half).is_err());
         assert!(read("x", &format!("{half}{good}")).is_err());
         assert!(read("x", &format!("{good}{good}")).is_err());
+    }
+
+    /// `line` without the field `name`.
+    fn without(line: &str, name: &str) -> String {
+        let fields: Vec<String> = parse_object(line)
+            .unwrap()
+            .into_iter()
+            .filter(|(known, _)| known != name)
+            .map(|(known, value)| match value {
+                Json::Str(text) => format!("\"{known}\":\"{text}\""),
+                Json::Raw(raw) => format!("\"{known}\":{raw}"),
+                Json::List(_) => unreachable!("a record has no list"),
+            })
+            .collect();
+        format!("{{{}}}", fields.join(","))
+    }
+
+    #[test]
+    fn a_record_without_one_of_its_fields_is_refused() {
+        let good = line("n0", B, [1000, 1000, 1500]);
+        let closed = CLOSED.map(|name| format!("\"{name}\":0,")).concat();
+        let guarded = good
+            .replace("\"kind\":\"fanout\",", "\"kind\":\"guarded\",")
+            .replace("\"rejected\"", &format!("{closed}\"rejected\""));
+        for (line, is_guarded) in [(&good, false), (&guarded, true)] {
+            assert!(read("x", &without(line, "none")).is_ok());
+            for name in names(true, is_guarded) {
+                assert!(read("x", &without(line, name)).is_err(), "{name}");
+            }
+        }
+        // A copy after the close, in a run that says it counts.
+        let late = guarded.replace("\"close_late_copies\":0", "\"close_late_copies\":1");
+        assert_ne!(late, guarded);
+        assert!(read("x", &late).is_err());
+        // One that does not count may have measured nothing.
+        let mut rejected = good
+            .replace("\"counts\":true", "\"counts\":false")
+            .replace("\"rejected\":\"\"", "\"rejected\":\"stalled\"");
+        for name in COUNTED {
+            rejected = without(&rejected, name);
+        }
+        assert!(read("x", &rejected).is_ok());
+        assert!(read("x", &without(&rejected, "measured_ns")).is_err());
     }
 
     /// Records of one host in another environment are of another configuration.

@@ -32,8 +32,9 @@
 //!   a sign of it, for example when it reads a datagram and gets no frame for it.
 //! - *Whole sender time per copy*: all duty cycles, the idle ones too, divided by
 //!   the copies, so no work escapes it. It is compared at `--rate max` only, where a
-//!   message always waits. At a pace it is mostly the time between two messages: it
-//!   is recorded there and decides nothing.
+//!   message waits until the last one is offered; the drain after that, until every
+//!   destination has the last one, is in it too. At a pace it is mostly the time
+//!   between two messages: it is recorded there and decides nothing.
 //! - *First to last*: from the end of the flush that took the first copy of a
 //!   datagram to the end of the one that took its last copy.
 //! - *Last destination*: from the instant at which a message was due (with a
@@ -529,7 +530,8 @@ impl Outcome {
     }
 
     /// The record, one JSON line that [`crate::report::field`] reads. A figure
-    /// without a sample is left out.
+    /// without a sample is left out. The names are those of `compare::names`, where
+    /// the comparison looks for each.
     #[must_use]
     pub fn line(&self, labels: &Labels) -> String {
         let config = &self.config;
@@ -562,6 +564,11 @@ impl Outcome {
             format!("\"cycles_worked_ns\":{}", self.duty.worked_ns),
             format!("\"cycles_idle\":{}", self.duty.idle),
             format!("\"cycles_idle_ns\":{}", self.duty.idle_ns),
+            format!(
+                "\"sender_cpu_ns\":{}",
+                self.sender_cpu_ns
+                    .map_or_else(|| "null".to_string(), |used| used.to_string())
+            ),
         ];
         for (name, unit, quantiles) in [
             ("copy", "ps", self.copy),
@@ -576,9 +583,6 @@ impl Outcome {
         }
         if let Some(whole) = self.sender_whole {
             fields.push(format!("\"sender_whole_ps_per_copy\":{whole}"));
-        }
-        if let Some(used) = self.sender_cpu_ns {
-            fields.push(format!("\"sender_cpu_ns\":{used}"));
         }
         if let Some(close) = self.close {
             fields.push(format!("\"close_queued\":{}", close.queued));
@@ -1299,9 +1303,35 @@ mod tests {
                 .map(|_| ())
                 .map_err(|cause| cause.0);
             assert_eq!(read, Ok(()), "{line}");
+            if counts {
+                // Those names and no other: the two do not drift apart.
+                let mut written: Vec<String> = crate::analyze::parse_object(&line)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect();
+                let guarded = outcome.config.kind == Kind::Guarded;
+                let mut asked: Vec<&str> = compare::names(true, guarded).collect();
+                written.sort_unstable();
+                asked.sort_unstable();
+                assert_eq!(written, asked);
+            }
             counts
         };
         assert!(told(&good));
+        assert!(told(&Outcome {
+            config: Config {
+                kind: Kind::Guarded,
+                ..good.config.clone()
+            },
+            close: Some(Close {
+                queued: 1,
+                applied: 1,
+                effective: 1,
+                late: 0,
+            }),
+            ..good.clone()
+        }));
         for bad in [
             Outcome {
                 faults: vec!["1 repairs".to_string()],
