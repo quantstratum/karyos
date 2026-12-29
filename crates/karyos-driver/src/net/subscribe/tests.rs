@@ -3709,12 +3709,32 @@ fn later_path_control_group_is_retained_for_retry() {
         return;
     }
     let data_port = free_port();
-    let ctrl_port = free_port();
+    let ctrl_port1 = free_port();
+    let ctrl_port2 = free_port();
     let g1: SocketAddr = format!("239.1.2.9:{data_port}").parse().unwrap();
-    let control_group: SocketAddr = format!("239.1.2.11:{ctrl_port}").parse().unwrap();
+    let first_control: SocketAddr = format!("239.1.2.10:{ctrl_port1}").parse().unwrap();
+    let second_control: SocketAddr = format!("239.1.2.11:{ctrl_port2}").parse().unwrap();
 
     let mut b = driver(ThreadingMode::Shared);
     b.net.as_mut().unwrap().assume_isolated_paths();
+
+    // Let `second_control` retire so the later path's control group opens
+    // into a pending retry.
+    let ctrl_only = UdpConfig {
+        destination: Destination::Multicast {
+            group: second_control,
+            ttl: None,
+        },
+        interface: Some(Interface::Address(LOOPBACK)),
+        reliable: false,
+        ..channel(second_control)
+    };
+    let temp = b.add_network_subscription(95, &ctrl_only).unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(temp).unwrap();
+    let _ = b.do_work().unwrap();
 
     let paired = UdpConfig {
         destination: Destination::Multicast {
@@ -3727,22 +3747,37 @@ fn later_path_control_group_is_retained_for_retry() {
             Interface::Address(LOOPBACK),
         ],
         reliable: true,
-        nak_control: vec![control_group],
+        nak_control: vec![first_control, second_control],
         ..channel(g1)
     };
-    let Ok(sub) = b.add_network_subscription(10, &paired) else {
+    let sub = b.add_network_subscription(10, &paired).unwrap();
+    if b.network_path_counters().1 > 0 {
+        // macOS std sockets bind no two sockets to one port for the same
+        // multicast group; on Linux both paths open.
         crate::test_ports::skipped(
             "host",
-            "later_path_control_group_is_retained_for_retry: no multicast on default interface",
+            "later_path_control_group_is_retained_for_retry: later path failed on this host",
         );
+        b.remove_network_subscription(sub).unwrap();
         let _ = b.close_network();
         return;
-    };
+    }
     let entry = &b.net.as_ref().unwrap().subscriptions[0];
-    let pending = entry.pending_later[0].as_ref().unwrap();
+    assert!(entry.later[0].is_some(), "later path must be open");
     assert!(
-        pending.config.is_some(),
-        "later path multicast config must be retained for retry"
+        entry.pending_controls[1].is_some(),
+        "later path control group must be pending retry"
+    );
+    for _ in 0..30 {
+        let _ = b.do_work().unwrap();
+        if b.net.as_ref().unwrap().subscriptions[0].later_controls[0].is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        b.net.as_ref().unwrap().subscriptions[0].later_controls[0].is_some(),
+        "later path control group must join on retry"
     );
     b.remove_network_subscription(sub).unwrap();
     let _ = b.close_network();
@@ -3809,7 +3844,7 @@ fn pending_control_group_holds_table_slot_until_removed() {
         .unwrap();
     assert_eq!(b.network_control_groups_in_use(), 1);
     let sub2 = b
-        .add_network_subscription(11, &multicast(group, true, true))
+        .add_network_subscription(11, &multicast(group, true, false))
         .unwrap();
     assert_eq!(b.network_control_groups_in_use(), 1);
 

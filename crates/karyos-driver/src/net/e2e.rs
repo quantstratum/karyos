@@ -1889,9 +1889,6 @@ fn nak_copies_reach_the_control_group(name: &str, by_uri: bool) {
 #[test]
 #[cfg(target_os = "linux")]
 fn nak_copies_reach_control_group_when_image_exists_before_join() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     if let Err(why) = multicast_probe() {
         crate::test_ports::skipped(
             "host",
@@ -1900,28 +1897,16 @@ fn nak_copies_reach_control_group_when_image_exists_before_join() {
         return;
     }
 
-    #[derive(Debug)]
-    struct SharedStepClock(Arc<AtomicU64>);
-    impl crate::clock::MonotonicClock for SharedStepClock {
-        fn now(&mut self) -> u64 {
-            self.0.load(Ordering::Relaxed)
-        }
-    }
-
     let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 5)), free_port());
     let control = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 6)), free_port());
-    let clock_ns = Arc::new(AtomicU64::new(1_000_000_000));
     let mk_driver = || {
-        EmbeddedDriver::with_clock(
-            DriverConfig {
-                network: Some(NetworkConfig {
-                    threading: ThreadingMode::Shared,
-                    ..NetworkConfig::default()
-                }),
-                ..DriverConfig::default()
-            },
-            Box::new(SharedStepClock(Arc::clone(&clock_ns))),
-        )
+        EmbeddedDriver::new(DriverConfig {
+            network: Some(NetworkConfig {
+                threading: ThreadingMode::Shared,
+                ..NetworkConfig::default()
+            }),
+            ..DriverConfig::default()
+        })
         .unwrap()
     };
 
@@ -1970,6 +1955,10 @@ fn nak_copies_reach_control_group_when_image_exists_before_join() {
         b.net.as_ref().unwrap().subscriptions[0].pending_controls[0].is_some(),
         "control group should be pending retry on b"
     );
+    b.net.as_mut().unwrap().subscriptions[0].pending_controls[0]
+        .as_mut()
+        .unwrap()
+        .next_try_ns = u64::MAX;
     let _ = c.add_network_subscription(10, &channel_with_ctrl).unwrap();
     let publication = a
         .add_network_publication(aggregate(10, 3, 1), &channel_with_ctrl)
@@ -1986,9 +1975,12 @@ fn nak_copies_reach_control_group_when_image_exists_before_join() {
         "image should exist while control group is still pending"
     );
 
-    // Advance the clock past the 10ms retry interval so `b`'s control group
-    // joins and sends `SetControlGroup` to update the existing image.
-    clock_ns.fetch_add(20_000_000, Ordering::Relaxed);
+    // Allow `b`'s control group to retry immediately and send `SetControlGroup`
+    // to update the existing image.
+    b.net.as_mut().unwrap().subscriptions[0].pending_controls[0]
+        .as_mut()
+        .unwrap()
+        .next_try_ns = 0;
     pump(&mut [&mut a, &mut b, &mut c], |drivers| {
         drivers[1].net.as_ref().unwrap().subscriptions[0].pending_controls[0].is_none()
     });
