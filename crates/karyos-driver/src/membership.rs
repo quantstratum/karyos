@@ -769,7 +769,8 @@ impl Membership {
 
     /// As long as the count of changes is the same and the time is before the other
     /// value, [`Self::membership_at`] answers as it does at `now`: a status message
-    /// of a member only puts its expiry off, and one that expired joins again.
+    /// of a member only puts its expiry off, and one that expired joins again. The
+    /// clock is monotonic: `now` never goes back.
     pub(crate) fn members_until(&self, now: u64) -> (u64, u64) {
         let MembershipConfig {
             receiver_timeout,

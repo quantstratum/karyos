@@ -77,11 +77,11 @@ fn config() -> SocketsConfig {
     config
 }
 
-/// A live member at each destination.
-fn members() -> Box<Membership> {
+/// A live member at each destination, which joined in this order.
+fn members(order: [u8; 2]) -> Box<Membership> {
     let config = MembershipConfig::new(1, 1408, 32_768);
     let mut members = Membership::new(config, identity(), alias(), &Roles::default(), 0).unwrap();
-    for index in 0..2 {
+    for index in order {
         let receiver = Receiver {
             receiver_boot_id: [7, 8],
             receiver_id: u64::from(index) + 1,
@@ -140,7 +140,7 @@ impl LostRig {
             outbound
                 .set_destinations(2, destinations, required, Some(true))
                 .unwrap();
-            outbound.attach_membership(members());
+            outbound.attach_membership(members([0, 1]));
         }
         outbound
             .enable_repair(&RepairConfig::default(), TERM.term_length, identity())

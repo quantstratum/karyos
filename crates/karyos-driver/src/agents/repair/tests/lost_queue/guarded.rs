@@ -71,6 +71,24 @@ impl Guarded {
     fn in_flight(&self) -> Option<u64> {
         self.rig.outbound.guard_gate().unwrap().in_flight()
     }
+
+    /// The guard closes at the next flush that `fault` meets.
+    fn close_at_the_flush(&self, fault: RepairFault) {
+        self.rig.fault(fault);
+        let mut device = self.rig.paths[0].backend.device.lock().unwrap();
+        device.closes = Some(Arc::clone(&self.word));
+        device.cell = Some(Arc::clone(&self.cell));
+    }
+
+    /// That flush was denied. Until it returned its report nobody could take the
+    /// close for an effective one.
+    fn assert_nothing_applied_before_the_report(&self, fault: RepairFault) {
+        let device = self.rig.paths[0].backend.device.lock().unwrap();
+        let [applied] = device.applied[..] else {
+            panic!("{fault:?}: one flush: {:?}", device.applied);
+        };
+        assert_eq!((applied.epoch, applied.in_flight), (0, 0), "{fault:?}");
+    }
 }
 
 /// ADR-0151, 4.6 and section 6: a repair that was let through and has no
@@ -114,12 +132,17 @@ fn a_denied_repair_proves_nothing_whatever_its_report_says() {
     ] {
         let mut guarded = Guarded::new(&[destination(0)]);
         guarded.rig.now += SECOND;
-        guarded.rig.paths[0].backend.device.lock().unwrap().closes =
-            Some(Arc::clone(&guarded.word));
-        guarded.rig.fault(fault);
+        guarded.close_at_the_flush(fault);
         guarded.rig.round();
+        guarded.assert_nothing_applied_before_the_report(fault);
         let defied = u64::from(fault != RepairFault::Denied);
         assert_eq!(guarded.in_flight(), Some(defied), "{fault:?}");
+        // The close is not effective yet, or counts it.
+        let applied = guarded.cell.try_read().unwrap();
+        assert!(
+            applied.epoch < 3 || applied.in_flight == defied,
+            "{fault:?}"
+        );
         let counts = guarded.rig.outbound.guard_gate().unwrap().counts();
         assert_eq!(counts.faults, defied, "{fault:?}");
         let asked = guarded.rig.asked(0);
@@ -141,6 +164,67 @@ fn a_denied_repair_proves_nothing_whatever_its_report_says() {
         assert_eq!(guarded.in_flight(), Some(0), "{fault:?}");
         assert_eq!(guarded.proven(), Some((0, 2 * 1_056)), "{fault:?}");
     }
+}
+
+/// The same for a first send. What contradicts the denial is a fault of the lane, and
+/// the endpoint is asked to reset: only that proves what became of the copy.
+#[test]
+fn a_denied_first_send_proves_nothing_whatever_its_report_says() {
+    const SENT: u64 = 3 * 1_056;
+    for fault in [
+        RepairFault::Denied,
+        RepairFault::DeniedSent,
+        RepairFault::DeniedTwice,
+        RepairFault::DeniedStray,
+    ] {
+        let mut guarded = Guarded::new(&[destination(0)]);
+        guarded.rig.now += SECOND;
+        guarded.rig.round();
+        guarded.rig.now += SECOND;
+        let _ = guarded.rig.log.publications[0]
+            .append(&[3; 1000], AppendOptions::default())
+            .unwrap();
+        {
+            // The queues of more than one frame are those of the lanes.
+            let mut device = guarded.rig.paths[0].backend.device.lock().unwrap();
+            let lanes: Vec<_> = device.rooms.iter().map(|(queue, _)| *queue).collect();
+            device.repairs = lanes;
+        }
+        guarded.close_at_the_flush(fault);
+        guarded.rig.cycle();
+        guarded.assert_nothing_applied_before_the_report(fault);
+        let defied = u64::from(fault != RepairFault::Denied);
+        let applied = guarded.cell.try_read().unwrap();
+        assert_eq!((applied.epoch, applied.in_flight), (3, defied), "{fault:?}");
+        assert_eq!(guarded.proven(), Some((0, SENT)), "{fault:?}");
+        let counts = guarded.rig.outbound.guard_gate().unwrap().counts();
+        assert_eq!(counts.faults, defied, "{fault:?}");
+        let asked = guarded.rig.asked(0);
+        assert_eq!(asked.len(), usize::from(defied > 0), "{fault:?}: {asked:?}");
+        let (_, at) = guarded.frontier.read(Lane::ZERO);
+        assert_eq!(at.sent_hi, SENT + defied * 1_056, "{fault:?}: {at:?}");
+        assert_eq!(at.unknown_hi, defied * (SENT + 1_056), "{fault:?}: {at:?}");
+        guarded.rig.reset();
+        guarded.rig.serve();
+        let applied = guarded.cell.try_read().unwrap();
+        assert_eq!((applied.epoch, applied.in_flight), (3, 0), "{fault:?}");
+        assert_eq!(guarded.proven(), Some((0, SENT)), "{fault:?}");
+    }
+}
+
+/// Another table of members is looked at, also when it changed as often as the one
+/// before it.
+#[test]
+fn another_table_of_members_is_looked_at() {
+    let mut guarded = Guarded::new(&[destination(0)]);
+    let slot = |guarded: &Guarded| {
+        let gate = guarded.rig.outbound.guard_gate().unwrap();
+        gate.member_at(0).unwrap().slot
+    };
+    assert_eq!(slot(&guarded), 0);
+    guarded.rig.outbound.attach_membership(members([1, 0]));
+    guarded.rig.serve();
+    assert_eq!(slot(&guarded), 1);
 }
 
 /// The same queue takes nothing more until that reset, also when its backend

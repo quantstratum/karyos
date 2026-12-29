@@ -884,8 +884,10 @@ pub struct GuardGate {
     policy: Option<PolicySlot>,
     /// The lane the sender is flushing, from [`LaneGate::flushing`].
     flushing: Option<usize>,
-    /// The epoch last published to the cell.
+    /// The highest closed epoch applied.
     applied: u64,
+    /// It waits for the between gates step to be published.
+    unpublished: bool,
     /// Whether this gate has applied a guard close (a closed/changed epoch or
     /// a corrupt guard word), even if a lane had already latched a fault.
     guard_closed: bool,
@@ -1055,6 +1057,7 @@ impl GuardGate {
             flushing: None,
             applied: 0,
             guard_closed: false,
+            unpublished: false,
             published_in_flight: 0,
             submitted: [0; Lane::COUNT as usize],
             published_positions: [0; Lane::COUNT as usize],
@@ -1564,6 +1567,10 @@ impl GuardGate {
     /// The guard is no longer `index`'s open epoch: the incarnation aborts,
     /// and an observed epoch above the applied one is published once, with
     /// the last positions submitted per lane.
+    ///
+    /// Over several destinations it is published by the between gates step, once
+    /// the reports of the flush that asked were read: one of them can say that a
+    /// copy denied here left all the same.
     fn apply_close(&mut self, index: usize, observed: Option<GuardState>) {
         self.guard_closed = true;
         self.abort(index, AbortCause::Guard);
@@ -1571,7 +1578,11 @@ impl GuardGate {
             && observed.epoch > self.applied
         {
             self.applied = observed.epoch;
-            self.publish();
+            if self.seats.is_some() {
+                self.unpublished = true;
+            } else {
+                self.publish();
+            }
             bump(&mut self.counts.applied, &mut self.counts.overflows);
         }
     }
@@ -1610,6 +1621,7 @@ impl GuardGate {
     /// Publishes the applied epoch, the submitted positions and the work in
     /// flight, whole (the cell's sequence lock).
     fn publish(&mut self) {
+        self.unpublished = false;
         // An unreachable overflow reports the most work in flight, which
         // never reads as drained.
         let in_flight = self.in_flight().unwrap_or(u64::MAX);
@@ -1670,7 +1682,8 @@ impl GuardGate {
         // Once a close is applied, the acknowledgement watches its work
         // drain: a changed in-flight count or position is published again.
         if self.applied > 0
-            && (self.in_flight() != Some(self.published_in_flight)
+            && (self.unpublished
+                || self.in_flight() != Some(self.published_in_flight)
                 || self.seats.as_ref().is_some_and(seats::Seats::rows_changed)
                 || self.resolved_positions() != self.published_positions)
         {
@@ -1880,8 +1893,13 @@ impl SenderGate for GuardGate {
         if held {
             bump(&mut self.counts.rate_held, &mut self.counts.overflows);
         }
-        NonZeroU16::new(permitted)
-            .map_or(GateDecision::Deny, |count| GateDecision::Permit { count })
+        let Some(count) = NonZeroU16::new(permitted) else {
+            return GateDecision::Deny;
+        };
+        if let Some(seats) = &mut self.seats {
+            seats.permit(true);
+        }
+        GateDecision::Permit { count }
     }
 }
 
@@ -2214,6 +2232,9 @@ impl LaneGate for GuardGate {
 
     fn flushing(&mut self, lane: usize) {
         self.flushing = Some(lane);
+        if let Some(seats) = &mut self.seats {
+            seats.permit(false);
+        }
     }
 
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
@@ -2288,6 +2309,11 @@ impl LaneGate for GuardGate {
             self.fault(Some(lane));
             return;
         }
+        // Over several destinations a copy that this gate denied and that is
+        // reported as one that left proves nothing, and is a fault.
+        let defied = matches!(how, Left::Submitted | Left::Unknown)
+            && self.seats.as_mut().is_some_and(seats::Seats::defied);
+        let how = if defied { Left::Unknown } else { how };
         let decided = match how {
             Left::Submitted => {
                 if let Some(slot) = self.submitted.get_mut(usize::from(publication_lane.get())) {
@@ -2350,6 +2376,9 @@ impl LaneGate for GuardGate {
         }
         if let Some(charge) = decided {
             frontier.decided(&charge, aborting.is_some(), false);
+        }
+        if defied {
+            self.fault(Some(lane));
         }
     }
 }

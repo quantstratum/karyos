@@ -170,6 +170,10 @@ pub(crate) struct Device {
     pub(crate) repair_fault: Option<RepairFault>,
     /// The word of the guard that a [`RepairFault::Denied`] closes.
     pub(crate) closes: Option<Arc<karyos_client::HeapWords>>,
+    /// The cell of its gate, and what it says once the gate has denied and before the
+    /// flush returns its report.
+    pub(crate) cell: Option<Arc<karyos_sys::applied_epoch::AppliedEpoch>>,
+    pub(crate) applied: Vec<karyos_sys::applied_epoch::Applied>,
     /// The repair queues, and those that a fault met.
     pub(crate) repairs: Vec<(InstanceId, TxQueueId)>,
     pub(crate) faulted: Vec<(InstanceId, TxQueueId, RepairFault)>,
@@ -834,6 +838,11 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
         } else {
             (self.used().flush(request, gate, report), Vec::new())
         };
+        if fault.is_some_and(RepairFault::closes) {
+            let mut device = self.device.lock().unwrap();
+            let applied = device.cell.as_ref().map(|cell| cell.try_read().unwrap());
+            device.applied.extend(applied);
+        }
         if let Some(fault @ (RepairFault::Missing | RepairFault::Stray | RepairFault::Twice)) =
             fault
         {

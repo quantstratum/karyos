@@ -1083,6 +1083,10 @@ impl<T: StreamTerms> Outbound<T> {
             }
         }
         self.membership = Some(membership);
+        // What was noted is of the table before.
+        if let Some(fanout) = self.fanout.as_deref_mut() {
+            fanout.members_noted = None;
+        }
     }
 
     /// Sets the channel's `path-skew` in ns (karyos#1056): the window in

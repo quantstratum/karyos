@@ -567,10 +567,11 @@ pub(super) struct Fanout {
     reset_seen: Option<BackendEpoch>,
     /// Until when the member noted for each target stays what it is: as long as
     /// the membership has this count of changes and before this time
-    /// ([`Membership::members_until`]). `None` once a target is added.
+    /// ([`Membership::members_until`]). `None` once a target is added or the table is
+    /// another one.
     ///
     /// [`Membership::members_until`]: crate::membership::Membership::members_until
-    members_noted: Option<(u64, u64)>,
+    pub(super) members_noted: Option<(u64, u64)>,
     /// How each target's repair path is built, once the publication repairs
     /// (MD-8): a destination added later gets its own.
     repair: Option<(
@@ -1705,7 +1706,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// Tells the guard's gate which receiver each destination has: a proof is of
     /// one membership (ADR-0151, 3.2), which ends when its member expires. Called
     /// before anything is staged for one that joined and before the rows are
-    /// published. It looks for the members only when one of them can have changed.
+    /// published. It looks for the members only when one of them can have changed. An
+    /// end that is undone before the next look, by the same membership at the same
+    /// address, is not seen: its row and its proof go on.
     pub(super) fn note_members(&mut self, now: u64) {
         let (Some(fanout), Some(guard), Some(membership)) = (
             self.fanout.as_deref_mut(),
@@ -1962,6 +1965,11 @@ impl<T: StreamTerms> Outbound<T> {
             };
             let report = target.sender.serve(tx, &mut gate, budget);
             target.guard_held = gate.guard_held;
+            if let Some(guard) = self.guard.as_deref_mut()
+                && guard.first_send_defied(report.failure)
+            {
+                self.needs_reset = true;
+            }
             if report.failure.is_some() {
                 failure = report.failure;
             }
