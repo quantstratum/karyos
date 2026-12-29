@@ -243,8 +243,8 @@ fn test_delivery_a_restarted_server_rebuilds_its_container_from_the_log() {
 // never changes leader, so a loss of leadership is played by `Deposable`:
 // the reference core, whose node can be told it no longer leads, while the
 // core underneath goes on replicating. A request it took may then still
-// commit, which is the case an unknown outcome is for. Restored, it leads the
-// next term, as every core that leads again (`ConsensusCore::term`).
+// commit, which is the case an unknown outcome is for. Its term stays the
+// one its entries carry, which the node answers their clients by.
 
 mod deposable {
     use std::cell::Cell;
@@ -275,18 +275,6 @@ mod deposable {
     pub struct Deposable {
         id: NodeId,
         inner: Reference,
-        /// It lost its leadership and has not won the next term yet.
-        lost: bool,
-    }
-
-    impl Deposable {
-        fn settle(&mut self, log: &LogView<'_>) {
-            if deposed(self.id) {
-                self.lost = true;
-            } else if std::mem::take(&mut self.lost) && self.inner.leads() {
-                self.inner.lead_again(log);
-            }
-        }
     }
 
     impl ConsensusCore for Deposable {
@@ -296,13 +284,11 @@ mod deposable {
             Self {
                 id,
                 inner: Reference::recover(id, peers, log),
-                lost: false,
             }
         }
 
         fn propose(&mut self, command: Vec<u8>, log: &mut LogView<'_>) -> Result<(), Refused> {
-            self.settle(log);
-            if self.lost {
+            if deposed(self.id) {
                 // A deposed leader knows of no leader.
                 return Err(NotLeader { leader: None }.into());
             }
@@ -310,12 +296,10 @@ mod deposable {
         }
 
         fn step(&mut self, from: NodeId, message: Message, log: &mut LogView<'_>) {
-            self.settle(log);
             self.inner.step(from, message, log);
         }
 
         fn tick(&mut self, now: u64, log: &mut LogView<'_>) {
-            self.settle(log);
             self.inner.tick(now, log);
         }
 
@@ -332,7 +316,7 @@ mod deposable {
         }
 
         fn leads(&self) -> bool {
-            self.inner.leads() && !self.lost && !deposed(self.id)
+            self.inner.leads() && !deposed(self.id)
         }
 
         fn received(&self) -> Option<u64> {
@@ -823,25 +807,31 @@ fn test_delivery_held_registrations_are_answered_on_leadership_loss() {
     }
 }
 
-// A core that leads again after it lost its leadership, or after a
-// restart, does so in a higher term (karyos#1722): what it proposed
-// before is another entry than the one a retry waits for.
+// A client waits for the entry its server proposed for it, by its index
+// (karyos#1722): also under a core that leads again in the same term, as
+// the two of this file do, and never with another entry's outcome.
 
+mod conformance;
+
+use conformance::{cut_off, hand_over, received_names_each_proposal};
 use karyos_cluster::Request;
+use karyos_cluster::custom::Custom;
+use karyos_cluster::driver::{LogView, Persisted, Ready, Refused};
 use karyos_cluster::node::ClusterNode;
+use karyos_cluster::service::Envelope;
 
-type Bare = ClusterNode<Deposable, AppendService, SimDisk>;
+type Bare<C> = ClusterNode<C, AppendService, SimDisk>;
 
-/// Three deposable servers and one client, their messages delivered in
+/// Three servers and one client, their messages delivered in
 /// order.
-struct Direct {
+struct Direct<C: ConsensusCore = Deposable> {
     disk: SimDisk,
-    nodes: Vec<Bare>,
+    nodes: Vec<Bare<C>>,
     now: u64,
-    received: Vec<Delivery<Message>>,
+    received: Vec<Delivery<C::Message>>,
 }
 
-impl Direct {
+impl<C: ConsensusCore> Direct<C> {
     const CLIENT: NodeId = 3;
 
     fn new() -> Self {
@@ -870,7 +860,7 @@ impl Direct {
 
     /// What server `from` sent: the client's part is received, the
     /// peers' is delivered with everything it leads to, or lost.
-    fn send(&mut self, from: NodeId, out: Vec<(NodeId, Delivery<Message>)>, peers: bool) {
+    fn send(&mut self, from: NodeId, out: Vec<(NodeId, Delivery<C::Message>)>, peers: bool) {
         let mut queue: std::collections::VecDeque<_> = out
             .into_iter()
             .map(|(to, message)| (from, to, message))
@@ -886,7 +876,29 @@ impl Direct {
         }
     }
 
-    fn client(&mut self, message: Delivery<Message>, peers: bool) {
+    /// A group whose client is registered, and its epoch.
+    fn registered() -> (Self, u64) {
+        let mut group = Self::new();
+        group.run(20, true);
+        group.client(Delivery::Register, true);
+        group.run(20, true);
+        match group.received.pop() {
+            Some(Delivery::Registered { epoch }) => (group, epoch),
+            other => panic!("not registered: {other:?}"),
+        }
+    }
+
+    fn answers(&self) -> Vec<Answer> {
+        self.received
+            .iter()
+            .map(|message| match message {
+                Delivery::Answer { answer, .. } => answer.clone(),
+                other => panic!("not an answer: {other:?}"),
+            })
+            .collect()
+    }
+
+    fn client(&mut self, message: Delivery<C::Message>, peers: bool) {
         let mut out = Vec::new();
         self.nodes[LEADER as usize].deliver(Self::CLIENT, message, &mut out);
         self.send(LEADER, out, peers);
@@ -904,46 +916,35 @@ impl Direct {
     }
 }
 
+/// The client's request `sequence`, which appends `value`.
+fn append<M>(epoch: u64, sequence: u64, value: u64) -> Delivery<M> {
+    Delivery::Request {
+        request: Request::new(3, epoch, sequence, 0),
+        command: value.to_le_bytes().to_vec(),
+    }
+}
+
 /// The leader takes a request, stops leading by `lose` before the entry
 /// commits, leads again, and takes the retry. The first entry applies
 /// first, and answers nobody: the client is answered by the entry of its
 /// retry, which finds the reply kept.
 fn retried_before_the_first_entry_commits(lose: impl Fn(&mut Direct), told: &[Answer]) {
     restore();
-    let mut group = Direct::new();
-    group.run(20, true);
-    group.client(Delivery::Register, true);
-    group.run(20, true);
-    let Some(Delivery::Registered { epoch }) = group.received.pop() else {
-        panic!("not registered");
-    };
-    let request = Delivery::Request {
-        request: Request::new(u64::from(Direct::CLIENT), epoch, 0, 0),
-        command: 7u64.to_le_bytes().to_vec(),
-    };
+    let (mut group, epoch) = Direct::<Deposable>::registered();
+    let request = append(epoch, 0, 7);
     let leader = LEADER as usize;
-    let led = group.nodes[leader].core().unwrap().term();
     group.client(request.clone(), false);
     let first = group.nodes[leader].core().unwrap().received();
     lose(&mut group);
     let core = group.nodes[leader].core().unwrap();
     assert!(core.leads());
-    assert!(core.term() > led, "it leads again in a higher term");
     assert!(core.committed() < first, "the first entry is not committed");
     group.client(request, false);
     assert_eq!(group.nodes[leader].pending_requests(), 1);
     group.run(40, true);
-    let answers: Vec<_> = group
-        .received
-        .iter()
-        .map(|message| match message {
-            Delivery::Answer { answer, .. } => answer.clone(),
-            other => panic!("not an answer: {other:?}"),
-        })
-        .collect();
     let mut wanted = told.to_vec();
     wanted.push(Answer::Retained(1u64.to_le_bytes().to_vec()));
-    assert_eq!(answers, wanted);
+    assert_eq!(group.answers(), wanted);
     for node in &group.nodes {
         assert_eq!(node.container().service().values, [7]);
         assert_eq!(node.pending_requests(), 0);
@@ -975,19 +976,124 @@ fn test_delivery_a_leader_restarted_before_the_entry_commits_answers_the_retry_b
     );
 }
 
-/// A follower that holds nothing is served by a leader of a later term.
-#[test]
-fn test_delivery_a_restarted_leader_serves_a_follower_that_holds_nothing() {
-    restore();
-    let mut group = Direct::new();
-    group.run(20, false);
-    let disk = group.disk.clone();
-    group.nodes[LEADER as usize].crash();
-    group.nodes[LEADER as usize].restart(disk);
-    group.run(40, true);
-    let applied = group.nodes[LEADER as usize].container().applied();
-    assert!(applied.is_some());
-    for node in &group.nodes {
-        assert_eq!(node.container().applied(), applied);
+/// The faults of a broken core.
+const OTHER_ENTRY: u8 = 0;
+const OTHER_TERM: u8 = 1;
+const NO_INDEX: u8 = 2;
+
+/// The reference core, broken: it writes another request's entry where it
+/// took request 0, tells a term its entries do not carry, or names no
+/// index.
+struct Broken<const FAULT: u8>(Reference);
+
+impl<const FAULT: u8> ConsensusCore for Broken<FAULT> {
+    type Message = Message;
+
+    fn recover(id: NodeId, peers: &[NodeId], log: &mut LogView<'_>) -> Self {
+        Self(Reference::recover(id, peers, log))
     }
+
+    fn propose(&mut self, command: Vec<u8>, log: &mut LogView<'_>) -> Result<(), Refused> {
+        let command = match Envelope::decode(&command) {
+            Ok(Envelope::Request { request, command }) if FAULT == OTHER_ENTRY => {
+                Envelope::Request {
+                    request: Request::new(request.client, request.epoch, request.sequence + 1, 0),
+                    command,
+                }
+                .to_vec()
+                .unwrap()
+            }
+            _ => command.clone(),
+        };
+        self.0.propose(command, log)
+    }
+
+    fn step(&mut self, from: NodeId, message: Message, log: &mut LogView<'_>) {
+        self.0.step(from, message, log);
+    }
+
+    fn tick(&mut self, now: u64, log: &mut LogView<'_>) {
+        self.0.tick(now, log);
+    }
+
+    fn ready(&mut self, log: &mut LogView<'_>) -> Option<Ready<Message>> {
+        self.0.ready(log)
+    }
+
+    fn advance(&mut self, persisted: Persisted, log: &mut LogView<'_>) {
+        self.0.advance(persisted, log);
+    }
+
+    fn term(&self) -> u64 {
+        self.0.term() + u64::from(FAULT == OTHER_TERM)
+    }
+
+    fn leads(&self) -> bool {
+        self.0.leads()
+    }
+
+    fn received(&self) -> Option<u64> {
+        self.0.received().filter(|_| FAULT != NO_INDEX)
+    }
+
+    fn committed(&self) -> Option<u64> {
+        self.0.committed()
+    }
+}
+
+/// A request whose index applies as another entry gets one unknown
+/// outcome as that entry applies, while its server still leads, and never
+/// that entry's outcome.
+fn another_entry_is_an_unknown_outcome<const FAULT: u8>() {
+    let mut group = Direct::<Broken<FAULT>>::new();
+    group.run(20, true);
+    // The epoch is the registration's index: a broken core cannot tell it.
+    let before = group.nodes[LEADER as usize].container().applied().unwrap();
+    group.client(Delivery::Register, true);
+    group.run(20, true);
+    group.received.clear();
+    group.client(append(before + 1, 0, 7), true);
+    group.run(20, true);
+    let leader = &group.nodes[LEADER as usize];
+    assert!(leader.core().unwrap().leads());
+    assert_eq!(leader.pending_requests(), 0);
+    // Its entry did apply.
+    assert!(leader.container().applied().unwrap() > before + 1);
+    assert_eq!(group.answers(), [Answer::Unknown]);
+}
+
+#[test]
+fn test_delivery_another_requests_entry_at_the_index_is_an_unknown_outcome() {
+    another_entry_is_an_unknown_outcome::<OTHER_ENTRY>();
+}
+
+#[test]
+fn test_delivery_an_entry_of_another_term_at_the_index_is_an_unknown_outcome() {
+    another_entry_is_an_unknown_outcome::<OTHER_TERM>();
+}
+
+#[test]
+fn test_delivery_a_core_that_names_no_index_gets_an_unknown_outcome() {
+    another_entry_is_an_unknown_outcome::<NO_INDEX>();
+}
+
+#[test]
+fn test_delivery_the_custom_core_names_the_index_of_each_proposal() {
+    received_names_each_proposal::<Custom>(cut_off);
+}
+
+#[test]
+fn test_delivery_the_reference_core_names_the_index_of_each_proposal() {
+    received_names_each_proposal::<Reference>(hand_over);
+}
+
+#[test]
+fn test_delivery_the_deposable_core_names_the_index_of_each_proposal() {
+    restore();
+    received_names_each_proposal::<Deposable>(|group, old| {
+        depose(old);
+        group.step();
+        restore();
+        group.elect(None)
+    });
 }

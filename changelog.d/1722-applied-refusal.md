@@ -6,12 +6,13 @@
   `node::Answer::Refused`, and a registration past a stop with
   `Delivery::RegisterRefused`. Before, the client got no answer, or
   `Unknown` once the server stopped leading. Each waiting client is now
-  tied to the log entry proposed for it, so an earlier leader's entry of the
-  same request does not answer it. A request sent twice to a leader is
-  answered for each entry that applies while it still leads. A leader whose
-  container stopped answers what it took with `Unknown`, once, and proposes
-  nothing more, guard entries and lease renewals included. `karyos::cluster` gains `Answer::Refused`,
-  `Event::Refused`, `CoreRefusal` and `ActiveVersion`; an exhaustive
+  tied to the log entry proposed for it, by its index and term, so an earlier
+  leader's entry of the same request does not answer it. A request sent twice
+  to a leader is answered for each entry that applies while it still leads. A
+  leader whose container stopped answers what it took with `Unknown`, once,
+  and proposes nothing more. That includes guard entries and lease renewals,
+  so its guard lease lapses and the guards close.
+  `karyos::cluster` gains `Answer::Refused`, `Event::Refused`, `CoreRefusal` and `ActiveVersion`; an exhaustive
   match on `Event` needs the new variant. The request stays open after a
   refusal, may be retried, and accepts a later outcome. The C ABI has no
   code for it yet and reports `KARYOS_CLUSTER_EVENT_UNKNOWN` with

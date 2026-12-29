@@ -796,14 +796,8 @@ pub trait ConsensusCore: Sized {
     fn advance(&mut self, persisted: Persisted, log: &mut LogView<'_>);
 
     /// The core's current term. While it leads, the entries it proposes
-    /// carry this term, and no other node's do.
-    ///
-    /// **A core that leads again does so in a higher term than any it led
-    /// before, also after a restart.** A term therefore names one
-    /// leadership of one run of the core, and the host relies on it: it
-    /// finds the entry of a client's request by the term it proposed it in
-    /// (karyos#1722). In Raft it follows from recovering as a follower and
-    /// from the durable term and vote.
+    /// carry this term, and no other node's do: the host checks the
+    /// entry of a client's request against it (karyos#1722).
     fn term(&self) -> u64;
 
     /// Whether the core leads its term.
@@ -811,6 +805,13 @@ pub trait ConsensusCore: Sized {
 
     /// The highest index the core holds, written or not (the harness's
     /// received position).
+    ///
+    /// **Directly after an accepted proposal it is the index of that
+    /// proposal's entry**, before any other call to the core: the entry the
+    /// core then writes at that index in its [`ConsensusCore::term`] is the
+    /// proposal's, unless a later leader replaces it. The node finds the
+    /// entry of a client's request by it (karyos#1722). Every core of the
+    /// repository is held to it by `karyos-sim/tests/conformance`.
     fn received(&self) -> Option<u64>;
 
     /// The core's commit index.

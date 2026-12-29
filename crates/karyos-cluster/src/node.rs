@@ -11,13 +11,13 @@
 //! ticks it (a process and socket host is not part of C6).
 //!
 //! - **Proposing.** The node proposes through [`Propose`], which
-//!   [`Proposer`] implements for any [`ConsensusCore`]. A proposal is not
-//!   told its index: the node that took a request answers it when the
-//!   entry it proposed for it applies, which is the next one of its own
-//!   term with the request's client, epoch and sequence (decision E2,
-//!   karyos#1722). An entry of an earlier leader answers nobody here, nor
-//!   does one of its own earlier leadership, whose term is lower
-//!   ([`ConsensusCore::term`]).
+//!   [`Proposer`] implements for any [`ConsensusCore`]. The node that took
+//!   a request answers it when the entry it proposed for it applies: the
+//!   one at the index the core names after the proposal
+//!   ([`ConsensusCore::received`]), of the same term, with the request's
+//!   client, epoch and sequence (decision E2, karyos#1722). Another
+//!   entry at that index makes the outcome [`Answer::Unknown`]. An entry
+//!   of an earlier leader answers nobody here.
 //! - **Refused when applied** (ADR-0122, decisions 3 and 6). A request the
 //!   container refuses as it applies is answered [`Answer::Refused`], and
 //!   a registration [`Delivery::RegisterRefused`]. The refusal is about
@@ -355,16 +355,16 @@ fn pending_of(envelope: &Envelope<'_>) -> Option<Pending> {
 
 /// A registration or request this server proposed and has not answered.
 ///
-/// It waits for one log entry: the first not yet applied of its term with
-/// its key. Only this server creates entries in a term it leads, in the
-/// order it proposes them, and never leads a term twice
-/// ([`ConsensusCore::term`]). The waiters are kept in that order, so the
-/// first waiter that matches an entry is the one proposed with it.
+/// It waits for one log entry, by its index
+/// ([`ConsensusCore::received`] after the proposal). An entry of another
+/// term there replaced the one it waits for, and an entry of its term with
+/// another key means a broken core: either way its outcome is unknown.
 #[derive(Debug, Clone, Copy)]
 struct Waiter {
-    key: Pending,
+    index: u64,
     /// The term it was proposed in.
     term: u64,
+    key: Pending,
     taker: Taker,
 }
 
@@ -1026,8 +1026,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             &mut self.encoded,
         ) {
             Ok(()) => {
+                let index = core.received();
                 if let Some(key) = pending_of(&envelope) {
-                    self.pending.push_back(Waiter { key, term, taker });
+                    self.wait(index, term, (key, taker), out);
                 }
                 return;
             }
@@ -1067,6 +1068,67 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             )),
             leader => out.push(taker.wrap(Delivery::NotLeader { leader })),
         }
+    }
+
+    /// Has `taker` wait for the entry at `index`. The waiters' indexes rise
+    /// and are above what has applied, so there is at most one for each
+    /// entry left to apply. A core that names no such index is broken, and
+    /// the outcome is unknown at once.
+    fn wait(
+        &mut self,
+        index: Option<u64>,
+        term: u64,
+        (key, taker): (Pending, Taker),
+        out: &mut Outbox<Delivery<C::Message>>,
+    ) {
+        let above = self
+            .pending
+            .back()
+            .map(|waiter| waiter.index)
+            .max(self.applied());
+        let waiter = Waiter {
+            index: index.unwrap_or(0),
+            term,
+            key,
+            taker,
+        };
+        if Some(waiter.index) > above.or(Some(0)) {
+            self.pending.push_back(waiter);
+        } else {
+            Self::unknown(waiter, out);
+        }
+    }
+
+    /// Answers `waiter` [`Answer::Unknown`]. A registration is dropped: the
+    /// client registers again.
+    fn unknown(waiter: Waiter, out: &mut Outbox<Delivery<C::Message>>) {
+        if let Pending::Request(client, epoch, sequence) = waiter.key {
+            out.push(waiter.taker.wrap(Delivery::Answer {
+                request: Request::new(client, epoch, sequence, sequence),
+                answer: Answer::Unknown,
+            }));
+        }
+    }
+
+    /// The waiter of `entry`, about to apply, taken out. Those before it,
+    /// and one at its index that waits for another entry, get their
+    /// unknown outcome.
+    fn waiter_of(
+        &mut self,
+        entry: &Entry,
+        key: Option<Pending>,
+        out: &mut Outbox<Delivery<C::Message>>,
+    ) -> Option<Waiter> {
+        while let Some(waiter) = self
+            .pending
+            .pop_front_if(|waiter| waiter.index <= entry.index)
+        {
+            if waiter.index == entry.index && waiter.term == entry.term && Some(waiter.key) == key {
+                return Some(waiter);
+            }
+            Self::unknown(waiter, out);
+        }
+        None
     }
 
     /// Takes `message` from client `client`, answering `reply_to`.
@@ -1131,13 +1193,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let halted = self.halted.is_some();
         if halted || (self.led.is_some() && self.led != now) {
             for waiter in self.pending.drain(..) {
-                if let Pending::Request(client, epoch, sequence) = waiter.key {
-                    let request = Request::new(client, epoch, sequence, sequence);
-                    out.push(waiter.taker.wrap(Delivery::Answer {
-                        request,
-                        answer: Answer::Unknown,
-                    }));
-                }
+                Self::unknown(waiter, out);
             }
         }
         if self.led != now {
@@ -1307,16 +1363,20 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         );
     }
 
+    /// The last index its container applied, or its snapshot covers.
+    fn applied(&self) -> Option<u64> {
+        self.container
+            .applied()
+            .max(self.base.map(|base| base.index))
+    }
+
     /// The entries of its log that its container can still apply: the
     /// most it has waiters for, since each waits for one of them.
     fn unapplied(&self) -> usize {
         if self.halted.is_some() {
             return 0;
         }
-        let applied = self
-            .container
-            .applied()
-            .max(self.base.map(|base| base.index));
+        let applied = self.applied();
         self.running
             .as_ref()
             .and_then(|(_, log)| log.last_index())
@@ -1573,14 +1633,8 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             _ => None,
         };
         // An answer is built for a taker waiting here, or a record: a
-        // replica that took nothing answers nothing. The entry this server
-        // proposed for a waiter is of the waiter's term: an earlier
-        // leader's entry of the same request is another one.
-        let waiting = key.and_then(|key| {
-            self.pending
-                .iter()
-                .position(|waiter| waiter.key == key && waiter.term == entry.term)
-        });
+        // replica that took nothing answers nothing.
+        let waiting = self.waiter_of(entry, key, out);
         let answers = waiting.is_some() || self.records;
         let answer = match self.container.apply(entry) {
             Ok(Applied::Registered(registered)) => Some(match registered {
@@ -1612,6 +1666,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             }
             Ok(_) => None,
             Err(error) => {
+                // Given up with the others, once this duty ends.
+                if let Some(waiter) = waiting {
+                    self.pending.push_front(waiter);
+                }
                 self.halted = Some(error);
                 return;
             }
@@ -1627,11 +1685,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             self.identities
                 .push((entry.index, entry.term, fnv1a(&entry.payload)));
         }
-        if let (Some(at), Some(answer)) = (waiting, answer) {
-            // The order of the others stays: it is that of their entries.
-            if let Some(waiter) = self.pending.remove(at) {
-                out.push(waiter.taker.wrap(answer));
-            }
+        match (waiting, answer) {
+            (Some(waiter), Some(answer)) => out.push(waiter.taker.wrap(answer)),
+            (Some(waiter), None) => Self::unknown(waiter, out),
+            (None, _) => {}
         }
     }
 
