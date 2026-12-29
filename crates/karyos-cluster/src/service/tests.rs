@@ -1163,6 +1163,38 @@ fn test_container_renewals_follow_leadership_and_the_interval() {
     assert_eq!(issued, vec![1_000, 1_000 + every, 1_000 + every + 2]);
 }
 
+/// With two clocks the interval runs on the monotonic one, whatever the
+/// event time does, and `issued` is the event time (karyos#1723).
+#[test]
+fn test_container_renewals_take_the_interval_and_the_issue_from_two_clocks() {
+    use crate::guards::GuardEntry;
+    let mut container = container();
+    let every = container.guards().bounds().renew_every;
+    let mut core = Recorder {
+        leads: true,
+        ..Recorder::default()
+    };
+    let origin = 7;
+    for (now, issued, proposed) in [
+        (origin, 5_000, true),
+        // The event time jumps on: the interval has not passed.
+        (origin + every - 1, 5_000 + 10 * every, false),
+        // It stands still, held by the watermark: the interval has.
+        (origin + every, 5_000, true),
+    ] {
+        assert_eq!(
+            container.propose_renew_at(&mut core, now, issued),
+            Ok(proposed)
+        );
+    }
+    for payload in &core.proposed {
+        assert_eq!(
+            GuardEntry::decode(payload).unwrap(),
+            GuardEntry::Renew { issued: 5_000 }
+        );
+    }
+}
+
 /// R-CORE-6, "retained outcomes even when admission would now reject"
 /// (karyos#750): the service refuses every new command once its limit is
 /// reached, yet a retry of an accepted request gets its retained reply,
