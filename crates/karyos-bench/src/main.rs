@@ -78,7 +78,9 @@
 //!              [--rate <messages/s>|max] [--term-length <bytes>]
 //!              [--receiver-threads <n>] [--sender-cpu <n>]
 //!              [--receiver-cpus <n>,<n>...] [--runs <n>] [--record <file>]
-//! karyos-bench fanout-cell [--reads <n>] [--period-ns <ns>] [--record <file>]
+//! karyos-bench fanout-cell [--reads <n>] [--read-period-ns <ns>]
+//!              [--seed <n>] [--runs <n>] [--period-ns <ns>] [--destinations <n>] [--changed <n>]
+//!              [--record <file>]
 //! karyos-bench fanout-compare --old <file> --again <file> --new <file>
 //! ```
 //!
@@ -519,25 +521,45 @@ fn fanout_command(args: &[String], out: &mut impl Write) -> Result<bool, String>
 /// `karyos-bench fanout-cell ...`.
 fn fanout_cell_command(args: &[String], out: &mut impl Write) -> Result<bool, String> {
     use karyos_bench::fanout::cell::{Config, run};
+    use karyos_driver::agents::data::MAX_MAX_DESTINATIONS;
     let mut config = Config {
-        reads: 1_000_000,
+        reads: 100_000,
+        read_period_ns: 10_000,
+        seed: 1,
         period_ns: 1_000,
+        destinations: 0,
+        changed: 0,
     };
     let mut record = None;
+    let mut runs = 1_u32;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--reads" => config.reads = number(flag, value)?,
+            "--read-period-ns" => config.read_period_ns = number(flag, value)?,
             "--period-ns" => config.period_ns = number(flag, value)?,
+            "--changed" => config.changed = number(flag, value)?,
+            "--seed" => config.seed = number(flag, value)?,
+            "--runs" => runs = number(flag, value)?,
+            "--destinations" => {
+                config.destinations = Some(number(flag, value)?)
+                    .filter(|n| usize::from(*n) <= MAX_MAX_DESTINATIONS)
+                    .ok_or_else(|| format!("{flag} is at most {MAX_MAX_DESTINATIONS}"))?;
+            }
             "--record" => record = Some(PathBuf::from(value)),
             other => return Err(format!("unknown argument {other}")),
         }
     }
     karyos_bench::fanout::timing_only().map_err(|e| e.0)?;
-    let outcome = run(config).map_err(|e| e.0)?;
-    let _ = writeln!(out, "{outcome}");
-    append(record.as_ref(), &outcome.line(&Labels::detect()))?;
+    let labels = Labels::detect();
+    for _ in 0..runs {
+        let outcome = run(config).map_err(|e| e.0)?;
+        let _ = writeln!(out, "{outcome}");
+        append(record.as_ref(), &outcome.line(&labels))?;
+        // Each run has other instants.
+        config.seed = config.seed.wrapping_add(1);
+    }
     Ok(true)
 }
 
