@@ -533,11 +533,6 @@ pub struct ClientConductor<T: TermBytes = HeapTerms> {
     /// (karyos#637): `None` until the first, and again after a lap until
     /// the driver sends it again.
     admissions: Vec<(u64, Option<karyos_protocol::cnc::NetworkAdmission>)>,
-    /// A lap made the admission states unknown: an in-process conductor
-    /// asks for them again (`QueryCutover`, which the driver answers after
-    /// sending the state); a remote client's control path asks about every
-    /// registration already.
-    admission_resync: bool,
     /// Network subscriptions whose endpoint failed for good (karyos#1571),
     /// by registration: set when `SubscriptionEndpointFailed` arrives.
     subscription_endpoint_failures: Vec<u64>,
@@ -545,13 +540,16 @@ pub struct ClientConductor<T: TermBytes = HeapTerms> {
     /// re-synchronisation after a lap (karyos#1571). Mirrors `admissions`
     /// for subscriptions: cleared when the subscription is removed.
     network_subscriptions: Vec<u64>,
-    /// Subscriptions still to be queried in the current lap-recovery pass,
-    /// in order: populated fresh at each new lap, drained as queries are
-    /// sent so retries resume where they left off (karyos#1571).
-    pending_sub_cutover: Vec<u64>,
+    /// The registrations whose cutover state is still to be asked for after
+    /// the last lap, in order (karyos#1571): network publications and
+    /// subscriptions, and the live links of a remote client. Each lap fills
+    /// it again; a registration leaves it only once its query was sent, so a
+    /// retry goes on with what is left and each one gets its turn.
+    pending_cutover: VecDeque<u64>,
     cutover_events: Vec<Event>,
     /// A remote client fell a lap behind the broadcast buffer since its
-    /// control path last asked: cutover events may be lost.
+    /// control path last asked: cutover events may be lost. Only a lap sets
+    /// it; a query that could not be sent stays in `pending_cutover`.
     lapped: bool,
     /// Laps of the broadcast receiver, for every client: what was
     /// broadcast meanwhile, events included, is lost.
@@ -605,10 +603,9 @@ impl<T: TermBytes> ClientConductor<T> {
             events_undecoded: 0,
             remote: false,
             admissions: Vec::new(),
-            admission_resync: false,
             subscription_endpoint_failures: Vec::new(),
             network_subscriptions: Vec::new(),
-            pending_sub_cutover: Vec::new(),
+            pending_cutover: VecDeque::new(),
             cutover_events: Vec::new(),
             lapped: false,
             laps: 0,
@@ -672,86 +669,47 @@ impl<T: TermBytes> ClientConductor<T> {
         core::mem::take(&mut self.lapped)
     }
 
-    /// Asks again at the next lap check, when a query could not be sent.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "remote clients exist only on Linux")
-    )]
-    pub(crate) fn mark_lapped(&mut self) {
-        self.lapped = true;
+    /// Starts the resynchronization after a lap (karyos#1571): the cutover
+    /// state of each of `registrations` (the network publications of an
+    /// in-process client, the live links of a remote one), then of each
+    /// network subscription of this client, is to be asked for. What an
+    /// earlier lap left to ask is replaced: this lap lost its answers too.
+    pub(crate) fn start_cutover_queries(&mut self, registrations: Vec<u64>) {
+        self.pending_cutover = registrations.into();
+        self.pending_cutover
+            .extend(self.network_subscriptions.iter().copied());
     }
 
-    /// Asks the driver for the cutover state of `registration`
-    /// (`quantstratum-docs: karyos/design/ipc-data-path.md`, "Resync after
-    /// a lap"). The answer is the conductor's own: a fenced or closed
-    /// registration becomes a `Fenced` cutover event for the control path,
-    /// and a reserved successor arrives as the `SuccessorReady` the driver
-    /// emits again before it.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "remote clients exist only on Linux")
-    )]
-    pub(crate) fn query_cutover(&mut self, registration: u64) -> Result<u64, ConductorError> {
-        self.submit(Kind::QueryCutover, None, |sequence| Command::QueryCutover {
-            sequence,
-            registration,
-        })
-    }
-
-    /// Whether there are subscriptions still pending a cutover query in the
-    /// current lap-recovery pass (karyos#1571).
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "remote clients exist only on Linux")
-    )]
-    pub(crate) fn has_pending_subscription_cutover(&self) -> bool {
-        !self.pending_sub_cutover.is_empty()
-    }
-
-    /// Initialises the per-lap list of subscriptions to re-query for a
-    /// remote client's lap-recovery path (karyos#1571). Call only on a
-    /// fresh lap (`take_lapped` returned true and the list was empty).
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "remote clients exist only on Linux")
-    )]
-    pub(crate) fn init_pending_subscription_cutover(&mut self) {
-        self.pending_sub_cutover = self
-            .network_subscriptions
-            .iter()
-            .copied()
-            .filter(|r| !self.subscription_endpoint_failures.contains(r))
-            .collect();
-    }
-
-    /// Peeks the next subscription to re-query without removing it; skips
-    /// any that have since had a failure confirmed (karyos#1571).
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "remote clients exist only on Linux")
-    )]
-    pub(crate) fn peek_pending_subscription_cutover(&mut self) -> Option<u64> {
-        loop {
-            match self.pending_sub_cutover.first().copied() {
-                None => return None,
-                Some(r) if self.subscription_endpoint_failures.contains(&r) => {
-                    self.pending_sub_cutover.remove(0);
-                }
-                Some(r) => return Some(r),
+    /// Asks the driver for the cutover state of the registrations left to
+    /// ask after a lap (`quantstratum-docs: karyos/design/ipc-data-path.md`,
+    /// "Resync after a lap"), until one query cannot be sent: that one is
+    /// the first of the next call. The answer is the conductor's own: a
+    /// fenced or closed registration becomes a `Fenced` cutover event for the
+    /// control path, and a reserved successor, an admission state or an
+    /// endpoint failure arrives as the event the driver sends again before
+    /// it.
+    pub(crate) fn send_cutover_queries(&mut self) {
+        while let Some(&registration) = self.pending_cutover.front() {
+            if !self.heard_since_lap(registration)
+                && self
+                    .submit(Kind::QueryCutover, None, |sequence| Command::QueryCutover {
+                        sequence,
+                        registration,
+                    })
+                    .is_err()
+            {
+                return;
             }
+            self.pending_cutover.pop_front();
         }
     }
 
-    /// Advances past the head of the pending subscription cutover list after a
-    /// successful query (karyos#1571).
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "remote clients exist only on Linux")
-    )]
-    pub(crate) fn advance_pending_subscription_cutover(&mut self) {
-        if !self.pending_sub_cutover.is_empty() {
-            self.pending_sub_cutover.remove(0);
-        }
+    /// Whether the driver already sent again, since the last lap, what the
+    /// query for `registration` would bring. A remote client asks for a
+    /// publication all the same: its successor may be lost too.
+    fn heard_since_lap(&self, registration: u64) -> bool {
+        self.subscription_endpoint_failures.contains(&registration)
+            || (!self.remote && self.network_admission(registration).is_some())
     }
 
     /// The admission state of the network publication `registration`, as
@@ -775,54 +733,10 @@ impl<T: TermBytes> ClientConductor<T> {
 
     /// Whether the driver reported that `registration`'s endpoint failed for
     /// good (karyos#1571): `true` once `SubscriptionEndpointFailed` arrives,
-    /// and `false` before that.
+    /// `false` before that and after a lap until the driver sends it again.
     #[must_use]
     pub fn network_subscription_endpoint_failed(&self, registration: u64) -> bool {
         self.subscription_endpoint_failures.contains(&registration)
-    }
-
-    /// After a lap, an in-process conductor asks for each tracked
-    /// admission state again; one that cannot be sent is asked at the next
-    /// poll.
-    fn resync_admissions(&mut self) {
-        if !self.admission_resync {
-            return;
-        }
-        self.admission_resync = false;
-        for index in 0..self.admissions.len() {
-            let Some(&(registration, None)) = self.admissions.get(index) else {
-                continue;
-            };
-            if self
-                .submit(Kind::QueryCutover, None, |sequence| Command::QueryCutover {
-                    sequence,
-                    registration,
-                })
-                .is_err()
-            {
-                self.admission_resync = true;
-            }
-        }
-        // Also resync subscription endpoint-failure states (karyos#1571).
-        // Drain from the per-lap list so retries continue from where they
-        // left off, not from the first subscription each time.
-        while let Some(registration) = self.pending_sub_cutover.first().copied() {
-            if self.subscription_endpoint_failures.contains(&registration) {
-                self.pending_sub_cutover.remove(0);
-                continue;
-            }
-            if self
-                .submit(Kind::QueryCutover, None, |sequence| Command::QueryCutover {
-                    sequence,
-                    registration,
-                })
-                .is_err()
-            {
-                self.admission_resync = true;
-                return;
-            }
-            self.pending_sub_cutover.remove(0);
-        }
     }
 
     /// Sets the heartbeat interval and the driver timeout, both on this
@@ -1167,7 +1081,7 @@ impl<T: TermBytes> ClientConductor<T> {
             self.subscription_endpoint_failures
                 .retain(|&r| r != registration);
             self.network_subscriptions.retain(|&r| r != registration);
-            self.pending_sub_cutover.retain(|&r| r != registration);
+            self.pending_cutover.retain(|&r| r != registration);
         }
         result
     }
@@ -2022,7 +1936,10 @@ impl<T: TermBytes> ClientConductor<T> {
     {
         let mut report = ConductorPoll::default();
         self.serve_liveness();
-        self.resync_admissions();
+        // A remote client's control path asks after this poll.
+        if !self.remote {
+            self.send_cutover_queries();
+        }
         // A closed client resolves its pending requests now, however small
         // the budget and however busy the broadcast buffer.
         if self.closed() {
@@ -2049,19 +1966,9 @@ impl<T: TermBytes> ClientConductor<T> {
                     let owned = &self.network_subscriptions;
                     self.subscription_endpoint_failures
                         .retain(|r| !owned.contains(r));
-                    let has_work =
-                        !self.admissions.is_empty() || !self.network_subscriptions.is_empty();
-                    if !self.remote && has_work {
-                        self.admission_resync = true;
-                        // Populate the per-lap list fresh so retries resume
-                        // where they left off rather than restarting from
-                        // the first subscription (karyos#1571).
-                        self.pending_sub_cutover = self
-                            .network_subscriptions
-                            .iter()
-                            .copied()
-                            .filter(|r| !self.subscription_endpoint_failures.contains(r))
-                            .collect();
+                    if !self.remote {
+                        let publications = self.admissions.iter().map(|(held, _)| *held).collect();
+                        self.start_cutover_queries(publications);
                     }
                     if let Some(laps) = self.laps.checked_add(1) {
                         self.laps = laps;
@@ -2470,7 +2377,7 @@ impl<T: TermBytes> Drop for ClientConductor<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::link::{HandOverEntry, Lease, LeaseEnd, StreamLeases};
     use karyos_protocol::cnc::{Command, RequestId};
@@ -2494,7 +2401,7 @@ mod tests {
         ClientConductor::new(owner, producer, transmitter.receiver(), link, max_pending)
     }
 
-    fn make_conductor_with_consumer(
+    pub(crate) fn make_conductor_with_consumer(
         transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
         max_pending: usize,
     ) -> (
@@ -2513,7 +2420,7 @@ mod tests {
         )
     }
 
-    fn register_network_subscription(
+    pub(crate) fn register_network_subscription(
         client: &mut ClientConductor<karyos_sys::term_bytes::HeapTerms>,
         transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
         stream_id: i32,
@@ -2543,7 +2450,7 @@ mod tests {
         seq
     }
 
-    fn inject_subscription_endpoint_failed(
+    pub(crate) fn inject_subscription_endpoint_failed(
         transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
         registration: u64,
     ) {
@@ -2561,7 +2468,7 @@ mod tests {
             .unwrap();
     }
 
-    fn inject_lapped(transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter) {
+    pub(crate) fn inject_lapped(transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter) {
         // Fill the 4096-byte ring with enough padding to lap a slow reader.
         let event = Event::SubscriptionEndpointFailed {
             stream: StreamKey {
@@ -2575,6 +2482,46 @@ mod tests {
         for _ in 0..200 {
             let _ = transmitter.transmit(event.type_id(), &payload[..length]);
         }
+    }
+
+    /// The sequence and registration of the next `QueryCutover` the client
+    /// sent; `None` when it sent nothing more.
+    pub(crate) fn next_cutover_query(
+        consumer: &mut karyos_sys::command_ring::RingConsumer,
+    ) -> Option<(u64, u64)> {
+        let message = consumer.read().unwrap()?;
+        match Command::decode(message.type_id, message.payload).unwrap() {
+            Command::QueryCutover {
+                sequence,
+                registration,
+            } => Some((sequence, registration)),
+            other => panic!("expected QueryCutover, got {other:?}"),
+        }
+    }
+
+    /// The driver's answer to the query `sequence` for `registration`; with
+    /// `failed`, after the endpoint failure it sends again before it.
+    pub(crate) fn answer_cutover_query(
+        transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
+        (sequence, registration): (u64, u64),
+        failed: bool,
+    ) {
+        if failed {
+            inject_subscription_endpoint_failed(transmitter, registration);
+        }
+        let response = Response::CutoverState {
+            request: RequestId {
+                client: 1,
+                sequence,
+            },
+            registration,
+            state: CutoverState::Current,
+        };
+        let mut payload = [0u8; karyos_protocol::cnc::MAX_RESPONSE_LENGTH];
+        let length = response.encode(&mut payload).unwrap();
+        transmitter
+            .transmit(response.type_id(), &payload[..length])
+            .unwrap();
     }
 
     // A capability of another kind than the request is never converted: a
@@ -2841,71 +2788,66 @@ mod tests {
         );
     }
 
-    /// karyos#1571 test b: with max_pending=1, a healthy subscription followed
-    /// by a failed one; after one lap the failed subscription's endpoint state
-    /// is re-established correctly through several polls.
+    /// karyos#1571: with `max_pending` 1, a healthy subscription (11) before
+    /// a failed one (12). After a lap each is asked for once, 11 first and
+    /// then 12, and the failure of 12 is known again from the answer to its
+    /// own query.
     #[test]
     fn endpoint_failed_re_established_after_lap_with_max_pending_one() {
         let mut transmitter = broadcast(4096).unwrap();
         let (mut client, mut consumer) = make_conductor_with_consumer(&mut transmitter, 1);
-        // Register two subscriptions: a healthy (11) and a to-fail (12).
         register_network_subscription(&mut client, &mut transmitter, 1, 11);
         register_network_subscription(&mut client, &mut transmitter, 2, 12);
-        // Drive the endpoint-failed event for sub 12.
         inject_subscription_endpoint_failed(&mut transmitter, 12);
         client.poll(usize::MAX, |_| {});
         assert!(client.network_subscription_endpoint_failed(12));
-        // Drain the AddNetworkSubscription commands from earlier registrations.
+        // The commands of the two registrations.
         while let Ok(Some(_)) = consumer.read() {}
-        // Inject a lap to clear the state and trigger the cutover path.
         inject_lapped(&mut transmitter);
-        client.poll(usize::MAX, |_| {}); // lap detected here
-        client.poll(usize::MAX, |_| {}); // resync_admissions submits QueryCutover(sub_11)
-        // After the lap the failed state is cleared; the conductor queued a
-        // QueryCutover for sub 11 (max_pending=1, so sub 12 must wait).
+        client.poll(usize::MAX, |_| {});
         assert!(!client.network_subscription_endpoint_failed(12));
-        // Drain the QueryCutover for sub 11 from the command ring and answer it.
-        let query_seq_11 = {
-            let msg = consumer.read().unwrap().unwrap();
-            let cmd = Command::decode(msg.type_id, msg.payload).unwrap();
-            let Command::QueryCutover { sequence, .. } = cmd else {
-                panic!("expected QueryCutover for sub 11, got {cmd:?}");
-            };
-            sequence
-        };
-        let cutover_11 = Response::CutoverState {
-            request: RequestId {
-                client: 1,
-                sequence: query_seq_11,
-            },
-            registration: 11,
-            state: karyos_protocol::cnc::CutoverState::Current,
-        };
-        let mut payload = [0u8; karyos_protocol::cnc::MAX_RESPONSE_LENGTH];
-        let length = cutover_11.encode(&mut payload).unwrap();
-        transmitter
-            .transmit(cutover_11.type_id(), &payload[..length])
-            .unwrap();
-        // This poll clears sub 11's pending slot (CutoverState read mid-poll).
+        // The poll after the lap sends the first query, which takes the only
+        // pending place.
         client.poll(usize::MAX, |_| {});
-        // resync_admissions ran at the top of that poll while sub 11 was still
-        // pending, so sub 12 could not be queued yet. The next poll queues it.
+        let first = next_cutover_query(&mut consumer).unwrap();
+        assert_eq!(first.1, 11, "the first query");
+        assert_eq!(next_cutover_query(&mut consumer), None);
+        answer_cutover_query(&mut transmitter, first, false);
+        // One poll reads the answer, the next sends the second query.
         client.poll(usize::MAX, |_| {});
-        // Now drain and answer sub 12's QueryCutover.
-        let _query_seq_12 = {
-            let msg = consumer.read().unwrap().unwrap();
-            let cmd = Command::decode(msg.type_id, msg.payload).unwrap();
-            let Command::QueryCutover { sequence, .. } = cmd else {
-                panic!("expected QueryCutover for sub 12, got {cmd:?}");
-            };
-            sequence
-        };
-        // The driver detects sub 12 is still failed and re-broadcasts the event.
-        inject_subscription_endpoint_failed(&mut transmitter, 12);
         client.poll(usize::MAX, |_| {});
-        assert!(
-            client.network_subscription_endpoint_failed(12),
-            "endpoint-failed state re-established after lap with max_pending=1"
-        );
+        let second = next_cutover_query(&mut consumer).unwrap();
+        assert_eq!(second.1, 12, "the second query");
+        assert!(!client.network_subscription_endpoint_failed(12));
+        answer_cutover_query(&mut transmitter, second, true);
+        client.poll(usize::MAX, |_| {});
+        assert!(client.network_subscription_endpoint_failed(12));
+        assert!(!client.network_subscription_endpoint_failed(11));
+        client.poll(usize::MAX, |_| {});
+        assert_eq!(next_cutover_query(&mut consumer), None, "asked for twice");
+    }
+
+    /// karyos#1571: a publication whose admission state never comes (10, as
+    /// one on a `karyos:ipc` channel) is asked for once after a lap, and does
+    /// not keep the only pending place from the subscription after it.
+    #[test]
+    fn a_publication_without_a_state_does_not_hold_back_a_subscription_after_a_lap() {
+        let mut transmitter = broadcast(4096).unwrap();
+        let (mut client, mut consumer) = make_conductor_with_consumer(&mut transmitter, 1);
+        client.admissions.push((10, None));
+        register_network_subscription(&mut client, &mut transmitter, 1, 11);
+        while let Ok(Some(_)) = consumer.read() {}
+        inject_lapped(&mut transmitter);
+        client.poll(usize::MAX, |_| {});
+        for (registration, failed) in [(10, false), (11, true)] {
+            client.poll(usize::MAX, |_| {});
+            let query = next_cutover_query(&mut consumer).unwrap();
+            assert_eq!(query.1, registration);
+            answer_cutover_query(&mut transmitter, query, failed);
+            client.poll(usize::MAX, |_| {});
+        }
+        assert!(client.network_subscription_endpoint_failed(11));
+        client.poll(usize::MAX, |_| {});
+        assert_eq!(next_cutover_query(&mut consumer), None, "asked for twice");
     }
 }

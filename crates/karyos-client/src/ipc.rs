@@ -1587,33 +1587,14 @@ impl RemoteClient {
         // A lap may have taken cutover events: ask about every live
         // registration, at most one query each; what cannot be sent now is
         // asked at the next poll. Network subscriptions have no link handle
-        // in live_registrations, so they are queried separately (karyos#1571).
+        // in live_registrations: the conductor adds its own (karyos#1571).
+        // Only a lap fills the list again; a retry goes on with what is left.
         if conductor.take_lapped()
             && let Some(session) = &self.session
         {
-            // Only populate the list on a fresh lap; on retry it already
-            // holds the remaining subscriptions to query (karyos#1571).
-            if !conductor.has_pending_subscription_cutover() {
-                conductor.init_pending_subscription_cutover();
-            }
-            let mut ok = true;
-            for registration in session.live_registrations() {
-                if conductor.query_cutover(registration).is_err() {
-                    conductor.mark_lapped();
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                while let Some(registration) = conductor.peek_pending_subscription_cutover() {
-                    if conductor.query_cutover(registration).is_err() {
-                        conductor.mark_lapped();
-                        break;
-                    }
-                    conductor.advance_pending_subscription_cutover();
-                }
-            }
+            conductor.start_cutover_queries(session.live_registrations());
         }
+        conductor.send_cutover_queries();
         let events = conductor.take_cutover_events();
         let driver_lost = conductor.driver_lost();
         if let Some(session) = &self.session {
@@ -2486,6 +2467,10 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
 
+    use crate::conductor::tests::{
+        answer_cutover_query, inject_lapped, inject_subscription_endpoint_failed,
+        make_conductor_with_consumer, next_cutover_query, register_network_subscription,
+    };
     use crate::generation::LinkStatus;
 
     /// A session over one end of a socket pair; the peer is returned so the
@@ -3051,5 +3036,98 @@ mod tests {
         drop(link);
         session.serve_cutovers(Vec::new(), false);
         assert!(session.links().is_empty());
+    }
+
+    /// A remote client over an in-process ring and broadcast buffer, with
+    /// `max_pending` 1: the client, the driver's end of each, and the peer of
+    /// its session, kept so that the session's sends do not fail.
+    fn lapping_client() -> (
+        RemoteClient,
+        karyos_sys::broadcast::BroadcastTransmitter,
+        karyos_sys::command_ring::RingConsumer,
+        UnixStream,
+    ) {
+        let mut transmitter = karyos_sys::broadcast::broadcast(4096).unwrap();
+        let (mut conductor, consumer) = make_conductor_with_consumer(&mut transmitter, 1);
+        conductor.set_remote();
+        let (session, peer) = session();
+        let client = RemoteClient {
+            instance: 1,
+            client: 1,
+            losses: conductor.loss_report_queue(),
+            conductor: Some(conductor),
+            counters: None,
+            session: Some(session),
+        };
+        (client, transmitter, consumer, peer)
+    }
+
+    /// karyos#1571: with `max_pending` 1, a live publication (10) and two
+    /// network subscriptions (11 and 12, the failed one). After a lap a retry
+    /// goes on with what is left: each is asked for once, and the publication
+    /// does not take the only pending place each time.
+    #[test]
+    fn a_retry_after_a_lap_goes_on_with_what_is_left() {
+        let (mut client, mut transmitter, mut consumer, _peer) = lapping_client();
+        let _link = register(
+            client.session.as_ref().unwrap(),
+            10,
+            Request::Publication {
+                stream: STREAM,
+                lane: Lane::ZERO,
+                allow_unconnected: true,
+            },
+        );
+        let conductor = client.conductor.as_mut().unwrap();
+        register_network_subscription(conductor, &mut transmitter, 1, 11);
+        register_network_subscription(conductor, &mut transmitter, 2, 12);
+        inject_subscription_endpoint_failed(&mut transmitter, 12);
+        client.poll(usize::MAX, |_| {});
+        assert!(client.network_subscription_endpoint_failed(12));
+        while let Ok(Some(_)) = consumer.read() {}
+        inject_lapped(&mut transmitter);
+        client.poll(usize::MAX, |_| {});
+        for registration in [10, 11, 12] {
+            let query = next_cutover_query(&mut consumer).unwrap();
+            assert_eq!(query.1, registration);
+            assert_eq!(next_cutover_query(&mut consumer), None);
+            assert!(!client.network_subscription_endpoint_failed(12));
+            answer_cutover_query(&mut transmitter, query, registration == 12);
+            client.poll(usize::MAX, |_| {});
+        }
+        assert!(client.network_subscription_endpoint_failed(12));
+        assert!(!client.network_subscription_endpoint_failed(11));
+        client.poll(usize::MAX, |_| {});
+        assert_eq!(next_cutover_query(&mut consumer), None, "asked for twice");
+    }
+
+    /// karyos#1571: a second lap while a subscription (12) is still to be
+    /// asked for is not a retry: it lost the answer for 11 too, so both are
+    /// asked for again and both failures are known again.
+    #[test]
+    fn a_second_lap_asks_for_every_subscription_again() {
+        let (mut client, mut transmitter, mut consumer, _peer) = lapping_client();
+        let conductor = client.conductor.as_mut().unwrap();
+        register_network_subscription(conductor, &mut transmitter, 1, 11);
+        register_network_subscription(conductor, &mut transmitter, 2, 12);
+        while let Ok(Some(_)) = consumer.read() {}
+        inject_lapped(&mut transmitter);
+        client.poll(usize::MAX, |_| {});
+        let lost = next_cutover_query(&mut consumer).unwrap();
+        assert_eq!(lost.1, 11);
+        assert_eq!(next_cutover_query(&mut consumer), None);
+        // The answer for 11 is lost in the second lap.
+        answer_cutover_query(&mut transmitter, lost, true);
+        inject_lapped(&mut transmitter);
+        client.poll(usize::MAX, |_| {});
+        for registration in [11, 12] {
+            let query = next_cutover_query(&mut consumer).unwrap();
+            assert_eq!(query.1, registration);
+            answer_cutover_query(&mut transmitter, query, true);
+            client.poll(usize::MAX, |_| {});
+        }
+        assert!(client.network_subscription_endpoint_failed(11));
+        assert!(client.network_subscription_endpoint_failed(12));
+        assert_eq!(next_cutover_query(&mut consumer), None, "asked for twice");
     }
 }

@@ -2124,7 +2124,8 @@ pub unsafe extern "C" fn karyos_publication_network_admission(
 /// Writes whether the network subscription's endpoint failed for good
 /// (ABI 0.1.11, karyos#1571) through `failed` (a writable `uint8_t`,
 /// 1 = true, 0 = false): once the driver reports it, it stays 1, except
-/// after a lap until the driver answers again. `false` while not yet
+/// after a lap until the driver answers again (a lap also closes the
+/// subscription with `KARYOS_E_EVENTS_LOST`). `false` while not yet
 /// reported, with a driver of ABI 0.1.10 or earlier, or when the
 /// subscription is not a network one.
 /// A null `failed` returns `KARYOS_E_INVALID_ARGUMENT`.
