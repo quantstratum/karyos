@@ -29,7 +29,25 @@
 //!   again.
 //!
 //! The sequence is a counter of publications that wraps by design and is
-//! compared for equality only, as the positions epoch is.
+//! compared for equality only, as the positions epoch is. A torn read could
+//! pass for a whole one if 2^63 publications or more came during it, which is assumed
+//! not to happen.
+//!
+//! **Several destinations** (ADR-0151). The cell of a sender with a fan-out also
+//! has a row for each membership ([`MembershipRow`]), with room for them from the
+//! start ([`Memberships::new`]). They are written inside the same
+//! sequence, so the rows, the epoch and the work in flight that a reader accepts
+//! are of one publication. A publication stores only the rows that changed
+//! ([`Memberships`]): the others hold what an earlier one stored, and that is
+//! what this one says of them too.
+
+mod memberships;
+
+pub use memberships::{
+    CopiedRows, MembershipError, MembershipId, MembershipRow, Memberships, ProvenRun,
+};
+
+use memberships::RowCell;
 
 use crate::frame::Lane;
 use crate::sync::{AtomicU64, Ordering, fence};
@@ -52,6 +70,15 @@ pub struct Applied {
     pub in_flight: u64,
 }
 
+/// Why an attempt to read the cell gave nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread {
+    /// A publication was in progress when the attempt began.
+    InProgress,
+    /// One began, or also ended, during the attempt.
+    Changed,
+}
+
 /// The cell, in memory the sender writes and the owner reads.
 #[derive(Debug)]
 pub struct AppliedEpoch {
@@ -59,6 +86,11 @@ pub struct AppliedEpoch {
     epoch: AtomicU64,
     positions: [AtomicU64; LANES],
     in_flight: AtomicU64,
+    /// Ended memberships whose row is gone.
+    forgotten: AtomicU64,
+    /// Two for each destination, so that as many ended memberships as served
+    /// ones have a row; none without a fan-out.
+    rows: Box<[RowCell]>,
     /// Loom only: the negative controls' variants of the writer.
     #[cfg(loom)]
     control: WriterControl,
@@ -79,6 +111,9 @@ pub enum WriterControl {
     /// The in-flight count stored after the even sequence, outside the
     /// lock: a reader can pair it with another publication.
     InFlightOutsideSequence,
+    /// The rows stored after the even sequence, outside the lock: a reader
+    /// can pair them with another publication.
+    RowsOutsideSequence,
 }
 
 impl Default for AppliedEpoch {
@@ -88,14 +123,25 @@ impl Default for AppliedEpoch {
 }
 
 impl AppliedEpoch {
-    /// A cell with nothing applied.
+    /// A cell with nothing applied, and no room for rows.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_destinations(0)
+    }
+
+    /// A cell with nothing applied, of a sender that serves at most
+    /// `destinations` at a time. It has room for as many rows of ended
+    /// memberships besides. Only [`Memberships`] makes one, for itself.
+    fn with_destinations(destinations: u8) -> Self {
+        let served = (0..destinations).map(|_| RowCell::default());
+        let ended = (0..destinations).map(|_| RowCell::default());
         Self {
             sequence: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             positions: core::array::from_fn(|_| AtomicU64::new(0)),
             in_flight: AtomicU64::new(0),
+            forgotten: AtomicU64::new(0),
+            rows: served.chain(ended).collect(),
             #[cfg(loom)]
             control: WriterControl::None,
         }
@@ -112,8 +158,20 @@ impl AppliedEpoch {
         }
     }
 
-    /// The sender: publishes `applied`. Single writer only.
+    /// The rows that the cell has room for: 0 for a sender without a fan-out.
+    #[must_use]
+    pub fn room(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The sender: publishes `applied`; rows stay as they are. Single writer
+    /// only.
     pub fn publish(&self, applied: Applied) {
+        self.publish_with(applied, || ());
+    }
+
+    /// Publishes `applied` with what `store_rows` stores.
+    fn publish_with(&self, applied: Applied, store_rows: impl Fn()) {
         #[cfg(loom)]
         let control = self.control;
         #[cfg(not(loom))]
@@ -131,6 +189,13 @@ impl AppliedEpoch {
             self.store_fields(applied);
         }
         #[cfg(not(loom))]
+        let rows_inside = true;
+        #[cfg(loom)]
+        let rows_inside = control != WriterControl::RowsOutsideSequence;
+        if rows_inside {
+            store_rows();
+        }
+        #[cfg(not(loom))]
         let order = Ordering::Release;
         #[cfg(loom)]
         let order = if control == WriterControl::RelaxedRelease {
@@ -142,6 +207,9 @@ impl AppliedEpoch {
         #[cfg(loom)]
         if control == WriterControl::InFlightOutsideSequence {
             self.in_flight.store(applied.in_flight, Ordering::Relaxed);
+        }
+        if !rows_inside {
+            store_rows();
         }
     }
 
@@ -177,9 +245,34 @@ impl AppliedEpoch {
     /// caller answers by trying again.
     #[must_use]
     pub fn try_read(&self) -> Option<Applied> {
+        self.read_with(|| ()).ok().map(|(applied, ())| applied)
+    }
+
+    /// The owner: as [`Self::try_read`], with the rows of the same publication
+    /// in `rows` and how many ended memberships had a row that is gone. The rows
+    /// are only copied here and decoded when they are asked for, so that a read
+    /// takes no longer than it has to. `rows` is empty after an error. Made with
+    /// room for this cell, it does not allocate.
+    ///
+    /// # Errors
+    ///
+    /// [`Unread`]: why this attempt gave nothing.
+    pub fn try_read_rows(&self, rows: &mut CopiedRows) -> Result<(Applied, u64), Unread> {
+        let read = self.read_with(|| {
+            rows.copy(&self.rows);
+            self.forgotten.load(Ordering::Relaxed)
+        });
+        if read.is_err() {
+            rows.clear();
+        }
+        read
+    }
+
+    /// One attempt to read a publication, with what `load_rows` loads.
+    fn read_with<R>(&self, load_rows: impl FnOnce() -> R) -> Result<(Applied, R), Unread> {
         let first = self.sequence.load(Ordering::Acquire);
         if first % 2 == 1 {
-            return None;
+            return Err(Unread::InProgress);
         }
         let epoch = self.epoch.load(Ordering::Relaxed);
         let positions = core::array::from_fn(|lane| {
@@ -188,13 +281,19 @@ impl AppliedEpoch {
                 .map_or(0, |cell| cell.load(Ordering::Relaxed))
         });
         let in_flight = self.in_flight.load(Ordering::Relaxed);
+        let rows = load_rows();
         fence(Ordering::Acquire);
         let second = self.sequence.load(Ordering::Relaxed);
-        (first == second).then_some(Applied {
+        let applied = Applied {
             epoch,
             positions,
             in_flight,
-        })
+        };
+        if first == second {
+            Ok((applied, rows))
+        } else {
+            Err(Unread::Changed)
+        }
     }
 }
 

@@ -7,6 +7,7 @@
 
 use std::sync::atomic::{AtomicU64 as StdAtomicU64, Ordering};
 
+use karyos_sys::applied_epoch::Memberships;
 use karyos_sys::guard::Closed;
 
 use super::*;
@@ -123,6 +124,97 @@ fn a_stalled_writer_is_reported_pending() {
         vec![(id, SenderAck::Pending { overdue: false })]
     );
     assert_eq!(ACK_READ_ATTEMPTS, 8);
+}
+
+/// A sender with destinations gives its rows with the close it applied, and only
+/// then; one without has none, and the order of the senders does not mix them.
+#[test]
+fn the_rows_come_with_the_applied_close() {
+    let (mut driver, guard, _) = driver(DriverConfig::default());
+    let (plain, plain_cell) = driver.register_guard_sender(guard).unwrap();
+    let mut table = Memberships::new(2);
+    let cell = Arc::clone(table.cell());
+    let fanned = driver
+        .register_guard_cell(guard, Arc::clone(&cell))
+        .unwrap();
+    let id = |slot| MembershipId {
+        slot,
+        generation: 1,
+    };
+    let address = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    table.join(address(1), id(1)).unwrap();
+    table.join(address(2), id(2)).unwrap();
+    table
+        .prove(id(1), Lane::ZERO, ProvenRun::new(0, 64))
+        .unwrap();
+    table.end(id(2)).unwrap();
+    table.publish(applied(2, 0));
+    assert_eq!(driver.close_guard(guard, 1), Ok(Closed::Now { epoch: 3 }));
+    plain_cell.publish(applied(3, 0));
+
+    // Its rows are of an epoch before the close.
+    let ack = driver.close_guard_ack(guard, 3).unwrap();
+    assert_eq!(
+        ack.senders[1],
+        (fanned, SenderAck::Pending { overdue: false })
+    );
+    assert_eq!(ack.destinations, []);
+
+    table.publish(applied(3, 2));
+    let ack = driver.close_guard_ack(guard, 3).unwrap();
+    assert_eq!(ack.senders.len(), 2);
+    assert_eq!(ack.senders[0].0, plain);
+    assert_eq!(ack.effective(), Some(false), "work to a destination counts");
+    let rows: Vec<MembershipRow> = table.rows().copied().collect();
+    assert_eq!(rows.len(), 2);
+    let expected = |rows, forgotten| SenderRows {
+        sender: fanned,
+        rows,
+        forgotten,
+    };
+    assert_eq!(ack.destinations, [expected(rows, 0)]);
+
+    // Two more end: there is room for two of the three, and the rest is counted.
+    for slot in [3, 4] {
+        table.join(address(2), id(slot)).unwrap();
+        table.end(id(slot)).unwrap();
+    }
+    table.publish(applied(3, 0));
+    let ack = driver.close_guard_ack(guard, 3).unwrap();
+    assert_eq!(ack.effective(), Some(true));
+    assert_eq!(ack.destinations[0].forgotten, 1);
+    assert_eq!(ack.destinations[0].rows.len(), 3);
+
+    // A cell that cannot be read whole gives no row.
+    cell.stall_writer();
+    let ack = driver.close_guard_ack(guard, 3).unwrap();
+    assert_eq!(
+        ack.senders[1],
+        (fanned, SenderAck::Pending { overdue: false })
+    );
+    assert_eq!(ack.destinations, []);
+}
+
+/// A sender with a list and nobody joined is told apart from one without a list.
+#[test]
+fn a_list_without_members_is_not_no_list() {
+    let (mut driver, guard, _) = driver(DriverConfig::default());
+    let mut table = Memberships::new(1);
+    let sender = driver
+        .register_guard_cell(guard, Arc::clone(table.cell()))
+        .unwrap();
+    assert_eq!(driver.close_guard(guard, 1), Ok(Closed::Now { epoch: 3 }));
+    table.publish(applied(3, 0));
+    let ack = driver.close_guard_ack(guard, 3).unwrap();
+    assert_eq!(
+        ack.destinations,
+        [SenderRows {
+            sender,
+            rows: Vec::new(),
+            forgotten: 0,
+        }]
+    );
+    assert_eq!(ack.effective(), Some(true));
 }
 
 /// A later reopen, or a later close the sender applied, does not undo an
@@ -419,6 +511,7 @@ fn close_ack(epoch: u64, driver: u64, senders: &[SenderAck]) -> CloseAck {
             .enumerate()
             .map(|(i, s)| (close_sender(driver, i as u64 + 1), *s))
             .collect(),
+        destinations: Vec::new(),
         unreachable: Unreachable::NotTracked,
     }
 }

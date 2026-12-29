@@ -17,11 +17,16 @@
 //! A close is **effective** at a sender once the sender applied it and has
 //! no work in flight; applied with work in flight is a distinct state,
 //! never folded into either.
+//!
+//! For a sender with several destinations the acknowledgement also says what is
+//! provably handed over for each membership (ADR-0151): [`SenderRows`], from
+//! the same publication of its cell. No sender of the driver has rows
+//! yet: it refuses a guard with a list of destinations (karyos#1702).
 
 use std::sync::Arc;
 
 use karyos_io::backend::driver::Backend;
-use karyos_sys::applied_epoch::{Applied, AppliedEpoch};
+use karyos_sys::applied_epoch::{Applied, AppliedEpoch, CopiedRows};
 use karyos_sys::frame::Lane;
 use karyos_sys::guard::{GuardError, GuardState};
 
@@ -31,6 +36,8 @@ use crate::counters::{DriverCounters, TYPE_GAUGE};
 use crate::embedded::{EmbeddedDriver, StreamTerms};
 use crate::error::DriverError;
 use crate::guards::GuardHandle;
+
+pub use karyos_sys::applied_epoch::{MembershipId, MembershipRow, ProvenRun};
 
 /// Attempts to read a cell whole before its sender is reported pending: a
 /// writer that stays in the middle of a publication longer than this many
@@ -90,13 +97,31 @@ pub enum Unreachable {
     NotTracked,
 }
 
+/// What a sender with several destinations says of each of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SenderRows {
+    /// The sender, applied in [`CloseAck::senders`].
+    pub sender: GuardSenderId,
+    /// One row for each membership that it serves, and for the newest that
+    /// ended, up to its `max_destinations`; in no particular order.
+    pub rows: Vec<MembershipRow>,
+    /// Memberships that ended and have no row any more.
+    pub forgotten: u64,
+}
+
 /// The effective-close acknowledgement of one close.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CloseAck {
     /// The close epoch acknowledged.
     pub epoch: u64,
     /// Every sender registered with the guard, in registration order.
     pub senders: Vec<(GuardSenderId, SenderAck)>,
+    /// The destinations of each applied sender that has a list of them, as
+    /// its cell gave them together with its positions and work in flight. A
+    /// pending sender is not here.
+    pub destinations: Vec<SenderRows>,
     /// Receivers that could not be reached.
     pub unreachable: Unreachable,
 }
@@ -205,6 +230,18 @@ fn read(cell: &AppliedEpoch) -> Option<Applied> {
     (0..ACK_READ_ATTEMPTS).find_map(|_| cell.try_read())
 }
 
+/// As [`read`], with the rows of the same publication and the count of those that
+/// are gone. A cell without room for rows is read as before.
+fn read_rows(cell: &AppliedEpoch) -> Option<(Applied, Vec<MembershipRow>, u64)> {
+    if cell.room() == 0 {
+        return read(cell).map(|applied| (applied, Vec::new(), 0));
+    }
+    let mut rows = CopiedRows::with_room_for(cell);
+    let (applied, forgotten) =
+        (0..ACK_READ_ATTEMPTS).find_map(|_| cell.try_read_rows(&mut rows).ok())?;
+    Some((applied, rows.rows().collect(), forgotten))
+}
+
 impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Registers a sender gate serving `guard` (phase 7 of
     /// driver-network-agents.md wires it from `AddSenderSession`): the
@@ -223,6 +260,20 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         &mut self,
         guard: GuardHandle,
     ) -> Result<(GuardSenderId, Arc<AppliedEpoch>), DriverError> {
+        let cell = Arc::new(AppliedEpoch::new());
+        let id = self.register_guard_cell(guard, Arc::clone(&cell))?;
+        Ok((id, cell))
+    }
+
+    /// Registers a sender gate that writes `cell`. That of a sender with several
+    /// destinations comes from its [`Memberships`].
+    ///
+    /// [`Memberships`]: karyos_sys::applied_epoch::Memberships
+    fn register_guard_cell(
+        &mut self,
+        guard: GuardHandle,
+        cell: Arc<AppliedEpoch>,
+    ) -> Result<GuardSenderId, DriverError> {
         let registered = self.guards.state(guard)?.epoch;
         let driver = self.id;
         let senders = &mut self.guard_senders;
@@ -237,14 +288,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .next
             .checked_add(1)
             .ok_or(DriverError::GuardSenderIdsExhausted)?;
-        let cell = Arc::new(AppliedEpoch::new());
         senders.entries.push(Entry {
             id,
             guard,
             registered,
-            cell: Arc::clone(&cell),
+            cell,
         });
-        Ok((id, cell))
+        Ok(id)
     }
 
     /// Deregisters a sender gate whose gate retired or whose sender session
@@ -280,7 +330,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// The effective-close acknowledgement of `guard`'s close at `epoch`:
     /// every sender registered before that close, applied (with its
-    /// positions and in-flight work) or pending (overdue past
+    /// positions, in-flight work and rows for its destinations) or pending (overdue past
     /// `guard_ack_timeout`, measured from the close by the driver clock).
     /// A clock read behind the close is never overdue. For a close older
     /// than the guard's kept history (`guards::CLOSE_HISTORY`), the time of
@@ -308,17 +358,27 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let overdue = now
             .checked_sub(closed_at)
             .is_some_and(|elapsed| elapsed >= self.config.guard_ack_timeout);
+        let mut destinations = Vec::new();
         let senders = self
             .guard_senders
             .entries
             .iter()
             .filter(|entry| entry.guard == guard && entry.registered < epoch)
             .map(|entry| {
-                let ack = match read(&entry.cell) {
-                    Some(applied) if applied.epoch >= epoch => SenderAck::Applied {
-                        positions: applied.positions,
-                        in_flight: applied.in_flight,
-                    },
+                let ack = match read_rows(&entry.cell) {
+                    Some((applied, rows, forgotten)) if applied.epoch >= epoch => {
+                        if entry.cell.room() > 0 {
+                            destinations.push(SenderRows {
+                                sender: entry.id,
+                                rows,
+                                forgotten,
+                            });
+                        }
+                        SenderAck::Applied {
+                            positions: applied.positions,
+                            in_flight: applied.in_flight,
+                        }
+                    }
                     _ => SenderAck::Pending { overdue },
                 };
                 (entry.id, ack)
@@ -327,6 +387,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         Ok(CloseAck {
             epoch,
             senders,
+            destinations,
             unreachable: Unreachable::NotTracked,
         })
     }
