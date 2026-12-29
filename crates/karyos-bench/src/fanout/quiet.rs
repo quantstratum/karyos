@@ -3,154 +3,366 @@
 //! Whether the host was quiet during the measured interval: the processor time
 //! that others used meanwhile. Known on Linux only.
 //!
-//! The limit is on the time of other processes, in user and in system mode, and on
-//! what a hypervisor took (steal). Interrupt time is reported apart and does not
-//! count: the kernel moves the datagrams of the run itself there, and nothing tells
-//! that from the work of others. It is one figure for the whole interval, so a
-//! short burst weighs little in a long one.
+//! **On which processors.** A run whose threads are all pinned is limited on the
+//! processors that it is pinned to and on their hyperthread siblings, all of them
+//! together: work elsewhere does not take its processors away. A run with a thread
+//! that is not pinned can be anywhere, so it is limited on the whole host. What
+//! others used of the whole host is recorded for both. What reaches a pinned run
+//! through the shared cache or the clock is not in the limit: the spread of the
+//! runs of a set shows that.
+//!
+//! **What counts there.** On the processors of a pinned run, all time that was not
+//! idle and that no pinned thread of the run used: other processes, steal and
+//! interrupts. The kernel moves the datagrams of the run in interrupt time, mostly
+//! while a thread of the run is in its send call. That time is in the time of the
+//! thread too, unless the kernel is built to tell the two apart. So it is taken away
+//! with the thread, and without the interrupts it would hide as much work of others.
+//! Where the kernel tells them apart, a run is rejected rather than trusted.
+//!
+//! On the whole host the limit is on the time of other processes, in user and in
+//! system mode, and on steal. Interrupt time is reported apart and does not count,
+//! so there the interrupts of the run can hide as much work of others.
+//!
+//! It is one figure for the whole interval, so a short burst weighs little in a long
+//! one.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+use super::Config;
 
 /// The most that others may use for a run to count, in percent of one processor.
 /// A compiler or a test takes a whole one, and an idle service close to none.
 pub const LIMIT_PERCENT: f64 = 10.0;
 
+/// The name of the whole host where a list of processors could be.
+pub const HOST: &str = "host";
+
 /// The processor time of others, each part in percent of one processor.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Busy {
-    /// What the limit is on: user, system and steal.
+    /// The processors that the limit is on, as `2,3`, or [`HOST`].
+    pub on: String,
+    /// What the limit is on.
     pub counted: f64,
-    /// The part of it in system mode. The kernel splits the time of a process by
+    /// What others used of the whole host: user, system and steal.
+    pub host: f64,
+    /// The part of that in system mode. The kernel splits the time of a process by
     /// samples, so this is less exact than the sum.
     pub system: f64,
     /// The part of it that a hypervisor took.
     pub steal: f64,
-    /// Interrupts, those of the run too: not counted.
+    /// Interrupts of the whole host, those of the run too.
     pub interrupts: f64,
 }
 
 impl Busy {
     /// Whether it is within [`LIMIT_PERCENT`].
     #[must_use]
-    pub fn quiet(self) -> bool {
+    pub fn quiet(&self) -> bool {
         self.counted <= LIMIT_PERCENT
     }
 }
 
 impl fmt::Display for Busy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let on = if self.on == HOST {
+            "the whole host".to_string()
+        } else {
+            format!("processors {}", self.on)
+        };
         write!(
             f,
-            "others used {:.1} percent of one processor (at most {LIMIT_PERCENT} for a run that counts), {:.1} of it in system mode and {:.1} stolen; interrupts, not counted: {:.1}",
-            self.counted, self.system, self.steal, self.interrupts
+            "others used {:.1} percent of one processor on {on} (at most {LIMIT_PERCENT} for a run that counts); of the whole host {:.1}, {:.1} of it in system mode and {:.1} stolen, and {:.1} in interrupts",
+            self.counted, self.host, self.system, self.steal, self.interrupts
         )
     }
 }
 
-/// The ticks of the host and of this process at one instant.
+/// The ticks of one processor, or of all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Ticks {
-    /// Of every process.
+struct Line {
     user: u64,
     system: u64,
+    idle: u64,
     interrupts: u64,
     steal: u64,
-    /// All time of every processor.
-    all: u64,
+}
+
+impl Line {
+    /// `fields` are those after the name.
+    fn parse<'a>(fields: impl Iterator<Item = &'a str>) -> Option<Self> {
+        let fields: Vec<u64> = fields
+            // Guest time, after these, is in the user time already.
+            .take(8)
+            .map(|field| field.parse().ok())
+            .collect::<Option<_>>()?;
+        let [user, nice, system, idle, wait, irq, softirq, steal] = fields.as_slice() else {
+            return None;
+        };
+        Some(Self {
+            user: user.checked_add(*nice)?,
+            system: *system,
+            idle: idle.checked_add(*wait)?,
+            interrupts: irq.checked_add(*softirq)?,
+            steal: *steal,
+        })
+    }
+
+    /// Everything but idle time.
+    fn busy(&self) -> Option<u64> {
+        self.user
+            .checked_add(self.system)?
+            .checked_add(self.interrupts)?
+            .checked_add(self.steal)
+    }
+
+    fn all(&self) -> Option<u64> {
+        self.busy()?.checked_add(self.idle)
+    }
+}
+
+/// The ticks of the host and of this process at one instant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ticks {
+    host: Line,
+    /// Each processor.
+    each: BTreeMap<usize, Line>,
     /// Of this process.
     own_user: u64,
     own_system: u64,
-    processors: u64,
 }
 
 /// `stat` is `/proc/stat` and `own` is `/proc/self/stat`.
 fn parse(stat: &str, own: &str) -> Option<Ticks> {
-    let total = stat.lines().find(|line| line.starts_with("cpu "))?;
-    let fields: Vec<u64> = total
-        .split_whitespace()
-        .skip(1)
-        // Guest time, after these, is in the user time already.
-        .take(8)
-        .map(|field| field.parse().ok())
-        .collect::<Option<_>>()?;
-    let [user, nice, system, _, _, irq, softirq, steal] = fields.as_slice() else {
-        return None;
-    };
-    let processors = stat
-        .lines()
-        .filter(|line| {
-            line.strip_prefix("cpu")
-                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-        })
-        .count();
+    let mut host = None;
+    let mut each = BTreeMap::new();
+    for line in stat.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next().and_then(|name| name.strip_prefix("cpu")) else {
+            continue;
+        };
+        if name.is_empty() {
+            host = Some(Line::parse(fields)?);
+        } else {
+            let _ = each.insert(name.parse().ok()?, Line::parse(fields)?);
+        }
+    }
     // The name, in parentheses, can hold spaces: `utime` is the 12th field after
     // it, and `stime` the next one.
     let mut own = own.rsplit_once(')')?.1.split_whitespace().skip(11);
     Some(Ticks {
-        user: user.checked_add(*nice)?,
-        system: *system,
-        interrupts: irq.checked_add(*softirq)?,
-        steal: *steal,
-        all: fields
-            .iter()
-            .try_fold(0u64, |sum, one| sum.checked_add(*one))?,
+        host: host?,
+        each,
         own_user: own.next()?.parse().ok()?,
         own_system: own.next()?.parse().ok()?,
-        processors: u64::try_from(processors).ok()?,
     })
 }
 
-fn between(from: Ticks, to: Ticks) -> Option<Busy> {
+#[allow(clippy::cast_precision_loss, reason = "a percentage for a reader")]
+fn percent(part: u64, of: u64) -> f64 {
+    part as f64 * 100.0 / of as f64
+}
+
+/// The whole host in the interval.
+fn between(from: &Ticks, to: &Ticks) -> Option<Busy> {
     let own_system = to.own_system.checked_sub(from.own_system)?;
     let own = to
         .own_user
         .checked_sub(from.own_user)?
         .checked_add(own_system)?;
-    let system = to.system.checked_sub(from.system)?;
+    let system = to.host.system.checked_sub(from.host.system)?;
     // Steal can go back a little on some hypervisors.
-    let steal = to.steal.saturating_sub(from.steal);
+    let steal = to.host.steal.saturating_sub(from.host.steal);
     let others = to
+        .host
         .user
-        .checked_sub(from.user)?
+        .checked_sub(from.host.user)?
         .checked_add(system)?
         .saturating_sub(own)
         .checked_add(steal)?;
     let one = to
-        .all
-        .checked_sub(from.all)?
-        .checked_div(from.processors)
+        .host
+        .all()?
+        .checked_sub(from.host.all()?)?
+        .checked_div(u64::try_from(from.each.len()).ok()?)
         .filter(|ticks| *ticks > 0)?;
-    #[allow(clippy::cast_precision_loss, reason = "a percentage for a reader")]
-    let percent = |ticks: u64| ticks as f64 * 100.0 / one as f64;
+    let host = percent(others, one);
     Some(Busy {
-        counted: percent(others),
-        system: percent(system.saturating_sub(own_system)),
-        steal: percent(steal),
-        interrupts: percent(to.interrupts.saturating_sub(from.interrupts)),
+        on: HOST.to_string(),
+        counted: host,
+        host,
+        system: percent(system.saturating_sub(own_system), one),
+        steal: percent(steal, one),
+        interrupts: percent(to.host.interrupts.saturating_sub(from.host.interrupts), one),
     })
+}
+
+/// What others used of the processors in `cores` together. `own` is what the pinned
+/// threads of the run used of each, in ns. What one processor is short of, by the
+/// size of a tick, hides nothing on another one.
+fn on_cores(
+    from: &Ticks,
+    to: &Ticks,
+    cores: &BTreeSet<usize>,
+    own: &BTreeMap<usize, u64>,
+    tick_ns: u64,
+) -> Option<f64> {
+    let mut sum = 0.0;
+    for core in cores {
+        let (from, to) = (from.each.get(core)?, to.each.get(core)?);
+        let all = to.all()?.checked_sub(from.all()?).filter(|all| *all > 0)?;
+        let busy = to.busy()?.saturating_sub(from.busy()?);
+        let busy = busy.checked_mul(tick_ns)?;
+        let own = own.get(core).copied().unwrap_or(0);
+        sum += percent(busy.saturating_sub(own), all.checked_mul(tick_ns)?);
+    }
+    Some(sum)
+}
+
+/// The processors of a list as `0-3,8`.
+pub(super) fn cores(list: &str) -> Option<BTreeSet<usize>> {
+    let mut found = BTreeSet::new();
+    for part in list.trim().split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let (first, last): (usize, usize) = (first.parse().ok()?, last.parse().ok()?);
+        // No host has as many.
+        if first > last || last > 1 << 16 {
+            return None;
+        }
+        found.extend(first..=last);
+    }
+    Some(found)
+}
+
+/// The processors that `config` pins its threads to; `None` if one is not pinned.
+fn pinned(config: &Config) -> Option<BTreeSet<usize>> {
+    let sender = config.sender_cpu?;
+    let receivers = &config.receiver_cpus;
+    (receivers.len() == config.receiver_threads)
+        .then(|| receivers.iter().copied().chain([sender]).collect())
+}
+
+/// `cores` with their hyperthread siblings.
+fn with_siblings(cores: &BTreeSet<usize>) -> Option<BTreeSet<usize>> {
+    let mut all = BTreeSet::new();
+    for core in cores {
+        let path = format!("/sys/devices/system/cpu/cpu{core}/topology/thread_siblings_list");
+        all.extend(self::cores(&std::fs::read_to_string(path).ok()?)?);
+        let _ = all.insert(*core);
+    }
+    Some(all)
+}
+
+/// The processor time so far, in ns, of each thread of this process that may run on
+/// one processor only, by its thread id.
+fn own_threads() -> Option<BTreeMap<String, (usize, u64)>> {
+    let mut found = BTreeMap::new();
+    for task in std::fs::read_dir("/proc/self/task").ok()? {
+        let task = task.ok()?;
+        // A thread that ends meanwhile is left out: its time counts as others'.
+        let read = |name: &str| std::fs::read_to_string(task.path().join(name)).ok();
+        let place = read("status").and_then(|status| {
+            let mut lines = status.lines();
+            let list = lines.find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
+            list.trim().parse().ok()
+        });
+        let used = read("schedstat").and_then(|all| all.split_whitespace().next()?.parse().ok());
+        if let (Some(place), Some(used)) = (place, used) {
+            let _ = found.insert(
+                task.file_name().to_string_lossy().into_owned(),
+                (place, used),
+            );
+        }
+    }
+    Some(found)
+}
+
+/// What the threads used of each processor between `from` and `to`.
+fn used_between(
+    from: &BTreeMap<String, (usize, u64)>,
+    to: &BTreeMap<String, (usize, u64)>,
+) -> BTreeMap<usize, u64> {
+    let mut used = BTreeMap::new();
+    for (thread, (core, before)) in from {
+        if let Some((now_on, now)) = to.get(thread)
+            && now_on == core
+        {
+            let sum: &mut u64 = used.entry(*core).or_default();
+            *sum = sum.saturating_add(now.saturating_sub(*before));
+        }
+    }
+    used
+}
+
+/// What a pinned run is limited on.
+#[derive(Debug)]
+struct Cores {
+    on: BTreeSet<usize>,
+    own: BTreeMap<String, (usize, u64)>,
+    tick_ns: u64,
 }
 
 /// An interval being watched.
 #[derive(Debug)]
-pub struct Watch(Ticks);
+pub struct Watch {
+    ticks: Ticks,
+    /// `None` for the whole host.
+    cores: Option<Cores>,
+}
 
 impl Watch {
-    /// From now on; `None` where the host does not say.
+    /// From now on, for a run of `config` whose threads are in their places; `None`
+    /// where the host does not say.
     #[must_use]
-    pub fn start() -> Option<Self> {
+    pub fn start(config: &Config) -> Option<Self> {
+        let places = match pinned(config) {
+            None => None,
+            Some(cores) => {
+                let ticks: u64 = crate::env::run("getconf", &["CLK_TCK"])
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()?;
+                Some((with_siblings(&cores)?, 1_000_000_000u64.checked_div(ticks)?))
+            }
+        };
         // The host first here and last in `stop`: what this process uses between
         // the two reads counts as the work of others, never the reverse.
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
         let own = std::fs::read_to_string("/proc/self/stat").ok()?;
-        parse(&stat, &own).map(Self)
+        let cores = match places {
+            None => None,
+            Some((on, tick_ns)) => Some(Cores {
+                on,
+                own: own_threads()?,
+                tick_ns,
+            }),
+        };
+        Some(Self {
+            ticks: parse(&stat, &own)?,
+            cores,
+        })
     }
 
     /// What others used since; `None` for less than a tick.
     #[must_use]
     pub fn stop(self) -> Option<Busy> {
+        let threads = match &self.cores {
+            None => None,
+            Some(cores) => Some((cores, own_threads()?)),
+        };
         let own = std::fs::read_to_string("/proc/self/stat").ok()?;
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
-        between(self.0, parse(&stat, &own)?)
+        let now = parse(&stat, &own)?;
+        let mut busy = between(&self.ticks, &now)?;
+        if let Some((cores, threads)) = threads {
+            let own = used_between(&cores.own, &threads);
+            busy.counted = on_cores(&self.ticks, &now, &cores.on, &own, cores.tick_ns)?;
+            let on: Vec<String> = cores.on.iter().map(ToString::to_string).collect();
+            busy.on = on.join(",");
+        }
+        Some(busy)
     }
 }
 
@@ -159,12 +371,16 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "tests, as ADR-0007 allows")]
 
     use super::*;
+    use crate::fanout::Kind;
 
-    /// `host` is user, system, idle, soft interrupts and steal.
+    /// `host` is user, system, idle, soft interrupts and steal, all of them on the
+    /// first of two processors.
     fn at(host: [u64; 5], own: [u64; 2]) -> Ticks {
         let [user, system, idle, soft, steal] = host;
         let stat = format!(
-            "cpu  {user} 0 {system} {idle} 0 0 {soft} {steal} 99 0\ncpu0 1 2\ncpu1 1 2\nintr 5\n"
+            "cpu  {user} 0 {system} {idle} 0 0 {soft} {steal} 99 0\n\
+             cpu0 {user} 0 {system} {idle} 0 0 {soft} {steal} 99 0\n\
+             cpu1 0 0 0 0 0 0 0 0 0 0\nintr 5\n"
         );
         let [utime, stime] = own;
         let own = format!("42 (a (b) c) S 1 1 1 0 -1 4194304 1 0 0 0 {utime} {stime} 0 0 20 0 1");
@@ -178,14 +394,16 @@ mod tests {
     #[test]
     fn others_are_what_this_process_did_not_use() {
         let from = at([100, 40, 1000, 7, 0], [50, 30]);
-        assert_eq!((from.user, from.system, from.processors), (100, 40, 2));
+        assert_eq!((from.host.user, from.host.system), (100, 40));
+        assert_eq!(from.each.len(), 2);
         // 200 ticks over two processors: 100 for one. This process used 90 of the
         // 95 in user mode and 20 of the 24 in system mode.
-        let busy = between(from, at([195, 64, 1070, 18, 0], [140, 50])).unwrap();
+        let busy = between(&from, &at([195, 64, 1070, 18, 0], [140, 50])).unwrap();
         assert!(near(busy.counted, 9.0) && near(busy.system, 4.0), "{busy}");
+        assert!(near(busy.host, 9.0) && busy.on == HOST, "{busy}");
         assert!(near(busy.interrupts, 11.0), "{busy}");
         assert!(busy.quiet());
-        assert_eq!(between(from, from), None);
+        assert_eq!(between(&from, &from), None);
     }
 
     /// Work of others in the kernel, or time that a hypervisor took, is no quiet
@@ -193,12 +411,109 @@ mod tests {
     #[test]
     fn system_time_and_steal_count() {
         let from = at([0; 5], [0; 2]);
-        let kernel = between(from, at([0, 11, 189, 0, 0], [0; 2])).unwrap();
-        let stolen = between(from, at([0, 0, 189, 0, 11], [0; 2])).unwrap();
+        let kernel = between(&from, &at([0, 11, 189, 0, 0], [0; 2])).unwrap();
+        let stolen = between(&from, &at([0, 0, 189, 0, 11], [0; 2])).unwrap();
         assert!(!kernel.quiet() && near(kernel.system, 11.0), "{kernel}");
         assert!(!stolen.quiet() && near(stolen.steal, 11.0), "{stolen}");
-        let interrupts = between(from, at([0, 0, 100, 100, 0], [0; 2])).unwrap();
+        let interrupts = between(&from, &at([0, 0, 100, 100, 0], [0; 2])).unwrap();
         assert!(interrupts.quiet(), "{interrupts}");
+    }
+
+    /// Processors with these user, system, idle, soft interrupt and steal ticks.
+    fn processors(each: &[[u64; 5]]) -> Ticks {
+        let line = |[user, system, idle, soft, steal]: [u64; 5]| Line {
+            user,
+            system,
+            idle,
+            interrupts: soft,
+            steal,
+        };
+        Ticks {
+            host: line([0; 5]),
+            each: each.iter().copied().map(line).enumerate().collect(),
+            own_user: 0,
+            own_system: 0,
+        }
+    }
+
+    /// On the processors of a pinned run, each kind of work of others counts, the
+    /// siblings too, and what runs elsewhere does not.
+    #[test]
+    fn others_on_the_processors_of_a_run_are_all_but_its_own_threads() {
+        const TICK: u64 = 10_000_000;
+        let from = processors(&[[0; 5]; 3]);
+        let of = |each: &[[u64; 5]; 3], own: &[(usize, u64)]| {
+            let own = own
+                .iter()
+                .map(|(core, ticks)| (*core, ticks * TICK))
+                .collect();
+            on_cores(
+                &from,
+                &processors(each),
+                &BTreeSet::from([0, 1]),
+                &own,
+                TICK,
+            )
+            .unwrap()
+        };
+        let idle = [0, 0, 100, 0, 0];
+        let busy = [100, 0, 0, 0, 0];
+        // The third processor is not of the run.
+        assert!(near(of(&[[60, 40, 0, 0, 0], idle, busy], &[(0, 100)]), 0.0));
+        assert!(near(of(&[busy, [4, 3, 90, 2, 1], busy], &[(0, 100)]), 10.0));
+        // 30 of the interrupts are in the time of the thread too, and hide nothing.
+        assert!(near(
+            of(&[[50, 20, 0, 30, 0], idle, idle], &[(0, 80)]),
+            20.0
+        ));
+        // A processor that is short of its thread's time hides nothing elsewhere.
+        assert!(near(
+            of(&[[90, 0, 10, 0, 0], [12, 0, 88, 0, 0], idle], &[(0, 100)]),
+            12.0
+        ));
+        // A processor that the host does not name is not known to be quiet.
+        let missing = BTreeSet::from([7]);
+        let to = processors(&[busy; 3]);
+        assert_eq!(on_cores(&from, &to, &missing, &BTreeMap::new(), TICK), None);
+    }
+
+    /// Only a run with each thread in its place is limited on its processors.
+    #[test]
+    fn a_run_is_pinned_when_each_of_its_threads_is() {
+        let config = |sender_cpu, receiver_cpus: &[usize]| Config {
+            sender_cpu,
+            receiver_cpus: receiver_cpus.to_vec(),
+            ..Config::new(Kind::Fanout, 2)
+        };
+        assert_eq!(
+            pinned(&config(Some(2), &[4, 6])),
+            Some(BTreeSet::from([2, 4, 6]))
+        );
+        assert_eq!(pinned(&config(None, &[4, 6])), None);
+        assert_eq!(pinned(&config(Some(2), &[])), None);
+    }
+
+    #[test]
+    fn a_list_of_processors_is_read_whole() {
+        assert_eq!(cores("2-3\n"), Some(BTreeSet::from([2, 3])));
+        assert_eq!(cores("0,8-9"), Some(BTreeSet::from([0, 8, 9])));
+        for bad in ["", "3-2", "a", "1,", "0-99999999"] {
+            assert_eq!(cores(bad), None, "{bad}");
+        }
+    }
+
+    /// Only a thread that was there at both ends and stayed in its place is one of
+    /// the run.
+    #[test]
+    fn the_time_of_a_thread_is_that_of_its_processor() {
+        let at = |all: &[(&str, usize, u64)]| -> BTreeMap<String, (usize, u64)> {
+            all.iter()
+                .map(|(thread, core, used)| ((*thread).to_string(), (*core, *used)))
+                .collect()
+        };
+        let from = at(&[("1", 2, 100), ("2", 2, 10), ("3", 4, 5), ("4", 5, 5)]);
+        let to = at(&[("1", 2, 150), ("2", 2, 17), ("4", 6, 50), ("5", 2, 900)]);
+        assert_eq!(used_between(&from, &to), BTreeMap::from([(2, 57)]));
     }
 
     #[test]

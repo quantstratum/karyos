@@ -47,11 +47,12 @@ const NUMBERS: [&str; 6] = [
     "term",
     "receiver_threads",
 ];
-const STRINGS: [&str; 11] = [
+const STRINGS: [&str; 12] = [
     "kind",
     "rate",
     "sender_cpus",
     "receiver_cpus",
+    "others_on",
     "host",
     "cpu",
     "os",
@@ -79,7 +80,7 @@ pub(super) const FIELDS: [&str; 13] = [
 ];
 
 /// Those that a run has once it measured something, as each that counts did.
-pub(super) const COUNTED: [&str; 22] = [
+pub(super) const COUNTED: [&str; 23] = [
     "copy_p50_ps",
     "copy_p99_ps",
     "copy_p999_ps",
@@ -99,6 +100,7 @@ pub(super) const COUNTED: [&str; 22] = [
     "sender_ps_per_copy",
     "sender_whole_ps_per_copy",
     "others_counted_percent",
+    "others_host_percent",
     "others_system_percent",
     "others_steal_percent",
     "others_interrupts_percent",
@@ -277,6 +279,9 @@ fn figures(object: &Object) -> Result<[u64; 3], BenchError> {
     if !others.is_some_and(|percent| (0.0..=quiet::LIMIT_PERCENT).contains(&percent)) {
         return Err(refuse("the host was not quiet"));
     }
+    if !limited_where_it_ran(object)? {
+        return Err(refuse("others were not looked at where it ran"));
+    }
     let destinations = object.number("destinations")?;
     let of = |messages: u64| messages.checked_mul(destinations);
     let messages = object.number("messages")?;
@@ -306,6 +311,19 @@ fn figures(object: &Object) -> Result<[u64; 3], BenchError> {
         return Err(refuse("a copy left after its close"));
     }
     Ok([copy, sender, sender_whole])
+}
+
+/// Whether the limit on others was on the whole host, or on processors that include
+/// the one of each thread.
+fn limited_where_it_ran(object: &Object) -> Result<bool, BenchError> {
+    let on = object.string("others_on")?;
+    if on == quiet::HOST {
+        return Ok(true);
+    }
+    let receivers = object.string("receiver_cpus")?.split('|');
+    let mut places = receivers.chain([object.string("sender_cpus")?]);
+    let on = quiet::cores(on).unwrap_or_default();
+    Ok(places.all(|place| place.parse().is_ok_and(|core: usize| on.contains(&core))))
 }
 
 /// The records of the set `name`.
@@ -486,7 +504,7 @@ mod tests {
             "{{\"kind\":\"fanout\",\"run\":\"{id}\",\"commit\":\"{commit}\",\"destinations\":4,\
              \"message\":1024,\"messages\":250,\"warmup\":25,\"rate\":\"max\",\"term\":65536,\
              \"receiver_threads\":4,\"sender_cpus\":\"0-3,8\",\"receiver_cpus\":\"1|2|3|4\",\
-             \"host\":\"h\",\"cpu\":\"c 1\",\"os\":\"linux\",\"arch\":\"x86_64\",\"profile\":\"release\",\
+             \"others_on\":\"host\",\"host\":\"h\",\"cpu\":\"c 1\",\"os\":\"linux\",\"arch\":\"x86_64\",\"profile\":\"release\",\
              \"build\":\"timing\",\"environment\":\"E1 ineligible\",\"counts\":true,\
              \"decides_a_target\":false,\"copies\":1100,\"measured_ns\":2000000000,\
              \"cycles_worked_ns\":{sender},\"cycles_idle_ns\":{idle},\"cycles_worked\":1,\
@@ -648,6 +666,20 @@ mod tests {
         assert!(refused(&old, &again, "").contains("no record"));
     }
 
+    /// A run whose threads were all pinned is limited on processors that include
+    /// theirs.
+    #[test]
+    fn a_pinned_run_was_looked_at_where_it_ran() {
+        let good = line("n0", B, [1000, 1000, 1500])
+            .replace("\"sender_cpus\":\"0-3,8\"", "\"sender_cpus\":\"8\"")
+            .replace("\"others_on\":\"host\"", "\"others_on\":\"1,2,3,4,8,9\"");
+        assert!(read("x", &good).is_ok());
+        for on in ["1,2,3,8,9", "1,2,3,4,9", "unknown"] {
+            let bad = good.replace("1,2,3,4,8,9", on);
+            assert!(read("x", &bad).is_err(), "{on}");
+        }
+    }
+
     /// A record is whole, one for each line, and agrees with itself.
     #[test]
     fn a_record_that_cannot_be_trusted_is_refused() {
@@ -668,6 +700,9 @@ mod tests {
             ("\"measured_ns\":2000000000", "\"measured_ns\":1999999999"),
             ("_percent\":10.0", "_percent\":10.1"),
             ("_percent\":10.0", "_percent\":NaN"),
+            // The sender could run on more than these.
+            ("\"others_on\":\"host\"", "\"others_on\":\"0-4,8\""),
+            ("\"others_on\":\"host\"", "\"others_on\":\"\""),
             ("\"copies\":1100", "\"copies\":1099"),
             ("\"cycles_worked_ns\":1000", "\"cycles_worked_ns\":1001"),
             ("\"cycles_idle_ns\":500", "\"cycles_idle_ns\":400"),

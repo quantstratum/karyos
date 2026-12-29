@@ -48,7 +48,9 @@
 //! The times of the sender are those of a clock on the wall, so whatever takes its
 //! processor away is in them. Its processor time and the processors that each thread
 //! may run on are recorded, and [`Config::sender_cpu`] and
-//! [`Config::receiver_cpus`] pin the threads.
+//! [`Config::receiver_cpus`] pin the threads. A run with all of them pinned counts if
+//! others left its processors and their siblings alone, and another one if they left
+//! the whole host alone (`quiet.rs`).
 //!
 //! The times come from `probe.rs`, a backend around the sockets one, so the driver
 //! is not changed for them. Its own cost is in every number and is the same for two
@@ -428,7 +430,7 @@ pub struct Outcome {
     pub close: Option<Close>,
     /// What went wrong in the run.
     pub faults: Vec<String>,
-    /// What others used of the host in the interval.
+    /// What others used of the processors of the run, or of the host, in the interval.
     pub others: Option<quiet::Busy>,
 }
 
@@ -451,7 +453,7 @@ impl Outcome {
                 MIN_MEASURED.as_secs()
             ));
         }
-        match self.others {
+        match &self.others {
             Some(busy) if busy.quiet() => {}
             Some(_) => why.push("the host was not quiet".to_string()),
             None => why.push("whether the host was quiet is not known".to_string()),
@@ -513,7 +515,7 @@ impl Outcome {
                 close.queued, close.applied, close.effective, close.late
             ));
         }
-        if let Some(busy) = self.others {
+        if let Some(busy) = &self.others {
             out.push_str(&format!("  {busy}\n"));
         }
         let rejected = self.rejected();
@@ -548,6 +550,10 @@ impl Outcome {
             format!("\"receiver_threads\":{}", config.receiver_threads),
             format!("\"sender_cpus\":\"{}\"", self.sender_cpus),
             format!("\"receiver_cpus\":\"{}\"", self.receiver_cpus),
+            format!(
+                "\"others_on\":\"{}\"",
+                self.others.as_ref().map_or("unknown", |busy| &busy.on)
+            ),
             format!("\"host\":\"{}\"", labels.host),
             format!("\"cpu\":\"{}\"", labels.cpu),
             format!("\"os\":\"{}\"", labels.os),
@@ -590,9 +596,10 @@ impl Outcome {
             fields.push(format!("\"close_effective_ns\":{}", close.effective));
             fields.push(format!("\"close_late_copies\":{}", close.late));
         }
-        if let Some(busy) = self.others {
+        if let Some(busy) = &self.others {
             for (name, percent) in [
                 ("counted", busy.counted),
+                ("host", busy.host),
                 ("system", busy.system),
                 ("steal", busy.steal),
                 ("interrupts", busy.interrupts),
@@ -1084,7 +1091,7 @@ fn run_here(config: &Config, trial: Trial) -> Result<Outcome, BenchError> {
     };
 
     let warmed = run.phase(0..warm, false)?;
-    let watch = quiet::Watch::start();
+    let watch = quiet::Watch::start(config);
     let used = place::used();
     let begin = nanos(epoch);
     let whole = warmed && run.phase(warm..total, true)?;
@@ -1246,7 +1253,9 @@ mod tests {
         let some = Quantiles::of([1]);
         let quiet = |counted| {
             Some(quiet::Busy {
+                on: quiet::HOST.to_string(),
                 counted,
+                host: counted,
                 system: 0.0,
                 steal: 0.0,
                 interrupts: 50.0,
