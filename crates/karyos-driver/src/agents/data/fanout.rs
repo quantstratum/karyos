@@ -35,6 +35,11 @@
 //! own repair path and repair queue on its route, with a share of the job
 //! table, so a retransmission goes only to the destination that asked.
 //!
+//! A guarded publication has one gate for all its targets, and everything that
+//! leaves for one asks it (ADR-0151; `crate::guard_gate`). The copies of a
+//! datagram are not atomic: a close between two of them keeps back the later
+//! ones.
+//!
 //! A target is live while its receiver is an active member of the
 //! publication's membership, bound to the target's address: its SMs must
 //! come from that address (MD-16). A target with no live member gets no
@@ -50,16 +55,17 @@ use karyos_io::backend::{
     Authority, BackendEpoch, Commit, Exposure, GateDecision, RouteId, SenderGate, SenderToken,
     TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxTicket,
 };
-use karyos_io::lanes::{LaneGate, LaneSender, Left, SenderFailure, Staged};
+use karyos_io::lanes::{HeadRate, LaneGate, LaneSender, Left, SenderFailure, Staged};
 use karyos_protocol::frame::Lane;
 use karyos_protocol::lanes::drr::{Budget, DrrConfig, Stop};
-use karyos_sys::log_buffer::{ReadError, ReadOrigin, ReadOutcome};
+use karyos_sys::log_buffer::{ReadError, ReadOutcome};
 
 use super::heartbeat::HeaderSent;
 use super::removal::{EosSent, RemovalStep, bit};
 use super::{Limit, OPENED_QUEUES, Opened, Outbound, STAGED_PER_LANE, align_frame};
 use crate::agents::{AgentError, AgentKind, EndpointId};
 use crate::embedded::StreamTerms;
+use crate::guard_gate::{GateHead, GuardGate};
 
 /// Consecutive send faults after which an optional destination is removed
 /// and a required one held (MD-12).
@@ -388,6 +394,9 @@ pub(super) struct Target {
     /// protected publication (the channel's receivers, in destination
     /// order): only that receiver's establishment installs its sealer.
     keyed: Option<u64>,
+    /// Its seat in the guard's gate, on a guarded publication: its index in
+    /// the list moves, the seat does not. `None` once it is removed.
+    seat: Option<usize>,
 }
 
 impl Target {
@@ -458,6 +467,7 @@ impl Target {
             auth: super::sealing::SenderAuth::Off,
             sealer_epoch: 0,
             keyed: None,
+            seat: None,
         })
     }
 
@@ -569,10 +579,14 @@ pub(super) struct Fanout {
 }
 
 /// The gate of one target's first sends: every candidate is permitted,
-/// unless a required loss holds them; it records what left.
+/// unless a required loss holds them or the publication's guard denies it; it
+/// records what left.
 struct TargetGate<'a> {
     lanes: &'a mut [TargetLane],
     held: bool,
+    /// A guarded publication's gate, at this target's seat: it decides every
+    /// exposure (ADR-0151).
+    guard: Option<&'a mut GuardGate>,
     /// Per lane, the target's own edge (MD-1).
     edges: [u64; 4],
     /// On a protected publication, the target's own seal gate: a head
@@ -606,6 +620,9 @@ impl SenderGate for TargetGate<'_> {
                 return GateDecision::Deny;
             }
         }
+        if let Some(guard) = self.guard.as_deref_mut() {
+            return guard.check(candidate);
+        }
         match u16::try_from(candidate.tokens.len())
             .ok()
             .and_then(NonZeroU16::new)
@@ -614,10 +631,22 @@ impl SenderGate for TargetGate<'_> {
             None => GateDecision::Deny,
         }
     }
+
+    // A managed guard's gate judges the handoff, as on one path.
+    fn handed_over(&mut self, handoff: karyos_io::backend::Handoff) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.handed_over(handoff);
+        }
+    }
 }
 
 impl LaneGate for TargetGate<'_> {
     fn admits(&mut self, lane: usize) -> bool {
+        // The guard is asked even while held, so a close is seen at once.
+        let guarded = self
+            .guard
+            .as_deref_mut()
+            .is_none_or(|guard| guard.admits(lane));
         // The lane's next head waits until it fits the target's window:
         // past its edge it stays queued (design 4.2).
         let fits = self
@@ -625,18 +654,32 @@ impl LaneGate for TargetGate<'_> {
             .get(lane)
             .and_then(|track| track.staged.front())
             .is_none_or(|(_, next, _)| self.edges.get(lane).is_some_and(|edge| next <= edge));
-        !self.held && fits && self.sealed_head_admits(lane)
+        guarded && !self.held && fits && self.sealed_head_admits(lane)
     }
 
-    fn aborting(&self, _lane: usize) -> bool {
-        false
+    fn rate(&mut self, lane: usize, head: Staged) -> HeadRate {
+        self.guard
+            .as_deref_mut()
+            .map_or(HeadRate::Paid, |guard| guard.rate(lane, head))
+    }
+
+    fn aborting(&self, lane: usize) -> bool {
+        self.guard
+            .as_deref()
+            .is_some_and(|guard| guard.aborting(lane))
     }
 
     fn flushing(&mut self, lane: usize) {
         self.flushing = Some(lane);
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.flushing(lane);
+        }
     }
 
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.left(lane, staged, how);
+        }
         let Some(track) = self.lanes.get_mut(lane) else {
             return;
         };
@@ -1057,7 +1100,8 @@ impl<T: StreamTerms> Outbound<T> {
     ) -> Result<(), super::OutboundError> {
         // An authenticated publication is unicast single-path only
         // (ADR-0086 open point 6).
-        if self.authenticated() {
+        // A gate is built over the destinations, never the other way round.
+        if self.authenticated() || self.guard.is_some() {
             return Err(super::OutboundError::Routes);
         }
         let Some(ipv4) = ipv4 else {
@@ -1122,6 +1166,7 @@ impl<T: StreamTerms> Outbound<T> {
     ) -> Result<(), super::OutboundError> {
         if self.routed.is_some()
             || self.fanout.is_some()
+            || self.guard.is_some()
             || self.authenticated()
             || policy.required().len() > max_destinations
         {
@@ -1514,6 +1559,9 @@ impl<T: StreamTerms> Outbound<T> {
             // gets it again (receivers drop copies). An unreliable one
             // leaves the gap to the receivers' gap policy.
             fanout.pending.fill(None);
+            if let Some(guard) = self.guard.as_deref_mut() {
+                guard.seats_reset(self.reliable && fanout.repair.is_none());
+            }
             if self.reliable && fanout.repair.is_some() {
                 for target in fanout.targets.iter_mut().filter(|t| t.removed.is_none()) {
                     for (track, reader) in target.lanes.iter_mut().zip(&self.readers) {
@@ -1714,6 +1762,9 @@ impl<T: StreamTerms> Outbound<T> {
         let mut failure = None;
         let mut backpressure = false;
         let key_fence = self.key_fence.clone();
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.set_now(now);
+        }
         for visit in 0..count {
             let at = (fanout.rotation + visit) % count;
             let Some(target) = fanout.targets.get_mut(at) else {
@@ -1728,9 +1779,18 @@ impl<T: StreamTerms> Outbound<T> {
             if target.opened != Some(epoch) {
                 continue;
             }
+            let mut guard = self.guard.as_deref_mut();
+            if let Some(guard) = guard.as_deref_mut() {
+                // Every target that is not removed has one.
+                let Some(seat) = target.seat else {
+                    continue;
+                };
+                guard.serve_seat(seat);
+            }
             let mut gate = TargetGate {
                 lanes: &mut target.lanes,
                 held,
+                guard,
                 edges: target.edges,
                 seal: (!matches!(target.auth, super::sealing::SenderAuth::Off)).then_some(
                     super::SealGate {
@@ -1815,6 +1875,15 @@ impl<T: StreamTerms> Outbound<T> {
             }
         }
         fanout.backpressure = backpressure;
+        // Once a cycle, even with nothing flushed, so a close becomes effective
+        // with no pending traffic (DN 3.1 step 10).
+        if self.guard.is_some() {
+            self.leave_seats();
+            if let Some(guard) = self.guard.as_deref_mut() {
+                guard.between_gates();
+            }
+            self.cancel_aborted_targets(tx);
+        }
         if let Some(
             SenderFailure::Backend { .. }
             | SenderFailure::Invariant { .. }
@@ -1852,6 +1921,98 @@ impl<T: StreamTerms> Outbound<T> {
         Ok(work)
     }
 
+    /// Gives back the seats of the removed targets. What one had in flight
+    /// stays so under its route, until its queues are closed or the endpoint is
+    /// reset (ADR-0151, 4.6).
+    pub(super) fn leave_seats(&mut self) {
+        let (Some(fanout), Some(guard)) = (self.fanout.as_deref_mut(), self.guard.as_deref_mut())
+        else {
+            return;
+        };
+        for target in &mut fanout.targets {
+            if target.removed.is_some()
+                && let Some(seat) = target.seat.take()
+            {
+                guard.leave_seat(seat, target.route);
+            }
+        }
+    }
+
+    /// The queues and the `route` of a retired target were closed: what it had
+    /// in flight there is not any more.
+    pub(crate) fn target_route_closed(&mut self, route: RouteId) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.route_closed(route);
+        }
+    }
+
+    /// Gives every target its seat in the guard's new gate (control path).
+    pub(super) fn seat_targets(&mut self) {
+        let (Some(fanout), Some(guard)) = (self.fanout.as_deref_mut(), self.guard.as_deref_mut())
+        else {
+            return;
+        };
+        for target in fanout.targets.iter_mut().filter(|t| t.removed.is_none()) {
+            target.seat = guard.take_seat();
+        }
+    }
+
+    /// [`Outbound::cancel_aborted`] for each target: what the guard's close
+    /// keeps back is returned, and the datagram read for the lane goes to
+    /// nobody else.
+    fn cancel_aborted_targets<X: TxHalf>(&mut self, tx: &mut X) {
+        let epoch = tx.capabilities().epoch;
+        let Self {
+            guard: Some(guard),
+            fanout: Some(fanout),
+            readers,
+            counters,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let mut cancelled = false;
+        for lane in 0..readers.len() {
+            if !LaneGate::aborting(&**guard, lane) {
+                continue;
+            }
+            if fanout
+                .pending
+                .get_mut(lane)
+                .is_some_and(|slot| slot.take().is_some())
+            {
+                guard.read_done(lane);
+                cancelled = true;
+            }
+            for target in &mut fanout.targets {
+                let open = target.removed.is_none() && target.opened == Some(epoch);
+                let Some(seat) = target.seat.filter(|_| open) else {
+                    continue;
+                };
+                if target.sender.pending(lane).unwrap_or(0) == 0 {
+                    continue;
+                }
+                guard.serve_seat(seat);
+                let mut gate = TargetGate {
+                    lanes: &mut target.lanes,
+                    held: false,
+                    guard: Some(&mut **guard),
+                    edges: target.edges,
+                    seal: None,
+                    flushing: None,
+                };
+                match target.sender.cancel(tx, lane, &mut gate) {
+                    Ok(()) => cancelled = true,
+                    Err(_) => counters.bump(|c| &mut c.queue_failures, 1),
+                }
+            }
+        }
+        if cancelled {
+            guard.between_gates();
+        }
+    }
+
     /// Removes as slow (MD-7) each optional target still behind after a
     /// move when the retention floor passed what it lacks: it cannot get it
     /// any more, and without the removal nobody would know (karyos#1594).
@@ -1885,6 +2046,15 @@ impl<T: StreamTerms> Outbound<T> {
         let overflow = AgentError::CountOverflow(AgentKind::Sender);
         let epoch = tx.capabilities().epoch;
         let mut staged = 0u32;
+        // An aborting lane sends nothing any more, so it reads nothing.
+        if self
+            .guard
+            .as_deref()
+            .is_some_and(|guard| LaneGate::aborting(guard, lane))
+        {
+            return Ok(staged);
+        }
+        let burst = self.guard.as_deref().and_then(GuardGate::message_burst);
         loop {
             // A protected publication's targets seal only while its role's
             // key fence admits the sender (H8 R3-1).
@@ -1920,18 +2090,36 @@ impl<T: StreamTerms> Outbound<T> {
                 let Some(scratch) = fanout.scratch.get_mut(lane) else {
                     return Ok(staged);
                 };
-                let (len, next, record) =
-                    match reader.read_committed(from, ReadOrigin::Cursor, scratch) {
-                        Ok(ReadOutcome::Copied { len, next }) => (len, next, false),
-                        Ok(ReadOutcome::Canonical { next, record: _ }) => (32, next, true),
-                        Ok(ReadOutcome::Pending) | Err(ReadError::Retry) => return Ok(staged),
-                        Err(_) => {
-                            self.counters.bump(|c| &mut c.read_errors, 1);
-                            return Ok(staged);
-                        }
-                    };
+                let (len, next, record) = match super::read_payable(reader, from, scratch, burst) {
+                    Ok(ReadOutcome::Copied { len, next }) => (len, next, false),
+                    Ok(ReadOutcome::Canonical { next, record: _ }) => (32, next, true),
+                    Ok(ReadOutcome::Pending) | Err(ReadError::Retry) => return Ok(staged),
+                    Err(_) => {
+                        self.counters.bump(|c| &mut c.read_errors, 1);
+                        return Ok(staged);
+                    }
+                };
                 if let Some(slot) = fanout.pending.get_mut(lane) {
                     *slot = Some(Pending { from, next, len });
+                }
+                if let Some(guard) = self.guard.as_deref_mut() {
+                    // A canonical record starts no message. The charge is the
+                    // frames', not the sealed copy's, as on one path.
+                    let messages = if record {
+                        0
+                    } else {
+                        super::messages_started(scratch.get(..len).unwrap_or_default())
+                    };
+                    guard.read(
+                        lane,
+                        GateHead {
+                            token: SenderToken::new(0),
+                            length: u64::try_from(len).unwrap_or(u64::MAX),
+                            messages,
+                            start: from,
+                            end: next,
+                        },
+                    );
                 }
                 if let Some(flags) = fanout.staged_for.get_mut(lane) {
                     flags.fill(false);
@@ -2090,18 +2278,19 @@ impl<T: StreamTerms> Outbound<T> {
                     waiting = true;
                     continue;
                 };
-                if target
-                    .sender
-                    .staged(
-                        lane,
-                        Staged {
-                            ticket,
-                            charge,
-                            len: len16,
-                        },
-                    )
-                    .is_err()
-                {
+                let head = Staged {
+                    ticket,
+                    charge,
+                    len: len16,
+                };
+                let recorded = match (self.guard.as_deref_mut(), target.seat) {
+                    (Some(guard), Some(seat)) => guard
+                        .stage_seat(&mut target.sender, (seat, lane), head, token)
+                        .map_err(drop),
+                    (Some(_), None) => Err(()),
+                    (None, _) => target.sender.staged(lane, head).map_err(drop),
+                };
+                if recorded.is_err() {
                     self.counters.bump(|c| &mut c.staged_refused, 1);
                     waiting = true;
                     continue;
@@ -2125,6 +2314,9 @@ impl<T: StreamTerms> Outbound<T> {
             // Every live target has it: the next one can be read.
             if let Some(slot) = fanout.pending.get_mut(lane) {
                 *slot = None;
+            }
+            if let Some(guard) = self.guard.as_deref_mut() {
+                guard.read_done(lane);
             }
         }
     }
@@ -2185,6 +2377,10 @@ impl<T: StreamTerms> Outbound<T> {
                 let Some(position) = self.readers.get(lane).map(|reader| reader.position()) else {
                     continue;
                 };
+                // Asked for each copy: a close between two stops the later one.
+                if self.header_withheld(lane) {
+                    continue;
+                }
                 let result = self.with_target_auth(at, |outbound| {
                     outbound.write_heartbeat_on(tx, queue, lane, position, false)
                 });
@@ -2243,6 +2439,7 @@ impl<T: StreamTerms> Outbound<T> {
                 };
                 let (mut submitted, mut missed, mut failed) = (0, 0, 0);
                 let (mut faulted, mut full) = (0, false);
+                let mut closed = false;
                 let count = outbound
                     .fanout
                     .as_deref()
@@ -2257,6 +2454,13 @@ impl<T: StreamTerms> Outbound<T> {
                         .filter(|target| target.removed.is_none())
                         .and_then(|target| target.queues.get(lane).copied());
                     if let Some(queue) = queue {
+                        // The guard closed, now or at an earlier one: the rest
+                        // finds it closed at the next step.
+                        closed = closed || outbound.header_withheld(lane);
+                        if closed {
+                            missed |= bit(at);
+                            continue;
+                        }
                         // They share the socket: once it is full, the others
                         // are not tried.
                         let sent = if full {
@@ -2289,6 +2493,9 @@ impl<T: StreamTerms> Outbound<T> {
                 {
                     *first = Some(outbound.endpoint);
                 }
+                if closed && submitted == 0 {
+                    return EosSent::Closed;
+                }
                 EosSent::Tried {
                     submitted,
                     missed,
@@ -2297,6 +2504,13 @@ impl<T: StreamTerms> Outbound<T> {
                 }
             },
         )
+    }
+
+    /// Whether the guard, if any, keeps back a header-only frame of `lane` now.
+    fn header_withheld(&mut self, lane: usize) -> bool {
+        self.guard
+            .as_deref_mut()
+            .is_some_and(|guard| !guard.permits_header(lane))
     }
 }
 
@@ -2445,6 +2659,7 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// Retires what was reported, counting it.
     fn retire_reported(&mut self, now: u64) {
+        self.leave_seats();
         let (endpoint, epoch) = (self.endpoint, self.opened);
         let Some(fanout) = self.fanout.as_deref_mut() else {
             return;
@@ -2632,6 +2847,17 @@ impl<T: StreamTerms> Outbound<T> {
         if !self.open_targets(tx, now) {
             return 0;
         }
+        // A guard's close stops repairs too, as on one path: the word is loaded
+        // now, and again at the exposure of each copy.
+        let mut closed = [false; karyos_protocol::network::MAX_LANES];
+        self.leave_seats();
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.set_now(now);
+            guard.between_gates();
+            for (lane, closed) in closed.iter_mut().enumerate() {
+                *closed = LaneGate::aborting(&*guard, lane) || guard.lease_holds(lane);
+            }
+        }
         let epoch = tx.capabilities().epoch;
         let max_frame = self.max_frame;
         let fenced = !self.fence_admits();
@@ -2640,11 +2866,17 @@ impl<T: StreamTerms> Outbound<T> {
         };
         let count = fanout.targets.len();
         let mut frames = 0u64;
+        let mut unpaid = false;
         for visit in 0..count {
             let at = (fanout.rotation + visit) % count;
             let Some(target) = fanout.targets.get_mut(at) else {
                 continue;
             };
+            // Named also if it is passed over: then it keeps no turn at the
+            // rate.
+            if let (Some(guard), Some(seat)) = (self.guard.as_deref_mut(), target.seat) {
+                guard.repair_seat(seat);
+            }
             // One the publisher moved away from would not take a repair.
             if target.removed.is_some() || target.moved.is_some() {
                 continue;
@@ -2655,7 +2887,6 @@ impl<T: StreamTerms> Outbound<T> {
                 // never past the destination's own edge (design 4.2).
                 *high = track.high.max(track.catch_up_to.min(edge));
             }
-            let closed = [false; karyos_protocol::network::MAX_LANES];
             // A protected target repairs only under its own sealer.
             let protected = !matches!(target.auth, super::sealing::SenderAuth::Off);
             if protected && (fenced || !target.auth.ready()) {
@@ -2715,14 +2946,15 @@ impl<T: StreamTerms> Outbound<T> {
                 };
             }
             let before = repair.counts();
-            let report = repair.serve_routes(
+            let report = repair.serve_guarded(
                 &mut [Some(&mut *tx)],
                 &mut self.readers,
                 (&sent_high, &closed),
                 budget,
                 now,
-                target.auth.sealer(),
+                (target.auth.sealer(), self.guard.as_deref_mut()),
             );
+            unpaid |= repair.waits_for_rate();
             let after = repair.counts();
             // Its repair queue needs a reset of the shared endpoint, which
             // interrupts the other destinations too (karyos#1667). An optional
@@ -2753,6 +2985,9 @@ impl<T: StreamTerms> Outbound<T> {
                 .lanes
                 .iter()
                 .fold(frames, |sum, lane| sum.saturating_add(lane.served_frames));
+        }
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.end_repair_round(unpaid);
         }
         u32::try_from(frames).unwrap_or(u32::MAX)
     }
@@ -2966,6 +3201,7 @@ impl<T: StreamTerms> Outbound<T> {
         if self.removing() {
             return DestinationChange::Removing;
         }
+        self.leave_seats();
         let Some(fanout) = self.fanout.as_deref_mut() else {
             return DestinationChange::Unknown;
         };
@@ -3005,6 +3241,13 @@ impl<T: StreamTerms> Outbound<T> {
             return DestinationChange::Unknown;
         };
         target.required = required;
+        if let Some(guard) = self.guard.as_deref_mut() {
+            // A seat for each place in the table: there is always one.
+            target.seat = guard.take_seat();
+            if target.seat.is_none() {
+                return DestinationChange::Full;
+            }
+        }
         fanout.targets.push(target);
         for flags in &mut fanout.staged_for {
             // The pending datagram, if any, is not the new target's.
@@ -3241,6 +3484,7 @@ mod tests {
         let mut gate = TargetGate {
             lanes: &mut lanes,
             held: false,
+            guard: None,
             edges: [u64::MAX; 4],
             seal: None,
             flushing: None,
@@ -3258,6 +3502,7 @@ mod tests {
         let mut gate = TargetGate {
             lanes: &mut lanes,
             held: false,
+            guard: None,
             edges: [u64::MAX; 4],
             seal: None,
             flushing: None,
@@ -3681,6 +3926,7 @@ mod tests {
             let mut gate = TargetGate {
                 lanes: &mut lanes,
                 held: false,
+                guard: None,
                 edges: [u64::MAX; 4],
                 seal: Some(super::super::SealGate {
                     sealer: 2,

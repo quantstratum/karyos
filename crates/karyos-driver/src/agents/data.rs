@@ -1116,8 +1116,18 @@ impl<T: StreamTerms> Outbound<T> {
                 bound: usize::from(STAGED_PER_LANE),
             })
             .collect();
-        let gate = match self.routed.as_deref() {
-            Some(routed) => GuardGate::new_routed(
+        let gate = match (self.fanout.as_deref(), self.routed.as_deref()) {
+            // One gate over every destination, with a seat for each.
+            (Some(fanout), _) => GuardGate::new_seated(
+                spec.word,
+                spec.cell,
+                &lanes,
+                fanout.max(),
+                spec.rate,
+                self.max_frame,
+                now,
+            )?,
+            (None, Some(routed)) => GuardGate::new_routed(
                 spec.word,
                 spec.cell,
                 &lanes,
@@ -1126,7 +1136,7 @@ impl<T: StreamTerms> Outbound<T> {
                 self.max_frame,
                 now,
             )?,
-            None => GuardGate::new(
+            (None, None) => GuardGate::new(
                 spec.word,
                 spec.cell,
                 &lanes,
@@ -1152,6 +1162,7 @@ impl<T: StreamTerms> Outbound<T> {
             gate.set_policy_slot(slot);
         }
         self.guard = Some(Box::new(gate));
+        self.seat_targets();
         Ok(())
     }
 
@@ -1380,10 +1391,21 @@ impl<T: StreamTerms> Outbound<T> {
     /// applied epoch is published all the same.
     pub fn guard_tick(&mut self, now: u64) {
         let _ = self.admit(now);
+        self.leave_seats();
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.set_now(now);
             guard.between_gates();
         }
+    }
+
+    /// Whether its guard keeps back the controls it would send: a SETUP, an
+    /// ERR or a PATH_HB. On one path and over redundant ones, once the gate
+    /// applied a close. Over several destinations also a close that it did not
+    /// apply yet and a lease that does not admit now (ADR-0151, 1.1).
+    pub(crate) fn controls_withheld(&self) -> bool {
+        self.guard
+            .as_deref()
+            .is_some_and(|guard| guard.guard_closed() || (guard.seated() && guard.withholds()))
     }
 
     /// Its guard's gate, if guarded.
@@ -1700,7 +1722,7 @@ impl<T: StreamTerms> Outbound<T> {
             .as_deref_mut()
             .map_or(0, fanout::Fanout::cancel_repairs);
         if let Some(guard) = self.guard.as_deref_mut() {
-            guard.end_repairs(false);
+            guard.end_repair_round(false);
         }
         own.saturating_add(fanout)
     }
@@ -2540,6 +2562,9 @@ impl<T: StreamTerms> Outbound<T> {
                 let _ = reader.restart_at(*consumed);
             }
             if let Some(guard) = self.guard.as_deref_mut() {
+                // What the bound receivers consumed says nothing of a
+                // destination that is away: it may still ask for less.
+                let consumed = consumed.filter(|_| !guard.seated());
                 guard.consumed(lane, consumed.map_or(0, |at| *at).max(reader.floor()));
             }
         }

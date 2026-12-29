@@ -953,6 +953,8 @@ struct EndpointCloses {
 enum EntryClosed {
     /// Every handle closed, or was gone already.
     Done,
+    /// Its epoch is over, or its half is not held: the reset ends it.
+    Dropped,
     /// A queue still has frames in flight: closed again at each duty, up
     /// to [`super::CLOSE_IN_FLIGHT_TIMEOUT`].
     InFlight,
@@ -9220,8 +9222,11 @@ impl<T: StreamTerms> SenderRole<T> {
             let outcome = self.close_entry(halves, &mut opened);
             let late = super::close_late(since, now);
             match outcome {
-                EntryClosed::Done => {
+                EntryClosed::Done | EntryClosed::Dropped => {
                     self.closing_again.swap_remove(index);
+                    if outcome == EntryClosed::Done {
+                        self.route_closed(&opened);
+                    }
                 }
                 EntryClosed::InFlight if !late => {
                     if let Some(slot) = self.closing_again.get_mut(index) {
@@ -9247,9 +9252,13 @@ impl<T: StreamTerms> SenderRole<T> {
         // failed for want of room.
         let mut index = 0;
         while let Some(mut opened) = self.closing.get(index).copied() {
-            match self.close_entry(halves, &mut opened) {
-                EntryClosed::Done => {
+            let outcome = self.close_entry(halves, &mut opened);
+            match outcome {
+                EntryClosed::Done | EntryClosed::Dropped => {
                     self.closing.swap_remove(index);
+                    if outcome == EntryClosed::Done {
+                        self.route_closed(&opened);
+                    }
                 }
                 EntryClosed::InFlight
                     if self.closing_again.len() < self.closing_again.capacity() =>
@@ -9271,6 +9280,25 @@ impl<T: StreamTerms> SenderRole<T> {
                 }
             }
         }
+    }
+
+    /// Tells the publications on its endpoint that `opened` is closed whole:
+    /// what a removed destination had in flight there is over for its guard's
+    /// gate (ADR-0151, 4.6).
+    fn route_closed(&mut self, opened: &super::data::Opened) {
+        for outbound in &mut self.publications {
+            if outbound.serves(opened.endpoint) {
+                outbound.target_route_closed(opened.route);
+            }
+        }
+    }
+
+    /// Whether the guard of the publication `alias` on `endpoint` keeps back
+    /// its controls now.
+    fn withheld(&self, endpoint: EndpointId, alias: Alias) -> bool {
+        self.publications.iter().any(|outbound| {
+            outbound.serves(endpoint) && outbound.alias() == alias && outbound.controls_withheld()
+        })
     }
 
     /// Records that a live route or queue of `endpoint` did not close in
@@ -9371,7 +9399,7 @@ impl<T: StreamTerms> SenderRole<T> {
             _ => None,
         }) else {
             self.count(|c| &mut c.removed_dropped);
-            return EntryClosed::Done;
+            return EntryClosed::Dropped;
         };
         // An older epoch's handles died with its reset (an entry is never
         // of a later epoch than its half).
@@ -9379,7 +9407,7 @@ impl<T: StreamTerms> SenderRole<T> {
         if epoch != opened.epoch {
             debug_assert!(opened.epoch < epoch, "an entry of a later epoch");
             self.count(|c| &mut c.removed_dropped);
-            return EntryClosed::Done;
+            return EntryClosed::Dropped;
         }
         // A handle already gone counts as closed. Failed: a live handle did
         // not close. In flight: a queue still has frames the kernel holds.
@@ -9516,7 +9544,7 @@ impl<T: StreamTerms> SenderRole<T> {
             let Some(outbound) = self.publications.get(index) else {
                 break;
             };
-            if outbound_guard_closed(outbound) {
+            if outbound.controls_withheld() {
                 continue;
             }
             let alias = outbound.alias();
@@ -9536,6 +9564,14 @@ impl<T: StreamTerms> SenderRole<T> {
                 });
             }
             for (endpoint, destination) in due.into_iter().flatten() {
+                // Asked for each destination: a close can come between two.
+                if self
+                    .publications
+                    .get(index)
+                    .is_some_and(|outbound| outbound.controls_withheld())
+                {
+                    break;
+                }
                 let others = self.others_left(endpoint);
                 if !self
                     .short_room
@@ -10889,7 +10925,7 @@ impl<T: StreamTerms> SenderRole<T> {
             outbound.serves(endpoint)
                 && outbound.alias() == alias
                 && !outbound.removing()
-                && !outbound_guard_closed(outbound)
+                && !outbound.controls_withheld()
         })?;
         Some((outbound.destination_on(endpoint)?, outbound.joins()?))
     }
@@ -11207,6 +11243,9 @@ impl<T: StreamTerms> SenderRole<T> {
                     *slot = Some(destination);
                 }
                 for address in targets.unwrap_or(single).into_iter().flatten() {
+                    if self.withheld(endpoint, announce.alias) {
+                        break;
+                    }
                     work = work.checked_add(1).ok_or(overflow.clone())?;
                     self.announce_to(halves, endpoint, address, announce);
                 }
@@ -12401,6 +12440,15 @@ impl<T: StreamTerms> SenderRole<T> {
                 None => self.counters.overflowed = true,
             }
             for (endpoint, reply) in replies.drain(..) {
+                // The close may have been applied while the repairs were
+                // served: an ERR does not leave after it either.
+                if self
+                    .publications
+                    .get(index)
+                    .is_some_and(|outbound| outbound.controls_withheld())
+                {
+                    continue;
+                }
                 self.reply_nak(halves, endpoint, &reply);
             }
         }
@@ -13802,7 +13850,7 @@ fn purge_closed_guard_announces_for_slot<T: StreamTerms>(
         return;
     }
     for outbound in publications {
-        if outbound.serves(endpoint) && outbound_guard_closed(outbound) {
+        if outbound.serves(endpoint) && outbound.controls_withheld() {
             routes.purge_announces(outbound.alias(), None);
             if !routes.has_waiting() {
                 break;

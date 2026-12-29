@@ -8234,6 +8234,10 @@ mod invariants;
 /// close (karyos#1483).
 mod trusted_guard_close;
 
+/// One gate for everything that leaves a guarded publication over several
+/// destinations (karyos#1702).
+mod guarded_destinations;
+
 /// The completions come before everything that closes or sends (karyos#1588).
 mod completion_order;
 

@@ -732,6 +732,11 @@ impl RepairPath {
         report
     }
 
+    /// Whether one of its jobs waits for its guard's rate.
+    pub(crate) fn waits_for_rate(&self) -> bool {
+        self.jobs.any_unpaid()
+    }
+
     /// Cancels its pending repair jobs and the step 8 ERRs not sent yet,
     /// with no outcome: the incarnation is aborting (guards-and-abort.md,
     /// Session abort, sender step 2). Datagrams already handed to the
