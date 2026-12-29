@@ -3221,12 +3221,14 @@ fn a_refused_publication_does_not_report_endpoint_failed_admission() {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let _ = driver.do_work().unwrap();
-        if driver.network_publication_state(&first)
-            == Some(NetworkPublicationState::EndpointFailed)
+        if driver.network_publication_state(&first) == Some(NetworkPublicationState::EndpointFailed)
         {
             break;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for EndpointFailed");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for EndpointFailed"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     let net = driver.net.as_ref().unwrap();
