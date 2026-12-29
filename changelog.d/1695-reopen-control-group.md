@@ -27,5 +27,10 @@
   longer takes the unicast datagrams of its port. Where a subscription receives
   data on that port, whatever its group, the replies of the publisher could end
   there and were dropped. An image whose loss could no longer be repaired then
-  did not learn of it: it asked for the data without end and did not close
-  (karyos#1695).
+  did not learn of it: it asked for the data without end and did not close. A
+  backend that answers `InvalidConfig` to such an address is asked again for the
+  unspecified one, and there the replies can still be lost. After any other error
+  it is not asked again at once (karyos#1695).
+- The text of `EndpointRequest::local` says that the driver may ask for the
+  address of the group for a membership. This explains the contract of the
+  backends and does not change it (karyos#1695).

@@ -1106,6 +1106,40 @@ fn a_retired_address_is_vacated_for_the_bound() {
     assert!(!endpoints.vacated(at(42), 43));
 }
 
+/// An endpoint that its caller bound to a group is reserved and vacated at that
+/// address, and not at the unspecified one: only for the endpoint of a NAK control
+/// group does the driver choose the bind itself (karyos#1695).
+#[test]
+fn an_endpoint_bound_to_a_group_by_its_caller_keeps_that_address() {
+    let agent_config = AgentConfig::default();
+    let (mut agents, links, mut endpoints) = table(&agent_config);
+    let mut halves = NetworkHalves::for_agents(&agents);
+    let group = SocketAddr::from(([239, 1, 1, 1], 4002));
+    let unspecified = SocketAddr::from(([0, 0, 0, 0], 4002));
+    let mut request = EndpointRequest::new(group);
+    request.multicast = Some(MulticastConfig::new(
+        group.ip(),
+        InterfaceSel::Address(std::net::Ipv4Addr::UNSPECIFIED),
+    ));
+    let id = endpoints.open(&links, request).unwrap();
+    poll_at(&mut endpoints, &mut agents, &mut halves, &links, 1);
+    assert_eq!(endpoints.local_address(id), Some(group));
+
+    endpoints.reset(&links, id).unwrap();
+    assert!(endpoints.reserved(group, request.multicast));
+    assert!(!endpoints.reserved(unspecified, request.multicast));
+    for _ in 0..3 {
+        poll_at(&mut endpoints, &mut agents, &mut halves, &links, 1);
+    }
+    assert!(endpoints.is_active(id));
+
+    endpoints.retire(&links, id).unwrap();
+    poll_at(&mut endpoints, &mut agents, &mut halves, &links, 1);
+    assert!(endpoints.is_empty());
+    assert!(endpoints.vacated(group, 1));
+    assert!(!endpoints.vacated(unspecified, 1));
+}
+
 /// A step back of the clock ends every note of a retired address: it does
 /// not count again when the clock comes to that time once more. A note made
 /// after the step counts by the new clock, also that of an endpoint whose

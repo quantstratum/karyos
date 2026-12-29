@@ -726,6 +726,20 @@ fn unicast_replies_reach_an_image_beside_a_control_group_endpoint() {
             .publication(publication.lane(Lane::ZERO).unwrap())
             .unwrap();
         exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..8);
+        let counters =
+            |driver: &LocalDriver| driver.net.as_ref().unwrap().receiver_counters().unwrap();
+        // A round trip is measured by a unicast reply too.
+        let begin = Instant::now();
+        while counters(&b).rttm_samples == 0 {
+            assert!(
+                begin.elapsed() < Duration::from_secs(20),
+                "{case}: no round trip was measured: {:?}",
+                counters(&b)
+            );
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+            std::thread::sleep(Duration::from_micros(100));
+        }
 
         // The publisher goes past what it keeps, and only then hears the NAKs.
         shared(&mut a).sender.ignore_naks();
@@ -742,8 +756,6 @@ fn unicast_replies_reach_an_image_beside_a_control_group_endpoint() {
         });
         run_for(&mut a, Duration::from_millis(5));
         shared(&mut a).sender.heed_naks();
-        let counters =
-            |driver: &LocalDriver| driver.net.as_ref().unwrap().receiver_counters().unwrap();
         let begin = Instant::now();
         while counters(&b).images_closed_unrecoverable == 0 {
             assert!(

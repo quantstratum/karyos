@@ -397,6 +397,9 @@ struct Entry<B: Backend> {
     pinned: bool,
     /// The bound local address of the current epoch.
     local: std::net::SocketAddr,
+    /// The unspecified address that it was asked for, if the driver bound it to
+    /// its group instead ([`group_bind`]).
+    asked: Option<std::net::SocketAddr>,
     /// The effective capabilities of the current epoch.
     capabilities: CapabilitySnapshot,
     state: State<B>,
@@ -428,6 +431,15 @@ struct Entry<B: Backend> {
     /// How long the sender and the receiver agent have each kept it from the
     /// reset or the retirement that it waits for.
     wanted: [Called; 2],
+}
+
+impl<B: Backend> Entry<B> {
+    /// The address that it keeps from others, for an add there. One that the
+    /// driver bound to its group has the port as one at the address it was asked
+    /// for.
+    fn keeps(&self) -> std::net::SocketAddr {
+        self.asked.unwrap_or(self.local)
+    }
 }
 
 /// The first interval between two requested resets of an endpoint (ns).
@@ -823,7 +835,7 @@ impl<B: Backend> Endpoints<B> {
     pub fn reserved(&self, bind: std::net::SocketAddr, multicast: Option<MulticastConfig>) -> bool {
         bind.port() != 0
             && self.entries.iter().any(|entry| {
-                kept(entry.local) == bind
+                entry.keeps() == bind
                     && !(self.isolates_paths
                         && on_two_interfaces(entry.request.multicast, multicast))
                     && matches!(
@@ -866,7 +878,6 @@ impl<B: Backend> Endpoints<B> {
 
     /// Notes that the endpoint at `local` closed for good at `now`.
     fn vacate(&mut self, local: std::net::SocketAddr, now: u64) {
-        let local = kept(local);
         self.vacated
             .retain(|(held, at)| *held != local && !elapsed(*at, now, REOPEN_BOUND));
         if self.vacated.len() >= self.max {
@@ -949,11 +960,13 @@ impl<B: Backend> Endpoints<B> {
         } else {
             None
         };
+        let mut asked = None;
         let (mut id, mut opened) = self.open_one(&at_group.unwrap_or(request))?;
         if at_group.is_some() && matches!(opened, Err(OpenError::InvalidConfig { .. })) {
             // The backend takes no such address: as any other endpoint then.
             (id, opened) = self.open_one(&request)?;
         } else if let Some(at_group) = at_group {
+            asked = Some(request.local);
             request = at_group;
         }
         let (endpoint, seats) = opened.map_err(|error| {
@@ -967,7 +980,8 @@ impl<B: Backend> Endpoints<B> {
         } = seats;
         let local = capabilities.local;
         // Whoever finds the address in use from here on finds this one.
-        self.vacated.retain(|(held, _)| *held != kept(local));
+        let keeps = asked.unwrap_or(local);
+        self.vacated.retain(|(held, _)| *held != keeps);
         // A failed sender commit drops the endpoint and both seats: nothing was
         // posted.
         links
@@ -1001,6 +1015,7 @@ impl<B: Backend> Endpoints<B> {
                     movable: false,
                     pinned: false,
                     local,
+                    asked,
                     capabilities,
                     noted: None,
                     backoff: RESET_BACKOFF_MIN,
@@ -1029,6 +1044,7 @@ impl<B: Backend> Endpoints<B> {
             movable: false,
             pinned: false,
             local,
+            asked,
             capabilities,
             state,
             noted: None,
@@ -1094,18 +1110,15 @@ impl<B: Backend> Endpoints<B> {
         endpoint: EndpointId,
     ) -> Result<(), EndpointError> {
         let index = self.index(endpoint)?;
-        if let Some(Entry {
-            local,
-            state: State::Reopening { wait, .. },
-            ..
-        }) = self.entries.get(index)
+        if let Some(entry) = self.entries.get(index)
+            && let State::Reopening { wait, .. } = &entry.state
         {
-            let (local, tried) = (*local, wait.tried);
+            let (keeps, tried) = (entry.keeps(), wait.tried);
             self.entries.swap_remove(index);
             // The last try found the address in use, so it can be a copy of
             // the endpoint's own socket that holds it. A clock that stepped
             // back since then does not date the note ahead of itself.
-            self.vacate(local, tried.min(self.polled));
+            self.vacate(keeps, tried.min(self.polled));
             return Ok(());
         }
         let begun = self.detach(links, endpoint, Purpose::Retire);
@@ -1867,10 +1880,13 @@ impl<B: Backend> Endpoints<B> {
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
+        let keeps = entry.keeps();
         let State::Draining { purpose, returned } = &mut entry.state else {
             return;
         };
-        let (id, bound, purpose) = (entry.id, entry.local, *purpose);
+        let (id, purpose) = (entry.id, *purpose);
+        #[cfg(test)]
+        let bound = entry.local;
         let drained = drain(&mut self.report, id, returned, on_event, |report| {
             step(&mut self.backend, &mut entry.endpoint, purpose, report)
         });
@@ -1886,7 +1902,7 @@ impl<B: Backend> Endpoints<B> {
             (Purpose::Retire, drained) => {
                 // Its socket closes here, whatever the drain answered.
                 drop(self.entries.swap_remove(index));
-                self.vacate(bound, now);
+                self.vacate(keeps, now);
                 on_event(match drained {
                     Ok(_) => EndpointEvent::Retired {
                         endpoint: id,
@@ -2005,9 +2021,9 @@ impl<B: Backend> Endpoints<B> {
         let Some(entry) = self.entries.get(index) else {
             return;
         };
-        let (id, local) = (entry.id, entry.local);
+        let (id, keeps) = (entry.id, entry.keeps());
         self.fail(index, id, error, on_event);
-        self.vacate(local, now);
+        self.vacate(keeps, now);
     }
 
     /// Removes the entry at `index`, which waits for no half, as failed.
@@ -2326,17 +2342,6 @@ fn group_bind(request: &EndpointRequest) -> Option<EndpointRequest> {
         at_group.local.set_ip(group);
         at_group
     })
-}
-
-/// The address that an endpoint bound to `local` keeps from others: one bound to
-/// its group ([`group_bind`]) has the port as one at the unspecified address.
-fn kept(local: std::net::SocketAddr) -> std::net::SocketAddr {
-    match local {
-        std::net::SocketAddr::V4(at) if at.ip().is_multicast() => {
-            std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), at.port())
-        }
-        _ => local,
-    }
 }
 
 /// `bound` with the scope ID of `asked`, also if that is 0: the scope names the
