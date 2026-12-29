@@ -3033,7 +3033,7 @@ fn backend_interface_admission_uses_the_backend_over_non_host_interfaces() {
     use karyos_io::sockets::backend::Sockets;
     use karyos_protocol::channel::EtfDeclaration;
 
-    use super::{etf_queue, etf_refused, paired_sources_owned};
+    use super::{etf_refused, paired_sources_owned};
 
     struct VirtualBackend(Sockets<OsSocket>);
 
@@ -3187,9 +3187,8 @@ fn backend_interface_admission_uses_the_backend_over_non_host_interfaces() {
         priority: 3,
     });
     let options = ScheduleOptions::default().with_route(TimedRoute::Etf { advance: 100_000 });
-    assert_eq!(etf_refused(&etf_ch, options, &backend), None);
     assert_eq!(
-        etf_queue(&etf_ch, &backend),
-        Some(EtfQueue::new(10, 3, 50_000))
+        etf_refused(&etf_ch, options, &backend),
+        Ok(Some(EtfQueue::new(10, 3, 50_000)))
     );
 }

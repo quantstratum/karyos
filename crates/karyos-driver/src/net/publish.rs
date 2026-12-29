@@ -746,6 +746,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 reason: crate::error::TimedNetworkUnsupported::EtfWithoutRoute,
             });
         }
+        let mut etf = None;
         if let Some(options) = timed {
             let liveness = self.config.network.map(|network| {
                 (
@@ -753,7 +754,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                     network.agents.sender_heartbeat_interval,
                 )
             });
-            timed_supported(channel, options, liveness, net.backend())?;
+            etf = timed_supported(channel, options, liveness, net.backend())?;
         }
         // Redundant paths need sockets isolated per interface; without it
         // they are refused and counted, as for subscriptions.
@@ -777,7 +778,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 error,
             ));
         }
-        let etf = etf_queue(channel, net.backend()).filter(|_| timed.is_some());
+        let etf = etf;
         let (destination, binds) = route(channel, allowlist.is_some())?;
         let max_destinations = net.max_destinations();
         // An allowlist belongs to a dynamic channel only. Its required
@@ -1597,16 +1598,24 @@ fn timed_supported(
     options: karyos_client::schedule::ScheduleOptions,
     liveness: Option<(u64, u64)>,
     backend: &impl karyos_io::backend::driver::Backend,
-) -> Result<(), DriverError> {
+) -> Result<Option<karyos_io::backend::EtfQueue>, DriverError> {
     use crate::error::TimedNetworkUnsupported as Unsupported;
 
-    let reason = if !channel.paths.is_empty() {
-        Some(Unsupported::Routed)
-    } else if let Some(reason) = etf_refused(channel, options, backend) {
-        Some(reason)
-    } else if options.domain == karyos_client::schedule::ClockDomain::Tai {
-        Some(Unsupported::TaiDomain)
-    } else if liveness.is_some_and(|(liveness, heartbeat)| {
+    if !channel.paths.is_empty() {
+        return Err(DriverError::TimedNetworkUnsupported {
+            reason: Unsupported::Routed,
+        });
+    }
+    let etf = match etf_refused(channel, options, backend) {
+        Ok(etf) => etf,
+        Err(reason) => return Err(DriverError::TimedNetworkUnsupported { reason }),
+    };
+    if options.domain == karyos_client::schedule::ClockDomain::Tai {
+        return Err(DriverError::TimedNetworkUnsupported {
+            reason: Unsupported::TaiDomain,
+        });
+    }
+    if liveness.is_some_and(|(liveness, heartbeat)| {
         // A lane's last heartbeat can come one interval before its held
         // head: the silence is up to the horizon plus that interval.
         options
@@ -1614,17 +1623,16 @@ fn timed_supported(
             .checked_add(heartbeat)
             .is_none_or(|silence| silence >= liveness)
     }) {
-        Some(Unsupported::HorizonPastLiveness)
-    } else {
-        None
-    };
-    reason.map_or(Ok(()), |reason| {
-        Err(DriverError::TimedNetworkUnsupported { reason })
-    })
+        return Err(DriverError::TimedNetworkUnsupported {
+            reason: Unsupported::HorizonPastLiveness,
+        });
+    }
+    Ok(etf)
 }
 
 /// What refuses the `etf` route of `options` on `channel` (ADR-0109
-/// points 2 and 5), if anything: a declaration and the route go together,
+/// points 2 and 5), if anything, returning the validated `EtfQueue` when
+/// the `etf` route is in use: a declaration and the route go together,
 /// on a unicast destination of a backend that supports ETF, with the
 /// leaf's `delta` at most the declared advance. The priority's isolation is
 /// checked against the driver's other etf publications when the endpoint is
@@ -1633,28 +1641,29 @@ fn etf_refused(
     channel: &UdpConfig,
     options: karyos_client::schedule::ScheduleOptions,
     backend: &impl karyos_io::backend::driver::Backend,
-) -> Option<crate::error::TimedNetworkUnsupported> {
+) -> Result<Option<karyos_io::backend::EtfQueue>, crate::error::TimedNetworkUnsupported> {
     use crate::error::TimedNetworkUnsupported as Unsupported;
 
     let advance = options.route.etf_advance();
     match (advance, channel.etf) {
-        (0, None) => None,
-        (0, Some(_)) => Some(Unsupported::EtfWithoutRoute),
-        (_, None) => Some(Unsupported::EtfUndeclared),
+        (0, None) => Ok(None),
+        (0, Some(_)) => Err(Unsupported::EtfWithoutRoute),
+        (_, None) => Err(Unsupported::EtfUndeclared),
         (_, Some(_))
             if !backend.etf_supported()
                 || !matches!(channel.destination, Destination::Unicast(_)) =>
         {
-            Some(Unsupported::EtfUnavailable)
+            Err(Unsupported::EtfUnavailable)
         }
         (advance, Some(etf)) => {
+            let Some(queue) = etf_queue(channel, backend) else {
+                return Err(Unsupported::EtfDeclarationInvalid);
+            };
             let delta = u64::try_from(etf.delta.as_nanos()).unwrap_or(u64::MAX);
-            if etf_queue(channel, backend).is_none() {
-                Some(Unsupported::EtfDeclarationInvalid)
-            } else if delta > advance {
-                Some(Unsupported::EtfDeltaAboveAdvance)
+            if delta > advance {
+                Err(Unsupported::EtfDeltaAboveAdvance)
             } else {
-                None
+                Ok(Some(queue))
             }
         }
     }
