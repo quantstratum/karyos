@@ -4662,7 +4662,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         // Sync the local address for endpoints that moved to a new port on
         // reset (karyos#1571): self.moved_endpoints is populated by poll.
         for moved in &self.moved_endpoints {
-            if let Some(row) = self.send_endpoints.iter_mut().find(|r| r.endpoint == moved.endpoint) {
+            if let Some(row) = self
+                .send_endpoints
+                .iter_mut()
+                .find(|r| r.endpoint == moved.endpoint)
+            {
                 row.local = moved.to;
             }
         }

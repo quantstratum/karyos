@@ -230,7 +230,6 @@ pub enum EndpointEvent {
     },
 }
 
-
 /// What a hand back is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Purpose {
