@@ -1,3 +1,3 @@
 ### Added
 
-- Mark transient `NetworkBusy` refusals on network `add_publication` / `add_subscription` with `4 << 56 | (stream_id as u32)` in `refusal_detail` (`ErrorCode::ResourcesUnavailable`) and add `ClientError::is_network_busy()` so callers can distinguish a closing endpoint or full command ring from another program holding the port (#1578).
+- A refusal of a network `add_publication` or `add_subscription` that the driver takes for one that can pass (`NetworkBusy`) has a mark: `4 << 56 | (stream_id as u32)` in `refusal_detail`, with `ErrorCode::ResourcesUnavailable` as before. `ClientError::is_network_busy()` reads it. A retry can succeed a little later. The mark comes while an endpoint at the address closes or opens again after a reset, and while a command ring is full. It does not exclude another program: a port that one took while the endpoint closed or was reset has the mark too for a short time, after a removal for up to one second (#1578, #1740).
