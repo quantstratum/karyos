@@ -27,12 +27,11 @@ fn hold_process_fds() -> MutexGuard<'static, ()> {
     PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(feature = "test-hooks")]
-use karyos_bench::soak::SoakOutcome;
 use karyos_bench::soak::monitor::{
     BASELINE_COUNTERS, CounterCell, CounterSnapshot, DiagnosticMonitor, FinalTotals,
-    LOANS_OUTSTANDING, MAX_QUARANTINED_SLOTS, MonitorConfig, MonitorState, PhaseClock,
-    SLOTS_QUARANTINED, SampleInput, StallCheckInput, Verdict, ZERO_COUNTERS, validate_final_totals,
+    LOANS_OUTSTANDING, MAX_QUARANTINED_SLOTS, MIN_REQUIRED_SAMPLES, MonitorConfig, MonitorState,
+    PhaseClock, SLOTS_QUARANTINED, SampleInput, StallCheckInput, Verdict, ZERO_COUNTERS,
+    validate_final_totals,
 };
 use karyos_bench::soak::oracle::{
     HEADER_BYTES, INITIAL_DIGEST, Oracle, OracleFailure, fill_payload,
@@ -338,26 +337,68 @@ const MAX_SHORT_RUNS: usize = 5;
 ///
 /// A run of a second or two on a loaded host can end with one sample. The soak
 /// then rightly calls it invalid, before it comes to what the test is about
-/// (karyos#1737). Only that verdict leads to another run, and the last run
-/// counts whatever its verdict is.
+/// (karyos#1737). Only that verdict leads to another run, and only if the record
+/// of the short run failed by nothing but the fault that `cfg` injects.
+///
+/// # Panics
+///
+/// If [`MAX_SHORT_RUNS`] runs had too few samples, or the record of a short run
+/// failed by itself: an outcome with too few samples is never returned.
 #[cfg(feature = "test-hooks")]
-fn run_with_enough_samples(cfg: &SoakConfig) -> SoakOutcome {
-    for _ in 1..MAX_SHORT_RUNS {
+fn run_with_enough_samples(cfg: &SoakConfig) -> karyos_bench::soak::SoakOutcome {
+    let injected = [
+        (cfg.fail_record_sync, "injected record sync failure"),
+        (
+            cfg.fail_record_dir_open,
+            "injected record directory open failure",
+        ),
+        (
+            cfg.fail_record_dir_sync,
+            "injected record directory sync failure",
+        ),
+    ];
+    let mut last = String::new();
+    for _ in 0..MAX_SHORT_RUNS {
         let outcome = run(cfg).unwrap();
         let too_few = matches!(
             &outcome.verdict,
-            Verdict::Invalid { detail } if detail.contains("; minimum required is ")
+            Verdict::Invalid { detail }
+                if detail.starts_with("only ")
+                    && detail.contains(&format!(
+                        " samples observed; minimum required is {MIN_REQUIRED_SAMPLES}"
+                    ))
         );
         if !too_few {
             return outcome;
+        }
+        if let Some(diagnostic) = &outcome.record_diagnostic {
+            assert!(
+                injected
+                    .iter()
+                    .any(|(set, cause)| *set && diagnostic.ends_with(cause)),
+                "the record of a run with too few samples failed by itself: {diagnostic}"
+            );
         }
         // The record of the short run goes: the tests look at what is in there.
         if let Some(dir) = &cfg.record_dir {
             std::fs::remove_dir_all(dir).unwrap();
             std::fs::create_dir_all(dir).unwrap();
         }
+        last = outcome.verdict.to_string();
     }
-    run(cfg).unwrap()
+    panic!("{MAX_SHORT_RUNS} runs had too few samples, the last one: {last}");
+}
+
+/// What the verdict of a run with the clock fault `fault` says.
+#[cfg(feature = "test-hooks")]
+fn clock_fault_text(fault: karyos_bench::soak::ClockFault) -> &'static str {
+    use karyos_bench::soak::ClockFault;
+    match fault {
+        ClockFault::GapCrossingPublishEnd
+        | ClockFault::GapDuringDrain
+        | ClockFault::GapDuringShutdown => "sampler gap of ",
+        ClockFault::WallJumpDuringDrain | ClockFault::WallJumpDuringShutdown => "wall clock delta ",
+    }
 }
 
 /// Runs a soak that ends on the padding of a term, written after a poll of the
@@ -3096,6 +3137,14 @@ fn embedded_soak_refuses_clock_faults_across_publish_end_drain_and_shutdown_with
             "fault={fault:?} verdict={}",
             outcome.verdict
         );
+        assert!(
+            outcome
+                .verdict
+                .detail()
+                .starts_with(clock_fault_text(fault)),
+            "fault={fault:?} verdict={}",
+            outcome.verdict
+        );
         assert!(!outcome.verdict.is_pass());
         let record_path = outcome.record_path.expect("committed invalid record");
         let content = std::fs::read_to_string(&record_path).unwrap();
@@ -3231,6 +3280,14 @@ fn ipc_soak_refuses_clock_faults_and_teardown_diagnostics_without_masking_failur
         assert_eq!(
             outcome.verdict.code(),
             "invalid",
+            "fault={fault:?} verdict={}",
+            outcome.verdict
+        );
+        assert!(
+            outcome
+                .verdict
+                .detail()
+                .starts_with(clock_fault_text(fault)),
             "fault={fault:?} verdict={}",
             outcome.verdict
         );
