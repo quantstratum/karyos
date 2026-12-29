@@ -392,6 +392,8 @@ struct Entry<B: Backend> {
     endpoint: B::Endpoint,
     /// What it was opened for.
     request: EndpointRequest,
+    /// It is joined to a NAK control group ([`Endpoints::open_control_group`]).
+    control_group: bool,
     /// A publisher's endpoint on port 0 ([`Endpoints::allow_move`]): a
     /// reset whose rebind of its port is refused (`EADDRINUSE`) binds a
     /// new ephemeral port instead of failing.
@@ -899,6 +901,30 @@ impl<B: Backend> Endpoints<B> {
         links: &AgentLinks<B, T>,
         request: EndpointRequest,
     ) -> Result<EndpointId, EndpointError> {
+        self.open_for(links, request, false)
+    }
+
+    /// [`Endpoints::open`] for the endpoint of a NAK control group: the receiver
+    /// knows it as one from its attachment on, also after a reset, and takes
+    /// only NAKs from it (karyos#1695).
+    ///
+    /// # Errors
+    ///
+    /// As [`Endpoints::open`].
+    pub(crate) fn open_control_group<T: StreamTerms>(
+        &mut self,
+        links: &AgentLinks<B, T>,
+        request: EndpointRequest,
+    ) -> Result<EndpointId, EndpointError> {
+        self.open_for(links, request, true)
+    }
+
+    fn open_for<T: StreamTerms>(
+        &mut self,
+        links: &AgentLinks<B, T>,
+        request: EndpointRequest,
+        control_group: bool,
+    ) -> Result<EndpointId, EndpointError> {
         if self.entries.len() >= self.max {
             return Err(EndpointError::TableFull);
         }
@@ -932,6 +958,7 @@ impl<B: Backend> Endpoints<B> {
                 reply,
                 endpoint: id,
                 seat: HalfSeat::Tx(tx),
+                control_group,
             })
             .map_err(EndpointError::Agent)?;
         let state = match links
@@ -940,6 +967,7 @@ impl<B: Backend> Endpoints<B> {
                 reply,
                 endpoint: id,
                 seat: HalfSeat::Rx(rx),
+                control_group,
             }) {
             Ok(()) => State::Attaching {
                 sender: Answer::Pending,
@@ -951,6 +979,7 @@ impl<B: Backend> Endpoints<B> {
                     id,
                     endpoint,
                     request,
+                    control_group,
                     movable: false,
                     pinned: false,
                     local,
@@ -978,6 +1007,7 @@ impl<B: Backend> Endpoints<B> {
             id,
             endpoint,
             request,
+            control_group,
             movable: false,
             pinned: false,
             local,
@@ -2018,13 +2048,14 @@ impl<B: Backend> Endpoints<B> {
         };
         // Both agents made room, so the wait for their answers is a new one.
         entry.wanted = [Called::default(); 2];
-        let id = entry.id;
+        let (id, control_group) = (entry.id, entry.control_group);
         if let Err(error) = links
             .sender
             .commit(to_sender, |reply| AgentCommand::Attach {
                 reply,
                 endpoint: id,
                 seat: HalfSeat::Tx(tx),
+                control_group,
             })
         {
             // Nothing posted: the seats are dropped, closing them.
@@ -2042,6 +2073,7 @@ impl<B: Backend> Endpoints<B> {
                 reply,
                 endpoint: id,
                 seat: HalfSeat::Rx(rx),
+                control_group,
             }) {
             Ok(()) => State::Attaching {
                 sender: Answer::Pending,

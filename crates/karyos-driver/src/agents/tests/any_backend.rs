@@ -2623,6 +2623,7 @@ fn a_seat_of_the_other_agent_is_not_opened() {
             reply,
             endpoint,
             seat: HalfSeat::Rx(seats.rx),
+            control_group: false,
         })
         .unwrap();
     agents.do_work(&mut halves, 0).unwrap();

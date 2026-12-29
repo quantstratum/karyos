@@ -280,9 +280,11 @@ impl Rig {
         } else {
             open_at(setup.two_host.map(|split| split.receiver))
         };
-        let control = setup
-            .control_group
-            .then(|| rig.endpoints.open(&rig.links, loopback).unwrap());
+        let control = setup.control_group.then(|| {
+            rig.endpoints
+                .open_control_group(&rig.links, loopback)
+                .unwrap()
+        });
         let solicit = setup
             .solicit
             .then(|| rig.endpoints.open(&rig.links, loopback).unwrap());
@@ -676,7 +678,10 @@ impl Rig {
         // Its own control group (karyos#1064), sending to itself as the
         // first path's does.
         let control_group = setup.control_group.then(|| {
-            let control = self.endpoints.open(&self.links, loopback).unwrap();
+            let control = self
+                .endpoints
+                .open_control_group(&self.links, loopback)
+                .unwrap();
             let mut opened = false;
             for _ in 0..100 {
                 self.agents.do_work(&mut self.halves, self.now).unwrap();
@@ -3439,6 +3444,51 @@ fn a_replaced_control_group_reaches_the_images_of_its_path() {
             assert_eq!(counters.group_naks, taken, "{counters:?}");
         }
     }
+}
+
+/// karyos#1695: the receiver knows a control group endpoint from its attachment
+/// on, before a subscription names it, and also after a reset. All that comes
+/// meanwhile is read there, within the group's budget, and never as the
+/// announcements and the data of a stream.
+#[test]
+fn a_control_group_endpoint_is_known_from_its_attachment_on() {
+    use karyos_protocol::network::Control;
+
+    let (mut rig, _b) = Rig::new(Setup {
+        group_nak_budget: Some(1),
+        ..Setup::default()
+    });
+    let slot = established(&mut rig);
+    let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let control = rig
+        .endpoints
+        .open_control_group(&rig.links, loopback)
+        .unwrap();
+    let to = rig.endpoints.local_address(control).unwrap();
+    let mut other = announce(65_536);
+    other.alias.stream_id += 1;
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let not_published = rig.agents.receiver.counters().not_published;
+    for round in 1..=2u64 {
+        // Both are there before the receiver polls the endpoint at all.
+        for control in [Control::Nak(peer_nak(HOLE)), Control::SetupAnnounce(other)] {
+            let _ = peer.send_to(&encoded(control), to).unwrap();
+        }
+        rig.until(true, |rig| {
+            let counters = rig.agents.receiver.counters();
+            counters.group_nak_unbound >= round && counters.group_nak_not_nak >= round
+        });
+        let counters = rig.agents.receiver.counters();
+        assert_eq!(counters.group_nak_unbound, round, "{counters:?}");
+        assert_eq!(counters.group_nak_not_nak, round, "{counters:?}");
+        assert_eq!(counters.not_published, not_published, "{counters:?}");
+        assert!(counters.group_nak_budget_full >= 2 * round, "{counters:?}");
+        if round == 1 {
+            rig.endpoints.reset(&rig.links, control).unwrap();
+            rig.until(true, |rig| rig.endpoints.is_active(control));
+        }
+    }
+    assert!(rig.agents.receiver.role.live_paths(slot) > 0);
 }
 
 /// The setup of the control group tests: a reliable multicast image with

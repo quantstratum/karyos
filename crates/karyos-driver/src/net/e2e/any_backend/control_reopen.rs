@@ -9,9 +9,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
+use karyos_io::sockets::endpoint::{InterfaceSel, MulticastConfig};
+
 use super::*;
+use crate::agents::endpoints::EndpointError;
 use crate::agents::{AgentError, BLOCK_ARMED, BLOCK_ENTERED, BLOCK_RELEASED};
-use crate::net::{ControlGroup, MAX_CONTROL_GROUPS, NetworkSubscription};
+use crate::net::{ControlGroup, FailedEndpoint, MAX_CONTROL_GROUPS, NetworkSubscription};
 
 type Scripted = EmbeddedDriver<HeapTerms, Local>;
 type Knobs = Arc<Mutex<Device>>;
@@ -395,41 +398,224 @@ fn a_full_ring_does_not_open_a_second_endpoint() {
     });
 }
 
+/// A new endpoint that fails while the receiver is still to be told of it goes on
+/// from the pause it had, that of the SOLICITs as that of a control group. The
+/// notice of the one that is gone is not sent.
+#[test]
+fn an_endpoint_that_fails_before_its_notice_keeps_the_pause() {
+    for solicit in [true, false] {
+        let mut channel = plain();
+        channel.interface = Some(Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        let (mut driver, _device) = scripted(config(ThreadingMode::Shared));
+        let _ = driver.add_network_subscription(STREAM, &channel).unwrap();
+        let _ = wait_control(&mut driver, STREAM, 0, None);
+        let net = driver.net.as_mut().unwrap();
+        let entry = &mut net.subscriptions[0];
+        let held = if solicit {
+            entry.solicit
+        } else {
+            entry.control
+        };
+        let endpoint = held.unwrap();
+        let reopen = if solicit {
+            &mut entry.solicit_reopen
+        } else {
+            &mut entry.control_reopens[0].reopen
+        };
+        // It was opened after the first pause, and the ring had no room since.
+        reopen.failed(0);
+        assert_eq!(reopen.news(held), Some(held));
+        let row = *net
+            .send_endpoints
+            .iter()
+            .find(|row| row.endpoint == endpoint)
+            .unwrap();
+        net.failed_endpoints.push(FailedEndpoint {
+            endpoint,
+            error: EndpointError::Unknown(endpoint),
+            held: Some((row.bind, row.users)),
+            joined: row.groups.joined(),
+            replaced: false,
+        });
+        net.note_failed_controls(10_000_000);
+        let entry = &net.subscriptions[0];
+        let (held, reopen) = if solicit {
+            (entry.solicit, entry.solicit_reopen)
+        } else {
+            (entry.control, entry.control_reopens[0].reopen)
+        };
+        assert_eq!(held, None, "{solicit}");
+        assert_eq!(reopen.news(None), Some(None), "{solicit}");
+        assert!(!reopen.due(29_999_999, None), "{solicit}: {reopen:?}");
+        assert!(reopen.due(30_000_000, None), "{solicit}: {reopen:?}");
+    }
+}
+
 /// Each path of a subscription has its own control endpoint, and only the one
-/// that failed is replaced.
-#[cfg(target_os = "linux")]
+/// that failed is replaced. The test gives the paths to the network itself and
+/// names their interfaces, so nothing of it depends on the host.
 #[test]
 fn the_control_endpoint_of_a_later_path_is_replaced() {
-    let mut backend = OsLocal::os();
+    let on = |last: u8| Ipv4Addr::new(10, 77, 0, last);
+    let mut table = [None; MAX_CONTROL_GROUPS];
+    for (slot, last) in table.iter_mut().zip([1, 2]) {
+        *slot = Some(ControlGroup {
+            data_group: at(95, 4001),
+            interface: Some(IpAddr::V4(on(last))),
+            control_group: at(96, 4001 + u16::from(last)),
+        });
+    }
+    let mut backend = Local::new();
     backend.isolates = true;
     let device = Arc::clone(&backend.device);
-    let mut driver = over(backend, config(ThreadingMode::Shared)).unwrap();
-    let paths = UdpConfig {
-        destination: Destination::Multicast {
-            group: at(95, free_port()),
-            ttl: Some(0),
-        },
-        interface: None,
-        paths: vec![
-            Interface::Address(LOOPBACK),
-            Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-        ],
-        nak_control: vec![at(96, free_port()), at(97, free_port())],
-        ..channel(ANY_PORT, true)
+    device.lock().unwrap().interfaces = vec![(IpAddr::V4(on(1)), 1), (IpAddr::V4(on(2)), 2)];
+    let config = DriverConfig {
+        network: Some(NetworkConfig {
+            threading: ThreadingMode::Shared,
+            nak_control_groups: table,
+            ..NetworkConfig::default()
+        }),
+        ..DriverConfig::default()
     };
-    let added = driver.add_network_subscription(STREAM, &paths);
-    if added.is_err() || driver.network_path_counters() != (0, 0) {
-        crate::test_ports::skipped("host", format!("no second path to a group: {added:?}"));
-        return;
-    }
+    let mut driver =
+        EmbeddedDriver::with_backend(config, Box::new(SystemClock::new()), backend).unwrap();
+    let path = |last| {
+        let group = MulticastConfig::new(at(95, 0).ip(), InterfaceSel::Address(on(last)));
+        (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 4001),
+            Some(group),
+        )
+    };
+    let options = (None, None, None, None, 1);
+    let net = driver.net.as_mut().unwrap();
+    let _ = net
+        .add_subscription(
+            STREAM,
+            path(1),
+            &[path(2)],
+            65_536,
+            (true, false, false),
+            options,
+            None,
+        )
+        .unwrap();
+    assert_eq!(driver.network_path_counters(), (0, 0));
+
     let first = wait_control(&mut driver, STREAM, 0, None);
     let later = wait_control(&mut driver, STREAM, 1, None);
+    assert_ne!(first, later);
     let held = driver.network_held_endpoints();
     fail_for_good(&mut driver, &device, later);
     let new = wait_control(&mut driver, STREAM, 1, Some(later));
     assert_ne!(new, first);
     assert_eq!(control_of(&driver, STREAM, 0), Some(first));
     assert_eq!(driver.network_held_endpoints(), held);
+}
+
+/// A driver whose sends to groups do not loop back: its control group endpoints
+/// are configured as its data endpoints are.
+fn without_loopback(threading: ThreadingMode) -> DriverConfig {
+    DriverConfig {
+        network: Some(NetworkConfig {
+            threading,
+            multicast_loopback: false,
+            ..NetworkConfig::default()
+        }),
+        ..DriverConfig::default()
+    }
+}
+
+/// A subscription to the data of a group that is another one's control group.
+fn data_of_the_control_group() -> UdpConfig {
+    let mut data = grouped(None, None);
+    data.destination = Destination::Multicast {
+        group: at(96, 4002),
+        ttl: None,
+    };
+    data
+}
+
+/// A control group endpoint is never a data endpoint, whichever is opened first
+/// and also when it is opened again: the receiver reads only NAKs from it.
+#[test]
+fn a_control_group_never_shares_a_data_endpoint() {
+    for data_first in [true, false] {
+        let (mut driver, device) = scripted(without_loopback(ThreadingMode::Shared));
+        let data = data_of_the_control_group();
+        let mut arrival = None;
+        if data_first {
+            arrival = Some(driver.add_network_subscription(STREAM + 1, &data).unwrap());
+        }
+        let _ = driver.add_network_subscription(STREAM, &plain()).unwrap();
+        let old = wait_control(&mut driver, STREAM, 0, None);
+        if arrival.is_none() {
+            fail_for_good(&mut driver, &device, old);
+            arrival = Some(driver.add_network_subscription(STREAM + 1, &data).unwrap());
+        }
+        let arrival = arrival.unwrap().endpoint();
+        assert_ne!(old, arrival, "{data_first}");
+        let new = if data_first {
+            fail_for_good(&mut driver, &device, old);
+            wait_control(&mut driver, STREAM, 0, Some(old))
+        } else {
+            wait_control(&mut driver, STREAM, 0, Some(old))
+        };
+        assert_ne!(new, arrival, "{data_first}");
+    }
+}
+
+/// The same over the sockets of the system: the data arrives while the control
+/// group endpoint is there, before it failed and after.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_data_of_a_group_arrives_beside_a_control_group_endpoint() {
+    if let Err(why) = multicast_probe() {
+        crate::test_ports::skipped("host", why);
+        return;
+    }
+    for data_first in [true, false] {
+        let (one, both) = (at(101, free_port()), at(102, free_port()));
+        let to = |group, nak_control| UdpConfig {
+            destination: Destination::Multicast { group, ttl: None },
+            nak_control,
+            ..channel(ANY_PORT, true)
+        };
+        let (repaired, data) = (to(one, vec![both]), to(both, Vec::new()));
+        let mut a = over(OsLocal::os(), config(ThreadingMode::Shared)).unwrap();
+        let backend = OsLocal::os();
+        let device = Arc::clone(&backend.device);
+        let mut b = over(backend, without_loopback(ThreadingMode::Shared)).unwrap();
+        if data_first {
+            let _ = b.add_network_subscription(STREAM + 1, &data).unwrap();
+        }
+        let _ = b.add_network_subscription(STREAM, &repaired).unwrap();
+        let old = wait_control(&mut b, STREAM, 0, None);
+        if !data_first {
+            fail_for_good(&mut b, &device, old);
+            let _ = b.add_network_subscription(STREAM + 1, &data).unwrap();
+            let _ = wait_control(&mut b, STREAM, 0, Some(old));
+        }
+        let publication = a
+            .add_network_publication(aggregate(STREAM + 1, 3, 1), &data)
+            .unwrap();
+        let mut image = None;
+        pump(&mut [&mut a, &mut b], |drivers| {
+            image = drivers[1].network_image(STREAM + 1, 3);
+            image.is_some()
+        });
+        let mut reader = b
+            .subscribe_aggregate(&image.unwrap(), Role::Required)
+            .unwrap();
+        let mut lane = a
+            .publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap();
+        exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..64);
+        if data_first {
+            fail_for_good(&mut b, &device, old);
+            let _ = wait_control(&mut b, STREAM, 0, Some(old));
+            exchange_on(&mut a, &mut b, &mut lane, &mut reader, 64..128);
+        }
+    }
 }
 
 /// What the receivers of a group lose and get back, on images that exist all

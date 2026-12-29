@@ -616,8 +616,12 @@ impl From<Option<MulticastConfig>> for Groups {
 /// What a [`SendEndpoint`] is for, part of its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndpointPurpose {
-    /// Publications', subscriptions' and control groups' traffic.
+    /// Publications' and subscriptions' traffic.
     Data,
+    /// The NAKs of a control group: the receiver reads nothing else from it, so
+    /// a subscription to the data of the same group has its own endpoint
+    /// (karyos#1695).
+    ControlGroup,
     /// The driver's unicast control endpoint for SOLICITs (plan 169).
     Solicit,
     /// One publication's endpoint on the `etf` route of timed sends
@@ -2002,6 +2006,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.hold_for(bind, multicast.into(), EndpointPurpose::Data, true)
     }
 
+    /// The endpoint bound to `bind` and joined to the control group `multicast`,
+    /// opened on first use; one more user holds it.
+    fn hold_control_endpoint(
+        &mut self,
+        bind: SocketAddr,
+        multicast: MulticastConfig,
+    ) -> Result<EndpointId, DriverError> {
+        let groups = Groups::Joins(multicast);
+        self.hold_for(bind, groups, EndpointPurpose::ControlGroup, true)
+    }
+
     /// [`Self::hold_endpoint`] for `purpose`: an entry of another purpose
     /// at the same address is never shared, and with `share` false no
     /// entry is (a new endpoint each time).
@@ -2080,7 +2095,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             queues: u32::from(request.max_queues.get()),
             slots: u32::from(request.tx_slots.get()),
         };
-        let opened = self.endpoints.open(&self.links, request);
+        let opened = if purpose == EndpointPurpose::ControlGroup {
+            self.endpoints.open_control_group(&self.links, request)
+        } else {
+            self.endpoints.open(&self.links, request)
+        };
         #[cfg(test)]
         if let Err(error) = &opened {
             self.last_open_failure = Some((local, error.clone()));
@@ -2800,7 +2819,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         control.ttl = ttl;
         control.loopback = self.multicast_loopback;
         let local = SocketAddr::new(bind.ip(), group.port());
-        match self.hold_endpoint(local, Some(control)) {
+        match self.hold_control_endpoint(local, control) {
             Ok(endpoint) => Some((endpoint, group)),
             Err(_) => {
                 if let Some(count) = self.control_join_failures.checked_add(1) {
@@ -3009,7 +3028,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let mut control = of_path(entry.control, &entry.later_controls);
         let stream_id = entry.stream_id;
         if reopen.due(now, control) {
-            control = match self.hold_endpoint(bind, Some(config)) {
+            control = match self.hold_control_endpoint(bind, config) {
                 Ok(control) => Some(control),
                 // The address is another endpoint's for a moment: no failed join.
                 Err(DriverError::NetworkBusy) => None,

@@ -5456,6 +5456,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
     pub(super) fn duty<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
+        control_groups: &[EndpointId],
         sessions: &SessionEnd<T>,
         now: u64,
     ) -> Result<u32, AgentError> {
@@ -5493,7 +5494,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             let Half::Rx(rx) = half else {
                 continue;
             };
-            if self.is_control_endpoint(*endpoint) {
+            if control_groups.contains(endpoint) {
                 continue;
             }
             // An encrypted endpoint with receive shards: they receive, and
@@ -5539,7 +5540,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             .checked_add(self.drain_path_queues(sessions))
             .ok_or(overflow.clone())?;
         work = work
-            .checked_add(self.poll_control_groups(halves, now)?)
+            .checked_add(self.poll_control_groups(halves, control_groups, now)?)
             .ok_or(overflow)?;
         Ok(work)
     }
@@ -5734,18 +5735,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
         sent
     }
 
-    /// Whether `endpoint` is joined to a subscription's NAK control group.
-    fn is_control_endpoint(&self, endpoint: EndpointId) -> bool {
-        self.groups
-            .iter()
-            .any(|(.., control, _)| *control == endpoint)
-    }
-
     /// The control group endpoints' datagrams (RC-15): one
     /// `group_nak_budget` per cycle, spent by every datagram the backend
     /// consumed (dropped ones too). The first endpoint polled rotates each
-    /// cycle, so one busy group cannot starve the others. Returns the
-    /// datagrams consumed.
+    /// cycle, so one busy group cannot starve the others. One that no
+    /// subscription names yet, or any more, is read all the same: its NAKs
+    /// find no image (karyos#1695). Returns the datagrams consumed.
     ///
     /// # Errors
     ///
@@ -5753,11 +5748,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
     fn poll_control_groups<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
+        control_groups: &[EndpointId],
         now: u64,
     ) -> Result<u32, AgentError> {
         let overflow = AgentError::CountOverflow(AgentKind::Receiver);
         let count = halves.len();
-        if count == 0 || self.groups.is_empty() {
+        if count == 0 || control_groups.is_empty() {
             return Ok(0);
         }
         let start = self
@@ -5775,7 +5771,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             let Some((endpoint, Half::Rx(rx))) = halves.get_mut(at) else {
                 continue;
             };
-            if left == 0 || !self.is_control_endpoint(*endpoint) {
+            if left == 0 || !control_groups.contains(endpoint) {
                 continue;
             }
             let budget = Budget::new(

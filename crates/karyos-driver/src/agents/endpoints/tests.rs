@@ -228,6 +228,7 @@ fn an_agent_refuses_the_wrong_half() {
             reply,
             endpoint: EndpointId(9),
             seat: HalfSeat::Rx(Box::new(rx)),
+            control_group: false,
         })
         .unwrap();
     links
@@ -236,6 +237,7 @@ fn an_agent_refuses_the_wrong_half() {
             reply,
             endpoint: EndpointId(9),
             seat: HalfSeat::Tx(Box::new(tx)),
+            control_group: false,
         })
         .unwrap();
     agents.do_work(&mut halves, 0).unwrap();
