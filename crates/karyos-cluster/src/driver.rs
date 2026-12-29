@@ -795,7 +795,9 @@ pub trait ConsensusCore: Sized {
     /// The last [`Ready`]'s persistence is done.
     fn advance(&mut self, persisted: Persisted, log: &mut LogView<'_>);
 
-    /// The core's current term.
+    /// The core's current term. While it leads, the entries it proposes
+    /// carry this term, and no other node's do: the host finds the entry of
+    /// a client's request by it (karyos#1722).
     fn term(&self) -> u64;
 
     /// Whether the core leads its term.

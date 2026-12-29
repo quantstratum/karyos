@@ -241,9 +241,10 @@ fn test_delivery_a_restarted_server_rebuilds_its_container_from_the_log() {
 
 // Forwarding and unknown outcomes (karyos#686, part 3). The reference core
 // never changes leader, so a loss of leadership is played by `Deposable`:
-// the reference core, whose node can be told it no longer leads, in a
-// later term, while the core underneath goes on replicating. A request it
-// took may then still commit, which is the case an unknown outcome is for.
+// the reference core, whose node can be told it no longer leads, while the
+// core underneath goes on replicating. A request it took may then still
+// commit, which is the case an unknown outcome is for. Its term stays the
+// one its entries carry, which the node answers their clients by.
 
 mod deposable {
     use std::cell::Cell;
@@ -254,19 +255,16 @@ mod deposable {
 
     thread_local! {
         static DEPOSED: Cell<Option<NodeId>> = const { Cell::new(None) };
-        static TERMS: Cell<u64> = const { Cell::new(0) };
     }
 
     /// `node` stops leading, until [`restore`].
     pub fn depose(node: NodeId) {
         DEPOSED.with(|deposed| deposed.set(Some(node)));
-        TERMS.with(|terms| terms.set(terms.get() + 1));
     }
 
-    /// The deposed node leads again, in a later term.
+    /// The deposed node leads again.
     pub fn restore() {
         DEPOSED.with(|deposed| deposed.set(None));
-        TERMS.with(|terms| terms.set(terms.get() + 1));
     }
 
     fn deposed(node: NodeId) -> bool {
@@ -314,7 +312,7 @@ mod deposable {
         }
 
         fn term(&self) -> u64 {
-            self.inner.term() + TERMS.with(Cell::get)
+            self.inner.term()
         }
 
         fn leads(&self) -> bool {

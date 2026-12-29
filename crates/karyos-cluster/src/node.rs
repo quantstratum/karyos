@@ -12,9 +12,15 @@
 //!
 //! - **Proposing.** The node proposes through [`Propose`], which
 //!   [`Proposer`] implements for any [`ConsensusCore`]. A proposal is not
-//!   told its index: the node that took a request answers it when an
-//!   entry with the request's client, epoch and sequence applies
-//!   (decision E2).
+//!   told its index: the node that took a request answers it when the
+//!   entry it proposed for it applies, which is the next one of its own
+//!   term with the request's client, epoch and sequence (decision E2,
+//!   karyos#1722). An entry of an earlier leader answers nobody here.
+//! - **Refused when applied** (ADR-0122, decisions 3 and 6). A request the
+//!   container refuses as it applies is answered [`Answer::Refused`], and
+//!   a registration [`Delivery::RegisterRefused`]. The refusal is about
+//!   that one log entry: another entry of the same request may still
+//!   apply, and is answered on its own.
 //! - **Leader following** (decision D4). A follower that a client sends
 //!   to forwards the message to the leader its core names, once, with
 //!   the client's identity, epoch and sequence unchanged; the leader's
@@ -49,7 +55,7 @@
 //!   host as [`GuardChange`]s, in log order, for the agent's delivery loop
 //!   ([`crate::guard_delivery::GuardDelivery`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use karyos_archive::control::HoldState;
@@ -64,8 +70,8 @@ use crate::driver::{
 use crate::guards::{GuardEffect, GuardEntry, GuardTable};
 use crate::log::HoldSource;
 use crate::service::{
-    Applied, ApplyError, ClusteredService, ContainerConfig, Envelope, NotLeader, Propose,
-    ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot, SessionBounds,
+    Applied, ApplyError, ClusteredService, ContainerConfig, CoreRefusal, Envelope, NotLeader,
+    Propose, ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot, SessionBounds,
 };
 use crate::snapshot::{
     Section, SectionKind, SectionRead, SnapshotConfig, SnapshotError, SnapshotInfo, SnapshotStore,
@@ -169,8 +175,8 @@ pub enum Delivery<M> {
         /// The epoch.
         epoch: u64,
     },
-    /// No session opened: every slot is live, or the registration came
-    /// out of log order.
+    /// No session opened: every slot is live, the registration came out
+    /// of log order, or its entry is past a coordinated stop.
     RegisterRefused,
     /// A client's command.
     Request {
@@ -238,6 +244,11 @@ pub enum Answer {
     WindowFull,
     /// The identity applied before with another command (karyos#750).
     PayloadMismatch,
+    /// The container refused the request's entry when it applied, the same
+    /// on every replica (ADR-0122): that entry ran nothing. It says
+    /// nothing of another entry of the same request, which may still
+    /// apply.
+    Refused(CoreRefusal),
     /// The request's fate cannot be determined: it may or may not have
     /// been applied (decision D5). A server gives it for the requests it
     /// took when it stops leading; a client gives it when it cannot
@@ -336,6 +347,20 @@ fn pending_of(envelope: &Envelope<'_>) -> Option<Pending> {
     }
 }
 
+/// A registration or request this server proposed and has not answered.
+///
+/// It waits for one log entry: the first not yet applied of its term with
+/// its key. Only this server creates entries in a term it leads, in the
+/// order it proposes them, and the waiters are kept in that order, so the
+/// first waiter that matches an entry is the one proposed with it.
+#[derive(Debug, Clone, Copy)]
+struct Waiter {
+    key: Pending,
+    /// The term it was proposed in.
+    term: u64,
+    taker: Taker,
+}
+
 /// Who a server answers for a pending request: the node it sends the
 /// answer to, and the client, who differ for a forwarded request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,9 +427,10 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     fresh: S,
     config: ContainerConfig,
     container: ServiceContainer<S>,
-    /// Requests and registrations this server took, and who it answers.
-    /// Bounded by the session table: sessions times window.
-    pending: Vec<(Pending, Taker)>,
+    /// Requests and registrations this server proposed, and who it
+    /// answers, in the order of their entries: one for each entry not yet
+    /// applied, so a request sent twice waits twice.
+    pending: VecDeque<Waiter>,
     /// Whether the core led, and its term, at the end of the last duty.
     led: Option<u64>,
     /// The timer firings this server proposed while leading, by timer
@@ -570,7 +596,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             container,
             fresh: service,
             config,
-            pending: Vec::with_capacity(
+            pending: VecDeque::with_capacity(
                 usize::try_from(
                     u64::from(config.dedup.sessions).saturating_mul(u64::from(config.dedup.window)),
                 )
@@ -945,7 +971,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     pub fn pending_requests(&self) -> usize {
         self.pending
             .iter()
-            .filter(|(key, _)| matches!(key, Pending::Request(..)))
+            .filter(|waiter| matches!(waiter.key, Pending::Request(..)))
             .count()
     }
 
@@ -975,6 +1001,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let Some((core, log)) = self.running.as_mut() else {
             return;
         };
+        let term = core.term();
         let mut view = LogView::new(log).with_base(base);
         let refused = match self.container.propose_with(
             &envelope,
@@ -983,10 +1010,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         ) {
             Ok(()) => {
                 if let Some(key) = pending_of(&envelope) {
-                    match self.pending.iter_mut().find(|(held, _)| *held == key) {
-                        Some(held) => held.1 = taker,
-                        None => self.pending.push((key, taker)),
-                    }
+                    self.pending.push_back(Waiter { key, term, taker });
                 }
                 return;
             }
@@ -1087,10 +1111,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             .as_ref()
             .and_then(|(core, _)| core.leads().then(|| core.term()));
         if self.led.is_some() && self.led != now {
-            for (key, taker) in self.pending.drain(..) {
-                if let Pending::Request(client, epoch, sequence) = key {
+            for waiter in self.pending.drain(..) {
+                if let Pending::Request(client, epoch, sequence) = waiter.key {
                     let request = Request::new(client, epoch, sequence, sequence);
-                    out.push(taker.wrap(Delivery::Answer {
+                    out.push(waiter.taker.wrap(Delivery::Answer {
                         request,
                         answer: Answer::Unknown,
                     }));
@@ -1494,12 +1518,23 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             Ok(Envelope::Configuration(_)) => "configuration",
             _ => "unknown",
         };
-        let key = Envelope::decode(&entry.payload)
-            .ok()
-            .and_then(|envelope| pending_of(&envelope));
+        let envelope = Envelope::decode(&entry.payload).ok();
+        let key = envelope.as_ref().and_then(pending_of);
+        // The request, for the refusal of its entry: the container gives a
+        // refusal alone.
+        let requested = match envelope {
+            Some(Envelope::Request { request, .. }) => Some(request),
+            _ => None,
+        };
         // An answer is built for a taker waiting here, or a record: a
-        // replica that took nothing answers nothing.
-        let waiting = key.and_then(|key| self.pending.iter().position(|(held, _)| *held == key));
+        // replica that took nothing answers nothing. The entry this server
+        // proposed for a waiter is of the waiter's term: an earlier
+        // leader's entry of the same request is another one.
+        let waiting = key.and_then(|key| {
+            self.pending
+                .iter()
+                .position(|waiter| waiter.key == key && waiter.term == entry.term)
+        });
         let answers = waiting.is_some() || self.records;
         let answer = match self.container.apply(entry) {
             Ok(Applied::Registered(registered)) => Some(match registered {
@@ -1512,6 +1547,16 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 request,
                 answer: Answer::of(outcome, &mut self.replies),
             }),
+            // The entry was refused, the same on every replica: its client
+            // is told so (ADR-0122, decisions 3 and 6; karyos#1722).
+            Ok(Applied::CoreRefused(refusal)) if answers => match (requested, key) {
+                (Some(request), _) => Some(Delivery::Answer {
+                    request,
+                    answer: Answer::Refused(refusal),
+                }),
+                (None, Some(Pending::Register(_))) => Some(Delivery::RegisterRefused),
+                _ => None,
+            },
             Ok(Applied::Guard { index, effects, .. }) if self.guards => {
                 self.guard_changes.push(GuardChange::Applied {
                     index,
@@ -1537,8 +1582,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 .push((entry.index, entry.term, fnv1a(&entry.payload)));
         }
         if let (Some(at), Some(answer)) = (waiting, answer) {
-            let (_, taker) = self.pending.swap_remove(at);
-            out.push(taker.wrap(answer));
+            // The order of the others stays: it is that of their entries.
+            if let Some(waiter) = self.pending.remove(at) {
+                out.push(waiter.taker.wrap(answer));
+            }
         }
     }
 

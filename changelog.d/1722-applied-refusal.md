@@ -1,0 +1,17 @@
+### Fixed
+
+- A Cluster node answers a request that the container refuses as its log
+  entry applies (ADR-0122: a command the active version cannot run, or an
+  entry past a coordinated stop) with that refusal,
+  `node::Answer::Refused`, and a registration past a stop with
+  `Delivery::RegisterRefused`. Before, the client got no answer, or
+  `Unknown` once the server stopped leading. Each waiting client is now
+  tied to the log entry proposed for it, so an earlier leader's entry of the
+  same request does not answer it, and a request sent twice is answered for
+  each entry. `karyos::cluster` gains `Answer::Refused`,
+  `Event::Refused`, `CoreRefusal` and `ActiveVersion`; an exhaustive
+  match on `Event` needs the new variant. The request stays open after a
+  refusal, may be retried, and accepts a later outcome. The C ABI has no
+  code for it yet and reports `KARYOS_CLUSTER_EVENT_UNKNOWN` with
+  `KARYOS_E_OUTCOME_UNKNOWN`; an outcome it does not know is no longer
+  reported as an applied reply (karyos#1722).

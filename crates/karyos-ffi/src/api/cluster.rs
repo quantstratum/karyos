@@ -547,8 +547,13 @@ fn record(id: u64, epoch: Option<u64>, bounds: Option<Bounds>, event: Event) -> 
                 ),
                 Answer::PayloadMismatch => (ReplyKind::PayloadMismatch, Status::PayloadMismatch, 0),
                 // The client reports these as events of their own; an
-                // answer a later client adds is no outcome this ABI names.
-                _ => (ReplyKind::Applied, Status::Unknown, 0),
+                // answer a later client adds is no outcome this ABI names:
+                // unknown, never a reply it did not get.
+                _ => {
+                    out.kind = Kind::Unknown;
+                    out.status = Status::OutcomeUnknown;
+                    return out;
+                }
             };
             out.reply = Some(reply);
             out.status = status;
@@ -603,6 +608,13 @@ fn record(id: u64, epoch: Option<u64>, bounds: Option<Bounds>, event: Event) -> 
             out.status = Status::OutOfOrder;
             out.sequence = sequence;
             out.value = expected;
+        }
+        // No code of its own in this ABI yet (karyos#1722): the request
+        // stays open, which is what an unknown outcome says.
+        Event::Refused { sequence, .. } => {
+            out.kind = Kind::Unknown;
+            out.status = Status::OutcomeUnknown;
+            out.sequence = sequence;
         }
         Event::NoLeader { sequence } => {
             out.kind = Kind::NoLeader;
@@ -937,6 +949,29 @@ mod tests {
             window,
             response_bytes: 64,
             ttl_ns: 1_000,
+        }
+    }
+
+    /// An outcome this ABI has no code for is an unknown one, with no
+    /// reply: never an applied reply (karyos#1722).
+    #[test]
+    fn an_outcome_without_a_code_is_reported_unknown() {
+        let refusal = karyos_cluster::service::CoreRefusal::PastStop;
+        for event in [
+            Event::Refused {
+                sequence: 3,
+                refusal,
+            },
+            Event::Completed {
+                sequence: 3,
+                answer: Answer::Refused(refusal),
+            },
+        ] {
+            let record = record(9, Some(7), None, event);
+            assert_eq!(record.kind, Kind::Unknown);
+            assert_eq!(record.status, Status::OutcomeUnknown);
+            assert_eq!(record.reply, None);
+            assert_eq!((record.client, record.epoch, record.sequence), (9, 7, 3));
         }
     }
 

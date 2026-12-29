@@ -22,6 +22,7 @@ use karyos_cluster::client::{
 };
 use karyos_cluster::cluster_identity::ClusterId;
 use karyos_cluster::dedup::{DedupConfig, Outcome, Registered, Request, SessionTable};
+use karyos_cluster::service::CoreRefusal;
 use karyos_sys::alloc_count::{CountingAllocator, count_allocations};
 
 #[global_allocator]
@@ -373,6 +374,45 @@ fn the_advertised_window_is_read_and_held_to() {
         apply(&mut table, again.request, 4, &mut applied),
         Answer::Applied
     );
+}
+
+/// A refused log entry (ADR-0122, karyos#1722) is no outcome of its
+/// request: the caller hears of it typed, the request keeps its place and
+/// the lowest unanswered sequence, a retry is the same request, and a
+/// later answer to either attempt completes it.
+#[test]
+fn a_refused_entry_leaves_its_request_open() {
+    let refusal = CoreRefusal::PastStop;
+    let refused = Reply::Outcome(Answer::Refused(refusal));
+    for attempt_answered in [0, 1] {
+        let (_, _, mut client) = registered(4);
+        let first = client.submit().unwrap();
+        let seen = events(|sink| client.replied(first.key, live(1), refused, sink));
+        assert_eq!(
+            seen,
+            vec![Event::Refused {
+                sequence: 0,
+                refusal
+            }]
+        );
+        let second = client.submit().unwrap();
+        assert_eq!(second.request.lowest_unanswered, 0);
+        let again = client.retry(0).unwrap();
+        assert_eq!(again.request, first.request);
+        // The first attempt's refusal, late, does not speak for the second.
+        assert!(events(|sink| client.replied(first.key, live(1), refused, sink)).is_empty());
+        let key = [first.key, again.key][attempt_answered];
+        let applied = Reply::Outcome(Answer::Applied);
+        let seen = events(|sink| client.replied(key, live(1), applied, sink));
+        assert_eq!(
+            seen,
+            vec![Event::Completed {
+                sequence: 0,
+                answer: Answer::Applied
+            }]
+        );
+        assert_eq!(client.submit().unwrap().request.lowest_unanswered, 1);
+    }
 }
 
 /// Sequences 0 and 1 delivered in reverse, under a log of an earlier

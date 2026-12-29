@@ -511,7 +511,8 @@ impl NotLeader {
 /// implements it (design decisions D1 and E2 of karyos#686). A proposal
 /// is not told its index: its answer is found when the entry applies, by
 /// the request's client, epoch and sequence, which a forward and a retry
-/// share.
+/// share, and by the entry's term, in which only this node proposes, in
+/// log order.
 pub trait Propose {
     /// Appends `payload` as a new entry, if this node leads.
     ///
