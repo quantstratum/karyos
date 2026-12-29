@@ -69,93 +69,148 @@ fn encrypted() -> Layout {
     }
 }
 
-/// Two receivers, each subscribed on its own unicast channel with its own
-/// pairwise key, and one publisher listing both, in that order, with each
-/// destination's key: every message reaches both, in order, exactly once,
-/// sealed toward each under its own establishment.
-fn both_receivers_get_every_message(layout: &Layout) {
-    const COUNT: u32 = 48;
-
-    let mut subscribers = Vec::new();
-    let mut addresses = Vec::new();
-    for (key_id, receiver_id, name, file) in &layout.receivers {
-        let files = [
-            (
-                if layout.class == "encrypted" {
-                    "13-1.key"
-                } else {
-                    "3-1.key"
-                },
-                layout.channel.as_str(),
-            ),
-            (*name, file.as_str()),
-        ];
-        let (mut subscriber, keys) = keyed(&files);
-        let channel = parsed(&format!(
-            "karyos:udp?endpoint=127.0.0.1:0|interface=127.0.0.1|security={}|channel-key={}|channel-id=7|publisher-id=5|pairwise-key={key_id}|receiver-id={receiver_id}",
-            layout.class, layout.channel_key_id
-        ));
-        subscriber
-            .add_network_subscription_as(STREAM, &channel, identity(*receiver_id))
-            .unwrap();
-        addresses.push(subscriber.network_subscription_address(STREAM).unwrap());
-        subscribers.push((subscriber, keys));
+/// The authenticated files, on a channel that does not name them.
+fn trusted() -> Layout {
+    Layout {
+        class: "trusted",
+        ..authenticated()
     }
-    let [(first_key, ..), (second_key, ..)] = &layout.receivers;
-    let channel = parsed(&format!(
-        "karyos:udp?destinations={};{}|interface=127.0.0.1|security={}|channel-key={}|channel-id=7|publisher-id=5|pairwise-key={first_key};{second_key}|receiver-id={RECEIVER};{SECOND}",
-        addresses[0], addresses[1], layout.class, layout.channel_key_id
-    ));
-    let mut publisher_files = vec![(
-        if layout.class == "encrypted" {
+}
+
+impl Layout {
+    /// The channel at `destinations` (its URI parameter), protected with the
+    /// pairwise keys and receiver identities of `receivers`.
+    fn channel(
+        &self,
+        destinations: &str,
+        receivers: &[(u32, u64, &'static str, String)],
+    ) -> UdpConfig {
+        let base = format!("karyos:udp?{destinations}|interface=127.0.0.1");
+        if self.class == "trusted" {
+            return parsed(&base);
+        }
+        let joined = |values: Vec<String>| values.join(";");
+        let keys = joined(receivers.iter().map(|(key, ..)| key.to_string()).collect());
+        let ids = joined(receivers.iter().map(|(_, id, ..)| id.to_string()).collect());
+        parsed(&format!(
+            "{base}|security={}|channel-key={}|channel-id=7|publisher-id=5|pairwise-key={keys}|receiver-id={ids}",
+            self.class, self.channel_key_id
+        ))
+    }
+
+    /// The channel key file and those of `receivers`.
+    fn files<'a>(
+        &'a self,
+        receivers: &'a [(u32, u64, &'static str, String)],
+    ) -> Vec<(&'a str, &'a str)> {
+        let channel = if self.class == "encrypted" {
             "13-1.key"
         } else {
             "3-1.key"
-        },
-        layout.channel.as_str(),
-    )];
-    for (_, _, name, file) in &layout.receivers {
-        publisher_files.push((*name, file.as_str()));
+        };
+        std::iter::once((channel, self.channel.as_str()))
+            .chain(
+                receivers
+                    .iter()
+                    .map(|(_, _, name, file)| (*name, file.as_str())),
+            )
+            .collect()
     }
-    let (mut publisher, _pub_keys) = keyed(&publisher_files);
-    let handle = publisher
-        .add_network_publication(aggregate(STREAM), &channel)
-        .unwrap();
-    let [(first, _), (second, _)] = &mut subscribers[..] else {
-        unreachable!()
+}
+
+/// How a publication names its receivers.
+#[derive(Debug, Clone, Copy)]
+enum Shape {
+    /// One destination, not in a list.
+    Unicast,
+    /// A manual list of the first so many receivers.
+    List(usize),
+}
+
+/// The receivers of `shape`, each subscribed on its own unicast channel with
+/// its own pairwise key, and one publisher toward them, in that order, with
+/// each destination's key: each of `count` messages reaches every one, in
+/// order, exactly once, sealed toward each under its own establishment. At
+/// most `ahead` messages are on their way at a time. Returns the publication's
+/// `network frames sent` and `network bytes sent`.
+fn every_receiver_gets_every_message(
+    layout: &Layout,
+    shape: Shape,
+    count: u32,
+    ahead: u32,
+) -> [u64; 2] {
+    let receivers = match shape {
+        Shape::Unicast => &layout.receivers[..1],
+        Shape::List(len) => &layout.receivers[..len],
     };
-    let mut images = [None, None];
+    let class = layout.class;
+    let mut subscribers = Vec::new();
+    let mut addresses = Vec::new();
+    for receiver in receivers {
+        let one = std::slice::from_ref(receiver);
+        let (mut subscriber, _keys) = keyed(&layout.files(one));
+        subscriber
+            .add_network_subscription_as(
+                STREAM,
+                &layout.channel("endpoint=127.0.0.1:0", one),
+                identity(receiver.1),
+            )
+            .unwrap();
+        let address = subscriber.network_subscription_address(STREAM).unwrap();
+        addresses.push(address.to_string());
+        subscribers.push(subscriber);
+    }
+    let destinations = match shape {
+        Shape::Unicast => format!("endpoint={}", addresses[0]),
+        Shape::List(_) => format!("destinations={}", addresses.join(";")),
+    };
+    let (mut publisher, _keys) = keyed(&layout.files(receivers));
+    let handle = publisher
+        .add_network_publication(aggregate(STREAM), &layout.channel(&destinations, receivers))
+        .unwrap();
+    let state = |drivers: &[&mut EmbeddedDriver]| {
+        let publisher = drivers[0].net.as_ref().unwrap();
+        let receivers: Vec<_> = drivers[1..]
+            .iter()
+            .map(|driver| driver.net.as_ref().unwrap().receiver_counters())
+            .collect();
+        format!(
+            "sender {:?}\nreceivers {receivers:?}\nagents {}",
+            publisher.sender_counters(),
+            publisher.agent_counters()
+        )
+    };
+    let mut drivers: Vec<&mut EmbeddedDriver> = std::iter::once(&mut publisher)
+        .chain(&mut subscribers)
+        .collect();
+    let mut images = Vec::new();
     assert!(
-        pump(&mut [&mut publisher, first, second], |drivers| {
-            images[0] = drivers[1].network_image(STREAM, 1);
-            images[1] = drivers[2].network_image(STREAM, 1);
-            images.iter().all(Option::is_some)
+        pump(&mut drivers, |drivers| {
+            images = drivers[1..]
+                .iter()
+                .filter_map(|driver| driver.network_image(STREAM, 1))
+                .collect();
+            images.len() == receivers.len()
         }),
-        "{}: a destination never established: {images:?}\nsender {:?}\nr1 {:?}\nr2 {:?}\nagents {}",
-        layout.class,
-        publisher.net.as_ref().unwrap().sender_counters(),
-        first.net.as_ref().unwrap().receiver_counters(),
-        second.net.as_ref().unwrap().receiver_counters(),
-        publisher.net.as_ref().unwrap().agent_counters()
+        "{class}, {shape:?}: a destination never established: {images:?}\n{}",
+        state(&drivers)
     );
-    let mut readers = [
-        first
-            .subscribe_aggregate(&images[0].unwrap(), Role::Required)
-            .unwrap(),
-        second
-            .subscribe_aggregate(&images[1].unwrap(), Role::Required)
-            .unwrap(),
-    ];
-    let mut lane = publisher
+    let mut readers: Vec<_> = drivers[1..]
+        .iter_mut()
+        .zip(&images)
+        .map(|(driver, image)| driver.subscribe_aggregate(image, Role::Required).unwrap())
+        .collect();
+    let mut lane = drivers[0]
         .publication(handle.lane(Lane::ZERO).unwrap())
         .unwrap();
-    let (mut sent, mut seen) = (0_u32, [0_u32; 2]);
+    let (mut sent, mut seen) = (0_u32, vec![0_u32; receivers.len()]);
     let budget = Budget {
         work: 256,
         bytes: 1 << 22,
     };
-    let delivered = pump(&mut [&mut publisher, first, second], |_| {
-        while sent < COUNT {
+    let delivered = pump(&mut drivers, |_| {
+        let slowest = seen.iter().copied().min().unwrap();
+        while sent < count.min(slowest.saturating_add(ahead)) {
             let mut payload = [0_u8; 160];
             payload[..4].copy_from_slice(&sent.to_le_bytes());
             match lane.offer(&payload).unwrap() {
@@ -173,27 +228,58 @@ fn both_receivers_get_every_message(layout: &Layout) {
                 budget,
             );
         }
-        seen == [COUNT; 2]
+        seen.iter().all(|seen| *seen == count)
     });
     assert!(
         delivered,
-        "{}: {seen:?} of {COUNT} delivered\nsender {:?}\nr1 {:?}\nr2 {:?}\nagents {}",
-        layout.class,
-        publisher.net.as_ref().unwrap().sender_counters(),
-        first.net.as_ref().unwrap().receiver_counters(),
-        second.net.as_ref().unwrap().receiver_counters(),
-        publisher.net.as_ref().unwrap().agent_counters()
+        "{class}, {shape:?}: {seen:?} of {count} delivered\n{}",
+        state(&drivers)
     );
+    // The sender stores its cells at the end of its cycle.
+    let _ = drivers[0].do_work().unwrap();
+    ["network frames sent", "network bytes sent"].map(|label| {
+        let cells = crate::net::e2e::cells(drivers[0], label);
+        assert_eq!(cells.len(), 1, "{label}");
+        cells[0].0
+    })
 }
 
 #[test]
 fn an_authenticated_manual_list_seals_toward_each_destination_under_its_own_key() {
-    both_receivers_get_every_message(&authenticated());
+    every_receiver_gets_every_message(&authenticated(), Shape::List(2), 48, 48);
 }
 
 #[test]
 fn an_encrypted_manual_list_seals_toward_each_destination_under_its_own_key() {
-    both_receivers_get_every_message(&encrypted());
+    every_receiver_gets_every_message(&encrypted(), Shape::List(2), 48, 48);
+}
+
+/// karyos#1724: `network bytes sent` counts the datagrams as they are sent,
+/// with their envelope, whether the publication has a list of destinations or
+/// not, and once whatever the number of destinations. One message at a time,
+/// so each is a datagram of its own in every run.
+#[test]
+fn the_bytes_sent_include_the_envelope_with_and_without_a_list() {
+    use karyos_protocol::protection::aes_gcm_siv;
+
+    const COUNT: u32 = 8;
+    /// A 32 byte header and the payload.
+    const FRAME: usize = 32 + 160;
+    for (layout, envelope) in [
+        (trusted(), 0),
+        (authenticated(), crate::wire_auth::ENVELOPE_LEN),
+        (encrypted(), aes_gcm_siv::ENVELOPE_LEN),
+    ] {
+        let bytes = u64::from(COUNT) * u64::try_from(FRAME + envelope).unwrap();
+        for shape in [Shape::Unicast, Shape::List(1), Shape::List(2)] {
+            assert_eq!(
+                every_receiver_gets_every_message(&layout, shape, COUNT, 1),
+                [u64::from(COUNT), bytes],
+                "{}, {shape:?}",
+                layout.class
+            );
+        }
+    }
 }
 
 /// The forms still refused, typed, before anything exists: a dynamic
