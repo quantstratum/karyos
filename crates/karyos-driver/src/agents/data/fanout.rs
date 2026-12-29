@@ -536,6 +536,14 @@ pub(super) struct Fanout {
         karyos_protocol::network::Alias,
         karyos_protocol::network::Identity,
     )>,
+    /// The repair datagrams submitted to its destinations and the NAKs their
+    /// repair paths took in ([`RepairCounts::naks`]), summed as they happen:
+    /// the publication's cells read them every cycle without a visit to each
+    /// target, and keep what a retired one had (karyos#1720).
+    ///
+    /// [`RepairCounts::naks`]: crate::agents::repair::RepairCounts::naks
+    pub(super) retransmits: u64,
+    pub(super) naks: u64,
     /// What a target's lane sender is built with.
     drr: DrrConfig,
     mtu: usize,
@@ -746,6 +754,8 @@ impl Fanout {
             rotation: 0,
             backpressure: false,
             repair: None,
+            retransmits: 0,
+            naks: 0,
             drr,
             mtu,
             protected: None,
@@ -2588,18 +2598,22 @@ impl<T: StreamTerms> Outbound<T> {
         let lane = usize::from(nak.range.lane.get());
         let lanes = u8::try_from(self.readers.len()).unwrap_or(u8::MAX);
         let reader = self.readers.get(lane);
-        let Some(target) = self
-            .fanout
-            .as_deref_mut()
-            .and_then(|fanout| fanout.target_at(source))
-        else {
+        let Some(fanout) = self.fanout.as_deref_mut() else {
+            return NakOutcome::Dropped;
+        };
+        let Some(target) = fanout.target_at(source) else {
             return NakOutcome::Dropped;
         };
         let sent_high = target.lanes.get(lane).map_or(0, |track| track.high);
-        match target.repair.as_deref_mut() {
-            Some(repair) => repair.nak_on(nak, (requester, 0, true), reader, sent_high, lanes, now),
-            None => NakOutcome::Dropped,
+        let Some(repair) = target.repair.as_deref_mut() else {
+            return NakOutcome::Dropped;
+        };
+        let before = repair.counts().naks();
+        let outcome = repair.nak_on(nak, (requester, 0, true), reader, sent_high, lanes, now);
+        if let (Some(before), Some(after)) = (before, repair.counts().naks()) {
+            fanout.naks = fanout.naks.saturating_add(after.saturating_sub(before));
         }
+        outcome
     }
 
     /// Serves each destination's repairs on `tx` within `budget`, from a
@@ -2727,10 +2741,9 @@ impl<T: StreamTerms> Outbound<T> {
                     track.high = track.high.max(repair.catch_up_through(lane));
                 }
             }
-            target.counters.repairs = target
-                .counters
-                .repairs
-                .saturating_add(after.submitted.saturating_sub(before.submitted));
+            let submitted = after.submitted.saturating_sub(before.submitted);
+            target.counters.repairs = target.counters.repairs.saturating_add(submitted);
+            fanout.retransmits = fanout.retransmits.saturating_add(submitted);
             frames = report
                 .lanes
                 .iter()
@@ -3506,6 +3519,95 @@ mod tests {
             }
         });
         assert_eq!((replies.len(), dropped), (held, 0));
+    }
+
+    /// karyos#1720: the publication's NAK sum takes the outcomes that count
+    /// without a list, and no other: a NAK that made a job, joined one or
+    /// found the table full does, one answered with an ERR or from a source
+    /// that is no destination does not. A removal takes nothing from it, and
+    /// a NAK allocates nothing.
+    #[test]
+    fn the_nak_sum_counts_the_outcomes_that_count_without_a_list() {
+        use crate::agents::repair::{NakOutcome, RepairConfig};
+        use crate::repair::admission::Requester;
+        use karyos_protocol::frame::Lane;
+        use karyos_protocol::network::{Nak, NakRange, Receiver};
+
+        const FRAME: u32 = 1056;
+        let addresses =
+            [4000, 4001, 4002].map(|port: u16| SocketAddr::from(([127, 0, 0, 1], port)));
+        let mut outbound = fanned(addresses[0]);
+        outbound.reliable = true;
+        assert_eq!(
+            outbound.change_destination(addresses[1], true, 0, 0),
+            DestinationChange::Added
+        );
+        // One job for each destination.
+        let mut config = RepairConfig::default();
+        config.jobs.repair_jobs = DEFAULT_MAX_DESTINATIONS;
+        let (_, term, alias, identity) = repairing();
+        outbound.enable_repair(&config, term, identity).unwrap();
+        for target in &mut outbound.fanout.as_deref_mut().unwrap().targets {
+            target.lanes[0].high = u64::from(4 * FRAME);
+        }
+        let member = Requester::Member {
+            join: 0,
+            consumption: 0,
+            window: 1 << 20,
+        };
+        let nak = |outbound: &mut Outbound, from: SocketAddr, frame: u32| {
+            let nak = Nak {
+                alias,
+                identity,
+                receiver: Receiver {
+                    receiver_boot_id: [7, 8],
+                    receiver_id: 1,
+                },
+                range: NakRange {
+                    lane: Lane::ZERO,
+                    length: FRAME,
+                    start: u64::from(frame * FRAME),
+                },
+            };
+            let (outcome, allocations) = karyos_sys::alloc_count::count_allocations(|| {
+                outbound.nak_at(from, &nak, member, (0, true), 1)
+            });
+            assert_eq!(allocations, 0);
+            (outcome, outbound.fanout.as_deref().unwrap().naks)
+        };
+        let [first, second, stranger] = addresses;
+        assert_eq!(nak(&mut outbound, first, 0), (NakOutcome::Queued, 1));
+        assert_eq!(nak(&mut outbound, first, 0), (NakOutcome::Queued, 2));
+        assert_eq!(nak(&mut outbound, first, 2), (NakOutcome::Dropped, 3));
+        assert_eq!(nak(&mut outbound, second, 0), (NakOutcome::Queued, 4));
+        assert!(matches!(
+            nak(&mut outbound, second, 4),
+            (NakOutcome::Reply(_), 4)
+        ));
+        assert_eq!(nak(&mut outbound, stranger, 0), (NakOutcome::Dropped, 4));
+        let paths: Vec<_> = outbound
+            .destination_catch_ups()
+            .into_iter()
+            .map(|(_, _, _, counts)| counts.unwrap())
+            .collect();
+        assert_eq!(
+            (
+                paths[0].jobs_created,
+                paths[0].jobs_joined,
+                paths[0].jobs_full
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(paths[1].naks(), Some(1));
+
+        assert_eq!(
+            outbound.change_destination(first, false, 0, 0),
+            DestinationChange::Removed
+        );
+        assert_eq!(nak(&mut outbound, first, 0), (NakOutcome::Dropped, 4));
+        outbound.removal_reported(first, 0);
+        assert_eq!(outbound.fanout.as_deref().unwrap().targets.len(), 1);
+        assert_eq!(nak(&mut outbound, second, 0), (NakOutcome::Queued, 5));
     }
 
     /// A multi-destination publication of one lane toward `first`.

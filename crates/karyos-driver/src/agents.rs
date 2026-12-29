@@ -1885,7 +1885,9 @@ pub(crate) const SENDER_CELLS: [&str; 38] = [
 /// (`quantstratum-docs: karyos/design/management-agent-gap-analysis.md`,
 /// M2b), keyed by its stream's registration: datagrams and their bytes
 /// staged for sending (PAD and ABORTED records included), repair
-/// datagrams submitted, and NAKs received.
+/// datagrams submitted, and NAKs received. With a list of destinations the
+/// last two are sums over them, those that left included (karyos#1720), and
+/// a datagram is counted as staged once, not once for each.
 pub(crate) const PUBLICATION_CELLS: [&str; 19] = [
     "network frames sent",
     "network bytes sent",
@@ -2435,6 +2437,22 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
             .outbound(index)
             .map(data::Outbound::destination_counters)
             .unwrap_or_default()
+    }
+
+    /// What the repair path of each destination of its `index`-th
+    /// publication counted (tests).
+    #[cfg(test)]
+    pub(crate) fn destination_repairs(
+        &self,
+        index: usize,
+    ) -> Vec<(std::net::SocketAddr, repair::RepairCounts)> {
+        self.role
+            .outbound(index)
+            .map(data::Outbound::destination_catch_ups)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(address, _, _, counts)| Some((address, counts?)))
+            .collect()
     }
 
     /// The repair jobs of its `index`-th publication's destinations,

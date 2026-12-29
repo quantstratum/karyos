@@ -241,6 +241,14 @@ impl RouteRepairCounts {
 }
 
 impl RepairCounts {
+    /// The NAKs the repair path took in, whatever became of them: every one
+    /// its admission passed. `None` past `u64::MAX`.
+    pub(crate) fn naks(&self) -> Option<u64> {
+        [self.jobs_joined, self.lingering, self.jobs_full]
+            .into_iter()
+            .try_fold(self.jobs_created, u64::checked_add)
+    }
+
     fn bump(&mut self, field: fn(&mut Self) -> &mut u64) {
         let count = field(self);
         match count.checked_add(1) {
