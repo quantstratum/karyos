@@ -10,7 +10,7 @@
 )]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use karyos_protocol::channel::{Destination, Interface, Security, UdpConfig};
 use karyos_protocol::network::{Control, Datagram, classify};
@@ -3216,9 +3216,19 @@ fn a_refused_publication_does_not_report_endpoint_failed_admission() {
         let (endpoints, links) = net.endpoints_mut();
         endpoints.reset(links, endpoint).unwrap();
     }
-    until(&mut driver, |driver| {
-        driver.network_publication_state(&first) == Some(NetworkPublicationState::EndpointFailed)
-    });
+    // The reset timeout can exceed 0.6 s on a loaded macOS runner; use a
+    // wall-clock bound instead of a fixed iteration count (karyos#1571).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let _ = driver.do_work().unwrap();
+        if driver.network_publication_state(&first)
+            == Some(NetworkPublicationState::EndpointFailed)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for EndpointFailed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let net = driver.net.as_ref().unwrap();
     let admission = net.publication_admission(refused.registration());
     assert_ne!(

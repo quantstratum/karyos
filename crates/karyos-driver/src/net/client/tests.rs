@@ -841,7 +841,7 @@ fn subscription_endpoint_failed_state_is_restored_after_a_lap() {
 }
 
 /// karyos#1571: when two clients subscribe to the same endpoint URI, both see
-/// `true` once the endpoint fails — the event carries each client's own
+/// `true` once the endpoint fails: the event carries each client's own
 /// registration, so the second-client guard passes for each.
 #[test]
 fn two_subscriptions_to_the_same_endpoint_both_read_true_when_the_endpoint_fails() {
