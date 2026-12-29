@@ -73,6 +73,21 @@
 //! host's load through the run.
 //!
 //! ```text
+//! karyos-bench fanout [--kind fanout|plain|guarded] [--destinations <n>]
+//!              [--message <bytes>] [--messages <n>] [--warmup <n>]
+//!              [--rate <messages/s>|max] [--term-length <bytes>]
+//!              [--receiver-threads <n>] [--runs <n>] [--record <file>]
+//! karyos-bench fanout-cell [--reads <n>] [--period-ns <ns>] [--record <file>]
+//! karyos-bench fanout-compare --old <file> --again <file> --new <file>
+//! ```
+//!
+//! times the copies of a publication to several destinations (`fanout.rs`), one
+//! line of JSON for each run in `--record`; counts the reads of a close
+//! acknowledgement that find no whole value; and compares two builds. A run that
+//! does not count, or a comparison that finds the new build slower or gives no
+//! verdict, ends with exit status 1.
+//!
+//! ```text
 //! karyos-bench soak --mode embedded|ipc-process --duration <dur>
 //!              [--seed <u64>] [--rate <messages/s>] [--term-length <bytes>]
 //!              [--stall <dur>] [--sample-interval <dur>]
@@ -427,6 +442,115 @@ fn enc_cost_command(args: &[String]) -> Result<String, String> {
     }
     out.push_str(&result.csv(&backend, index));
     Ok(out)
+}
+
+/// The value of `flag`, as a number.
+fn number<T: std::str::FromStr>(flag: &str, value: &str) -> Result<T, String> {
+    value.parse().map_err(|_| format!("bad {flag} {value}"))
+}
+
+/// Appends `line` to `path`, if there is one.
+fn append(path: Option<&PathBuf>, line: &str) -> Result<(), String> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| writeln!(file, "{line}"))
+        .map_err(|cause| format!("{}: {cause}", path.display()))
+}
+
+/// `karyos-bench fanout ...`: whether every run counts.
+fn fanout_command(args: &[String], out: &mut impl Write) -> Result<bool, String> {
+    use karyos_bench::fanout::{Config, Kind, run};
+    let (mut kind, mut destinations) = (Kind::Fanout, 1);
+    let mut rest: Vec<(&str, &str)> = Vec::new();
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--kind" => kind = Kind::parse(value).ok_or_else(|| format!("bad --kind {value}"))?,
+            "--destinations" => destinations = number(flag, value)?,
+            _ => rest.push((flag, value)),
+        }
+    }
+    let mut config = Config::new(kind, destinations);
+    let (mut runs, mut record) = (1u32, None);
+    for (flag, value) in rest {
+        match flag {
+            "--message" => config.message = number(flag, value)?,
+            "--messages" => config.messages = number(flag, value)?,
+            "--warmup" => config.warmup = number(flag, value)?,
+            "--rate" if value == "max" => config.rate = None,
+            "--rate" => config.rate = Some(number(flag, value)?),
+            "--term-length" => config.term_length = number(flag, value)?,
+            "--receiver-threads" => config.receiver_threads = number(flag, value)?,
+            "--runs" => runs = number(flag, value)?,
+            "--record" => record = Some(PathBuf::from(value)),
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    karyos_bench::enc_cost::timing_build(cfg!(feature = "alloc-count")).map_err(|e| e.0)?;
+    let labels = Labels::detect();
+    let mut all = true;
+    for _ in 0..runs {
+        let outcome = run(&config).map_err(|e| e.0)?;
+        let _ = write!(out, "{}", outcome.text(&labels));
+        append(record.as_ref(), &outcome.line(&labels))?;
+        all &= outcome.counts();
+    }
+    Ok(all)
+}
+
+/// `karyos-bench fanout-cell ...`.
+fn fanout_cell_command(args: &[String], out: &mut impl Write) -> Result<bool, String> {
+    use karyos_bench::fanout::cell::{Config, run};
+    let mut config = Config {
+        reads: 1_000_000,
+        period_ns: 1_000,
+    };
+    let mut record = None;
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--reads" => config.reads = number(flag, value)?,
+            "--period-ns" => config.period_ns = number(flag, value)?,
+            "--record" => record = Some(PathBuf::from(value)),
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    karyos_bench::enc_cost::timing_build(cfg!(feature = "alloc-count")).map_err(|e| e.0)?;
+    let outcome = run(config).map_err(|e| e.0)?;
+    let _ = writeln!(out, "{outcome}");
+    append(record.as_ref(), &outcome.line(&Labels::detect()))?;
+    Ok(true)
+}
+
+/// `karyos-bench fanout-compare ...`: whether no configuration is slower and each
+/// has a verdict.
+fn fanout_compare_command(args: &[String], out: &mut impl Write) -> Result<bool, String> {
+    use karyos_bench::fanout::compare::{Verdict, compare};
+    let [old_flag, old, again_flag, again, new_flag, new] = args else {
+        return Err("fanout-compare needs --old, --again and --new, in this order".to_string());
+    };
+    if [old_flag, again_flag, new_flag].map(String::as_str) != ["--old", "--again", "--new"] {
+        return Err("fanout-compare needs --old, --again and --new, in this order".to_string());
+    }
+    let read = |path: &String| std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"));
+    let rows = compare(&read(old)?, &read(again)?, &read(new)?);
+    if rows.is_empty() {
+        return Err("no record of a fan-out in these files".to_string());
+    }
+    for row in &rows {
+        let _ = writeln!(out, "{row}");
+    }
+    let _ = writeln!(out, "{}", karyos_bench::fanout::LIMITS);
+    Ok(rows
+        .iter()
+        .all(|row| matches!(row.verdict, Verdict::Within | Verdict::Faster)))
 }
 
 /// `karyos-bench timeouts <probe> ...`: one probe, its report on `out`.
@@ -812,6 +936,24 @@ fn main() -> ExitCode {
             }
             Err(message) => {
                 let _ = writeln!(err, "karyos-bench enc-cost: {message}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if let Some(command @ ("fanout" | "fanout-cell" | "fanout-compare")) =
+        args.first().map(String::as_str)
+    {
+        let rest = args.get(1..).unwrap_or_default();
+        let done = match command {
+            "fanout" => fanout_command(rest, &mut out),
+            "fanout-cell" => fanout_cell_command(rest, &mut out),
+            _ => fanout_compare_command(rest, &mut out),
+        };
+        return match done {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(message) => {
+                let _ = writeln!(err, "karyos-bench {command}: {message}");
                 ExitCode::from(2)
             }
         };
