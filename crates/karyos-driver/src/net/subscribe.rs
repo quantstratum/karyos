@@ -46,7 +46,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use karyos_io::backend::driver::Backend;
 use karyos_io::sockets::endpoint::{DEFAULT_MULTICAST_TTL, InterfaceSel, MulticastConfig};
-use karyos_io::sockets::path_interface;
 use karyos_protocol::channel::{ControlMode, Destination, Interface, UdpConfig};
 
 use super::{LATER_PATHS, LaterRoute, NetworkSubscription};
@@ -73,12 +72,17 @@ use karyos_sys::log_buffer::Role;
 /// take now, by the same lookup; what they took is compared once they are open
 /// ([`crate::agents::endpoints::Endpoints::paths_apart`]). The same address
 /// given twice shares one endpoint and is skipped as before.
+/// The caller has refused a channel with `paths` over a backend that does not
+/// isolate them, by the answer that the driver keeps.
 /// Runs on the control path, so it may allocate.
-pub(super) fn paths_on_distinct_interfaces(channel: &UdpConfig) -> Result<(), DriverError> {
+pub(super) fn paths_on_distinct_interfaces(
+    channel: &UdpConfig,
+    backend: &impl karyos_io::backend::driver::Backend,
+) -> Result<(), DriverError> {
     paths_on_distinct_interfaces_with(
         channel,
-        path_interface::interface_index,
-        path_interface::route_interface,
+        |address| backend.interface_index(address),
+        |target| backend.route_interface(target),
     )
 }
 
@@ -89,7 +93,7 @@ pub(super) fn paths_on_distinct_interfaces_with(
     interface_index: impl Fn(IpAddr) -> Option<u32>,
     route_interface: impl Fn(IpAddr) -> Option<u32>,
 ) -> Result<(), DriverError> {
-    if channel.paths.len() < 2 || !cfg!(target_os = "linux") {
+    if channel.paths.len() < 2 {
         return Ok(());
     }
     // Another destination, or an IPv6 group, is refused by the routes.
@@ -108,12 +112,16 @@ pub(super) fn paths_on_distinct_interfaces_with(
         if seen.iter().any(|(held, _)| held == address) {
             continue;
         }
-        let interface = if address.is_unspecified() {
+        let resolved = if address.is_unspecified() {
             route_interface(group)
         } else {
             interface_index(*address)
-        }
-        .ok_or(DriverError::UnsupportedChannel)?;
+        };
+        let interface = match resolved {
+            Some(interface) => interface,
+            None if cfg!(target_os = "linux") => return Err(DriverError::UnsupportedChannel),
+            None => continue,
+        };
         if seen.iter().any(|(_, held)| *held == interface) {
             return Err(DriverError::UnsupportedChannel);
         }
@@ -122,12 +130,16 @@ pub(super) fn paths_on_distinct_interfaces_with(
     Ok(())
 }
 
-/// The answer for a `channel` whose paths the operating system refused with
+/// The answer for a `channel` whose paths the backend refused with
 /// `error`. A backend other than the default one can have an interface that
-/// the operating system does not know, so its caller is told of the first
-/// path address that no interface of this host has. The default one keeps
+/// its address table does not know, so its caller is told of the first
+/// path address that no interface of the backend owns. The default one keeps
 /// `error`.
-pub(super) fn path_refusal<B: Backend>(channel: &UdpConfig, error: DriverError) -> DriverError {
+pub(super) fn path_refusal<B: Backend>(
+    channel: &UdpConfig,
+    backend: &B,
+    error: DriverError,
+) -> DriverError {
     use std::any::TypeId;
 
     if TypeId::of::<B>() == TypeId::of::<super::DefaultBackend>() {
@@ -135,7 +147,7 @@ pub(super) fn path_refusal<B: Backend>(channel: &UdpConfig, error: DriverError) 
     }
     let unknown = channel.paths.iter().find_map(|path| match path {
         Interface::Address(address)
-            if !address.is_unspecified() && super::publish::unassigned(*address) =>
+            if !address.is_unspecified() && !backend.owns_address(*address) =>
         {
             Some(*address)
         }
@@ -148,20 +160,23 @@ pub(super) fn path_refusal<B: Backend>(channel: &UdpConfig, error: DriverError) 
 
 /// A paired unicast paths publication (owner item 11, karyos#1043) whose
 /// paths really leave through distinct interfaces. Binding a source
-/// address does not pin a datagram's egress on Linux: the route to the
+/// address does not pin a datagram's egress on sockets: the route to the
 /// destination does. So for each path `i` the egress interface of the
 /// route to `endpoints[i]` must be the interface that has path `i`'s
 /// address, and the egress interfaces must differ pairwise; otherwise both
 /// paths could leave through one NIC and one physical path would count
-/// twice. A path that cannot be resolved is refused. IPv6 paired paths are refused as
-/// unverifiable: there is no IPv6 route lookup here. Linux only, where
-/// paths are served; elsewhere they are refused before this. Runs on the
-/// control path, so it may allocate.
-pub(super) fn paired_paths_on_distinct_interfaces(channel: &UdpConfig) -> Result<(), DriverError> {
+/// twice. A path that cannot be resolved is refused on Linux; outside Linux
+/// unresolved paths or IPv6 paired paths are skipped, while resolved equal
+/// or mismatched interfaces are still refused. The caller has refused the channel
+/// over a backend that does not isolate paths. Runs on the control path, so it may allocate.
+pub(super) fn paired_paths_on_distinct_interfaces(
+    channel: &UdpConfig,
+    backend: &impl karyos_io::backend::driver::Backend,
+) -> Result<(), DriverError> {
     paired_paths_on_distinct_interfaces_with(
         channel,
-        path_interface::interface_index,
-        path_interface::route_interface,
+        |address| backend.interface_index(address),
+        |target| backend.route_interface(target),
     )
 }
 
@@ -175,9 +190,6 @@ pub(super) fn paired_paths_on_distinct_interfaces_with(
     let Destination::PairedPaths { endpoints } = &channel.destination else {
         return Ok(());
     };
-    if !cfg!(target_os = "linux") {
-        return Ok(());
-    }
     let mut egresses: Vec<u32> = Vec::with_capacity(channel.paths.len());
     for (path, endpoint) in channel.paths.iter().zip(endpoints) {
         let (Interface::Address(address @ IpAddr::V4(_)), to @ IpAddr::V4(_)) =
@@ -185,15 +197,26 @@ pub(super) fn paired_paths_on_distinct_interfaces_with(
         else {
             // An IPv6 path has no route lookup here to verify its egress;
             // a name or a family mismatch is refused by the routes too.
-            return Err(DriverError::UnsupportedChannel);
+            if cfg!(target_os = "linux") {
+                return Err(DriverError::UnsupportedChannel);
+            }
+            continue;
         };
-        let egress = route_interface(to).ok_or(DriverError::UnsupportedChannel)?;
+        let egress = match route_interface(to) {
+            Some(egress) => egress,
+            None if cfg!(target_os = "linux") => return Err(DriverError::UnsupportedChannel),
+            None => continue,
+        };
         let source = if address.is_unspecified() {
-            egress
+            Some(egress)
         } else {
-            interface_index(*address).ok_or(DriverError::UnsupportedChannel)?
+            let resolved = interface_index(*address);
+            if resolved.is_none() && cfg!(target_os = "linux") {
+                return Err(DriverError::UnsupportedChannel);
+            }
+            resolved
         };
-        if source != egress || egresses.contains(&egress) {
+        if source.is_some_and(|source| source != egress) || egresses.contains(&egress) {
             return Err(DriverError::UnsupportedChannel);
         }
         egresses.push(egress);
@@ -833,9 +856,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             net.count_paths_refused();
             return Err(DriverError::UnsupportedChannel);
         }
-        if let Err(error) = paths_on_distinct_interfaces(channel) {
+        if let Err(error) = paths_on_distinct_interfaces(channel, net.backend()) {
             net.count_paths_refused();
-            return Err(path_refusal::<B>(channel, error));
+            return Err(path_refusal(channel, net.backend(), error));
         }
         // A conflated view of an unreliable channel needs its fail-safe to
         // close the view before the far-window close ends the image

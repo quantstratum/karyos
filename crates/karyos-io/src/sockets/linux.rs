@@ -678,6 +678,10 @@ impl SocketOps for LinuxSocket {
         true
     }
 
+    fn etf_supported() -> bool {
+        true
+    }
+
     /// `true`: the send calls are synchronous, so the kernel has taken the
     /// datagrams when one returns (ADR-0128, decision 2).
     fn bounds_handoffs() -> bool {

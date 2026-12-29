@@ -103,7 +103,7 @@ where
     O: SocketOps + Send + 'static,
     F: FnMut() -> O + 'static,
 {
-    const CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+    const CONTRACT: ContractVersion = ContractVersion::new(1, 1);
 
     type Endpoint = SocketsHeld<O>;
     type TxSeat = Box<SocketsTx<O>>;
@@ -178,6 +178,22 @@ where
 
     fn isolates_paths(&self) -> bool {
         O::isolates_paths()
+    }
+
+    fn owns_address(&self, address: std::net::IpAddr) -> bool {
+        O::owns_address(address)
+    }
+
+    fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
+        O::interface_index(address)
+    }
+
+    fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {
+        O::route_interface(target)
+    }
+
+    fn etf_supported(&self) -> bool {
+        O::etf_supported()
     }
 
     fn supports_managed_guards(&self) -> bool {

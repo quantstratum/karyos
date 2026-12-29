@@ -278,6 +278,30 @@ pub trait SocketOps: Sized {
         false
     }
 
+    /// Whether this host owns `address` as a local interface address.
+    #[must_use]
+    fn owns_address(address: std::net::IpAddr) -> bool {
+        owns_address_with(address, std::net::UdpSocket::bind)
+    }
+
+    /// The interface that has `address`.
+    #[must_use]
+    fn interface_index(address: std::net::IpAddr) -> Option<u32> {
+        crate::sockets::path_interface::interface_index(address)
+    }
+
+    /// The interface over which a datagram to `target` leaves.
+    #[must_use]
+    fn route_interface(target: std::net::IpAddr) -> Option<u32> {
+        crate::sockets::path_interface::route_interface(target)
+    }
+
+    /// Whether this socket backend supports ETF scheduled transmission.
+    #[must_use]
+    fn etf_supported() -> bool {
+        cfg!(target_os = "linux")
+    }
+
     /// Whether the kernel has taken the datagrams of a [`send`](Self::send) and
     /// the one of a [`send_etf`](Self::send_etf) when it returns, and [`monotonic_now_ns`](Self::monotonic_now_ns) reads the
     /// clock of the driver's gates around it. The driver refuses a managed guard
@@ -493,6 +517,16 @@ pub enum RecvResult {
     Error(Errno),
 }
 
+pub(crate) fn owns_address_with<T>(
+    address: std::net::IpAddr,
+    bind: impl Fn(std::net::SocketAddr) -> std::io::Result<T>,
+) -> bool {
+    !matches!(
+        bind(std::net::SocketAddr::new(address, 0)),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Error, ErrorKind};
@@ -556,5 +590,24 @@ mod tests {
     fn a_route_address_is_stored_unchanged() {
         let address = SocketAddr::from((Ipv6Addr::LOCALHOST, 9));
         assert_eq!(RouteAddr::new(address).address(), address);
+    }
+
+    /// Only the error for an address that no interface has says so: a
+    /// process out of descriptors is not told that its address is unowned.
+    #[test]
+    fn only_an_address_not_available_is_unassigned() {
+        let address = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 77));
+        let owned = |errno: i32| {
+            owns_address_with(address, |_| {
+                Err::<(), _>(std::io::Error::from_raw_os_error(errno))
+            })
+        };
+        assert!(!owned(Errno::ADDRNOTAVAIL.raw()));
+        // EMFILE, the same number on Linux and macOS.
+        assert!(owned(24));
+        for other in [Errno::NOBUFS, Errno::ACCES, Errno::ADDRINUSE] {
+            assert!(owned(other.raw()), "{other:?}");
+        }
+        assert!(owns_address_with(address, |_| Ok(())));
     }
 }

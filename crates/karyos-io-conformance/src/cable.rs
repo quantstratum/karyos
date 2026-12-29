@@ -75,6 +75,14 @@ pub enum Defect {
     NamesNoInterface,
     /// It says so at the open and no longer after a reset.
     LosesInterface,
+    /// It names another number than the backend gives for its address.
+    NumbersTwice,
+    /// The backend does not have the address of its own endpoint.
+    DisownsAddress,
+    /// The interface of an address has the number 0.
+    CountsFromZero,
+    /// The interface to a destination has the number 0.
+    RoutesToZero,
     /// A claimed slot that is dropped never comes back.
     SlotLost,
     /// Items that a full report has no room for are lost.
@@ -866,13 +874,15 @@ impl Cable {
     }
 
     fn seats(&self, endpoint: &Endpoint) -> Seats<Self> {
-        // The device has one interface.
+        // Each address has an interface of its own.
+        let named = number_of(endpoint.inbox.local.ip());
         let defect = lock(&self.device.0).defect;
         let interface = match defect {
             Some(Defect::HidesInterface) => None,
             Some(Defect::NamesNoInterface) => Some(0),
             Some(Defect::LosesInterface) if endpoint.epoch != BackendEpoch::FIRST => None,
-            _ => Some(1),
+            Some(Defect::NumbersTwice) => named.map(|number| number ^ 1),
+            _ => named,
         };
         let capabilities = snapshot(endpoint, interface);
         let place = || Place {
@@ -1013,6 +1023,15 @@ impl Drop for Endpoint {
     }
 }
 
+/// The number of the interface that has `address`. None is for the unspecified
+/// address, and none for IPv6, which no cable carries.
+fn number_of(address: IpAddr) -> Option<u32> {
+    match address {
+        IpAddr::V4(address) => Some(u32::from(address)).filter(|number| *number != 0),
+        IpAddr::V6(_) => None,
+    }
+}
+
 /// The capabilities of `endpoint`, whose device names `interface` for groups.
 fn snapshot(endpoint: &Endpoint, interface: Option<u32>) -> CapabilitySnapshot {
     let mut snapshot = CapabilitySnapshot::new(
@@ -1036,7 +1055,7 @@ impl Drop for Cable {
 }
 
 impl Backend for Cable {
-    const CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+    const CONTRACT: ContractVersion = ContractVersion::new(1, 1);
 
     type Endpoint = Endpoint;
     type TxSeat = TxSeat;
@@ -1220,6 +1239,31 @@ impl Backend for Cable {
     /// An endpoint gets only what goes to its own address.
     fn isolates_paths(&self) -> bool {
         true
+    }
+
+    /// An end of a cable has every address.
+    fn owns_address(&self, _: IpAddr) -> bool {
+        !self.has(Defect::DisownsAddress)
+    }
+
+    fn interface_index(&self, address: IpAddr) -> Option<u32> {
+        if self.has(Defect::CountsFromZero) {
+            return Some(0);
+        }
+        number_of(address)
+    }
+
+    /// The interfaces of one address at the two ends are joined.
+    fn route_interface(&self, target: IpAddr) -> Option<u32> {
+        if self.has(Defect::RoutesToZero) {
+            return Some(0);
+        }
+        number_of(target)
+    }
+
+    /// It has no timed route, and refuses a request for one.
+    fn etf_supported(&self) -> bool {
+        false
     }
 
     /// The other end has a datagram when the flush returns.
@@ -2145,7 +2189,7 @@ impl TxHalf for Tx {
         if destination.is_ipv4() != self.common.place.inbox.local.is_ipv4() {
             return Err(RouteError::FamilyMismatch);
         }
-        // It has one interface and nobody else on it: a datagram for a group
+        // Nobody else is on its interface: a datagram for a group
         // reaches no one, with any TTL and loopback.
         let group = destination.ip().is_multicast()
             && self.request.group_tx.is_none()

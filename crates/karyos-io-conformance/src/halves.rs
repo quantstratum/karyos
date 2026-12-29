@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use karyos_driver::agents::AgentKind;
 use karyos_io::backend::driver::{
-    Backend, EndpointRequest, GroupTx, InterfaceSel, Progress, RxBack, RxHalf, Seat, Seats, TxBack,
-    TxHalf,
+    Backend, ContractVersion, EndpointRequest, GroupTx, InterfaceSel, Progress, RxBack, RxHalf,
+    Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, Budget, CancelOutcome, ClaimError, Commit, CommitError,
@@ -117,6 +117,10 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         case("seats_outlive_the_backend", &[], seats_outlive),
         case("halves_wait_for_the_link", &[PEER, DOWN, UP], link),
     ];
+    if answers_for_addresses::<H::Backend>() {
+        let name = "halves_are_at_an_address_of_the_backend";
+        cases.push(case(name, &[], addresses));
+    }
     cases.extend(counters::cases());
     cases.extend(managed::cases());
     cases
@@ -789,6 +793,47 @@ fn a_group(address: IpAddr) -> IpAddr {
     }
 }
 
+/// Whether `B` is written for a contract with the questions about addresses and
+/// interfaces. A backend for an older one takes their defaults, which speak of the
+/// operating system and not of its own addresses.
+fn answers_for_addresses<B: Backend>() -> bool {
+    B::CONTRACT.serves(ContractVersion::new(1, 1))
+}
+
+/// The backend has the address of an open endpoint, and no interface has the number
+/// 0. The suite cannot tell which interface really has the address.
+fn addresses<H: Harness>(harness: &mut H) -> Done {
+    let side = here(harness)?;
+    let local = side.local.ip();
+    holds(
+        "no interface of the backend has the address of an open endpoint",
+        side.backend.owns_address(local),
+    )?;
+    let of_address = side.backend.interface_index(local);
+    let to_address = side.backend.route_interface(local);
+    holds(
+        "the interface that has the address has the number 0",
+        of_address != Some(0),
+    )?;
+    holds(
+        "the interface to the address has the number 0",
+        to_address != Some(0),
+    )?;
+    let named = side.tx.capabilities().interface;
+    one_number(&side.backend, local, named)
+}
+
+/// An endpoint at `local` that names the interface `named` has the number that the
+/// backend gives for its address, if it knows both.
+fn one_number<B: Backend>(backend: &B, local: IpAddr, named: Option<u32>) -> Done {
+    match (named, backend.interface_index(local)) {
+        (Some(named), Some(number)) if named != number => Err(format!(
+            "the endpoint names the interface {named}, and its address is on {number}"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// An endpoint that was not opened to send to groups takes no route to one.
 fn no_group<H: Harness>(harness: &mut H) -> Done {
     let mut side = here(harness)?;
@@ -841,7 +886,8 @@ fn two_ways<H: Harness>(harness: &mut H) -> Done {
 /// none. The suite sends nothing to the group: it sees neither the interface nor
 /// the TTL on the wire, only the index that the backend names. A backend that
 /// isolates paths has to name one, also after a reset, and it is never 0. It can be
-/// another one then: an address can move.
+/// another one then: an address can move. It is the number that the backend gives for
+/// the address, if its contract has that question.
 fn groups<H: Harness>(harness: &mut H) -> Done {
     let mut backend = harness.backend()?;
     let mut request = EndpointRequest::new(SocketAddr::new(harness.address(), 0));
@@ -869,6 +915,10 @@ fn groups<H: Harness>(harness: &mut H) -> Done {
                 ));
             }
             Some(0) => return Err(format!("{turn}: the interface for groups has the index 0")),
+            named if answers_for_addresses::<H::Backend>() => {
+                one_number(&here.backend, here.local.ip(), named)
+                    .map_err(|error| format!("{turn}: {error}"))?;
+            }
             _ => {}
         }
         let (route, queue) =

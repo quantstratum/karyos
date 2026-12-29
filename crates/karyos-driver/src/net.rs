@@ -2625,6 +2625,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.paths_isolated
     }
 
+    /// The backend holding this network's endpoints.
+    pub(crate) fn backend(&self) -> &B {
+        self.endpoints.backend()
+    }
+
     /// Whether a publication may name a managed guard.
     pub(crate) fn carries_managed_guards(&self) -> bool {
         self.managed_guards

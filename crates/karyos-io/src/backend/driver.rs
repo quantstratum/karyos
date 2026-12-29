@@ -339,33 +339,104 @@ pub trait Backend: 'static {
     /// during the life of the value.
     ///
     /// `true` does not make the driver take the backend's word for the
-    /// addresses. It asks the operating system, and so refuses a channel whose
-    /// address only the backend knows (karyos#1603):
+    /// addresses of a channel. Before it adds one with more than one path, it asks
+    /// the backend for the interfaces ([`interface_index`](Self::interface_index),
+    /// [`route_interface`](Self::route_interface)) and compares them:
     ///
-    /// - **On Linux**, for a multicast channel in IPv4 with more than one path: each
-    ///   path has an address of a known interface, and no two addresses share one.
-    /// - **On Linux**, for a publication with a destination for each path: the route
-    ///   to each destination leaves through the interface that has the address of its
-    ///   path, and no two leave through the same. IPv6 is refused.
-    /// - **On Linux**, for an `etf` declaration: which interface has its address.
-    ///   Elsewhere the driver refuses the declaration.
-    /// - **On every system**, for a publication with a destination for each path: an
-    ///   address that no interface of the host has is refused.
+    /// - For a multicast channel in IPv4: no two addresses of its paths are on one
+    ///   interface. The unspecified address is on the one over which a datagram to
+    ///   the group leaves.
+    /// - For a publication with a destination for each path: the route to each
+    ///   destination leaves through the interface that has the address of its path,
+    ///   and no two leave through the same. For IPv6 there is no such comparison:
+    ///   on Linux such a channel is refused. The backend also has to have each
+    ///   address ([`owns_address`](Self::owns_address)).
     ///
-    /// Where the driver is not on Linux it makes none of these other checks.
+    /// On Linux an interface that is not known refuses the channel. On another
+    /// system it does not: what is not known is left out of the comparison.
+    ///
+    /// **Since contract 1.1** these questions go to the backend. In 1.0 the driver
+    /// put them to the operating system. The defaults of the three methods do so
+    /// too: a backend that does not implement them, whatever its addresses, keeps
+    /// what it had in 1.0. One that wants its channels admitted by its own interfaces
+    /// implements all three.
     ///
     /// On every system, a backend that says `true` names the interface of an endpoint
     /// for groups in [`CapabilitySnapshot::interface`], also after a reset. That text
     /// says for which requests, what holds if the backend cannot find it, and what the
     /// driver does today with redundant paths to a group that it cannot tell apart,
     /// which is no promise. For a destination for each path there is no such
-    /// comparison. Off Linux `true` alone vouches for those.
-    ///
-    /// A later minor of the contract can put these questions to the backend. For one
-    /// that does not answer them, this stays.
+    /// comparison of open endpoints.
     #[must_use]
     fn isolates_paths(&self) -> bool {
         false
+    }
+
+    /// Whether an interface of this backend has `address`. Since contract 1.1.
+    ///
+    /// `false` says that none has it. A backend that cannot find out answers
+    /// `true`. The driver asks when it adds a publication with a destination for each
+    /// path, and refuses it on every system when no interface has one of the
+    /// addresses. For another channel whose paths it refuses it can ask too, to name
+    /// the address in the error. It does not ask about the unspecified address.
+    ///
+    /// The default asks the operating system with a bind: only the error
+    /// `EADDRNOTAVAIL` is a `false`.
+    #[must_use]
+    fn owns_address(&self, address: std::net::IpAddr) -> bool {
+        crate::sockets::ops::owns_address_with(address, std::net::UdpSocket::bind)
+    }
+
+    /// The number of the interface that has `address`. Since contract 1.1.
+    ///
+    /// The backend chooses the numbers: one for all addresses of an interface,
+    /// another one for each other interface, and never 0. They are the same in
+    /// [`route_interface`](Self::route_interface) and in
+    /// [`CapabilitySnapshot::interface`]. If several interfaces have the address, the
+    /// answer is the one that an endpoint there would take now. `None` says that no
+    /// interface has it, or that the backend does not know which. An address can
+    /// move, so the answer is for now.
+    ///
+    /// The driver asks when it adds a channel with redundant paths
+    /// ([`isolates_paths`](Self::isolates_paths)), and for the address of an `etf`
+    /// declaration: that number comes back in
+    /// [`EtfQueue::interface`](super::EtfQueue::interface), and without one the
+    /// declaration is refused.
+    ///
+    /// The default gives the index of the operating system on Linux, and `None`
+    /// elsewhere.
+    #[must_use]
+    fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
+        crate::sockets::path_interface::interface_index(address)
+    }
+
+    /// The number of the interface over which a datagram to `target`, an address or a
+    /// group, leaves now if nothing else chooses one. Since contract 1.1.
+    ///
+    /// The numbers are those of [`interface_index`](Self::interface_index). `None`
+    /// says that there is no route, or that the backend does not know it. Today the
+    /// driver asks for IPv4 alone, when it adds a channel with redundant paths
+    /// ([`isolates_paths`](Self::isolates_paths)).
+    ///
+    /// The default reads the main routing table on Linux, for IPv4, and gives `None`
+    /// elsewhere.
+    #[must_use]
+    fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {
+        crate::sockets::path_interface::route_interface(target)
+    }
+
+    /// Whether this backend can open an endpoint for the `etf` route
+    /// ([`EndpointRequest::etf_route`]). Since contract 1.1.
+    ///
+    /// With `false` the driver refuses a publication with that route before it opens
+    /// anything. `true` is no promise that an open succeeds: a backend that does not
+    /// serve the route refuses the request, as in contract 1.0.
+    ///
+    /// The default is `true` on Linux and `false` elsewhere, which is what the driver
+    /// took for every backend in 1.0.
+    #[must_use]
+    fn etf_supported(&self) -> bool {
+        cfg!(target_os = "linux")
     }
 
     /// Whether the driver can bound when the halves expose a datagram, which a
