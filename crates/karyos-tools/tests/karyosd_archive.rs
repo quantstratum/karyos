@@ -13,7 +13,8 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -28,6 +29,7 @@ use karyos_client::{
     StreamId, Subscription,
 };
 use karyos_protocol::cnc::{StreamKey, SubscriberRole};
+use karyos_sys::error::SysError;
 use karyos_sys::term_bytes::SharedTerms;
 
 /// The recorded stream: `--stream 2:1`.
@@ -2478,6 +2480,77 @@ fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut(
     }
 }
 
+/// Whether `error` says that no driver listens yet: its socket is absent,
+/// or refuses the connection because it is bound and not listening
+/// (karyos#1719).
+fn not_listening_yet(error: &SysError) -> bool {
+    let SysError::Os { errno, .. } = error else {
+        return false;
+    };
+    matches!(
+        std::io::Error::from_raw_os_error(*errno).kind(),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+    )
+}
+
+/// Whether the driver of `dir` accepts a connection, which the file of its
+/// socket does not tell: the file is there from the bind, before the
+/// listen (karyos#1719). The connection is closed at once and sends
+/// nothing. An error that waiting does not mend fails the test.
+fn accepts(dir: &Path) -> bool {
+    match karyos_sys::ipc::connect(dir, Duration::from_secs(1)) {
+        Ok(_) => true,
+        Err(error) if not_listening_yet(&error) => false,
+        Err(error) => panic!("the admission socket in {}: {error}", dir.display()),
+    }
+}
+
+/// Connects to the driver of `dir`, says `Hello` as a client does and waits
+/// for what comes back: `Ok` when the driver closed the connection without
+/// an answer, else what came instead.
+///
+/// Until the driver listens the connect is tried again, never at `cutoff` or
+/// later. It speaks over the socket itself, as `Client::connect` reports a
+/// closed connection and a malformed answer as the same error.
+fn closed_unanswered(dir: &Path, cutoff: Instant) -> Result<(), String> {
+    use karyos_protocol::admission::{MAX_MESSAGE_LENGTH, Message, VERSION};
+    use karyos_sys::ipc::{self, PidFd, Recv, Sent};
+
+    let mut last = None;
+    let socket = loop {
+        if Instant::now() >= cutoff {
+            return Err(format!(
+                "it never reached karyosd during its start; last seen: {last:?}"
+            ));
+        }
+        // The timeout is also that of the receive below: far longer than
+        // the test lasts.
+        match ipc::connect(dir, Duration::from_secs(120)) {
+            Ok(socket) => break socket,
+            Err(error) if not_listening_yet(&error) => last = Some(error),
+            Err(error) => return Err(format!("connect: {error}")),
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let pidfd = PidFd::of_self().map_err(|error| format!("pidfd: {error}"))?;
+    let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+    let length = Message::Hello { version: VERSION }
+        .encode(&mut buffer)
+        .map_err(|error| format!("encode: {error:?}"))?;
+    match ipc::send(socket.as_fd(), &buffer[..length], Some(pidfd.as_fd())) {
+        Ok(Sent::Sent) => {}
+        other => return Err(format!("send: {other:?}")),
+    }
+    match ipc::recv(socket.as_fd(), &mut buffer) {
+        Ok(Recv::PeerClosed) => Ok(()),
+        Ok(Recv::Message(received)) => Err(format!(
+            "karyosd answered: {:?}",
+            Message::decode(&buffer[..received.len])
+        )),
+        other => Err(format!("receive: {other:?}")),
+    }
+}
+
 /// What `karyosd` logs when the sealing of a recording stops while it
 /// runs (karyos#1380).
 const SEALING_STOPPED: &str = "archive sealing stopped for these recordings";
@@ -3418,17 +3491,22 @@ struct HeldStart {
     trust: PathBuf,
     log_path: PathBuf,
     daemon: Daemon,
+    /// Taken right before `karyosd` was spawned, after the files above were
+    /// written: its own clocks start later.
+    spawned: Instant,
 }
 
 impl HeldStart {
-    /// Starts `karyosd` with `extra` arguments and waits for its admission
-    /// socket.
+    /// Starts `karyosd` with `extra` arguments and waits until its
+    /// admission socket accepts a connection.
     fn new(name: &str, extra: &[&str]) -> Self {
         let mut held = Self::spawned(name, extra);
-        let socket = held.dir.join("driver.sock");
-        until(&mut held.daemon, &held.log_path, "admission socket", || {
-            socket.exists()
-        });
+        until(
+            &mut held.daemon,
+            &held.log_path,
+            "answer of the admission socket",
+            || accepts(&held.dir),
+        );
         held
     }
 
@@ -3491,6 +3569,7 @@ impl HeldStart {
         let args = Self::args(&root);
         let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
         args.extend_from_slice(extra);
+        let spawned = Instant::now();
         let daemon = Daemon::start(&dir, &archive, &args, &log_path);
         Self {
             dir,
@@ -3498,6 +3577,7 @@ impl HeldStart {
             trust,
             log_path,
             daemon,
+            spawned,
         }
     }
 }
@@ -3561,6 +3641,7 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
         trust,
         log_path,
         mut daemon,
+        ..
     } = HeldStart::new("starting", &[]);
 
     // The start is held: each probe is answered, and says so.
@@ -3813,43 +3894,35 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
 fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
     const STARTED: &str = "karyosd started";
     /// The deadline: long enough for a client to connect during the start
-    /// on a loaded host. The assertions hold if it does not.
+    /// on a loaded host. The test fails if it does not.
     const DEADLINE: Duration = Duration::from_secs(2);
     /// Far more than the deadline, and what a start that waited for its
     /// Archive would pass: this one is never let go.
     const BOUND: Duration = Duration::from_secs(40);
 
-    let spawned = Instant::now();
     let HeldStart {
         dir,
         root,
         trust,
         log_path,
         mut daemon,
+        spawned,
     } = HeldStart::spawned("deadline", &["--startup-timeout", "2s"]);
+    // A client says Hello during the start and waits far longer than the
+    // test lasts. While karyosd does not listen yet it tries again
+    // (karyos#1719), until the deadline counted from the spawn. It starts
+    // before the writes below, which a slow disk can make last.
+    let (heard, was_heard) = std::sync::mpsc::channel();
+    let client_dir = dir.clone();
+    let client = std::thread::spawn(move || {
+        let outcome = closed_unanswered(&client_dir, spawned + DEADLINE);
+        let _ = heard.send((outcome, Instant::now()));
+    });
+
     // The held start has not opened its catalog, and never will.
     let catalog = root.join("archive").join(karyos_archive::catalog::CATALOG);
     unchained_catalog(&root.join("archive"), &[STREAM, STREAM], 2);
     let left = std::fs::read(&catalog).unwrap();
-
-    // A client connects during the start, once, and waits far longer
-    // than the test lasts.
-    let (connected, was_connected) = std::sync::mpsc::channel();
-    let client_dir = dir.clone();
-    let client = std::thread::spawn(move || {
-        let socket = client_dir.join("driver.sock");
-        let waited = Instant::now();
-        while !socket.exists() && waited.elapsed() < DEADLINE {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let context = Context::builder()
-            .dir(&client_dir)
-            .timeout(Duration::from_secs(120))
-            .build()
-            .unwrap();
-        let connect = Client::connect(context);
-        let _ = connected.send(connect.map(|_| ()).map_err(|error| error.to_string()));
-    });
 
     // Nobody lets the start go. karyosd exits all the same, at its
     // deadline, with the status of a startup error, and says why.
@@ -3889,12 +3962,24 @@ fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
     // The exit left the catalog as it was.
     assert_eq!(std::fs::read(&catalog).unwrap(), left, "{text}");
 
-    // The client was never admitted: its one connect fails once karyosd
-    // has closed its connection.
-    let answer = was_connected.recv_timeout(Duration::from_secs(60));
+    // The client reached karyosd and was never answered: its connection was
+    // closed, and nothing else passes. A client that was refused, by the
+    // socket or by karyosd, says nothing about the deadline (karyos#1719).
+    let (outcome, ended) = was_heard
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|error| panic!("the client still waits: {error}\n{text}"));
+    assert_eq!(
+        outcome,
+        Ok(()),
+        "the client that waited for the start:\n{text}"
+    );
+    // A weaker check: the time counts from right before the spawn, and
+    // karyosd's deadline from its own start, a little later. A close that
+    // comes early by less than that is not seen here.
+    let waited = ended.duration_since(spawned);
     assert!(
-        matches!(answer, Ok(Err(_))),
-        "the client that waited for the start: {answer:?}\n{text}"
+        waited >= DEADLINE,
+        "the client's connection was closed {waited:?} after the spawn:\n{text}"
     );
     client.join().unwrap();
     let probed = probe(&dir);
@@ -3944,6 +4029,7 @@ fn karyosd_serves_when_its_start_ends_within_a_raised_startup_timeout() {
         trust,
         log_path,
         mut daemon,
+        ..
     } = HeldStart::new("deadline-raised", &["--startup-timeout", "120s"]);
 
     let (connected, was_connected) = std::sync::mpsc::channel();
