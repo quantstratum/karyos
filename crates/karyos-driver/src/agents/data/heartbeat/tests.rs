@@ -567,6 +567,7 @@ fn a_guard_that_closes_after_a_send_error_is_counted_alone() {
         assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
         let mut guard = super::super::tests::rated_guard(8);
         guard.word = Arc::clone(&word) as _;
+        guard.cell = rig.outbound.destinations_cell().unwrap_or(guard.cell);
         rig.outbound.guard(guard, 0).unwrap();
         rig.remove(0);
         let start = rig.now;

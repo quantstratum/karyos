@@ -56,7 +56,7 @@ use karyos_protocol::network::{
 use karyos_sys::log_buffer::{NakRead, ReadError, ReadOutcome};
 use karyos_sys::sizing::align_frame;
 
-use super::data::{LaneReader, messages_within};
+use super::data::{LaneReader, message_bounds, messages_within, record_bounds};
 use crate::embedded::StreamTerms;
 use crate::guard_gate::GuardGate;
 use crate::repair::absorb::{Absorb, AbsorbCounts, CopyKey};
@@ -1244,6 +1244,13 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
                 let left = outcome == Submit::Submitted;
                 let range = (from, head.next());
                 first.guard.repaired(first.lane, range, left);
+                if left && seated {
+                    let bounds = match head {
+                        Head::Data { .. } => message_bounds(bytes, from),
+                        Head::Record { .. } => Some(record_bounds(range)),
+                    };
+                    first.guard.repair_proven(first.lane, range, bounds);
+                }
             } else if first.charge && first.paid {
                 first.guard.refund_repair(first.cost.0, first.cost.1);
             }

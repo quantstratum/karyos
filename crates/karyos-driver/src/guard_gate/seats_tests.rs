@@ -23,6 +23,7 @@ use karyos_io::sockets::endpoint::{SocketsConfig, SocketsEndpoint, SocketsTx};
 use karyos_io::sockets::ops::SendResult;
 use karyos_io::sockets::scripted::ScriptedSocket;
 use karyos_protocol::lanes::drr::{Budget, DrrConfig};
+use karyos_sys::applied_epoch::{CopiedRows, MembershipId, MembershipRow, Memberships};
 use karyos_sys::rate_limit::Rate;
 use karyos_sys::submission_frontier::Final;
 use karyos_sys::sync::Ordering;
@@ -51,6 +52,18 @@ struct Fixture {
     frontier: Arc<SubmissionFrontier>,
     next_token: u64,
     next_position: [u64; LANES],
+}
+
+fn address(seat: usize) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, 7_701 + u16::try_from(seat).unwrap()))
+}
+
+/// The membership of `generation` in the slot that `seat` has here.
+fn member(seat: usize, generation: u32) -> MembershipId {
+    MembershipId {
+        slot: u32::try_from(seat).unwrap(),
+        generation,
+    }
 }
 
 fn rate(burst: u64) -> RatePolicy {
@@ -98,7 +111,8 @@ impl Fixture {
         let word = Arc::new(HeapWords::zeroed(1));
         word.words()[0].store(guard::created(), Ordering::Release);
         assert_eq!(guard::reopen(&word.words()[0], 1), Ok(2));
-        let cell = Arc::new(AppliedEpoch::new());
+        let rows = Memberships::new(u8::try_from(SEATS).unwrap());
+        let cell = Arc::clone(rows.cell());
         let lanes = [0, 1].map(|lane| GateLane {
             lane: Lane::try_new(lane).unwrap(),
             epoch: 2,
@@ -106,7 +120,7 @@ impl Fixture {
         });
         let mut gate = GuardGate::new_seated(
             Arc::clone(&word) as Arc<dyn SharedWords>,
-            Arc::clone(&cell),
+            rows,
             &lanes,
             SEATS,
             rate,
@@ -118,6 +132,9 @@ impl Fixture {
         gate.set_frontier(Arc::clone(&frontier));
         assert_eq!(gate.take_seat(), Some(0));
         assert_eq!(gate.take_seat(), Some(1));
+        for seat in 0..2 {
+            gate.join_seat(seat, address(seat), member(seat, 1));
+        }
         Self {
             tx,
             socket: observer,
@@ -169,6 +186,10 @@ impl Fixture {
                 start,
                 end,
             },
+            Some(Bounds {
+                first: start,
+                last: end,
+            }),
         );
         for &seat in on {
             let (staged, token) = self.commit(seat, lane);
@@ -562,4 +583,163 @@ fn the_seats_are_bounded() {
     assert_eq!(f.gate.take_seat(), None);
     f.gate.leave_seat(1, None);
     assert_eq!(f.gate.take_seat(), Some(1));
+}
+
+impl Fixture {
+    fn rows(&self) -> Vec<MembershipRow> {
+        let mut rows = CopiedRows::with_room_for(&self.cell);
+        let _ = self.cell.try_read_rows(&mut rows).unwrap();
+        rows.rows().collect()
+    }
+
+    fn unknown_hi(&self) -> (u64, u64) {
+        let (_, at) = self.frontier.read(Lane::ZERO);
+        (at.resolved, at.unknown_hi)
+    }
+}
+
+/// ADR-0151, 3.2: what was staged for one membership proves nothing for the next
+/// one at the same destination, although the backend reports it as submitted then.
+#[test]
+fn a_datagram_staged_before_a_join_proves_nothing_for_who_joined() {
+    for joins in [false, true] {
+        let mut f = Fixture::new(None);
+        f.read(0, &[1]);
+        if joins {
+            f.gate.join_seat(1, address(1), member(1, 2));
+        }
+        f.accept(2);
+        assert_eq!(f.serve(1), 1);
+        f.gate.between_gates();
+        let frame = u64::from(FRAME);
+        let expected = if joins { (frame, frame) } else { (frame, 0) };
+        assert_eq!(f.unknown_hi(), expected, "{joins}");
+        // What is staged after the join does.
+        f.read(0, &[1]);
+        f.accept(1);
+        assert_eq!(f.serve(1), 1);
+        f.gate.between_gates();
+        assert_eq!(f.unknown_hi(), (2 * frame, expected.1), "{joins}");
+        f.close();
+        f.gate.between_gates();
+        let rows = f.rows();
+        let run = |generation| {
+            let row = rows
+                .iter()
+                .find(|row| row.membership == member(1, generation));
+            row.map(|row| (row.served, row.runs[0].map(|run| (run.from(), run.to()))))
+        };
+        if joins {
+            assert_eq!(run(1), Some((false, None)));
+            assert_eq!(run(2), Some((true, Some((frame, 2 * frame)))));
+        } else {
+            assert_eq!(run(1), Some((true, Some((0, 2 * frame)))));
+        }
+    }
+}
+
+/// A copy that is reported after the close is in the rows of the next publication,
+/// with the work in flight that it ends.
+#[test]
+fn the_rows_follow_what_is_reported_after_the_close() {
+    let mut f = Fixture::new(None);
+    f.read(0, &[0, 1]);
+    f.accept(1);
+    assert_eq!(f.serve(0), 1);
+    f.close();
+    f.gate.between_gates();
+    let run = |f: &Fixture, seat| {
+        let rows = f.rows();
+        let row = rows.iter().find(|row| row.membership == member(seat, 1));
+        row.unwrap().runs[0].map(|run| (run.from(), run.to()))
+    };
+    assert_eq!((run(&f, 0), run(&f, 1)), (Some((0, 64)), None));
+    f.gate.serve_seat(1);
+    f.gate.repair_proven(0, (0, 64), None);
+    f.gate.between_gates();
+    assert_eq!(run(&f, 1), Some((0, 64)));
+    f.cancel(1, 0);
+}
+
+/// A membership that the rows refuse gets no proof: a record would name one that no
+/// row shows.
+#[test]
+fn a_membership_without_a_row_proves_nothing() {
+    let mut f = Fixture::new(None);
+    // The rows know this one already.
+    f.gate.join_seat(1, address(1), member(0, 1));
+    assert_eq!(f.gate.counts().faults, 1);
+    f.read(0, &[1]);
+    f.accept(1);
+    assert_eq!(f.serve(1), 1);
+    f.gate.between_gates();
+    assert_eq!(f.unknown_hi(), (64, 64));
+}
+
+/// A copy of unknown exposure is no proof.
+#[test]
+fn an_unknown_report_proves_nothing() {
+    let mut f = exposed(Report::Unknown);
+    f.cancel(0, 0);
+    f.gate.between_gates();
+    assert_eq!(f.unknown_hi(), (64, 64));
+}
+
+/// A copy that was exposed and has no report may have left, also when its
+/// destination was removed before the end.
+#[test]
+fn a_removal_before_the_end_keeps_what_may_have_left() {
+    let mut f = exposed(Report::Missing);
+    f.gate.leave_seat(1, None);
+    f.close();
+    f.gate.between_gates();
+    let (state, at) = f.frontier.read(Lane::ZERO);
+    assert!(matches!(state, Final::Finished { .. }), "{state:?}");
+    assert_eq!(at.sent_hi, 64, "{at:?}");
+    f.cancel(0, 0);
+}
+
+/// The end leaves a message undecided whose last frame never left, and with it the
+/// ones below that it knows no boundary of any more. The final word has what may
+/// have left, so these are not `Aborted`.
+#[test]
+fn the_final_word_says_what_may_have_left() {
+    let mut f = exposed(Report::Unknown);
+    f.read(0, &[0]);
+    f.close();
+    f.cancel(0, 0);
+    f.gate.between_gates();
+    let (state, at) = f.frontier.read(Lane::ZERO);
+    assert!(matches!(state, Final::Finished { .. }), "{state:?}");
+    assert_eq!((at.resolved, at.sent_hi), (0, 64), "{at:?}");
+}
+
+/// A lane that a reset makes read again waits for what it read before: the message
+/// can still be sent whole.
+#[test]
+fn a_new_read_after_a_reset_is_waited_for() {
+    let mut f = Fixture::new(None);
+    f.read(0, &[0]);
+    f.gate.seats_reset(true);
+    f.gate.between_gates();
+    assert_eq!(f.unknown_hi(), (0, 0));
+    f.next_position[0] = 0;
+    f.read(0, &[1]);
+    f.accept(1);
+    assert_eq!(f.serve(1), 1);
+    f.gate.between_gates();
+    assert_eq!(f.unknown_hi(), (64, 0));
+}
+
+/// What lies below the start of a lane is no hole of it.
+#[test]
+fn a_lane_that_starts_above_zero_has_no_hole_below() {
+    let mut f = Fixture::new(None);
+    f.gate.start_at(0, 128);
+    f.next_position[0] = 128;
+    f.read(0, &[0]);
+    f.accept(1);
+    assert_eq!(f.serve(0), 1);
+    f.gate.between_gates();
+    assert_eq!(f.unknown_hi(), (192, 0));
 }

@@ -49,6 +49,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU32};
+use std::sync::Arc;
 
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
@@ -58,6 +59,7 @@ use karyos_io::backend::{
 use karyos_io::lanes::{HeadRate, LaneGate, LaneSender, Left, SenderFailure, Staged};
 use karyos_protocol::frame::Lane;
 use karyos_protocol::lanes::drr::{Budget, DrrConfig, Stop};
+use karyos_sys::applied_epoch::{AppliedEpoch, MembershipId, Memberships, ProvenRun};
 use karyos_sys::log_buffer::{ReadError, ReadOutcome};
 
 use super::heartbeat::HeaderSent;
@@ -65,7 +67,8 @@ use super::removal::{EosSent, RemovalStep, bit};
 use super::{Limit, OPENED_QUEUES, Opened, Outbound, STAGED_PER_LANE, align_frame};
 use crate::agents::{AgentError, AgentKind, EndpointId};
 use crate::embedded::StreamTerms;
-use crate::guard_gate::{GateHead, GuardGate};
+use crate::guard_gate::{Ended, GateHead, GuardGate};
+use crate::membership::MemberRef;
 
 /// Consecutive send faults after which an optional destination is removed
 /// and a required one held (MD-12).
@@ -308,15 +311,22 @@ impl TargetLane {
     /// (its `hole`, else `high`) to `position`, joins any catch-up still
     /// waiting (MD-20, karyos#802). Nothing when it has it all.
     fn catch_up_after_reset(&mut self, position: u64) {
-        let start = self.hole.take().map_or(self.high, |(from, _)| from);
+        let lacks = self.lacks_after_reset(position);
+        self.hole = None;
         self.hole_ends.clear();
+        if lacks.is_some() {
+            self.catch_up = lacks;
+            self.catch_up_to = self.catch_up_to.max(position);
+        }
+    }
+
+    /// The range that [`Self::catch_up_after_reset`] queues.
+    fn lacks_after_reset(&self, position: u64) -> Option<(u64, u64)> {
+        let start = self.hole.map_or(self.high, |(from, _)| from);
         let from = self
             .catch_up
             .map_or(start, |(pending, _)| pending.min(start));
-        if from < position {
-            self.catch_up = Some((from, position));
-            self.catch_up_to = self.catch_up_to.max(position);
-        }
+        (from < position).then_some((from, position))
     }
 }
 
@@ -403,6 +413,10 @@ pub(super) struct Target {
     /// Its seat in the guard's gate, on a guarded publication: its index in
     /// the list moves, the seat does not. `None` once it is removed.
     seat: Option<usize>,
+    /// The member that the gate knows at the seat.
+    member: Option<MemberRef>,
+    /// Its membership at its removal and what was proven for it.
+    ended: Option<Ended>,
 }
 
 impl Target {
@@ -476,6 +490,8 @@ impl Target {
             sealer_epoch: 0,
             keyed: None,
             seat: None,
+            member: None,
+            ended: None,
         })
     }
 
@@ -565,6 +581,8 @@ pub(super) struct Fanout {
     /// [`RepairCounts::naks`]: crate::agents::repair::RepairCounts::naks
     pub(super) retransmits: u64,
     pub(super) naks: u64,
+    /// The rows of the guard's acknowledgement, until its gate takes them.
+    rows: Option<Memberships>,
     /// What a target's lane sender is built with.
     drr: DrrConfig,
     mtu: usize,
@@ -730,6 +748,12 @@ impl Fanout {
         self.max
     }
 
+    /// The rows whose cell is `cell`, for the guard's gate; `None` when it is
+    /// another one.
+    pub(super) fn take_rows(&mut self, cell: &Arc<AppliedEpoch>) -> Option<Memberships> {
+        self.rows.take_if(|rows| Arc::ptr_eq(rows.cell(), cell))
+    }
+
     /// Names through `post` each live destination due a PATH_HB: it
     /// submitted nothing for `interval` ns at `now` (RP-3, karyos#859);
     /// its wait starts at the first look. `post` says whether it took it.
@@ -823,6 +847,7 @@ impl Fanout {
             repair: None,
             retransmits: 0,
             naks: 0,
+            rows: None,
             drr,
             mtu,
             protected: None,
@@ -1217,6 +1242,19 @@ impl<T: StreamTerms> Outbound<T> {
         Ok(())
     }
 
+    /// The cell of a guard over its destinations, with room for the row of each
+    /// membership: the one that [`GuardSpec::cell`] has to be, so it is asked for
+    /// before the guard is given (control path, allocates). `None` for a
+    /// publication without a list.
+    ///
+    /// [`GuardSpec::cell`]: super::GuardSpec::cell
+    pub fn destinations_cell(&mut self) -> Option<Arc<AppliedEpoch>> {
+        let fanout = self.fanout.as_deref_mut()?;
+        let max = u8::try_from(fanout.max).ok()?;
+        let rows = fanout.rows.get_or_insert_with(|| Memberships::new(max));
+        Some(Arc::clone(rows.cell()))
+    }
+
     /// Its registration policy, for a `control-mode=dynamic` publication.
     pub(crate) fn registration(&self) -> Option<&crate::sessions::register::RegistrationPolicy> {
         self.registration.as_deref()
@@ -1599,6 +1637,7 @@ impl<T: StreamTerms> Outbound<T> {
                     let _ = reader.rewind();
                 }
             }
+            self.tell_catch_ups();
         }
         // A reset asked for is done only once the endpoint is in a new
         // epoch: one asked in this epoch stays for the sender to act on.
@@ -1629,6 +1668,65 @@ impl<T: StreamTerms> Outbound<T> {
         }
         fanout.pending.fill(None);
         guard.seats_reset(self.reliable && fanout.repair.is_none());
+        if !self.reliable || fanout.repair.is_none() {
+            return;
+        }
+        // What each one will catch up is still to come for it.
+        for target in fanout.targets.iter().filter(|t| t.removed.is_none()) {
+            let Some(seat) = target.seat else { continue };
+            for (lane, (track, reader)) in target.lanes.iter().zip(&self.readers).enumerate() {
+                guard.catching_up(lane, seat, track.lacks_after_reset(reader.position()));
+            }
+        }
+    }
+
+    /// Tells the guard's gate what the catch-up of each destination has still to
+    /// send.
+    fn tell_catch_ups(&mut self) {
+        let (Some(fanout), Some(guard)) = (self.fanout.as_deref(), self.guard.as_deref_mut())
+        else {
+            return;
+        };
+        for target in &fanout.targets {
+            let Some(seat) = target.seat else { continue };
+            for (lane, track) in target.lanes.iter().enumerate() {
+                guard.catching_up(lane, seat, track.catch_up);
+            }
+        }
+    }
+
+    /// Tells the guard's gate which receiver each destination has: a proof is of
+    /// one membership (ADR-0151, 3.2), which ends when its member expires. Called
+    /// before anything is staged for one that joined.
+    fn note_members(&mut self, now: u64) {
+        let (Some(fanout), Some(guard), Some(membership)) = (
+            self.fanout.as_deref_mut(),
+            self.guard.as_deref_mut(),
+            self.membership.as_deref(),
+        ) else {
+            return;
+        };
+        for target in fanout.targets.iter_mut().filter(|t| t.removed.is_none()) {
+            let Some(seat) = target.seat else { continue };
+            let member = membership.membership_at(target.address, now);
+            if member == target.member {
+                continue;
+            }
+            target.member = member;
+            // A generation that its row cannot name gets no proof.
+            let named = member.and_then(|member| {
+                Some(MembershipId {
+                    slot: u32::from(member.slot),
+                    generation: u32::try_from(member.generation).ok()?,
+                })
+            });
+            match named {
+                Some(named) => guard.join_seat(seat, target.address, named),
+                None => {
+                    let _ = guard.end_seat(seat);
+                }
+            }
+        }
     }
 
     /// The publisher's endpoint moved to another local address at `now`:
@@ -1691,6 +1789,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// is never announced to again (karyos#1594). A target goes live only
     /// there, once its reopen queued what it lacks.
     pub(crate) fn lapse_destinations(&mut self, now: u64) {
+        self.note_members(now);
         let (Some(fanout), membership) = (self.fanout.as_deref_mut(), self.membership.as_deref())
         else {
             return;
@@ -1704,6 +1803,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// Marks each target live when its member is: an active member bound
     /// to the target's address (MD-16), which knows the publisher's.
     fn refresh_targets(&mut self, now: u64) {
+        self.note_members(now);
         let (Some(fanout), membership) = (self.fanout.as_deref_mut(), self.membership.as_deref())
         else {
             return;
@@ -1928,6 +2028,7 @@ impl<T: StreamTerms> Outbound<T> {
         // with no pending traffic (DN 3.1 step 10).
         if self.guard.is_some() {
             self.leave_seats();
+            self.tell_catch_ups();
             if let Some(guard) = self.guard.as_deref_mut() {
                 guard.between_gates();
             }
@@ -1982,7 +2083,7 @@ impl<T: StreamTerms> Outbound<T> {
             if target.removed.is_some()
                 && let Some(seat) = target.seat.take()
             {
-                guard.leave_seat(seat, target.route);
+                target.ended = guard.leave_seat(seat, target.route);
             }
         }
     }
@@ -2155,10 +2256,16 @@ impl<T: StreamTerms> Outbound<T> {
                 if let Some(guard) = self.guard.as_deref_mut() {
                     // A canonical record starts no message. The charge is the
                     // frames', not the sealed copy's, as on one path.
+                    let read = scratch.get(..len).unwrap_or_default();
                     let messages = if record {
                         0
                     } else {
-                        super::messages_started(scratch.get(..len).unwrap_or_default())
+                        super::messages_started(read)
+                    };
+                    let bounds = if record {
+                        Some(super::record_bounds((from, next)))
+                    } else {
+                        super::message_bounds(read, from)
                     };
                     guard.read(
                         lane,
@@ -2169,6 +2276,7 @@ impl<T: StreamTerms> Outbound<T> {
                             start: from,
                             end: next,
                         },
+                        bounds,
                     );
                 }
                 if let Some(flags) = fanout.staged_for.get_mut(lane) {
@@ -2684,11 +2792,21 @@ pub struct DestinationRemoval {
     pub destination: SocketAddr,
     /// Why.
     pub reason: RemovalReason,
+    /// The receiver that it had, on a guarded publication: the slot and the
+    /// generation of its session, as in the rows of the close acknowledgement
+    /// ([`crate::guard_ack::CloseAck::destinations`]). `None` without a guard, and
+    /// when none was there.
+    pub membership: Option<MembershipId>,
+    /// The last run of each lane that was provably handed over for it, as the row
+    /// has it (ADR-0151, 4.2). None without a guard.
+    pub runs: [Option<ProvenRun>; Lane::COUNT as usize],
 }
 
 impl<T: StreamTerms> Outbound<T> {
     /// The first removed destination not reported yet.
-    pub(crate) fn removal_unreported(&self) -> Option<DestinationRemoval> {
+    pub(crate) fn removal_unreported(&mut self) -> Option<DestinationRemoval> {
+        // The gate says what was proven for it when it gives the seat back.
+        self.leave_seats();
         self.fanout.as_deref().and_then(|fanout| {
             fanout.targets.iter().find_map(|target| {
                 // Reported at once, whatever the publication's or the
@@ -2697,6 +2815,8 @@ impl<T: StreamTerms> Outbound<T> {
                 Some(DestinationRemoval {
                     destination: target.address,
                     reason,
+                    membership: target.ended.map(|ended| ended.membership),
+                    runs: target.ended.map(|ended| ended.runs).unwrap_or_default(),
                 })
             })
         })
@@ -2909,6 +3029,8 @@ impl<T: StreamTerms> Outbound<T> {
         // now, and again at the exposure of each copy.
         let mut closed = [false; karyos_protocol::network::MAX_LANES];
         self.leave_seats();
+        self.note_members(now);
+        self.tell_catch_ups();
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.set_now(now);
             guard.between_gates();

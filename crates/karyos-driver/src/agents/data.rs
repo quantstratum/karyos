@@ -71,6 +71,7 @@ use karyos_io::lanes::routes::MAX_ROUTES;
 use karyos_io::lanes::{HeadRate, LaneGate, LaneSender, Left, SenderFailure, Staged};
 use karyos_protocol::lanes::drr::{Budget, DrrConfig};
 use karyos_protocol::network::{Alias, Identity, Lanes, MAX_LANES, Nak, NakReply};
+use karyos_sys::frame::{FrameType, Word0};
 use karyos_sys::log_buffer::{
     CanonicalKind, LogBuffer, ReadError, ReadOrigin, ReadOutcome, SenderRead,
 };
@@ -81,7 +82,7 @@ use super::net_trace::{TracedLane, traced_frames, traced_frames_per_datagram};
 use super::repair::{NakOutcome, RepairConfig, RepairConfigError, RepairPath};
 use super::{AgentError, AgentKind, EndpointId};
 use crate::embedded::StreamTerms;
-use crate::guard_gate::{GateError, GateHead, GateLane, GuardGate};
+use crate::guard_gate::{Bounds, GateError, GateHead, GateLane, GuardGate};
 use crate::membership::{Admission, Limit, Membership};
 use crate::repair::admission::Requester;
 use crate::repair::scheduler::RepairBudget;
@@ -626,7 +627,8 @@ pub struct GuardSpec {
     /// The guard word, as word 0 (in the driver, a view of the guard's
     /// word in the guard words).
     pub word: Arc<dyn karyos_client::SharedWords>,
-    /// The cell this publication's gate alone writes.
+    /// The cell this publication's gate alone writes. Over several destinations
+    /// it is [`Outbound::destinations_cell`]'s, which has their rows.
     pub cell: Arc<karyos_sys::applied_epoch::AppliedEpoch>,
     /// The open epoch.
     pub epoch: u64,
@@ -727,28 +729,10 @@ fn messages_started(bytes: &[u8]) -> u64 {
 /// [`messages_started`] by the leading frames that start at most `most`
 /// messages, and where those frames end.
 pub(super) fn messages_within(bytes: &[u8], most: u64) -> (u64, usize) {
-    use karyos_sys::frame::{FrameType, Word0};
-
     let mut count = 0u64;
     let mut at = 0usize;
-    while let Some(raw) = bytes
-        .get(at..)
-        .and_then(|rest| rest.get(..8))
-        .and_then(|word| <[u8; 8]>::try_from(word).ok())
-    {
-        let Ok(word) = Word0::unpack(u64::from_le_bytes(raw)) else {
-            break;
-        };
-        let Some(length) = u32::try_from(word.frame_length())
-            .ok()
-            .and_then(|length| align_frame(length).ok())
-            .and_then(|aligned| usize::try_from(aligned).ok())
-            .filter(|aligned| *aligned >= 32)
-        else {
-            break;
-        };
-        let data = FrameType::try_from_code(word.frame_type_code()) == Ok(FrameType::Data);
-        if data && word.flags().begin() {
+    while let Some((word, length)) = frame_at(bytes, at) {
+        if is_data(word) && word.flags().begin() {
             if count == most {
                 break;
             }
@@ -764,6 +748,57 @@ pub(super) fn messages_within(bytes: &[u8], most: u64) -> (u64, usize) {
         at = next;
     }
     (count, at)
+}
+
+/// The first word of the frame at `at` and its aligned length; `None` at the end
+/// and for a malformed header.
+fn frame_at(bytes: &[u8], at: usize) -> Option<(Word0, usize)> {
+    let raw = bytes.get(at..)?.get(..8)?;
+    let word = Word0::unpack(u64::from_le_bytes(<[u8; 8]>::try_from(raw).ok()?)).ok()?;
+    let length = align_frame(u32::try_from(word.frame_length()).ok()?).ok()?;
+    let length = usize::try_from(length)
+        .ok()
+        .filter(|length| *length >= 32)?;
+    Some((word, length))
+}
+
+fn is_data(word: Word0) -> bool {
+    FrameType::try_from_code(word.frame_type_code()) == Ok(FrameType::Data)
+}
+
+/// The first and the last message boundary in a datagram of whole frames that
+/// begins at the stream position `start`: where a message begins or ends. A frame
+/// that is no DATA is in no message. `None` when every frame is a middle one.
+pub(super) fn message_bounds(bytes: &[u8], start: u64) -> Option<Bounds> {
+    let mut bounds: Option<Bounds> = None;
+    let mut at = 0usize;
+    while let Some((word, length)) = frame_at(bytes, at) {
+        let end = at.checked_add(length)?;
+        let (begins, ends) = if is_data(word) {
+            (word.flags().begin(), word.flags().end())
+        } else {
+            (true, true)
+        };
+        for (is, offset) in [(begins, at), (ends, end)] {
+            if is {
+                let position = start.checked_add(u64::try_from(offset).ok()?)?;
+                bounds = Some(Bounds {
+                    first: bounds.map_or(position, |bounds| bounds.first),
+                    last: position,
+                });
+            }
+        }
+        at = end;
+    }
+    bounds
+}
+
+/// The boundaries of a canonical record, which is in no message.
+pub(super) const fn record_bounds((from, to): (u64, u64)) -> Bounds {
+    Bounds {
+        first: from,
+        last: to,
+    }
 }
 
 /// Why an outbound publication was refused.
@@ -1105,7 +1140,8 @@ impl<T: StreamTerms> Outbound<T> {
     ///
     /// # Errors
     ///
-    /// [`GateError`].
+    /// [`GateError`]. Over several destinations the cell of `spec` has to be
+    /// [`Outbound::destinations_cell`]'s.
     pub fn guard(&mut self, spec: GuardSpec, now: u64) -> Result<(), GateError> {
         let frontier = spec.frontier;
         let lanes: Vec<GateLane> = (0..self.readers.len())
@@ -1118,15 +1154,23 @@ impl<T: StreamTerms> Outbound<T> {
             .collect();
         let gate = match (self.fanout.as_deref(), self.routed.as_deref()) {
             // One gate over every destination, with a seat for each.
-            (Some(fanout), _) => GuardGate::new_seated(
-                spec.word,
-                spec.cell,
-                &lanes,
-                fanout.max(),
-                spec.rate,
-                self.max_frame,
-                now,
-            )?,
+            (Some(fanout), _) => {
+                let seats = fanout.max();
+                let rows = self
+                    .fanout
+                    .as_deref_mut()
+                    .and_then(|fanout| fanout.take_rows(&spec.cell))
+                    .ok_or(GateError::Rows)?;
+                GuardGate::new_seated(
+                    spec.word,
+                    rows,
+                    &lanes,
+                    seats,
+                    spec.rate,
+                    self.max_frame,
+                    now,
+                )?
+            }
             (None, Some(routed)) => GuardGate::new_routed(
                 spec.word,
                 spec.cell,

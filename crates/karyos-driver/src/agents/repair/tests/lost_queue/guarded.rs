@@ -29,8 +29,9 @@ impl Guarded {
             },
             bytes: None,
         };
-        let (spec, cell) = guard_spec(&word, Some(policy));
-        let rig = LostRig::build(Shape::Destinations, destinations, &[], Some(spec));
+        let (spec, _) = guard_spec(&word, Some(policy));
+        let mut rig = LostRig::build(Shape::Destinations, destinations, &[], Some(spec));
+        let cell = rig.cell.take().unwrap();
         let mut guarded = Self { rig, word, cell };
         for _ in 0..2 {
             let _ = guarded.rig.log.publications[0]
@@ -74,6 +75,12 @@ fn a_repair_without_a_conclusive_report_is_paid_for_and_in_flight() {
         guarded.rig.serve();
         let applied = guarded.cell.try_read().unwrap();
         assert_eq!((applied.epoch, applied.in_flight), (3, 1), "{fault:?}");
+        // It proves nothing: only the two messages before it are.
+        let mut rows = karyos_sys::applied_epoch::CopiedRows::with_room_for(&guarded.cell);
+        let _ = guarded.cell.try_read_rows(&mut rows).unwrap();
+        let row = rows.rows().next().unwrap();
+        let proven = karyos_sys::applied_epoch::ProvenRun::new(0, 2 * 1_056);
+        assert_eq!(row.runs[0], proven, "{fault:?}");
         guarded.rig.reset();
         guarded.rig.serve();
         let applied = guarded.cell.try_read().unwrap();

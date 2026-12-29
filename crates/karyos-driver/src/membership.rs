@@ -754,16 +754,29 @@ impl Membership {
         }
     }
 
+    /// The membership of the live active member bound to `source` at `now`. One
+    /// that expired has ended, whether [`Self::timers`] reached it or not: its
+    /// receiver joins again as another one.
+    pub(crate) fn membership_at(&self, source: SocketAddr, now: u64) -> Option<MemberRef> {
+        let mut entries = self.entries.iter();
+        let slot = entries.position(|entry| self.is_at(entry, source, now))?;
+        Some(self.member_ref(slot))
+    }
+
     fn member_at(&self, source: SocketAddr, now: u64) -> Option<&Entry> {
-        self.entries.iter().find(|entry| {
-            entry.state == State::Active
-                && self.live(entry, now)
-                && entry
-                    .bindings
-                    .iter()
-                    .flatten()
-                    .any(|(_, bound)| *bound == source)
-        })
+        self.entries
+            .iter()
+            .find(|entry| self.is_at(entry, source, now))
+    }
+
+    fn is_at(&self, entry: &Entry, source: SocketAddr, now: u64) -> bool {
+        entry.state == State::Active
+            && self.live(entry, now)
+            && entry
+                .bindings
+                .iter()
+                .flatten()
+                .any(|(_, bound)| *bound == source)
     }
 
     /// Its settings.

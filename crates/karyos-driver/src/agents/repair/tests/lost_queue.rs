@@ -61,6 +61,8 @@ struct LostRig {
     log: TestLog,
     halves: Vec<(EndpointId, Half<Local>)>,
     paths: Vec<Path>,
+    /// The cell that its guard writes, over destinations.
+    cell: Option<Arc<karyos_sys::applied_epoch::AppliedEpoch>>,
     now: u64,
 }
 
@@ -143,7 +145,9 @@ impl LostRig {
         outbound
             .enable_repair(&RepairConfig::default(), TERM.term_length, identity())
             .unwrap();
-        if let Some(guard) = guard {
+        let cell = guard.as_ref().and_then(|_| outbound.destinations_cell());
+        if let Some(mut guard) = guard {
+            guard.cell = cell.clone().unwrap_or(guard.cell);
             outbound.guard(guard, 0).unwrap();
         }
         let (mut halves, mut paths) = (Vec::new(), Vec::new());
@@ -189,6 +193,7 @@ impl LostRig {
             log,
             halves,
             paths,
+            cell,
             now: 1,
         };
         let _ = rig.log.publications[0]

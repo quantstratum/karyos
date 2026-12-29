@@ -538,6 +538,13 @@ fn expiry_is_exact_and_needs_no_sweep() {
     accepted(status(&mut table, &sm(1, &[(0, 100)]), 10 * SECOND));
     assert!(table.connected(10 * SECOND + TIMEOUT - 1));
     assert!(!table.connected(10 * SECOND + TIMEOUT));
+    let source = path(receiver(1, 1), 1).source;
+    assert!(
+        table
+            .membership_at(source, 10 * SECOND + TIMEOUT - 1)
+            .is_some()
+    );
+    assert_eq!(table.membership_at(source, 10 * SECOND + TIMEOUT), None);
     assert_eq!(
         table.limit(lane(0), 10 * SECOND + TIMEOUT),
         Limit::NoReceiverWindow
