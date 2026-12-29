@@ -367,6 +367,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// second destination at the same receiver driver is refused and never
     /// joins.
     ///
+    /// It takes no guard, and none can be given to it later:
+    /// [`EmbeddedDriver::add_guarded_network_publication`] adds one that is
+    /// guarded.
+    ///
     /// # Errors
     ///
     /// [`DriverError::NetworkUnavailable`] without a network,
@@ -400,6 +404,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// tags (MC-1; owner decisions of 2026-10-21, item 7). The channel's
     /// `fc` stays the one source of the strategy (`min` without one), so
     /// `roles.strategy` must name the same strategy.
+    ///
+    /// It takes no guard:
+    /// [`EmbeddedDriver::add_guarded_network_publication_with_roles`] does.
     ///
     /// # Errors
     ///
@@ -442,6 +449,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// required one. Order matters: if the optional destination joins
     /// first, the required one at the same receiver is refused and the
     /// publication never opens.
+    ///
+    /// It takes no guard, and no other call adds a guarded publication to
+    /// several destinations (karyos#1702). Until one does, a host adds one
+    /// guarded publication for each receiver, each on a stream of its own,
+    /// with [`EmbeddedDriver::add_guarded_network_publication`] and the same
+    /// guard. Each one then has its own positions and outcome records, and the
+    /// close is acknowledged by each sender.
     ///
     /// # Errors
     ///
@@ -516,6 +530,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// One control endpoint holds at most one dynamic publication of a
     /// stream.
     ///
+    /// It takes no guard, and no other call adds a guarded publication with an
+    /// allowlist (karyos#1702). For receivers that are known, see
+    /// [`EmbeddedDriver::add_network_publication_with_destinations`].
+    ///
     /// # Errors
     ///
     /// As [`EmbeddedDriver::add_network_publication`];
@@ -574,6 +592,12 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// the lane's effective window is the smaller of its receivers' and
     /// `C_m` messages.
     ///
+    /// Its receivers have no roles:
+    /// [`EmbeddedDriver::add_guarded_network_publication_with_roles`] gives
+    /// them some. A channel with several destinations is refused
+    /// ([`EmbeddedDriver::add_network_publication_with_destinations`] says
+    /// what to do instead).
+    ///
     /// # Errors
     ///
     /// [`DriverError::ManagedRouteUnsupported`] for a managed guard over a
@@ -593,6 +617,45 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.add_network(config, channel, Some(guard), None, None, (&[], None))
     }
 
+    /// [`EmbeddedDriver::add_guarded_network_publication`] whose receivers
+    /// have the configured `roles`, as
+    /// [`EmbeddedDriver::add_network_publication_with_roles`]
+    /// (karyos#1702).
+    ///
+    /// The roles change nothing in what the guard promises: once its sender
+    /// has applied a close, no DATA, repair, EOS or SETUP leaves, whichever
+    /// receivers have joined. While a required receiver is missing or lost the
+    /// sender sends no first DATA, so what was committed waits; a close then
+    /// ends it as `Aborted`. The next incarnation, after a reopen, has the same
+    /// roles and waits for its required receivers again.
+    ///
+    /// `Submitted` says that a backend took the message under the open
+    /// guard. It never says that a required receiver got it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`EmbeddedDriver::add_guarded_network_publication`] and of
+    /// [`EmbeddedDriver::add_network_publication_with_roles`];
+    /// [`DriverError::UnsupportedChannel`] for a channel with a manual
+    /// destination list and [`DriverError::DynamicRegistrationUnsupported`]
+    /// for a `control-mode=dynamic` one. Nothing is left configured on error.
+    pub fn add_guarded_network_publication_with_roles(
+        &mut self,
+        config: AggregateConfig,
+        channel: &UdpConfig,
+        guard: NetworkGuard,
+        roles: PublicationRoles,
+    ) -> Result<AggregateHandle, DriverError> {
+        self.add_network(
+            config,
+            channel,
+            Some(guard),
+            Some(Box::new(roles)),
+            None,
+            (&[], None),
+        )
+    }
+
     /// [`EmbeddedDriver::add_network_publication`] whose lanes are timed
     /// (`quantstratum-docs: karyos/design/timed-tx.md`; P2.11, the software
     /// route): every lane of `config` has a schedule ring
@@ -601,7 +664,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// its sender holds each message until its requested time, one message
     /// per datagram, then sends it. A plain network publication whose lanes
     /// have a ring is timed with the default settings. Guarded by `guard`,
-    /// if any, as [`EmbeddedDriver::add_guarded_network_publication`].
+    /// if any, as [`EmbeddedDriver::add_guarded_network_publication`]. It
+    /// takes no roles.
     ///
     /// The sender times heads on the network clock, the host monotonic
     /// clock, as `ClockDomain::Monotonic` offers are timed; no time
@@ -674,7 +738,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ///
     /// # Errors
     ///
-    /// As [`EmbeddedDriver::add_timed_network_publication`].
+    /// As [`EmbeddedDriver::add_timed_network_publication`], which also says
+    /// how it takes its guard.
     pub fn add_timed_network_publication_with_clock(
         &mut self,
         config: AggregateConfig,

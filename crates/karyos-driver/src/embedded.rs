@@ -3219,10 +3219,12 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`EmbeddedDriver::add_aggregate`], and none of a network publication:
     /// one takes its guard only at creation, when its sender gate is
     /// configured, with
-    /// [`EmbeddedDriver::add_guarded_network_publication`] or
+    /// [`EmbeddedDriver::add_guarded_network_publication`],
+    /// [`EmbeddedDriver::add_guarded_network_publication_with_roles`] or
     /// [`EmbeddedDriver::add_timed_network_publication`] (karyos#1701). One
-    /// with roles, a manual destination list or an allowlist cannot be added
-    /// with a guard.
+    /// with a manual destination list or an allowlist cannot be added with a
+    /// guard ([`EmbeddedDriver::add_network_publication_with_destinations`]
+    /// says what to do instead).
     ///
     /// # Errors
     ///

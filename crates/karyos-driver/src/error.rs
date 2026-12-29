@@ -474,11 +474,13 @@ pub enum DriverError {
     /// `guard_stream` named a lane of a network publication. A network
     /// publication takes its guard only at creation, when its sender gate is
     /// configured (karyos#1701), with
-    /// [`add_guarded_network_publication`](crate::EmbeddedDriver::add_guarded_network_publication)
+    /// [`add_guarded_network_publication`](crate::EmbeddedDriver::add_guarded_network_publication),
+    /// [`add_guarded_network_publication_with_roles`](crate::EmbeddedDriver::add_guarded_network_publication_with_roles)
     /// or [`add_timed_network_publication`](crate::EmbeddedDriver::add_timed_network_publication).
     #[error(
         "stream {stream} is a lane of a network publication, which takes its guard when it is \
-         added: add_guarded_network_publication or add_timed_network_publication"
+         added: add_guarded_network_publication, add_guarded_network_publication_with_roles or \
+         add_timed_network_publication"
     )]
     GuardOnNetworkLane {
         /// The stream id.

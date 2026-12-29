@@ -998,6 +998,147 @@ fn a_remote_concurrent_publisher_keeps_each_refusal_typed_and_uses_lane_zero_alo
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A driver with a network whose agents run in its own cycles.
+fn network_driver(dir: &Path) -> IpcDriver {
+    let network = karyos_driver::net::NetworkConfig {
+        threading: karyos_driver::agents::ThreadingMode::Shared,
+        ..Default::default()
+    };
+    driver_with(
+        dir,
+        DriverConfig {
+            network: Some(network),
+            ..DriverConfig::default()
+        },
+    )
+}
+
+/// The publication that `ask` requests, taken on the client's side.
+fn taken(
+    driver: &mut IpcDriver,
+    mut client: RemoteClient,
+    ask: impl FnOnce(&mut RemoteClient) + Send,
+) -> (RemoteClient, ClientPublication<SharedTerms>) {
+    serve_while(driver, move || {
+        ask(&mut client);
+        let mut fetchable = None;
+        let start = Instant::now();
+        while fetchable.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5), "no completion");
+            let _ = client.poll(usize::MAX, |completion| match completion.outcome {
+                Outcome::Fetchable(grant) => fetchable = Some(grant),
+                other => panic!("expected a fetchable grant, got {other:?}"),
+            });
+        }
+        let publication = client.take_publication(&fetchable.unwrap()).unwrap();
+        (client, publication)
+    })
+}
+
+fn required_roles() -> karyos_protocol::roles::PublicationRoles {
+    karyos_protocol::roles::PublicationRoles {
+        strategy: karyos_protocol::roles::Strategy::Min,
+        required: vec![77],
+        tags: Vec::new(),
+    }
+}
+
+/// karyos#1702: a client in another process can ask for a network publication with
+/// roles, and has no way to ask for a guard. It is granted one without a guard,
+/// also while the driver has a guard, and the end of that guard is nothing to it.
+#[test]
+fn a_remote_client_that_asks_for_roles_gets_no_guard() {
+    let dir = dir("ask-roles");
+    let mut driver = network_driver(&dir);
+    let guard = driver.add_guard("orders").unwrap();
+    assert_eq!(driver.reopen_guard(guard, 1, 1), Ok(2));
+    let nobody = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let uri = format!(
+        "karyos:udp?endpoint={}|interface=127.0.0.1",
+        nobody.local_addr().unwrap()
+    );
+    let client = attach_serving(&mut driver, &dir).unwrap();
+    let (client, mut publication) = taken(&mut driver, client, |client| {
+        let _ = client
+            .add_network_publication_with_roles(&uri, 9, true, &required_roles())
+            .unwrap();
+    });
+    assert!(publication.guard().is_none());
+    let _ = driver.close_guard(guard, 2).unwrap();
+    assert!(matches!(
+        publication.offer(b"unguarded").unwrap(),
+        OfferOutcome::Accepted { .. }
+    ));
+    drop(publication);
+    drop(client);
+    serve_until(&mut driver, |driver| driver.clients() == 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1702: the host adds the guarded publication with roles, and a client in
+/// another process opens it by its stream and session. Its handle is bound to the
+/// guard: what waits for the required receiver is `Aborted` by the close.
+#[test]
+fn a_remote_client_opens_the_guarded_publication_with_roles_of_the_host() {
+    use karyos_protocol::channel::{ChannelConfig, Media};
+
+    let dir = dir("host-roles");
+    let mut driver = network_driver(&dir);
+    let guard = driver.add_guard("orders").unwrap();
+    assert_eq!(driver.reopen_guard(guard, 1, 1), Ok(2));
+    let nobody = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let uri = format!(
+        "karyos:udp?endpoint={}|interface=127.0.0.1",
+        nobody.local_addr().unwrap()
+    );
+    let Media::Udp(channel) = ChannelConfig::parse(&uri).unwrap().media else {
+        panic!("not udp");
+    };
+    let mut stream = stream_config();
+    stream.buffer.spare_slots = 4;
+    let _ = driver
+        .add_guarded_network_publication_with_roles(
+            karyos_driver::AggregateConfig {
+                stream,
+                quanta: vec![u64::from(DEFAULT_MTU) * 4],
+            },
+            &channel,
+            karyos_driver::net::NetworkGuard {
+                guard,
+                messages: 4,
+                rate: None,
+            },
+            required_roles(),
+        )
+        .unwrap();
+    let client = attach_serving(&mut driver, &dir).unwrap();
+    let (client, mut publication) = taken(&mut driver, client, |client| {
+        let _ = client.add_publication(KEY, true).unwrap();
+    });
+    assert_eq!(publication.guard().unwrap().epoch(), 2);
+    assert!(matches!(
+        publication.offer(b"waits").unwrap(),
+        OfferOutcome::Accepted { .. }
+    ));
+    let _ = driver.close_guard(guard, 2).unwrap();
+    let (client, publication) = serve_while(&mut driver, move || {
+        assert!(matches!(
+            publication.offer(b"late").unwrap(),
+            OfferOutcome::Gated
+        ));
+        let records = outcomes_until(&mut publication, |records| {
+            records.iter().any(|record| record.kind == Kind::Ended)
+        });
+        let kinds: Vec<Kind> = records.iter().map(|record| record.kind).collect();
+        assert_eq!(kinds, [Kind::Aborted, Kind::Ended]);
+        (client, publication)
+    });
+    drop(publication);
+    drop(client);
+    serve_until(&mut driver, |driver| driver.clients() == 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// karyos#1701: a lane of a network publication takes no guard after its add, so a
 /// remote client that publishes on it gets no guard either. Before, the client
 /// read `Submitted` for messages that left after the close.
