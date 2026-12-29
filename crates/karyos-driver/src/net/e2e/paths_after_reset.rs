@@ -273,7 +273,8 @@ fn a_removed_channel_leaves_no_report_behind() {
 }
 
 /// The gauge no longer counts a channel in the cycle that takes it away, also if its
-/// removal had to wait for room in the ring, and if an agent has failed before it.
+/// removal had to wait for room in the ring, or an agent fails in that cycle or has
+/// failed before.
 #[test]
 fn a_channel_that_goes_is_not_counted_in_that_cycle() {
     let affected = || {
@@ -294,12 +295,26 @@ fn a_channel_that_goes_is_not_counted_in_that_cycle() {
     rig.run_until(|rig| rig.driver.net.as_ref().unwrap().pending_unsubscribes() == 0);
     assert_eq!(rig.gauge(), 0);
 
-    let (mut rig, channel) = affected();
-    let net = rig.driver.net.as_mut().unwrap();
-    assert!(net.remove_subscription(channel).unwrap());
-    net.failed = Some(crate::agents::AgentKind::Sender);
-    assert!(rig.driver.do_work().is_err());
-    assert_eq!(rig.gauge(), 0);
+    // Removed before the cycle in which the agent fails, and after it.
+    for before in [true, false] {
+        let (mut rig, channel) = affected();
+        let net = rig.driver.net.as_mut().unwrap();
+        if before {
+            assert!(net.remove_subscription(channel).unwrap());
+        }
+        net.links
+            .sender
+            .post(|_reply| crate::agents::AgentCommand::Panic)
+            .unwrap();
+        assert!(rig.driver.do_work().is_err());
+        assert_eq!(rig.gauge(), u64::from(!before));
+        if !before {
+            let net = rig.driver.net.as_mut().unwrap();
+            assert!(net.remove_subscription(channel).unwrap());
+            assert!(rig.driver.do_work().is_err());
+            assert_eq!(rig.gauge(), 0);
+        }
+    }
 }
 
 /// Two paths that shared an interface share another one after a reset of both, or

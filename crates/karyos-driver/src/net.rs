@@ -4482,6 +4482,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 self.read_failed_halves();
                 self.release_guard_senders(gates_stopped);
                 self.end_reincarnations();
+                // A channel can have been removed since the last cycle.
+                self.refresh_paths();
                 return Err(DriverError::NetworkAgent { agent });
             }
         };
