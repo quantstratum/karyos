@@ -10,7 +10,10 @@
 //! report that as a liveness gap ([`super::workloads::Liveness`]), apart
 //! from safety [`super::check::Violation`]s.
 //!
-//! Server [`LEADER`] leads [`TERM`] forever. It appends proposals, and
+//! Server [`LEADER`] leads from [`TERM`] on. Restarted, it leads the next
+//! term, as [`ConsensusCore::term`] asks: it saves the term, appends an
+//! empty entry of it and asks each follower where it stands, as after a
+//! handover. It appends proposals, and
 //! every [`RESEND`] ticks sends each follower the written entries after
 //! the last index that follower acknowledged, read through the
 //! [`LogView`], in batches of at most [`BATCH_BYTES`] frame bytes, with
@@ -65,7 +68,7 @@
 //! election to replace it. A restart rebuilds the configuration from the
 //! log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use karyos_cluster::{Entry, HardState, stamp};
 
@@ -193,6 +196,9 @@ pub struct Reference {
     truncate: Option<u64>,
     /// The leader's view of each server's durable index.
     acked: BTreeMap<NodeId, Option<u64>>,
+    /// The followers that said in this term where they stand: one that
+    /// holds nothing says so too.
+    heard: BTreeSet<NodeId>,
     commit: Option<u64>,
     /// The hard state needs saving.
     dirty: bool,
@@ -294,7 +300,16 @@ impl Reference {
         }
     }
 
-    /// Leads `term` after a handover: saves the term and itself as the
+    /// Leads the next term, as a leader that lost its leadership and won it
+    /// again does. A term past `u64::MAX` does not exist: it stays as it is.
+    pub fn lead_again(&mut self, log: &LogView<'_>) {
+        if let Some(term) = self.term.checked_add(1) {
+            self.lead(term, log);
+            self.settle(log);
+        }
+    }
+
+    /// Leads `term` after a handover or a restart: saves the term and itself as the
     /// vote, knows no follower's position yet, and appends an empty entry
     /// of its term so that term commits.
     fn lead(&mut self, term: u64, log: &LogView<'_>) {
@@ -302,6 +317,7 @@ impl Reference {
         self.leader = self.id;
         self.transferring = None;
         self.dirty = true;
+        self.heard.clear();
         for (member, known) in &mut self.acked {
             if *member != self.id {
                 *known = None;
@@ -376,7 +392,10 @@ impl ConsensusCore for Reference {
             .and_then(|vote| NodeId::try_from(vote).ok())
             .or_else(|| peers.first().copied())
             .unwrap_or(id);
-        Self {
+        // Whether it led before: what it stored, or a log whose hard state
+        // a crash cut off.
+        let led = leader == id && (stored.is_some() || log.last_index().is_some());
+        let mut core = Self {
             id,
             leader,
             term: stored.map_or(TERM, |state| state.current_term.max(TERM)),
@@ -386,6 +405,7 @@ impl ConsensusCore for Reference {
             unpersisted: Vec::new(),
             truncate: None,
             acked,
+            heard: BTreeSet::new(),
             commit: stored.and_then(|state| state.commit),
             // The vote for the fixed leader is saved at the first Ready.
             dirty: stored.is_none(),
@@ -400,7 +420,11 @@ impl ConsensusCore for Reference {
             watermark,
             limits: None,
             snapshot_to: Vec::new(),
+        };
+        if led {
+            core.lead_again(log);
         }
+        core
     }
 
     fn recover_with(
@@ -521,6 +545,7 @@ impl ConsensusCore for Reference {
                     .push((self.leader, Message::Ack { index }));
             }
             Message::Ack { index } if self.leading() => {
+                let _ = self.heard.insert(from);
                 let known = self.acked.entry(from).or_insert(None);
                 *known = index.max(*known);
                 self.recompute_commit(log);
@@ -556,7 +581,7 @@ impl ConsensusCore for Reference {
             // purged.
             // A leader of a later term does not know where a follower
             // stands yet: it sends nothing, so the follower acknowledges.
-            let unknown = if self.term == TERM {
+            let unknown = if self.term == TERM || self.heard.contains(&peer) {
                 Some(log.first_index().min(1))
             } else {
                 Some(end)

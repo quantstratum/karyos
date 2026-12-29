@@ -243,8 +243,8 @@ fn test_delivery_a_restarted_server_rebuilds_its_container_from_the_log() {
 // never changes leader, so a loss of leadership is played by `Deposable`:
 // the reference core, whose node can be told it no longer leads, while the
 // core underneath goes on replicating. A request it took may then still
-// commit, which is the case an unknown outcome is for. Its term stays the
-// one its entries carry, which the node answers their clients by.
+// commit, which is the case an unknown outcome is for. Restored, it leads the
+// next term, as every core that leads again (`ConsensusCore::term`).
 
 mod deposable {
     use std::cell::Cell;
@@ -275,6 +275,18 @@ mod deposable {
     pub struct Deposable {
         id: NodeId,
         inner: Reference,
+        /// It lost its leadership and has not won the next term yet.
+        lost: bool,
+    }
+
+    impl Deposable {
+        fn settle(&mut self, log: &LogView<'_>) {
+            if deposed(self.id) {
+                self.lost = true;
+            } else if std::mem::take(&mut self.lost) && self.inner.leads() {
+                self.inner.lead_again(log);
+            }
+        }
     }
 
     impl ConsensusCore for Deposable {
@@ -284,11 +296,13 @@ mod deposable {
             Self {
                 id,
                 inner: Reference::recover(id, peers, log),
+                lost: false,
             }
         }
 
         fn propose(&mut self, command: Vec<u8>, log: &mut LogView<'_>) -> Result<(), Refused> {
-            if deposed(self.id) {
+            self.settle(log);
+            if self.lost {
                 // A deposed leader knows of no leader.
                 return Err(NotLeader { leader: None }.into());
             }
@@ -296,10 +310,12 @@ mod deposable {
         }
 
         fn step(&mut self, from: NodeId, message: Message, log: &mut LogView<'_>) {
+            self.settle(log);
             self.inner.step(from, message, log);
         }
 
         fn tick(&mut self, now: u64, log: &mut LogView<'_>) {
+            self.settle(log);
             self.inner.tick(now, log);
         }
 
@@ -316,7 +332,7 @@ mod deposable {
         }
 
         fn leads(&self) -> bool {
-            self.inner.leads() && !deposed(self.id)
+            self.inner.leads() && !self.lost && !deposed(self.id)
         }
 
         fn received(&self) -> Option<u64> {
@@ -804,5 +820,174 @@ fn test_delivery_held_registrations_are_answered_on_leadership_loss() {
                 && movable_client(sim, client).retries() > before
         });
         restore();
+    }
+}
+
+// A core that leads again after it lost its leadership, or after a
+// restart, does so in a higher term (karyos#1722): what it proposed
+// before is another entry than the one a retry waits for.
+
+use karyos_cluster::Request;
+use karyos_cluster::node::ClusterNode;
+
+type Bare = ClusterNode<Deposable, AppendService, SimDisk>;
+
+/// Three deposable servers and one client, their messages delivered in
+/// order.
+struct Direct {
+    disk: SimDisk,
+    nodes: Vec<Bare>,
+    now: u64,
+    received: Vec<Delivery<Message>>,
+}
+
+impl Direct {
+    const CLIENT: NodeId = 3;
+
+    fn new() -> Self {
+        let disks: Vec<_> = (0..3).map(|_| SimDisk::new()).collect();
+        let nodes = (0..3)
+            .zip(&disks)
+            .map(|(id, disk)| {
+                ClusterNode::new(
+                    id,
+                    vec![0, 1, 2],
+                    (disk.clone(), std::path::Path::new("log")),
+                    Geometry::new(4096, 4096).unwrap(),
+                    AppendService::default(),
+                    config(),
+                )
+                .unwrap()
+            })
+            .collect();
+        Self {
+            disk: disks[0].clone(),
+            nodes,
+            now: 0,
+            received: Vec::new(),
+        }
+    }
+
+    /// What server `from` sent: the client's part is received, the
+    /// peers' is delivered with everything it leads to, or lost.
+    fn send(&mut self, from: NodeId, out: Vec<(NodeId, Delivery<Message>)>, peers: bool) {
+        let mut queue: std::collections::VecDeque<_> = out
+            .into_iter()
+            .map(|(to, message)| (from, to, message))
+            .collect();
+        while let Some((from, to, message)) = queue.pop_front() {
+            if to == Self::CLIENT {
+                self.received.push(message);
+            } else if peers {
+                let mut out = Vec::new();
+                self.nodes[to as usize].deliver(from, message, &mut out);
+                queue.extend(out.into_iter().map(|(next, message)| (to, next, message)));
+            }
+        }
+    }
+
+    fn client(&mut self, message: Delivery<Message>, peers: bool) {
+        let mut out = Vec::new();
+        self.nodes[LEADER as usize].deliver(Self::CLIENT, message, &mut out);
+        self.send(LEADER, out, peers);
+    }
+
+    fn run(&mut self, steps: u32, peers: bool) {
+        for _ in 0..steps {
+            self.now += 1;
+            for id in 0..3 {
+                let mut out = Vec::new();
+                self.nodes[id as usize].tick(self.now, &mut out);
+                self.send(id, out, peers);
+            }
+        }
+    }
+}
+
+/// The leader takes a request, stops leading by `lose` before the entry
+/// commits, leads again, and takes the retry. The first entry applies
+/// first, and answers nobody: the client is answered by the entry of its
+/// retry, which finds the reply kept.
+fn retried_before_the_first_entry_commits(lose: impl Fn(&mut Direct), told: &[Answer]) {
+    restore();
+    let mut group = Direct::new();
+    group.run(20, true);
+    group.client(Delivery::Register, true);
+    group.run(20, true);
+    let Some(Delivery::Registered { epoch }) = group.received.pop() else {
+        panic!("not registered");
+    };
+    let request = Delivery::Request {
+        request: Request::new(u64::from(Direct::CLIENT), epoch, 0, 0),
+        command: 7u64.to_le_bytes().to_vec(),
+    };
+    let leader = LEADER as usize;
+    let led = group.nodes[leader].core().unwrap().term();
+    group.client(request.clone(), false);
+    let first = group.nodes[leader].core().unwrap().received();
+    lose(&mut group);
+    let core = group.nodes[leader].core().unwrap();
+    assert!(core.leads());
+    assert!(core.term() > led, "it leads again in a higher term");
+    assert!(core.committed() < first, "the first entry is not committed");
+    group.client(request, false);
+    assert_eq!(group.nodes[leader].pending_requests(), 1);
+    group.run(40, true);
+    let answers: Vec<_> = group
+        .received
+        .iter()
+        .map(|message| match message {
+            Delivery::Answer { answer, .. } => answer.clone(),
+            other => panic!("not an answer: {other:?}"),
+        })
+        .collect();
+    let mut wanted = told.to_vec();
+    wanted.push(Answer::Retained(1u64.to_le_bytes().to_vec()));
+    assert_eq!(answers, wanted);
+    for node in &group.nodes {
+        assert_eq!(node.container().service().values, [7]);
+        assert_eq!(node.pending_requests(), 0);
+    }
+}
+
+#[test]
+fn test_delivery_a_leader_restored_before_the_entry_commits_answers_the_retry_by_its_own() {
+    retried_before_the_first_entry_commits(
+        |group| {
+            depose(LEADER);
+            group.run(1, false);
+            restore();
+            group.run(1, false);
+        },
+        &[Answer::Unknown],
+    );
+}
+
+#[test]
+fn test_delivery_a_leader_restarted_before_the_entry_commits_answers_the_retry_by_its_own() {
+    retried_before_the_first_entry_commits(
+        |group| {
+            let disk = group.disk.clone();
+            group.nodes[LEADER as usize].crash();
+            group.nodes[LEADER as usize].restart(disk);
+        },
+        &[],
+    );
+}
+
+/// A follower that holds nothing is served by a leader of a later term.
+#[test]
+fn test_delivery_a_restarted_leader_serves_a_follower_that_holds_nothing() {
+    restore();
+    let mut group = Direct::new();
+    group.run(20, false);
+    let disk = group.disk.clone();
+    group.nodes[LEADER as usize].crash();
+    group.nodes[LEADER as usize].restart(disk);
+    group.run(40, true);
+    let applied = group.nodes[LEADER as usize].container().applied();
+    assert!(applied.is_some());
+    for node in &group.nodes {
+        assert_eq!(node.container().applied(), applied);
     }
 }

@@ -15,7 +15,9 @@
 //!   told its index: the node that took a request answers it when the
 //!   entry it proposed for it applies, which is the next one of its own
 //!   term with the request's client, epoch and sequence (decision E2,
-//!   karyos#1722). An entry of an earlier leader answers nobody here.
+//!   karyos#1722). An entry of an earlier leader answers nobody here, nor
+//!   does one of its own earlier leadership, whose term is lower
+//!   ([`ConsensusCore::term`]).
 //! - **Refused when applied** (ADR-0122, decisions 3 and 6). A request the
 //!   container refuses as it applies is answered [`Answer::Refused`], and
 //!   a registration [`Delivery::RegisterRefused`]. The refusal is about
@@ -355,7 +357,8 @@ fn pending_of(envelope: &Envelope<'_>) -> Option<Pending> {
 ///
 /// It waits for one log entry: the first not yet applied of its term with
 /// its key. Only this server creates entries in a term it leads, in the
-/// order it proposes them, and the waiters are kept in that order, so the
+/// order it proposes them, and never leads a term twice
+/// ([`ConsensusCore::term`]). The waiters are kept in that order, so the
 /// first waiter that matches an entry is the one proposed with it.
 #[derive(Debug, Clone, Copy)]
 struct Waiter {

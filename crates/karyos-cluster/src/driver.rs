@@ -796,8 +796,14 @@ pub trait ConsensusCore: Sized {
     fn advance(&mut self, persisted: Persisted, log: &mut LogView<'_>);
 
     /// The core's current term. While it leads, the entries it proposes
-    /// carry this term, and no other node's do: the host finds the entry of
-    /// a client's request by it (karyos#1722).
+    /// carry this term, and no other node's do.
+    ///
+    /// **A core that leads again does so in a higher term than any it led
+    /// before, also after a restart.** A term therefore names one
+    /// leadership of one run of the core, and the host relies on it: it
+    /// finds the entry of a client's request by the term it proposed it in
+    /// (karyos#1722). In Raft it follows from recovering as a follower and
+    /// from the durable term and vote.
     fn term(&self) -> u64;
 
     /// Whether the core leads its term.
