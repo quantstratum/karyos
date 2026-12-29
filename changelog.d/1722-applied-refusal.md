@@ -9,9 +9,11 @@
   tied to the log entry proposed for it, by its index and term, so an earlier
   leader's entry of the same request does not answer it. A request sent twice
   to a leader is answered for each entry that applies while it still leads. A
-  leader whose container stopped answers what it took with `Unknown`, once,
-  and proposes nothing more. That includes guard entries and lease renewals,
-  so its guard lease lapses and the guards close.
+  leader whose container stopped answers every request it took with `Unknown`,
+  once, and proposes nothing more. That includes changes of membership, guard
+  entries and lease renewals, so its guard lease lapses and the guards close.
+  A registration it had proposed gets no answer, as when a leader stops
+  leading.
   `karyos::cluster` gains `Answer::Refused`, `Event::Refused`, `CoreRefusal` and `ActiveVersion`; an exhaustive
   match on `Event` needs the new variant. The request stays open after a
   refusal, may be retried, and accepts a later outcome. The C ABI has no

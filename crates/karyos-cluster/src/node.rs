@@ -33,9 +33,11 @@
 //!   leading, or moves to another term, answers every request it took
 //!   [`Answer::Unknown`]: the entry may still commit.
 //! - **A stopped container** ([`ClusterNode::halted`]). A leader whose
-//!   container stopped answers what it took [`Answer::Unknown`], once,
-//!   and proposes nothing more: a client's message gets
-//!   [`Delivery::NotLeader`] with no leader. A follower still forwards.
+//!   container stopped answers every request it took [`Answer::Unknown`],
+//!   once, and proposes nothing more, a change of membership included: a
+//!   client's message gets [`Delivery::NotLeader`] with no leader. A
+//!   registration it had proposed gets no answer, as when a leader stops
+//!   leading. A follower still forwards.
 //! - **Timers and configuration** (decision D6). A leader proposes a
 //!   [`Envelope::TimerFired`] for every scheduled timer due at its clock
 //!   that it has not proposed in its leadership; a new leadership proposes
@@ -1845,7 +1847,8 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             Delivery::Snapshot { base, sections } => self.install(base, &sections),
             Delivery::Forward { client, message } => self.take(from, client, *message, out),
             Delivery::Relay { client, message } => out.push((client, *message)),
-            Delivery::Change(change) => {
+            // A leader whose container stopped proposes no change either.
+            Delivery::Change(change) if self.halted.is_none() => {
                 if let Some((core, log)) = self.running.as_mut() {
                     let _ = core.propose_change(change, &mut LogView::new(log).with_base(base));
                 }

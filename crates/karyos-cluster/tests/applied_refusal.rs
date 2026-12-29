@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use karyos_archive::disk::StdDisk;
 use karyos_archive::segment::Geometry;
 use karyos_cluster::custom::Custom;
-use karyos_cluster::driver::{ConsensusCore, NodeId};
+use karyos_cluster::driver::{Change, ConsensusCore, NodeId};
 use karyos_cluster::node::{Answer, ClusterNode, Delivery, Storage};
 use karyos_cluster::service::{
     Activation, ActiveVersion, ClusteredService, ContainerConfig, Context, CoordinatedStop,
@@ -460,6 +460,7 @@ fn a_leader_whose_container_stopped_takes_no_more() {
             cluster.deliver(CLIENT, follower, message);
             assert_eq!(cluster.node(leader).pending_requests(), 0);
         }
+        cluster.deliver(CLIENT, leader, Delivery::Change(Change::AddLearner(3)));
         cluster.run(1);
     }
     assert_eq!(

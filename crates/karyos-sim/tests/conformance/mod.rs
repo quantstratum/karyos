@@ -3,7 +3,9 @@
 //! What the node asks of every core about an accepted proposal
 //! (karyos#1722): directly after it, [`ConsensusCore::received`] is the
 //! index of its entry, and [`ConsensusCore::term`] the entry's term. The
-//! Raft evaluation crate runs the same check over its candidates.
+//! Raft evaluation crate runs the same check over its candidates. It
+//! installs no snapshot, and no core here changes its term inside a
+//! proposal.
 
 use std::path::Path;
 
