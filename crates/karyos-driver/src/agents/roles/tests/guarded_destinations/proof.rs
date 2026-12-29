@@ -366,6 +366,120 @@ fn a_slow_destination_makes_no_hole() {
     }
 }
 
+/// One receiver at two destinations. Its membership has a proof and a row at each
+/// address, and either one of them alone makes a message `Submitted`.
+#[test]
+fn one_receiver_at_two_destinations_proves_at_each() {
+    let other = SocketAddr::from(([10, 0, 0, 11], 6_000));
+    assert_eq!(receiver(c()), receiver(other));
+    let mut had = Vec::new();
+    for lost_first in [false, true] {
+        let mut fan = Fan::of(Shape {
+            destinations: &[c(), other],
+            ..Shape::default()
+        });
+        fan.join(c());
+        fan.join(other);
+        fan.accept(2);
+        fan.duty();
+        let _ = fan.sent();
+        fan.append(1);
+        if lost_first {
+            fan.unknown();
+            fan.accept(1);
+        } else {
+            fan.accept(1);
+            fan.unknown();
+        }
+        fan.duty();
+        let sent = fan.data();
+        assert_eq!(sent.len(), 2);
+        let (has, lacks) = if lost_first {
+            (sent[1], sent[0])
+        } else {
+            (sent[0], sent[1])
+        };
+        assert_eq!(fan.record(0), Record::Submitted, "{has}");
+        fan.close();
+        fan.duty();
+        let (with, without) = (fan.row(has), fan.row(lacks));
+        assert_eq!(with.membership, without.membership);
+        assert!(with.served && without.served);
+        assert_eq!(with.runs[0], ProvenRun::new(0, FRAME));
+        assert_eq!(without.runs[0], None);
+        assert_eq!(fan.gate().counts().faults, 0);
+        had.push(has);
+    }
+    had.sort_unstable();
+    assert_eq!(had, [c(), other], "each of them alone");
+}
+
+/// The receivers expired and the guard closed, with nothing in flight, in a cycle
+/// that does not serve the publication: its session is not established, or its
+/// endpoint is being reset. The publication of the close says already that nobody is
+/// served, since nothing after it would be published.
+#[test]
+fn the_close_of_a_publication_not_served_knows_who_expired() {
+    for away in [false, true] {
+        let mut fan = Fan::live(false, None);
+        fan.accept(16);
+        fan.append(1);
+        fan.duty();
+        if away {
+            // Its session outlives the memberships, so it is still established.
+            fan.sender.confirmed_timeout = 60 * SECOND;
+            fan.halves.clear();
+        } else {
+            fan.reset_elsewhere();
+        }
+        // The timers did not reach them yet.
+        fan.now += 20 * SECOND;
+        fan.close();
+        assert_eq!(fan.gate().in_flight(), Some(0));
+        fan.duty();
+        let (rows, _) = fan.rows();
+        assert_eq!(rows.len(), 2, "{away}");
+        assert!(rows.iter().all(|row| !row.served), "{away}: {rows:?}");
+        assert_eq!(fan.applied(), (3, 0), "{away}");
+    }
+}
+
+/// A destination is added whose receiver is a member already: nothing of the members
+/// changes then, and what it gets is proven for that one all the same.
+#[test]
+fn a_destination_added_for_a_member_has_its_proof() {
+    let mut fan = Fan::live(false, None);
+    fan.accept(16);
+    let key = crate::membership::SmKey {
+        endpoint: ENDPOINT,
+        alias: alias(),
+        source: c(),
+        identity: identity(),
+        receiver: receiver(c()),
+    };
+    let status = StatusMessage {
+        alias: alias(),
+        identity: identity(),
+        receiver: receiver(c()),
+        group_tag: 0,
+        lanes: Lanes::new(&[LaneStatus {
+            consumption: 0,
+            window: 32_768,
+        }])
+        .unwrap(),
+    };
+    let membership = fan.sender.publications[0].membership_mut().unwrap();
+    let _ = membership.status(&key, &status, fan.now);
+    fan.duty();
+    assert_eq!(fan.change(c(), true), DestinationChange::Added);
+    fan.append(1);
+    fan.duty();
+    assert_eq!(fan.data().len(), 3);
+    fan.close();
+    fan.duty();
+    assert_eq!(fan.row(c()).runs[0], ProvenRun::new(0, FRAME));
+}
+
 /// More memberships end than there are rows for: the oldest is gone and counted.
 #[test]
 fn the_rows_keep_the_newest_memberships_that_ended() {

@@ -1436,6 +1436,7 @@ impl<T: StreamTerms> Outbound<T> {
     pub fn guard_tick(&mut self, now: u64) {
         let _ = self.admit(now);
         self.leave_seats();
+        self.note_members(now);
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.set_now(now);
             guard.between_gates();

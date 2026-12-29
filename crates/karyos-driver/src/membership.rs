@@ -551,6 +551,8 @@ pub struct Membership {
     cursor: usize,
     events: Vec<MemberEvent>,
     counters: MembershipCounters,
+    /// Changes of which member is bound where: joins, ends and bindings.
+    changes: u64,
 }
 
 /// Table entries of a publication's membership, required members
@@ -631,6 +633,7 @@ impl Membership {
             cursor: 0,
             events,
             counters: MembershipCounters::default(),
+            changes: 0,
         })
     }
 
@@ -748,6 +751,7 @@ impl Membership {
         {
             Some(binding) => {
                 *binding = Some((endpoint, to));
+                self.changed();
                 true
             }
             None => false,
@@ -761,6 +765,33 @@ impl Membership {
         let mut entries = self.entries.iter();
         let slot = entries.position(|entry| self.is_at(entry, source, now))?;
         Some(self.member_ref(slot))
+    }
+
+    /// As long as the count of changes is the same and the time is before the other
+    /// value, [`Self::membership_at`] answers as it does at `now`: a status message
+    /// of a member only puts its expiry off, and one that expired joins again.
+    pub(crate) fn members_until(&self, now: u64) -> (u64, u64) {
+        let MembershipConfig {
+            receiver_timeout,
+            pause_timeout,
+            ..
+        } = self.config;
+        let active = self.entries.iter().filter(|e| e.state == State::Active);
+        let expiries = active.map(|e| {
+            let silent = e.last_accepted.saturating_add(receiver_timeout);
+            silent.min(e.last_fresh.saturating_add(pause_timeout))
+        });
+        let next = expiries.filter(|at| *at > now).min();
+        (self.changes, next.unwrap_or(u64::MAX))
+    }
+
+    /// The count of changes in [`Self::members_until`].
+    pub(crate) const fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    fn changed(&mut self) {
+        self.changes = self.changes.wrapping_add(1);
     }
 
     fn member_at(&self, source: SocketAddr, now: u64) -> Option<&Entry> {
@@ -1108,6 +1139,7 @@ impl Membership {
         *held = None;
         let remaining = entry.bindings.iter().any(Option::is_some);
         let state = entry.state;
+        self.changed();
         self.counters.bump(|c| &mut c.bindings_gone);
         if state == State::LostRequired {
             return Gone::Lost;
@@ -1255,6 +1287,9 @@ impl Membership {
         entry.last_accepted = now;
         if fresh {
             entry.last_fresh = now;
+        }
+        if joining {
+            self.changed();
         }
         let member = self.member_ref(slot);
         self.counters.bump(|c| &mut c.accepted);
@@ -1530,6 +1565,7 @@ impl Membership {
             return;
         };
         let member = self.member_ref(slot);
+        self.changed();
         if entry.required {
             if let Some(e) = self.entries.get_mut(slot) {
                 e.state = State::LostRequired;
@@ -1705,7 +1741,10 @@ impl Membership {
         }
         let free = entry.bindings.iter_mut().take(limit).find(|b| b.is_none());
         match free {
-            Some(held) => *held = Some(binding),
+            Some(held) => {
+                *held = Some(binding);
+                self.changed();
+            }
             None => self.counters.bump(|c| &mut c.paths_full),
         }
     }
@@ -1714,6 +1753,7 @@ impl Membership {
         if let Some(entry) = self.entries.get_mut(slot) {
             entry.state = State::Free;
         }
+        self.changed();
     }
 
     fn entry(&self, slot: usize) -> Option<&Entry> {

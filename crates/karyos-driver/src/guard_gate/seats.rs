@@ -29,6 +29,10 @@
 //!   [`GuardGate::end_seat`]). Proofs are the membership's ([`LaneProof`]): what was
 //!   staged before a join proves nothing for the one that joined. Its row in the
 //!   acknowledgement has its last run of each lane, also after its end.
+//! - **One receiver at two destinations** is one membership with two addresses. It
+//!   counts as two here: each seat has its own proof and its own row, and what the
+//!   two addresses got is never put together. A message that only both of them
+//!   together have whole is `Unknown`, as ADR-0151, 3.8 allows.
 
 use std::net::SocketAddr;
 
@@ -57,8 +61,8 @@ pub(crate) struct Ended {
 pub(super) struct Seats {
     /// Whether each seat has a destination.
     taken: Vec<bool>,
-    /// The membership at each seat.
-    members: Vec<Option<MembershipId>>,
+    /// The membership at each seat, and the address where it is.
+    members: Vec<Option<(SocketAddr, MembershipId)>>,
     /// The rows of the acknowledgement, whose cell the gate writes.
     rows: Memberships,
     /// A row changed since the last publication.
@@ -118,7 +122,7 @@ impl Seats {
 
     /// Writes the last runs of the membership at `seat` in its row.
     fn write_row(&mut self, seat: usize, lanes: &[State]) -> Option<Ended> {
-        let membership = self.members.get(seat).copied().flatten()?;
+        let (address, membership) = self.members.get(seat).copied().flatten()?;
         let mut runs = [None; Lane::COUNT as usize];
         for state in lanes {
             let last = state.frontier.proof.as_ref();
@@ -126,7 +130,7 @@ impl Seats {
                 .and_then(|proof| proof.last_run(seat))
                 .and_then(|(from, to)| ProvenRun::new(from, to));
             // Refused only for a membership without a row, and each has one.
-            let _ = self.rows.prove(membership, state.lane, run);
+            let _ = self.rows.prove(address, membership, state.lane, run);
             if let Some(slot) = runs.get_mut(usize::from(state.lane.get())) {
                 *slot = run;
             }
@@ -237,13 +241,13 @@ impl GuardGate {
         let Some(member) = seats.members.get_mut(seat) else {
             return;
         };
-        // The rows have a place for each seat, and no membership comes twice.
+        // The rows have a place for each seat, and no two seats have one address.
         // Without a row nothing is proven for it, which errs to `Unknown`.
         if seats.rows.join(address, membership).is_err() {
             bump(&mut self.counts.faults, &mut self.counts.overflows);
             return;
         }
-        *member = Some(membership);
+        *member = Some((address, membership));
         seats.rows_changed = true;
         for state in &mut self.lanes {
             if let Some(proof) = &mut state.frontier.proof {
@@ -258,11 +262,11 @@ impl GuardGate {
     pub(crate) fn end_seat(&mut self, seat: usize) -> Option<Ended> {
         let seats = self.seats.as_mut()?;
         let ended = seats.write_row(seat, &self.lanes)?;
-        let _ = seats.rows.end(ended.membership);
-        seats.rows_changed = true;
-        if let Some(member) = seats.members.get_mut(seat) {
-            *member = None;
+        let member = seats.members.get_mut(seat).and_then(Option::take);
+        if let Some((address, membership)) = member {
+            let _ = seats.rows.end(address, membership);
         }
+        seats.rows_changed = true;
         for state in &mut self.lanes {
             if let Some(proof) = &mut state.frontier.proof {
                 proof.member(seat, false);
@@ -536,6 +540,12 @@ impl GuardGate {
                             .is_none_or(|read| !read.admits(state.epoch, now))
                     })
             })
+    }
+
+    /// A repair in `lane` that the gate had not let through was reported as one that
+    /// left, or its reports contradict each other: a fault, which ends the lane.
+    pub(crate) fn repair_defied(&mut self, lane: usize) {
+        let _ = self.fault(Some(lane));
     }
 
     /// Whether the gate is one over several destinations.

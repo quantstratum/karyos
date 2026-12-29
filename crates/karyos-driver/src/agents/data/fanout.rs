@@ -565,6 +565,12 @@ pub(super) struct Fanout {
     /// The epoch whose reset the gate was told of while the publication was
     /// not served ([`Outbound::seats_after_reset`]).
     reset_seen: Option<BackendEpoch>,
+    /// Until when the member noted for each target stays what it is: as long as
+    /// the membership has this count of changes and before this time
+    /// ([`Membership::members_until`]). `None` once a target is added.
+    ///
+    /// [`Membership::members_until`]: crate::membership::Membership::members_until
+    members_noted: Option<(u64, u64)>,
     /// How each target's repair path is built, once the publication repairs
     /// (MD-8): a destination added later gets its own.
     repair: Option<(
@@ -844,6 +850,7 @@ impl Fanout {
             rotation: 0,
             backpressure: false,
             reset_seen: None,
+            members_noted: None,
             repair: None,
             retransmits: 0,
             naks: 0,
@@ -1697,8 +1704,9 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// Tells the guard's gate which receiver each destination has: a proof is of
     /// one membership (ADR-0151, 3.2), which ends when its member expires. Called
-    /// before anything is staged for one that joined.
-    fn note_members(&mut self, now: u64) {
+    /// before anything is staged for one that joined and before the rows are
+    /// published. It looks for the members only when one of them can have changed.
+    pub(super) fn note_members(&mut self, now: u64) {
         let (Some(fanout), Some(guard), Some(membership)) = (
             self.fanout.as_deref_mut(),
             self.guard.as_deref_mut(),
@@ -1706,6 +1714,11 @@ impl<T: StreamTerms> Outbound<T> {
         ) else {
             return;
         };
+        let noted = fanout.members_noted;
+        if noted.is_some_and(|(changes, until)| changes == membership.changes() && now < until) {
+            return;
+        }
+        fanout.members_noted = Some(membership.members_until(now));
         for target in fanout.targets.iter_mut().filter(|t| t.removed.is_none()) {
             let Some(seat) = target.seat else { continue };
             let member = membership.membership_at(target.address, now);
@@ -1789,7 +1802,6 @@ impl<T: StreamTerms> Outbound<T> {
     /// is never announced to again (karyos#1594). A target goes live only
     /// there, once its reopen queued what it lacks.
     pub(crate) fn lapse_destinations(&mut self, now: u64) {
-        self.note_members(now);
         let (Some(fanout), membership) = (self.fanout.as_deref_mut(), self.membership.as_deref())
         else {
             return;
@@ -3429,6 +3441,7 @@ impl<T: StreamTerms> Outbound<T> {
             }
         }
         fanout.targets.push(target);
+        fanout.members_noted = None;
         for flags in &mut fanout.staged_for {
             // The pending datagram, if any, is not the new target's.
             flags.push(true);

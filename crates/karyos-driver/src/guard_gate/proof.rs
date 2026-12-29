@@ -139,8 +139,8 @@ struct Seat {
     runs: Runs,
     /// What a catch-up has still to send.
     catch_up: Option<(u64, u64)>,
-    /// It was given the datagram read last.
-    has_read: bool,
+    /// The last read that it was given, by [`LaneProof::reads`].
+    given: u64,
 }
 
 /// Whether more can leave.
@@ -168,6 +168,8 @@ pub(super) struct LaneProof {
     boundary: u64,
     /// The highest position read.
     read_hi: u64,
+    /// The datagrams read, from 1.
+    reads: u64,
     /// The datagram read that not every destination has yet.
     reading: Option<Run>,
     /// What a reset made the lane read again, and has not yet.
@@ -182,7 +184,7 @@ impl LaneProof {
                     member: false,
                     runs: Runs::new(),
                     catch_up: None,
-                    has_read: false,
+                    given: 0,
                 })
                 .collect(),
             whole: Runs::new(),
@@ -190,6 +192,7 @@ impl LaneProof {
             unknown_hi: 0,
             boundary: 0,
             read_hi: 0,
+            reads: 0,
             reading: None,
             again: None,
         }
@@ -238,15 +241,13 @@ impl LaneProof {
             .filter(|(_, until)| run.to < *until)
             .map(|(_, until)| (run.to, until));
         self.reading = Some(run);
-        for seat in &mut self.seats {
-            seat.has_read = false;
-        }
+        self.reads = self.reads.wrapping_add(1);
     }
 
     /// The boundaries of the datagram read last, which `seat` gets a copy of.
     pub(super) fn staged(&mut self, seat: usize) -> Option<Bounds> {
         if let Some(seat) = self.seats.get_mut(seat) {
-            seat.has_read = true;
+            seat.given = self.reads;
         }
         self.reading.and_then(|run| run.bounds)
     }
@@ -350,7 +351,7 @@ impl LaneProof {
                 .find(|run| run.has(at));
             let read = self
                 .reading
-                .filter(|run| going_on && !seat.has_read && run.has(at));
+                .filter(|run| going_on && seat.given != self.reads && run.has(at));
             let Some(run) = staged.or(read) else {
                 return false;
             };

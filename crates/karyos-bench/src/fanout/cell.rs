@@ -252,17 +252,21 @@ fn served(slot: u8) -> MembershipId {
     }
 }
 
+fn address(slot: u8) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], slot.into()))
+}
+
 /// The rows of `destinations` that are served, and of as many that ended.
 fn members(destinations: u8) -> Result<Memberships, MembershipError> {
     let mut members = Memberships::new(destinations);
     for slot in 0..destinations {
-        let address = SocketAddr::from(([127, 0, 0, 1], slot.into()));
+        let address = address(slot);
         let ended = MembershipId {
             generation: 0,
             ..served(slot)
         };
         members.join(address, ended)?;
-        members.end(ended)?;
+        members.end(address, ended)?;
         members.join(address, served(slot))?;
     }
     Ok(members)
@@ -343,7 +347,7 @@ fn publish_one(
 ) -> Result<bool, MembershipError> {
     for slot in 0..config.changed {
         for lane in (0..Lane::COUNT).filter_map(|lane| Lane::try_new(lane).ok()) {
-            members.prove(served(slot), lane, run_at(epoch))?;
+            members.prove(address(slot), served(slot), lane, run_at(epoch))?;
         }
     }
     if !wait() {

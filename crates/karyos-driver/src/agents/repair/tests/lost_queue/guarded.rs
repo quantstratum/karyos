@@ -13,6 +13,7 @@ struct Guarded {
     rig: LostRig,
     word: Arc<karyos_client::HeapWords>,
     cell: Arc<karyos_sys::applied_epoch::AppliedEpoch>,
+    frontier: Arc<karyos_sys::submission_frontier::SubmissionFrontier>,
 }
 
 impl Guarded {
@@ -30,9 +31,15 @@ impl Guarded {
             bytes: None,
         };
         let (spec, _) = guard_spec(&word, Some(policy));
+        let frontier = Arc::clone(&spec.frontier);
         let mut rig = LostRig::build(Shape::Destinations, destinations, &[], Some(spec));
         let cell = rig.cell.take().unwrap();
-        let mut guarded = Self { rig, word, cell };
+        let mut guarded = Self {
+            rig,
+            word,
+            cell,
+            frontier,
+        };
         for _ in 0..2 {
             let _ = guarded.rig.log.publications[0]
                 .append(&[2; 1000], AppendOptions::default())
@@ -51,6 +58,14 @@ impl Guarded {
     fn tokens(&self) -> u64 {
         let gate = self.rig.outbound.guard_gate().unwrap();
         gate.message_tokens().unwrap()
+    }
+
+    /// The last run in the row of its first destination.
+    fn proven(&self) -> Option<(u64, u64)> {
+        let mut rows = karyos_sys::applied_epoch::CopiedRows::with_room_for(&self.cell);
+        let _ = self.cell.try_read_rows(&mut rows).unwrap();
+        let run = rows.rows().next().unwrap().runs[0]?;
+        Some((run.from(), run.to()))
     }
 
     fn in_flight(&self) -> Option<u64> {
@@ -76,16 +91,55 @@ fn a_repair_without_a_conclusive_report_is_paid_for_and_in_flight() {
         let applied = guarded.cell.try_read().unwrap();
         assert_eq!((applied.epoch, applied.in_flight), (3, 1), "{fault:?}");
         // It proves nothing: only the two messages before it are.
-        let mut rows = karyos_sys::applied_epoch::CopiedRows::with_room_for(&guarded.cell);
-        let _ = guarded.cell.try_read_rows(&mut rows).unwrap();
-        let row = rows.rows().next().unwrap();
-        let proven = karyos_sys::applied_epoch::ProvenRun::new(0, 2 * 1_056);
-        assert_eq!(row.runs[0], proven, "{fault:?}");
+        assert_eq!(guarded.proven(), Some((0, 2 * 1_056)), "{fault:?}");
         guarded.rig.reset();
         guarded.rig.serve();
         let applied = guarded.cell.try_read().unwrap();
         assert_eq!((applied.epoch, applied.in_flight), (3, 0), "{fault:?}");
         assert_eq!(guarded.tokens(), 0, "{fault:?}");
+    }
+}
+
+/// A repair that the gate denied, because the guard closed at its flush. Its denial
+/// alone says that nothing left. A backend that also says, or only says, that it was
+/// submitted, or that names another datagram, contradicts the gate: the repair may
+/// have left, so it is no proof, it is in flight, and it is a fault.
+#[test]
+fn a_denied_repair_proves_nothing_whatever_its_report_says() {
+    for fault in [
+        RepairFault::Denied,
+        RepairFault::DeniedSent,
+        RepairFault::DeniedTwice,
+        RepairFault::DeniedStray,
+    ] {
+        let mut guarded = Guarded::new(&[destination(0)]);
+        guarded.rig.now += SECOND;
+        guarded.rig.paths[0].backend.device.lock().unwrap().closes =
+            Some(Arc::clone(&guarded.word));
+        guarded.rig.fault(fault);
+        guarded.rig.round();
+        let defied = u64::from(fault != RepairFault::Denied);
+        assert_eq!(guarded.in_flight(), Some(defied), "{fault:?}");
+        let counts = guarded.rig.outbound.guard_gate().unwrap().counts();
+        assert_eq!(counts.faults, defied, "{fault:?}");
+        let asked = guarded.rig.asked(0);
+        assert_eq!(asked.len(), usize::from(defied > 0), "{fault:?}: {asked:?}");
+        guarded.rig.serve();
+        let applied = guarded.cell.try_read().unwrap();
+        assert_eq!((applied.epoch, applied.in_flight), (3, defied), "{fault:?}");
+        assert_eq!(guarded.proven(), Some((0, 2 * 1_056)), "{fault:?}");
+        // The third message has no proof: `Aborted` only if it cannot have left.
+        let (_, at) = guarded.frontier.read(Lane::ZERO);
+        let left = if defied > 0 { 3 } else { 2 };
+        assert_eq!(at.sent_hi, left * 1_056, "{fault:?}: {at:?}");
+        assert!(
+            at.resolved < 3 * 1_056 || at.unknown_hi == 3 * 1_056,
+            "{at:?}"
+        );
+        guarded.rig.reset();
+        guarded.rig.serve();
+        assert_eq!(guarded.in_flight(), Some(0), "{fault:?}");
+        assert_eq!(guarded.proven(), Some((0, 2 * 1_056)), "{fault:?}");
     }
 }
 

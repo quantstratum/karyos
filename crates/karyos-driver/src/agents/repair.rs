@@ -928,6 +928,8 @@ struct FirstExposure<'a> {
     paid: bool,
     /// The gate let a copy through whose report was not read yet.
     permitted: bool,
+    /// A copy that it had not let through may have left.
+    defied: bool,
 }
 
 /// The gate of repair traffic: every candidate is permitted, unless it may
@@ -1052,21 +1054,32 @@ fn submit_on<X: TxHalf>(
         report,
     );
     let mut outcome = None;
+    // Every report so far is the only one, and of this copy.
     let mut conclusive = true;
     while let Some(entry) = report.pop_front() {
         conclusive &= outcome.is_none() && entry.ticket == ticket;
         outcome = Some(entry.outcome);
     }
-    // Over several destinations, a copy that the gate let through may have left
-    // unless its own report, and no other, says what became of it (ADR-0151,
-    // 4.6). A missing one leaves the queue untrusted until a reset, as an
-    // unknown exposure does.
-    let permitted = gate
-        .0
-        .is_some_and(|first| std::mem::take(&mut first.permitted) && first.guard.seated());
-    if permitted && !(conclusive && outcome.is_some()) {
-        let _ = cancel(tx, queue, report, counts);
-        return Submit::Uncertain;
+    // Over several destinations a copy may have left unless its own report, and no
+    // other, says what became of it (ADR-0151, 4.6). It is proven only if the gate
+    // let it through too: a report that says that a denied copy left contradicts
+    // the gate, which is a fault. A denied copy without any report did not leave.
+    // The queue is not trusted until a reset, as after an unknown exposure.
+    if let Some(first) = gate.0
+        && first.guard.seated()
+    {
+        let permitted = std::mem::take(&mut first.permitted);
+        let settled = conclusive
+            && match outcome {
+                Some(TxItemOutcome::Submitted { .. } | TxItemOutcome::Unknown) => permitted,
+                Some(TxItemOutcome::Pending { .. } | TxItemOutcome::Returned { .. }) => true,
+                None => !permitted,
+            };
+        if !settled {
+            first.defied |= !permitted;
+            let _ = cancel(tx, queue, report, counts);
+            return Submit::Uncertain;
+        }
     }
     match outcome {
         Some(TxItemOutcome::Submitted { .. }) => Submit::Submitted,
@@ -1193,6 +1206,7 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
                 charge: unpaid.is_some(),
                 paid: unpaid.is_none(),
                 permitted: false,
+                defied: false,
             });
         }
         let mut best: Option<Submit> = None;
@@ -1250,6 +1264,9 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
                         Head::Record { .. } => Some(record_bounds(range)),
                     };
                     first.guard.repair_proven(first.lane, range, bounds);
+                }
+                if first.defied {
+                    first.guard.repair_defied(first.lane);
                 }
             } else if first.charge && first.paid {
                 first.guard.refund_repair(first.cost.0, first.cost.1);

@@ -97,7 +97,7 @@ fn a_change_is_read_with_its_publication() {
     };
     table.publish(first);
     let run = ProvenRun::new(64, 192);
-    table.prove(id(2, 1), Lane::ZERO, run).unwrap();
+    table.prove(at(2), id(2, 1), Lane::ZERO, run).unwrap();
     let (applied, rows, _) = read(&cell);
     assert_eq!((applied, rows.len()), (first, 2));
     assert!(rows.iter().all(|row| row.served && row.runs == [None; 4]));
@@ -121,7 +121,7 @@ fn a_change_is_read_with_its_publication() {
     assert_eq!(read(&cell), (third, rows, 0));
 
     // A run that was given up is none.
-    table.prove(id(2, 1), Lane::ZERO, None).unwrap();
+    table.prove(at(2), id(2, 1), Lane::ZERO, None).unwrap();
     table.publish(third);
     assert!(read(&cell).1.iter().all(|row| row.runs == [None; 4]));
 }
@@ -135,8 +135,8 @@ fn a_new_join_at_one_address_is_another_row() {
     let (old, new) = (id(1, 1), id(1, 2));
     let run = ProvenRun::new(0, 64);
     table.join(at(1), old).unwrap();
-    table.prove(old, Lane::ZERO, run).unwrap();
-    table.end(old).unwrap();
+    table.prove(at(1), old, Lane::ZERO, run).unwrap();
+    table.end(at(1), old).unwrap();
     table.join(at(1), new).unwrap();
     table.publish(NOTHING);
     let mut rows = read(&cell).1;
@@ -150,6 +150,54 @@ fn a_new_join_at_one_address_is_another_row() {
     assert_eq!(rows, [row(old, false, run), row(new, true, None)]);
 }
 
+/// One receiver at two addresses: neither row has what the other address got, and
+/// one of them ends alone.
+#[test]
+fn one_membership_at_two_addresses_has_two_rows() {
+    let mut table = Memberships::new(2);
+    let one = id(1, 1);
+    let run = ProvenRun::new(0, 64);
+    table.join(at(1), one).unwrap();
+    table.join(at(2), one).unwrap();
+    table.prove(at(2), one, Lane::ZERO, run).unwrap();
+    let rows = |table: &Memberships| {
+        let rows = table.rows();
+        rows.map(|row| (row.address, row.membership, row.served, row.runs[0]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows(&table),
+        [(at(1), one, true, None), (at(2), one, true, run)]
+    );
+    table.end(at(1), one).unwrap();
+    assert_eq!(
+        rows(&table),
+        [(at(1), one, false, None), (at(2), one, true, run)]
+    );
+}
+
+/// A membership that left an address and is there again has a new row, in which
+/// nothing is proven. The one that ended stays as it was.
+#[test]
+fn a_membership_that_is_back_at_its_address_has_a_new_row() {
+    let mut table = Memberships::new(1);
+    let one = id(1, 1);
+    let run = ProvenRun::new(0, 64);
+    let later = ProvenRun::new(128, 192);
+    table.join(at(1), one).unwrap();
+    table.prove(at(1), one, Lane::ZERO, run).unwrap();
+    table.end(at(1), one).unwrap();
+    table.join(at(1), one).unwrap();
+    let rows = |table: &Memberships| {
+        let rows = table.rows();
+        rows.map(|row| (row.served, row.runs[0]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&table), [(false, run), (true, None)]);
+    table.prove(at(1), one, Lane::ZERO, later).unwrap();
+    assert_eq!(rows(&table), [(false, run), (true, later)]);
+}
+
 /// The newest ended ones are kept, as many as there are destinations, whatever the
 /// place of their rows; the others are counted. The served ones always have a row.
 #[test]
@@ -161,7 +209,8 @@ fn the_oldest_ended_row_gives_way_and_is_counted() {
     table.join(at(0), id(0, 0)).unwrap();
     for next in 1..10_u32 {
         table.join(at(1), id(next, 0)).unwrap();
-        table.end(id(next - 1, 0)).unwrap();
+        let older = if next == 1 { at(0) } else { at(1) };
+        table.end(older, id(next - 1, 0)).unwrap();
         table.publish(NOTHING);
         let (_, rows, forgotten) = read(&cell);
         assert_eq!(forgotten, u64::from(next.saturating_sub(3)));
@@ -195,7 +244,7 @@ fn a_full_table_has_a_place_for_each() {
             Err(MembershipError::Full)
         );
         for slot in 0..all {
-            table.end(id(slot, round)).unwrap();
+            table.end(at(1), id(slot, round)).unwrap();
         }
     }
     table.publish(NOTHING);
@@ -208,25 +257,24 @@ fn a_full_table_has_a_place_for_each() {
 fn a_change_that_cannot_be_is_refused_and_changes_nothing() {
     let mut table = Memberships::new(1);
     let (one, two) = (id(1, 1), id(2, 1));
-    assert_eq!(table.end(one), Err(MembershipError::NotServed));
+    assert_eq!(table.end(at(1), one), Err(MembershipError::NotServed));
     table.join(at(1), one).unwrap();
-    assert_eq!(table.join(at(2), one), Err(MembershipError::Known));
+    assert_eq!(table.join(at(1), one), Err(MembershipError::Known));
     assert_eq!(table.join(at(2), two), Err(MembershipError::Full));
     let before: Vec<_> = table.rows().copied().collect();
     let run = ProvenRun::new(0, 64);
     assert_eq!(
-        table.prove(two, Lane::ZERO, run),
+        table.prove(at(2), two, Lane::ZERO, run),
         Err(MembershipError::NotServed)
     );
     assert_eq!(table.rows().copied().collect::<Vec<_>>(), before);
-    table.end(one).unwrap();
+    table.end(at(1), one).unwrap();
     // The end is final.
-    assert_eq!(table.end(one), Err(MembershipError::NotServed));
+    assert_eq!(table.end(at(1), one), Err(MembershipError::NotServed));
     assert_eq!(
-        table.prove(one, Lane::ZERO, run),
+        table.prove(at(1), one, Lane::ZERO, run),
         Err(MembershipError::NotServed)
     );
-    assert_eq!(table.join(at(1), one), Err(MembershipError::Known));
     // A sender without a fan-out has room for none.
     let mut none = Memberships::new(0);
     assert_eq!(none.join(at(1), one), Err(MembershipError::Full));
@@ -257,8 +305,8 @@ fn a_new_table_shows_nothing_of_the_one_before() {
     for slot in [1, 2, 3] {
         old.join(at(1), id(slot, 1)).unwrap();
         let run = ProvenRun::new(0, 64);
-        old.prove(id(slot, 1), Lane::ZERO, run).unwrap();
-        old.end(id(slot, 1)).unwrap();
+        old.prove(at(1), id(slot, 1), Lane::ZERO, run).unwrap();
+        old.end(at(1), id(slot, 1)).unwrap();
     }
     old.publish(NOTHING);
     let before = read(old.cell());

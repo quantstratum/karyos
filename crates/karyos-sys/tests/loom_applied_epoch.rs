@@ -138,7 +138,7 @@ fn rows_model(control: WriterControl) {
             // Before the owner starts: each word has two values to try and not three.
             table.publish(PUBLISHED[0]);
             let sender = thread::spawn(move || {
-                table.end(OLD).unwrap();
+                table.end(address, OLD).unwrap();
                 table.join(address, NEW).unwrap();
                 table.publish(PUBLISHED[1]);
             });

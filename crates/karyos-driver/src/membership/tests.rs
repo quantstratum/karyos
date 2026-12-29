@@ -553,6 +553,81 @@ fn expiry_is_exact_and_needs_no_sweep() {
     assert_eq!(table.counters().expired, 0, "not swept yet");
 }
 
+/// Who is bound where is looked for again only when that can have changed: each join,
+/// end and binding is counted, and an expiry comes no earlier than was said.
+#[test]
+fn a_change_of_the_members_is_counted_or_foreseen() {
+    let mut table = table(config(1), &Roles::default());
+    let source = path(receiver(1, 1), 1).source;
+    let (none, never) = table.members_until(0);
+    assert_eq!((none, never), (table.changes(), u64::MAX));
+    accepted(status(&mut table, &sm(1, &[(0, 100)]), 0));
+    let (joined, until) = table.members_until(0);
+    assert_ne!(joined, none);
+    assert_eq!(until, TIMEOUT);
+    // A status message only puts it off.
+    accepted(status(&mut table, &sm(1, &[(0, 100)]), SECOND));
+    assert_eq!(table.members_until(SECOND), (joined, SECOND + TIMEOUT));
+    let end = SECOND + TIMEOUT;
+    assert!(table.membership_at(source, end - 1).is_some());
+    assert_eq!(table.membership_at(source, end), None);
+    // Expired and not swept: nothing more is to come of it.
+    assert_eq!(table.members_until(end), (joined, u64::MAX));
+    let _ = table.timers(end, 64);
+    assert_ne!(table.changes(), joined);
+
+    // A member that says nothing new ends at the pause, if that comes first.
+    let mut paused = super::Membership::new(
+        MembershipConfig {
+            pause_timeout: TIMEOUT + SECOND,
+            ..config(1)
+        },
+        identity(1),
+        alias(),
+        &Roles::default(),
+        0,
+    )
+    .unwrap();
+    assert!(paused.advance_sent(lane(0), 1 << 30));
+    let _ = paused.expect(&path(receiver(1, 1), 1), &[0], 0).unwrap();
+    let before = paused.changes();
+    accepted(status(&mut paused, &sm(1, &[(0, 100)]), 0));
+    assert_ne!(paused.changes(), before, "an expected one joins");
+    accepted(status(&mut paused, &sm(1, &[(0, 100)]), 4 * SECOND));
+    let (_, until) = paused.members_until(4 * SECOND);
+    assert_eq!(until, TIMEOUT + SECOND);
+    assert!(paused.membership_at(source, until - 1).is_some());
+    assert_eq!(paused.membership_at(source, until), None);
+
+    // Another path, a move to another port, and the last binding goes.
+    accepted(status(&mut table, &sm(2, &[(0, 100)]), end));
+    let before = table.changes();
+    let mut key = path(receiver(2, 1), 1);
+    let (first, second) = (key.source, SocketAddr::new(key.source.ip(), 40_001));
+    key.source = second;
+    accepted(table.status(&key, &sm(2, &[(0, 100)]), end));
+    assert_eq!(
+        table.membership_at(second, end),
+        table.membership_at(first, end)
+    );
+    assert_ne!(table.changes(), before);
+    let before = table.changes();
+    key.source = SocketAddr::new(first.ip(), 40_002);
+    assert!(table.move_binding(key.receiver, key.endpoint, second, key.source));
+    assert_eq!(table.membership_at(second, end), None);
+    assert_ne!(table.changes(), before);
+    let before = table.changes();
+    let gone = table.binding_gone(&path(receiver(2, 1), 1), end);
+    assert_eq!(gone, Gone::Remaining);
+    assert_eq!(table.membership_at(first, end), None);
+    assert_ne!(table.changes(), before);
+    let before = table.changes();
+    assert!(table.membership_at(key.source, end).is_some());
+    let _ = table.binding_gone(&key, end);
+    assert_eq!(table.membership_at(key.source, end), None);
+    assert_ne!(table.changes(), before);
+}
+
 /// An optional member expires with an event and leaves; its return is a new
 /// membership with a new generation and join point, and old work naming
 /// the old generation is no longer current.

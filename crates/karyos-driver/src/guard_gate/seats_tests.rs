@@ -666,14 +666,72 @@ fn the_rows_follow_what_is_reported_after_the_close() {
 #[test]
 fn a_membership_without_a_row_proves_nothing() {
     let mut f = Fixture::new(None);
-    // The rows know this one already.
-    f.gate.join_seat(1, address(1), member(0, 1));
+    // The rows have this one at this address already.
+    f.gate.join_seat(1, address(0), member(0, 1));
     assert_eq!(f.gate.counts().faults, 1);
     f.read(0, &[1]);
     f.accept(1);
     assert_eq!(f.serve(1), 1);
     f.gate.between_gates();
     assert_eq!(f.unknown_hi(), (64, 64));
+}
+
+/// One membership at two addresses: what each of them got is never put together, and
+/// the one that has it all proves it. It leaves one address and is there again: that
+/// is another row, which begins with nothing.
+#[test]
+fn one_membership_at_two_addresses_has_two_proofs() {
+    let frame = u64::from(FRAME);
+    for whole in [false, true] {
+        let mut f = Fixture::new(None);
+        f.gate.join_seat(1, address(1), member(0, 1));
+        assert_eq!(f.gate.counts().faults, 0);
+        // One message of two datagrams.
+        for (start, seats, bounds) in [(0, &[0, 1][..], (0, 0)), (frame, &[1], (128, 128))] {
+            let head = GateHead {
+                token: SenderToken::new(0),
+                length: frame,
+                messages: 1,
+                start,
+                end: start + frame,
+            };
+            let (first, last) = bounds;
+            f.gate.read(0, head, Some(Bounds { first, last }));
+            for &seat in seats {
+                // Without the first half at its own address, the second one is alone.
+                if seat == 1 && start == 0 && !whole {
+                    continue;
+                }
+                let (staged, token) = f.commit(seat, 0);
+                f.gate
+                    .stage_seat(&mut f.senders[seat], (seat, 0), staged, token)
+                    .unwrap();
+            }
+            f.gate.read_done(0);
+        }
+        f.accept(4);
+        let sent = f.serve(0) + f.serve(1);
+        assert!(sent > 0);
+        f.gate.between_gates();
+        let unknown = if whole { 0 } else { 2 * frame };
+        assert_eq!(f.unknown_hi(), (2 * frame, unknown), "{whole}");
+        f.gate.join_seat(1, address(1), member(0, 1));
+        assert_eq!(f.gate.counts().faults, 0);
+        f.close();
+        f.gate.between_gates();
+        let rows = f.rows();
+        let at = |seat, served| {
+            let mut rows = rows.iter();
+            let row = rows.find(|row| {
+                (row.membership, row.address, row.served) == (member(0, 1), address(seat), served)
+            });
+            row.unwrap().runs[0].map(|run| (run.from(), run.to()))
+        };
+        let second = if whole { 0 } else { frame };
+        assert_eq!(at(0, true), Some((0, frame)));
+        assert_eq!(at(1, false), Some((second, 2 * frame)));
+        assert_eq!(at(1, true), None);
+    }
 }
 
 /// A copy of unknown exposure is no proof.
