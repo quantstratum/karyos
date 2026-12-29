@@ -107,23 +107,56 @@ fn a_record_can_be_read_back() {
 
 #[test]
 fn the_cell_is_read_whole_or_not_at_all() {
-    for period_ns in [0, 1_000] {
+    let config = cell::Config {
+        reads: 2_000,
+        read_period_ns: 10_000,
+        seed: 1,
+        period_ns: 100_000,
+        destinations: 64,
+        changed: 64,
+    };
+    for (period_ns, destinations, changed) in [
+        (0, 0, 0),
+        (1_000, 0, 0),
+        (0, 64, 64),
+        (100_000, 64, 0),
+        (100_000, 64, 1),
+        (100_000, 64, 64),
+    ] {
         let config = cell::Config {
-            reads: 20_000,
             period_ns,
+            destinations,
+            changed,
+            ..config
         };
         let outcome = cell::run(config).unwrap();
-        assert!(outcome.after_retries + outcome.without_value <= config.reads);
+        let tally = outcome.tally;
+        assert_eq!(
+            tally.after_retries + tally.without_value,
+            tally.first_in_progress + tally.first_changed + tally.first_untold
+        );
+        // How many were made, and whether anything was published meanwhile, is up to
+        // the scheduler of the host.
+        assert_eq!(outcome.completed + outcome.skipped, config.reads);
+        assert_eq!(outcome.snapshot.is_some(), outcome.with_value() > 0);
+        assert_eq!(outcome.rows.is_some(), outcome.with_value() > 0);
+        assert!(tally.gave_up <= tally.without_value && tally.without_value <= outcome.completed);
         let line = outcome.line(&Labels::detect());
         assert_eq!(field(&line, "attempts"), Some("8"), "{line}");
         assert_eq!(field(&line, "commit"), Some(COMMIT), "{line}");
         assert!(outcome.to_string().contains(cell::LIMITS));
     }
-    assert!(
-        cell::run(cell::Config {
-            reads: 0,
-            period_ns: 0
-        })
-        .is_err()
-    );
+    for bad in [
+        cell::Config { reads: 0, ..config },
+        cell::Config {
+            read_period_ns: 0,
+            ..config
+        },
+        cell::Config {
+            changed: 65,
+            ..config
+        },
+    ] {
+        assert!(cell::run(bad).is_err(), "{bad:?}");
+    }
 }

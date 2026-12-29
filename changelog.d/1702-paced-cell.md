@@ -1,0 +1,3 @@
+### Changed
+
+- `karyos-bench fanout-cell` reads the cell at a pace of its own (`--read-period-ns`), each time at an instant that only the seed (`--seed`) and the number of the read decide, and no longer without a pause. It can give the cell the rows of a list of destinations (`--destinations`, `--changed`). It records what was scheduled, made, skipped and late on both sides, why first attempts failed, the reads that got no value in the attempts of the driver, those that gave up, and for the others the time until a snapshot and until the decoded rows. `--runs` repeats it with other seeds (Part of `karyos#1702`).
