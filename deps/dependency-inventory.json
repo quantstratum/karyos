@@ -7,6 +7,7 @@
       "anyhow v1.0.105",
       "async-trait v0.1.92",
       "atomic-waker v1.1.2",
+      "bitflags v2.13.2",
       "block-buffer v0.12.1",
       "bytes v1.12.2",
       "cfg-if v1.0.5",
@@ -87,6 +88,7 @@
       "rand_chacha v0.9.0",
       "rand_core v0.9.5",
       "rustc_version v0.4.1",
+      "rustix v1.1.6",
       "rustls v0.23.46",
       "rustls-graviola v0.4.0",
       "rustls-pki-types v1.16.0",
@@ -769,6 +771,9 @@
         "runtime": [
           [
             "cfg(target_os = \"linux\")"
+          ],
+          [
+            "cfg(target_os = \"macos\")"
           ]
         ]
       },
@@ -4095,8 +4100,16 @@
             "cfg(target_os = \"linux\")"
           ],
           [
+            "cfg(all(any(target_os = \"linux\", target_os = \"android\"), any(rustix_use_libc, miri, not(all(target_os = \"linux\", any(target_endian = \"little\", any(target_arch = \"s390x\", target_arch = \"powerpc\")), any(target_arch = \"arm\", all(target_arch = \"aarch64\", target_pointer_width = \"64\"), target_arch = \"riscv64\", all(rustix_use_experimental_asm, target_arch = \"powerpc\"), all(rustix_use_experimental_asm, target_arch = \"powerpc64\"), all(rustix_use_experimental_asm, target_arch = \"s390x\"), all(rustix_use_experimental_asm, target_arch = \"mips\"), all(rustix_use_experimental_asm, target_arch = \"mips32r6\"), all(rustix_use_experimental_asm, target_arch = \"mips64\"), all(rustix_use_experimental_asm, target_arch = \"mips64r6\"), target_arch = \"x86\", all(target_arch = \"x86_64\", target_pointer_width = \"64\")))))))",
+            "cfg(target_os = \"macos\")"
+          ],
+          [
             "cfg(all(not(rustix_use_libc), not(miri), target_os = \"linux\", any(target_endian = \"little\", any(target_arch = \"s390x\", target_arch = \"powerpc\")), any(target_arch = \"arm\", all(target_arch = \"aarch64\", target_pointer_width = \"64\"), target_arch = \"riscv64\", all(rustix_use_experimental_asm, target_arch = \"powerpc\"), all(rustix_use_experimental_asm, target_arch = \"powerpc64\"), all(rustix_use_experimental_asm, target_arch = \"s390x\"), all(rustix_use_experimental_asm, target_arch = \"mips\"), all(rustix_use_experimental_asm, target_arch = \"mips32r6\"), all(rustix_use_experimental_asm, target_arch = \"mips64\"), all(rustix_use_experimental_asm, target_arch = \"mips64r6\"), target_arch = \"x86\", all(target_arch = \"x86_64\", target_pointer_width = \"64\"))))",
             "cfg(target_os = \"linux\")"
+          ],
+          [
+            "cfg(all(not(rustix_use_libc), not(miri), target_os = \"linux\", any(target_endian = \"little\", any(target_arch = \"s390x\", target_arch = \"powerpc\")), any(target_arch = \"arm\", all(target_arch = \"aarch64\", target_pointer_width = \"64\"), target_arch = \"riscv64\", all(rustix_use_experimental_asm, target_arch = \"powerpc\"), all(rustix_use_experimental_asm, target_arch = \"powerpc64\"), all(rustix_use_experimental_asm, target_arch = \"s390x\"), all(rustix_use_experimental_asm, target_arch = \"mips\"), all(rustix_use_experimental_asm, target_arch = \"mips32r6\"), all(rustix_use_experimental_asm, target_arch = \"mips64\"), all(rustix_use_experimental_asm, target_arch = \"mips64r6\"), target_arch = \"x86\", all(target_arch = \"x86_64\", target_pointer_width = \"64\"))))",
+            "cfg(target_os = \"macos\")"
           ]
         ]
       },
@@ -5958,6 +5971,7 @@
             "fs",
             "mm",
             "net",
+            "net",
             "param",
             "process",
             "rand",
@@ -5998,6 +6012,16 @@
           "kind": "normal",
           "target": "cfg(target_os = \"linux\")",
           "uses_default_features": false
+        },
+        {
+          "features": [
+            "net",
+            "std"
+          ],
+          "from": "workspace:karyos-io@0.1.0-alpha.10",
+          "kind": "normal",
+          "target": "cfg(target_os = \"macos\")",
+          "uses_default_features": false
         }
       ],
       "features": [
@@ -6026,6 +6050,9 @@
         "runtime": [
           [
             "cfg(target_os = \"linux\")"
+          ],
+          [
+            "cfg(target_os = \"macos\")"
           ]
         ]
       },

@@ -959,6 +959,20 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// The recreated view's link.
         link: karyos_sys::freshness::FreshnessLink,
     },
+    /// Receiver only: replace or clear the unicast control endpoint
+    /// (`solicit_from`) that `(endpoint, stream_id)` sends SOLICITs from
+    /// after its previous control endpoint failed for good (karyos#1569).
+    /// No reply: the unit is released.
+    SetSolicitEndpoint {
+        /// The reply's slot, unused.
+        reply: Reservation,
+        /// The subscription's endpoint.
+        endpoint: EndpointId,
+        /// The subscribed stream.
+        stream_id: i32,
+        /// The new control endpoint, or `None` to fall back to `endpoint`.
+        solicit_from: Option<EndpointId>,
+    },
     /// Close journal `number`, of `lane` of `publication`. Answer
     /// [`AgentEvent::NetworkJournalClosed`]. The number, not the
     /// publication and lane, names the journal, so a stale close never
@@ -1718,7 +1732,8 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
                 | AgentCommand::OpenNetworkJournal { .. }
                 | AgentCommand::CloseNetworkJournal { .. }
                 | AgentCommand::AttachImageCells { .. }
-                | AgentCommand::RelinkView { .. }) => {
+                | AgentCommand::RelinkView { .. }
+                | AgentCommand::SetSolicitEndpoint { .. }) => {
                     if let Some((reply, event)) = role(command)
                         && self.reply(reply, event)?
                     {
@@ -1864,7 +1879,7 @@ pub(crate) const SENDER_CELLS: [&str; 38] = [
 /// M2b), keyed by its stream's registration: datagrams and their bytes
 /// staged for sending (PAD and ABORTED records included), repair
 /// datagrams submitted, and NAKs received.
-pub(crate) const PUBLICATION_CELLS: [&str; 18] = [
+pub(crate) const PUBLICATION_CELLS: [&str; 19] = [
     "network frames sent",
     "network bytes sent",
     "network retransmits",
@@ -1877,6 +1892,11 @@ pub(crate) const PUBLICATION_CELLS: [&str; 18] = [
     // reached while the driver validates first, so a non-zero value is a
     // broken invariant, visible to the agent.
     "network rate policies refused",
+    // Status messages of an already-joined receiver arriving from another
+    // destination of a manual multi-destination publication (karyos#1607).
+    // Counts once for an optional destination when it binds and once per
+    // message for a refused required one.
+    "network duplicate receiver",
     // Its sender gate's rate limiters (R-CORE-40, karyos#741), in
     // `GuardGate::rate_cells` order, all 0 without a gate: a gauge of
     // which buckets exist (bits `guard_gate::RATE_LIMITERS_*`), a gauge of
@@ -1899,7 +1919,7 @@ pub(crate) const PUBLICATION_CELLS: [&str; 18] = [
 
 /// The first of [`PUBLICATION_CELLS`]' rate cells, `GuardGate::rate_cells`'
 /// first word.
-pub(crate) const PUBLICATION_RATE_CELLS: usize = 6;
+pub(crate) const PUBLICATION_RATE_CELLS: usize = 7;
 
 /// The [`PUBLICATION_CELLS`] that are gauges of a rate policy, not counts
 /// (karyos#741): which buckets exist, the version applied, and each

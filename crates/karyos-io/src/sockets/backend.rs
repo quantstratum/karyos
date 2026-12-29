@@ -53,6 +53,7 @@ impl<O: SocketOps, F: FnMut() -> O> Sockets<O, F> {
         SocketsConfig {
             local: request.local,
             multicast: request.multicast,
+            group_tx: request.group_tx,
             etf_route: request.etf_route,
             tx_slots: request.tx_slots,
             max_queues: request.max_queues,

@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use karyos_driver::agents::AgentKind;
 use karyos_io::backend::driver::{
-    Backend, EndpointRequest, Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
+    Backend, EndpointRequest, GroupTx, InterfaceSel, Progress, RxBack, RxHalf, Seat, Seats, TxBack,
+    TxHalf,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, Budget, CancelOutcome, ClaimError, Commit, CommitError,
@@ -20,7 +21,7 @@ use karyos_io::backend::{
     TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame, TxItemOutcome, TxOptions,
     TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
-use karyos_io::sockets::endpoint::EtfDrainError;
+use karyos_io::sockets::endpoint::{EtfDrainError, MulticastConfig};
 use karyos_io::sockets::errqueue::ErrEntry;
 
 use crate::harness::{Fault, Harness, Need};
@@ -60,6 +61,9 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
             untimed,
         ),
         case("halves_return_what_they_did_not_send", &[], returns),
+        case("halves_refuse_a_group_without_its_settings", &[], no_group),
+        case("halves_refuse_two_ways_to_send_to_groups", &[], two_ways),
+        case("halves_send_to_groups_or_say_so", &[PEER], groups),
         case("halves_carry_in_order", &[PEER], carry),
         case("halves_expose_what_the_gate_permits", &[PEER], permits),
         case("halves_stay_within_their_budgets", &[PEER], budgets),
@@ -154,12 +158,18 @@ struct Side<B: Backend> {
 impl<B: Backend> Side<B> {
     fn new(mut backend: B, address: IpAddr, limit: Duration) -> Result<Self, String> {
         let request = EndpointRequest::new(SocketAddr::new(address, 0));
+        let opened = Opened::new(&mut backend, &request, 1)?;
+        Self::with(backend, opened, limit)
+    }
+
+    /// The side of the first endpoint of `backend`.
+    fn with(backend: B, opened: Opened<B>, limit: Duration) -> Result<Self, String> {
         let Opened {
             endpoint,
             tx,
             rx,
             local,
-        } = Opened::new(&mut backend, &request, 1)?;
+        } = opened;
         let mut side = Self {
             tx,
             rx,
@@ -272,7 +282,15 @@ fn here<H: Harness>(harness: &mut H) -> Result<Side<H::Backend>, String> {
 /// Both sides, once a datagram of each reaches the other: a backend can
 /// return the first ones while it asks for the address of its peer.
 fn both<H: Harness>(harness: &mut H) -> Result<Both<H>, String> {
-    let mut here = here(harness)?;
+    let here = here(harness)?;
+    beside_a_peer(harness, here)
+}
+
+/// [`both`], with `here` open already.
+fn beside_a_peer<H: Harness>(
+    harness: &mut H,
+    mut here: Side<H::Backend>,
+) -> Result<Both<H>, String> {
     let peer = harness.peer()?;
     let mut there = Side::new(peer, harness.peer_address(), harness.limit())?;
     greet(&mut here, &mut there).map_err(|error| format!("to the peer: {error}"))?;
@@ -761,6 +779,110 @@ fn in_use<H: Harness>(harness: &mut H) -> Done {
         Err(error) => Err(format!("an address in use is refused as \"{error}\"")),
         Ok(_) => Err("an address in use opened again".to_owned()),
     }
+}
+
+/// A group of the family of `address`.
+fn a_group(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V4(_) => IpAddr::from([239, 255, 0, 1]),
+        IpAddr::V6(_) => IpAddr::from([0xff15, 0, 0, 0, 0, 0, 0, 1]),
+    }
+}
+
+/// An endpoint that was not opened to send to groups takes no route to one.
+fn no_group<H: Harness>(harness: &mut H) -> Done {
+    let mut side = here(harness)?;
+    let group = SocketAddr::new(a_group(side.local.ip()), 4000);
+    same(
+        "a route to a group on an endpoint that asked for none",
+        &side.tx.add_route(group).err(),
+        &Some(RouteError::Unsupported),
+    )
+}
+
+/// The settings for sends to groups come from one place, and none goes with the
+/// timed route.
+fn two_ways<H: Harness>(harness: &mut H) -> Done {
+    let address = harness.address();
+    let mut backend = harness.backend()?;
+    let interface = match address {
+        IpAddr::V4(address) => InterfaceSel::Address(address),
+        IpAddr::V6(_) => InterfaceSel::Index(0),
+    };
+    let joined = MulticastConfig::new(a_group(address), interface);
+    let mut instance = 0_u32;
+    for (what, multicast, group_tx, etf_route) in [
+        (
+            "multicast and group_tx",
+            Some(joined),
+            Some(GroupTx::new()),
+            false,
+        ),
+        ("etf_route and group_tx", None, Some(GroupTx::new()), true),
+        ("etf_route and multicast", Some(joined), None, true),
+    ] {
+        let mut request = EndpointRequest::new(SocketAddr::new(address, 0));
+        request.multicast = multicast;
+        request.group_tx = group_tx;
+        request.etf_route = etf_route;
+        instance = instance.saturating_add(1);
+        match backend.open(&request, identity_of(instance)) {
+            Err(OpenError::InvalidConfig { .. }) => {}
+            Err(error) => return Err(format!("{what} are refused as \"{error}\"")),
+            Ok(_) => return Err(format!("an endpoint opened with {what}")),
+        }
+    }
+    Ok(())
+}
+
+/// An endpoint that is to send to groups takes a route to one, also after a reset,
+/// and sends to its peer as any other. Or the backend says that it cannot: at the
+/// open, or at the reopen, where it looks for the interface again and can find
+/// none. The suite sends nothing to the group: it sees neither the interface nor
+/// the TTL on the wire, only the index that the backend names. A backend that
+/// isolates paths has to name one, also after a reset, and it is never 0. It can be
+/// another one then: an address can move.
+fn groups<H: Harness>(harness: &mut H) -> Done {
+    let mut backend = harness.backend()?;
+    let mut request = EndpointRequest::new(SocketAddr::new(harness.address(), 0));
+    request.group_tx = Some(GroupTx::new());
+    let refused = |error: OpenError, when: &str| match error {
+        OpenError::InvalidConfig { field, .. } if field.starts_with("group_tx") => Ok(()),
+        error => Err(format!(
+            "an endpoint that sends to groups is refused {when} as \"{error}\", which does not name group_tx"
+        )),
+    };
+    let opened = match backend.open(&request, identity_of(1)) {
+        Err(error) => return refused(error, "at the open"),
+        Ok(opened) => Opened::of(opened)?,
+    };
+    let isolates = backend.isolates_paths();
+    let side = Side::with(backend, opened, harness.limit())?;
+    let (mut here, mut there) = beside_a_peer(harness, side)?;
+    request.local = here.local;
+    let group = SocketAddr::new(a_group(here.local.ip()), 4000);
+    for turn in ["at first", "after a reset"] {
+        match here.tx.capabilities().interface {
+            None if isolates => {
+                return Err(format!(
+                    "{turn}: the backend isolates paths and names no interface for groups"
+                ));
+            }
+            Some(0) => return Err(format!("{turn}: the interface for groups has the index 0")),
+            _ => {}
+        }
+        let (route, queue) =
+            open_queue(&mut here.tx, group).map_err(|error| format!("{turn}: {error}"))?;
+        greet(&mut here, &mut there).map_err(|error| format!("{turn}: {error}"))?;
+        close_queue(&mut here.tx, route, queue)?;
+        if turn == "at first" {
+            here = match turned_as(here, &[], &request)? {
+                Err(error) => return refused(error, "at the reopen"),
+                Ok(side) => side,
+            };
+        }
+    }
+    Ok(())
 }
 
 fn claims<H: Harness>(harness: &mut H) -> Done {
@@ -1454,12 +1576,23 @@ fn not_reset<B: Backend>(backend: &mut B, endpoint: &mut B::Endpoint, local: Soc
 fn next_epoch<B: Backend>(
     backend: &mut B,
     endpoint: &mut B::Endpoint,
-    local: SocketAddr,
+    request: &EndpointRequest,
     epoch: BackendEpoch,
 ) -> Result<(TxOf<B>, RxOf<B>), String> {
-    let seats = backend
-        .reopen(endpoint, &EndpointRequest::new(local))
-        .map_err(|error| format!("the endpoint does not open again: {error}"))?;
+    let seats = backend.reopen(endpoint, request).map_err(not_again)?;
+    in_next_epoch::<B>(seats, request, epoch)
+}
+
+fn not_again(error: OpenError) -> String {
+    format!("the endpoint does not open again: {error}")
+}
+
+/// The halves of `seats`, which an endpoint got at `request` after `epoch`.
+fn in_next_epoch<B: Backend>(
+    seats: Seats<B>,
+    request: &EndpointRequest,
+    epoch: BackendEpoch,
+) -> Result<(TxOf<B>, RxOf<B>), String> {
     let next = epoch
         .next()
         .map_err(|error| format!("no next epoch: {error}"))?;
@@ -1467,7 +1600,7 @@ fn next_epoch<B: Backend>(
     same(
         "the address after the reset",
         &seats.capabilities.local,
-        &local,
+        &request.local,
     )?;
     halves::<B>(seats)
 }
@@ -1475,6 +1608,17 @@ fn next_epoch<B: Backend>(
 /// Resets the endpoint of `side`, whose reset returns the items of the `queues`,
 /// and opens it again.
 fn turned<B: Backend>(side: Side<B>, queues: &[&[Item]]) -> Result<Side<B>, String> {
+    let request = EndpointRequest::new(side.local);
+    turned_as(side, queues, &request)?.map_err(not_again)
+}
+
+/// [`turned`], opened again as `request` says. The inner error is that of the
+/// reopen.
+fn turned_as<B: Backend>(
+    side: Side<B>,
+    queues: &[&[Item]],
+    request: &EndpointRequest,
+) -> Result<Result<Side<B>, OpenError>, String> {
     side.is_quiet()?;
     let epoch = side.tx.capabilities().epoch;
     let Side {
@@ -1500,8 +1644,12 @@ fn turned<B: Backend>(side: Side<B>, queues: &[&[Item]]) -> Result<Side<B>, Stri
         backend.reset(&mut endpoint, report)
     })?;
     unsent_are(found, queues, sent)?;
-    let (tx, rx) = next_epoch(&mut backend, &mut endpoint, local, epoch)?;
-    Ok(Side {
+    let seats = match backend.reopen(&mut endpoint, request) {
+        Ok(seats) => seats,
+        Err(error) => return Ok(Err(error)),
+    };
+    let (tx, rx) = in_next_epoch::<B>(seats, request, epoch)?;
+    Ok(Ok(Side {
         tx,
         rx,
         endpoint,
@@ -1511,7 +1659,7 @@ fn turned<B: Backend>(side: Side<B>, queues: &[&[Item]]) -> Result<Side<B>, Stri
         limit,
         came,
         sent: Vec::new(),
-    })
+    }))
 }
 
 /// A reset returns the items that were not sent, once, and they never leave.
@@ -1637,7 +1785,13 @@ fn memory<H: Harness>(harness: &mut H) -> Done {
     entries_are(&found, &items, |outcome| {
         returned(outcome, ReturnReason::Reset)
     })?;
-    next_epoch(&mut backend, &mut endpoint, local, epoch).map(|_| ())
+    next_epoch(
+        &mut backend,
+        &mut endpoint,
+        &EndpointRequest::new(local),
+        epoch,
+    )
+    .map(|_| ())
 }
 
 /// Opens an endpoint at `local`, where an older one has just ended. The address
@@ -1850,7 +2004,13 @@ fn reopen_in_use<H: Harness>(harness: &mut H) -> Done {
             ),
         )?;
     }
-    next_epoch(&mut backend, &mut endpoint, local, epoch).map(|_| ())
+    next_epoch(
+        &mut backend,
+        &mut endpoint,
+        &EndpointRequest::new(local),
+        epoch,
+    )
+    .map(|_| ())
 }
 
 /// An endpoint sends and receives after its own reset, with another one of its
@@ -1896,7 +2056,12 @@ fn others_go_on<H: Harness>(harness: &mut H) -> Done {
     only(&mut there, &mut here, &bytes_of(&items)).map_err(|error| failed("is reset", error))?;
     goes_on(&mut here, &mut there, "is reset")?;
 
-    let (tx, rx) = next_epoch(&mut here.backend, &mut endpoint, local, epoch)?;
+    let (tx, rx) = next_epoch(
+        &mut here.backend,
+        &mut endpoint,
+        &EndpointRequest::new(local),
+        epoch,
+    )?;
     goes_on(&mut here, &mut there, "is open again")?;
     let backs = (
         <H::Backend as Backend>::TxSeat::close(tx),
@@ -2076,7 +2241,12 @@ fn outlives<H: Harness>(harness: &mut H) -> Done {
             let _ = steps(&mut backend, time, false, |backend, report| {
                 backend.reset(&mut endpoint, report)
             })?;
-            let (tx, rx) = next_epoch(&mut backend, &mut endpoint, local, epoch)?;
+            let (tx, rx) = next_epoch(
+                &mut backend,
+                &mut endpoint,
+                &EndpointRequest::new(local),
+                epoch,
+            )?;
             opened = Opened {
                 tx,
                 rx,

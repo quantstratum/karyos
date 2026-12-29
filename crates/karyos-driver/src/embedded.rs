@@ -2039,6 +2039,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .network
             .as_ref()
             .map(|network| network_cells(&mut counters, network.threading));
+        let capabilities = match config.network {
+            Some(_) => crate::capabilities::CapabilityCells::of_network(&mut counters),
+            None => crate::capabilities::CapabilityCells::default(),
+        };
         // The backend, with the cells of its own counters after all others. A
         // set that it may not have is refused here, before any agent starts.
         let network = config
@@ -2155,7 +2159,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             adopted_start: false,
             owned_refusals: 0,
             owned_refusals_overflowed: false,
-            capabilities: crate::capabilities::CapabilityCells::default(),
+            capabilities,
             // Last: a driver that fails to build starts no agent.
             net: network
                 .map(|(network, cells, backend, own)| {
@@ -6197,6 +6201,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             reopens_waited,
             ports_moved,
         );
+        let not_apart = net.channels_not_apart();
+        self.capabilities.set_not_apart(not_apart);
         // Subscriptions created since the last cycle learn of the images
         // already there first; the cycle's image events then go to every
         // announced subscription, so none is told twice.
@@ -6213,6 +6219,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.record_failed_halves();
         self.record_overdue_halves();
         self.record_moved_endpoints();
+        self.record_paths_not_apart();
         self.record_failed_endpoints();
         self.record_network_end(served.1);
         served
@@ -7026,6 +7033,22 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 &message,
             );
         }
+    }
+
+    /// Records in the error log each new finding on the paths of a channel, keyed by
+    /// the channel and the finding (karyos#1711).
+    fn record_paths_not_apart(&mut self) {
+        let Some(net) = &mut self.net else {
+            return;
+        };
+        net.take_path_reports(|report| {
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::PathsNotApart,
+                report.key(),
+                &report.to_string(),
+            );
+        });
     }
 
     /// Records in the error log, once each, that a network agent failed and that
@@ -8645,20 +8668,20 @@ mod stream_cells_tests {
             .count()
     }
 
-    /// With room for seventeen cells, a publication's eighteen are refused
-    /// whole: the seventeen taken are freed, `counters unavailable` counts
-    /// one, and the region holds what it held. With room, all eighteen are
+    /// With room for eighteen cells, a publication's nineteen are refused
+    /// whole: the eighteen taken are freed, `counters unavailable` counts
+    /// one, and the region holds what it held. With room, all nineteen are
     /// keyed by the stream's registration.
     #[test]
     fn a_full_region_refuses_the_whole_group_once() {
         let labels = &crate::agents::PUBLICATION_CELLS;
-        assert_eq!(labels.len(), 18);
-        let mut counters = DriverCounters::with_capacity(FIXED_COUNTERS + 17).unwrap();
+        assert_eq!(labels.len(), 19);
+        let mut counters = DriverCounters::with_capacity(FIXED_COUNTERS + 18).unwrap();
         let before = allocated(&counters);
         assert!(stream_network_cells(&mut counters, 7, labels).is_none());
         assert_eq!(allocated(&counters), before);
         assert_eq!(counters.value(Event::CountersUnavailable), 1);
-        let mut counters = DriverCounters::with_capacity(FIXED_COUNTERS + 18).unwrap();
+        let mut counters = DriverCounters::with_capacity(FIXED_COUNTERS + 19).unwrap();
         let mut cells = stream_network_cells(&mut counters, 7, labels).unwrap();
         assert_eq!(counters.value(Event::CountersUnavailable), 0);
         let reader = counters.reader();

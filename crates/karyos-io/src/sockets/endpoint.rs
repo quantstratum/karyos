@@ -543,7 +543,9 @@ impl<O: SocketOps> SocketsTx<O> {
     ///
     /// Returns a [`RouteError`], checked in this order: `NotActive`,
     /// `Unsupported` (unspecified address or port 0), `FamilyMismatch`,
-    /// `RouteLimit`, then `PathTooSmall` for a measured MTU below the
+    /// `Unsupported` again for a multicast group, if the configuration has
+    /// neither `multicast` nor `group_tx`, or if the group's scope ID names
+    /// another interface than the one of the endpoint, then `RouteLimit`, then `PathTooSmall` for a measured MTU below the
     /// datagram and its headers or `PathUnverified` for an unmeasured one
     /// when [`crate::backend::Capability::PathMtu`] is required, then
     /// `IdentityExhausted`.

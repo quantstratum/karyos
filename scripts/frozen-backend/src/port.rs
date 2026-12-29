@@ -373,6 +373,12 @@ fn limits_of(request: &EndpointRequest) -> Result<Limits, OpenError> {
             value: u64::from(multicast.group.is_multicast()),
         });
     }
+    if let Some(group_tx) = request.group_tx {
+        return Err(OpenError::InvalidConfig {
+            field: "group_tx",
+            value: u64::from(group_tx.ttl),
+        });
+    }
     if request.etf_route {
         return Err(OpenError::InvalidConfig {
             field: "etf_route",

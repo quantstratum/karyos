@@ -45,9 +45,9 @@
 //! - A new value or field of a type that is `#[non_exhaustive]`. Nobody outside
 //!   `karyos-io` can write such a struct as a literal or match such an enum without a
 //!   wildcard, so this builds as before. For what a backend reports that is meant.
-//!   For what it is given, `EndpointRequest`, `TxQueueConfig`, `EtfQueue` and
-//!   `MulticastConfig`, it is a risk: the driver can ask for something that an old
-//!   backend never looks at. So an option that changes how sends behave needs an answer
+//!   For what it is given, `EndpointRequest`, `GroupTx`, `TxQueueConfig`,
+//!   `EtfQueue` and `MulticastConfig`, it is a risk: the driver can ask for something
+//!   that an old backend never looks at. So an option that changes how sends behave needs an answer
 //!   of the backend's own, whose default is that it does not have it. Without one, an
 //!   old backend that is wrong then makes it a new major, and only the review can tell.
 //! - A new value of a closed enum that a backend only writes, such as `FlushStop`.

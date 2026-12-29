@@ -9,6 +9,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use crate::backend::driver::GroupTx;
 use crate::backend::{
     CommitError, EtfQueue, FlushStop, PendingCause, QueueError, Reason, Release, TxItemOutcome,
 };
@@ -120,25 +121,20 @@ fn an_etf_queue_needs_an_etf_route_endpoint_unicast_and_its_socket() {
 
     let mut h = etf_harness();
     assert_eq!(h.socket.etf_live(), 1, "the queue owns its etf socket");
-    // A multicast destination is refused (ADR-0109 point 5).
-    let group =
-        h.tx.add_route(SocketAddr::from((Ipv4Addr::new(239, 1, 2, 3), 7002)))
-            .unwrap();
-    let to_group = TxQueueConfig {
-        authority: Authority::FIRST,
-        route: group,
-        max_pending: nz(1),
-        etf: Some(ETF),
-    };
-    assert_eq!(h.tx.open_queue(to_group), Err(QueueError::EtfRefused));
+    // A multicast destination is refused (ADR-0109 point 5), at the route: this
+    // endpoint was not opened to send to groups (ADR-0150).
+    let group = SocketAddr::from((Ipv4Addr::new(239, 1, 2, 3), 7002));
+    assert_eq!(h.tx.add_route(group), Err(RouteError::Unsupported));
     // A refused socket option refuses the queue and leaves no queue open.
     let denied = Reason::Denied {
         errno: Errno::PERM.raw(),
     };
     h.socket.push_etf_open(Err(denied));
     let again = TxQueueConfig {
+        authority: Authority::FIRST,
         route: h.route,
-        ..to_group
+        max_pending: nz(1),
+        etf: Some(ETF),
     };
     assert_eq!(
         h.tx.open_queue(again),
@@ -162,6 +158,26 @@ fn an_etf_queue_needs_an_etf_route_endpoint_unicast_and_its_socket() {
         multicast.validate(),
         Err(OpenError::InvalidConfig {
             field: "etf_route",
+            value: 1
+        })
+    );
+    // So it does with the settings of a sender to groups, and it takes these from
+    // one place (ADR-0150).
+    let mut sender = etf_config();
+    sender.group_tx = Some(GroupTx::new());
+    assert_eq!(
+        sender.validate(),
+        Err(OpenError::InvalidConfig {
+            field: "etf_route",
+            value: 1
+        })
+    );
+    multicast.etf_route = false;
+    multicast.group_tx = Some(GroupTx::new());
+    assert_eq!(
+        multicast.validate(),
+        Err(OpenError::InvalidConfig {
+            field: "group_tx",
             value: 1
         })
     );

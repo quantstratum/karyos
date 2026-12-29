@@ -783,6 +783,56 @@ fn a_multicast_subscription_joins_its_control_group() {
     panic!("no free group ports in 8 attempts");
 }
 
+/// karyos#1709: the NAKs to a control group leave with the `ttl` of the
+/// subscription. Another stream with another `ttl` has a control endpoint of its
+/// own on the same port. The same stream cannot have two, and without a control
+/// group the `ttl` has no effect.
+#[cfg(target_os = "linux")]
+#[test]
+fn each_ttl_has_a_control_endpoint_of_its_own() {
+    use crate::error::DriverError;
+
+    let mut driver = driver(ThreadingMode::Shared);
+    let (data, control, bare) = (free_port(), free_port(), free_port());
+    let channel = |group: &str, port: u16, rest: String| {
+        let uri = format!("karyos:udp?group={group}:{port}|interface=127.0.0.1{rest}");
+        match karyos_protocol::channel::ChannelConfig::parse(&uri)
+            .unwrap()
+            .media
+        {
+            karyos_protocol::channel::Media::Udp(channel) => channel,
+            other => panic!("{uri}: {other:?}"),
+        }
+    };
+    let with = |ttl: &str| {
+        let rest = format!("|nak-control=239.7.9.2:{control}{ttl}");
+        channel("239.7.9.1", data, rest)
+    };
+    let _ = driver.add_network_subscription(6, &with("")).unwrap();
+    assert_eq!(driver.network_control_join_failures(), 0);
+    let held = driver.network_held_endpoints();
+    let _ = driver.add_network_subscription(6, &with("|ttl=1")).unwrap();
+    assert_eq!(driver.network_held_endpoints(), held, "1 is the default");
+    assert_eq!(
+        driver.add_network_subscription(6, &with("|ttl=5")),
+        Err(DriverError::MulticastTtlMismatch)
+    );
+    assert_eq!(driver.network_held_endpoints(), held);
+    let other = driver.add_network_subscription(7, &with("|ttl=5")).unwrap();
+    assert_eq!(driver.network_control_join_failures(), 0);
+    assert_eq!(
+        driver.network_held_endpoints(),
+        held + 1,
+        "the data endpoint is shared, the control endpoint is not"
+    );
+    assert!(driver.remove_network_subscription(other).unwrap());
+    assert_eq!(driver.network_held_endpoints(), held);
+
+    let none = |ttl: &str| channel("239.7.9.3", bare, ttl.to_owned());
+    let _ = driver.add_network_subscription(8, &none("")).unwrap();
+    let _ = driver.add_network_subscription(8, &none("|ttl=5")).unwrap();
+}
+
 /// One attempt of [`a_multicast_subscription_joins_its_control_group`]:
 /// `Ok(false)` when the host cannot join the data group at all.
 fn control_group_attempt() -> Result<bool, crate::error::DriverError> {
@@ -1079,6 +1129,57 @@ fn paired_paths_receive_each_path_at_its_endpoint() {
     );
 }
 
+/// karyos#1708: only `group` names a multicast group. One in `endpoint` or in a
+/// paired path, the first or a later one, is refused before anything opens.
+#[test]
+fn a_group_is_no_endpoint_of_a_subscription() {
+    use crate::error::DriverError;
+
+    let groups: [SocketAddr; 2] = [
+        "239.7.9.4:40123".parse().unwrap(),
+        "[ff15::7:9]:40123".parse().unwrap(),
+    ];
+    let mut driver = driver(ThreadingMode::Shared);
+    let unicast = |at: SocketAddr| UdpConfig {
+        destination: Destination::Unicast(at),
+        paths: Vec::new(),
+        ..paired_channel("127.0.0.1@127.0.0.1:9;127.0.0.2@127.0.0.2:9")
+    };
+    let _ = driver
+        .add_network_subscription(6, &unicast(SocketAddr::new(LOOPBACK, free_port())))
+        .unwrap();
+    let held = driver.network_held_endpoints();
+    for group in groups {
+        assert_eq!(
+            driver.add_network_subscription(7, &unicast(group)),
+            Err(DriverError::UnsupportedChannel),
+            "{group}"
+        );
+        for at in [0, 1] {
+            let mut paired = paired_channel("127.0.0.1@127.0.0.1:9;127.0.0.2@127.0.0.2:9");
+            let Destination::PairedPaths { endpoints } = &mut paired.destination else {
+                panic!("{paired:?}");
+            };
+            endpoints[at] = group;
+            // The two interfaces of the channel are one here, which the add refuses
+            // too, so the routes are asked as well.
+            let route = super::receive_route(&paired, false).map(|_| ());
+            let later = super::later_routes(&paired).map(|_| ());
+            assert_eq!(
+                route.and(later),
+                Err(DriverError::UnsupportedChannel),
+                "path {at}: {group}"
+            );
+            assert_eq!(
+                driver.add_network_subscription(7, &paired),
+                Err(DriverError::UnsupportedChannel),
+                "path {at}: {group}"
+            );
+        }
+    }
+    assert_eq!(driver.network_held_endpoints(), held);
+}
+
 /// karyos#1043 (Codex review of #1230): a paired path's datagrams leave by
 /// the route to its endpoint, not by its source address, so the egress
 /// interface of that route must be the one owning the path's address, and
@@ -1093,50 +1194,45 @@ fn paired_paths_must_leave_through_distinct_interfaces() {
     // A host with 10.0.x.x on eth0 and 10.1.x.x on eth1: an address
     // belongs to the interface of its second octet, and the route to a
     // target leaves by the interface of the target's.
-    let host = |address: Ipv4Addr, to: Ipv4Addr| {
-        let by = if address.is_unspecified() {
-            to
-        } else {
-            address
-        };
-        Some(format!("eth{}", by.octets()[1]))
+    let host = |address: IpAddr| match address {
+        IpAddr::V4(v4) => Some(u32::from(v4.octets()[1]) + 2),
+        IpAddr::V6(_) => Some(1),
     };
     let paired = paired_channel("10.0.0.5@10.0.0.9:40123;10.1.0.5@10.1.0.9:40123");
     assert_eq!(
-        paired_paths_on_distinct_interfaces_with(&paired, host),
+        paired_paths_on_distinct_interfaces_with(&paired, host, host),
         Ok(())
     );
     // The unspecified source takes the route's own interface.
     let any = paired_channel("0.0.0.0@10.0.0.9:40123;10.1.0.5@10.1.0.9:40123");
-    assert_eq!(paired_paths_on_distinct_interfaces_with(&any, host), Ok(()));
+    assert_eq!(
+        paired_paths_on_distinct_interfaces_with(&any, host, host),
+        Ok(())
+    );
     // Path 2's source is on eth1, but the route to its endpoint leaves by
     // eth0: its datagrams would not take its interface.
     let crossed = paired_channel("10.0.0.5@10.0.0.9:40123;10.1.0.5@10.0.0.10:40123");
     assert_eq!(
-        paired_paths_on_distinct_interfaces_with(&crossed, host),
+        paired_paths_on_distinct_interfaces_with(&crossed, host, host),
         Err(crate::error::DriverError::UnsupportedChannel)
     );
     // Both routes leave by one NIC, even though the sources differ.
-    let one_nic = |address: Ipv4Addr, _: Ipv4Addr| {
-        Some(if address.is_unspecified() {
-            "eth0".to_owned()
-        } else {
-            format!("eth{}", address.octets()[1])
-        })
-    };
+    let one_nic = |_| Some(2);
     assert_eq!(
-        paired_paths_on_distinct_interfaces_with(&paired, one_nic),
+        paired_paths_on_distinct_interfaces_with(&paired, host, one_nic),
         Err(crate::error::DriverError::UnsupportedChannel)
     );
-    // Nothing resolves.
-    assert_eq!(
-        paired_paths_on_distinct_interfaces_with(&paired, |_, _| None),
-        Err(crate::error::DriverError::UnsupportedChannel)
-    );
+    // Either lookup without an answer.
+    for (source, route) in [(None, Some(2)), (Some(2), None)] {
+        assert_eq!(
+            paired_paths_on_distinct_interfaces_with(&paired, |_| source, |_| route),
+            Err(crate::error::DriverError::UnsupportedChannel)
+        );
+    }
     // IPv6 has no route lookup here: refused as unverifiable.
     let ipv6 = paired_channel("::1@[::1]:40123");
     assert_eq!(
-        paired_paths_on_distinct_interfaces_with(&ipv6, host),
+        paired_paths_on_distinct_interfaces_with(&ipv6, host, host),
         Err(crate::error::DriverError::UnsupportedChannel)
     );
 }
@@ -1277,7 +1373,11 @@ fn a_shared_key_with_other_paths_is_refused() {
 
 /// A subscription table entry of `stream_id` on endpoint `first`, with
 /// later paths on `later` (tests of the table's rules).
-fn entry(first: u32, stream_id: i32, later: &[u32]) -> crate::net::NetSubscription {
+pub(in crate::net) fn entry(
+    first: u32,
+    stream_id: i32,
+    later: &[u32],
+) -> crate::net::NetSubscription {
     let mut paths = [None; crate::net::LATER_PATHS];
     for (slot, path) in paths.iter_mut().zip(later) {
         *slot = Some(crate::agents::EndpointId(*path));
@@ -1290,7 +1390,11 @@ fn entry(first: u32, stream_id: i32, later: &[u32]) -> crate::net::NetSubscripti
         reliable: true,
         control: None,
         solicit: None,
+        solicit_v6: false,
+        solicit_retry: None,
+        solicit_backoff: None,
         later: paths,
+        watch: crate::agents::endpoints::paths::PathWatch::default(),
         later_routes: [None; crate::net::LATER_PATHS],
         later_controls: [None; crate::net::LATER_PATHS],
         control_held: [false; crate::net::MAX_CONTROL_GROUPS],
@@ -1299,6 +1403,7 @@ fn entry(first: u32, stream_id: i32, later: &[u32]) -> crate::net::NetSubscripti
         conflated: None,
         register_at: None,
         path_skew: None,
+        ttl: 1,
         registration: None,
         users: 1,
     }
@@ -2793,32 +2898,34 @@ fn paths_resolving_to_one_interface_are_refused() {
     let any = Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let lan = Ipv4Addr::new(10, 1, 0, 5);
     // The group routes through the LAN interface, as Codex's example.
-    let resolve = |address: Ipv4Addr, _group: Ipv4Addr| {
-        Some(if address.is_loopback() { "lo" } else { "eth1" }.to_owned())
-    };
+    let owner = |address: IpAddr| Some(if address.is_loopback() { 1 } else { 3 });
+    let route = |to: IpAddr| (to == group.ip()).then_some(3);
     let channel = |paths| path_channel(group, paths);
     assert_eq!(
         paths_on_distinct_interfaces_with(
             &channel(vec![any.clone(), Interface::Address(IpAddr::V4(lan))]),
-            resolve
+            owner,
+            route
         ),
         Err(crate::error::DriverError::UnsupportedChannel)
     );
     assert_eq!(
         paths_on_distinct_interfaces_with(
             &channel(vec![any.clone(), Interface::Address(LOOPBACK)]),
-            resolve
+            owner,
+            route
         ),
         Ok(())
     );
     assert_eq!(
-        paths_on_distinct_interfaces_with(&channel(vec![any.clone(), any.clone()]), resolve),
+        paths_on_distinct_interfaces_with(&channel(vec![any.clone(), any.clone()]), owner, route),
         Ok(())
     );
     assert_eq!(
         paths_on_distinct_interfaces_with(
             &channel(vec![any, Interface::Address(LOOPBACK)]),
-            |_, _| None
+            owner,
+            |_| None
         ),
         Err(crate::error::DriverError::UnsupportedChannel)
     );
@@ -2845,12 +2952,8 @@ fn a_subscription_with_two_paths_on_one_interface_is_refused() {
         return;
     };
     let group = SocketAddr::from(([239, 7, 9, 7], free_port()));
-    let via_group = karyos_io::sockets::path_interface::path_interface(
-        Ipv4Addr::UNSPECIFIED,
-        Ipv4Addr::new(239, 7, 9, 7),
-    );
-    let of_lan =
-        karyos_io::sockets::path_interface::path_interface(lan, Ipv4Addr::new(239, 7, 9, 7));
+    let via_group = karyos_io::sockets::path_interface::route_interface(group.ip());
+    let of_lan = karyos_io::sockets::path_interface::interface_index(lan.into());
     if via_group.is_none() || via_group != of_lan {
         // The group routes elsewhere on this host: no single interface here.
         crate::test_ports::skipped(

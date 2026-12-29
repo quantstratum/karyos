@@ -3103,6 +3103,19 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 }
                 None
             }
+            AgentCommand::SetSolicitEndpoint {
+                endpoint,
+                stream_id,
+                solicit_from,
+                ..
+            } => {
+                self.solicit_from
+                    .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
+                if let Some(from) = solicit_from {
+                    self.solicit_from.push((endpoint, stream_id, from));
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -8684,6 +8697,9 @@ impl<T: StreamTerms> SenderRole<T> {
                 // by endpoint (MD-11, MD-17; karyos#630).
                 let required: Vec<SocketAddr> = outbound.required_destinations().collect();
                 membership.set_required_sources(&required);
+                membership.set_manual_destinations(
+                    outbound.destinations().is_some() && outbound.registration().is_none(),
+                );
                 outbound.attach_membership(Box::new(membership));
                 // A reliable publication repairs (R4, R5, R7).
                 let repairs = !outbound.reliable()

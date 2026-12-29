@@ -516,6 +516,37 @@ fn route_mtu_is_measured_on_loopback_and_none_when_connect_fails() {
     assert_eq!(socket.route_mtu(&RouteAddr::new(broadcast)), None);
 }
 
+/// karyos#1706: the route MTU of a group is measured over the interface that
+/// carries what the socket sends to it: here `lo`, by the address the socket is
+/// bound to or by the interface it joined on, also on a duplicate. Two
+/// interfaces of different MTU, and IPv6, are in the privileged gate.
+#[test]
+fn route_mtu_of_a_group_is_that_of_its_interface() {
+    let read = |name: &str| {
+        let text = std::fs::read_to_string(format!("/sys/class/net/lo/{name}")).unwrap();
+        text.trim().parse::<u32>().unwrap()
+    };
+    let group = Ipv4Addr::new(239, 255, 81, 2);
+    let route = RouteAddr::new(SocketAddr::from((group, 9)));
+    // The kernel gives an IPv4 route at most 65,535, one less than `lo` has.
+    let mtu = Some(read("mtu").min(u32::from(u16::MAX)));
+    let (mut bound, _) = open_ipv4();
+    assert_eq!(bound.route_mtu(&route), mtu, "bound");
+    for interface in [
+        InterfaceSel::Address(Ipv4Addr::LOCALHOST),
+        InterfaceSel::Index(read("ifindex")),
+    ] {
+        let mut wanted = config(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+        wanted.multicast = Some(MulticastConfig::new(group.into(), interface));
+        let mut joined = LinuxSocket::new();
+        joined.open(&wanted).unwrap();
+        let mut duplicate = joined.try_clone().unwrap();
+        for socket in [&mut joined, &mut duplicate] {
+            assert_eq!(socket.route_mtu(&route), mtu, "{interface:?}");
+        }
+    }
+}
+
 /// Section 4.3 and 4.4: the data calls allocate nothing, batched, single
 /// or receiving.
 #[test]
@@ -994,4 +1025,192 @@ fn a_batched_receive_does_not_allocate_in_steady_state() {
         filled
     });
     assert_eq!((filled, allocations), (24, 0));
+}
+
+/// ADR-0150: an endpoint that sends to groups without a join has the interface of
+/// its address, and the TTL and the loopback that were asked for, in both
+/// families. The unicast TTL stays.
+#[test]
+fn group_tx_sets_the_interface_the_ttl_and_the_loopback() {
+    let lo = rustix::net::netdevice::name_to_index(
+        rustix::net::socket(AddressFamily::INET, SocketType::DGRAM, None).unwrap(),
+        "lo",
+    )
+    .unwrap();
+    for (ttl, loopback) in [(0, true), (1, true), (5, false), (255, true)] {
+        let mut group_tx = GroupTx::new();
+        group_tx.ttl = ttl;
+        group_tx.loopback = loopback;
+
+        let mut asked = config(ipv4_any_port());
+        asked.group_tx = Some(group_tx);
+        let mut socket = LinuxSocket::new();
+        let probes = socket.open(&asked).unwrap();
+        assert_eq!(probes.multicast, None, "it joins nothing");
+        assert_eq!(probes.interface, Some(lo));
+        let fd = socket.fd.as_ref().unwrap();
+        assert_eq!(sockopt::ip_multicast_ttl(fd), Ok(u32::from(ttl)));
+        assert_eq!(sockopt::ip_multicast_loop(fd), Ok(loopback));
+        assert_eq!(sockopt::ip_ttl(fd), Ok(64));
+        assert_eq!(
+            socket.multicast_if,
+            Some(MulticastIf {
+                index: lo,
+                address: Ipv4Addr::LOCALHOST,
+            })
+        );
+
+        asked.local = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+        let mut socket = LinuxSocket::new();
+        match socket.open(&asked) {
+            Ok(_) => {}
+            Err(error) => {
+                skip(&format!("no IPv6 loopback: {error}"));
+                continue;
+            }
+        }
+        let fd = socket.fd.as_ref().unwrap();
+        assert_eq!(sockopt::ipv6_multicast_if(fd), Ok(lo));
+        assert_eq!(sockopt::ipv6_multicast_hops(fd), Ok(u32::from(ttl)));
+        assert_eq!(sockopt::ipv6_multicast_loop(fd), Ok(loopback));
+        assert_eq!(socket.multicast_if, Some(MulticastIf::index(lo)));
+        // A scope ID of a group has to name that interface.
+        let group = |segment, scope| {
+            std::net::SocketAddrV6::new(Ipv6Addr::new(segment, 0, 0, 0, 0, 0, 0, 1), 1, 0, scope)
+        };
+        for segment in [0xff12, 0xff15] {
+            assert!(socket.serves_scope(&group(segment, 0)));
+            assert!(socket.serves_scope(&group(segment, lo)));
+            assert!(!socket.serves_scope(&group(segment, lo + 1)));
+        }
+    }
+}
+
+/// With the unspecified address nothing is chosen, unless a scope ID names an
+/// interface. The kernel then follows the scope ID of a link-local group and
+/// ignores that of a wider one, which is refused.
+#[test]
+fn group_tx_leaves_the_interface_of_an_unspecified_address_to_the_kernel() {
+    let mut asked = config(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    asked.group_tx = Some(GroupTx::new());
+    let mut socket = LinuxSocket::new();
+    assert_eq!(socket.open(&asked).unwrap().interface, None);
+    assert_eq!(socket.multicast_if, None);
+
+    asked.local = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+    if let Err(error) = socket.open(&asked) {
+        skip(&format!("no IPv6: {error}"));
+        return;
+    }
+    assert_eq!(socket.multicast_if, None);
+    let group =
+        |segment| std::net::SocketAddrV6::new(Ipv6Addr::new(segment, 0, 0, 0, 0, 0, 0, 1), 1, 0, 1);
+    assert!(socket.serves_scope(&group(0xff12)));
+    assert!(!socket.serves_scope(&group(0xff15)));
+
+    asked.local = SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 1));
+    socket.open(&asked).unwrap();
+    assert_eq!(socket.multicast_if, Some(MulticastIf::index(1)));
+    assert!(socket.serves_scope(&group(0xff15)));
+}
+
+/// The kernel takes all of 127.0.0.0/8 as its own, for a bind and for
+/// `IP_MULTICAST_IF` by address, and `lo` has only one address of it. An address
+/// that no interface has is refused by name. A join by it stays as it was.
+#[test]
+fn group_tx_refuses_an_ipv4_address_that_is_only_routed_here() {
+    let address = Ipv4Addr::new(127, 45, 67, 89);
+    let mut asked = config(SocketAddr::from((address, 0)));
+    let mut socket = LinuxSocket::new();
+    let _ = socket.open(&asked).unwrap();
+    asked.group_tx = Some(GroupTx::new());
+    assert_eq!(
+        socket.open(&asked),
+        Err(OpenError::InvalidConfig {
+            field: "group_tx.interface",
+            value: 0,
+        })
+    );
+    assert!(!socket.is_open());
+
+    asked.group_tx = None;
+    let group = IpAddr::V4(Ipv4Addr::new(239, 255, 45, 67));
+    asked.multicast = Some(MulticastConfig::new(group, InterfaceSel::Address(address)));
+    let _ = socket.open(&asked).unwrap();
+    assert_eq!(socket.multicast_if, Some(MulticastIf { index: 0, address }));
+}
+
+/// An address that no interface has and no local route covers (RFC 5737, RFC 3849):
+/// the bind refuses it before the interface is looked for, and a sender to groups
+/// gets the same refusal by name, at the open and at a reopen. Another endpoint
+/// gets the error of the bind, and so does a sender whose port is taken.
+#[test]
+fn group_tx_names_an_address_that_cannot_be_bound() {
+    use crate::backend::{InstanceId, TxReport};
+    use crate::sockets::endpoint::SocketsEndpoint;
+
+    let refused = Err(OpenError::InvalidConfig {
+        field: "group_tx.interface",
+        value: 0,
+    });
+    let mut sender = config(ipv4_any_port());
+    sender.group_tx = Some(GroupTx::new());
+    for address in [
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x99)),
+    ] {
+        let mut asked = config(SocketAddr::new(address, 0));
+        match LinuxSocket::new().open(&asked).map(|_| ()) {
+            Err(OpenError::Os {
+                operation: "bind",
+                errno,
+            }) if errno == OsErrno::ADDRNOTAVAIL.raw_os_error() => {}
+            other => {
+                skip(&format!("{address} is not refused by the bind: {other:?}"));
+                continue;
+            }
+        }
+        asked.group_tx = Some(GroupTx::new());
+        assert_eq!(LinuxSocket::new().open(&asked).map(|_| ()), refused);
+
+        let mut endpoint =
+            SocketsEndpoint::open(&sender, InstanceId::FIRST, LinuxSocket::new()).unwrap();
+        while endpoint.reset(&mut TxReport::new()).more {}
+        assert_eq!(endpoint.reopen(&asked).map(|_| ()), refused);
+    }
+
+    let taken = std::net::UdpSocket::bind(ipv4_any_port()).unwrap();
+    sender.local = taken.local_addr().unwrap();
+    assert_eq!(
+        LinuxSocket::new().open(&sender).map(|_| ()),
+        Err(OpenError::Os {
+            operation: "bind",
+            errno: OsErrno::ADDRINUSE.raw_os_error(),
+        })
+    );
+}
+
+/// A scope ID that names an interface without the address, or none at all, is
+/// refused by name: never another interface.
+#[test]
+fn group_tx_refuses_an_interface_that_has_not_the_address() {
+    for ip in [Ipv6Addr::LOCALHOST, Ipv6Addr::UNSPECIFIED] {
+        let mut asked = config(SocketAddr::from((ip, 0)));
+        asked.group_tx = Some(GroupTx::new());
+        if let Err(error) = LinuxSocket::new().open(&asked) {
+            skip(&format!("no IPv6 loopback: {error}"));
+            return;
+        }
+        asked.local = SocketAddr::V6(std::net::SocketAddrV6::new(ip, 0, 0, 9_999));
+        let mut socket = LinuxSocket::new();
+        assert_eq!(
+            socket.open(&asked),
+            Err(OpenError::InvalidConfig {
+                field: "group_tx.interface",
+                value: 9_999,
+            }),
+            "{ip}"
+        );
+        assert!(!socket.is_open());
+    }
 }

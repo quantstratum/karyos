@@ -45,8 +45,9 @@ karyos-sys = { workspace = true, features = ["test-hooks"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The two-host R4 receiver moves its threads off the flow's receive
-# interrupt CPU (karyos#650): `sched_setaffinity`, test code only.
-rustix = { workspace = true, features = ["thread"] }
+# interrupt CPU (karyos#650): `sched_setaffinity`, test code only. A packet
+# socket sees what leaves for a multicast group (karyos#1708), test code only.
+rustix = { workspace = true, features = ["net", "thread"] }
 
 [lints]
 workspace = true

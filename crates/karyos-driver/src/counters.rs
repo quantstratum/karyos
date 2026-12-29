@@ -81,7 +81,11 @@
 //!
 //! With a network, each endpoint's effective capabilities are gauges keyed
 //! by participant kind endpoint and its instance id (`crate::capabilities`,
-//! M3), written by the conductor.
+//! M3), written by the conductor. The driver-wide gauge `network channels with
+//! paths not apart` counts the channels to a group that have two paths on one
+//! interface now, or one whose interface is not known; the error log names them
+//! (karyos#1711). If no cell is free for it there is none, as `counters
+//! unavailable` counts.
 //!
 //! With a network, the agents' system counters are driver-wide event
 //! cells (`quantstratum-docs: karyos/design/management-agent-gap-analysis.md`,
@@ -118,8 +122,8 @@
 //! keyed by its stream's registration (key0; lane, kind and participant
 //! 0) and written the same way by its agent. Publication: `network frames
 //! sent`, `network bytes sent`, `network retransmits`, `network naks
-//! received`, `network admission` (a gauge) and `network rate policies
-//! refused`, then its sender gate's rate limiters (R-CORE-40, karyos#741;
+//! received`, `network admission` (a gauge), `network rate policies
+//! refused` and `network duplicate receiver`, then its sender gate's rate limiters (R-CORE-40, karyos#741;
 //! all 0 without a guard's gate): `network rate limiters`, a gauge of
 //! which buckets exist (bit 1 the publication's, 2 its byte limit, 4 the
 //! control reserve's, 8 its byte limit), `network rate policy version`, a
@@ -138,7 +142,7 @@
 //! runs without cells, never retried. They are freed when the publication
 //! is removed, the image retires or the network closes; cells still in
 //! flight to the receiver at the close are left pending release, which
-//! the allocator reuses. Size the region for 18 cells per network
+//! the allocator reuses. Size the region for 19 cells per network
 //! publication and 3 per image on top of the rest.
 //!
 //! Position cells (`quantstratum-docs: karyos/design/observability-and-tools.md`,

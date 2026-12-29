@@ -48,6 +48,10 @@ use crate::counters::{DriverCounters, Event, TYPE_GAUGE};
 /// The label of an endpoint's pass cell, its gauges' seqlock epoch.
 pub(crate) const PASS_LABEL: &str = "capability pass";
 
+/// The label of the gauge of channels to a group whose paths are not all on
+/// interfaces of their own now, or cannot be told apart (karyos#1711).
+pub(crate) const NOT_APART_LABEL: &str = "network channels with paths not apart";
+
 /// An endpoint's capability gauges, in [`values`] order.
 pub(crate) const LABELS: [&str; 20] = [
     "capability epoch",
@@ -166,16 +170,29 @@ struct EndpointCells {
 
 /// Every endpoint's cells, and the endpoint table's counts published:
 /// `capability missing`, `endpoint reopens waited` and `endpoint ports
-/// moved`.
+/// moved`; and the gauge [`NOT_APART_LABEL`].
 #[derive(Debug, Default)]
 pub(crate) struct CapabilityCells {
     endpoints: Vec<EndpointCells>,
+    /// The gauge of [`NOT_APART_LABEL`], with a network and room for it.
+    not_apart: Option<Counter>,
+    /// What it shows.
+    channels_not_apart: u64,
     missing: u64,
     reopens_waited: u64,
     ports_moved: u64,
 }
 
 impl CapabilityCells {
+    /// The cells of a driver with a network, before it has an endpoint: the gauge
+    /// alone.
+    pub(crate) fn of_network(counters: &mut DriverCounters) -> Self {
+        Self {
+            not_apart: counters.allocate_keyed(TYPE_GAUGE, NOT_APART_LABEL, CounterKeys::DRIVER),
+            ..Self::default()
+        }
+    }
+
     /// Brings the cells in line with `snapshots`, the endpoint table's
     /// current epochs, and publishes its counts: `missing`, the refused
     /// opens, `reopens_waited`, the resets that waited for their port, and
@@ -255,8 +272,23 @@ impl CapabilityCells {
         }
     }
 
-    /// Frees every endpoint's cells (the network closed).
+    /// Publishes `channels`, those whose paths are not all on interfaces of their
+    /// own (karyos#1711).
+    pub(crate) fn set_not_apart(&mut self, channels: u64) {
+        if self.channels_not_apart == channels {
+            return;
+        }
+        self.channels_not_apart = channels;
+        if let Some(gauge) = &self.not_apart {
+            gauge.set(channels);
+        }
+    }
+
+    /// Frees every endpoint's cells and the gauge (the network closed).
     pub(crate) fn close(&mut self, counters: &mut DriverCounters) {
+        if let Some(gauge) = self.not_apart.take() {
+            counters.free(gauge);
+        }
         for endpoint in self.endpoints.drain(..) {
             endpoint.free(counters);
         }

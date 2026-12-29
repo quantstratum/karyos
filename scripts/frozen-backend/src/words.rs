@@ -11,9 +11,9 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 use karyos_io::backend::driver::{
     BackendCounter, BackendCounterKind, BackendCountersError, BufferSize, CapabilitySet,
-    CapabilitySnapshot, ClockInfo, ContractVersion, CopyMode, EndpointRequest, InterfaceSel,
-    MAX_BACKEND_COUNTERS, Membership, ObservationPoints, Platform, Progress, QueueAssignment,
-    check_backend_counters,
+    CapabilitySnapshot, ClockInfo, ContractVersion, CopyMode, EndpointRequest, GroupTx,
+    InterfaceSel, MAX_BACKEND_COUNTERS, Membership, ObservationPoints, Platform, Progress,
+    QueueAssignment, check_backend_counters,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, BorrowError, Budget, Capability, CapabilityState,
@@ -147,6 +147,7 @@ pub const fn request(
 ) -> (
     SocketAddr,
     Option<Multicast>,
+    Option<(u8, bool)>,
     bool,
     [NonZeroU16; 3],
     CapabilitySet,
@@ -161,9 +162,14 @@ pub const fn request(
         }) => Some((group, interface, ttl, loopback)),
         None => None,
     };
+    let group_tx = match request.group_tx {
+        Some(GroupTx { ttl, loopback, .. }) => Some((ttl, loopback)),
+        None => None,
+    };
     (
         request.local,
         multicast,
+        group_tx,
         request.etf_route,
         [request.tx_slots, request.max_queues, request.max_routes],
         request.require,
@@ -726,6 +732,20 @@ pub const fn handed(
         [TxOptions::none(), TxOptions::txtime(time_ns)],
         Budget::new(1, 2, 3),
     )
+}
+
+/// Requests of endpoints that send to groups: with the values of a sender that names
+/// none, by both ways to get them, and with a TTL of its own.
+#[must_use]
+pub fn to_groups(local: SocketAddr, ttl: u8) -> [EndpointRequest; 3] {
+    let mut own = GroupTx::new();
+    own.ttl = ttl;
+    own.loopback = false;
+    [GroupTx::new(), GroupTx::default(), own].map(|group_tx| {
+        let mut request = EndpointRequest::new(local);
+        request.group_tx = Some(group_tx);
+        request
+    })
 }
 
 /// Whether a core of version `core` serves a backend that is written for 1.0, for one

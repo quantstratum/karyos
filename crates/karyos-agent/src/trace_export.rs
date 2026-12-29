@@ -55,6 +55,19 @@
 //!   found while an entry is stuck waits for it again: about 1 ms for the
 //!   table, then up to 1 ms for the log.
 
+//! - **Sampling policy (`karyos#1460`).** Layout version 5 `Point::Publish`
+//!   records carry [`karyos_trace::PublishSampling`] in word 16
+//!   ([`ExportRecord::sampling`]), recording the publisher's declared
+//!   sampling policy (`Sampled(n)` or `All`) and decision class
+//!   (`RootSelected` or `ChildForced`). Layout versions 1 to 4 carry no
+//!   sampling declaration (`Ok(None)`) and consumers must never infer policy
+//!   from message-id cadence. The record alone does not confirm the policy:
+//!   a consumer may use it only when the delivering [`ExportPage`] confirms
+//!   it (matching epoch, one live publisher journal with the same stream,
+//!   lane and incarnation, a registration above 0, and the wire ids of
+//!   ADR-0144); contradicting records or missing journal metadata leave the
+//!   policy unavailable.
+
 use std::collections::BTreeSet;
 
 use karyos_sys::counters::{CellRead, CountersReader, TYPE_TRACE_POINT};

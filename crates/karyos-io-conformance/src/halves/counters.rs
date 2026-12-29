@@ -141,7 +141,7 @@ fn ends<H: Harness>(harness: &mut H) -> Done {
         })
     })??;
     let (tx, rx) = totals.over(backend, "a reopen", |backend| {
-        next_epoch(backend, &mut endpoint, local, epoch)
+        next_epoch(backend, &mut endpoint, &EndpointRequest::new(local), epoch)
     })??;
 
     let backs = totals.over(backend, "a second close", |_| close(tx, rx))?;

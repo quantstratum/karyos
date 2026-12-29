@@ -49,6 +49,11 @@ fn fixture_with(sq: usize) -> Fixture {
     let Ok(mut tx) = tx else {
         panic!("open: {tx:?}");
     };
+    // It cannot be told how to send to a group (ADR-0150).
+    for group in ["239.1.2.3:7000", "[ff15::1]:7000"] {
+        let refused = tx.add_route(group.parse().unwrap());
+        assert_eq!(refused, Err(RouteError::Unsupported), "{group}");
+    }
     let route = tx.add_route(destination());
     let Ok(route) = route else {
         panic!("route: {route:?}");
