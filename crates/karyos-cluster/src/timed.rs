@@ -16,6 +16,37 @@
 use std::num::NonZeroU64;
 
 use crate::consensus::TimeoutProfile;
+use crate::custom::StartError;
+use crate::driver::{ConsensusCore, Limits, LogView, NodeId};
+
+/// A core that a host's two clocks drive (karyos#1723): the ticks and the
+/// event time come apart, and its recovery fails with the reason.
+///
+/// It has no default, so a core whose one clock is the harness's cannot
+/// stamp ticks as an event time. Only [`crate::custom::Custom`] has it.
+#[cfg_attr(not(test), expect(dead_code, reason = "the node comes next"))]
+pub(crate) trait TimedCore: ConsensusCore {
+    /// [`ConsensusCore::recover`] under the election timeouts and the
+    /// heartbeat of a profile, and the declared limits or the core's own.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`]: a configuration the core refuses, never replaced.
+    fn recover_timed(
+        id: NodeId,
+        peers: &[NodeId],
+        settings: (&TimeoutProfile, Option<&Limits>),
+        log: &mut LogView<'_>,
+    ) -> Result<Self, StartError>;
+
+    /// Runs `ticks` ticks at the raw event time `event_time_ns`. The time
+    /// replaces the last one, also with no tick and also when it is lower:
+    /// only the log's watermark holds an entry's stamp up.
+    fn run_ticks(&mut self, ticks: u64, event_time_ns: u64, log: &mut LogView<'_>);
+
+    /// The event time its next entry would be stamped with.
+    fn event_time(&self) -> u64;
+}
 
 /// One reading of a host's two clocks, in nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +200,79 @@ mod tests {
         // Time runs again from the highest reading.
         assert_eq!(clock.read(11_000_000), 1);
         assert_eq!(clock.backwards(), 2);
+    }
+
+    #[test]
+    fn the_core_takes_the_profile_when_it_joins_too_and_says_what_it_refuses() {
+        use std::path::Path;
+
+        use karyos_archive::disk::StdDisk;
+        use karyos_archive::segment::Geometry;
+
+        use crate::RaftLog;
+        use crate::consensus::ConfigError;
+        use crate::custom::Custom;
+
+        let dir = std::env::temp_dir().join(format!("karyos-timed-core-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = |id: NodeId, peers: &[NodeId], profile: &TimeoutProfile, limits| {
+            let dir: &Path = &dir.join("log");
+            std::fs::create_dir_all(dir).unwrap();
+            let geometry = Geometry::new(1 << 20, 1 << 24).unwrap();
+            let mut log = RaftLog::create(StdDisk, dir, geometry, 1).unwrap();
+            let settings = (profile, limits);
+            let result = Custom::recover_timed(id, peers, settings, &mut LogView::new(&mut log));
+            // The first tick at which it asks for a vote.
+            let result = result.map(|mut core| {
+                // The last raw sample counts, also with no tick: nothing was
+                // stamped with the higher one.
+                for sample in [900, 40] {
+                    core.run_ticks(0, sample, &mut LogView::new(&mut log));
+                    assert_eq!(core.event_time(), sample);
+                }
+                (1..=256_u32)
+                    .find(|_| {
+                        let view = &mut LogView::new(&mut log);
+                        core.run_ticks(1, 0, view);
+                        core.ready(view).is_some()
+                    })
+                    .unwrap_or(0)
+            });
+            drop(log);
+            std::fs::remove_dir_all(dir).unwrap();
+            result
+        };
+        for profile in [SAME_HOST, LAN_DEDICATED, LAN_SHARED] {
+            for id in 0..3 {
+                let first = start(id, &[0, 1, 2], &profile, None).unwrap();
+                assert!((profile.election_min..profile.election_max).contains(&first));
+            }
+        }
+        // A server that joins never campaigns before it is a voter, and it
+        // starts.
+        assert_eq!(start(3, &[0, 1, 2], &SAME_HOST, None), Ok(0));
+        let refused = |error| Err(StartError::Config(error));
+        assert_eq!(
+            start(0, &[0, 1], &SAME_HOST, None),
+            refused(ConfigError::VoterCount(2))
+        );
+        let late = TimeoutProfile {
+            heartbeat: 16,
+            ..SAME_HOST
+        };
+        assert_eq!(
+            start(0, &[0, 1, 2], &late, None),
+            refused(ConfigError::Timeouts)
+        );
+        let limits = Limits {
+            in_flight_entries: u64::MAX,
+            ..Limits::W2
+        };
+        assert_eq!(
+            start(0, &[0, 1, 2], &SAME_HOST, Some(&limits)),
+            Err(StartError::Limits)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
