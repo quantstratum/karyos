@@ -1900,7 +1900,7 @@ fn nak_copies_reach_control_group_when_image_exists_before_join() {
     let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 5)), free_port());
     let control = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 6)), free_port());
     let mk_driver = || {
-        EmbeddedDriver::new(DriverConfig {
+        EmbeddedDriver::with_config(DriverConfig {
             network: Some(NetworkConfig {
                 threading: ThreadingMode::Shared,
                 ..NetworkConfig::default()
