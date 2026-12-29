@@ -33,7 +33,7 @@
 //!   leading, or moves to another term, answers every request it took
 //!   [`Answer::Unknown`]: the entry may still commit.
 //! - **A stopped container** ([`ClusterNode::halted`]). A leader whose
-//!   container stopped answers every request it took [`Answer::Unknown`],
+//!   container stopped answers every request still pending [`Answer::Unknown`],
 //!   once, and proposes nothing more, a change of membership included: a
 //!   client's message gets [`Delivery::NotLeader`] with no leader. A
 //!   registration it had proposed gets no answer, as when a leader stops
@@ -1073,8 +1073,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
 
     /// Has `taker` wait for the entry at `index`. The waiters' indexes rise
     /// and are above what has applied, so there is at most one for each
-    /// entry left to apply. A core that names no such index is broken, and
-    /// the outcome is unknown at once.
+    /// entry left to apply, and their terms never fall. A core that names
+    /// another index or an earlier term is broken, and the outcome is
+    /// unknown at once.
     fn wait(
         &mut self,
         index: Option<u64>,
@@ -1082,18 +1083,16 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         (key, taker): (Pending, Taker),
         out: &mut Outbox<Delivery<C::Message>>,
     ) {
-        let above = self
-            .pending
-            .back()
-            .map(|waiter| waiter.index)
-            .max(self.applied());
+        let last = self.pending.back();
+        let falls = last.is_some_and(|last| term < last.term);
+        let above = last.map(|waiter| waiter.index).max(self.applied());
         let waiter = Waiter {
             index: index.unwrap_or(0),
             term,
             key,
             taker,
         };
-        if Some(waiter.index) > above.or(Some(0)) {
+        if !falls && Some(waiter.index) > above.or(Some(0)) {
             self.pending.push_back(waiter);
         } else {
             Self::unknown(waiter, out);
@@ -1193,13 +1192,18 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             .as_ref()
             .and_then(|(core, _)| core.leads().then(|| core.term()));
         let halted = self.halted.is_some();
-        self.pending.retain(|waiter| {
-            let waits = !halted && now == Some(waiter.term);
-            if !waits {
-                Self::unknown(*waiter, out);
-            }
-            waits
-        });
+        let waits = |waiter: &Waiter| !halted && now == Some(waiter.term);
+        // The waiters' terms never fall, so if the first and the last wait
+        // on, all do: a duty of a steady leader reads two of them.
+        if !(self.pending.front().is_none_or(waits) && self.pending.back().is_none_or(waits)) {
+            self.pending.retain(|waiter| {
+                let waits = waits(waiter);
+                if !waits {
+                    Self::unknown(*waiter, out);
+                }
+                waits
+            });
+        }
         if self.led != now {
             self.fired.clear();
             self.bounds_proposed = false;

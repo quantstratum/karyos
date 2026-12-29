@@ -1100,6 +1100,56 @@ fn test_delivery_a_persistence_failure_before_the_first_tick_answers_every_waite
     assert!(survived > 0 && lost > 0, "{survived} survived, {lost} lost");
 }
 
+/// A leader that waits for the session bounds holds a client's registration
+/// and one that a follower forwarded, takes a request, and its disk fails
+/// a flush of that duty. The node goes down: each registration it held is
+/// answered, once and by its own way, and the request's outcome is unknown.
+#[test]
+fn test_delivery_a_persistence_failure_answers_the_registrations_it_held() {
+    let leader = LEADER as usize;
+    let mut failed = 0;
+    for flush in 1..200 {
+        let mut group = Direct::<Broken<RESAVES>>::new();
+        group.nodes = std::mem::take(&mut group.nodes)
+            .into_iter()
+            .map(Bare::without_bounds_proposal)
+            .collect();
+        group.run(20, true);
+        group.client(Delivery::Register, true);
+        let forwarded = Delivery::Forward {
+            client: 4,
+            message: Box::new(Delivery::Register),
+        };
+        let mut out = Vec::new();
+        group.nodes[leader].deliver(1, forwarded, &mut out);
+        assert_eq!(group.nodes[leader].held_registrations(), 2);
+        assert!(group.received.is_empty());
+        let _ = group.disk.clone().with_failed_syncs([flush]);
+        out.clear();
+        group.nodes[leader].deliver(3, append(1, 0, 7), &mut out);
+        if group.nodes[leader].core().is_some() {
+            continue;
+        }
+        failed += 1;
+        assert_eq!(group.nodes[leader].held_registrations(), 0);
+        assert_eq!(group.nodes[leader].pending_requests(), 0);
+        let refused = Delivery::NotLeader { leader: None };
+        let relayed = Delivery::Relay {
+            client: 4,
+            message: Box::new(refused.clone()),
+        };
+        let unknown = Delivery::Answer {
+            request: Request::new(3, 1, 0, 0),
+            answer: Answer::Unknown,
+        };
+        assert_eq!(out, [(3, unknown), (3, refused), (1, relayed)]);
+        out.clear();
+        group.nodes[leader].tick(100, &mut out);
+        assert_eq!(out, []);
+    }
+    assert!(failed > 0, "no flush failed");
+}
+
 /// A request whose index applies as another entry gets one unknown
 /// outcome as that entry applies, while its server still leads, and never
 /// that entry's outcome.
