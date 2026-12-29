@@ -2382,11 +2382,13 @@ int32_t karyos_client_close(uint64_t client);
  * detail.value >> 56 == 4 and the low 32 bits holding stream_id as
  * uint32_t: the top byte 4 distinguishes it from an endpoint limit (top
  * bytes 1-3); a retry can succeed a little later. The driver's network is
- * busy then: the endpoint at the address closes after a removal or a
- * failure, or opens again after a reset, or a command ring is full. The mark
- * does not say that no other program holds the port: one that took it while
- * the endpoint closed or was reset has the mark too for a short time, after
- * a removal for up to one second. A channel
+ * busy then: for example, the endpoint at the address closes after a removal
+ * or a failure, or opens again after a reset, or a command ring is full, or
+ * an earlier publication with the same stream and session id has a path in
+ * common with this one. The mark does not say that no other program holds the port: one that
+ * took it while the endpoint closed or was reset can have the mark too for a
+ * short time, after a removal for up to one second, and no more once the
+ * driver has forgotten the closing. A channel
  * the driver does not serve (CnC code 13) is
  * KARYOS_E_UNSUPPORTED_CHANNEL, with 0 in detail.code and the driver's
  * detail in detail.value, the stream id.

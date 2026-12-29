@@ -137,9 +137,12 @@ fn refusal(error: &DriverError) -> ErrorCode {
 /// (karyos#1578): a caller that checks the top byte learns that the driver takes
 /// the refusal for one that can pass, while a caller that only reads the code
 /// sees no change. A port that another program took while an endpoint of this
-/// driver closed there or was reset has the mark too for a short time: after a
-/// removal for up to
-/// [`REOPEN_BOUND`](crate::agents::endpoints::REOPEN_BOUND).
+/// driver closed there or was reset can have the mark too for a short time: after
+/// a removal for up to
+/// [`REOPEN_BOUND`](crate::agents::endpoints::REOPEN_BOUND), and no more once
+/// the driver has forgotten the closing. A closing endpoint is only one example
+/// of a cause: a full command ring, an alias conflict on overlapping paths and a
+/// count that would overflow are `NetworkBusy` too.
 fn refusal_detail(error: &DriverError, detail: u64) -> u64 {
     match error {
         DriverError::StreamTooLarge { bytes, .. } => *bytes,

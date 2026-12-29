@@ -184,14 +184,16 @@ impl ClientError {
     /// Whether the driver takes this refusal for one that can pass: its network
     /// is busy, and a retry can succeed a little later (karyos#1578).
     ///
-    /// So it is while the endpoint at the address closes after a removal or a
-    /// failure, or opens again after a reset, and while a command ring of a
-    /// network agent is full.
+    /// So it is, for example, while the endpoint at the address closes after a
+    /// removal or a failure, or opens again after a reset, and while a command ring
+    /// of a network agent is full. There are other causes, such as an earlier
+    /// publication with the same stream and session id on an overlapping path.
     ///
     /// `true` does not say that no other program holds the port. One that took it
-    /// while the endpoint closed or was reset looks for a short time like the
-    /// driver's own socket, and the refusal has the mark: after a removal for up to
-    /// one second. Later refusals have none.
+    /// while the endpoint closed or was reset can look for a short time like the
+    /// driver's own socket, and the refusal can have the mark: after a removal for
+    /// up to one second. Once the driver has forgotten that closing, later refusals
+    /// for that port have none.
     ///
     /// `false` says only that the refusal is not this one: with
     /// `ResourcesUnavailable` it can be a port that another program holds, but
