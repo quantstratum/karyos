@@ -3993,6 +3993,14 @@ impl<T: StreamTerms> ReceiverRole<T> {
         self.drop_once_at = at.to_vec();
     }
 
+    /// Whether an uncertain NAK holds back those of the founding path of the
+    /// image at `slot` (tests).
+    #[cfg(test)]
+    pub(super) fn naks_faulted(&self, slot: SlotRef) -> bool {
+        let mut images = self.images.iter();
+        images.any(|image| image.slot == slot && image.loss.is_faulted())
+    }
+
     /// The epoch and address held for `endpoint` (tests).
     #[cfg(test)]
     pub(super) fn held_epoch(&self, endpoint: EndpointId) -> Option<(BackendEpoch, SocketAddr)> {
@@ -4913,38 +4921,30 @@ impl<T: StreamTerms> ReceiverRole<T> {
         }
     }
 
-    /// Makes room for the epochs of new endpoints once the table is full: those
-    /// of endpoints that are gone leave it. One whose half is away for a reset
-    /// stays while an image is on it, whose NAKs its next epoch resolves
-    /// (RC-6). Nothing allocates.
+    /// Makes room for the epoch of a new endpoint in a full table. The entries
+    /// of endpoints whose half is not held go: first those that no
+    /// subscription is on, which are released; those that are still
+    /// subscribed, as during a reset, only if that is not enough. The held
+    /// halves always fit. Nothing allocates.
     fn forget_epochs<B: Backend>(&mut self, halves: &[(EndpointId, Half<B>)]) {
-        let Self {
-            rx_epochs,
-            images,
-            sessions,
-            path_config,
-            max_endpoints,
-            ..
-        } = self;
-        let known = |endpoint| rx_epochs.iter().any(|(held, ..)| *held == endpoint);
-        if rx_epochs.len() < *max_endpoints || halves.iter().all(|(held, _)| known(*held)) {
-            return;
+        for keep_subscribed in [true, false] {
+            if self.rx_epochs.len() < self.max_endpoints {
+                return;
+            }
+            let subscriptions = &self.subscriptions;
+            self.rx_epochs.retain(|(endpoint, ..)| {
+                halves.iter().any(|(held, _)| held == endpoint)
+                    || (keep_subscribed && subscriptions.iter().any(|(held, ..)| held == endpoint))
+            });
         }
-        rx_epochs.retain(|(endpoint, ..)| {
-            halves.iter().any(|(held, _)| held == endpoint)
-                || images.iter().any(|image| {
-                    image.key.endpoint == *endpoint
-                        || (0..usize::from(path_config.max_paths)).any(|path| {
-                            let key = sessions.paths().key(image.slot, path);
-                            key.is_some_and(|key| key.endpoint == *endpoint)
-                        })
-                })
-        });
     }
 
     /// Records the epoch of `endpoint`'s RX half and the address `local` it is
     /// bound to: a new epoch (the endpoint was reset and both halves reopened)
     /// resolves the uncertain NAKs of its images (RC-6), and their NAKs resume.
+    /// So does an endpoint without an entry: its entry went while its half was
+    /// away, and the half that comes back has a new epoch. No image is on one
+    /// that is really new.
     fn rx_epoch(
         &mut self,
         endpoint: EndpointId,
@@ -4952,38 +4952,31 @@ impl<T: StreamTerms> ReceiverRole<T> {
         local: SocketAddr,
     ) {
         let room = self.rx_epochs.len() < self.max_endpoints;
-        match self
-            .rx_epochs
-            .iter_mut()
-            .find(|(held, ..)| *held == endpoint)
-        {
-            Some((_, seen, at)) if *seen == epoch => *at = local,
-            Some((_, seen, at)) => {
-                (*seen, *at) = (epoch, local);
-                for image in &mut self.images {
-                    if image.key.endpoint == endpoint {
-                        image.loss.uncertain_resolved();
-                        image.reset_requested = None;
-                    }
-                    // The later routes on that endpoint resolve too.
-                    for (path, route) in image.routes.iter_mut().enumerate() {
-                        if self
-                            .sessions
-                            .paths()
-                            .key(image.slot, path)
-                            .is_some_and(|key| key.endpoint == endpoint)
-                        {
-                            *route = CopyRoute::default();
-                        }
-                    }
-                }
+        let held = self.rx_epochs.iter_mut().find(|(at, ..)| *at == endpoint);
+        match held {
+            Some((_, seen, at)) if *seen == epoch => {
+                *at = local;
+                return;
             }
-            // At most `max_endpoints` halves: only endpoints that are about to
-            // go can fill the table, and the next duty tries again.
+            Some((_, seen, at)) => (*seen, *at) = (epoch, local),
+            // At most `max_endpoints` halves, and the duty made room.
             None if room => {
                 self.rx_epochs.push((endpoint, epoch, local));
             }
             None => {}
+        }
+        for image in &mut self.images {
+            if image.key.endpoint == endpoint {
+                image.loss.uncertain_resolved();
+                image.reset_requested = None;
+            }
+            // The later routes on that endpoint resolve too.
+            for (path, route) in image.routes.iter_mut().enumerate() {
+                let key = self.sessions.paths().key(image.slot, path);
+                if key.is_some_and(|key| key.endpoint == endpoint) {
+                    *route = CopyRoute::default();
+                }
+            }
         }
     }
 
@@ -5589,10 +5582,14 @@ impl<T: StreamTerms> ReceiverRole<T> {
         work = work
             .checked_add(self.image_timers(sessions, now)?)
             .ok_or(overflow.clone())?;
-        self.forget_epochs(halves);
         for (endpoint, half) in halves.iter() {
             if let Half::Rx(rx) = half {
                 let (epoch, local) = (rx.capabilities().epoch, rx.capabilities().local);
+                if self.rx_epochs.len() >= self.max_endpoints
+                    && !self.rx_epochs.iter().any(|(held, ..)| held == endpoint)
+                {
+                    self.forget_epochs(halves);
+                }
                 self.rx_epoch(*endpoint, epoch, local);
             }
         }

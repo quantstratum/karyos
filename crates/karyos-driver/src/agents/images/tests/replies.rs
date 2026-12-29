@@ -393,7 +393,7 @@ fn the_addresses_follow_the_endpoints_that_are_open() {
         tune: Some(|config| config.max_endpoints = 4),
         ..Setup::default()
     });
-    let _slot = established(&mut rig);
+    let slot = established(&mut rig);
     let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
     for _ in 0..9 {
         let new = rig.endpoints.open(&rig.links, loopback).unwrap();
@@ -412,6 +412,9 @@ fn the_addresses_follow_the_endpoints_that_are_open() {
     }
     let before = rig.agents.receiver.role.held_epoch(b).unwrap();
     rig.endpoints.reset(&rig.links, b).unwrap();
+    let role = &mut rig.agents.receiver.role;
+    let nak = role.awaited_nak(slot, 0, 64, rig.now).unwrap();
+    role.fault_naks(slot, &nak);
     for _ in 0..2 {
         let new = rig.endpoints.open(&rig.links, loopback).unwrap();
         // No poll: the half of B does not come back.
@@ -420,10 +423,65 @@ fn the_addresses_follow_the_endpoints_that_are_open() {
         }
         assert!(rig.agents.receiver.role.held_epoch(new).is_some());
         assert_eq!(rig.agents.receiver.role.held_epoch(b), Some(before));
+        assert!(rig.agents.receiver.role.naks_faulted(slot));
     }
     rig.until(true, |rig| {
         rig.agents.receiver.role.held_epoch(b).unwrap().0 != before.0
     });
+    assert!(!rig.agents.receiver.role.naks_faulted(slot));
+}
+
+/// An image that a later path keeps holds no room for its founding endpoint
+/// once that is gone: with every endpoint in use, and two of them new in one
+/// duty, each has its address, and a new path gets the replies to it.
+#[test]
+fn a_founding_endpoint_that_is_gone_leaves_its_room() {
+    let setup = Setup {
+        reliable: true,
+        repairs: false,
+        tune: Some(|config| config.max_endpoints = 4),
+        ..Setup::default()
+    };
+    let (mut rig, b) = Rig::new(setup.again());
+    let slot = established(&mut rig);
+    let b2 = rig.second_path(&setup, announce(setup.term_length), None);
+    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+    rig.unsubscribe(b);
+    for _ in 0..5 {
+        rig.round(true);
+    }
+    rig.endpoints.retire(&rig.links, b).unwrap();
+    rig.until(true, |rig| rig.endpoints.local_address(b).is_none());
+    assert!(rig.agents.receiver.role.has_image(slot));
+
+    // The publisher, the later path and these two: all there can be.
+    let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let other = rig.endpoints.open(&rig.links, loopback).unwrap();
+    let new = rig.second_path(&setup, announce(setup.term_length), None);
+    for at in [rig.publisher, b2, other, new] {
+        let held = rig.agents.receiver.role.held_epoch(at);
+        assert_eq!(
+            held.map(|(_, local)| local),
+            rig.endpoints.local_address(at)
+        );
+        assert!(held.is_some(), "{at:?}");
+    }
+    // The path of the endpoint that is gone is bound until its liveness ends.
+    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 3);
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let mut paths = Paths {
+        rig,
+        slot,
+        source,
+        sources: vec![source; 2],
+        own: vec![new, b2],
+    };
+    paths.on_groups();
+    let samples = |paths: &Paths| paths.rig.agents.receiver.role.path_samples(Some(slot));
+    let before = samples(&paths)[2];
+    let (reply, _send) = paths.probe(2);
+    paths.reply(b2, Control::Rttm(reply));
+    assert_eq!(samples(&paths)[2], before + 1);
 }
 
 /// The slot of the last image installed.

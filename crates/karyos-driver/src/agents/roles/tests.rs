@@ -3636,6 +3636,8 @@ fn a_route_fault_asks_for_a_reset_at_its_cadence() {
     receiver.repair(0, 1).unwrap();
     let nak = receiver.posted_naks()[0];
     let slot = receiver.images[0].slot;
+    let local = "127.0.0.1:5000".parse().unwrap();
+    receiver.rx_epoch(EndpointId(1), BackendEpoch::FIRST, local);
     receiver.fault_naks(slot, &nak);
     let mut asked = Vec::new();
     let mut ask = |receiver: &mut super::ReceiverRole, cycle| {
@@ -3656,13 +3658,15 @@ fn a_route_fault_asks_for_a_reset_at_its_cadence() {
         ]
     );
     // The reset: a new epoch of the endpoint's RX half resolves the fault.
-    let local = "127.0.0.1:5000".parse().unwrap();
     receiver.rx_epoch(EndpointId(1), BackendEpoch::FIRST, local);
-    receiver.rx_epoch(
-        EndpointId(1),
-        BackendEpoch::new(std::num::NonZeroU32::new(2).unwrap()),
-        local,
-    );
+    assert!(receiver.images[0].loss.is_faulted());
+    let epoch = |number| BackendEpoch::new(std::num::NonZeroU32::new(number).unwrap());
+    receiver.rx_epoch(EndpointId(1), epoch(2), local);
+    assert!(!receiver.images[0].loss.is_faulted());
+    // So does the next one when the endpoint lost its entry meanwhile.
+    receiver.fault_naks(slot, &nak);
+    receiver.rx_epochs.clear();
+    receiver.rx_epoch(EndpointId(1), epoch(3), local);
     assert!(!receiver.images[0].loss.is_faulted());
     // A later fault asks again at once.
     receiver.fault_naks(slot, &nak);
