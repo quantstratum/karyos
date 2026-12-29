@@ -338,6 +338,7 @@ fn a_failure_is_reported_again_for_a_half_that_came_after_the_halves_were_taken(
                 reply,
                 endpoint,
                 seat: HalfSeat::Rx(Box::new(rx)),
+                control_group: false,
             })
             .unwrap();
         commands

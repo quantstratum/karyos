@@ -760,6 +760,9 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         endpoint: EndpointId,
         /// The seat of its half for this agent.
         seat: HalfSeat<B>,
+        /// The endpoint is joined to a NAK control group: the receiver takes
+        /// only NAKs from it, from its first poll on (karyos#1695).
+        control_group: bool,
     },
     /// Close the half of `endpoint` and hand back what it gives: answer
     /// [`AgentEvent::Detached`].
@@ -972,6 +975,21 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         stream_id: i32,
         /// The new control endpoint, or `None` to fall back to `endpoint`.
         solicit_from: Option<EndpointId>,
+    },
+    /// Receiver only: replace or clear the endpoint joined to the NAK control
+    /// group of `(endpoint, stream_id)`, for the images that exist too, after
+    /// the one before it failed for good (karyos#1695). No reply: the unit is
+    /// released. A subscription that is gone gets none.
+    ReplaceControlGroup {
+        /// The reply's slot, unused.
+        reply: Reservation,
+        /// The subscription's endpoint.
+        endpoint: EndpointId,
+        /// The subscribed stream.
+        stream_id: i32,
+        /// The new endpoint and the group's address, or `None` while there is
+        /// none: no copies of the NAKs and no peer suppression input.
+        control_group: Option<(EndpointId, std::net::SocketAddr)>,
     },
     /// Close journal `number`, of `lane` of `publication`. Answer
     /// [`AgentEvent::NetworkJournalClosed`]. The number, not the
@@ -1448,6 +1466,9 @@ type HalfRecord = Arc<std::sync::Mutex<Vec<(AgentKind, HalfStep, std::thread::Th
 #[derive(Debug)]
 pub struct AgentHalves<B: Backend> {
     halves: Vec<(EndpointId, Half<B>)>,
+    /// The held endpoints that are joined to a NAK control group; at most
+    /// `max_endpoints` (allocated at creation).
+    control_groups: Vec<EndpointId>,
     /// The held halves whose failure was reported, each until it is handed
     /// back; at most `max_endpoints` (allocated at creation).
     failures_reported: Vec<EndpointId>,
@@ -1463,6 +1484,7 @@ impl<B: Backend> AgentHalves<B> {
     pub fn new(max_endpoints: usize) -> Self {
         Self {
             halves: Vec::with_capacity(max_endpoints),
+            control_groups: Vec::with_capacity(max_endpoints),
             failures_reported: Vec::with_capacity(max_endpoints),
             max_endpoints,
             #[cfg(test)]
@@ -1492,6 +1514,7 @@ impl<B: Backend> AgentHalves<B> {
         agent: AgentKind,
         endpoint: EndpointId,
         seat: HalfSeat<B>,
+        control_group: bool,
     ) -> Result<(), Option<OpenError>> {
         if seat.agent() != agent
             || self.halves.len() >= self.max_endpoints
@@ -1500,6 +1523,9 @@ impl<B: Backend> AgentHalves<B> {
             return Err(None);
         }
         self.halves.push((endpoint, seat.open().map_err(Some)?));
+        if control_group {
+            self.control_groups.push(endpoint);
+        }
         #[cfg(test)]
         self.note(HalfStep::Opened);
         Ok(())
@@ -1508,6 +1534,7 @@ impl<B: Backend> AgentHalves<B> {
     /// Closes the half of `endpoint`, if it is held.
     fn detach(&mut self, endpoint: EndpointId) -> Option<HalfBack<B>> {
         self.failures_reported.retain(|held| *held != endpoint);
+        self.control_groups.retain(|held| *held != endpoint);
         let index = self.halves.iter().position(|(held, _)| *held == endpoint)?;
         #[cfg(test)]
         self.note(HalfStep::Closed);
@@ -1519,6 +1546,7 @@ impl<B: Backend> AgentHalves<B> {
     /// closes too, but gives nothing back.
     pub fn take_halves(&mut self) -> impl Iterator<Item = (EndpointId, HalfBack<B>)> + '_ {
         self.failures_reported.clear();
+        self.control_groups.clear();
         #[cfg(test)]
         for _ in &self.halves {
             self.note(HalfStep::Closed);
@@ -1690,8 +1718,9 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
                     reply,
                     endpoint,
                     seat,
+                    control_group,
                 } => {
-                    let event = match halves.attach(self.kind, endpoint, seat) {
+                    let event = match halves.attach(self.kind, endpoint, seat, control_group) {
                         Ok(()) => AgentEvent::Attached {
                             agent: self.kind,
                             endpoint,
@@ -1733,7 +1762,8 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
                 | AgentCommand::CloseNetworkJournal { .. }
                 | AgentCommand::AttachImageCells { .. }
                 | AgentCommand::RelinkView { .. }
-                | AgentCommand::SetSolicitEndpoint { .. }) => {
+                | AgentCommand::SetSolicitEndpoint { .. }
+                | AgentCommand::ReplaceControlGroup { .. }) => {
                     if let Some((reply, event)) = role(command)
                         && self.reply(reply, event)?
                     {
@@ -2670,7 +2700,7 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
             role.enc_shutdown(sessions, now);
             return Ok(served);
         }
-        let work = role.duty(&mut halves.halves, sessions, now)?;
+        let work = role.duty(&mut halves.halves, &halves.control_groups, sessions, now)?;
         halves.report_failures(core.kind, &core.events);
         // A route fault asks for the endpoint's reset (RC-6); a full ring
         // drops the request and a later cycle asks again.

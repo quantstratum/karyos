@@ -2182,7 +2182,9 @@ fn rttm_probes_measure_bound_paths() {
     assert_eq!(role.probe_paths(0, 6_000_000_000).unwrap(), 1);
     let (request, guard) = take(&mut sender);
     role.images[0].evidence = 20_000_000_000;
-    let _ = role.duty::<Os>(&mut [], &events, 20_000_000_000).unwrap();
+    let _ = role
+        .duty::<Os>(&mut [], &[], &events, 20_000_000_000)
+        .unwrap();
     assert_eq!(role.sessions.paths().live(slot), 0, "the path is lost");
     let mut guard = guard;
     guard.sending(6_000_000_000);
@@ -6215,17 +6217,23 @@ fn the_receiver_duty_retries_an_unanswered_solicit() {
     let first = take();
     assert_eq!(first.len(), 1);
     receiver.inject_data(&sessions, EndpointId(1), source, alias(), &bytes, 10 * MS);
-    let _ = receiver.duty::<Os>(&mut [], &sessions, 49 * MS).unwrap();
+    let _ = receiver
+        .duty::<Os>(&mut [], &[], &sessions, 49 * MS)
+        .unwrap();
     assert!(take().is_empty(), "not before 50 ms, DATA sends none");
     let _ = receiver
-        .duty::<Os>(&mut [], &sessions, 50 * MS + 1)
+        .duty::<Os>(&mut [], &[], &sessions, 50 * MS + 1)
         .unwrap();
     let second = take();
     assert_eq!(second.len(), 1, "the first retry");
     assert_eq!(second, first, "the entry's nonce");
-    let _ = receiver.duty::<Os>(&mut [], &sessions, 149 * MS).unwrap();
+    let _ = receiver
+        .duty::<Os>(&mut [], &[], &sessions, 149 * MS)
+        .unwrap();
     assert!(take().is_empty());
-    let _ = receiver.duty::<Os>(&mut [], &sessions, 151 * MS).unwrap();
+    let _ = receiver
+        .duty::<Os>(&mut [], &[], &sessions, 151 * MS)
+        .unwrap();
     assert_eq!(take().len(), 1, "the second, 100 ms on");
     assert_eq!(receiver.session_counters().solicit_retries, 2);
 }
@@ -7527,7 +7535,7 @@ fn solicits_leave_from_the_control_endpoint() {
     receiver.inject_data(&sessions, EndpointId(1), source, alias(), &bytes, 1);
     assert_eq!(from(), [EndpointId(9)], "the first");
     let _ = receiver
-        .duty::<Os>(&mut [], &sessions, 50 * MS + 1)
+        .duty::<Os>(&mut [], &[], &sessions, 50 * MS + 1)
         .unwrap();
     assert_eq!(from(), [EndpointId(9)], "the retry");
     // Unmapped: from the DATA's endpoint, as before.
