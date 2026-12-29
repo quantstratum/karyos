@@ -13,9 +13,12 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use karyos_client::HeapWords;
 use karyos_io::backend::{
-    Authority, BackendEpoch, Commit, InstanceId, RouteId, TxBackend, TxFrame, TxOptions,
-    TxQueueConfig, TxReport,
+    Authority, BackendEpoch, Budget as CompletionBudget, CancelOutcome, ClaimError, Commit,
+    CompletionHandler, CompletionOutcome, FlushOutcome, FlushRequest, InstanceId, QueueError,
+    ReturnReason, RouteId, TxBackend, TxEntry, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig,
+    TxReport, TxTicket,
 };
+use karyos_io::lanes::SenderFailure;
 use karyos_io::sockets::endpoint::{SocketsConfig, SocketsEndpoint, SocketsTx};
 use karyos_io::sockets::ops::SendResult;
 use karyos_io::sockets::scripted::ScriptedSocket;
@@ -226,14 +229,85 @@ impl Drop for Fixture {
 }
 
 /// How the report of an exposed copy fails.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Report {
     /// It says that the exposure is unknown.
     Unknown,
     /// There is none.
     Missing,
-    /// It is of another datagram.
-    Contradictory,
+    /// It is of another datagram, as returned.
+    Foreign,
+    /// It comes twice, last as returned.
+    Twice,
+    /// The lane sender and the gate disagree on the datagram. No backend does
+    /// that: the lane sender refuses a report that is not of its head, so this
+    /// one is given to the gate itself.
+    Mismatch,
+}
+
+/// The endpoint, whose next report is `report`.
+struct Faulty<'a> {
+    tx: &'a mut SocketsTx<ScriptedSocket>,
+    report: Report,
+    /// Of another datagram.
+    other: TxTicket,
+}
+
+impl TxBackend for Faulty<'_> {
+    type Frame<'a>
+        = <SocketsTx<ScriptedSocket> as TxBackend>::Frame<'a>
+    where
+        Self: 'a;
+
+    fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Self::Frame<'_>, ClaimError> {
+        self.tx.claim_tx(queue, len)
+    }
+
+    fn flush<G: SenderGate>(
+        &mut self,
+        request: FlushRequest,
+        gate: &mut G,
+        report: &mut TxReport,
+    ) -> FlushOutcome {
+        let outcome = self.tx.flush(request, gate, report);
+        let sent = report.pop_front().unwrap();
+        assert!(matches!(sent.outcome, TxItemOutcome::Submitted { .. }));
+        let returned = TxItemOutcome::Returned {
+            reason: ReturnReason::Cancelled,
+        };
+        let entries: &[(TxTicket, TxItemOutcome)] = match self.report {
+            Report::Unknown => &[(sent.ticket, TxItemOutcome::Unknown)],
+            Report::Foreign => &[(self.other, returned)],
+            Report::Twice => &[(sent.ticket, sent.outcome), (sent.ticket, returned)],
+            Report::Missing | Report::Mismatch => &[],
+        };
+        let mut writer = report.writer().unwrap();
+        for &(ticket, outcome) in entries {
+            let entry = TxEntry {
+                ticket,
+                outcome,
+                ..sent
+            };
+            writer.push(entry).unwrap();
+        }
+        outcome
+    }
+
+    fn poll_completions<H: CompletionHandler>(
+        &mut self,
+        budget: CompletionBudget,
+        handler: &mut H,
+    ) -> CompletionOutcome {
+        self.tx.poll_completions(budget, handler)
+    }
+
+    fn cancel_pending(
+        &mut self,
+        queue: TxQueueId,
+        report: &mut TxReport,
+    ) -> Result<CancelOutcome, QueueError> {
+        self.tx.cancel_pending(queue, report)
+    }
 }
 
 /// A copy to the second seat was exposed and its report is `report`.
@@ -244,44 +318,53 @@ fn exposed(report: Report) -> Fixture {
 fn exposed_with(report: Report, rate: Option<RatePolicy>) -> Fixture {
     let mut f = Fixture::new(rate);
     f.read(0, &[0, 1]);
+    let (other, _) = f.commit(2, 0);
     f.gate.serve_seat(1);
-    let (ticket, token) = {
-        let head = f.gate.lanes[0].heads[1].front().unwrap();
-        (head.ticket, head.head.token)
-    };
-    f.gate.flushing(0);
-    let decision = f.gate.check(&Exposure {
-        authority: Authority::FIRST,
-        route: f.routes[1],
-        epoch: BackendEpoch::FIRST,
-        tokens: &[token],
-        lengths: &[FRAME],
-    });
-    assert_eq!(
-        decision,
-        GateDecision::Permit {
-            count: NonZeroU16::MIN
-        }
-    );
-    let staged = |ticket| Staged {
-        ticket,
-        charge: u64::from(FRAME),
-        len: FRAME,
-    };
-    match report {
-        Report::Unknown => f.gate.left(0, staged(ticket), Left::Unknown),
-        Report::Missing => {}
-        Report::Contradictory => {
-            let (stray, _) = f.commit(2, 0);
-            f.gate.left(0, stray, Left::Submitted);
-            assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Fault));
-        }
+    if report == Report::Mismatch {
+        let token = f.gate.lanes[0].heads[1].front().unwrap().head.token;
+        f.gate.flushing(0);
+        let decision = f.gate.check(&Exposure {
+            authority: Authority::FIRST,
+            route: f.routes[1],
+            epoch: BackendEpoch::FIRST,
+            tokens: &[token],
+            lengths: &[FRAME],
+        });
+        let count = NonZeroU16::MIN;
+        assert_eq!(decision, GateDecision::Permit { count });
+        f.gate.left(0, other, Left::Submitted);
+        assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Fault));
+    } else {
+        f.accept(1);
+        let budget = Budget {
+            work: 64,
+            bytes: 10_000,
+        };
+        let mut tx = Faulty {
+            tx: &mut f.tx,
+            report,
+            other: other.ticket,
+        };
+        let served = f.senders[1].serve(&mut tx, &mut f.gate, budget);
+        // The lane sender refuses what is not one report of its head.
+        let refused = matches!(
+            served.failure,
+            Some(SenderFailure::Invariant { lane: 0, .. })
+        );
+        assert_eq!(refused, report != Report::Unknown, "{report:?}");
+        assert_eq!(f.socket.send_calls(), 1, "{report:?}: it left");
     }
     assert_eq!(f.gate.in_flight(), Some(1), "{report:?}");
     f
 }
 
-const REPORTS: [Report; 3] = [Report::Unknown, Report::Missing, Report::Contradictory];
+const REPORTS: [Report; 5] = [
+    Report::Unknown,
+    Report::Missing,
+    Report::Foreign,
+    Report::Twice,
+    Report::Mismatch,
+];
 
 /// ADR-0151, 4.6: a removal ends no exposure without a conclusive report, also
 /// when the next destination has the seat, until the queues of its route are
@@ -435,7 +518,7 @@ fn an_abort_gives_nothing_back_for_a_copy_that_may_have_left() {
         for removed in [false, true] {
             let mut f = exposed_with(report, Some(rate(2)));
             assert_eq!(f.gate.message_tokens(), Some(1), "{report:?}");
-            if matches!(report, Report::Contradictory) {
+            if report == Report::Mismatch {
                 assert_eq!(f.gate.abort_cause(1), None, "the other lane is open");
             } else {
                 f.close();
@@ -464,7 +547,9 @@ fn a_copy_that_comes_back_after_an_abort_gives_its_tokens_back() {
     assert_eq!(f.gate.message_tokens(), Some(1));
     f.close();
     f.gate.between_gates();
+    assert_eq!(f.gate.message_tokens(), Some(1), "not known yet");
     f.cancel(0, 0);
+    assert_eq!(f.gate.message_tokens(), Some(1), "the other was exposed");
     f.cancel(1, 0);
     assert_eq!(f.gate.message_tokens(), Some(2));
 }

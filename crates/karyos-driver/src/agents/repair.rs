@@ -1156,6 +1156,12 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
             return Submit::Broken;
         };
         let seated = guard.as_deref().is_some_and(GuardGate::seated);
+        // Over several destinations nothing more goes into a repair queue that
+        // only a reset brings back, also when the backend would still take it,
+        // and none of its repairs keeps a turn at the rate (ADR-0151, 4.6).
+        if seated && self.lost.first() == Some(&true) {
+            return Submit::Broken;
+        }
         let mut first = None;
         let index = usize::from(lane);
         if let Some(guard) = guard.as_deref_mut()

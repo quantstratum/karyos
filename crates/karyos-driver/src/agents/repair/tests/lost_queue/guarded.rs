@@ -82,24 +82,62 @@ fn a_repair_without_a_conclusive_report_is_paid_for_and_in_flight() {
     }
 }
 
-/// A repair that waited for the rate keeps its turn only while the rate is what
-/// it waits for. Once the bucket can pay and its queue takes nothing, the other
-/// destination's repair and new data go on.
+/// The same queue takes nothing more until that reset, also when its backend
+/// would: only the reset proves what became of the one before. Its repairs keep
+/// back nobody else meanwhile, and they go on after it.
 #[test]
-fn a_repair_whose_queue_is_full_keeps_no_turn_at_the_rate() {
-    let mut guarded = Guarded::new(&[destination(0), destination(1)]);
-    // The queue of the first destination is full from here on.
-    guarded.rig.fault(RepairFault::Busy);
-    assert_eq!(guarded.rig.repair(0)[0], 1, "it takes no tokens");
-    let before = guarded.rig.sent()[0];
-    for _ in 0..4 {
-        guarded.rig.now += SECOND;
-        guarded.rig.round();
+fn a_repair_queue_without_a_conclusive_report_takes_nothing_until_the_reset() {
+    for fault in [RepairFault::Missing, RepairFault::Stray, RepairFault::Twice] {
+        let mut guarded = Guarded::new(&[destination(0), destination(1)]);
+        guarded.rig.fault(fault);
+        assert_eq!(guarded.rig.repair(0)[0], 1, "{fault:?}: it left");
+        assert_eq!(guarded.in_flight(), Some(1), "{fault:?}");
+        assert_eq!(guarded.rig.repair(0)[0], 0, "{fault:?}: not trusted");
+        // The first destination's catch-up waits for the reset, not for a
+        // token, so the other's gets it.
+        let before = guarded.rig.sent()[0];
+        for _ in 0..4 {
+            guarded.rig.now += SECOND;
+            guarded.rig.round();
+        }
+        assert_eq!(guarded.rig.sent()[0], before + 1, "{fault:?}: the other's");
+        let _ = guarded.rig.log.publications[0]
+            .append(&[3; 1000], AppendOptions::default())
+            .unwrap();
+        guarded.rig.serve();
+        assert_eq!(guarded.rig.sent()[0], before + 3, "{fault:?}: new data");
+        assert_eq!(guarded.in_flight(), Some(1), "{fault:?}");
+        assert_eq!(guarded.rig.outbound.repair_queues_lost(), 1, "{fault:?}");
+
+        guarded.rig.reset();
+        guarded.rig.serve();
+        assert_eq!(guarded.in_flight(), Some(0), "{fault:?}");
+        assert!(guarded.rig.repair(0)[0] > 0, "{fault:?}: served again");
     }
-    assert_eq!(guarded.rig.sent()[0], before + 1, "the other's repair");
-    let _ = guarded.rig.log.publications[0]
-        .append(&[3; 1000], AppendOptions::default())
-        .unwrap();
-    guarded.rig.serve();
-    assert_eq!(guarded.rig.sent()[0], before + 3, "new data for both");
+}
+
+/// A repair that waited for the rate keeps its turn only while the rate is what
+/// it waits for. Once the bucket can pay and its queue is full, or its socket
+/// would block, the other destination's repair and new data go on.
+#[test]
+fn a_repair_that_the_rate_could_pay_for_keeps_no_turn_at_it() {
+    for fault in [RepairFault::Busy, RepairFault::Blocked] {
+        let mut guarded = Guarded::new(&[destination(0), destination(1)]);
+        // The first destination's queue takes nothing after this.
+        guarded.rig.fault(fault);
+        let left = usize::from(fault == RepairFault::Busy);
+        assert_eq!(guarded.rig.repair(0)[0], left, "{fault:?}: no tokens");
+        let before = guarded.rig.sent()[0];
+        for _ in 0..4 {
+            guarded.rig.now += SECOND;
+            guarded.rig.round();
+        }
+        assert_eq!(guarded.rig.sent()[0], before + 1, "{fault:?}: the other's");
+        let _ = guarded.rig.log.publications[0]
+            .append(&[3; 1000], AppendOptions::default())
+            .unwrap();
+        guarded.rig.serve();
+        assert_eq!(guarded.rig.sent()[0], before + 3, "{fault:?}: new data");
+        assert!(!guarded.rig.outbound.needs_reset(), "{fault:?}");
+    }
 }

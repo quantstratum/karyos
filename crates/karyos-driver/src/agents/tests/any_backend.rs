@@ -16,9 +16,9 @@ use karyos_io::backend::driver::{
 use karyos_io::backend::{
     BackendEpoch, Budget, CancelOutcome, ClaimError, CompletionHandler, CompletionOutcome,
     Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, Handoff, InstanceId, OpenError,
-    QueueError, ReturnReason, RouteError, RouteId, RxBackend, RxHandler, RxOutcome, SenderGate,
-    SenderToken, Spent, SubmissionId, TxBackend, TxEntry, TxEvent, TxItemOutcome, TxQueueConfig,
-    TxQueueId, TxReport, TxTicket,
+    PendingCause, QueueError, ReturnReason, RouteError, RouteId, RxBackend, RxHandler, RxOutcome,
+    SenderGate, SenderToken, Spent, SubmissionId, TxBackend, TxEntry, TxEvent, TxItemOutcome,
+    TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::backend::{Sockets, SocketsHeld};
@@ -82,8 +82,7 @@ const REFUSED: OpenError = OpenError::Os {
     errno: 5,
 };
 
-/// What happens to the next repair, on a queue of one frame. Every fault but
-/// `Busy` is one that only a reset clears.
+/// What happens to the next repair, on a queue of one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RepairFault {
     /// It does not leave, and its exposure is unknown.
@@ -100,6 +99,31 @@ pub(crate) enum RepairFault {
     Stray,
     /// It leaves, and the flush reports it twice, last as returned.
     Twice,
+    /// The gate is asked, and then the socket would block, from now on.
+    Blocked,
+}
+
+impl RepairFault {
+    /// Its queue takes no frame from then on. The others look healthy, and
+    /// their faults are not the backend's to tell.
+    fn takes_none(self) -> bool {
+        matches!(self, Self::Unknown | Self::LaterHeld | Self::Busy)
+    }
+
+    /// The backend says that only a reset clears it.
+    fn needs_reset(self) -> bool {
+        matches!(self, Self::Unknown | Self::Later | Self::LaterHeld)
+    }
+}
+
+/// Asks its gate and exposes nothing.
+struct Asks<'a, G>(&'a mut G);
+
+impl<G: SenderGate> SenderGate for Asks<'_, G> {
+    fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
+        let _ = self.0.check(candidate);
+        GateDecision::Deny
+    }
 }
 
 /// What happens to the frames that a queue of more than one submits, from its
@@ -671,11 +695,29 @@ impl<O: SocketOps + Send + 'static> LocalHalf<SocketsTx<O>> {
 
     /// Only a reset clears what `queue` met.
     fn needs_reset(&self, queue: TxQueueId) -> bool {
-        self.fault_of(queue)
-            .is_some_and(|fault| fault != RepairFault::Busy)
+        self.fault_of(queue).is_some_and(RepairFault::needs_reset)
             || self
                 .full_of(queue)
                 .is_some_and(|(fault, _)| fault == SlotFault::Held)
+    }
+
+    /// A flush whose socket would block once the gate was asked.
+    fn blocked<G: SenderGate>(
+        &mut self,
+        request: FlushRequest,
+        gate: &mut G,
+        report: &mut TxReport,
+    ) -> FlushOutcome {
+        let outcome = self.used().flush(request, &mut Asks(gate), report);
+        let denied = report.pop_front().unwrap();
+        let entry = TxEntry {
+            outcome: TxItemOutcome::Pending {
+                cause: PendingCause::WouldBlock,
+            },
+            ..denied
+        };
+        report.writer().unwrap().push(entry).unwrap();
+        outcome
     }
 
     fn full_of(&self, queue: TxQueueId) -> Option<(SlotFault, u16)> {
@@ -707,10 +749,7 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
     type Frame<'a> = <SocketsTx<O> as TxBackend>::Frame<'a>;
 
     fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Self::Frame<'_>, ClaimError> {
-        if self
-            .fault_of(queue)
-            .is_some_and(|fault| fault != RepairFault::Later)
-        {
+        if self.fault_of(queue).is_some_and(RepairFault::takes_none) {
             return Err(ClaimError::QueueFull { max_pending: 1 });
         }
         if let Some((_, max_pending)) = self.full_of(queue) {
@@ -735,7 +774,13 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
         if self.needs_reset(request.queue) {
             return outcome;
         }
+        if self.fault_of(request.queue) == Some(RepairFault::Blocked) {
+            return self.blocked(request, gate, report);
+        }
         let fault = self.next_fault(request.queue);
+        if fault == Some(RepairFault::Blocked) {
+            return self.blocked(request, gate, report);
+        }
         if fault == Some(RepairFault::Unknown) {
             let mut taken = TxReport::new();
             let _ = self

@@ -546,6 +546,9 @@ pub(super) struct Fanout {
     /// The last serve met backpressure on the shared socket, or an
     /// inactive endpoint: no target is slow then (design 6.5).
     backpressure: bool,
+    /// The epoch whose reset the gate was told of while the publication was
+    /// not served ([`Outbound::seats_after_reset`]).
+    reset_seen: Option<BackendEpoch>,
     /// How each target's repair path is built, once the publication repairs
     /// (MD-8): a destination added later gets its own.
     repair: Option<(
@@ -816,6 +819,7 @@ impl Fanout {
             scratch: (0..lanes).map(|_| vec![0; mtu]).collect(),
             rotation: 0,
             backpressure: false,
+            reset_seen: None,
             repair: None,
             retransmits: 0,
             naks: 0,
@@ -1606,20 +1610,23 @@ impl<T: StreamTerms> Outbound<T> {
         true
     }
 
-    /// For a guarded publication not served: its `endpoint` is held in `epoch`.
+    /// For a guarded publication not served: its endpoint is held in `epoch`.
     /// If that is a later one than it was served in, a reset ended all that was
     /// in flight. A closed publication may never be served again, so its gate
     /// is told here (ADR-0151, 4.6). What the reset took back is read or caught
-    /// up when it is served again.
-    pub(crate) fn seats_after_reset(&mut self, endpoint: EndpointId, epoch: BackendEpoch) {
+    /// up when it is served again. Once for each epoch.
+    pub(crate) fn seats_after_reset(&mut self, epoch: BackendEpoch) {
         let earlier = self.opened.is_some_and(|opened| opened != epoch);
         let (Some(fanout), Some(guard), true) = (
             self.fanout.as_deref_mut(),
             self.guard.as_deref_mut(),
-            self.endpoint == endpoint && earlier,
+            earlier,
         ) else {
             return;
         };
+        if fanout.reset_seen.replace(epoch) == Some(epoch) {
+            return;
+        }
         fanout.pending.fill(None);
         guard.seats_reset(self.reliable && fanout.repair.is_none());
     }

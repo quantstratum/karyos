@@ -11304,9 +11304,17 @@ impl<T: StreamTerms> SenderRole<T> {
                 // Not served yet, but a guard close still applies (the
                 // close acknowledgement waits for it).
                 if let Some(outbound) = self.publications.get_mut(index) {
-                    for (held, half) in halves.iter() {
-                        if let Half::Tx(tx) = half {
-                            outbound.seats_after_reset(*held, tx.capabilities().epoch);
+                    if outbound
+                        .guard_gate()
+                        .is_some_and(crate::guard_gate::GuardGate::seated)
+                    {
+                        let own = outbound.endpoint();
+                        let epoch = halves.iter().find_map(|(held, half)| match half {
+                            Half::Tx(tx) if *held == own => Some(tx.capabilities().epoch),
+                            _ => None,
+                        });
+                        if let Some(epoch) = epoch {
+                            outbound.seats_after_reset(epoch);
                         }
                     }
                     outbound.guard_tick(now);
