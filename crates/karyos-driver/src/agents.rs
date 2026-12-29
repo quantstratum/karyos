@@ -628,9 +628,8 @@ pub(crate) type TxOf<B> = <<B as Backend>::TxSeat as Seat>::Half;
 /// The RX half of the backend `B`.
 pub(crate) type RxOf<B> = <<B as Backend>::RxSeat as Seat>::Half;
 
-/// Unstable until R-CORE-26. The seat of one half on its way to the agent
-/// that will hold the half, which opens it on its own thread (ADR-0145
-/// rule 4).
+/// The seat of one half on its way to the agent that will hold the half, which
+/// opens it on its own thread (ADR-0145 rule 4).
 pub enum HalfSeat<B: Backend> {
     /// The seat of the TX half.
     Tx(B::TxSeat),
@@ -663,8 +662,8 @@ impl<B: Backend> std::fmt::Debug for HalfSeat<B> {
     }
 }
 
-/// Unstable until R-CORE-26. What a closed half gives back, for the
-/// conductor to join with that of the other half.
+/// What a closed half gives back, for the conductor to join with that of the
+/// other half.
 pub enum HalfBack<B: Backend> {
     /// From the TX half.
     Tx(TxBack<B>),
@@ -690,9 +689,9 @@ fn only_reset_clears<X: TxHalf>(tx: &mut X, queue: TxQueueId) -> bool {
     tx.retry_queue(queue) == Err(QueueError::NeedsReset)
 }
 
-/// Unstable until R-CORE-26. One half of an endpoint: the sender agent holds TX
-/// halves, the receiver agent RX halves. It opens and closes on the thread of
-/// its agent and never leaves it (ADR-0145 rule 4), so it need not be `Send`.
+/// One half of an endpoint: the sender agent holds TX halves, the receiver
+/// agent RX halves. It opens and closes on the thread of its agent and never
+/// leaves it (ADR-0145 rule 4), so it need not be `Send`.
 pub enum Half<B: Backend> {
     /// The TX half.
     Tx(TxOf<B>),
@@ -740,8 +739,7 @@ pub(crate) const BLOCK_ENTERED: u8 = 1;
 #[cfg(test)]
 pub(crate) const BLOCK_RELEASED: u8 = 2;
 
-/// Unstable until R-CORE-26. A conductor command. Each carries the reservation
-/// of its reply.
+/// A conductor command. Each carries the reservation of its reply.
 #[derive(Debug)]
 pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
     /// Answer with [`AgentEvent::Pong`] carrying `token`.
@@ -1108,7 +1106,7 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
     },
 }
 
-/// Unstable until R-CORE-26. An agent's event to the conductor.
+/// An agent's event to the conductor.
 #[derive(Debug)]
 pub enum AgentEvent<B: Backend, T: StreamTerms = HeapTerms> {
     /// The reply to a ping.
@@ -1461,8 +1459,7 @@ enum HalfStep {
 #[cfg(test)]
 type HalfRecord = Arc<std::sync::Mutex<Vec<(AgentKind, HalfStep, std::thread::ThreadId)>>>;
 
-/// Unstable until R-CORE-26. Endpoint halves kept on one agent's thread
-/// (ADR-0145 rule 4).
+/// Endpoint halves kept on one agent's thread (ADR-0145 rule 4).
 ///
 /// Pre-allocated with `max_endpoints` capacity when the thread starts so
 /// attach and detach do not allocate on the hot path.
@@ -1482,8 +1479,7 @@ pub struct AgentHalves<B: Backend> {
 }
 
 impl<B: Backend> AgentHalves<B> {
-    /// Unstable until R-CORE-26. Allocates storage for up to `max_endpoints`
-    /// halves on this thread.
+    /// Allocates storage for up to `max_endpoints` halves on this thread.
     #[must_use]
     pub fn new(max_endpoints: usize) -> Self {
         Self {
@@ -1545,9 +1541,9 @@ impl<B: Backend> AgentHalves<B> {
         Some(self.halves.swap_remove(index).1.close())
     }
 
-    /// Unstable until R-CORE-26. Closes every half held on this thread and
-    /// hands back what each gives. A half that the caller does not take from
-    /// the iterator is dropped: it closes too, but gives nothing back.
+    /// Closes every half held on this thread and hands back what each gives. A
+    /// half that the caller does not take from the iterator is dropped: it
+    /// closes too, but gives nothing back.
     pub fn take_halves(&mut self) -> impl Iterator<Item = (EndpointId, HalfBack<B>)> + '_ {
         self.failures_reported.clear();
         self.control_groups.clear();
@@ -1560,13 +1556,13 @@ impl<B: Backend> AgentHalves<B> {
             .map(|(endpoint, half)| (endpoint, half.close()))
     }
 
-    /// Unstable until R-CORE-26. Returns whether no halves are currently held.
+    /// Returns whether no halves are currently held.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.halves.is_empty()
     }
 
-    /// Unstable until R-CORE-26. Returns how many halves are currently held.
+    /// Returns how many halves are currently held.
     #[must_use]
     pub fn len(&self) -> usize {
         self.halves.len()
@@ -1600,9 +1596,8 @@ impl<B: Backend> AgentHalves<B> {
     }
 }
 
-/// Unstable until R-CORE-26. Endpoint halves for both network agents when
-/// driven on one thread (`ThreadingMode::Shared` or
-/// `ThreadingMode::SharedNetwork`).
+/// Endpoint halves for both network agents when driven on one thread
+/// (`ThreadingMode::Shared` or `ThreadingMode::SharedNetwork`).
 #[derive(Debug)]
 pub struct NetworkHalves<B: Backend> {
     /// Halves held for the sender agent.
@@ -1612,8 +1607,7 @@ pub struct NetworkHalves<B: Backend> {
 }
 
 impl<B: Backend> NetworkHalves<B> {
-    /// Unstable until R-CORE-26. Pre-allocates thread-local half tables for
-    /// `agents`.
+    /// Pre-allocates thread-local half tables for `agents`.
     #[must_use]
     pub fn for_agents<T: StreamTerms>(agents: &NetworkAgents<B, T>) -> Self {
         Self {
@@ -1622,8 +1616,7 @@ impl<B: Backend> NetworkHalves<B> {
         }
     }
 
-    /// Unstable until R-CORE-26. Closes every half held for both agents and
-    /// hands back what each gives.
+    /// Closes every half held for both agents and hands back what each gives.
     pub fn take_halves(&mut self) -> Vec<(EndpointId, HalfBack<B>)> {
         #[allow(clippy::manual_saturating_arithmetic)]
         // Checked arithmetic rule: avoid saturating_add.
@@ -2214,8 +2207,8 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
     }
 }
 
-/// Unstable until R-CORE-26. The sender agent (`driver-network-agents.md`
-/// §3.1). This phase serves conductor commands only.
+/// The sender agent (`driver-network-agents.md` §3.1). This phase serves
+/// conductor commands only.
 #[derive(Debug)]
 pub struct SenderAgent<B: Backend, T: StreamTerms = HeapTerms> {
     core: AgentCore<B, T>,
@@ -2223,8 +2216,8 @@ pub struct SenderAgent<B: Backend, T: StreamTerms = HeapTerms> {
     cells: AgentCells,
 }
 
-/// Unstable until R-CORE-26. The receiver agent (`driver-network-agents.md`
-/// §3.2). This phase serves conductor commands only.
+/// The receiver agent (`driver-network-agents.md` §3.2). This phase serves
+/// conductor commands only.
 #[derive(Debug)]
 pub struct ReceiverAgent<B: Backend, T: StreamTerms = HeapTerms> {
     core: AgentCore<B, T>,
@@ -2758,9 +2751,9 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
     }
 }
 
-/// Unstable until R-CORE-26. Both network agents, driven together: the Shared
-/// mode's object, and the Shared network mode's thread. The receiver runs
-/// first, so control it posts leaves in the same iteration.
+/// Both network agents, driven together: the Shared mode's object, and the
+/// Shared network mode's thread. The receiver runs first, so control it posts
+/// leaves in the same iteration.
 #[derive(Debug)]
 pub struct NetworkAgents<B: Backend, T: StreamTerms = HeapTerms> {
     /// The sender agent.
@@ -2835,8 +2828,7 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
     }
 }
 
-/// Unstable until R-CORE-26. The conductor's end of one agent's rings and its
-/// stop flag.
+/// The conductor's end of one agent's rings and its stop flag.
 #[derive(Debug)]
 pub struct AgentLink<B: Backend, T: StreamTerms = HeapTerms> {
     kind: AgentKind,
@@ -2951,7 +2943,7 @@ pub struct Prepared {
     slot: Reservation,
 }
 
-/// Unstable until R-CORE-26. The conductor's links to both agents.
+/// The conductor's links to both agents.
 #[derive(Debug)]
 pub struct AgentLinks<B: Backend, T: StreamTerms = HeapTerms> {
     /// The sender agent's link.
@@ -2966,8 +2958,8 @@ pub struct AgentLinks<B: Backend, T: StreamTerms = HeapTerms> {
     pub key_fence: Arc<crate::wire_auth::KeyGeneration>,
 }
 
-/// Unstable until R-CORE-26. Creates both agents and the conductor's links to
-/// them. Every ring is allocated here; the duty cycles allocate nothing.
+/// Creates both agents and the conductor's links to them. Every ring is
+/// allocated here; the duty cycles allocate nothing.
 ///
 /// # Errors
 ///
@@ -2978,8 +2970,7 @@ pub fn network_agents<B: Backend>(
     network_agents_over::<B, HeapTerms>(config)
 }
 
-/// Unstable until R-CORE-26. As [`network_agents`], for streams over the term
-/// backing `T`.
+/// As [`network_agents`], for streams over the term backing `T`.
 ///
 /// # Errors
 ///
@@ -3167,8 +3158,7 @@ struct AgentThread<B: Backend, T: StreamTerms = HeapTerms> {
     handle: JoinHandle<ThreadResult<B, T>>,
 }
 
-/// Unstable until R-CORE-26. The threads of the Dedicated and Shared network
-/// modes (DN-2).
+/// The threads of the Dedicated and Shared network modes (DN-2).
 ///
 /// Dropping it without [`AgentRunner::stop`] asks the agents to stop and does
 /// not wait: each thread ends after its cycle and closes its halves itself.
@@ -3178,8 +3168,7 @@ pub struct AgentRunner<B: Backend, T: StreamTerms = HeapTerms> {
     stop_timeout: Duration,
 }
 
-/// Unstable until R-CORE-26. Why [`AgentRunner::start`] failed. The agents come
-/// back, unstarted.
+/// Why [`AgentRunner::start`] failed. The agents come back, unstarted.
 pub struct StartError<B: Backend, T: StreamTerms = HeapTerms> {
     /// What failed.
     pub error: AgentError,
@@ -3187,7 +3176,7 @@ pub struct StartError<B: Backend, T: StreamTerms = HeapTerms> {
     pub agents: Stopped<B, T>,
 }
 
-/// Unstable until R-CORE-26. What [`AgentRunner::stop`] got back.
+/// What [`AgentRunner::stop`] got back.
 pub struct Stopped<B: Backend, T: StreamTerms = HeapTerms> {
     /// The sender agent, unless its thread is late or lost it.
     pub sender: Option<SenderAgent<B, T>>,
@@ -3304,8 +3293,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Unstable until R-CORE-26. A runner thread that did not stop within the
-/// timeout.
+/// A runner thread that did not stop within the timeout.
 pub struct LateAgent<B: Backend, T: StreamTerms = HeapTerms> {
     thread: AgentThread<B, T>,
 }

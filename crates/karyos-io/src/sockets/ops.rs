@@ -55,6 +55,8 @@ impl RouteAddr {
 /// (section 4.7) and probes (8.2), with the values of the build target:
 /// Linux on an `asm-generic` errno architecture (such as x86_64 and
 /// aarch64), or macOS. Any other target fails to compile.
+///
+/// Part of the backend contract ([`backend::driver`](crate::backend::driver)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Errno(i32);
 
@@ -183,9 +185,11 @@ mod codes {
     pub(super) const ENOSYS: i32 = 78;
 }
 
-/// A receive handle of its own for one thread (ADR-0127): the batched
-/// receive of [`SocketOps::recv_batch`] on a duplicate of a socket's
-/// descriptor. Never allocates.
+/// A receive handle of its own for one thread (ADR-0127), as
+/// [`RxHalf::share_recv`](crate::backend::driver::RxHalf::share_recv) gives it.
+/// It never allocates. Over sockets it is a duplicate of the descriptor.
+///
+/// Part of the backend contract ([`backend::driver`](crate::backend::driver)).
 pub trait SharedRecv: Send {
     /// Receives up to `results.len()` datagrams without waiting, the `i`th into
     /// the `i`th `stride` bytes of `slab`, and returns how many results it wrote,
@@ -468,7 +472,9 @@ pub enum SendResult {
     },
 }
 
-/// The result of one [`SocketOps::recv`].
+/// The result of one receive, of a [`SharedRecv`] or of [`SocketOps::recv`].
+///
+/// Part of the backend contract ([`backend::driver`](crate::backend::driver)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvResult {
     /// One datagram; `len` bytes of `buffer` hold its start.

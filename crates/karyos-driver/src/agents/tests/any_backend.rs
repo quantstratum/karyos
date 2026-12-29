@@ -186,6 +186,8 @@ pub(crate) struct Device {
     /// The TX halves do not tell the gate of a handoff
     /// ([`SenderGate::handed_over`]) and keep it here.
     pub(crate) silent: bool,
+    /// The backend says that it bounds its handoffs, also where its sockets do not.
+    pub(crate) bounds: bool,
     pub(crate) withheld: Vec<Handoff>,
 }
 
@@ -573,7 +575,8 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
 
     /// Not when the halves keep their handoffs to themselves.
     fn supports_managed_guards(&self) -> bool {
-        self.sockets.supports_managed_guards() && !self.device.lock().unwrap().silent
+        let device = self.device.lock().unwrap();
+        device.bounds || (self.sockets.supports_managed_guards() && !device.silent)
     }
 
     fn isolates_paths(&self) -> bool {

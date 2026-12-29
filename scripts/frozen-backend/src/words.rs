@@ -17,15 +17,16 @@ use karyos_io::backend::driver::{
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, BorrowError, Budget, Capability, CapabilityState,
-    ClaimError, ClockDomain, ClockEpoch, CommitError, EtfQueue, FlushStop, InstanceId, Observation,
-    ObservationPoint, OpenError, PathId, PendingCause, QueueError, Reason, Release, ReportWriter,
-    ReturnReason, RouteError, RouteId, RxDatagram, RxDrop, RxDropReason, RxHandler, RxStop,
-    SendError, SenderToken, SubmissionId, TxEntry, TxEvent, TxItemOutcome, TxOptions,
-    TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    ClaimError, ClockDomain, ClockEpoch, CommitError, EtfQueue, FlushStop, Handoff, InstanceId,
+    Observation, ObservationPoint, OpenError, PathId, PendingCause, QueueError, Reason, Release,
+    ReportWriter, ReturnReason, RouteError, RouteId, RxDatagram, RxDrop, RxDropReason, RxHandler,
+    RxStop, SendError, SenderGate, SenderToken, SubmissionId, TxEntry, TxEvent, TxItemOutcome,
+    TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::endpoint::{EtfDrainError, MulticastConfig};
 use karyos_io::sockets::errqueue::{ErrEntry, TxtimeCode};
 use karyos_io::sockets::ops::{Errno, RecvResult};
+use karyos_sys::host_clock::host_monotonic_ns;
 use karyos_sys::log_buffer::{LeaseCopyError, ReadLease};
 
 /// The capabilities, and the set of all of them.
@@ -601,6 +602,14 @@ pub const fn errnos(raw: i32) -> [Errno; 17] {
     ]
 }
 
+/// What a backend that supports managed guards tells a gate after a send.
+pub fn hand_over(gate: &mut impl SenderGate, count: u16, send: impl FnOnce()) {
+    let t0 = Some(host_monotonic_ns());
+    send();
+    let t1 = Some(host_monotonic_ns());
+    gate.handed_over(Handoff { t0, t1, count });
+}
+
 /// What a counter says of itself, for a backend that wraps another one.
 #[must_use]
 pub fn counter(counter: &BackendCounter) -> (&str, [BackendCounterKind; 3]) {
@@ -723,6 +732,31 @@ pub const fn handed(
         [TxOptions::none(), TxOptions::txtime(time_ns)],
         Budget::new(1, 2, 3),
     )
+}
+
+/// The values of a sender to groups that names none.
+pub const GROUP_TX: GroupTx = GroupTx::new();
+const _: () = assert!(GROUP_TX.ttl == 1 && GROUP_TX.loopback);
+
+/// Requests of endpoints that send to groups: with the values of a sender that names
+/// none, by both ways to get them, and with a TTL of its own.
+#[must_use]
+pub fn to_groups(local: SocketAddr, ttl: u8) -> [EndpointRequest; 3] {
+    let mut own = GROUP_TX;
+    own.ttl = ttl;
+    own.loopback = false;
+    [GROUP_TX, GroupTx::default(), own].map(|group_tx| {
+        let mut request = EndpointRequest::new(local);
+        request.group_tx = Some(group_tx);
+        request
+    })
+}
+
+/// Whether a core of version `core` serves a backend that is written for 1.0, for one
+/// that says so before it is built into a driver.
+#[must_use]
+pub const fn served_by(core: ContractVersion) -> bool {
+    core.serves(ContractVersion::new(1, 0))
 }
 
 /// The parts of the identities, and the version of the contract.

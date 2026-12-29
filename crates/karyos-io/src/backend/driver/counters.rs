@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unstable until R-CORE-26. The names that a backend gives to its own
-//! counters, and what a set of them may hold (`quantstratum-docs:
+//! The names that a backend gives to its own counters, and what a set of them
+//! may hold (`quantstratum-docs:
 //! karyos/adr/0148-a-backend-names-its-counters-and-the-conductor-reads-them.md`;
 //! R-CORE-5, karyos#1688).
 
@@ -9,13 +9,12 @@ use std::borrow::Cow;
 
 use karyos_sys::counters::MAX_LABEL_LENGTH;
 
-/// Unstable until R-CORE-26. The most counters that one backend value may
-/// name: 128. A higher number is a new minor of the contract, and a lower one a
-/// new major.
+/// The most counters that one backend value may name: 128. A higher number is
+/// a new minor of the contract, and a lower one a new major.
 pub const MAX_BACKEND_COUNTERS: usize = 128;
 
-/// Unstable until R-CORE-26. One counter of a backend: its name and what its
-/// value means ([`Backend::backend_counters`](super::Backend::backend_counters)).
+/// One counter of a backend: its name and what its value means
+/// ([`Backend::backend_counters`](super::Backend::backend_counters)).
 ///
 /// [`check_backend_counters`] says which names a driver takes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -56,7 +55,7 @@ impl BackendCounter {
     }
 }
 
-/// Unstable until R-CORE-26. What the value of a [`BackendCounter`] means.
+/// What the value of a [`BackendCounter`] means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum BackendCounterKind {
@@ -66,8 +65,8 @@ pub enum BackendCounterKind {
     Gauge,
 }
 
-/// Unstable until R-CORE-26. Why a driver refuses the counters of a backend.
-/// An `index` is the place of the first wrong one in the set.
+/// Why a driver refuses the counters of a backend. An `index` is the place of
+/// the first wrong one in the set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum BackendCountersError {
@@ -105,10 +104,10 @@ pub enum BackendCountersError {
     },
 }
 
-/// Unstable until R-CORE-26. Whether a driver takes `counters` as the set of
-/// one backend: at most [`MAX_BACKEND_COUNTERS`], each with a name of 1 to 64
-/// bytes in UTF-8, without a control character, that no other one has. The
-/// driver asks this while it is built, and so can the tests of a backend.
+/// Whether a driver takes `counters` as the set of one backend: at most
+/// [`MAX_BACKEND_COUNTERS`], each with a name of 1 to 64 bytes in UTF-8,
+/// without a control character, that no other one has. The driver asks this
+/// while it is built, and so can the tests of a backend.
 ///
 /// # Errors
 ///

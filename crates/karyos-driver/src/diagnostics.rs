@@ -75,16 +75,15 @@ pub enum ErrorCode {
     /// nothing more. The key is the agent, 1 for the sender and 2 for the
     /// receiver.
     NetworkAgentFailed = 15,
-    /// Unstable until R-CORE-26. The backend of the network said that nothing
-    /// is left to serve (ADR-0145 rule 9): the driver entered its terminal
-    /// state. The key is zero.
+    /// The backend of the network said that nothing is left to serve (ADR-0145
+    /// rule 9): the driver entered its terminal state. The key is zero.
     BackendEnded = 16,
-    /// Unstable until R-CORE-26. A network endpoint had failed, and the agent of
-    /// its other half did not give it back within the bound of the backend
-    /// (ADR-0145 rule 6): the half can still be open. The record of
-    /// [`EndpointFailed`](Self::EndpointFailed) has the first error. The key is
-    /// the endpoint's id and the half, 1 for sending and 2 for receiving; the
-    /// message has the bound.
+    /// A network endpoint had failed, and the agent of its other half did not
+    /// give it back within the bound of the backend (ADR-0145 rule 6): the
+    /// half can still be open. The record of
+    /// [`EndpointFailed`](Self::EndpointFailed) has the first error. The key
+    /// is the endpoint's id and the half, 1 for sending and 2 for receiving;
+    /// the message has the bound.
     EndpointHalfOverdue = 17,
     /// A publisher on port 0 found its port taken by another socket at a reset
     /// and sends from a new one (karyos#1636). A receiver behind a firewall

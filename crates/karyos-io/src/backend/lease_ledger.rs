@@ -20,6 +20,9 @@ use karyos_sys::log_buffer::ReadLease;
 use super::TxTicket;
 
 /// The leases a borrowing backend holds, keyed by ticket.
+///
+/// A help for such a backend, and no part of the backend contract: this type and
+/// those that its methods give can change in any release.
 #[derive(Debug)]
 pub struct LeaseLedger {
     held: Vec<Option<(TxTicket, ReadLease)>>,

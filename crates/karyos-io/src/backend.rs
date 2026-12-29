@@ -13,6 +13,10 @@
 //! which a filling call refuses while it still holds entries.
 //!
 //! No item of this module performs a system call.
+//!
+//! The types and traits here belong to the network backend contract, which has a
+//! version and a promise of its own ([`driver`]). The module [`gauges`] and
+//! [`LeaseLedger`] with its types are no part of it.
 
 #![forbid(unsafe_code)]
 
@@ -194,9 +198,9 @@ pub struct SubmissionId {
 }
 
 impl SubmissionId {
-    /// Unstable until R-CORE-26. Builds the identity of one claim of
-    /// `slot`, for the backend that owns the slot: it never gives two
-    /// claims the same four fields within the driver's life.
+    /// Builds the identity of one claim of `slot`, for the backend that owns
+    /// the slot: it never gives two claims the same four fields within the
+    /// driver's life.
     #[inline]
     #[must_use]
     pub const fn new(
@@ -234,8 +238,10 @@ impl SubmissionId {
         self.slot
     }
 
-    /// The slot generation of the claim: 1 on the slot's first claim, one
-    /// more on each later claim.
+    /// The generation of the claim: never 0, and never the same for two claims of
+    /// one slot in one epoch of an instance. Nothing else is promised: it need not
+    /// begin at 1 or grow by one, and a backend can count for all its slots
+    /// together.
     #[inline]
     #[must_use]
     pub const fn generation(self) -> NonZeroU64 {
@@ -249,8 +255,8 @@ impl SubmissionId {
 pub struct TxTicket(SubmissionId);
 
 impl TxTicket {
-    /// Unstable until R-CORE-26. The ticket of the pending item `id`, for
-    /// the backend whose commit queued the item.
+    /// The ticket of the pending item `id`, for the backend whose commit
+    /// queued the item.
     #[inline]
     #[must_use]
     pub const fn new(id: SubmissionId) -> Self {
@@ -455,8 +461,8 @@ pub struct TxQueueConfig {
 }
 
 impl TxQueueConfig {
-    /// Unstable until R-CORE-26. An immediate queue of `authority` to
-    /// `route`, for at most `max_pending` frames.
+    /// An immediate queue of `authority` to `route`, for at most `max_pending`
+    /// frames.
     #[must_use]
     pub const fn new(authority: Authority, route: RouteId, max_pending: NonZeroU16) -> Self {
         Self {
@@ -475,7 +481,9 @@ impl TxQueueConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EtfQueue {
-    /// The index of the interface holding the `etf` leaf.
+    /// The index of the interface holding the `etf` leaf, as the operating
+    /// system numbers it. A later minor of the contract can let a backend
+    /// number its own interfaces; over one that does not, this stays.
     pub interface: u32,
     /// The `SO_PRIORITY` that the interface's root qdisc (`mqprio` or
     /// `taprio`) maps to the TX queue holding the leaf.
@@ -485,9 +493,8 @@ pub struct EtfQueue {
 }
 
 impl EtfQueue {
-    /// Unstable until R-CORE-26. The leaf on the interface with the index
-    /// `interface`, for the socket priority `priority`, with a `delta` of
-    /// `delta_ns` nanoseconds.
+    /// The leaf on the interface with the index `interface`, for the socket
+    /// priority `priority`, with a `delta` of `delta_ns` nanoseconds.
     #[must_use]
     pub const fn new(interface: u32, priority: u32, delta_ns: u32) -> Self {
         Self {
@@ -600,8 +607,15 @@ pub struct FlushRequest {
 }
 
 /// The driver's sender gate. Monomorphized; called once per flush,
-/// immediately before exposure. If it panics, the flush has changed no
-/// state and sent nothing.
+/// immediately before exposure.
+///
+/// **Panics.** If [`check`](Self::check) panics, the flush has changed no state and
+/// sent nothing. [`handed_over`](Self::handed_over) must not panic: it comes after the
+/// send. If it does all the same, the panic goes through the flush. The datagrams may
+/// have left, and the backend need not have accounted for them: a later report can
+/// give them as returned. So the caller sends nothing more over the half, and uses the
+/// endpoint again only after a reset. The driver of today goes further: it ends the
+/// agent, closes the half and does not open the endpoint again.
 pub trait SenderGate {
     /// Decides how much of the candidate prefix may be exposed now.
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision;
@@ -720,10 +734,9 @@ impl TxReport {
         entry
     }
 
-    /// Unstable until R-CORE-26. Starts filling the report: `None` when it
-    /// still holds entries, which the calling operation turns into its
-    /// `ReportNotEmpty` result before it calls a gate or the kernel and
-    /// before it changes any state.
+    /// Starts filling the report: `None` when it still holds entries, which
+    /// the calling operation turns into its `ReportNotEmpty` result before it
+    /// calls a gate or the kernel and before it changes any state.
     #[must_use]
     pub fn writer(&mut self) -> Option<ReportWriter<'_>> {
         if self.is_empty() {
@@ -741,9 +754,8 @@ impl Default for TxReport {
     }
 }
 
-/// Unstable until R-CORE-26. Appends entries to a report that was empty
-/// when the call started ([`TxReport::writer`]); it takes
-/// [`TX_REPORT_CAPACITY`] entries.
+/// Appends entries to a report that was empty when the call started
+/// ([`TxReport::writer`]); it takes [`TX_REPORT_CAPACITY`] entries.
 #[derive(Debug)]
 pub struct ReportWriter<'a> {
     report: &'a mut TxReport,
@@ -759,7 +771,7 @@ impl ReportWriter<'_> {
             .map_or(0, <[Option<TxEntry>]>::len)
     }
 
-    /// Unstable until R-CORE-26. Appends `entry`.
+    /// Appends `entry`.
     ///
     /// # Errors
     ///
@@ -859,14 +871,19 @@ pub enum PendingCause {
     /// ones that a permit covers, as [`NotAttempted`](Self::NotAttempted) is: a
     /// caller does not tell the two apart there.
     GateDenied,
-    /// The kernel had no room (`EAGAIN`).
+    /// What takes the datagram had no room for it now: the send buffer of a
+    /// socket, or the descriptor ring of a device. On Linux `EAGAIN`. Also when the
+    /// backend saw that there is no room and did not try.
     WouldBlock,
-    /// The kernel had no buffers (`ENOBUFS`, `ENOMEM`).
+    /// There was no buffer or other memory for the datagram now: in the kernel, or
+    /// in the buffer pool of a device. On Linux `ENOBUFS` and `ENOMEM`.
     NoBuffers,
     /// The call was interrupted (`EINTR`).
     Interrupted,
-    /// `sendmmsg` accepted earlier items of the call and lost this item's
-    /// error; the item was attempted and not accepted.
+    /// The item was tried and not taken, and the reason is lost. So it is on Linux
+    /// when `sendmmsg` accepted earlier items of the call: it gives their number and
+    /// not the error of the next one. A backend that knows the reason names it
+    /// instead.
     ErrorLost,
     /// Behind the first unaccepted item, or behind the ones that a permit
     /// covers; not attempted in this call.
@@ -896,10 +913,9 @@ pub enum PendingCause {
 /// back: [`TxFrame::commit`] took it. A caller that still wants to send the
 /// bytes claims a new frame and writes them again.
 ///
-/// `#[non_exhaustive]` (karyos#770): the backend contract types have no
-/// stable contract version yet (R-CORE-26), so a backend contract may add
-/// reasons; a consumer handles a reason it does not know as any return,
-/// never as an exposure.
+/// `#[non_exhaustive]` (karyos#770): a minor of the backend contract may add
+/// reasons. A consumer handles a reason it does not know as any return, never
+/// as an exposure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReturnReason {
@@ -939,16 +955,33 @@ pub struct FlushOutcome {
 }
 
 /// Why a flush stopped.
+///
+/// **A burst that is taken in part.** What takes the datagrams, a kernel or the ring of
+/// a device, can take only the first ones of the permitted prefix. These are
+/// `Submitted`, and [`FlushOutcome::submitted`] counts them alone. The first one that
+/// was not taken stays pending with the cause, such as [`PendingCause::WouldBlock`]
+/// for a full ring, and the flush stops with the value of the same name:
+/// [`WouldBlock`](Self::WouldBlock), [`NoBuffers`](Self::NoBuffers) and so on, or
+/// [`ErrorLost`](Self::ErrorLost) when the reason is lost. Within the permitted prefix,
+/// items behind the first known unaccepted item are [`PendingCause::NotAttempted`].
+///
+/// A transient stop leaves the unaccepted items eligible for another flush after a new
+/// gate check. [`Faulted`](Self::Faulted) requires
+/// [`retry_queue`](driver::TxHalf::retry_queue) or closure. [`Failed`](Self::Failed)
+/// requires reset. Items whose exposure cannot be established are
+/// [`TxItemOutcome::Unknown`] and are never retried.
+///
+/// A backend can also look for room first and offer its gate no more than that: then
+/// nothing was taken in part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushStop {
     /// The permitted prefix was submitted; the queue may hold more.
     Exposed,
-    /// `sendmmsg` accepted only the first `submitted` items of the
-    /// permitted prefix and lost the error of the next one, which stays
-    /// [`PendingCause::ErrorLost`] (4.3). The queue is not faulted; the next
-    /// flush attempts that item again after a new gate check. Not in the
-    /// 3.4 list of the design, which names no stop for a lost error:
-    /// `Exposed` would claim the whole prefix was submitted.
+    /// Only the first `submitted` items of the permitted prefix were taken, and
+    /// the reason for the next one is lost: it stays
+    /// [`PendingCause::ErrorLost`], as after a `sendmmsg` on Linux. The queue is
+    /// not faulted; the next flush attempts that item again after a new gate
+    /// check.
     ErrorLost,
     /// The queue held no pending item.
     QueueEmpty,
@@ -970,9 +1003,11 @@ pub enum FlushStop {
     },
     /// A stale ICMP error was returned instead of a send.
     PeerError,
-    /// The kernel had no room.
+    /// There was no room for the next item, also when earlier ones were taken
+    /// ([`PendingCause::WouldBlock`]).
     WouldBlock,
-    /// The kernel had no buffers.
+    /// There was no buffer for the next item, also when earlier ones were taken
+    /// ([`PendingCause::NoBuffers`]).
     NoBuffers,
     /// The call was interrupted.
     Interrupted,
@@ -1021,9 +1056,9 @@ pub trait TxBackend {
     /// # Errors
     ///
     /// Returns a [`ClaimError`], checked in this order: `NotActive`,
-    /// `UnknownQueue`, `Empty`, `TooLarge`, `QueueFull`; then
-    /// `IdentityExhausted` when no slot is free and slots were retired for
-    /// generation overflow, `PoolExhausted` otherwise.
+    /// `UnknownQueue`, `Empty`, `TooLarge`, `QueueFull`; then, when no slot is
+    /// free, `IdentityExhausted` or `PoolExhausted`, as [`ClaimError`] tells them
+    /// apart.
     fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Self::Frame<'_>, ClaimError>;
 
     /// Offers a head prefix of one queue to `gate` once and exposes at most
@@ -1075,9 +1110,10 @@ pub trait TxBackend {
     /// The optional borrowed-term TX operation (R-CORE-45; SPEC.md §16.6):
     /// queues the frames `lease` holds, as one datagram to `queue`'s route,
     /// instead of a frame the caller filled. A backend that borrows keeps
-    /// the lease, in a [`LeaseLedger`], until it no longer references the
-    /// bytes: through every pending, submitted, `Unknown` and reset state,
-    /// released only when its contract proves access ended.
+    /// the lease until it no longer references the bytes: through every
+    /// pending, submitted, `Unknown` and reset state, released only when its
+    /// contract proves access ended. How it keeps the lease is its own matter:
+    /// [`LeaseLedger`] is one way, and no part of the backend contract.
     ///
     /// The default stages, so every backend that does not borrow behaves
     /// exactly as before: it claims a frame of the lease's length, copies
@@ -1239,11 +1275,10 @@ pub struct CancelOutcome {
 ///
 /// Checked in this order (3.6), which is not the declaration order:
 /// `NotActive`, `UnknownQueue`, `Empty`, `TooLarge`, `QueueFull`. If no
-/// slot is free after that, the result is `IdentityExhausted` when only
-/// slots retired for generation overflow keep the pool dry, and
-/// `PoolExhausted` when a reset would free a quarantined slot. Quarantined
-/// slots stay charged to their queue, so the pool runs dry only after
-/// retirement.
+/// slot is free after that, the result is `PoolExhausted` as long as a
+/// submitted item or a quarantined slot can give one back, and
+/// `IdentityExhausted` when slots were retired for generation overflow and
+/// neither can.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ClaimError {
@@ -1259,14 +1294,18 @@ pub enum ClaimError {
         max: u16,
     },
     /// The queue already holds `max_pending` claimed, pending and
-    /// quarantined slots.
+    /// quarantined slots. A backend may count here also the submitted items of the
+    /// queue whose storage it has not released yet; a completion then makes room.
     #[error("queue is full at {max_pending} claimed and pending frames")]
     QueueFull {
         /// The queue's capacity.
         max_pending: u16,
     },
-    /// No slot is free, but a reset would free a quarantined one.
-    /// Reachable only after slot retirement.
+    /// No slot is free now, but at least one can become available through
+    /// completion of a submitted item or through reset of a quarantined slot. When
+    /// submitted items hold all the usable slots, completions can make room without
+    /// a reset. When only quarantined slots can become available, a reset is
+    /// required.
     #[error("tx slot pool exhausted")]
     PoolExhausted,
     /// The queue is closed or the handle is stale.
@@ -1276,8 +1315,10 @@ pub enum ClaimError {
     /// link to return ([`TxBackend`], "While the link is down").
     #[error("endpoint is not active")]
     NotActive,
-    /// No slot is free, slots were retired for generation overflow and
-    /// none is quarantined, so no reset frees one. A later release of a
+    /// No slot is free, slots were retired for generation overflow, and no
+    /// submitted item and no quarantined slot has one to give back, so neither a
+    /// completion nor a reset frees one. Never for a pool that is only in use:
+    /// that is [`PoolExhausted`](Self::PoolExhausted). A later release of a
     /// claimed or pending slot makes claims succeed again; the state is
     /// terminal only once every slot is retired (design 3.2 and 3.6).
     #[error("tx slot identities exhausted")]
@@ -1521,28 +1562,26 @@ pub enum OpenError {
     /// `reopen` of a retired endpoint: retirement is final.
     #[error("endpoint is retired")]
     Retired,
-    /// Unstable until R-CORE-26. A reset or a retirement did not end within
-    /// the bound that the backend holds for it
-    /// ([`driver::Progress::NotYet`]).
+    /// A reset or a retirement did not end within the bound that the backend
+    /// holds for it ([`driver::Progress::NotYet`]).
     #[error("reset or retirement not finished within its bound")]
     BoundExpired,
-    /// Unstable until R-CORE-26. The call needs both halves of the endpoint
-    /// back ([`driver::Backend::join`]), and one is still out or is not of
-    /// this endpoint and epoch. The driver made its calls in a wrong order:
-    /// one that sees this has a fault of its own.
+    /// The call needs both halves of the endpoint back
+    /// ([`driver::Backend::join`]), and one is still out or is not of this
+    /// endpoint and epoch. The driver made its calls in a wrong order: one
+    /// that sees this has a fault of its own.
     #[error("the endpoint's halves are not joined")]
     HalvesNotJoined,
-    /// Unstable until R-CORE-26. The backend has no free queue or port left for
-    /// another endpoint, or holds as many endpoints as it can. The driver takes
-    /// it as final: an add fails, and is not called retryable.
+    /// The backend has no free queue or port left for another endpoint, or
+    /// holds as many endpoints as it can. The driver takes it as final: an add
+    /// fails, and is not called retryable.
     #[error("the backend has no room for another endpoint")]
     NoCapacity,
 }
 
 impl OpenError {
-    /// Unstable until R-CORE-26. Whether the address to bind is in use
-    /// (`EADDRINUSE`): the only error after which the same `reopen` can succeed
-    /// a little later (karyos#1573).
+    /// Whether the address to bind is in use (`EADDRINUSE`): the only error
+    /// after which the same `reopen` can succeed a little later (karyos#1573).
     #[must_use]
     pub fn address_in_use(&self) -> bool {
         matches!(self, Self::Os { errno, .. }
@@ -1576,9 +1615,8 @@ pub struct RxDatagram<'a> {
 }
 
 impl<'a> RxDatagram<'a> {
-    /// Unstable until R-CORE-26. Lends `bytes`, the complete UDP payload
-    /// received from `source` on `path` in `epoch`, for the backend that
-    /// received it.
+    /// Lends `bytes`, the complete UDP payload received from `source` on
+    /// `path` in `epoch`, for the backend that received it.
     #[must_use]
     pub const fn new(
         bytes: &'a [u8],
@@ -1643,8 +1681,7 @@ pub struct RxDrop {
 }
 
 impl RxDrop {
-    /// Unstable until R-CORE-26. A datagram from `source`, dropped for
-    /// `reason`.
+    /// A datagram from `source`, dropped for `reason`.
     #[must_use]
     pub const fn new(reason: RxDropReason, source: Option<SocketAddr>) -> Self {
         Self { reason, source }
@@ -1699,7 +1736,8 @@ pub struct RxOutcome {
 pub enum RxStop {
     /// No datagram was waiting.
     WouldBlock,
-    /// The kernel had no buffers; transient, no reset.
+    /// There was no buffer for a datagram, in the kernel or in the device;
+    /// transient, no reset.
     NoBuffers,
     /// The remaining budget does not admit a whole datagram.
     Budget,
@@ -1715,6 +1753,10 @@ pub enum RxStop {
 
 /// An interval in one clock, as trace-clocks.md defines it:
 /// `[time_ns - uncertainty_ns, time_ns + uncertainty_ns]`.
+///
+/// The clock and the uncertainty are those of this observation. They count also where
+/// they differ from the base clock of the endpoint
+/// ([`ClockInfo`](driver::ClockInfo)) and from its granularity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Observation {
@@ -1731,8 +1773,8 @@ pub struct Observation {
 }
 
 impl Observation {
-    /// Unstable until R-CORE-26. `time_ns`, give or take `uncertainty_ns`, of
-    /// the clock `domain` in `epoch`, taken at `point`.
+    /// `time_ns`, give or take `uncertainty_ns`, of the clock `domain` in
+    /// `epoch`, taken at `point`.
     #[must_use]
     pub const fn new(
         point: ObservationPoint,
