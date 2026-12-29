@@ -192,8 +192,8 @@ impl ClientError {
     /// `true` does not say that no other program holds the port. One that took it
     /// while the endpoint closed or was reset can look for a short time like the
     /// driver's own socket, and the refusal can have the mark: after a removal for
-    /// up to one second. Once the driver has forgotten that closing, later refusals
-    /// for that port have none.
+    /// up to one second. Once the driver has forgotten that closing, the
+    /// address collision alone no longer earns the mark.
     ///
     /// `false` says only that the refusal is not this one: with
     /// `ResourcesUnavailable` it can be a port that another program holds, but

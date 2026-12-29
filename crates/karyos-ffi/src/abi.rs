@@ -561,10 +561,11 @@ pub extern "C" fn karyos_client_close(client: u64) -> i32 {
 /// busy then: for example, the endpoint at the address closes after a removal
 /// or a failure, or opens again after a reset, or a command ring is full, or
 /// an earlier publication with the same stream and session id has a path in
-/// common with this one. The mark does not say that no other program holds the port: one that
-/// took it while the endpoint closed or was reset can have the mark too for a
-/// short time, after a removal for up to one second, and no more once the
-/// driver has forgotten the closing. A channel
+/// common with this one. The mark does not say that no other program holds
+/// the port: one that took it while the endpoint closed or was reset can have
+/// the mark too for a short time, after a removal for up to one second. Once
+/// the driver has forgotten that closing, the address collision alone no
+/// longer earns the mark. A channel
 /// the driver does not serve (CnC code 13) is
 /// KARYOS_E_UNSUPPORTED_CHANNEL, with 0 in detail.code and the driver's
 /// detail in detail.value, the stream id.

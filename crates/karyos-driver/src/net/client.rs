@@ -139,8 +139,9 @@ fn refusal(error: &DriverError) -> ErrorCode {
 /// sees no change. A port that another program took while an endpoint of this
 /// driver closed there or was reset can have the mark too for a short time: after
 /// a removal for up to
-/// [`REOPEN_BOUND`](crate::agents::endpoints::REOPEN_BOUND), and no more once
-/// the driver has forgotten the closing. A closing endpoint is only one example
+/// [`REOPEN_BOUND`](crate::agents::endpoints::REOPEN_BOUND). Once the driver has
+/// forgotten that closing, the address collision alone no longer earns the mark.
+/// A closing endpoint is only one example
 /// of a cause: a full command ring, an alias conflict on overlapping paths and a
 /// count that would overflow are `NetworkBusy` too.
 fn refusal_detail(error: &DriverError, detail: u64) -> u64 {
