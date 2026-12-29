@@ -2223,6 +2223,10 @@ impl<C: Connection> Client<C> {
     /// otherwise the driver refuses with `StrategyConflict`. A `karyos:ipc`
     /// URI is refused with `UnsupportedChannel`.
     ///
+    /// The request carries no guard of the driver, so the publication is not
+    /// bound to one: the host of the driver adds a publication that has a
+    /// `NetworkGuard`.
+    ///
     /// # Errors
     ///
     /// As [`Client::add_exclusive_publication`]; roles the command ring's

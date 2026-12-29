@@ -1134,6 +1134,113 @@ fn a_destination_added_back_starts_with_a_fresh_repair_path() {
     assert_eq!(repairs(&mut a), Some(0), "a fresh repair path");
 }
 
+/// karyos#1720: the cells `network retransmits` and `network naks received`
+/// of a publication with a list are the sums over its destinations, and only
+/// grow: a destination that leaves, or comes back with a fresh repair path,
+/// takes nothing away, and what another one repairs later is added.
+#[test]
+fn the_repair_cells_sum_the_destinations_and_keep_what_a_removed_one_had() {
+    use crate::agents::data::DestinationChange;
+
+    // A quarantine of 100 ms at the sender. The receivers keep the default
+    // liveness, so a loaded host retires no image that is read below.
+    let mut a = super::fast_driver(ThreadingMode::Shared);
+    let (mut receivers, addresses) = receivers_on(2, true);
+    let (publication, images) = connect(
+        &mut a,
+        &mut receivers,
+        &destinations(&addresses, true),
+        &[],
+        None,
+    );
+    let stream = publication.registration();
+    let cells = |driver: &EmbeddedDriver| {
+        ["network retransmits", "network naks received"].map(|label| {
+            let of_stream: Vec<u64> = super::cells(driver, label)
+                .into_iter()
+                .filter(|(_, keys)| keys.stream == stream)
+                .map(|(value, _)| value)
+                .collect();
+            assert_eq!(of_stream.len(), 1, "{label}");
+            of_stream[0]
+        })
+    };
+    // What the repair paths of the destinations in the table counted.
+    let paths = |driver: &mut EmbeddedDriver| {
+        super::shared(driver)
+            .sender
+            .destination_repairs(0)
+            .into_iter()
+            .fold([0u64; 2], |[sent, naks], (_, counts)| {
+                [
+                    sent + counts.submitted,
+                    naks + counts.jobs_created
+                        + counts.jobs_joined
+                        + counts.lingering
+                        + counts.jobs_full,
+                ]
+            })
+    };
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    // Receiver `at` loses the second datagram of sixteen, which is repaired
+    // to it.
+    let mut loses_one = |a: &mut EmbeddedDriver, receivers: &mut [EmbeddedDriver], at: usize| {
+        super::shared(&mut receivers[at]).receiver.drop_data(&[1]);
+        let mut reader = receivers[at]
+            .subscribe_aggregate(&images[at], Role::Required)
+            .unwrap();
+        let (mut sent, mut seen) = (0u32, 0u32);
+        let mut all: Vec<&mut EmbeddedDriver> =
+            std::iter::once(a).chain(receivers.iter_mut()).collect();
+        pump(&mut all, |_| {
+            while sent < 16 {
+                match lane.offer(&[0u8; 1000]).unwrap() {
+                    OfferOutcome::Accepted { .. } => sent += 1,
+                    _ => break,
+                }
+            }
+            let _ = reader.poll(|_, _, _| seen += 1, BUDGET);
+            seen == 16
+        });
+    };
+    assert_eq!(cells(&a), [0, 0]);
+    loses_one(&mut a, &mut receivers, 0);
+    let first = cells(&a);
+    assert!(first[0] > 0 && first[1] > 0, "{first:?}");
+    assert_eq!(first, paths(&mut a));
+
+    a.remove_network_destination(&publication, addresses[0])
+        .unwrap();
+    assert_eq!(
+        answer(&mut a, &mut receivers, &publication),
+        (addresses[0], DestinationChange::Removed)
+    );
+    // Added back once its quarantine has passed: its counts start at 0.
+    let mut added = false;
+    for _ in 0..200 {
+        a.add_network_destination(&publication, addresses[0])
+            .unwrap();
+        let (_, outcome) = answer(&mut a, &mut receivers, &publication);
+        assert_eq!(cells(&a), first, "{outcome:?}");
+        added = outcome == DestinationChange::Added;
+        if added {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(added);
+    let left = paths(&mut a);
+    assert_eq!(left, [0, 0], "the other destination repaired nothing");
+
+    // The other one repairs too: added to what the first one had.
+    loses_one(&mut a, &mut receivers, 1);
+    let (after, now) = (cells(&a), paths(&mut a));
+    assert!(now[0] > 0 && now[1] > 0, "{now:?}");
+    assert_eq!(after, [first[0] + now[0], first[1] + now[1]]);
+}
+
 /// MD-8: each destination's repair cap is the job table's share for
 /// `DEFAULT_MAX_DESTINATIONS`, so a reliable publication grown to sixteen
 /// destinations at run time never holds more jobs than its table.

@@ -1877,8 +1877,11 @@ pub(crate) const SENDER_CELLS: [&str; 38] = [
 /// A network publication's counters in the CnC, in [`AgentCells`] order
 /// (`quantstratum-docs: karyos/design/management-agent-gap-analysis.md`,
 /// M2b), keyed by its stream's registration: datagrams and their bytes
-/// staged for sending (PAD and ABORTED records included), repair
-/// datagrams submitted, and NAKs received.
+/// staged for sending (PAD and ABORTED records included; the bytes with the
+/// envelope of a protected channel, karyos#1724), repair datagrams submitted,
+/// and NAKs received. With a list of destinations the last two are sums over
+/// them, those that left included (karyos#1720), and a datagram and its bytes
+/// are counted as staged once, not once for each.
 pub(crate) const PUBLICATION_CELLS: [&str; 19] = [
     "network frames sent",
     "network bytes sent",
@@ -2375,6 +2378,15 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
             .map(|gate| gate.counts().aborted)
     }
 
+    /// The clock that the gate of its `index`-th publication reads for the
+    /// lease of a managed guard (the Linux end to end tests).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn set_guard_lease_clock(&mut self, index: usize, clock: fn() -> u64) {
+        if let Some(outbound) = self.role.outbound_mut(index) {
+            outbound.set_guard_lease_clock(clock);
+        }
+    }
+
     /// What the etf drop ledger of its `index`-th publication counted, on
     /// the etf route (the Linux end to end tests).
     #[cfg(all(test, target_os = "linux"))]
@@ -2428,6 +2440,22 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
             .outbound(index)
             .map(data::Outbound::destination_counters)
             .unwrap_or_default()
+    }
+
+    /// What the repair path of each destination of its `index`-th
+    /// publication counted (tests).
+    #[cfg(test)]
+    pub(crate) fn destination_repairs(
+        &self,
+        index: usize,
+    ) -> Vec<(std::net::SocketAddr, repair::RepairCounts)> {
+        self.role
+            .outbound(index)
+            .map(data::Outbound::destination_catch_ups)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(address, _, _, counts)| Some((address, counts?)))
+            .collect()
     }
 
     /// The repair jobs of its `index`-th publication's destinations,
