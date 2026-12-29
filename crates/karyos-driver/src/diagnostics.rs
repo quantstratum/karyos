@@ -99,8 +99,9 @@ pub enum ErrorCode {
     /// a publication's registration or a subscription's first endpoint and stream,
     /// and then its kind, 1 for a publication and 2 for a subscription, with the
     /// number of the finding in the bits from 8: 0 to 5 for a pair of paths, from 6
-    /// for a path whose interface is not known. The message has the addresses of the
-    /// paths and the interface.
+    /// for a path whose interface is not known. The upper 32 bits have the index of
+    /// the shared interface, or 0. The message has the addresses of the paths and the
+    /// interface.
     PathsNotApart = 19,
 }
 

@@ -697,10 +697,11 @@ fn privileged_an_address_is_on_its_interface_and_not_on_that_of_its_route() {
     ip("route del 192.0.2.0/24 dev g1");
 }
 
-/// The address of the second path moves to the interface of the first, and the
-/// endpoints of that path are reset (karyos#1711). The paths stay and both send there;
-/// the error log and the gauge show it, for a publication and a subscription, and not
-/// for a publication with that path alone. Once the address is back it ends.
+/// The interface of the first path gets the address of the second too, and the
+/// sockets of the second path take it there once they are reset (karyos#1711).
+/// The paths stay and both send over that interface; the error log and the gauge show
+/// it, for a publication and a subscription, and not for a publication with that path
+/// alone. Once the address is only where it was, another reset ends it.
 #[test]
 #[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
 fn privileged_paths_that_meet_after_a_reset_stay_and_are_reported() {
@@ -716,7 +717,9 @@ fn privileged_paths_that_meet_after_a_reset_stay_and_are_reported() {
     let _ = a
         .add_network_publication(aggregate(10, 3, 1), &channel)
         .unwrap();
-    let one = udp(&format!("{group}:{port}|interface=10.82.0.1"));
+    // At a port of its own, so that the wire tells the two publications apart.
+    let other = free_port();
+    let one = udp(&format!("{group}:{other}|interface=10.82.0.1"));
     let _ = a
         .add_network_publication(aggregate(11, 3, 1), &one)
         .unwrap();

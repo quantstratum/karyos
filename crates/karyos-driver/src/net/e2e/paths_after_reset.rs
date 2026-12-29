@@ -176,7 +176,8 @@ fn paths_on_one_interface_after_a_reset_are_reported_for_each_channel() {
         assert_eq!(records.len(), 2, "{records:?}");
         for ((key, occurrences, message), channel) in records.iter().zip([first, second]) {
             let stream = u64::from(channel.stream_id.cast_unsigned());
-            assert_eq!(*key, [u64::from(channel.endpoint.0) << 32 | stream, 2]);
+            let key_of = u64::from(channel.endpoint.0) << 32 | stream;
+            assert_eq!(*key, [key_of, 2 << 32 | 2]);
             assert_eq!(*occurrences, 1);
             assert_eq!(
                 *message,
@@ -271,6 +272,60 @@ fn a_removed_channel_leaves_no_report_behind() {
     assert_eq!((rig.gauge(), rig.records().len()), (1, 2));
 }
 
+/// The gauge no longer counts a channel in the cycle that takes it away, also if its
+/// removal had to wait for room in the ring, and if an agent has failed before it.
+#[test]
+fn a_channel_that_goes_is_not_counted_in_that_cycle() {
+    let affected = || {
+        let mut rig = Rig::new();
+        let channel = rig.subscribe(10, &[1, 2]);
+        rig.settle();
+        rig.move_to(1, 2);
+        rig.reset(1);
+        rig.settle();
+        assert_eq!(rig.gauge(), 1);
+        (rig, channel)
+    };
+    let (mut rig, channel) = affected();
+    let net = rig.driver.net.as_mut().unwrap();
+    let _ = net.fill_receiver_ring();
+    net.remove_subscription_later(channel);
+    assert_eq!(net.pending_unsubscribes(), 1);
+    rig.run_until(|rig| rig.driver.net.as_ref().unwrap().pending_unsubscribes() == 0);
+    assert_eq!(rig.gauge(), 0);
+
+    let (mut rig, channel) = affected();
+    let net = rig.driver.net.as_mut().unwrap();
+    assert!(net.remove_subscription(channel).unwrap());
+    net.failed = Some(crate::agents::AgentKind::Sender);
+    assert!(rig.driver.do_work().is_err());
+    assert_eq!(rig.gauge(), 0);
+}
+
+/// Two paths that shared an interface share another one after a reset of both, or
+/// after they had parted: a record of its own names that one.
+#[test]
+fn paths_that_share_another_interface_have_another_record() {
+    let mut rig = Rig::new();
+    let _ = rig.subscribe(10, &[1, 2]);
+    rig.settle();
+    for (places, records) in [([2, 2], 1), ([3, 3], 2), ([1, 2], 2), ([4, 4], 3)] {
+        for (at, place) in [1, 2].into_iter().zip(places) {
+            rig.move_to(at, place);
+            rig.reset(at);
+        }
+        rig.settle();
+        assert_eq!(rig.records().len(), records, "{places:?}");
+    }
+    for ((key, occurrences, message), on) in rig.records().iter().zip([2, 3, 4]) {
+        assert_eq!((key[1], *occurrences), (on << 32 | 2, 1));
+        assert!(
+            message.contains(&format!("share interface {on}:")),
+            "{message}"
+        );
+    }
+}
+
 /// Of four paths two come to share an interface, then the other two: the second pair
 /// has a record too, and the channel counts once until both have parted.
 #[test]
@@ -285,8 +340,8 @@ fn a_second_pair_of_one_channel_is_reported_too() {
         let found = (rig.gauge(), rig.records().len());
         assert_eq!(found, (gauge, records), "{moved} to {to}");
     }
-    let numbers: Vec<u64> = rig.records().iter().map(|(key, ..)| key[1] >> 8).collect();
-    assert_eq!(numbers, [0, 5]);
+    let found: Vec<_> = rig.records().iter().map(|(key, ..)| key[1]).collect();
+    assert_eq!(found, [2 << 32 | 2, 4 << 32 | 5 << 8 | 2]);
 }
 
 /// A path that no longer names its interface after a reset is reported as such.
@@ -294,6 +349,8 @@ fn a_second_pair_of_one_channel_is_reported_too() {
 fn a_path_without_an_interface_after_a_reset_is_reported() {
     let mut rig = Rig::new();
     let _ = rig.subscribe(10, &[1, 2]);
+    // With one path there is nothing to tell apart.
+    let _ = rig.subscribe(11, &[2]);
     rig.settle();
     rig.device.lock().unwrap().interfaces.remove(1);
     rig.reset(2);
@@ -301,7 +358,7 @@ fn a_path_without_an_interface_after_a_reset_is_reported() {
     assert_eq!(rig.gauge(), 1);
     let records = rig.records();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].0[1] >> 8, 7);
+    assert_eq!(records[0].0[1], 7 << 8 | 2);
     assert!(
         records[0]
             .2
@@ -365,7 +422,7 @@ fn publications_on_one_interface_after_a_reset_are_reported() {
     let keys: Vec<_> = records.iter().map(|(key, ..)| *key).collect();
     let expected: Vec<_> = added[..2]
         .iter()
-        .map(|publication| [publication.registration(), 1])
+        .map(|publication| [publication.registration(), 2 << 32 | 1])
         .collect();
     assert_eq!(keys, expected);
     assert!(

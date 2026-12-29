@@ -713,13 +713,18 @@ impl<B: Backend> Endpoints<B> {
         let (mut active, mut changed) = (0_usize, false);
         for entry in &mut self.entries {
             let now = matches!(entry.state, State::Active).then_some(entry.capabilities.epoch);
-            changed |= entry.noted != now;
-            entry.noted = now;
+            // Written only when it differs: this runs in every poll.
+            if entry.noted != now {
+                entry.noted = now;
+                changed = true;
+            }
             active = active.saturating_add(usize::from(now.is_some()));
         }
         // One that was active is gone.
-        changed |= active != self.active;
-        self.active = active;
+        if active != self.active {
+            self.active = active;
+            changed = true;
+        }
         changed
     }
 

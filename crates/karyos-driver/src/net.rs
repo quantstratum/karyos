@@ -1006,7 +1006,8 @@ pub(crate) struct PathReport {
 
 impl PathReport {
     /// The key of its record: the channel, then its kind (1 a publication, 2 a
-    /// subscription) in the low byte and the number of the finding above it.
+    /// subscription) in the low byte, the number of the finding above it, and the
+    /// interface in the upper half. So a record names the interface it is about.
     pub(crate) fn key(&self) -> [u64; 2] {
         let (channel, kind) = match self.channel {
             PathChannel::Publication { registration, .. } => (registration, 1),
@@ -1020,7 +1021,8 @@ impl PathReport {
         };
         // Below 10: it fits.
         let finding = u64::try_from(self.finding.number()).unwrap_or(0);
-        [channel, finding << 8 | kind]
+        let interface = u64::from(self.interface.unwrap_or(0));
+        [channel, interface << 32 | finding << 8 | kind]
     }
 }
 
@@ -1187,8 +1189,8 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// A channel was added or went: the paths are compared after the next poll of
     /// the endpoint table, as when an endpoint became active or stopped being so.
     compare_paths: bool,
-    /// The last comparison found something new, not all of it taken yet
-    /// ([`Self::pop_path_report`]).
+    /// The last comparison found something, and its new findings are not taken yet
+    /// ([`Self::take_path_reports`]).
     path_reports: bool,
     /// The channels whose paths are not all on interfaces of their own.
     channels_not_apart: u64,
@@ -3838,11 +3840,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.moved_endpoints.pop()
     }
 
-    /// The next finding on the paths of a channel, for the conductor's error log
-    /// (karyos#1711).
-    pub(crate) fn pop_path_report(&mut self) -> Option<PathReport> {
-        if !self.path_reports {
-            return None;
+    /// Gives each new finding on the paths of a channel to `each`, for the
+    /// conductor's error log (karyos#1711).
+    pub(crate) fn take_path_reports(&mut self, mut each: impl FnMut(PathReport)) {
+        if !std::mem::take(&mut self.path_reports) {
+            return;
         }
         let publications = self.publications.iter_mut().map(|entry| {
             let channel = PathChannel::Publication {
@@ -3859,14 +3861,14 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             (channel, entry.endpoint, entry.later, &mut entry.watch)
         });
         for (channel, first, later, watch) in publications.chain(subscriptions) {
+            let place = |place: usize| {
+                let path = path_endpoints(first, &later).nth(place)?;
+                self.endpoints.path_place(path)
+            };
             while let Some(finding) = watch.report() {
-                let place = |place: usize| {
-                    let path = path_endpoints(first, &later).nth(place)?;
-                    self.endpoints.path_place(path)
-                };
                 let (one, other) = finding.places();
                 if let Some((address, interface)) = place(one) {
-                    return Some(PathReport {
+                    each(PathReport {
                         channel,
                         finding,
                         address,
@@ -3876,13 +3878,20 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 }
             }
         }
-        self.path_reports = false;
-        None
     }
 
     /// The channels whose paths are not all on interfaces of their own now.
     pub(crate) const fn channels_not_apart(&self) -> u64 {
         self.channels_not_apart
+    }
+
+    /// Compares the paths of the channels if an endpoint became active or stopped
+    /// being so, or a channel was added or went.
+    fn refresh_paths(&mut self) {
+        let changed = self.endpoints.activity_changed();
+        if changed || self.compare_paths {
+            self.compare_paths();
+        }
     }
 
     /// Compares the paths of every channel to a group, by the interfaces that its
@@ -3893,6 +3902,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let (endpoints, mut not_apart) = (&self.endpoints, 0_u64);
         let mut compare =
             |first, later: &[Option<EndpointId>; LATER_PATHS], watch: &mut PathWatch| {
+                // Alone, whether its endpoint is active or not.
+                if later.iter().all(Option::is_none) {
+                    watch.clear();
+                    return;
+                }
                 let mut paths = [None; MAX_PATHS];
                 for (path, endpoint) in paths.iter_mut().zip(path_endpoints(first, later)) {
                     *path = endpoints.active_group_path(endpoint);
@@ -4417,6 +4431,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         if let Some(agent) = self.failed {
             // The other agent can run on, on its own thread.
             self.read_failed_halves();
+            // A channel can still be removed.
+            self.refresh_paths();
             return Err(DriverError::NetworkAgent { agent });
         }
         self.wire_duty();
@@ -4600,10 +4616,6 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             self.reopened = count;
         }
         self.subscription_refusals = refusals;
-        let changed = self.endpoints.activity_changed();
-        if changed || self.compare_paths {
-            self.compare_paths();
-        }
         // An endpoint that failed for good is gone from the table: nothing
         // shares it any more, and the next hold of its address opens a new
         // one (karyos#1567). Its users' releases then find no row.
@@ -4757,6 +4769,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 index = next;
             }
         }
+        // Once nothing more goes in this cycle.
+        self.refresh_paths();
         // Removals the full ring refused earlier.
         let mut stale = Stale {
             queue: &mut self.stale_aliases,

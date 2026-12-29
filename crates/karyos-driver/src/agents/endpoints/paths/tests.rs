@@ -72,6 +72,22 @@ fn a_path_that_is_away_ends_no_finding() {
     assert_eq!(reports(&mut watch), []);
 }
 
+/// A pair that meets again on another interface is new, whether it parted in between
+/// or both paths went there together.
+#[test]
+fn a_pair_on_another_interface_is_reported_again() {
+    let mut watch = PathWatch::default();
+    for shared in [3, 4] {
+        watch.compare(&on([shared, shared]), true);
+        assert_eq!(reports(&mut watch), [(0, Some(1))], "{shared}");
+        watch.compare(&on([shared, shared]), true);
+        assert_eq!(reports(&mut watch), [], "{shared}");
+    }
+    watch.compare(&on([3, 4]), true);
+    watch.compare(&on([5, 5]), true);
+    assert_eq!(reports(&mut watch), [(0, Some(1))]);
+}
+
 /// A path that no longer names its interface is told from one on a shared interface.
 #[test]
 fn a_path_without_an_interface_is_reported_as_such() {

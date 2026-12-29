@@ -108,32 +108,58 @@ pub(crate) fn findings(
     Finding::all().filter(move |finding| finding.holds(paths, isolates) == Some(true))
 }
 
-/// What the entry of a channel keeps of the comparison of its paths, each a set of
-/// [`Finding`]s by number.
+/// What the entry of a channel keeps of the comparison of its paths: two sets of
+/// [`Finding`]s by number, and where each pair shared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct PathWatch {
     /// What holds now.
     now: u16,
     /// What has been reported and not been seen to end.
     reported: u16,
+    /// The interface that each of [`PAIRS`] shared last; no interface is 0.
+    shared_on: [u32; PAIRS.len()],
 }
 
 impl PathWatch {
     /// Compares `paths`, those that are open now. A finding with a path that is not
     /// there does not hold, but it has not ended either: it is not reported again
-    /// when the path comes back as it was.
+    /// when the path comes back as it was. A pair on another interface than the last
+    /// one that it shared is new.
     pub(crate) fn compare(&mut self, paths: &[Option<PathAt>; MAX_PATHS], isolates: bool) {
         self.now = 0;
         for finding in Finding::all() {
             match finding.holds(paths, isolates) {
-                Some(true) => self.now |= finding.bit(),
+                Some(true) => {
+                    self.now |= finding.bit();
+                    if self.moved(finding, paths) {
+                        self.reported &= !finding.bit();
+                    }
+                }
                 Some(false) => self.reported &= !finding.bit(),
                 None => {}
             }
         }
     }
 
-    /// Nothing holds: the channel sends and receives nothing.
+    /// Notes the interface that a shared pair is on; whether it is another one than
+    /// before.
+    fn moved(&mut self, finding: Finding, paths: &[Option<PathAt>; MAX_PATHS]) -> bool {
+        let Finding::Shared { pair } = finding else {
+            return false;
+        };
+        let (one, _) = finding.places();
+        let path = paths.get(one).copied().flatten();
+        let Some((on, interface)) = self
+            .shared_on
+            .get_mut(pair)
+            .zip(path.and_then(|path| path.interface))
+        else {
+            return false;
+        };
+        std::mem::replace(on, interface) != interface
+    }
+
+    /// Nothing holds: the channel sends and receives nothing, or has one path.
     pub(crate) const fn clear(&mut self) {
         self.now = 0;
     }

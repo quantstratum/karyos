@@ -84,7 +84,8 @@
 //! M3), written by the conductor. The driver-wide gauge `network channels with
 //! paths not apart` counts the channels to a group that have two paths on one
 //! interface now, or one whose interface is not known; the error log names them
-//! (karyos#1711).
+//! (karyos#1711). If no cell is free for it there is none, as `counters
+//! unavailable` counts.
 //!
 //! With a network, the agents' system counters are driver-wide event
 //! cells (`quantstratum-docs: karyos/design/management-agent-gap-analysis.md`,

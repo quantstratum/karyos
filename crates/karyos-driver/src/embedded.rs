@@ -7032,18 +7032,17 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Records in the error log each new finding on the paths of a channel, keyed by
     /// the channel and the finding (karyos#1711).
     fn record_paths_not_apart(&mut self) {
-        while let Some(report) = self
-            .net
-            .as_mut()
-            .and_then(crate::net::Network::pop_path_report)
-        {
+        let Some(net) = &mut self.net else {
+            return;
+        };
+        net.take_path_reports(|report| {
             self.diagnostics.error(
                 &mut self.counters,
                 crate::diagnostics::ErrorCode::PathsNotApart,
                 report.key(),
                 &report.to_string(),
             );
-        }
+        });
     }
 
     /// Records in the error log, once each, that a network agent failed and that
