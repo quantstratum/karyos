@@ -103,7 +103,7 @@ where
     O: SocketOps + Send + 'static,
     F: FnMut() -> O + 'static,
 {
-    const CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+    const CONTRACT: ContractVersion = ContractVersion::new(1, 1);
 
     type Endpoint = SocketsHeld<O>;
     type TxSeat = Box<SocketsTx<O>>;

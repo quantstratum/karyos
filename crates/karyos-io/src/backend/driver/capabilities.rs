@@ -241,7 +241,9 @@ pub struct CapabilitySnapshot {
     pub local: SocketAddr,
     /// Index of the interface that carries the endpoint's groups, joined or
     /// only sent to, or that has `local`: the one that is really used in this epoch.
-    /// Never 0, and never a guess. `None` where the backend does not know it or leaves
+    /// Never 0, and never a guess. A backend that implements
+    /// [`interface_index`](super::Backend::interface_index) uses the numbers of that
+    /// method. `None` where the backend does not know it or leaves
     /// the choice to the system.
     ///
     /// A backend that says `true` to

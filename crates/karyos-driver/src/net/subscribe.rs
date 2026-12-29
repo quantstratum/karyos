@@ -72,14 +72,13 @@ use karyos_sys::log_buffer::Role;
 /// take now, by the same lookup; what they took is compared once they are open
 /// ([`crate::agents::endpoints::Endpoints::paths_apart`]). The same address
 /// given twice shares one endpoint and is skipped as before.
+/// The caller has refused a channel with `paths` over a backend that does not
+/// isolate them, by the answer that the driver keeps.
 /// Runs on the control path, so it may allocate.
 pub(super) fn paths_on_distinct_interfaces(
     channel: &UdpConfig,
     backend: &impl karyos_io::backend::driver::Backend,
 ) -> Result<(), DriverError> {
-    if !backend.isolates_paths() {
-        return Ok(());
-    }
     paths_on_distinct_interfaces_with(
         channel,
         |address| backend.interface_index(address),
@@ -168,15 +167,12 @@ pub(super) fn path_refusal<B: Backend>(
 /// paths could leave through one NIC and one physical path would count
 /// twice. A path that cannot be resolved is refused on Linux; outside Linux
 /// unresolved paths or IPv6 paired paths are skipped, while resolved equal
-/// or mismatched interfaces are still refused. Checked wherever the backend
-/// isolates paths. Runs on the control path, so it may allocate.
+/// or mismatched interfaces are still refused. The caller has refused the channel
+/// over a backend that does not isolate paths. Runs on the control path, so it may allocate.
 pub(super) fn paired_paths_on_distinct_interfaces(
     channel: &UdpConfig,
     backend: &impl karyos_io::backend::driver::Backend,
 ) -> Result<(), DriverError> {
-    if !backend.isolates_paths() {
-        return Ok(());
-    }
     paired_paths_on_distinct_interfaces_with(
         channel,
         |address| backend.interface_index(address),

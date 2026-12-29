@@ -312,6 +312,7 @@ pub trait SocketOps: Sized {
     fn bounds_handoffs() -> bool {
         false
     }
+
     /// Whether the scope ID of `group` fits what the socket sends to groups: 0, or
     /// the index of its multicast interface. Without a chosen interface, the
     /// kernel follows the scope ID of an interface-local or link-local group and
@@ -320,6 +321,7 @@ pub trait SocketOps: Sized {
     fn serves_scope(&self, group: &std::net::SocketAddrV6) -> bool {
         group.scope_id() == 0 || scope_chooses(group.ip())
     }
+
     /// Creates, configures and binds the socket for `config` (4.1) and
     /// runs the probes of 8.2. A failure leaves no socket open.
     ///

@@ -16,6 +16,9 @@
 //! not have is [`Outcome::NotRun`], with the [`Need`] and the reason, and never
 //! passes.
 //!
+//! A case for a rule that came with a later minor is in the suite only for a
+//! backend that is written for that minor.
+//!
 //! These parts of the contract have no case yet:
 //!
 //! - that `failure` of a half stays the first one;
@@ -25,8 +28,16 @@
 //! - `submit_borrowed`, and how long a backend that borrows keeps a lease;
 //! - a queue with the timed route: a case shows only that an endpoint without the
 //!   route refuses one, and none what `drain_etf` tells and `tai_now_ns` reads;
-//! - who says which interface has an address, for redundant paths and an `etf`
-//!   declaration (`isolates_paths`, `EtfQueue::interface`);
+//! - that the numbers of the interfaces are true (`interface_index`,
+//!   `route_interface`): which interface has an address and which one leads to a
+//!   destination, that two interfaces have two numbers, and that all addresses of one
+//!   have the same. The suite has one address, sees that its number is not 0, and
+//!   compares it with the one that an endpoint names;
+//! - that `owns_address` is `false` only for an address that no interface has;
+//! - that `etf_supported` fits what an open with the timed route answers, and that
+//!   `EtfQueue::interface` has the number that the backend gave;
+//! - what the driver does with these answers: which channels with redundant paths it
+//!   refuses, on Linux and elsewhere (`isolates_paths`);
 //! - what the text leaves to the driver: how long it pauses between two rounds of a
 //!   stop (`Progress::NotYet`), how it counts a `detach_bound`, and what it does with
 //!   redundant paths to a group that it cannot tell apart, when it adds the channel
