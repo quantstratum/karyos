@@ -36,6 +36,8 @@
 //! - that `owns_address` is `false` only for an address that no interface has;
 //! - that `etf_supported` fits what an open with the timed route answers, and that
 //!   `EtfQueue::interface` has the number that the backend gave;
+//! - that the driver refuses a publication with the `etf` route before it opens
+//!   anything when `etf_supported` is `false`;
 //! - what the driver does with these answers: which channels with redundant paths it
 //!   refuses, on Linux and elsewhere (`isolates_paths`);
 //! - what the text leaves to the driver: how long it pauses between two rounds of a

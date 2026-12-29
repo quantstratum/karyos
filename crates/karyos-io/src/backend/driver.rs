@@ -357,8 +357,9 @@ pub trait Backend: 'static {
     ///
     /// **Since contract 1.1** these questions go to the backend. In 1.0 the driver
     /// put them to the operating system. The defaults of the three methods do so
-    /// too, so nothing changes for a backend that does not implement them. One whose
-    /// addresses the operating system does not know implements all three.
+    /// too: a backend that does not implement them, whatever its addresses, keeps
+    /// what it had in 1.0. One that wants its channels admitted by its own interfaces
+    /// implements all three.
     ///
     /// On every system, a backend that says `true` names the interface of an endpoint
     /// for groups in [`CapabilitySnapshot::interface`], also after a reset. That text
