@@ -3988,9 +3988,28 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// Loses every arrival of the DATA datagram at each term offset of
     /// `at`, in the first term, until called again (`&[]` releases)
     /// (tests).
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn drop_data_at(&mut self, at: &[u32]) {
         self.drop_once_at = at.to_vec();
+    }
+
+    /// The epoch and address held for `endpoint` (tests).
+    #[cfg(test)]
+    pub(super) fn held_epoch(&self, endpoint: EndpointId) -> Option<(BackendEpoch, SocketAddr)> {
+        let mut held = self.rx_epochs.iter();
+        held.find(|(held, ..)| *held == endpoint)
+            .map(|(_, epoch, local)| (*epoch, *local))
+    }
+
+    /// Gives the open probes of the first two paths of the image at `slot`
+    /// one id, and returns it (tests).
+    #[cfg(test)]
+    pub(super) fn same_probe_id(&mut self, slot: SlotRef) -> u64 {
+        let image = self.images.iter_mut().find(|image| image.slot == slot);
+        let rtt = &mut image.unwrap().rtt;
+        rtt.rename_probe(0, 77);
+        rtt.rename_probe(1, 77);
+        77
     }
 
     /// Makes each of `endpoints` a data endpoint of a group, bound to the
@@ -4894,6 +4913,35 @@ impl<T: StreamTerms> ReceiverRole<T> {
         }
     }
 
+    /// Makes room for the epochs of new endpoints once the table is full: those
+    /// of endpoints that are gone leave it. One whose half is away for a reset
+    /// stays while an image is on it, whose NAKs its next epoch resolves
+    /// (RC-6). Nothing allocates.
+    fn forget_epochs<B: Backend>(&mut self, halves: &[(EndpointId, Half<B>)]) {
+        let Self {
+            rx_epochs,
+            images,
+            sessions,
+            path_config,
+            max_endpoints,
+            ..
+        } = self;
+        let known = |endpoint| rx_epochs.iter().any(|(held, ..)| *held == endpoint);
+        if rx_epochs.len() < *max_endpoints || halves.iter().all(|(held, _)| known(*held)) {
+            return;
+        }
+        rx_epochs.retain(|(endpoint, ..)| {
+            halves.iter().any(|(held, _)| held == endpoint)
+                || images.iter().any(|image| {
+                    image.key.endpoint == *endpoint
+                        || (0..usize::from(path_config.max_paths)).any(|path| {
+                            let key = sessions.paths().key(image.slot, path);
+                            key.is_some_and(|key| key.endpoint == *endpoint)
+                        })
+                })
+        });
+    }
+
     /// Records the epoch of `endpoint`'s RX half and the address `local` it is
     /// bound to: a new epoch (the endpoint was reset and both halves reopened)
     /// resolves the uncertain NAKs of its images (RC-6), and their NAKs resume.
@@ -4930,7 +4978,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
                     }
                 }
             }
-            // At most `max_endpoints` halves: a full table is not reached.
+            // At most `max_endpoints` halves: only endpoints that are about to
+            // go can fill the table, and the next duty tries again.
             None if room => {
                 self.rx_epochs.push((endpoint, epoch, local));
             }
@@ -5540,6 +5589,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
         work = work
             .checked_add(self.image_timers(sessions, now)?)
             .ok_or(overflow.clone())?;
+        self.forget_epochs(halves);
         for (endpoint, half) in halves.iter() {
             if let Half::Rx(rx) = half {
                 let (epoch, local) = (rx.capabilities().epoch, rx.capabilities().local);
@@ -7537,16 +7587,18 @@ impl<T: StreamTerms> Intake<'_, T> {
             Ok(Datagram::Control(control)) => {
                 let bare_for_publication = receiver_control_alias(&control)
                     .is_some_and(|alias| self.published_authenticated(alias));
-                let target = self.reply_target(source, &control, None);
-                if bare_for_publication
-                    || sender_frame_alias(&control)
-                        .is_some_and(|alias| self.authenticated(source, alias))
-                    || target.is_some_and(|target| self.target_authenticated(target))
-                {
+                // Of the image a reply names, else of the one bound here.
+                let named = self.named_by(source, &control);
+                let authenticated = match named {
+                    Named::One(target) => self.target_authenticated(target),
+                    _ => sender_frame_alias(&control)
+                        .is_some_and(|alias| self.authenticated(source, alias)),
+                };
+                if bare_for_publication || authenticated {
                     self.role.count(|c| &mut c.auth_bare);
                     return;
                 }
-                self.control_at(source, control, target);
+                self.control_at(source, control, named);
             }
             Ok(Datagram::DataBatch(data) | Datagram::Heartbeat(data)) => {
                 if self.authenticated(source, data.alias()) {
@@ -7680,13 +7732,12 @@ impl<T: StreamTerms> Intake<'_, T> {
             .is_some_and(|image| image.auth.is_some())
     }
 
-    /// An envelope: only its `session_id`, `stream_id` and source are read
-    /// to find the binding; its image's key checks the fields, the tag and
-    /// the replay window, and only then are the inner frames classified,
-    /// which must be a domain 1 datagram of that same binding. Without a
-    /// binding on this endpoint, a reply goes to the one image it names
-    /// ([`Self::sealed_reply_target`]) and is checked the same way there;
-    /// nothing but a reply that still names it is recorded.
+    /// An envelope: its `session_id`, `stream_id` and source find the binding,
+    /// and a reply the image it names, bound here or not
+    /// ([`Self::sealed_reply_image`]). That image's key alone checks the
+    /// fields, the tag and the replay window, and only then are the inner
+    /// frames taken: a domain 1 datagram of that binding, and for an image
+    /// that is not bound here a reply that names it.
     fn sealed(&mut self, source: SocketAddr, bytes: &[u8]) {
         let Some(alias) = receive_auth::envelope_alias(bytes) else {
             self.role.auth_unattributed.bump(AuthReason::Short);
@@ -7696,11 +7747,8 @@ impl<T: StreamTerms> Intake<'_, T> {
         // A multicast image's floor drops, before any MAC, a datagram under
         // another sender's key or below its floor (ADR-0129 decision 4).
         let bound = self.bound_image(source, alias);
-        let steered = bound.is_none();
-        let image = bound.or_else(|| {
-            self.sealed_reply_target(source, alias, bytes)
-                .map(|target| target.image)
-        });
+        let image = self.sealed_reply_image(source, alias, bytes).or(bound);
+        let elsewhere = image != bound;
         let floor = image.and_then(|index| {
             self.role
                 .images
@@ -7788,11 +7836,11 @@ impl<T: StreamTerms> Intake<'_, T> {
             }
             _ => None,
         };
-        let target = match &accepted {
-            Some(Err(control)) => self.reply_target(source, control, Some(index)),
-            _ => None,
+        let named = match &accepted {
+            Some(Err(control)) => self.named_by_in(index, source, control),
+            _ => Named::Nothing,
         };
-        let accepted = accepted.filter(|_| !steered || target.is_some());
+        let accepted = accepted.filter(|_| !elsewhere || matches!(named, Named::One(_)));
         let Some(accepted) = accepted else {
             self.reject(index, AuthReason::Inner);
             self.role.count(|c| &mut c.auth_inner_invalid);
@@ -7819,7 +7867,7 @@ impl<T: StreamTerms> Intake<'_, T> {
         }
         match accepted {
             Ok(data) => self.deliver(source, alias, data),
-            Err(control) => self.control_at(source, control, target),
+            Err(control) => self.control_at(source, control, named),
         }
     }
 
@@ -13905,6 +13953,7 @@ mod replies;
 mod short_room;
 mod turns;
 
+use replies::Named;
 use short_room::{Kind, Pass, ShortRoom};
 
 pub use bind_auth::AuthBinding;

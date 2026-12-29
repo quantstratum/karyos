@@ -48,23 +48,23 @@ impl ProbeIds for Same {
     }
 }
 
-/// An open probe is found by its id on whichever path it is, and not at all
-/// when two paths have the id or once it was answered.
+/// An open probe is found by its id on whichever path it is, until it is
+/// answered; an id that two paths have is told apart from one that none has.
 #[test]
 fn an_open_probe_is_found_by_its_id() {
     let mut rtt = probes(3);
     let (first, second) = (rtt.due(0, 0).unwrap(), rtt.due(2, 0).unwrap());
-    assert_eq!(rtt.probing(first.probe_id), Some(0));
-    assert_eq!(rtt.probing(second.probe_id), Some(2));
-    assert_eq!(rtt.probing(99), None);
+    assert_eq!(rtt.probing(first.probe_id), Ok(Some(0)));
+    assert_eq!(rtt.probing(second.probe_id), Ok(Some(2)));
+    assert_eq!(rtt.probing(99), Ok(None));
     rtt.submitted(second, 0);
     let _ = rtt.reply(2, second.generation, second.probe_id, 5);
-    assert_eq!(rtt.probing(second.probe_id), None);
+    assert_eq!(rtt.probing(second.probe_id), Ok(None));
     let mut rtt = RttProbes::with_ids(RttConfig::default(), 2, Same).unwrap();
     let _ = rtt.due(0, 0).unwrap();
-    assert_eq!(rtt.probing(7), Some(0));
+    assert_eq!(rtt.probing(7), Ok(Some(0)));
     let _ = rtt.due(1, 0).unwrap();
-    assert_eq!(rtt.probing(7), None);
+    assert_eq!(rtt.probing(7), Err(TwoProbes));
 }
 
 fn source(host: u8) -> SocketAddr {

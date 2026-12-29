@@ -30,13 +30,20 @@ struct Paths {
     source: SocketAddr,
     /// The endpoint of each path.
     own: Vec<EndpointId>,
+    /// The source of each path.
+    sources: Vec<SocketAddr>,
 }
 
 impl Paths {
     fn new(paths: usize) -> Self {
+        Self::tuned(paths, None)
+    }
+
+    fn tuned(paths: usize, tune: Option<fn(&mut AgentConfig)>) -> Self {
         let setup = Setup {
             reliable: true,
             repairs: false,
+            tune,
             ..Setup::default()
         };
         let (mut rig, b) = Rig::new(setup.again());
@@ -51,16 +58,46 @@ impl Paths {
             rig,
             slot,
             source,
+            sources: vec![source; own.len()],
             own,
+        }
+    }
+
+    /// Two paths from two endpoints of the publisher.
+    fn routed() -> Self {
+        let (mut rig, publishers, own) = Rig::routed(Setup {
+            reliable: true,
+            repairs: false,
+            ..Setup::default()
+        });
+        let slot = established(&mut rig);
+        rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+        let sources = publishers.map(|at| rig.endpoints.local_address(at).unwrap());
+        assert_ne!(sources[0], sources[1]);
+        Self {
+            rig,
+            slot,
+            source: sources[0],
+            own: own.to_vec(),
+            sources: sources.to_vec(),
         }
     }
 
     /// Loses the second of four messages for good: the NAK that asks for it,
     /// submitted and unanswered. The rounds are over.
     fn lose_one(&mut self) -> Nak {
+        self.lose(&[FRAME])
+    }
+
+    /// [`Self::lose_one`] for the messages at `starts`, the second one first.
+    fn lose(&mut self, starts: &[u64]) -> Nak {
         use karyos_sys::log_buffer::AppendOptions;
 
-        self.rig.agents.receiver.role.drop_data(&[1]);
+        let at: Vec<_> = starts
+            .iter()
+            .map(|at| u32::try_from(*at).unwrap())
+            .collect();
+        self.rig.agents.receiver.role.drop_data_at(&at);
         for i in 0..4u8 {
             let log = self.rig.log.as_mut().unwrap();
             let _ = log.publications[0]
@@ -73,6 +110,7 @@ impl Paths {
             self.rig.round(true);
         }
         self.rig.sender_stopped = true;
+        self.rig.agents.receiver.role.drop_data_at(&[]);
         let nak = self.rig.agents.receiver.role.posted_naks()[0];
         assert_eq!(nak.range.start, FRAME);
         nak
@@ -216,6 +254,184 @@ fn a_queued_repair_wins_over_a_later_nak_reply() {
             assert!(paths.stays(), "queued on {queued}, reply at {at}");
         }
     }
+}
+
+/// The refusal waits for the repair also when the two come from different
+/// sources, over two paths of one image.
+#[test]
+fn a_repair_queued_from_another_source_wins_over_a_later_nak_reply() {
+    for queued in 0..2 {
+        for third in [false, true] {
+            let mut paths = Paths::routed();
+            let nak = paths.lose_one();
+            paths.on_groups();
+            let before = paths.counters();
+            let repair = stale_frame(9, u32::try_from(FRAME).unwrap(), 900);
+            paths.inject(paths.own[queued], paths.sources[queued], &repair);
+            assert_eq!(paths.counters().path_queued, before.path_queued + 1);
+            let other = 1 - queued;
+            let at = if third { THIRD } else { paths.own[other] };
+            let refusal = encoded(Control::NakReply(unavailable(&nak)));
+            paths.inject(at, paths.sources[other], &refusal);
+            assert_eq!(paths.counters().data_committed, before.data_committed + 1);
+            assert!(paths.stays(), "queued on {queued}, reply at {at:?}");
+        }
+    }
+}
+
+/// The reply to an earlier request changes nothing once the request is
+/// another one, after a repair of a part.
+#[test]
+fn a_reply_to_a_former_request_is_not_taken() {
+    let mut paths = Paths::new(1);
+    let former = paths.lose(&[FRAME, 2 * FRAME]);
+    let repair = stale_frame(9, u32::try_from(FRAME).unwrap(), 900);
+    paths.inject(paths.own[0], paths.source, &repair);
+    paths.rig.sender_stopped = false;
+    let last = |rig: &Rig| *rig.agents.receiver.role.posted_naks().last().unwrap();
+    paths.rig.until(true, |rig| last(rig).range != former.range);
+    for _ in 0..5 {
+        paths.rig.round(true);
+    }
+    paths.rig.sender_stopped = true;
+    let current = last(&paths.rig);
+    assert_eq!(current.range.start, 2 * FRAME);
+    paths.on_groups();
+    paths.reply(THIRD, Control::NakReply(unavailable(&former)));
+    assert!(paths.stays());
+    paths.on_groups();
+    paths.reply(THIRD, Control::NakReply(unavailable(&current)));
+    assert!(!paths.stays());
+}
+
+/// A probe id that two paths have open measures neither of them, on whichever
+/// endpoint the reply comes.
+#[test]
+fn a_reply_to_two_open_probes_is_dropped() {
+    let mut paths = Paths::new(2);
+    paths.on_groups();
+    let (_, _first) = paths.probe(0);
+    let (mut reply, _second) = paths.probe(1);
+    reply.probe_id = paths.rig.agents.receiver.role.same_probe_id(paths.slot);
+    let samples = paths.samples();
+    for at in [paths.own[0], paths.own[1], THIRD] {
+        let before = paths.counters();
+        paths.reply(at, Control::Rttm(reply));
+        only_changed(before, paths.counters(), |c| &mut c.rttm_replies_ignored, 1);
+        assert_eq!(paths.samples(), samples, "at {at:?}");
+    }
+}
+
+/// The image that takes the slot of a closed one gets no reply to it.
+#[test]
+fn a_reply_to_the_former_image_of_a_slot_is_not_taken() {
+    // One slot, so the next image has it.
+    let mut paths = Paths::tuned(
+        1,
+        Some(|config| {
+            config.sessions.max_images = 1;
+            config.sessions.max_pending_challenges = 1;
+            config.sessions.max_pending_per_source = 1;
+            config.sessions.alias_quarantine = 1_000_000_000;
+        }),
+    );
+    let nak = paths.lose_one();
+    let (rttm, _send) = paths.probe(0);
+    paths.reply(paths.own[0], Control::NakReply(unavailable(&nak)));
+    assert!(!paths.stays());
+    let next = Identity {
+        incarnation: 2,
+        ..identity()
+    };
+    let setup = Setup {
+        reliable: true,
+        ..Setup::default()
+    };
+    let own = paths.own[0];
+    let mut slot = None;
+    for _ in 0..100 {
+        paths.rig.reannounce(
+            own,
+            SetupAnnounce {
+                identity: next,
+                ..announce(setup.term_length)
+            },
+        );
+        for _ in 0..50 {
+            paths.rig.round(true);
+        }
+        slot = last_installed(&paths.rig).filter(|slot| *slot != paths.slot);
+        if slot.is_some() {
+            break;
+        }
+    }
+    let slot = slot.unwrap();
+    assert_eq!(slot.slot, paths.slot.slot);
+    paths.on_groups();
+    let _ = paths.rig.agents.receiver.role.awaited_nak(
+        slot,
+        nak.range.start,
+        nak.range.length,
+        paths.rig.now,
+    );
+    for at in [own, THIRD] {
+        paths.reply(at, Control::Rttm(rttm));
+        paths.reply(at, Control::NakReply(unavailable(&nak)));
+    }
+    let role = &paths.rig.agents.receiver.role;
+    assert!(role.has_image(slot));
+    assert_eq!(role.path_samples(Some(slot))[0], 0);
+    assert_eq!(role.loss_counters(slot).unwrap().range_unavailable, 0);
+}
+
+/// Endpoints that are gone leave room for the address of a new one, however
+/// many there were; one that is away for a reset keeps its epoch.
+#[test]
+fn the_addresses_follow_the_endpoints_that_are_open() {
+    let (mut rig, b) = Rig::new(Setup {
+        reliable: true,
+        tune: Some(|config| config.max_endpoints = 4),
+        ..Setup::default()
+    });
+    let _slot = established(&mut rig);
+    let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    for _ in 0..9 {
+        let new = rig.endpoints.open(&rig.links, loopback).unwrap();
+        rig.until(true, |rig| {
+            rig.agents.receiver.role.held_epoch(new).is_some()
+        });
+        let (_, local) = rig.agents.receiver.role.held_epoch(new).unwrap();
+        assert_eq!(rig.endpoints.local_address(new), Some(local));
+        for _ in 0..5 {
+            rig.round(true);
+        }
+        rig.endpoints.retire(&rig.links, new).unwrap();
+        for _ in 0..5 {
+            rig.round(true);
+        }
+    }
+    let before = rig.agents.receiver.role.held_epoch(b).unwrap();
+    rig.endpoints.reset(&rig.links, b).unwrap();
+    for _ in 0..2 {
+        let new = rig.endpoints.open(&rig.links, loopback).unwrap();
+        // No poll: the half of B does not come back.
+        for _ in 0..5 {
+            rig.agents.do_work(&mut rig.halves, rig.now).unwrap();
+        }
+        assert!(rig.agents.receiver.role.held_epoch(new).is_some());
+        assert_eq!(rig.agents.receiver.role.held_epoch(b), Some(before));
+    }
+    rig.until(true, |rig| {
+        rig.agents.receiver.role.held_epoch(b).unwrap().0 != before.0
+    });
+}
+
+/// The slot of the last image installed.
+fn last_installed(rig: &Rig) -> Option<SlotRef> {
+    rig.events.iter().rev().find_map(|event| match event {
+        ImageEvent::Installed { slot, .. } => Some(*slot),
+        _ => None,
+    })
 }
 
 /// A reply is taken from no other place and for no other image: each case
@@ -422,5 +638,135 @@ fn a_misdirected_envelope_leaves_the_sequences_as_they_were() {
         let role = &auth.rig.agents.receiver.role;
         let loss = role.loss_counters(auth.slot).unwrap();
         assert_eq!(loss.range_invalid, 1, "epoch {epoch}");
+    }
+}
+
+/// One of two images of one source and alias, at two endpoints.
+struct Twin {
+    at: EndpointId,
+    slot: SlotRef,
+    identity: Identity,
+    sealer: Option<Sealer>,
+}
+
+/// [`Twin`]s, each authenticated or not.
+fn twins(authenticated: [bool; 2]) -> (Rig, SocketAddr, [Twin; 2]) {
+    let setup = Setup {
+        reliable: true,
+        repairs: false,
+        ..Setup::default()
+    };
+    let (mut rig, b) = Rig::new(setup.again());
+    let first = established(&mut rig);
+    let other = Identity {
+        incarnation: 2,
+        ..identity()
+    };
+    let b2 = rig.second_path(
+        &setup,
+        SetupAnnounce {
+            identity: other,
+            ..announce(setup.term_length)
+        },
+        None,
+    );
+    rig.until(true, |rig| last_installed(rig) != Some(first));
+    rig.sender_stopped = true;
+    let second = last_installed(&rig).unwrap();
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let role = &mut rig.agents.receiver.role;
+    let mut twin = |at, slot, identity, authenticated: bool| {
+        let (channel, pairwise) = auth_keys(role.receiver_of(slot).receiver_id);
+        let sealer = authenticated.then(|| {
+            let (sender, _) = role
+                .authenticate_image(slot, &channel, &pairwise, auth_wall)
+                .unwrap();
+            Sealer::new(&channel, sender, alias()).unwrap()
+        });
+        Twin {
+            at,
+            slot,
+            identity,
+            sealer,
+        }
+    };
+    let twins = [
+        twin(b, first, identity(), authenticated[0]),
+        twin(b2, second, other, authenticated[1]),
+    ];
+    role.receives_groups(&[(b, group(1, PORT)), (b2, group(2, PORT))]);
+    (rig, source, twins)
+}
+
+/// A reply is for the image it names also where another image of the same
+/// source and alias is bound to the endpoint it comes to, and has to meet the
+/// protection of the image it names.
+#[test]
+fn a_binding_of_the_same_source_and_alias_hides_no_other_image() {
+    for authenticated in [[false; 2], [true; 2], [false, true], [true, false]] {
+        for named in 0..2 {
+            let case = format!("{authenticated:?}, image {named}");
+            let (mut rig, source, mut twins) = twins(authenticated);
+            let inject = |rig: &mut Rig, at, bytes: &[u8]| {
+                let receiver = &mut rig.agents.receiver;
+                receiver
+                    .role
+                    .inject_datagram(&receiver.sessions, at, source, bytes, rig.now);
+            };
+            let heard = |rig: &Rig, slot| {
+                let role = &rig.agents.receiver.role;
+                role.loss_counters(slot).unwrap().range_invalid
+            };
+            let arrival = twins[1 - named].at;
+            let mut replies = Vec::new();
+            for twin in &mut twins {
+                let after = stale_frame(9, 64, 32);
+                let after = twin
+                    .sealer
+                    .as_mut()
+                    .map_or(after.clone(), |sealer| sealed(sealer, &after));
+                inject(&mut rig, twin.at, &after);
+                let role = &mut rig.agents.receiver.role;
+                let nak = role.awaited_nak(twin.slot, 0, 64, rig.now).unwrap();
+                assert_eq!(nak.identity, twin.identity);
+                replies.push(encoded(Control::NakReply(NakReply::answering(
+                    &nak,
+                    NakReplyReason::RangeInvalid,
+                ))));
+            }
+            let reply = &replies[named];
+            // Under the key of the image bound here it is not for the other.
+            if let Some(sealer) = &mut twins[1 - named].sealer {
+                let wrong = sealed(sealer, reply);
+                inject(&mut rig, arrival, &wrong);
+                assert_eq!(heard(&rig, twins[named].slot), 0, "{case}");
+            }
+            if let Some(sealer) = &mut twins[named].sealer {
+                let before = rig.agents.receiver.counters();
+                inject(&mut rig, arrival, reply);
+                let after = rig.agents.receiver.counters();
+                only_changed(before, after, |c| &mut c.auth_bare, 1);
+                assert_eq!(heard(&rig, twins[named].slot), 0, "{case}");
+                let sealed_reply = sealed(sealer, reply);
+                inject(&mut rig, arrival, &sealed_reply);
+                assert_eq!(heard(&rig, twins[named].slot), 1, "{case}");
+                // Recorded once, by the image it names.
+                inject(&mut rig, twins[named].at, &sealed_reply);
+            } else {
+                inject(&mut rig, arrival, reply);
+            }
+            assert_eq!(heard(&rig, twins[named].slot), 1, "{case}");
+            assert_eq!(heard(&rig, twins[1 - named].slot), 0, "{case}");
+            // What is bound here is still taken as before.
+            let before = rig.agents.receiver.counters().data_committed;
+            let data = stale_frame(9, 128, 32);
+            let data = twins[1 - named]
+                .sealer
+                .as_mut()
+                .map_or(data.clone(), |sealer| sealed(sealer, &data));
+            inject(&mut rig, arrival, &data);
+            let after = rig.agents.receiver.counters().data_committed;
+            assert_eq!(after, before + 1, "{case}");
+        }
     }
 }

@@ -12,21 +12,21 @@
 //!   family, and only to a path that is bound now with that source.
 //! - An RTTM `REPLY` belongs to the path whose probe it answers, an ERR
 //!   `NAK_REPLY` to the image.
-//! - One target or none: with two that fit, the reply goes the way of any
-//!   other datagram of its endpoint.
+//! - One target or none: where two fit, the reply is dropped.
+//! - The protection of a reply is that of the image it names.
 //!
 //! A reply makes no binding and keeps no path alive, whatever endpoint it
 //! comes to.
 
 use std::net::SocketAddr;
 
-use karyos_protocol::frame::Lane;
-use karyos_protocol::network::{Alias, Control, Datagram, Identity, Receiver, RttmKind, classify};
-
-use super::{
-    EndpointId, Installed, Intake, ReceiverRole, observe_hole, receive_auth, sender_frame_alias,
+use karyos_protocol::network::{
+    Alias, Control, Datagram, Identity, NakReply, Receiver, RttmKind, classify,
 };
+
+use super::{EndpointId, Intake, ReceiverRole, observe_hole, receive_auth, sender_frame_alias};
 use crate::embedded::StreamTerms;
+use crate::rtt::TwoProbes;
 
 /// The image a reply belongs to, by index, and the endpoint of the path it
 /// is handled on.
@@ -34,6 +34,18 @@ use crate::embedded::StreamTerms;
 pub(super) struct ReplyTarget {
     pub(super) image: usize,
     pub(super) endpoint: EndpointId,
+}
+
+/// What the images say of a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Named {
+    /// It belongs here.
+    One(ReplyTarget),
+    /// No image and path of these endpoints fit, or it is no reply: it goes the
+    /// way of any datagram of its endpoint.
+    Nothing,
+    /// More than one fits: it is not taken.
+    TooMany,
 }
 
 /// What a reply says of the request it answers.
@@ -83,53 +95,51 @@ impl<T: StreamTerms> ReceiverRole<T> {
 }
 
 impl<T: StreamTerms> Intake<'_, T> {
-    /// The image and path the reply `control` from `source` belongs to,
-    /// among all images or in `only` that one. Reads only, scans the images
-    /// once and allocates nothing.
-    pub(super) fn reply_target(
-        &self,
-        source: SocketAddr,
-        control: &Control,
-        only: Option<usize>,
-    ) -> Option<ReplyTarget> {
-        let asked = Asked::of(control)?;
-        let boot_id = self.role.sessions.boot_id();
-        if asked.receiver.receiver_boot_id != boot_id {
-            return None;
-        }
+    /// The image and path the reply `control` from `source` belongs to. Reads
+    /// only, passes over the images once and allocates nothing.
+    pub(super) fn named_by(&self, source: SocketAddr, control: &Control) -> Named {
+        let Some(asked) = Asked::of(control) else {
+            return Named::Nothing;
+        };
         let port = self.role.group_port(self.endpoint);
-        let mut found = None;
-        for (index, image) in self.role.images.iter().enumerate() {
-            if only.is_some_and(|only| only != index)
-                || image.identity != asked.identity
-                || image.receiver_id != asked.receiver.receiver_id
-            {
-                continue;
-            }
-            let Some(endpoint) = self.reply_endpoint(image, source, &asked, port) else {
-                continue;
-            };
-            let target = ReplyTarget {
-                image: index,
-                endpoint,
-            };
-            if found.replace(target).is_some() {
-                return None;
+        let mut found = Named::Nothing;
+        for index in 0..self.role.images.len() {
+            match (self.named_in(index, source, &asked, port), found) {
+                (Named::Nothing, _) => {}
+                (one @ Named::One(_), Named::Nothing) => found = one,
+                _ => return Named::TooMany,
             }
         }
         found
     }
 
-    /// The endpoint of the path of `image` that a reply from `source` is
-    /// handled on: the one it came to when `image` has a path there that
-    /// fits, else one with the same `port`.
-    fn reply_endpoint(
+    /// [`Self::named_by`] for the image at `index` alone.
+    pub(super) fn named_by_in(&self, index: usize, source: SocketAddr, control: &Control) -> Named {
+        Asked::of(control).map_or(Named::Nothing, |asked| {
+            self.named_in(index, source, &asked, self.role.group_port(self.endpoint))
+        })
+    }
+
+    /// The path of the image at `index` that the reply to `asked` from
+    /// `source` is handled on: one of this endpoint, or of another with the
+    /// same `port`. A `NAK_REPLY` prefers this endpoint.
+    fn named_in(
         &self,
-        image: &Installed<T>,
+        index: usize,
         source: SocketAddr,
         asked: &Asked,
         port: Option<(u16, bool)>,
-    ) -> Option<EndpointId> {
+    ) -> Named {
+        let receiver_boot_id = self.role.sessions.boot_id();
+        let Some(image) = self.role.images.get(index).filter(|image| {
+            let receiver = Receiver {
+                receiver_boot_id,
+                receiver_id: image.receiver_id,
+            };
+            image.identity == asked.identity && receiver == asked.receiver
+        }) else {
+            return Named::Nothing;
+        };
         let paths = self.role.sessions.paths();
         let fits = |path: usize| {
             let key = paths.key(image.slot, path)?;
@@ -143,39 +153,46 @@ impl<T: StreamTerms> Intake<'_, T> {
                         .is_none());
             (key.source == source && key.alias == asked.alias && near).then_some(key.endpoint)
         };
-        if let Some(probe_id) = asked.probe {
-            return image.rtt.probing(probe_id).and_then(fits);
-        }
         let mut bound = (0..usize::from(self.role.path_config.max_paths)).filter_map(fits);
-        let first = bound.next()?;
-        Some(if first == self.endpoint {
-            first
-        } else {
-            bound
-                .find(|endpoint| *endpoint == self.endpoint)
-                .unwrap_or(first)
+        let endpoint = match asked.probe {
+            Some(probe_id) => match image.rtt.probing(probe_id) {
+                Ok(path) => path.and_then(fits),
+                Err(TwoProbes) if bound.next().is_some() => return Named::TooMany,
+                Err(TwoProbes) => None,
+            },
+            None => bound.next().map(|first| {
+                bound
+                    .find(|endpoint| *endpoint == self.endpoint)
+                    .unwrap_or(first)
+            }),
+        };
+        endpoint.map_or(Named::Nothing, |endpoint| {
+            Named::One(ReplyTarget {
+                image: index,
+                endpoint,
+            })
         })
     }
 
-    /// The authenticated image and path that the reply in the envelope
-    /// `bytes` names, for an envelope whose binding is not on this endpoint.
-    /// The frames are read before their tag only to choose the one image
-    /// whose key then checks them; `None` for anything but a reply.
-    pub(super) fn sealed_reply_target(
+    /// The authenticated image, by index, that the reply in the envelope
+    /// `bytes` names: the one whose key is to check it. `None` for anything
+    /// but a reply, without a look at the images.
+    pub(super) fn sealed_reply_image(
         &self,
         source: SocketAddr,
         alias: Alias,
         bytes: &[u8],
-    ) -> Option<ReplyTarget> {
-        let Ok(Datagram::Control(control)) = classify(receive_auth::envelope_control(bytes)?)
-        else {
+    ) -> Option<usize> {
+        let Ok(Datagram::Control(control)) = classify(receive_auth::envelope_reply(bytes)?) else {
             return None;
         };
         if sender_frame_alias(&control) != Some(alias) {
             return None;
         }
-        self.reply_target(source, &control, None)
-            .filter(|target| self.target_authenticated(*target))
+        match self.named_by(source, &control) {
+            Named::One(target) if self.target_authenticated(target) => Some(target.image),
+            _ => None,
+        }
     }
 
     /// Whether the image of `target` is authenticated.
@@ -186,50 +203,58 @@ impl<T: StreamTerms> Intake<'_, T> {
             .is_some_and(|image| image.auth.is_some())
     }
 
-    /// Tells the image of `target` which hole of `lane` is open now, after the
-    /// DATA that came before a reply: the reply counts only if its range still
-    /// is.
-    fn look_again(&mut self, target: ReplyTarget, lane: Lane) {
+    /// Tells the image of `target` which hole is open now, after the DATA that
+    /// came before `reply`, if `reply` answers its outstanding request: that
+    /// request can be repaired by now, in whole or in part.
+    fn look_again(&mut self, target: ReplyTarget, reply: &NakReply) {
         let ReceiverRole {
             images,
             counters,
             trace,
             ..
         } = &mut *self.role;
-        if let Some(image) = images.get_mut(target.image).filter(|image| image.reliable) {
-            observe_hole(image, counters, trace, lane, self.now);
+        if let Some(image) = images
+            .get_mut(target.image)
+            .filter(|image| image.reliable && image.loss.answers(reply))
+        {
+            observe_hole(image, counters, trace, reply.range.lane, self.now);
         }
     }
 
-    /// Handles `control` on the path of its `target`, or on this endpoint
+    /// Handles `control` on the path it is `named` for, or on this endpoint
     /// without one. The DATA queued before it goes first, so a reply never
     /// overtakes it: that of the path, and for a `NAK_REPLY` that of every
-    /// path of the image from `source`, any of which can hold the repair.
-    pub(super) fn control_at(
-        &mut self,
-        source: SocketAddr,
-        control: Control,
-        target: Option<ReplyTarget>,
-    ) {
+    /// path of the image, any of which can hold the repair.
+    pub(super) fn control_at(&mut self, source: SocketAddr, control: Control, named: Named) {
         let arrival = self.endpoint;
-        if let Some(target) = target {
-            if matches!(control, Control::NakReply(_))
-                && let Some(slot) = self.role.images.get(target.image).map(|image| image.slot)
-            {
+        let target = match named {
+            Named::One(target) => target,
+            Named::Nothing => {
+                self.drain_own_queue();
+                self.control(source, control);
+                return;
+            }
+            Named::TooMany => {
+                self.role.count(match control {
+                    Control::NakReply(_) => |c| &mut c.nak_replies_unbound,
+                    _ => |c| &mut c.rttm_replies_ignored,
+                });
+                return;
+            }
+        };
+        if let Control::NakReply(reply) = &control {
+            if let Some(slot) = self.role.images.get(target.image).map(|image| image.slot) {
                 for path in 0..usize::from(self.role.path_config.max_paths) {
-                    let key = self.role.sessions.paths().key(slot, path);
-                    if let Some(key) = key.filter(|key| key.source == source) {
+                    if let Some(key) = self.role.sessions.paths().key(slot, path) {
                         self.endpoint = key.endpoint;
                         self.drain_own_queue();
                     }
                 }
             }
-            self.endpoint = target.endpoint;
+            self.look_again(target, reply);
         }
+        self.endpoint = target.endpoint;
         self.drain_own_queue();
-        if let (Some(target), Control::NakReply(reply)) = (target, &control) {
-            self.look_again(target, reply.range.lane);
-        }
         self.control(source, control);
         self.endpoint = arrival;
     }

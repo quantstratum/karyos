@@ -803,16 +803,19 @@ pub(crate) fn envelope_alias(bytes: &[u8]) -> Option<Alias> {
     })
 }
 
-/// The inner frames of an envelope no longer than one control can be, read
-/// before their tag only to choose the image whose key checks it; `None` for
-/// a longer datagram, or one with no room for them.
-pub(crate) fn envelope_control(bytes: &[u8]) -> Option<&[u8]> {
+/// The inner frame of an envelope that can hold a reply to a receiver, by its
+/// length and frame type; `None` for any other datagram.
+pub(crate) fn envelope_reply(bytes: &[u8]) -> Option<&[u8]> {
+    use karyos_protocol::frame::FrameType;
     use karyos_protocol::protection::hmac_sha256::{HEADER_LEN, TAG_LEN};
 
     let end = bytes.len().checked_sub(TAG_LEN)?;
-    bytes
+    let frame = bytes
         .get(HEADER_LEN..end)
-        .filter(|frames| frames.len() <= karyos_protocol::network::MAX_CONTROL_LENGTH)
+        .filter(|frame| frame.len() <= karyos_protocol::network::MAX_CONTROL_LENGTH)?;
+    let frame_type = u16::from_le_bytes(frame.get(6..8)?.try_into().ok()?);
+    let reply = [FrameType::Err.code(), FrameType::Rttm.code()].contains(&frame_type);
+    reply.then_some(frame)
 }
 
 /// The process's monotonic clock in nanoseconds, for the in-band epoch
