@@ -516,6 +516,37 @@ fn route_mtu_is_measured_on_loopback_and_none_when_connect_fails() {
     assert_eq!(socket.route_mtu(&RouteAddr::new(broadcast)), None);
 }
 
+/// karyos#1706: the route MTU of a group is measured over the interface that
+/// carries what the socket sends to it: here `lo`, by the address the socket is
+/// bound to or by the interface it joined on, also on a duplicate. Two
+/// interfaces of different MTU, and IPv6, are in the privileged gate.
+#[test]
+fn route_mtu_of_a_group_is_that_of_its_interface() {
+    let read = |name: &str| {
+        let text = std::fs::read_to_string(format!("/sys/class/net/lo/{name}")).unwrap();
+        text.trim().parse::<u32>().unwrap()
+    };
+    let group = Ipv4Addr::new(239, 255, 81, 2);
+    let route = RouteAddr::new(SocketAddr::from((group, 9)));
+    // The kernel gives an IPv4 route at most 65,535, one less than `lo` has.
+    let mtu = Some(read("mtu").min(u32::from(u16::MAX)));
+    let (mut bound, _) = open_ipv4();
+    assert_eq!(bound.route_mtu(&route), mtu, "bound");
+    for interface in [
+        InterfaceSel::Address(Ipv4Addr::LOCALHOST),
+        InterfaceSel::Index(read("ifindex")),
+    ] {
+        let mut wanted = config(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+        wanted.multicast = Some(MulticastConfig::new(group.into(), interface));
+        let mut joined = LinuxSocket::new();
+        joined.open(&wanted).unwrap();
+        let mut duplicate = joined.try_clone().unwrap();
+        for socket in [&mut joined, &mut duplicate] {
+            assert_eq!(socket.route_mtu(&route), mtu, "{interface:?}");
+        }
+    }
+}
+
 /// Section 4.3 and 4.4: the data calls allocate nothing, batched, single
 /// or receiving.
 #[test]
