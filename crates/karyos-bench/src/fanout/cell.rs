@@ -12,8 +12,14 @@
 //! skip more, so many skipped ones mean that the others are no fair sample. A read
 //! can also begin late, for example because its thread was not running. It stays in
 //! the sample; how late they were is recorded, with the number of those that were
-//! later than [`LATE`]. The writer has slots too, each with its instant at the
-//! begin, and prepares the rows before it.
+//! later than [`LATE`].
+//!
+//! **What the writer did.** All slots of the reads together are the window. The writer
+//! has slots in the same window, each with its instant in the middle, and prepares the
+//! rows before it. At the begin of the window no publication is due, so the writer has
+//! half a slot to take notice of it. A publication counts as made if it was complete before the end of
+//! the window. Every other slot was skipped, also if the writer never ran. The first
+//! publication, which the reads wait for, is made before the window and has no slot.
 //!
 //! **What is counted.** The driver makes [`ACK_READ_ATTEMPTS`] attempts, one after
 //! the other, and then reports the sender as pending. `without_value` counts those
@@ -36,8 +42,8 @@
 use std::fmt;
 use std::hint::{black_box, spin_loop};
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -103,13 +109,15 @@ pub struct Outcome {
     pub snapshot: Option<Quantiles>,
     /// Nanoseconds until the rows, of the same reads.
     pub rows: Option<Quantiles>,
-    /// Publications meanwhile.
+    /// The time of all slots of the reads, in nanoseconds: the window.
+    pub window_ns: u64,
+    /// Slots of the writer in the window; 0 if it publishes without a pause.
+    pub scheduled_writes: u64,
+    /// Publications that were complete in the window.
     pub published: u64,
-    /// The time of all slots, in nanoseconds.
-    pub elapsed_ns: u64,
-    /// Publications not made because their instant had passed.
+    /// Slots of the writer without one.
     pub skipped_writes: u64,
-    /// Publications that began later than [`LATE`] after their instant.
+    /// Of the publications, those that began later than [`LATE`] after their instant.
     pub late_writes: u64,
 }
 
@@ -125,7 +133,7 @@ impl Outcome {
     pub fn writes_per_second(&self) -> u64 {
         u128::from(self.published)
             .saturating_mul(1_000_000_000)
-            .checked_div(u128::from(self.elapsed_ns))
+            .checked_div(u128::from(self.window_ns))
             .map_or(0, |rate| u64::try_from(rate).unwrap_or(u64::MAX))
     }
 
@@ -153,6 +161,8 @@ impl Outcome {
             ("without_value", tally.without_value),
             ("gave_up", tally.gave_up),
             ("with_value", self.with_value()),
+            ("window_ns", self.window_ns),
+            ("scheduled_writes", self.scheduled_writes),
             ("published", self.published),
             ("writes_per_second", self.writes_per_second()),
             ("skipped_writes", self.skipped_writes),
@@ -196,8 +206,9 @@ impl fmt::Display for Outcome {
         )?;
         writeln!(
             f,
-            "  {} publications, {} in a second; {} skipped, {} late",
+            "  {} publications of {} scheduled, {} in a second; {} skipped, {} late",
             self.published,
+            self.scheduled_writes,
             self.writes_per_second(),
             self.skipped_writes,
             self.late_writes
@@ -277,7 +288,7 @@ fn whole(rows: &[MembershipRow], config: &Config, epoch: u64) -> bool {
 struct Slots {
     /// At least 1.
     period: u64,
-    /// `None` for the begin of each slot.
+    /// `None` for the middle of each slot.
     seed: Option<u64>,
 }
 
@@ -286,7 +297,7 @@ impl Slots {
     fn instant(&self, slot: u64) -> u64 {
         // The word that the generator with this seed gives at this place.
         const STEP: u64 = 0x9e37_79b9_7f4a_7c15;
-        let phase = self.seed.map_or(0, |seed| {
+        let phase = self.seed.map_or(self.period / 2, |seed| {
             let state = seed.wrapping_add(slot.wrapping_mul(STEP));
             SplitMix64::new(state).next_u64() % self.period
         });
@@ -304,59 +315,94 @@ impl Slots {
     }
 }
 
-/// What the writer says while it works.
+/// What the threads tell each other.
 #[derive(Debug, Default)]
-struct Writer {
+struct Signals {
+    /// The first publication is made.
+    ready: AtomicBool,
+    /// The begin of the window.
+    begin: OnceLock<Instant>,
+    /// The window is over and the reads are done.
     stop: AtomicBool,
-    published: AtomicU64,
-    skipped: AtomicU64,
-    late: AtomicU64,
 }
 
-fn publish(
-    mut members: Memberships,
-    config: Config,
-    writer: &Writer,
-) -> Result<(), MembershipError> {
-    let slots = Slots {
-        period: config.period_ns.max(1),
+/// What the writer did in the window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Writes {
+    published: u64,
+    late: u64,
+}
+
+/// Changes the rows and publishes them as `epoch` once `wait` says so; `false` if it
+/// says no.
+fn publish_one(
+    members: &mut Memberships,
+    config: &Config,
+    epoch: u64,
+    wait: impl FnOnce() -> bool,
+) -> Result<bool, MembershipError> {
+    for slot in 0..config.changed {
+        for lane in (0..Lane::COUNT).filter_map(|lane| Lane::try_new(lane).ok()) {
+            members.prove(served(slot), lane, run_at(epoch))?;
+        }
+    }
+    if !wait() {
+        return Ok(false);
+    }
+    members.publish(Applied {
+        epoch,
+        positions: [epoch; 4],
+        in_flight: epoch,
+    });
+    Ok(true)
+}
+
+/// The slots of the writer; `None` if it publishes without a pause.
+fn write_slots(config: &Config) -> Option<Slots> {
+    (config.period_ns > 0).then_some(Slots {
+        period: config.period_ns,
         seed: None,
-    };
-    let begin = Instant::now();
-    let (mut epoch, mut slot) = (0_u64, 0_u64);
+    })
+}
+
+/// Publishes from epoch 2 on until `stop`, and counts what was complete within
+/// `window`. `clock` gives the nanoseconds since the begin of the window.
+fn publish(
+    members: &mut Memberships,
+    config: &Config,
+    window: u64,
+    clock: impl Fn() -> u64,
+    stop: impl Fn() -> bool,
+) -> Result<Writes, MembershipError> {
+    let slots = write_slots(config);
+    let mut writes = Writes::default();
+    let (mut epoch, mut from) = (1_u64, 0_u64);
     loop {
         epoch = epoch.wrapping_add(1);
-        for slot in 0..config.changed {
-            for lane in (0..Lane::COUNT).filter_map(|lane| Lane::try_new(lane).ok()) {
-                members.prove(served(slot), lane, run_at(epoch))?;
+        let mut lateness = 0;
+        let made = publish_one(members, config, epoch, || {
+            if let Some(slots) = &slots {
+                let slot = slots.next(from, clock());
+                from = slot.saturating_add(1);
+                let instant = slots.instant(slot);
+                let mut now = clock();
+                while now < instant && !stop() {
+                    spin_loop();
+                    now = clock();
+                }
+                lateness = now.saturating_sub(instant);
+            }
+            !stop()
+        })?;
+        if !made {
+            return Ok(writes);
+        }
+        if clock() < window {
+            bump(&mut writes.published);
+            if lateness > nanos(LATE) {
+                bump(&mut writes.late);
             }
         }
-        // The first one is made at once: the reads wait for it.
-        if config.period_ns > 0 && epoch > 1 {
-            let next = slots.next(slot, nanos(begin.elapsed()));
-            writer
-                .skipped
-                .fetch_add(next.saturating_sub(slot), Ordering::Relaxed);
-            slot = next.saturating_add(1);
-            let instant = slots.instant(next);
-            let mut now = nanos(begin.elapsed());
-            while now < instant && !writer.stop.load(Ordering::Relaxed) {
-                spin_loop();
-                now = nanos(begin.elapsed());
-            }
-            if now.saturating_sub(instant) > nanos(LATE) {
-                writer.late.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        if writer.stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        members.publish(Applied {
-            epoch,
-            positions: [epoch; 4],
-            in_flight: epoch,
-        });
-        writer.published.store(epoch, Ordering::Release);
     }
 }
 
@@ -434,10 +480,25 @@ struct Times {
     rows: Vec<u64>,
 }
 
-/// One read as the driver makes it, and on until [`GIVE_UP`]. Its value, if any, and
-/// the rows go through `check` after the last time is taken.
+impl Times {
+    /// With room for `reads` of them, so that no read waits for more.
+    fn with_room_for(reads: u64) -> Result<Self, BenchError> {
+        let reads = usize::try_from(reads).unwrap_or(usize::MAX);
+        let mut times = Self::default();
+        for all in [&mut times.lateness, &mut times.snapshot, &mut times.rows] {
+            all.try_reserve_exact(reads)
+                .map_err(|cause| error("room for the times", cause))?;
+        }
+        Ok(times)
+    }
+}
+
+/// One read as the driver makes it, and on until [`GIVE_UP`]. It was due at `due`. Its
+/// value, if any, and the rows go through `check`. Everything is noted down after the
+/// last time is taken.
 fn read(
     cell: &AppliedEpoch,
+    due: Instant,
     tally: &mut Tally,
     times: &mut Times,
     check: impl FnOnce(Applied, &[MembershipRow]) -> bool,
@@ -458,11 +519,14 @@ fn read(
         || first.elapsed() >= GIVE_UP,
     );
     let snapshot = first.elapsed();
+    let lateness = nanos(begin.saturating_duration_since(due));
     let Some(applied) = found else {
+        times.lateness.push(lateness);
         return true;
     };
     let rows: Vec<MembershipRow> = black_box(copied.rows().collect());
     let all = begin.elapsed();
+    times.lateness.push(lateness);
     times.snapshot.push(nanos(snapshot));
     times.rows.push(nanos(all));
     check(applied, &rows)
@@ -485,66 +549,73 @@ pub fn run(config: Config) -> Result<Outcome, BenchError> {
             "fanout-cell: no more rows can change than there are destinations".into(),
         ));
     }
-    let members = members(config.destinations).map_err(|cause| error("the rows", cause))?;
+    let mut times = Times::with_room_for(config.reads)?;
+    let mut members = members(config.destinations).map_err(|cause| error("the rows", cause))?;
     let cell = Arc::clone(members.cell());
-    let writer = Arc::new(Writer::default());
+    let window = config.reads.saturating_mul(config.read_period_ns);
+    let signals = Arc::new(Signals::default());
     let thread = {
-        let writer = Arc::clone(&writer);
+        let signals = Arc::clone(&signals);
+        let stop = move |signals: &Signals| signals.stop.load(Ordering::Relaxed);
         thread::Builder::new()
             .name("fanout-cell".into())
-            .spawn(move || publish(members, config, &writer))
+            .spawn(move || {
+                publish_one(&mut members, &config, 1, || true)?;
+                signals.ready.store(true, Ordering::Release);
+                let begin = signals.begin.wait();
+                let clock = || nanos(begin.elapsed());
+                publish(&mut members, &config, window, clock, || stop(&signals))
+            })
             .map_err(|cause| error("writer thread", cause))?
     };
-    while writer.published.load(Ordering::Acquire) == 0 && !thread.is_finished() {
+    while !signals.ready.load(Ordering::Acquire) && !thread.is_finished() {
         thread::yield_now();
     }
-    let counts = || {
-        [&writer.published, &writer.skipped, &writer.late]
-            .map(|count| count.load(Ordering::Acquire))
+    let begin = *signals.begin.get_or_init(Instant::now);
+    let clock = || nanos(begin.elapsed());
+    let wait_until = |instant: u64| {
+        while clock() < instant {
+            spin_loop();
+        }
     };
     let slots = Slots {
         period: config.read_period_ns,
         seed: Some(config.seed),
     };
-    let (mut tally, mut times, mut whole_reads) = (Tally::default(), Times::default(), true);
-    let (mut from, mut completed, mut late) = (0_u64, 0_u64, 0_u64);
-    let before = counts();
-    let begin = Instant::now();
+    let (mut tally, mut whole_reads, mut from) = (Tally::default(), true, 0_u64);
     while from < config.reads {
-        let slot = slots.next(from, nanos(begin.elapsed()));
+        let slot = slots.next(from, clock());
         if slot >= config.reads {
             break;
         }
         from = slot.saturating_add(1);
         let instant = slots.instant(slot);
-        let mut now = nanos(begin.elapsed());
-        while now < instant {
-            spin_loop();
-            now = nanos(begin.elapsed());
-        }
-        bump(&mut completed);
-        let lateness = now.saturating_sub(instant);
-        times.lateness.push(lateness);
-        if lateness > nanos(LATE) {
-            bump(&mut late);
-        }
-        whole_reads &= read(&cell, &mut tally, &mut times, |applied, rows| {
+        // An instant that the clock cannot name is never reached either.
+        let due = begin
+            .checked_add(Duration::from_nanos(instant))
+            .unwrap_or(begin);
+        wait_until(instant);
+        whole_reads &= read(&cell, due, &mut tally, &mut times, |applied, rows| {
             let epoch = applied.epoch;
             whole(rows, &config, epoch)
                 && applied.positions == [epoch; 4]
                 && applied.in_flight == epoch
         });
     }
-    let (elapsed, after) = (begin.elapsed(), counts());
-    writer.stop.store(true, Ordering::Relaxed);
-    thread
+    // The last read can be done before the last slots of the writer.
+    wait_until(window);
+    signals.stop.store(true, Ordering::Relaxed);
+    let writes = thread
         .join()
         .map_err(|_| BenchError("the writer thread panicked".into()))?
         .map_err(|cause| error("the rows", cause))?;
     if !whole_reads {
         return Err(BenchError("a read mixed two publications".into()));
     }
-    let ([published, skipped_writes, late_writes], [published0, skipped0, late0]) = (after, before);
+    let completed = u64::try_from(times.lateness.len()).unwrap_or(u64::MAX);
+    let late = times.lateness.iter().filter(|by| **by > nanos(LATE));
+    let late = u64::try_from(late.count()).unwrap_or(u64::MAX);
+    let scheduled_writes = write_slots(&config).map_or(0, |slots| slots.next(0, window));
     Ok(Outcome {
         config,
         completed,
@@ -554,10 +625,11 @@ pub fn run(config: Config) -> Result<Outcome, BenchError> {
         tally,
         snapshot: Quantiles::of(times.snapshot),
         rows: Quantiles::of(times.rows),
-        published: published.saturating_sub(published0),
-        elapsed_ns: nanos(elapsed),
-        skipped_writes: skipped_writes.saturating_sub(skipped0),
-        late_writes: late_writes.saturating_sub(late0),
+        window_ns: window,
+        scheduled_writes,
+        published: writes.published,
+        skipped_writes: scheduled_writes.saturating_sub(writes.published),
+        late_writes: writes.late,
     })
 }
 
@@ -634,11 +706,11 @@ mod tests {
             different += u32::from(instant != of(8).instant(slot));
         }
         assert!(different > 900, "{different}");
-        let begins = Slots {
+        let middles = Slots {
             period: 100,
             seed: None,
         };
-        assert_eq!([0, 1, 7].map(|slot| begins.instant(slot)), [0, 100, 700]);
+        assert_eq!([0, 1, 7].map(|slot| middles.instant(slot)), [50, 150, 750]);
     }
 
     /// The next slot is the first one whose instant has not passed, whatever the
@@ -677,9 +749,13 @@ mod tests {
                 in_flight: 3,
             };
             members.publish(applied);
+            // Both are noted as late, the one without a value too.
+            let due = Instant::now();
+            thread::sleep(LATE * 2);
             let rows = usize::from(destinations) * 2;
             assert!(read(
                 members.cell(),
+                due,
                 &mut tally,
                 &mut times,
                 |found, got| { found == applied && got.len() == rows }
@@ -690,14 +766,59 @@ mod tests {
 
             members.cell().stall_writer();
             let never = |_: Applied, _: &[MembershipRow]| panic!("there is no value");
-            assert!(read(members.cell(), &mut tally, &mut times, never));
+            assert!(read(members.cell(), due, &mut tally, &mut times, never));
             assert_eq!((times.snapshot.len(), times.rows.len()), (1, 1));
             assert_eq!((tally.without_value, tally.gave_up), (1, 1));
+            assert_eq!(times.lateness.len(), 2);
+            assert!(times.lateness.iter().all(|by| *by >= nanos(LATE * 2)));
             let told = u64::from(destinations > 0);
             assert_eq!(
                 (tally.first_in_progress, tally.first_untold),
                 (told, 1 - told)
             );
         }
+    }
+
+    /// The writer over a window of ten slots of 1 ms, with a clock that goes on by
+    /// 100 ns each time it is asked and jumps from `leaves` to `returns` once: then
+    /// the thread did not run. It is stopped at the first look after the window.
+    fn writes(leaves: u64, returns: u64) -> (Writes, u64) {
+        const WINDOW: u64 = 10_000_000;
+        let config = Config {
+            reads: 10,
+            read_period_ns: 1_000_000,
+            seed: 1,
+            period_ns: 1_000_000,
+            destinations: 1,
+            changed: 1,
+        };
+        let time = std::cell::Cell::new(0);
+        let clock = || {
+            let now = time.get();
+            let away = now < returns && now + 100 > leaves;
+            time.set(if away { returns } else { now + 100 });
+            now
+        };
+        let mut members = members(1).unwrap();
+        let writes = publish(&mut members, &config, WINDOW, clock, || time.get() > WINDOW);
+        (
+            writes.unwrap(),
+            write_slots(&config).unwrap().next(0, WINDOW),
+        )
+    }
+
+    /// Every slot in the window is a publication in it or was skipped, wherever the
+    /// writer was away.
+    #[test]
+    fn the_slots_of_the_writer_are_those_of_the_window() {
+        let made = |published, late| (Writes { published, late }, 10);
+        // Never away: the publication before the window costs no slot.
+        assert_eq!(writes(u64::MAX, 0), made(10, 0));
+        // It did not run in the window at all.
+        assert_eq!(writes(0, 20_000_000), made(0, 0));
+        // Away while it waited for slot 3, until slot 5: 3 is late, 4 and 5 are gone.
+        assert_eq!(writes(2_700_000, 5_700_000), made(8, 1));
+        // The same, and it came back after the end: 3 to 9 are gone.
+        assert_eq!(writes(2_700_000, 10_700_000), made(3, 0));
     }
 }

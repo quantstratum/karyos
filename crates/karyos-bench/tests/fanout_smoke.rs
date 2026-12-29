@@ -138,6 +138,12 @@ fn the_cell_is_read_whole_or_not_at_all() {
         // How many were made, and whether anything was published meanwhile, is up to
         // the scheduler of the host.
         assert_eq!(outcome.completed + outcome.skipped, config.reads);
+        if period_ns > 0 {
+            let writes = outcome.published + outcome.skipped_writes;
+            assert_eq!(writes, outcome.window_ns.div_ceil(period_ns));
+            assert_eq!(writes, outcome.scheduled_writes);
+        }
+        assert!(outcome.late_writes <= outcome.published);
         assert_eq!(outcome.snapshot.is_some(), outcome.with_value() > 0);
         assert_eq!(outcome.rows.is_some(), outcome.with_value() > 0);
         assert!(tally.gave_up <= tally.without_value && tally.without_value <= outcome.completed);
