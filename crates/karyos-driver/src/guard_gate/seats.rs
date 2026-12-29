@@ -591,13 +591,6 @@ impl GuardGate {
             .is_some_and(|seats| std::mem::take(&mut seats.defied))
     }
 
-    /// The membership at `seat`.
-    #[cfg(test)]
-    pub(crate) fn member_at(&self, seat: usize) -> Option<MembershipId> {
-        let member = self.seats.as_ref()?.members.get(seat)?;
-        member.map(|(_, membership)| membership)
-    }
-
     /// Whether the gate is one over several destinations.
     pub(crate) const fn seated(&self) -> bool {
         self.seats.is_some()

@@ -571,7 +571,7 @@ pub(super) struct Fanout {
     /// another one.
     ///
     /// [`Membership::members_until`]: crate::membership::Membership::members_until
-    pub(super) members_noted: Option<(u64, u64)>,
+    members_noted: Option<(u64, u64)>,
     /// How each target's repair path is built, once the publication repairs
     /// (MD-8): a destination added later gets its own.
     repair: Option<(
@@ -1741,6 +1741,22 @@ impl<T: StreamTerms> Outbound<T> {
                 None => {
                     let _ = guard.end_seat(seat);
                 }
+            }
+        }
+    }
+
+    /// The table of members is another one: the memberships of the one before ended.
+    /// A slot and a generation are of one table, so what this one says is compared with
+    /// none of them.
+    pub(super) fn forget_members(&mut self) {
+        let Some(fanout) = self.fanout.as_deref_mut() else {
+            return;
+        };
+        fanout.members_noted = None;
+        for target in &mut fanout.targets {
+            target.member = None;
+            if let (Some(seat), Some(guard)) = (target.seat, self.guard.as_deref_mut()) {
+                let _ = guard.end_seat(seat);
             }
         }
     }

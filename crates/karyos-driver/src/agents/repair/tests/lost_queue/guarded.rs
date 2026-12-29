@@ -9,6 +9,9 @@ use super::*;
 
 const SECOND: u64 = 1_000_000_000;
 
+/// The slot of a membership, whether it is served, and its last run.
+type Row = (u32, bool, Option<(u64, u64)>);
+
 struct Guarded {
     rig: LostRig,
     word: Arc<karyos_client::HeapWords>,
@@ -66,6 +69,16 @@ impl Guarded {
         let _ = self.cell.try_read_rows(&mut rows).unwrap();
         let run = rows.rows().next().unwrap().runs[0]?;
         Some((run.from(), run.to()))
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let mut rows = karyos_sys::applied_epoch::CopiedRows::with_room_for(&self.cell);
+        let _ = self.cell.try_read_rows(&mut rows).unwrap();
+        let of = |row: karyos_sys::applied_epoch::MembershipRow| {
+            let run = row.runs[0].map(|run| (run.from(), run.to()));
+            (row.membership.slot, row.served, run)
+        };
+        rows.rows().map(of).collect()
     }
 
     fn in_flight(&self) -> Option<u64> {
@@ -212,19 +225,36 @@ fn a_denied_first_send_proves_nothing_whatever_its_report_says() {
     }
 }
 
-/// Another table of members is looked at, also when it changed as often as the one
-/// before it.
+/// The members of another table are others, also when it changed as often as the one
+/// before it, and also when a receiver has the slot and the generation that another
+/// one had there: what was proven for that one is not its own. In the last table nobody
+/// is at the destination, and the one before is served no more all the same.
 #[test]
-fn another_table_of_members_is_looked_at() {
-    let mut guarded = Guarded::new(&[destination(0)]);
-    let slot = |guarded: &Guarded| {
-        let gate = guarded.rig.outbound.guard_gate().unwrap();
-        gate.member_at(0).unwrap().slot
-    };
-    assert_eq!(slot(&guarded), 0);
-    guarded.rig.outbound.attach_membership(members([1, 0]));
-    guarded.rig.serve();
-    assert_eq!(slot(&guarded), 1);
+fn the_members_of_another_table_begin_with_nothing() {
+    const SENT: u64 = 2 * 1_056;
+    for (boot, order) in [(7, [1, 0]), (9, [0, 1]), (9, [1, 1])] {
+        let mut guarded = Guarded::new(&[destination(0)]);
+        let _ = karyos_sys::guard::close(&guarded.word.words()[0]).unwrap();
+        guarded.rig.serve();
+        assert_eq!(guarded.rows(), [(0, true, Some((0, SENT)))]);
+
+        let mut guarded = Guarded::new(&[destination(0)]);
+        guarded.rig.outbound.attach_membership(members(boot, order));
+        guarded.rig.serve();
+        guarded.rig.now += SECOND;
+        guarded.rig.round();
+        let _ = karyos_sys::guard::close(&guarded.word.words()[0]).unwrap();
+        guarded.rig.serve();
+        let mut rows = guarded.rows();
+        rows.sort_unstable();
+        let mut expected = vec![(0, false, Some((0, SENT)))];
+        if order.contains(&0) {
+            let slot = u32::from(order[0]);
+            expected.push((slot, true, Some((SENT, SENT + 1_056))));
+        }
+        expected.sort_unstable();
+        assert_eq!(rows, expected, "{boot} {order:?}");
+    }
 }
 
 /// The same queue takes nothing more until that reset, also when its backend

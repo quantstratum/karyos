@@ -1944,9 +1944,9 @@ impl GuardGate {
     /// provably left (karyos#1635): a repair there may be a first exposure.
     /// `None`: everything in it was sent, and its repair is a repeat.
     ///
-    /// Over several destinations nothing is noted yet of what provably left to
-    /// each, so all of it is taken for a first exposure: what left to another
-    /// destination proves nothing for this one (ADR-0151, 1.3 and 3.8).
+    /// Over several destinations all of it is taken for a first exposure, also what
+    /// is proven for the one served: that is stricter than it has to be, as ADR-0151,
+    /// 3.8 allows. What left to another one proves nothing for it (1.3).
     pub(crate) fn unsent(&self, lane: usize, from: u64, to: u64) -> Option<(u64, u64)> {
         if self.seats.is_some() {
             return Some((from, to));
@@ -2178,7 +2178,8 @@ impl LaneGate for GuardGate {
         }
         let epoch = state.epoch;
         // The probe asks the gate's rule, so a lane closed by its guard
-        // aborts and publishes here as at an exposure (one Acquire load).
+        // aborts here as at an exposure (one Acquire load). When the close is
+        // published, `apply_close` says.
         let observed = self.load();
         if observed != Some(GuardState { epoch, open: true }) {
             self.deny_guard(lane, observed);
