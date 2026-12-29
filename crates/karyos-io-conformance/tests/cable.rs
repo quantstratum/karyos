@@ -193,7 +193,7 @@ impl Harness for Bench {
                 stands.send(()).unwrap();
                 std::thread::sleep(Duration::from_secs(2));
             });
-            still.recv().unwrap();
+            still.recv_timeout(self.limit).unwrap();
         }
         done
     }
