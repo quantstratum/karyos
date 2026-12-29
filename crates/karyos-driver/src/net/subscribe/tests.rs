@@ -1237,6 +1237,28 @@ fn paired_paths_must_leave_through_distinct_interfaces() {
     );
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn paired_paths_off_linux_checks_known_egresses_when_source_is_none() {
+    use super::super::subscribe::paired_paths_on_distinct_interfaces_with;
+
+    let route = |address: IpAddr| match address {
+        IpAddr::V4(v4) => Some(u32::from(v4.octets()[1]) + 2),
+        IpAddr::V6(_) => Some(1),
+    };
+    let paired = paired_channel("10.0.0.5@10.0.0.9:40123;10.1.0.5@10.1.0.9:40123");
+    // Distinct known egresses pass when source interface is None off Linux.
+    assert_eq!(
+        paired_paths_on_distinct_interfaces_with(&paired, |_| None, route),
+        Ok(())
+    );
+    // Equal known egresses are still refused even when source interface is None.
+    assert_eq!(
+        paired_paths_on_distinct_interfaces_with(&paired, |_| None, |_| Some(2)),
+        Err(crate::error::DriverError::UnsupportedChannel)
+    );
+}
+
 /// #294 tests: an unsubscription the receiver's full ring refuses waits,
 /// and is posted once the ring has room, keeping its buffer.
 #[test]

@@ -208,15 +208,15 @@ pub(super) fn paired_paths_on_distinct_interfaces_with(
             None => continue,
         };
         let source = if address.is_unspecified() {
-            egress
+            Some(egress)
         } else {
-            match interface_index(*address) {
-                Some(source) => source,
-                None if cfg!(target_os = "linux") => return Err(DriverError::UnsupportedChannel),
-                None => continue,
+            let resolved = interface_index(*address);
+            if resolved.is_none() && cfg!(target_os = "linux") {
+                return Err(DriverError::UnsupportedChannel);
             }
+            resolved
         };
-        if source != egress || egresses.contains(&egress) {
+        if source.is_some_and(|source| source != egress) || egresses.contains(&egress) {
             return Err(DriverError::UnsupportedChannel);
         }
         egresses.push(egress);
