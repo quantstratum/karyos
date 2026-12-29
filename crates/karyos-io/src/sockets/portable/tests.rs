@@ -413,7 +413,7 @@ fn a_reopen_forgets_the_interface_of_the_epoch_before() {
 }
 
 /// What such a sender sends leaves over `lo0`: a receiver that joined there gets it,
-/// with the TTL 0 too.
+/// with the TTL 0 too. A host that sends to no group at all is no fault of it.
 #[test]
 fn a_group_gets_what_is_sent_over_the_interface_of_the_address() {
     let v4 = Ipv4Addr::new(239, 255, 87, 8);
@@ -438,11 +438,28 @@ fn a_group_gets_what_is_sent_over_the_interface_of_the_address() {
 fn arrives(asked: &SocketsConfig, here: &UdpSocket, group: SocketAddr) {
     let mut socket = PortableSocket::new();
     let from = socket.open(asked).unwrap().local;
-    assert_eq!(socket.send(&RouteAddr::new(group), &[b"group"]), SENT_ONE);
+    let sent = socket.send(&RouteAddr::new(group), &[b"group"]);
+    if sent == SendResult::Error(Errno::HOSTUNREACH) && no_group_is_reachable(group) {
+        skip(&format!("the host has no route to {group}"));
+        return;
+    }
+    assert_eq!(sent, SENT_ONE, "{group}");
     here.set_read_timeout(Some(PATIENCE)).unwrap();
     let mut buffer = [0_u8; 16];
     let (len, source) = here.recv_from(&mut buffer).unwrap();
     assert_eq!((&buffer[..len], source), (&b"group"[..], from), "{group}");
+}
+
+/// Whether a socket of `std` without any option cannot send to `group` either.
+fn no_group_is_reachable(group: SocketAddr) -> bool {
+    let any: IpAddr = match group {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let plain = UdpSocket::bind((any, 0)).unwrap();
+    plain
+        .send_to(b"plain", group)
+        .is_err_and(|error| raw(&error) == Errno::HOSTUNREACH.raw())
 }
 
 /// A joined endpoint sends to groups over the interface of its membership, with
