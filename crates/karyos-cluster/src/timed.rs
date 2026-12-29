@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The two clocks of a node that a host runs (ADR-0152 section 4;
-//! karyos#1723).
+//! The two clocks of a node that a host runs (karyos#1723;
+//! section 4 of ADR-0152, which is Proposed until it is accepted).
 //!
 //! A host gives both in each [`ClockSample`]:
 //!

@@ -12,12 +12,18 @@
   decides due timers and leases, never below the log's own time. Steps
   shorter than a tick add up, a long pause leaves no debt of ticks, and a
   monotonic clock that goes back gives no time and is counted. A start that
-  the core refuses returns the reason. `NodeError` gains `Core` and
+  the core refuses returns the reason, and so does a log or a snapshot that
+  cannot be read back: the node stays down and a later restart may work.
+  `ClusterNode` also stays down now when its snapshot cannot be read back,
+  where it went on without it. A leader proposes no lease renewal whose
+  lease would end past `u64::MAX`, since that entry stopped every replica. A
+  `TimedNode` has no replicated guards yet. `NodeError` gains `Core` and
   `Clock`. `ClusterNode::tick` stays as it is, for a harness that counts
-  steps.
+  steps. The node is internal, and the clock contract is section 4 of
+  ADR-0152, Proposed until it is accepted.
 
   **Migration.** Recorded logs and snapshots keep their bytes and replay to
   the same state. A directory whose event times are a count of steps is not
-  supported on a `TimedNode`: its sessions, timers and leases would be due
-  at once. Nothing converts it and nothing detects it, so start from an
-  empty directory (karyos#1723).
+  supported on a `TimedNode`: its sessions would expire and its timers fire
+  at the first real time. Nothing converts it and nothing detects it, so
+  start from an empty directory (karyos#1723).

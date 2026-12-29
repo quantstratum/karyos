@@ -67,6 +67,9 @@
 //!   host as [`GuardChange`]s, in log order, for the agent's delivery loop
 //!   ([`crate::guard_delivery::GuardDelivery`]).
 
+#[cfg(test)]
+mod timed_tests;
+
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -1860,15 +1863,20 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         // The snapshot the log stands on: the newest its commit reaches.
         // One past the commit is an install a crash cut short.
         let commit = log.hard_state().and_then(|state| state.commit);
-        let active = store.and_then(|store| {
-            let info = store
+        let newest = store.and_then(|store| {
+            store
                 .snapshots()
                 .iter()
                 .rev()
                 .find(|info| commit.is_some_and(|commit| info.index <= commit))
-                .copied()?;
-            Some((info, store.read(&info).ok()?))
+                .map(|info| (store, *info))
         });
+        // One that cannot be read back is no reason to start without it:
+        // the log may no longer hold what it stands for.
+        let active = match newest {
+            Some((store, info)) => Some((info, store.read(&info)?)),
+            None => None,
+        };
         let mut base = None;
         let mut configuration = None;
         if let Some((info, sections)) = active {
@@ -1988,9 +1996,11 @@ pub struct TimedConfig {
     pub container: ContainerConfig,
 }
 
-/// A node that a host runs on its two clocks (ADR-0152 section 4;
-/// karyos#1723): elections, heartbeats and local duties on a monotonic
-/// clock, the stamps of entries on an event time, both in nanoseconds.
+/// A node that a host runs on its two clocks (karyos#1723; section 4 of
+/// ADR-0152, which is Proposed until it is accepted): elections,
+/// heartbeats and local duties on a monotonic clock, the stamps of entries
+/// on an event time, both in nanoseconds. The node is internal, as the
+/// whole crate is.
 ///
 /// It is a [`ClusterNode`] whose core started under a timeout profile, and
 /// gives no way to its harness constructors, restart or tick: with those
@@ -1999,8 +2009,8 @@ pub struct TimedConfig {
 /// **A directory whose event times are ticks is not supported.** A node
 /// that a harness ran, or a host that gave [`ClusterNode::tick`] a count
 /// of steps, stamped its entries with that count. Nothing converts such a
-/// directory and nothing here finds out: its sessions, timers and leases
-/// would all be due at once. Start from an empty one.
+/// directory and nothing here finds out: its sessions would expire and its
+/// timers fire at the first real time. Start from an empty one.
 pub struct TimedNode<S, D: Disk + Clone> {
     node: ClusterNode<Custom, S, D>,
     clock: TickClock,
@@ -2095,9 +2105,10 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         Ok(self)
     }
 
-    /// As [`ClusterNode::with_guards`].
-    #[must_use]
-    pub fn with_guards(mut self) -> Self {
+    /// As [`ClusterNode::with_guards`]. A host has no guards yet (ADR-0152
+    /// section 2).
+    #[cfg(test)]
+    fn with_guards(mut self) -> Self {
         self.node = self.node.with_guards();
         self
     }
@@ -2141,20 +2152,6 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
     /// As [`ClusterNode::deliver`].
     pub fn deliver(&mut self, from: NodeId, message: TimedMessage, out: &mut Outbox<TimedMessage>) {
         self.node.deliver(from, message, out);
-    }
-
-    /// As [`ClusterNode::propose_guard`].
-    ///
-    /// # Errors
-    ///
-    /// As [`ClusterNode::propose_guard`].
-    pub fn propose_guard(&mut self, entry: GuardEntry) -> Result<(), GuardProposal> {
-        self.node.propose_guard(entry)
-    }
-
-    /// As [`ClusterNode::take_guard_changes`].
-    pub fn take_guard_changes(&mut self) -> Vec<GuardChange> {
-        self.node.take_guard_changes()
     }
 
     /// As [`ClusterNode::buffer`].

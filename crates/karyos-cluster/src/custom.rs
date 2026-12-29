@@ -403,6 +403,10 @@ pub enum StartError {
     /// The membership, the timeouts or a flow limit.
     #[error("the core's configuration: {0:?}")]
     Config(ConfigError),
+    /// An entry of the log could not be read back, so its configuration
+    /// or its watermark (ADR-0111) is not known.
+    #[error("the core cannot read its log back")]
+    Unread,
 }
 
 impl From<ConfigError> for StartError {
@@ -597,9 +601,9 @@ fn membership_of(payload: &[u8]) -> Option<Membership> {
 
 /// Reports every configuration entry `log` holds to `core`, in order: a
 /// restart's (karyos#711). Recovery reads the whole log once.
-fn replay_configurations(core: &mut Core, log: &mut LogView<'_>) {
+fn replay_configurations(core: &mut Core, log: &mut LogView<'_>) -> bool {
     let Some(last) = log.last_index() else {
-        return;
+        return true;
     };
     let first = log.first_index();
     let mut entries = Vec::new();
@@ -629,6 +633,7 @@ fn replay_configurations(core: &mut Core, log: &mut LogView<'_>) {
             .map_or(last, |entry| entry.index)
             .saturating_add(1);
     }
+    let whole = next > last;
     let view = View {
         log,
         pending: &[],
@@ -637,6 +642,7 @@ fn replay_configurations(core: &mut Core, log: &mut LogView<'_>) {
     for (index, membership) in found {
         core.configured(index, membership, &view);
     }
+    whole
 }
 
 /// A harness change in the core's ids.
@@ -715,13 +721,15 @@ impl Custom {
         Ok((config, bounds))
     }
 
+    /// The core over `log`, and whether it could read the whole log back:
+    /// if not, it may have an earlier configuration or a watermark too low.
     fn start(
         id: NodeId,
         peers: &[NodeId],
         limits: Option<&Limits>,
         profile: &TimeoutProfile,
         log: &mut LogView<'_>,
-    ) -> Result<Self, StartError> {
+    ) -> Result<(Self, bool), StartError> {
         let limits = limits.unwrap_or(&DEFAULT_LIMITS);
         let (config, bounds) = Self::configure(id, peers, limits, profile)?;
         let batch = BATCH.min(limits.in_flight_entries);
@@ -749,8 +757,10 @@ impl Custom {
             }
             None => Core::new(config, term_vote, commit),
         };
-        replay_configurations(&mut core, log);
-        Ok(Self {
+        let configured = replay_configurations(&mut core, log);
+        let watermark = log.watermark();
+        let whole = configured && watermark.is_some();
+        let started = Self {
             id,
             core,
             read_bytes: limits.log_read_bytes,
@@ -770,7 +780,7 @@ impl Custom {
             now: 0,
             // The largest event time of the recovered log's entries and
             // the snapshot's log time.
-            watermark: log.watermark().unwrap_or(0),
+            watermark: watermark.unwrap_or(0),
             ticked: None,
             received: log
                 .last_index()
@@ -790,7 +800,8 @@ impl Custom {
                 ..Ready::default()
             },
             returned: Vec::with_capacity(READY_MESSAGES.saturating_mul(2)),
-        })
+        };
+        Ok((started, whole))
     }
 
     fn advance_ticks(&mut self, ticks: u64, log: &mut LogView<'_>) {
@@ -1008,7 +1019,10 @@ impl TimedCore for Custom {
         (profile, limits): (&TimeoutProfile, &Limits),
         log: &mut LogView<'_>,
     ) -> Result<Self, StartError> {
-        Self::start(id, peers, Some(limits), profile, log)
+        match Self::start(id, peers, Some(limits), profile, log)? {
+            (core, true) => Ok(core),
+            (_, false) => Err(StartError::Unread),
+        }
     }
 
     fn run_ticks(&mut self, ticks: u64, event_time_ns: u64, log: &mut LogView<'_>) {
@@ -1085,7 +1099,10 @@ impl ConsensusCore for Custom {
         }
         // Three distinct voters, one of them the node: always valid.
         #[allow(clippy::expect_used)]
-        core.expect("a 3-voter configuration is valid")
+        // A log it could not read back whole is not told here: this
+        // signature has no error, and the harness's faults keep their
+        // outcome. A host recovers with `recover_timed`.
+        core.expect("a 3-voter configuration is valid").0
     }
 
     fn recover_with(
@@ -1094,7 +1111,9 @@ impl ConsensusCore for Custom {
         limits: &Limits,
         log: &mut LogView<'_>,
     ) -> Result<Self, Unsupported> {
-        Self::start(id, peers, Some(limits), &HARNESS, log).map_err(|_| Unsupported)
+        Self::start(id, peers, Some(limits), &HARNESS, log)
+            .map(|(core, _)| core)
+            .map_err(|_| Unsupported)
     }
 
     fn propose(&mut self, command: Vec<u8>, log: &mut LogView<'_>) -> Result<(), Refused> {

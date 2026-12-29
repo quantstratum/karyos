@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! A node on a host's two clocks (ADR-0152 section 4; karyos#1723): three
+//! A node on a host's two clocks (karyos#1723): three
 //! shipped nodes on the custom core, over real logs, driven in
 //! nanoseconds. Each server's monotonic clock has its own origin, and its
 //! event time its own error.
@@ -13,23 +13,27 @@
 )]
 
 use std::collections::VecDeque;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use karyos_archive::disk::StdDisk;
-use karyos_archive::segment::Geometry;
-use karyos_cluster::consensus::{
+use crate::consensus::{
     ConfigError as CoreConfigError, LAN_DEDICATED, LAN_SHARED, SAME_HOST, TimeoutProfile,
 };
-use karyos_cluster::custom::{Custom, StartError};
-use karyos_cluster::driver::{ConsensusCore, Limits, NodeId};
-use karyos_cluster::guards::Lease;
-use karyos_cluster::node::{
+use crate::custom::{Custom, StartError};
+use crate::driver::{ConsensusCore, Limits, NodeId};
+use crate::guards::Lease;
+use crate::node::{
     Answer, ClusterNode, Delivery, NodeError, Outbox, Storage, TimedConfig, TimedMessage, TimedNode,
 };
-use karyos_cluster::service::{ClusteredService, ContainerConfig, Context};
-use karyos_cluster::timed::{ClockError, ClockSample};
-use karyos_cluster::{DedupConfig, Request};
+use crate::service::ServiceSnapshot;
+use crate::service::{ClusteredService, ContainerConfig, Context};
+use crate::snapshot::SnapshotConfig;
+use crate::timed::{ClockError, ClockSample, TimedCore};
+use crate::{DedupConfig, Request};
+use karyos_archive::disk::{Disk, StdDisk};
+use karyos_archive::segment::Geometry;
 
 const CLIENT: NodeId = 9;
 const MS: u64 = 1_000_000;
@@ -179,6 +183,8 @@ struct Cluster {
     order: Order,
     monotonic: [u64; 3],
     event: [u64; 3],
+    /// Steps leave the event time where it is.
+    event_stands: bool,
     queue: VecDeque<(NodeId, NodeId, TimedMessage)>,
     received: Vec<TimedMessage>,
     down: Option<NodeId>,
@@ -203,6 +209,7 @@ impl Cluster {
             order,
             monotonic: ORIGINS,
             event: [EPOCH; 3],
+            event_stands: false,
             queue: VecDeque::new(),
             received: Vec::new(),
             down: None,
@@ -267,7 +274,9 @@ impl Cluster {
     fn step(&mut self, ns: u64) {
         for id in 0..3 {
             self.monotonic[id as usize] += ns;
-            self.event[id as usize] += ns;
+            if !self.event_stands {
+                self.event[id as usize] += ns;
+            }
             if Some(id) == self.down {
                 continue;
             }
@@ -444,6 +453,316 @@ fn a_refused_profile_membership_or_limit_writes_nothing() {
         refused(&with(|config| config.limits.queue = 0), vec![0, 1, 2]),
         NodeError::Core(_)
     ));
+}
+
+/// A profile whose tick is not a millisecond: the ticks are its own, and
+/// so are the elections and the commits.
+#[test]
+fn a_profile_with_another_tick_elects_at_its_own_pace() {
+    for tick_us in [250, 7_000] {
+        let profile = TimeoutProfile {
+            tick_us,
+            ..SAME_HOST
+        };
+        let root = Root::new();
+        let mut node = create(&root, 0, &config(profile)).unwrap();
+        let tick = tick_us * 1_000;
+        let mut out = Vec::new();
+        let mut elapsed = 0;
+        while out.is_empty() {
+            node.tick(
+                ClockSample {
+                    monotonic_ns: 11 + elapsed,
+                    event_time_ns: EPOCH,
+                },
+                &mut out,
+            );
+            elapsed += tick / 5;
+        }
+        let ticks = (elapsed - tick / 5) / tick;
+        assert!(
+            (u64::from(profile.election_min)..u64::from(profile.election_max)).contains(&ticks),
+            "{tick_us} us: {ticks}"
+        );
+
+        let mut cluster = Cluster::new(&config(profile), Order::AfterEachTick);
+        for _ in 0..600 {
+            cluster.step(tick);
+        }
+        assert_eq!(cluster.leader_changes, 1, "{tick_us} us");
+        let leader = cluster.leader().unwrap();
+        cluster.deliver(CLIENT, leader, Delivery::Register);
+        cluster.pump();
+        assert!(matches!(
+            cluster.received.pop(),
+            Some(Delivery::Registered { .. })
+        ));
+    }
+}
+
+/// A leader sends one heartbeat to each follower every `heartbeat` ticks.
+/// The first call after a pause sends them at once, for the ticks that it
+/// runs and no more, and the pace is then the same.
+#[test]
+fn heartbeats_keep_their_pace_after_a_pause() {
+    let mut cluster = Cluster::new(&config(SAME_HOST), Order::AfterEachTick);
+    let leader = cluster.elect();
+    let at = leader as usize;
+    let heartbeat = u64::from(SAME_HOST.heartbeat);
+    // What the leader alone sends to one follower as `ns` pass, in steps.
+    let mut sent = |steps: u64, ns: u64| {
+        let mut count = 0;
+        for _ in 0..steps {
+            cluster.monotonic[at] += ns;
+            cluster.event[at] += ns;
+            cluster.sample(leader);
+            let to = (leader + 1) % 3;
+            count += cluster
+                .queue
+                .iter()
+                .filter(|(from, next, _)| (*from, *next) == (leader, to))
+                .count() as u64;
+            cluster.pump();
+        }
+        count
+    };
+    assert_eq!(sent(10 * heartbeat, MS), 10);
+    let most = u64::from(SAME_HOST.election_min - 1).div_ceil(heartbeat);
+    let after = sent(1, 3_600 * SECOND);
+    assert!((1..=most).contains(&after), "{after}");
+    assert_eq!(sent(10 * heartbeat, MS), 10);
+    assert_eq!(cluster.leader(), Some(leader));
+}
+
+/// The ends of the event time: at 0 and near `u64::MAX` a leader proposes
+/// no renewal, since that entry would be none or would stop every replica.
+/// It goes on with everything else. A session whose time to live would end
+/// past `u64::MAX` never expires, and a timer for the last moment fires.
+#[test]
+fn an_extreme_event_time_stops_no_replica() {
+    let mut cluster = Cluster::new(&config(SAME_HOST), Order::AfterEachTick);
+    cluster.event = [0; 3];
+    cluster.event_stands = true;
+    let leader = cluster.elect();
+    cluster.run(600);
+    assert_eq!(cluster.leader(), Some(leader));
+    for id in 0..3 {
+        let container = cluster.read(id).container();
+        assert!(container.guards().bounds_logged());
+        assert_eq!(container.guards().lease(), Lease::NeverGranted);
+    }
+    // The last `issued` whose lease fits, then the first that does not.
+    let lifetime = cluster.read(leader).container().guards().bounds().lifetime;
+    let last = u64::MAX - lifetime;
+    cluster.event = [last; 3];
+    let (leader, epoch) = cluster.register();
+    for event in [last, last + 1, u64::MAX] {
+        cluster.event = [event; 3];
+        cluster.run(600);
+        assert_eq!(cluster.command(leader, epoch, b"x"), APPLIED);
+        // Nothing past `last` extends the lease.
+        let expected = Lease::Active {
+            issued: last,
+            until: u64::MAX,
+        };
+        assert_eq!(
+            cluster.read(leader).container().guards().lease(),
+            expected,
+            "{event}"
+        );
+    }
+    let deadline = u64::MAX.to_le_bytes();
+    assert_eq!(cluster.command(leader, epoch, &deadline), APPLIED);
+    cluster.run(600);
+    assert_eq!(cluster.leader(), Some(leader));
+    for id in 0..3 {
+        assert_eq!(cluster.service(id).fired, [u64::MAX]);
+        assert_eq!(cluster.read(id).halted(), None);
+    }
+}
+
+/// The real disk, whose read number `fail` from now fails, once.
+#[derive(Debug, Clone)]
+struct Faulty {
+    left: Arc<AtomicU64>,
+}
+
+impl Faulty {
+    fn new() -> Self {
+        Self {
+            left: Arc::new(AtomicU64::new(u64::MAX)),
+        }
+    }
+
+    /// Whether the fault was reached.
+    fn fired(&self) -> bool {
+        self.left.swap(u64::MAX, Ordering::Relaxed) == u64::MAX
+    }
+}
+
+impl Disk for Faulty {
+    type File = <StdDisk as Disk>::File;
+
+    fn create(&mut self, path: &Path) -> io::Result<Self::File> {
+        StdDisk.create(path)
+    }
+    fn create_new(&mut self, path: &Path) -> io::Result<Self::File> {
+        StdDisk.create_new(path)
+    }
+    fn open(&mut self, path: &Path) -> io::Result<Self::File> {
+        StdDisk.open(path)
+    }
+    fn open_read(&mut self, path: &Path) -> io::Result<Self::File> {
+        StdDisk.open_read(path)
+    }
+    fn write_at(&mut self, file: &Self::File, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        StdDisk.write_at(file, offset, bytes)
+    }
+    fn read_at(&mut self, file: &Self::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        match self.left.load(Ordering::Relaxed) {
+            u64::MAX => {}
+            0 => {
+                self.left.store(u64::MAX, Ordering::Relaxed);
+                return Err(io::Error::other("an injected read failure"));
+            }
+            left => self.left.store(left - 1, Ordering::Relaxed),
+        }
+        StdDisk.read_at(file, offset, buf)
+    }
+    fn len(&mut self, file: &Self::File) -> io::Result<u64> {
+        StdDisk.len(file)
+    }
+    fn set_len(&mut self, file: &Self::File, len: u64) -> io::Result<()> {
+        StdDisk.set_len(file, len)
+    }
+    fn sync(&mut self, file: &Self::File) -> io::Result<()> {
+        StdDisk.sync(file)
+    }
+    fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
+        StdDisk.sync_dir(dir)
+    }
+    fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
+        StdDisk.list(dir)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        StdDisk.remove(path)
+    }
+    fn modified(&mut self, path: &Path) -> io::Result<u64> {
+        StdDisk.modified(path)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        StdDisk.rename(from, to)
+    }
+    fn lock(&mut self, file: &Self::File) -> io::Result<()> {
+        StdDisk.lock(file)
+    }
+    fn immutable(&mut self, path: &Path) -> io::Result<Option<bool>> {
+        StdDisk.immutable(path)
+    }
+}
+
+/// Every read of a restart fails once, in turn, over a log with a snapshot:
+/// the node says so and stays down, and the next restart has the whole
+/// state. In particular it never starts without its snapshot or with a
+/// watermark below its log's.
+#[test]
+fn a_restart_that_cannot_read_stays_down_and_the_next_one_works() {
+    let snapshots = || {
+        (
+            SnapshotConfig::default()
+                .with_every_entries(4)
+                .with_allowance(0),
+            ServiceSnapshot::new(1 << 16, 8),
+        )
+    };
+    let config = config(SAME_HOST);
+    let root = Root::new();
+    let nodes = (0..3)
+        .map(|id| {
+            let store = root.server(id).join("snapshots");
+            std::fs::create_dir_all(&store).unwrap();
+            let log = root.server(id).join("log");
+            std::fs::create_dir_all(&log).unwrap();
+            let (policy, parts) = snapshots();
+            Node::Timed(
+                TimedNode::create(
+                    id,
+                    vec![0, 1, 2],
+                    (StdDisk, &log),
+                    geometry(),
+                    Journal::default(),
+                    &config,
+                )
+                .unwrap()
+                .with_snapshots(&store, policy, parts)
+                .unwrap(),
+            )
+        })
+        .collect();
+    let mut cluster = Cluster::of(root, nodes, Order::AfterEachTick);
+    let (leader, epoch) = cluster.register();
+    for _ in 0..11 {
+        assert_eq!(cluster.command(leader, epoch, b"x"), APPLIED);
+        cluster.step(MS);
+    }
+    let base = cluster.read(leader).base().unwrap();
+    let last = cluster.read(leader).container().applied().unwrap();
+    assert!(base.index < last);
+    let watermark = *cluster.service(leader).commands.last().unwrap();
+    cluster.nodes[leader as usize].timed().shutdown().unwrap();
+
+    let disk = Faulty::new();
+    let dir = cluster.root.server(leader);
+    let (policy, parts) = snapshots();
+    let mut node = TimedNode::open(
+        leader,
+        vec![0, 1, 2],
+        (disk.clone(), &dir.join("log")),
+        geometry(),
+        Journal::default(),
+        &config,
+        Storage {
+            snapshots: Some((&dir.join("snapshots"), policy, parts)),
+            hold: None,
+        },
+    )
+    .unwrap();
+    // Its own clock is far behind the log's.
+    let check = |node: &mut TimedNode<Journal, Faulty>, reads: u64| {
+        assert_eq!(node.node().base(), Some(base), "read {reads}");
+        assert_eq!(node.node().container().applied(), Some(base.index));
+        node.tick(
+            ClockSample {
+                monotonic_ns: 1,
+                event_time_ns: 5,
+            },
+            &mut Vec::new(),
+        );
+        let (core, _) = node.node.running.as_ref().unwrap();
+        assert_eq!(core.event_time(), watermark, "read {reads}");
+    };
+    check(&mut node, 0);
+    let (mut snapshot, mut unread) = (0, 0);
+    for reads in 0.. {
+        disk.left.store(reads, Ordering::Relaxed);
+        let restarted = node.restart(disk.clone());
+        if !disk.fired() {
+            // The restart has no more reads than this.
+            restarted.unwrap();
+            check(&mut node, reads);
+            break;
+        }
+        match restarted {
+            Ok(()) => panic!("read {reads} failed and the node started"),
+            Err(NodeError::Snapshot(_)) => snapshot += 1,
+            Err(NodeError::Core(StartError::Unread)) => unread += 1,
+            Err(_) => {}
+        }
+        assert!(!node.node().is_up());
+        node.restart(disk.clone()).unwrap();
+        check(&mut node, reads);
+    }
+    assert!(snapshot > 0 && unread > 1, "{snapshot} {unread}");
 }
 
 /// Every byte of a server's directory.

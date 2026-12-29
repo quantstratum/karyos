@@ -1172,6 +1172,11 @@ impl<S: ClusteredService> ServiceContainer<S> {
     /// with, which is above the host's own reading when the log's
     /// watermark is.
     ///
+    /// It proposes nothing (`Ok(false)`) at an `issued` of 0, which does
+    /// not encode, or at one whose lease would end past `u64::MAX`: that
+    /// entry would stop every replica that applies it. The last lease then
+    /// ends at its own `until`: nothing extends it.
+    ///
     /// # Errors
     ///
     /// As [`ServiceContainer::propose_renew`].
@@ -1185,8 +1190,10 @@ impl<S: ClusteredService> ServiceContainer<S> {
             self.renewed_at = None;
             return Err(NotLeader::new(None));
         }
-        let every = self.guards.bounds().renew_every;
+        let bounds = self.guards.bounds();
+        let every = bounds.renew_every;
         if self.stop_appended
+            || issued.checked_add(bounds.lifetime).is_none()
             || self
                 .renewed_at
                 .is_some_and(|at| now.saturating_sub(at) < every)
