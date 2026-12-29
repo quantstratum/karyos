@@ -2223,8 +2223,9 @@ impl<C: Connection> Client<C> {
     /// otherwise the driver refuses with `StrategyConflict`. A `karyos:ipc`
     /// URI is refused with `UnsupportedChannel`.
     ///
-    /// The publication has no guard, and a client cannot ask for one: only the
-    /// host of the driver adds a guarded network publication.
+    /// The request carries no guard of the driver, so the publication is not
+    /// bound to one: the host of the driver adds a publication that has a
+    /// `NetworkGuard`.
     ///
     /// # Errors
     ///

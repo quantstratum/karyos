@@ -110,7 +110,12 @@ fn submitted(driver: &mut EmbeddedDriver) -> u64 {
 }
 
 fn close(driver: &mut EmbeddedDriver, guard: GuardHandle) -> u64 {
-    let Closed::Now { epoch } = driver.close_guard(guard, 2).unwrap() else {
+    close_at(driver, guard, 2)
+}
+
+/// Closes `guard`, open at `open`.
+fn close_at(driver: &mut EmbeddedDriver, guard: GuardHandle, open: u64) -> u64 {
+    let Closed::Now { epoch } = driver.close_guard(guard, open).unwrap() else {
         panic!("not closed");
     };
     epoch
@@ -123,9 +128,18 @@ fn ended(
     lane: &mut Lane0,
     (guard, epoch): (GuardHandle, u64),
 ) -> Vec<(Kind, u64)> {
-    let mut records = Vec::new();
     // The publisher sees the close at its next offer.
     assert_eq!(lane.offer(b"late").unwrap(), OfferOutcome::Gated);
+    ended_after_offer(drivers, lane, (guard, epoch))
+}
+
+/// As [`ended`], of a lane whose publisher has seen the close.
+fn ended_after_offer(
+    drivers: &mut [&mut EmbeddedDriver],
+    lane: &mut Lane0,
+    (guard, epoch): (GuardHandle, u64),
+) -> Vec<(Kind, u64)> {
+    let mut records = Vec::new();
     pump(drivers, |drivers| {
         poll(lane, &mut records);
         let ack = drivers[0].close_guard_ack(guard, epoch).unwrap();
@@ -309,7 +323,7 @@ fn a_close_ends_what_waits_for_the_window_of_the_required_receiver() {
 }
 
 /// The incarnation after a reopen has the same roles: it waits for the required
-/// receiver, and goes on when it is there.
+/// receiver, and goes on when it is there. Its close ends what waits again.
 #[test]
 fn a_reopened_publication_requires_the_same_receiver() {
     let (mut a, mut b) = pair();
@@ -332,7 +346,7 @@ fn a_reopened_publication_requires_the_same_receiver() {
     pump(&mut [&mut a, &mut b], |drivers| {
         drivers[0].seal_reason(stream) == Ok(Some(SealReason::GuardClosed))
     });
-    let _ = a.reopen_guard(guard, epoch, epoch).unwrap();
+    let open = a.reopen_guard(guard, epoch, epoch).unwrap();
     let mut second = None;
     pump(&mut [&mut a, &mut b], |drivers| {
         match drivers[0].publication(stream) {
@@ -358,12 +372,13 @@ fn a_reopened_publication_requires_the_same_receiver() {
     assert_eq!(records, [], "sent without its required receiver");
 
     // It is back at the same address.
-    let mut back = false;
+    let mut back = None;
     pump(&mut [&mut a, &mut b], |drivers| {
-        back = back
-            || drivers[1]
+        if back.is_none() {
+            back = drivers[1]
                 .add_network_subscription_as(10, &here, required())
-                .is_ok();
+                .ok();
+        }
         poll(&mut second, &mut records);
         records.len() == 2
     });
@@ -372,6 +387,89 @@ fn a_reopened_publication_requires_the_same_receiver() {
         a.network_publication_admission(&publication),
         Some(NetworkAdmission::Open)
     );
+
+    // It goes again, and this incarnation closes with messages that wait.
+    assert!(b.remove_network_subscription(back.unwrap()).unwrap());
+    pump(&mut [&mut a, &mut b], |drivers| {
+        drivers[0].network_publication_admission(&publication)
+            == Some(NetworkAdmission::LostRequired)
+    });
+    commit(&mut second, 2);
+    for _ in 0..200 {
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+    }
+    let epoch = close_at(&mut a, guard, open);
+    let records = ended(&mut [&mut a, &mut b], &mut second, (guard, epoch));
+    assert_eq!(records, aborted(2));
+}
+
+/// With a `schedule_capacity` the lanes are timed, with the default settings:
+/// more messages than the ring holds go to the required receiver, and a close
+/// ends one whose time has not come.
+#[test]
+fn a_timed_lane_takes_the_guard_and_the_roles() {
+    const AHEAD: u64 = 100 * MS;
+
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
+    let _ = b
+        .add_network_subscription_as(10, &channel(ANY_PORT, true), required())
+        .unwrap();
+    let there = channel(bound(&b, 10), true);
+    let guard = open_guard(&mut a);
+    let mut timed = config();
+    timed.stream.buffer.schedule_capacity = 4;
+    let publication = a
+        .add_guarded_network_publication_with_roles(
+            timed,
+            &there,
+            guarded(guard),
+            roles(Strategy::Min),
+        )
+        .unwrap();
+    let mut lane = lane_of(&mut a, &publication);
+    let mut image = None;
+    pump(&mut [&mut a, &mut b], |drivers| {
+        image = drivers[1].network_image(10, 3);
+        image.is_some()
+    });
+    let mut reader = b
+        .subscribe_aggregate(&image.unwrap(), Role::Required)
+        .unwrap();
+    let now = karyos_sys::host_clock::host_monotonic_ns;
+    let (mut sent, mut seen, mut records) = (0, 0, Vec::new());
+    pump(&mut [&mut a, &mut b], |_| {
+        while sent < 16
+            && matches!(
+                lane.offer_at(b"due", now()).unwrap(),
+                OfferOutcome::Accepted { .. }
+            )
+        {
+            sent += 1;
+        }
+        let _ = reader.poll(|_, _, _| seen += 1, BUDGET);
+        poll(&mut lane, &mut records);
+        seen == 16 && records.len() == 16
+    });
+    assert!(records.iter().all(|(kind, _)| *kind == Kind::Submitted));
+
+    let before = submitted(&mut a);
+    // Back pressure until the sender has freed the ring.
+    pump(&mut [&mut a, &mut b], |_| {
+        matches!(
+            lane.offer_at(b"early", now() + AHEAD).unwrap(),
+            OfferOutcome::Accepted { .. }
+        )
+    });
+    let epoch = close(&mut a, guard);
+    assert_eq!(lane.offer_at(b"late", now()).unwrap(), OfferOutcome::Gated);
+    let records = ended_after_offer(&mut [&mut a, &mut b], &mut lane, (guard, epoch));
+    assert_eq!(records, aborted(1));
+    let begin = std::time::Instant::now();
+    pump(&mut [&mut a, &mut b], |_| {
+        begin.elapsed() > Duration::from_nanos(2 * AHEAD)
+    });
+    assert_eq!(submitted(&mut a), before);
 }
 
 /// What is refused leaves nothing: no aggregate, no sender at the guard.
@@ -396,7 +494,28 @@ fn a_refused_add_leaves_nothing() {
         required: vec![REQUIRED, REQUIRED],
         ..roles(Strategy::Min)
     };
+    // Refused for its roles before any key is looked for.
+    let uri = format!(
+        "karyos:udp?endpoint={address}|security=authenticated|channel-key=3|channel-id=7|\
+         publisher-id=5|pairwise-key=9|receiver-id=77"
+    );
+    let karyos_protocol::channel::Media::Udp(protected) =
+        karyos_protocol::channel::ChannelConfig::parse(&uri)
+            .unwrap()
+            .media
+    else {
+        panic!("not udp");
+    };
     for (channel, roles, error) in [
+        (
+            protected,
+            roles(Strategy::Min),
+            DriverError::AuthenticatedRefused {
+                reason: crate::error::AuthRefusal::Unsupported {
+                    operation: crate::error::AuthUnsupported::Roles,
+                },
+            },
+        ),
         (
             several(vec![address], None, ControlMode::Manual),
             roles(Strategy::Min),

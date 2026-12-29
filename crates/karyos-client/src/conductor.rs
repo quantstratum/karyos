@@ -851,13 +851,17 @@ impl<T: TermBytes> ClientConductor<T> {
     /// A URI that does not parse is refused with `InvalidChannel`, one the
     /// driver cannot serve with `UnsupportedChannel`.
     ///
-    /// The network publication created for a client has no guard, and the
-    /// command has no field to ask for one, so nothing is refused: the handle's
-    /// [`guard`](crate::ClientPublication::guard) is `None`. Only the host of
-    /// the driver adds a guarded one. A client in another process then opens it
-    /// with [`add_publication`](Self::add_publication), by its stream and
-    /// session, and its handle is bound to the guard; a client of the command
-    /// ring in the driver's process is refused with `InvalidPublicationMode`.
+    /// The command carries no guard of the driver (its `NetworkGuard`) and has
+    /// no field for one, so there is nothing to refuse: the handle is not bound
+    /// to a guard, and its [`guard`](crate::ClientPublication::guard) is
+    /// `None`. The host of the driver adds a publication with such a guard. A
+    /// client in another process then opens it with
+    /// [`add_publication`](Self::add_publication), by its stream and session,
+    /// and its handle is bound to the guard; a client of the command ring in the
+    /// driver's process is refused with `InvalidPublicationMode`. The guard
+    /// authority that an authenticated channel can name
+    /// ([`ChannelAuthority`](karyos_protocol::channel::ChannelAuthority)) is
+    /// another matter: it does not bind the handle either.
     ///
     /// # Errors
     ///
@@ -898,8 +902,9 @@ impl<T: TermBytes> ClientConductor<T> {
     /// `StrategyConflict`; a `karyos:ipc` URI is refused with
     /// `UnsupportedChannel`. The roles travel in the command, so their
     /// only bound is the command ring's largest record (`ring_capacity /
-    /// 8`) and the driver's membership. It has no guard either, as
-    /// [`add_network_publication`](Self::add_network_publication) says.
+    /// 8`) and the driver's membership. They carry no guard
+    /// either, as [`add_network_publication`](Self::add_network_publication)
+    /// says.
     ///
     /// # Errors
     ///

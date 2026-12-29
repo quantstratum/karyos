@@ -1,10 +1,12 @@
 ### Added
 
 - `EmbeddedDriver::add_guarded_network_publication_with_roles` adds a network
-  publication that has a guard and whose receivers have roles. After its sender
-  has applied a close, no DATA, repair, EOS or SETUP leaves, whichever receivers
-  have joined; what waited for a required receiver ends as `Aborted`. The incarnation
-  after a reopen has the same roles. The documentation of each call that adds a
-  network publication now says whether it takes a guard, and what a host does for
-  several destinations, which take none yet. It also says that a client cannot ask
-  for a guard (karyos#1702).
+  publication that has a guard and whose receivers have roles. Once its sender has
+  applied a close it permits no new submission, whichever receivers have joined, and
+  the close is effective when the outstanding work has drained. A message that still
+  waits for its first submission, for a required receiver for example, ends as
+  `Aborted`. The incarnation after a reopen has the same roles. Protected channels
+  take no roles, so they are refused. The documentation of each call that adds a
+  network publication now says whether it takes a `NetworkGuard`, and what a host
+  does for several destinations, which take none yet. That of the client says that
+  its commands carry none (karyos#1702).

@@ -367,7 +367,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// second destination at the same receiver driver is refused and never
     /// joins.
     ///
-    /// It takes no guard, and none can be given to it later:
+    /// It takes no [`NetworkGuard`], and none can be given to it later:
     /// [`EmbeddedDriver::add_guarded_network_publication`] adds one that is
     /// guarded.
     ///
@@ -405,7 +405,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// `fc` stays the one source of the strategy (`min` without one), so
     /// `roles.strategy` must name the same strategy.
     ///
-    /// It takes no guard:
+    /// It takes no [`NetworkGuard`]:
     /// [`EmbeddedDriver::add_guarded_network_publication_with_roles`] does.
     ///
     /// # Errors
@@ -450,9 +450,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// first, the required one at the same receiver is refused and the
     /// publication never opens.
     ///
-    /// It takes no guard, and no other call adds a guarded publication to
-    /// several destinations (karyos#1702). Until one does, a host adds one
-    /// guarded publication for each receiver, each on a stream of its own,
+    /// It takes no [`NetworkGuard`], and no other call adds a guarded
+    /// publication to several destinations (karyos#1702). Until one does, a host
+    /// adds one guarded publication for each receiver, each on a stream of its own,
     /// with [`EmbeddedDriver::add_guarded_network_publication`] and the same
     /// guard. Each one then has its own positions and outcome records, and the
     /// close is acknowledged by each sender.
@@ -530,8 +530,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// One control endpoint holds at most one dynamic publication of a
     /// stream.
     ///
-    /// It takes no guard, and no other call adds a guarded publication with an
-    /// allowlist (karyos#1702). For receivers that are known, see
+    /// It takes no [`NetworkGuard`], and no other call adds a guarded
+    /// publication with an allowlist (karyos#1702). For receivers that are known, see
     /// [`EmbeddedDriver::add_network_publication_with_destinations`].
     ///
     /// # Errors
@@ -622,23 +622,36 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`EmbeddedDriver::add_network_publication_with_roles`]
     /// (karyos#1702).
     ///
-    /// The roles change nothing in what the guard promises: once its sender
-    /// has applied a close, no DATA, repair, EOS or SETUP leaves, whichever
-    /// receivers have joined. While a required receiver is missing or lost the
-    /// sender sends no first DATA, so what was committed waits; a close then
-    /// ends it as `Aborted`. The next incarnation, after a reopen, has the same
-    /// roles and waits for its required receivers again.
+    /// The roles change nothing in what the guard promises. Once its sender has
+    /// applied a close it permits no new submission: no DATA, repair, EOS or
+    /// SETUP, whichever receivers have joined. What a backend took before can
+    /// still be in flight, and the close is effective when that work has
+    /// drained ([`EmbeddedDriver::close_guard_ack`]). A message that still
+    /// waits for its first submission ends as `Aborted`; while a required
+    /// receiver is missing or lost, every new message waits so. The next
+    /// incarnation, after a reopen, has the same roles and waits for its
+    /// required receivers again.
     ///
     /// `Submitted` says that a backend took the message under the open
     /// guard. It never says that a required receiver got it.
     ///
+    /// With a `schedule_capacity` other than 0 in `config` its lanes are timed
+    /// with the default settings, as those of
+    /// [`EmbeddedDriver::add_network_publication`] are;
+    /// [`EmbeddedDriver::add_timed_network_publication`], which takes other
+    /// settings, takes no roles.
+    ///
     /// # Errors
     ///
     /// Those of [`EmbeddedDriver::add_guarded_network_publication`] and of
-    /// [`EmbeddedDriver::add_network_publication_with_roles`];
-    /// [`DriverError::UnsupportedChannel`] for a channel with a manual
+    /// [`EmbeddedDriver::add_network_publication_with_roles`]. A protected
+    /// channel (`security` other than `trusted`) is refused with
+    /// [`DriverError::AuthenticatedRefused`]: for its roles
+    /// ([`AuthUnsupported::Roles`](crate::error::AuthUnsupported::Roles)), or
+    /// for what else its class does not support. For a trusted channel that is
+    /// valid otherwise, [`DriverError::UnsupportedChannel`] with a manual
     /// destination list and [`DriverError::DynamicRegistrationUnsupported`]
-    /// for a `control-mode=dynamic` one. Nothing is left configured on error.
+    /// with `control-mode=dynamic`. Nothing is left configured on error.
     pub fn add_guarded_network_publication_with_roles(
         &mut self,
         config: AggregateConfig,

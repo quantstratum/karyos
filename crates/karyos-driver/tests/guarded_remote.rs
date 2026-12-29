@@ -1096,7 +1096,7 @@ fn a_remote_client_opens_the_guarded_publication_with_roles_of_the_host() {
     };
     let mut stream = stream_config();
     stream.buffer.spare_slots = 4;
-    let _ = driver
+    let added = driver
         .add_guarded_network_publication_with_roles(
             karyos_driver::AggregateConfig {
                 stream,
@@ -1120,6 +1120,10 @@ fn a_remote_client_opens_the_guarded_publication_with_roles_of_the_host() {
         publication.offer(b"waits").unwrap(),
         OfferOutcome::Accepted { .. }
     ));
+    serve_until(&mut driver, |driver| {
+        driver.network_publication_admission(&added)
+            == Some(karyos_protocol::cnc::NetworkAdmission::NotJoined)
+    });
     let _ = driver.close_guard(guard, 2).unwrap();
     let (client, publication) = serve_while(&mut driver, move || {
         assert!(matches!(
