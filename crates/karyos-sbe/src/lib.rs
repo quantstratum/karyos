@@ -5,7 +5,7 @@
 //! The SBE framing and the client feed adapters live here and only here:
 //! the adapters plug into [`karyos_feed`]'s A/B arbitration, so this crate
 //! depends on `karyos-feed` and never the reverse. IronSBE, admitted for
-//! this crate alone (quantstratum-docs:
+//! this crate alone among the crates of the workspace (quantstratum-docs:
 //! karyos/reviews/dependency-admission-ironsbe.md), enters through it with
 //! its codec crates only: its transport, server and client never reach the
 //! Karyos data plane, since Karyos is the transport (SPEC §18, X17).
@@ -69,9 +69,9 @@ use ::ironsbe_core::header::MessageHeader;
 /// release that moves to another version can add or remove one. Another generator
 /// can name what is not here, or expect other types behind the same names.
 ///
-/// `encoder` is left out: this version imports it only for a schema with a type
-/// that becomes `SbeEncoder` itself, and that code does not compile over
-/// `ironsbe-core` either, since the two names collide.
+/// This version imports `encoder` only for a schema that brings the name
+/// `SbeEncoder` into the generated code, also into a comment: a choice of a set
+/// with that name does.
 ///
 /// ```ignore
 /// let xml = std::fs::read_to_string("my_schema.xml")?;
@@ -84,7 +84,7 @@ use ::ironsbe_core::header::MessageHeader;
 /// `make sbe-consumer-check` builds and runs it.
 pub mod ironsbe_core {
     #[doc(no_inline)]
-    pub use ::ironsbe_core::{bounds, buffer, decoder, error, header};
+    pub use ::ironsbe_core::{bounds, buffer, decoder, encoder, error, header};
 }
 
 /// The codecs of Real Logic's example `Car` schema, generated at build time

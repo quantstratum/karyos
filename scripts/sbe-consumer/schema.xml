@@ -2,7 +2,10 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- A schema that Karyos does not know, with each kind of member: scalar, enum,
      set, composite, character array, a field added by version 1, a repeating
-     group whose entries carry var data, and var data of the message. -->
+     group whose entries carry var data, and var data of the message.
+     The generator imports `SbeEncoder` and `VarDataHeader` only where the
+     generated code has these words. The last two choices of the set bring them
+     into its comments, so that each import it can write is written. -->
 <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
                    package="consumer" id="7001" version="1" byteOrder="littleEndian">
     <types>
@@ -31,6 +34,8 @@
         <set name="Flags" encodingType="uint8">
             <choice name="Urgent">0</choice>
             <choice name="Replay">1</choice>
+            <choice name="SbeEncoder">2</choice>
+            <choice name="VarDataHeader">3</choice>
         </set>
         <type name="Symbol" primitiveType="char" length="8"/>
     </types>
