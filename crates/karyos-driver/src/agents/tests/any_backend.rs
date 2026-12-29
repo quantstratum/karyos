@@ -335,6 +335,8 @@ pub(crate) struct Local<O: SocketOps = S> {
     pub(crate) calls: Calls,
     /// The answer of [`Backend::isolates_paths`].
     pub(crate) isolates: bool,
+    /// How often the driver asked for it.
+    pub(crate) isolation_asked: std::cell::Cell<u32>,
     /// The interface that every endpoint reports, if not that of its socket.
     pub(crate) interface: Option<u32>,
     /// The seat that does not open.
@@ -342,9 +344,10 @@ pub(crate) struct Local<O: SocketOps = S> {
     pub(crate) device: Arc<Mutex<Device>>,
     /// The answer of [`Backend::detach_bound`].
     pub(crate) detach_bound: Option<Duration>,
-    /// Address-to-interface table for [`Backend::owns_address`] and
-    /// [`Backend::path_interface`] in admission tests.
-    pub(crate) interfaces: Vec<(std::net::Ipv4Addr, String)>,
+    /// The addresses of the backend and the numbers of their interfaces, for
+    /// [`Backend::owns_address`] and [`Backend::interface_index`]. Empty: those of
+    /// the host.
+    pub(crate) interfaces: Vec<(std::net::Ipv4Addr, u32)>,
     /// The answer of [`Backend::backend_counters`].
     pub(crate) counters: Vec<BackendCounter>,
 }
@@ -368,6 +371,7 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             sockets,
             calls: Calls::default(),
             isolates: false,
+            isolation_asked: std::cell::Cell::new(0),
             interface: None,
             refuse: None,
             device: Arc::default(),
@@ -375,6 +379,14 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             interfaces: Vec::new(),
             counters: Vec::new(),
         }
+    }
+
+    /// The number that [`interfaces`](Self::interfaces) has for `address`.
+    fn listed(&self, address: std::net::IpAddr) -> Option<u32> {
+        let mut known = self.interfaces.iter();
+        known
+            .find(|(at, _)| *at == address)
+            .map(|(_, number)| *number)
     }
 
     /// The open TX half `tx` as one of this backend.
@@ -418,7 +430,7 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             .interface
             .or(named)
             .or(capabilities.interface)
-            .or_else(|| self.interface_index(address));
+            .or_else(|| self.listed(address));
         Seats {
             tx: LocalSeat {
                 half: seats.tx,
@@ -466,7 +478,7 @@ impl<O: SocketOps> Drop for LocalEndpoint<O> {
 }
 
 impl<O: SocketOps + Send + 'static> Backend for Local<O> {
-    const CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+    const CONTRACT: ContractVersion = ContractVersion::new(1, 1);
 
     type Endpoint = LocalEndpoint<O>;
     type TxSeat = LocalSeat<SocketsTx<O>>;
@@ -577,32 +589,29 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
     }
 
     fn isolates_paths(&self) -> bool {
+        self.isolation_asked.set(self.isolation_asked.get() + 1);
         self.isolates
     }
 
     fn owns_address(&self, address: std::net::IpAddr) -> bool {
-        let std::net::IpAddr::V4(v4) = address else {
-            return false;
-        };
-        self.interfaces.iter().any(|(ip, _)| *ip == v4)
+        if self.interfaces.is_empty() {
+            return O::owns_address(address);
+        }
+        self.interfaces.iter().any(|(ip, _)| *ip == address)
     }
 
     fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
-        let std::net::IpAddr::V4(v4) = address else {
-            return None;
-        };
-        self.interfaces
-            .iter()
-            .find(|(ip, _)| *ip == v4)
-            .map(|(_, name)| match name.as_str() {
-                "nic0" => 1,
-                "nic1" => 2,
-                other => u32::try_from(other.len()).unwrap_or(10),
-            })
+        if self.interfaces.is_empty() {
+            return O::interface_index(address);
+        }
+        self.listed(address)
     }
 
     fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {
-        self.interface_index(target)
+        if self.interfaces.is_empty() {
+            return O::route_interface(target);
+        }
+        self.listed(target)
     }
 
     fn backend_counters(&self) -> Vec<BackendCounter> {

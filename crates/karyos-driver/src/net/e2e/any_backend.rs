@@ -519,7 +519,7 @@ fn a_refused_path_names_the_address_that_the_system_does_not_know() {
     };
     let mut channel = unknown_paths();
     let mut os_local = OsLocal::os();
-    os_local.interfaces = vec![(Ipv4Addr::LOCALHOST, String::from("lo"))];
+    os_local.interfaces = vec![(Ipv4Addr::LOCALHOST, 1)];
     assert_eq!(path_refusal(&channel, &os_local, refused), unknown);
     assert_eq!(
         path_refusal(&channel, &DefaultBackend::default(), refused),
@@ -1299,11 +1299,7 @@ fn a_backend_with_its_own_interfaces_admits_distinct_paths_and_refuses_shared() 
 
     let mut backend = Local::new();
     backend.isolates = true;
-    backend.interfaces = vec![
-        (addr_a, String::from("nic0")),
-        (addr_b, String::from("nic1")),
-        (addr_c, String::from("nic0")),
-    ];
+    backend.interfaces = vec![(addr_a, 1), (addr_b, 2), (addr_c, 1)];
     let mut driver = EmbeddedDriver::with_backend(
         config(ThreadingMode::Shared),
         Box::new(SystemClock::new()),
@@ -1343,6 +1339,10 @@ fn a_backend_with_its_own_interfaces_admits_distinct_paths_and_refuses_shared() 
         driver.add_network_publication(aggregate(13, 3, 1), &shared),
         Err(DriverError::UnsupportedChannel)
     ));
+
+    // The driver keeps the answer of its start: no add asks again.
+    let asked = &driver.net.as_ref().unwrap().backend().isolation_asked;
+    assert_eq!(asked.get(), 1);
 }
 
 /// karyos#1569: when a reopened SOLICIT control endpoint opens and its

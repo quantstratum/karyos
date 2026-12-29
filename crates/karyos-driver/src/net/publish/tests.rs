@@ -1427,7 +1427,10 @@ fn backend_admission_defaults_match_host() {
         karyos_io::sockets::path_interface::route_interface(ip)
     );
     assert_eq!(stub.etf_supported(), cfg!(target_os = "linux"));
-    assert_eq!(stub.interface_index(ip), None);
+    // RFC 5737: no interface has it.
+    let nowhere = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77));
+    assert!(!stub.owns_address(nowhere));
+    assert_eq!(stub.interface_index(nowhere), None);
 }
 
 /// karyos#1043: a paired path whose interface address this host does not
@@ -3203,7 +3206,7 @@ fn backend_interface_admission_uses_the_backend_over_non_host_interfaces() {
 
     impl Backend for VirtualBackend {
         const CONTRACT: karyos_io::backend::driver::ContractVersion =
-            karyos_io::backend::driver::ContractVersion::new(1, 0);
+            karyos_io::backend::driver::ContractVersion::new(1, 1);
         type TxSeat = <Sockets<OsSocket> as Backend>::TxSeat;
         type RxSeat = <Sockets<OsSocket> as Backend>::RxSeat;
         type Endpoint = <Sockets<OsSocket> as Backend>::Endpoint;
