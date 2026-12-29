@@ -143,6 +143,9 @@ impl<T: TermBytes> LeaseSource for LogBuffer<T> {
 /// (R-CORE-45). The term cannot be cleaned or reused until the lease ends;
 /// it ends when dropped, on any thread. It names no buffer type, so a
 /// backend keeps leases of any buffer.
+///
+/// Part of the network backend contract of `karyos-io`
+/// (`karyos_io::backend::driver`): it changes with a version of that only.
 #[derive(Debug)]
 #[must_use = "a lease pins its term until it is dropped"]
 pub struct ReadLease {
@@ -269,6 +272,8 @@ pub enum StageReason {
 }
 
 /// Why [`ReadLease::copy_to`] copied nothing.
+///
+/// Part of the network backend contract of `karyos-io`, as [`ReadLease`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LeaseCopyError {

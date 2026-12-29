@@ -9,6 +9,9 @@
 //! §4).
 
 /// Nanoseconds of the host's monotonic clock.
+///
+/// Part of the network backend contract of `karyos-io`, whose handoff times are
+/// readings of this clock: its path and its clock change with a major of that only.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn host_monotonic_ns() -> u64 {
@@ -164,6 +167,9 @@ pub fn monotonic_realtime_paired_read() -> Option<(u64, u64, u64)> {
 /// cross-process IPC, one process is the whole scale. The scale starts at
 /// 1 ns, not 0: the first reading of a process is taken at its origin, and
 /// a timestamp of 0 would read as unset (karyos #197).
+///
+/// Part of the network backend contract of `karyos-io`, whose handoff times are
+/// readings of this clock: its path and its clock change with a major of that only.
 #[cfg(not(target_os = "linux"))]
 #[must_use]
 pub fn host_monotonic_ns() -> u64 {

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unstable until R-CORE-26. A boxed half is a half: a backend whose halves
-//! are large boxes them when it opens the endpoint, on the conductor's
-//! thread, and the agent then moves a pointer and allocates nothing.
+//! A boxed half is a half: a backend whose halves are large boxes them when it
+//! opens the endpoint, on the conductor's thread, and the agent then moves a
+//! pointer and allocates nothing.
 //!
 //! Every call goes to the half in the box, those with a default too. The lint
 //! on each impl refuses a method that is not passed on.

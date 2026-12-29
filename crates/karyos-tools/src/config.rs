@@ -265,6 +265,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 /// The backends a driver binary has, whose tables a configuration file
 /// may hold.
+///
+/// Like the entry points that take it, this type has no version, unlike the backend contract: a release may
+/// change it, and its changelog says what to write instead (ADR-0147).
 #[derive(Clone)]
 pub struct IoSchema {
     backends: Vec<Registered>,

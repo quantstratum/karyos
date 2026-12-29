@@ -241,6 +241,14 @@ impl RouteRepairCounts {
 }
 
 impl RepairCounts {
+    /// The NAKs the repair path took in, whatever became of them: every one
+    /// its admission passed. `None` past `u64::MAX`.
+    pub(crate) fn naks(&self) -> Option<u64> {
+        [self.jobs_joined, self.lingering, self.jobs_full]
+            .into_iter()
+            .try_fold(self.jobs_created, u64::checked_add)
+    }
+
     fn bump(&mut self, field: fn(&mut Self) -> &mut u64) {
         let count = field(self);
         match count.checked_add(1) {
@@ -606,8 +614,7 @@ impl RepairPath {
     /// and word 0 loads), reading `readers` below each lane's NAK bound in
     /// `sent_high`, at `now`. A lane in `closed` (its guard closed: nothing
     /// more leaves the sender, GC-6) reads nothing: its jobs are dropped, with
-    /// no ERR. Returns the DRR report. `X`, the TX half, is unstable until
-    /// R-CORE-26.
+    /// no ERR. Returns the DRR report. `X` is the TX half.
     pub fn serve<X: TxHalf, T: StreamTerms>(
         &mut self,
         tx: &mut X,
@@ -637,12 +644,12 @@ impl RepairPath {
     /// (RP-11): `routes` holds, by route, the TX half of each live route
     /// (`None` for one out of the live set or not open). Each repair datagram
     /// is read once and submitted on every one of them, debited once, at its
-    /// first submission; a route that cannot take it skips it, counted, and its
-    /// receivers ask again by NAK. The job completes once every live route has
-    /// submitted or skipped each datagram. An authenticated publication passes
-    /// its `seal`: each copy is sealed in its own TX frame, under a fresh
-    /// envelope sequence (ADR-0086 section 6), never on the shared read. `X`,
-    /// the TX half, is unstable until R-CORE-26.
+    /// first submission; a route that cannot take it skips it, counted, and
+    /// its receivers ask again by NAK. The job completes once every live route
+    /// has submitted or skipped each datagram. An authenticated publication
+    /// passes its `seal`: each copy is sealed in its own TX frame, under a
+    /// fresh envelope sequence (ADR-0086 section 6), never on the shared read.
+    /// `X` is the TX half.
     pub fn serve_routes<X: TxHalf, T: StreamTerms>(
         &mut self,
         routes: &mut [Option<&mut X>],

@@ -32,6 +32,8 @@ use karyos_io::backend::{
     SenderToken, Spent, SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame,
     TxItemOutcome, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
+use karyos_io::sockets::endpoint::EtfDrainError;
+use karyos_io::sockets::errqueue::ErrEntry;
 use karyos_io::sockets::ops::Errno;
 use karyos_sys::host_clock::host_monotonic_ns;
 
@@ -212,6 +214,23 @@ pub enum Defect {
     /// A flush that submits all that a queue of one datagram can hold says that it
     /// found no room.
     FullAtOnce,
+    /// A timed queue opens like any other.
+    OpensTimed,
+    /// A send time is taken and forgotten.
+    ForgetsSendTime,
+    /// A queue that is not timed says that it has no drops to tell.
+    NoDropsToTell,
+    /// A queue goes on with claims and flushes while its close still returns items.
+    ServesWhileClosing,
+    /// Releases later, and calls a pool without a free slot exhausted for good.
+    NamesNoWay,
+    /// Releases later, and once no slot was free none comes back before a reset.
+    StaysDry,
+    /// Every claim of a slot has the same generation.
+    SameGeneration,
+    /// Releases later, and the completions of a closed queue make room in the newest
+    /// one.
+    LateDischarge,
 }
 
 /// What [`Defect::Handoff`] tells the gate.
@@ -614,9 +633,9 @@ impl Handle {
     }
 
     /// How often each TX half was asked for its completions
-    /// ([`TxBackend::poll_completions`]), in the order of the first call. A half
-    /// that was never asked is not there, and one that is gone keeps its count.
-    /// Unstable until R-CORE-26.
+    /// ([`TxBackend::poll_completions`]), in the order of the first call. A
+    /// half that was never asked is not there, and one that is gone keeps its
+    /// count.
     #[must_use]
     pub fn completion_polls(&self) -> Vec<u64> {
         let device = lock(&self.0);
@@ -734,7 +753,13 @@ impl Cable {
     /// An end with `defect`.
     #[must_use]
     pub fn with(self, defect: Defect) -> Self {
-        lock(&self.device.0).defect = Some(defect);
+        let mut device = lock(&self.device.0);
+        device.defect = Some(defect);
+        device.later |= matches!(
+            defect,
+            Defect::NamesNoWay | Defect::StaysDry | Defect::LateDischarge
+        );
+        drop(device);
         self
     }
 
@@ -1415,6 +1440,8 @@ impl Seat for TxSeat {
             held: Vec::new(),
             partial: 0,
             last: None,
+            dry: false,
+            orphans: 0,
         })
     }
 
@@ -1511,6 +1538,10 @@ struct Queue {
     config: TxQueueConfig,
     destination: SocketAddr,
     pending: VecDeque<Pending>,
+    /// A close has begun and has items left to return.
+    closing: bool,
+    /// Room beyond its own, for [`Defect::LateDischarge`].
+    extra: usize,
     /// Its flushes, for an end that falters.
     flushes: u32,
     /// The gate permitted its last flush, for [`Untrue::Unasked`].
@@ -1548,13 +1579,18 @@ pub struct Tx {
     partial: u32,
     /// The last datagram that was submitted.
     last: Option<TxEntry>,
+    /// A claim found no free slot, for [`Defect::StaysDry`].
+    dry: bool,
+    /// Items in flight of queues that are closed, for [`Defect::LateDischarge`].
+    orphans: usize,
 }
 
 impl Tx {
+    /// The queue `id`, unless it is closed or closing.
     fn queue(&mut self, id: TxQueueId) -> Result<&mut Queue, QueueError> {
         self.queues
             .iter_mut()
-            .find(|queue| queue.id == id)
+            .find(|queue| queue.id == id && !queue.closing)
             .ok_or(QueueError::UnknownQueue)
     }
 
@@ -1638,7 +1674,11 @@ impl TxFrame for Frame<'_> {
         let error = match commit.len {
             0 => Some(CommitError::Empty),
             len if len > capacity => Some(CommitError::LengthExceedsClaim { len, capacity }),
-            _ if !commit.options.is_none() => Some(CommitError::UnsupportedOption),
+            _ if !commit.options.is_none()
+                && !self.tx.common.place.device.has(Defect::ForgetsSendTime) =>
+            {
+                Some(CommitError::UnsupportedOption)
+            }
             _ => None,
         };
         if let Some(error) = error {
@@ -1692,7 +1732,8 @@ impl TxBackend for Tx {
             return Err(ClaimError::NotActive);
         }
         let open = self.queue(queue).map_err(|_| ClaimError::UnknownQueue)?;
-        let (most, waiting) = (open.config.max_pending.get(), open.pending.len());
+        let most = open.config.max_pending.get();
+        let waiting = open.pending.len().saturating_sub(open.extra);
         if len == 0 {
             return Err(ClaimError::Empty);
         }
@@ -1711,8 +1752,21 @@ impl TxBackend for Tx {
             // The lowest one last.
             self.free.sort_unstable_by(|one, other| other.cmp(one));
         }
-        let slot = self.free.pop().ok_or(ClaimError::PoolExhausted)?;
+        let dry = self.dry && self.common.place.device.has(Defect::StaysDry);
+        let Some(slot) = self.free.pop().filter(|_| !dry) else {
+            self.dry = true;
+            return Err(if self.common.place.device.has(Defect::NamesNoWay) {
+                ClaimError::IdentityExhausted
+            } else {
+                ClaimError::PoolExhausted
+            });
+        };
         self.claims = generation.get();
+        let generation = if self.common.place.device.has(Defect::SameGeneration) {
+            NonZeroU64::MIN
+        } else {
+            generation
+        };
         Ok(Frame {
             tx: self,
             queue,
@@ -1743,7 +1797,8 @@ impl TxBackend for Tx {
             outcome.stop = FlushStop::ReportNotEmpty;
             return outcome;
         };
-        let found = self.queues.iter_mut().find(|open| open.id == request.queue);
+        let mut open = self.queues.iter_mut();
+        let found = open.find(|open| open.id == request.queue && !open.closing);
         let Some(queue) = found else {
             outcome.stop = FlushStop::Queue(QueueError::UnknownQueue);
             return outcome;
@@ -2035,6 +2090,11 @@ impl TxBackend for Tx {
         let back = most.min(self.used.len());
         outcome.spent.datagrams = u32::try_from(back).unwrap_or(u32::MAX);
         self.free.extend(self.used.drain(..back));
+        let late = back.min(self.orphans);
+        self.orphans = self.orphans.saturating_sub(late);
+        if let Some(newest) = self.queues.last_mut() {
+            newest.extra = newest.extra.saturating_add(late);
+        }
         if !device.unproven {
             self.free.append(&mut self.missing);
         } else if self.free.is_empty() {
@@ -2062,6 +2122,9 @@ impl TxBackend for Tx {
             && let Some(open) = self.queues.iter().find(|open| open.id == queue)
         {
             self.leak(open);
+        }
+        if report.is_empty() {
+            let _ = self.queue(queue)?;
         }
         let mut outcome = self.give_back(queue, report, ReturnReason::Cancelled)?;
         outcome.more |= self.common.place.device.has(Defect::EndlessCancel);
@@ -2113,7 +2176,7 @@ impl TxHalf for Tx {
     fn open_queue(&mut self, config: TxQueueConfig) -> Result<TxQueueId, QueueError> {
         let known = self.routes.iter().find(|(id, _)| *id == config.route);
         let destination = known.ok_or(QueueError::RouteUnknown)?.1;
-        if config.etf.is_some() {
+        if config.etf.is_some() && !self.common.place.device.has(Defect::OpensTimed) {
             return Err(QueueError::EtfUnavailable {
                 reason: Reason::LibraryApi,
             });
@@ -2140,6 +2203,8 @@ impl TxHalf for Tx {
             config,
             destination,
             pending: VecDeque::new(),
+            closing: false,
+            extra: 0,
             flushes: 0,
             permitted: false,
         });
@@ -2154,12 +2219,30 @@ impl TxHalf for Tx {
         let outcome = self.give_back(queue, report, ReturnReason::QueueClosed)?;
         if !outcome.more {
             self.queues.retain(|open| open.id != queue);
+            if self.common.place.device.has(Defect::LateDischarge) {
+                self.orphans = self.used.len();
+            }
+        } else if !self.common.place.device.has(Defect::ServesWhileClosing)
+            && let Some(open) = self.queues.iter_mut().find(|open| open.id == queue)
+        {
+            open.closing = true;
         }
         Ok(outcome)
     }
 
     fn retry_queue(&mut self, queue: TxQueueId) -> Result<(), QueueError> {
         self.queue(queue).map(|_| ())
+    }
+
+    fn drain_etf(
+        &mut self,
+        _queue: TxQueueId,
+        _out: &mut [ErrEntry],
+    ) -> Result<usize, EtfDrainError> {
+        if self.common.place.device.has(Defect::NoDropsToTell) {
+            return Ok(0);
+        }
+        Err(EtfDrainError::Queue(QueueError::EtfRefused))
     }
 }
 

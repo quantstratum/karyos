@@ -92,7 +92,11 @@ are off by default, the facade also exports the Archive's client (`karyos::archi
 a product or a language binding on the facade alone (karyos#1427).
 `karyos::archive` is supported as `karyos-archive`'s client surface is;
 `karyos::cluster` is alpha, with no compatibility promise yet. Every other
-crate is internal and unstable in alpha, with no compatibility promise.
+crate is internal and unstable in alpha, with no compatibility promise. One
+part of them has a promise of its own: the network backend contract, which is
+`karyos_io::backend` and the few items elsewhere that it names. It has a
+version, 1.0, and a backend written for it keeps building and working over
+every release that serves the same major (karyos#1673).
 
 The release notes list what is new since 0.1.0-alpha.9, what changes for
 an operator, the compatibility with it, the known limits and the evidence
@@ -205,7 +209,7 @@ serves it from `do_work`; a client process attaches with
 | `karyos-protocol` | Frame layouts, flyweights, CnC, admission and network control messages, channel URIs | Implemented |
 | `karyos-client` | Publications, subscriptions, conflated views, client conductor | Implemented for the embedded driver and, on Linux, for a driver in another process |
 | `karyos-driver` | Driver conductor, embedded driver, admission server, network sender and receiver agents | Implemented; `karyosd` runs it as a process (Linux) |
-| `karyos-io` | Network I/O backends; allowed `unsafe` | The sockets backend on Linux and macOS; the `io_uring` and AF_XDP backends behind features, Linux only |
+| `karyos-io` | Network I/O backends and the contract for them; allowed `unsafe` | The sockets backend on Linux and macOS; the `io_uring` and AF_XDP backends behind features, Linux only |
 | `karyos-trace` | Trace records, sampling, clock calibration, histograms, the trace report | On the data path through the driver's and the clients' trace hooks; its analysis surface is supported |
 | `karyos-codec`, `karyos-codec-derive` | The message codec runtime of ADR-0036 and its derive macro | Implemented; the Archive's and the Cluster's messages use it |
 | `karyos-archive` | Recording, catalog, replay, recording groups, integrity journals, retention, replication | Implemented; in a product's process or in `karyosd` |
@@ -218,7 +222,7 @@ serves it from `do_work`; a client process attaches with
 | `karyos-agent` | Per-host management agent, API v1, Prometheus exporter (`karyos-agent`, `karyos-exporter`) | Implemented; attach is Linux only |
 | `karyos-otlp` | OTLP export of the agent's metrics | Implemented |
 | `karyos-control` | The agent's API v1 relayed over mutual TLS 1.3 | Implemented |
-| `karyos-io-conformance` | The conformance suite of the network backend contract, with a backend in memory to test it | Internal; unstable until R-CORE-26 |
+| `karyos-io-conformance` | The conformance suite of the network backend contract, with a backend in memory to test it | Internal and not published |
 | `karyos-feed` | A/B arbitration of external exchange feeds, pure and with no dependency | The arbiter; the feed adapters are `karyos-sbe`'s |
 | `karyos-sbe` | SBE 1.0 framing and feed adapters, through IronSBE | Implemented |
 | `karyos-sim` | Deterministic simulator | The data path scenarios and the Raft evaluation harness; no backend ring models |

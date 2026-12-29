@@ -388,7 +388,9 @@ pub struct OutboundCounters {
     pub staged: u64,
     /// Canonical PAD or ABORTED records staged.
     pub records: u64,
-    /// Bytes of the datagrams and records staged (M2b).
+    /// Bytes of the datagrams and records staged (M2b), each with the
+    /// envelope of a protected channel. With a list of destinations a
+    /// datagram counts once, when it is read for them (karyos#1724).
     pub bytes: u64,
     /// Datagrams the backend submitted.
     pub submitted: u64,
@@ -941,22 +943,26 @@ impl<T: StreamTerms> Outbound<T> {
             return;
         };
         let counters = &self.counters;
-        let repair = self
-            .repair
-            .as_deref()
-            .map(RepairPath::counts)
-            .unwrap_or_default();
-        // Every NAK the repair path took in, whatever became of it.
-        let naks = [repair.jobs_joined, repair.lingering, repair.jobs_full]
-            .into_iter()
-            .try_fold(repair.jobs_created, u64::checked_add);
+        // With a list each destination has its own repair path, and the
+        // fan-out holds their sums (karyos#1720).
+        let (retransmits, naks) = match self.fanout.as_deref() {
+            Some(fanout) => (fanout.retransmits, Some(fanout.naks)),
+            None => {
+                let repair = self
+                    .repair
+                    .as_deref()
+                    .map(RepairPath::counts)
+                    .unwrap_or_default();
+                (repair.submitted, repair.naks())
+            }
+        };
         let frames = counters.staged.checked_add(counters.records);
         // A sum past `u64::MAX` keeps the last value stored; no allocation
         // on the duty cycle.
         let counts = [
             frames,
             Some(counters.bytes),
-            Some(repair.submitted),
+            Some(retransmits),
             naks,
             Some(u64::from(self.admission)),
             Some(
@@ -1507,8 +1513,7 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// Serves its repairs on `tx` within `budget`, which it spends, at `now`;
     /// returns the heads submitted. Step 8 ERRs wait for
-    /// [`Outbound::drain_repair_replies`]. `X`, the TX half, is unstable until
-    /// R-CORE-26.
+    /// [`Outbound::drain_repair_replies`]. `X` is the TX half.
     pub fn serve_repair<X: TxHalf>(
         &mut self,
         tx: &mut X,
@@ -2221,8 +2226,8 @@ impl<T: StreamTerms> Outbound<T> {
     /// One cycle: stage what each lane has committed, serve the lanes within
     /// `budget`, and move each reader's registered position. `consumption`
     /// gives, per lane, the least position every bound receiver consumed: a
-    /// reliable lane's restart position follows it (it bounds nothing). Returns
-    /// the work done. `X`, the TX half, is unstable until R-CORE-26.
+    /// reliable lane's restart position follows it (it bounds nothing).
+    /// Returns the work done. `X` is the TX half.
     ///
     /// # Errors
     ///

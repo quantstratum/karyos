@@ -463,8 +463,8 @@ fn correlation_of(bytes: &[u8]) -> u64 {
 
 impl Replications {
     /// Adds each replication's pair to `driver` and readies it; the first
-    /// requests are asked on the first duty. `B`, the backend of the driver's
-    /// network, is unstable until R-CORE-26.
+    /// requests are asked on the first duty. `B` is the backend of the
+    /// driver's network.
     ///
     /// # Errors
     ///
@@ -564,8 +564,8 @@ impl Replications {
         &self.streams
     }
 
-    /// One duty of every replication; returns whether anything moved. `B`, the
-    /// backend of the driver's network, is unstable until R-CORE-26.
+    /// One duty of every replication; returns whether anything moved. `B` is
+    /// the backend of the driver's network.
     pub fn duty<B: Backend>(
         &mut self,
         agent: &ArchiveHandle,
@@ -581,8 +581,8 @@ impl Replications {
     }
 
     /// Removes every forwarding publication; the pair's streams are the
-    /// caller's to remove ([`Self::streams`]). `B`, the backend of the driver's
-    /// network, is unstable until R-CORE-26.
+    /// caller's to remove ([`Self::streams`]). `B` is the backend of the
+    /// driver's network.
     pub fn shutdown<B: Backend>(self, driver: &mut EmbeddedDriver<SharedTerms, B>) {
         if !self.replications.is_empty() {
             tracing::info!(counters = ?self.counters, "replications stopped");
