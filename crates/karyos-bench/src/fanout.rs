@@ -9,25 +9,41 @@
 //! multicast datagram for several receivers, sent without a driver. Here an
 //! embedded driver sends one unicast copy of each datagram to each destination.
 //!
-//! **What runs.** The sender driver works on the calling thread, with its agents
+//! **What runs.** The sender driver works on a thread with its agents
 //! ([`ThreadingMode::Shared`]). Each destination is a receiver driver of its own,
 //! as a publication needs (karyos#1607), on [`Config::receiver_threads`] threads
 //! of the same process. Every destination is required, so none is removed as slow
 //! and the slowest one bounds the sender. A message fills one datagram.
 //!
-//! **What is measured.**
+//! **What is measured.** The interval begins when every destination has got the
+//! whole warm-up, so no cycle belongs to both, and ends when every one has got the
+//! last message.
 //!
 //! - *Time for each copy*: one duty cycle of the sender driver that handed first
 //!   sends to the backend, divided by their number. It holds everything that the
-//!   driver does in that cycle, the system calls too. *In the backend* is the
-//!   part of it inside the flushes, where the gate is asked.
+//!   driver does in that cycle, the system calls too. Its quantiles are over the
+//!   copies: a cycle weighs as many as it sent. *In the backend* is the part of it
+//!   inside the flushes, where the gate is asked.
+//! - *Sender time per copy*: all duty cycles that worked, divided by the copies.
+//!   Work that moves out of the cycles that send stays in it. A cycle worked if the
+//!   driver reports work or asked the backend for a flush, in vain too.
+//!   The others are idle polling: they depend on the rate and on the receivers, so
+//!   they are reported apart and are in neither figure, at any rate. Work that is
+//!   neither reported nor followed by a flush shows only there.
 //! - *First to last*: from the end of the flush that took the first copy of a
 //!   datagram to the end of the one that took its last copy.
 //! - *Last destination*: from the instant at which a message was due (with a
 //!   rate) or offered (without one) to its delivery at the last destination.
+//! - *Datagrams per second*: the copies over the time from the begin of the
+//!   interval to the last submission.
 //! - *Close*, with a guard: from the close, asked for with all queues full, to the
 //!   acknowledgement that the sender applied it, and to the one that it is
 //!   effective. One of each for each run.
+//!
+//! The times of the sender are those of a clock on the wall, so whatever takes its
+//! processor away is in them. Its processor time and the processors that each thread
+//! may run on are recorded, and [`Config::sender_cpu`] and
+//! [`Config::receiver_cpus`] pin the threads.
 //!
 //! The times come from `probe.rs`, a backend around the sockets one, so the driver
 //! is not changed for them. Its own cost is in every number and is the same for two
@@ -38,15 +54,18 @@
 
 pub mod cell;
 pub mod compare;
+mod place;
 mod probe;
 pub mod quiet;
 mod receivers;
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use karyos_client::{ClientPublication, OfferOutcome};
 use karyos_driver::agents::data::{DEFAULT_MAX_DESTINATIONS, MAX_MAX_DESTINATIONS};
@@ -59,6 +78,7 @@ use karyos_driver::{
 };
 use karyos_protocol::channel::{ControlMode, Destination, Interface, Security, UdpConfig};
 use karyos_protocol::cnc::NetworkAdmission;
+use karyos_sys::counters::{CellRead, CountersReader};
 use karyos_sys::frame::Lane;
 use karyos_sys::guard::Closed;
 use karyos_sys::log_buffer::{DEFAULT_CLAIM_DEADLINE, LogBufferConfig, PublicationMode};
@@ -71,12 +91,23 @@ use crate::stats::nearest_rank;
 use crate::workloads::{BenchError, error, scheduled_instant};
 
 use self::probe::{Log, Probe};
-use self::receivers::{Group, Shared};
+use self::receivers::Group;
 
 /// What no run of this benchmark establishes, printed with each one.
 pub const LIMITS: &str = "no performance target is decided: sender and receivers share one host and \
 its cores, loopback is no network, and the times hold the cost of the probe; \
 compare only runs of the same host and configuration";
+
+/// The commit that this binary was built from: the full hash, with `+changed` if the
+/// sources differed from it, or `unknown`.
+pub const COMMIT: &str = env!("KARYOS_BENCH_COMMIT");
+
+/// The shortest measured interval that counts. The kernel counts the time of others
+/// in ticks, of 10 ms as a rule: here one is half a percent of a processor.
+pub const MIN_MEASURED: Duration = Duration::from_secs(2);
+
+/// The most copies of a run, the warm-up included: each takes 24 bytes.
+pub const MAX_COPIES: usize = 1 << 27;
 
 /// The header of a frame, which a message shares its datagram with.
 const HEADER: usize = 32;
@@ -123,7 +154,7 @@ impl Kind {
 }
 
 /// One run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// The publication.
     pub kind: Kind,
@@ -142,6 +173,10 @@ pub struct Config {
     pub term_length: u32,
     /// Threads that the receiver drivers share.
     pub receiver_threads: usize,
+    /// The processor to keep the sender on (Linux).
+    pub sender_cpu: Option<usize>,
+    /// The processor to keep each receiver thread on (Linux); empty for none.
+    pub receiver_cpus: Vec<usize>,
 }
 
 impl Config {
@@ -159,6 +194,8 @@ impl Config {
             rate: Some(2_000),
             term_length: 64 * 1024,
             receiver_threads: destinations.clamp(1, 4),
+            sender_cpu: None,
+            receiver_cpus: Vec::new(),
         }
     }
 
@@ -186,7 +223,13 @@ impl Config {
         if self.receiver_threads == 0 || self.receiver_threads > self.destinations {
             return refuse("the receiver threads are 1 to the number of destinations");
         }
-        if self.total().is_none() {
+        if !self.receiver_cpus.is_empty() && self.receiver_cpus.len() != self.receiver_threads {
+            return refuse("the receiver processors are one for each receiver thread");
+        }
+        let copies = self
+            .total()
+            .and_then(|total| total.checked_mul(self.destinations));
+        if copies.is_none_or(|copies| copies > MAX_COPIES) {
             return refuse("too many messages");
         }
         Ok(())
@@ -253,18 +296,29 @@ pub struct Quantiles {
 
 impl Quantiles {
     /// Those of `samples`; `None` without one.
-    fn of(mut samples: Vec<u64>) -> Option<Self> {
+    fn of(samples: impl IntoIterator<Item = u64>) -> Option<Self> {
+        Self::weighted(samples.into_iter().map(|value| (value, 1)).collect())
+    }
+
+    /// Those of `samples`, each a value and how often it counts.
+    fn weighted(mut samples: Vec<(u64, u64)>) -> Option<Self> {
         samples.sort_unstable();
-        let n = u64::try_from(samples.len()).ok()?;
+        let n = samples
+            .iter()
+            .try_fold(0u64, |sum, (_, weight)| sum.checked_add(*weight))?;
         let at = |num, den| {
-            let rank = nearest_rank(n, num, den)?.checked_sub(1)?;
-            samples.get(usize::try_from(rank).ok()?).copied()
+            let rank = nearest_rank(n, num, den)?;
+            let mut seen = 0u64;
+            samples.iter().find_map(|(value, weight)| {
+                seen = seen.saturating_add(*weight);
+                (seen >= rank).then_some(*value)
+            })
         };
         Some(Self {
             p50: at(1, 2)?,
             p99: at(99, 100)?,
             p999: at(999, 1000)?,
-            max: at(1, 1)?,
+            max: samples.last()?.0,
         })
     }
 
@@ -301,63 +355,131 @@ pub struct Close {
     pub late: u64,
 }
 
+/// The duty cycles of the sender in the measured interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Duty {
+    /// Cycles that worked, with or without a copy.
+    pub worked: u64,
+    /// Their time, in ns.
+    pub worked_ns: u64,
+    /// Idle cycles.
+    pub idle: u64,
+    /// Their time, in ns.
+    pub idle_ns: u64,
+}
+
 /// What one run gave.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
+    /// Its identity: no two runs have the same.
+    pub run: String,
     /// The run.
     pub config: Config,
     /// First sends handed to the backend, the warm-up included and what a close
     /// left out.
     pub copies: u64,
-    /// Time for each copy, in picoseconds, one sample for each duty cycle.
-    pub copy: Quantiles,
+    /// The measured interval, in ns.
+    pub measured_ns: u64,
+    /// Time for each copy, in picoseconds, over the copies.
+    pub copy: Option<Quantiles>,
     /// The part of it in the backend, in picoseconds.
-    pub backend: Quantiles,
+    pub backend: Option<Quantiles>,
+    /// Sender time per copy, in picoseconds.
+    pub sender: Option<u64>,
+    /// What it is made of, and the idle cycles.
+    pub duty: Duty,
+    /// Processor time of the sender in the interval, in ns.
+    pub sender_cpu_ns: Option<u64>,
+    /// The processors that the sender may run on.
+    pub sender_cpus: String,
+    /// Those of each receiver thread, with `|` between two.
+    pub receiver_cpus: String,
     /// From the first to the last submission of a datagram, in ns.
-    pub spread: Quantiles,
+    pub spread: Option<Quantiles>,
     /// To the last destination, in ns.
-    pub last: Quantiles,
-    /// Copies per second from the first measured one to the last. With a rate it
-    /// follows from the rate.
+    pub last: Option<Quantiles>,
+    /// Copies per second to the last submission. With a rate it follows from the
+    /// rate.
     pub datagrams_per_second: f64,
     /// The close of a guarded run.
     pub close: Option<Close>,
-    /// Why the run does not count, if it does not.
+    /// What went wrong in the run.
     pub faults: Vec<String>,
-    /// How busy other processes kept the host meanwhile.
+    /// What others used of the host in the interval.
     pub others: Option<quiet::Busy>,
 }
 
 impl Outcome {
     /// Whether the run counts: every destination got every message once and in
-    /// order without a repair, and the host is known to have been quiet.
+    /// order without a repair, the interval was long enough to tell, and the host
+    /// is known to have been quiet in it.
     #[must_use]
     pub fn counts(&self) -> bool {
-        self.faults.is_empty() && self.others.is_some_and(quiet::Busy::quiet)
+        self.rejected().is_empty()
+    }
+
+    /// Why the run does not count: its faults, and what makes its times doubtful.
+    #[must_use]
+    pub fn rejected(&self) -> Vec<String> {
+        let mut why = self.faults.clone();
+        if u128::from(self.measured_ns) < MIN_MEASURED.as_nanos() {
+            why.push(format!(
+                "measured for less than {} s",
+                MIN_MEASURED.as_secs()
+            ));
+        }
+        match self.others {
+            Some(busy) if busy.quiet() => {}
+            Some(_) => why.push("the host was not quiet".to_string()),
+            None => why.push("whether the host was quiet is not known".to_string()),
+        }
+        why
     }
 
     /// The report for a reader.
     #[must_use]
     pub fn text(&self, labels: &Labels) -> String {
         let mut out = format!(
-            "fanout {}\n  host {} ({} {}, {}, {} cores), {} build, commit {}, environment: {}\n",
+            "fanout {}\n  run {}, host {} ({} {}, {}, {} cores), {} build, commit {COMMIT}, environment: {}\n",
             self.config,
+            self.run,
             labels.host,
             labels.os,
             labels.arch,
             labels.cpu,
             labels.cores,
             labels.profile,
-            labels.commit,
             labels.qualification
         );
-        out.push_str(&format!("  time for each copy (ps): {}\n", self.copy));
-        out.push_str(&format!("  of it in the backend (ps): {}\n", self.backend));
-        out.push_str(&format!("  first to last (ns): {}\n", self.spread));
-        out.push_str(&format!("  last destination (ns): {}\n", self.last));
+        for (name, quantiles) in [
+            ("time for each copy (ps)", self.copy),
+            ("of it in the backend (ps)", self.backend),
+            ("first to last (ns)", self.spread),
+            ("last destination (ns)", self.last),
+        ] {
+            match quantiles {
+                Some(quantiles) => out.push_str(&format!("  {name}: {quantiles}\n")),
+                None => out.push_str(&format!("  {name}: no sample\n")),
+            }
+        }
+        if let Some(sender) = self.sender {
+            out.push_str(&format!("  sender time per copy (ps): {sender}\n"));
+        }
+        let duty = self.duty;
         out.push_str(&format!(
-            "  {} copies, {:.0} datagrams/s\n",
-            self.copies, self.datagrams_per_second
+            "  {} cycles worked for {} ns; {} idle ones, not counted, took {} ns\n",
+            duty.worked, duty.worked_ns, duty.idle, duty.idle_ns
+        ));
+        out.push_str(&format!(
+            "  measured for {} ns: {} copies with the warm-up, {:.0} datagrams/s\n",
+            self.measured_ns, self.copies, self.datagrams_per_second
+        ));
+        out.push_str(&format!(
+            "  sender on processors {} for {} ns of processor time, receivers on {}\n",
+            self.sender_cpus,
+            self.sender_cpu_ns
+                .map_or_else(|| "unknown".to_string(), |used| used.to_string()),
+            self.receiver_cpus
         ));
         if let Some(close) = self.close {
             out.push_str(&format!(
@@ -365,14 +487,14 @@ impl Outcome {
                 close.queued, close.applied, close.effective, close.late
             ));
         }
-        match self.others {
-            Some(busy) => out.push_str(&format!("  {busy}\n")),
-            None => out.push_str("  whether the host was quiet is not known here\n"),
+        if let Some(busy) = self.others {
+            out.push_str(&format!("  {busy}\n"));
         }
-        for fault in &self.faults {
-            out.push_str(&format!("  fault: {fault}\n"));
+        let rejected = self.rejected();
+        for why in &rejected {
+            out.push_str(&format!("  rejected: {why}\n"));
         }
-        out.push_str(if self.counts() {
+        out.push_str(if rejected.is_empty() {
             "  the run counts\n"
         } else {
             "  THE RUN DOES NOT COUNT\n"
@@ -381,12 +503,15 @@ impl Outcome {
         out
     }
 
-    /// The record, one JSON line that [`crate::report::field`] reads.
+    /// The record, one JSON line that [`crate::report::field`] reads. A figure
+    /// without a sample is left out.
     #[must_use]
     pub fn line(&self, labels: &Labels) -> String {
         let config = &self.config;
         let mut fields = vec![
             format!("\"kind\":\"{}\"", config.kind.name()),
+            format!("\"run\":\"{}\"", self.run),
+            format!("\"commit\":\"{COMMIT}\""),
             format!("\"destinations\":{}", config.destinations),
             format!("\"message\":{}", config.message),
             format!("\"messages\":{}", config.messages),
@@ -394,23 +519,39 @@ impl Outcome {
             format!("\"rate\":\"{}\"", config.rate_label()),
             format!("\"term\":{}", config.term_length),
             format!("\"receiver_threads\":{}", config.receiver_threads),
+            format!("\"sender_cpus\":\"{}\"", self.sender_cpus),
+            format!("\"receiver_cpus\":\"{}\"", self.receiver_cpus),
             format!("\"host\":\"{}\"", labels.host),
             format!("\"cpu\":\"{}\"", labels.cpu),
             format!("\"os\":\"{}\"", labels.os),
             format!("\"arch\":\"{}\"", labels.arch),
             format!("\"profile\":\"{}\"", labels.profile),
             format!("\"build\":\"{}\"", crate::wire::stage::BUILD),
-            format!("\"commit\":\"{}\"", labels.commit),
             format!("\"environment\":\"{}\"", labels.qualification),
             format!("\"counts\":{}", self.counts()),
             "\"decides_a_target\":false".to_string(),
             format!("\"copies\":{}", self.copies),
+            format!("\"measured_ns\":{}", self.measured_ns),
             format!("\"datagrams_per_second\":{:.0}", self.datagrams_per_second),
+            format!("\"cycles_worked\":{}", self.duty.worked),
+            format!("\"cycles_worked_ns\":{}", self.duty.worked_ns),
+            format!("\"cycles_idle\":{}", self.duty.idle),
+            format!("\"cycles_idle_ns\":{}", self.duty.idle_ns),
         ];
-        fields.extend(self.copy.fields("copy", "ps"));
-        fields.extend(self.backend.fields("backend", "ps"));
-        fields.extend(self.spread.fields("spread", "ns"));
-        fields.extend(self.last.fields("last", "ns"));
+        for (name, unit, quantiles) in [
+            ("copy", "ps", self.copy),
+            ("backend", "ps", self.backend),
+            ("spread", "ns", self.spread),
+            ("last", "ns", self.last),
+        ] {
+            fields.extend(quantiles.iter().flat_map(|all| all.fields(name, unit)));
+        }
+        if let Some(sender) = self.sender {
+            fields.push(format!("\"sender_ps_per_copy\":{sender}"));
+        }
+        if let Some(used) = self.sender_cpu_ns {
+            fields.push(format!("\"sender_cpu_ns\":{used}"));
+        }
         if let Some(close) = self.close {
             fields.push(format!("\"close_queued\":{}", close.queued));
             fields.push(format!("\"close_applied_ns\":{}", close.applied));
@@ -418,12 +559,74 @@ impl Outcome {
             fields.push(format!("\"close_late_copies\":{}", close.late));
         }
         if let Some(busy) = self.others {
-            fields.push(format!("\"others_percent_of_a_cpu\":{:.1}", busy.percent()));
+            for (name, percent) in [
+                ("counted", busy.counted),
+                ("system", busy.system),
+                ("steal", busy.steal),
+                ("interrupts", busy.interrupts),
+            ] {
+                fields.push(format!("\"others_{name}_percent\":{percent:.1}"));
+            }
         }
-        let faults: Vec<String> = self.faults.iter().map(|f| crate::env::clean(f)).collect();
-        fields.push(format!("\"faults\":\"{}\"", faults.join(" / ")));
+        let rejected: Vec<String> = self
+            .rejected()
+            .iter()
+            .map(|why| crate::env::clean(why))
+            .collect();
+        fields.push(format!("\"rejected\":\"{}\"", rejected.join(" / ")));
         format!("{{{}}}", fields.join(","))
     }
+}
+
+/// How a run is held, and what goes wrong in it for a test.
+#[derive(Debug, Clone, Copy)]
+struct Trial {
+    /// The longest wait without a copy or a delivery.
+    stall: Duration,
+    /// The message that the first destination loses for good.
+    lose: Option<u64>,
+    /// The receiver thread that does not start.
+    no_start: Option<usize>,
+}
+
+impl Default for Trial {
+    fn default() -> Self {
+        Self {
+            stall: STALL_LIMIT,
+            lose: None,
+            no_start: None,
+        }
+    }
+}
+
+/// An identity that no other run has, on this host or another one of its time.
+fn identity() -> String {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    format!("{now:x}-{:x}-{count:x}", std::process::id())
+}
+
+/// An empty vector with room for `count`, or an error where there is none.
+fn room<T>(count: usize) -> Result<Vec<T>, BenchError> {
+    let mut all = Vec::new();
+    all.try_reserve_exact(count)
+        .map_err(|cause| error("no memory for the samples", cause))?;
+    Ok(all)
+}
+
+/// The counter `label` of the stream registered as `stream`.
+fn counted(reader: &CountersReader, label: &str, stream: u64) -> Option<u64> {
+    (0..reader.capacity()).find_map(|cell| match reader.read(cell) {
+        CellRead::Allocated {
+            metadata,
+            value,
+            release_pending: false,
+        } if metadata.keys.stream == stream && metadata.label() == label.as_bytes() => Some(value),
+        _ => None,
+    })
 }
 
 /// Nanoseconds since `epoch`, the one clock of a run.
@@ -501,6 +704,8 @@ struct Sender {
     publication: AggregateHandle,
     guard: Option<GuardHandle>,
     log: Arc<Mutex<Log>>,
+    /// See [`Probe`].
+    asked: Arc<AtomicU64>,
     epoch: Instant,
 }
 
@@ -508,8 +713,14 @@ impl Sender {
     fn new(config: &Config, addresses: &[SocketAddr], epoch: Instant) -> Result<Self, BenchError> {
         let frame = config.message.saturating_add(HEADER);
         let total = config.total().unwrap_or(usize::MAX);
-        let log = Arc::new(Mutex::new(Log::new(addresses, frame, total)));
-        let backend = Probe::new(DefaultBackend::default(), Arc::clone(&log), epoch);
+        let log = Arc::new(Mutex::new(Log::new(addresses, frame, total)?));
+        let asked = Arc::new(AtomicU64::new(0));
+        let backend = Probe::new(
+            DefaultBackend::default(),
+            Arc::clone(&log),
+            Arc::clone(&asked),
+            epoch,
+        );
         let max = config.destinations.max(DEFAULT_MAX_DESTINATIONS);
         let mut driver =
             EmbeddedDriver::with_backend(network(max), Box::new(SystemClock::new()), backend)
@@ -555,22 +766,23 @@ impl Sender {
             publication,
             guard,
             log,
+            asked,
             epoch,
         })
     }
 
-    fn work(&mut self) -> Result<(), BenchError> {
+    /// One duty cycle; gives the work that the driver reports.
+    fn work(&mut self) -> Result<u32, BenchError> {
         self.driver
             .do_work()
-            .map(|_| ())
             .map_err(|cause| error("sender duty", cause))
     }
 
     /// Works until every destination has joined.
-    fn joined(&mut self, group: &Group) -> Result<(), BenchError> {
+    fn joined(&mut self, group: &mut Group) -> Result<(), BenchError> {
         let begin = Instant::now();
         loop {
-            self.work()?;
+            let _ = self.work()?;
             group.running()?;
             let open = self.driver.network_publication_admission(&self.publication)
                 == Some(NetworkAdmission::Open);
@@ -624,7 +836,7 @@ impl Sender {
         let begin = Instant::now();
         let mut applied = None;
         loop {
-            self.work()?;
+            let _ = self.work()?;
             drain(lane)?;
             let ack = self
                 .driver
@@ -686,149 +898,250 @@ fn drain(lane: &mut ClientPublication<HeapTerms>) -> Result<(), BenchError> {
     Ok(())
 }
 
-/// The samples taken while the messages went out.
-#[derive(Default)]
+/// The samples taken in the measured interval.
 struct Samples {
-    copy: Vec<u64>,
-    backend: Vec<u64>,
-    /// When each message was due or offered.
+    /// For each duty cycle that sent, the time for each copy, that in the backend,
+    /// and the copies.
+    cycles: Vec<(u64, u64, u64)>,
+    duty: Duty,
+    /// When each message was due or offered, those of the warm-up too.
     due: Vec<u64>,
 }
 
-fn send(
-    config: &Config,
-    sender: &mut Sender,
-    lane: &mut ClientPublication<HeapTerms>,
-    payload: &mut [u8],
-    group: &Group,
-) -> Result<Samples, BenchError> {
-    let total = config.total().unwrap_or(usize::MAX);
-    let warm = usize::try_from(config.warmup).unwrap_or(usize::MAX);
-    let warm_copies = config
-        .warmup
-        .saturating_mul(u64::try_from(config.destinations).unwrap_or(u64::MAX));
-    let mut samples = Samples {
-        copy: Vec::with_capacity(total.saturating_sub(warm)),
-        backend: Vec::with_capacity(total.saturating_sub(warm)),
-        due: Vec::with_capacity(total),
-    };
-    let start = Instant::now();
-    let offset = nanos(sender.epoch);
-    let mut progress = (Instant::now(), 0u64, 0u64);
-    while !group.finished() {
-        while samples.due.len() < total {
-            let index = u64::try_from(samples.due.len()).unwrap_or(u64::MAX);
-            let due = match config.rate {
-                Some(rate) => {
-                    let due = scheduled_instant(start, index, rate)?;
-                    if Instant::now() < due {
-                        break;
-                    }
-                    let after = due.saturating_duration_since(start).as_nanos();
-                    offset.saturating_add(u64::try_from(after).unwrap_or(u64::MAX))
-                }
-                None => nanos(sender.epoch),
-            };
-            if !offer(lane, payload, index)? {
-                break;
-            }
-            samples.due.push(due);
-        }
-        let (copies, inside) = locked(&sender.log).totals();
-        let begin = nanos(sender.epoch);
-        sender.work()?;
-        let took = nanos(sender.epoch).saturating_sub(begin);
-        let (now, inside_now) = locked(&sender.log).totals();
-        let handed = now.saturating_sub(copies);
-        // A cycle that began in the warm-up is not a sample.
-        if handed > 0 && copies >= warm_copies {
-            let each = |ns: u64| ns.saturating_mul(1000).checked_div(handed).unwrap_or(0);
-            samples.copy.push(each(took));
-            samples
-                .backend
-                .push(each(inside_now.saturating_sub(inside)));
-        }
-        drain(lane)?;
-        let seen = group.delivered();
-        if (progress.1, progress.2) != (now, seen) {
-            progress = (Instant::now(), now, seen);
-        } else if progress.0.elapsed() > STALL_LIMIT {
-            return Err(BenchError(format!(
-                "stalled after {now} copies and {seen} deliveries"
-            )));
+impl Samples {
+    /// Adds a cycle of `took` ns, `inside` of them in the backend.
+    fn cycle(&mut self, took: u64, inside: u64, copies: u64, worked: bool) {
+        let duty = &mut self.duty;
+        let (cycles, time) = if worked || copies > 0 {
+            (&mut duty.worked, &mut duty.worked_ns)
         } else {
-            group.running()?;
+            (&mut duty.idle, &mut duty.idle_ns)
+        };
+        *cycles = cycles.saturating_add(1);
+        *time = time.saturating_add(took);
+        let each = |ns: u64| ns.saturating_mul(1000).checked_div(copies);
+        if let (Some(took), Some(inside)) = (each(took), each(inside)) {
+            self.cycles.push((took, inside, copies));
         }
     }
-    Ok(samples)
+}
+
+/// Everything that sends.
+struct Run<'a> {
+    config: &'a Config,
+    trial: Trial,
+    sender: Sender,
+    lane: ClientPublication<HeapTerms>,
+    payload: Vec<u8>,
+    group: Group,
+    samples: Samples,
+}
+
+impl Run<'_> {
+    /// Sends `messages` and works until every destination has passed the last one,
+    /// with a sample for each cycle if `measure`. `false` if they stalled.
+    fn phase(&mut self, messages: Range<usize>, measure: bool) -> Result<bool, BenchError> {
+        let end = messages
+            .end
+            .checked_mul(self.config.destinations)
+            .and_then(|end| u64::try_from(end).ok())
+            .ok_or_else(|| BenchError("too many messages".to_string()))?;
+        let start = Instant::now();
+        let offset = nanos(self.sender.epoch);
+        let mut progress = (start, 0u64, 0u64);
+        while self.group.reached() < end {
+            while self.samples.due.len() < messages.end {
+                let next = self.samples.due.len();
+                let due = match self.config.rate {
+                    Some(rate) => {
+                        let index = u64::try_from(next.saturating_sub(messages.start));
+                        let due = scheduled_instant(start, index.unwrap_or(u64::MAX), rate)?;
+                        if Instant::now() < due {
+                            break;
+                        }
+                        let after = due.saturating_duration_since(start).as_nanos();
+                        offset.saturating_add(u64::try_from(after).unwrap_or(u64::MAX))
+                    }
+                    None => nanos(self.sender.epoch),
+                };
+                let index = u64::try_from(next).unwrap_or(u64::MAX);
+                if !offer(&mut self.lane, &mut self.payload, index)? {
+                    break;
+                }
+                self.samples.due.push(due);
+            }
+            let (copies, inside) = locked(&self.sender.log).totals();
+            let asked = self.sender.asked.load(Ordering::Relaxed);
+            let begin = nanos(self.sender.epoch);
+            let work = self.sender.work()?;
+            let took = nanos(self.sender.epoch).saturating_sub(begin);
+            let (now, inside_now) = locked(&self.sender.log).totals();
+            if measure {
+                self.samples.cycle(
+                    took,
+                    inside_now.saturating_sub(inside),
+                    now.saturating_sub(copies),
+                    work > 0 || self.sender.asked.load(Ordering::Relaxed) != asked,
+                );
+            }
+            drain(&mut self.lane)?;
+            let seen = self.group.reached();
+            if (progress.1, progress.2) != (now, seen) {
+                progress = (Instant::now(), now, seen);
+            } else if progress.0.elapsed() > self.trial.stall {
+                return Ok(false);
+            } else {
+                self.group.running()?;
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Runs `config`.
 ///
 /// # Errors
 ///
-/// What stopped the run. A run that ends with something amiss is no error: its
-/// [`Outcome::faults`] say so.
+/// What stopped the run before it could measure, or a driver that failed. A run in
+/// which a message was lost is no error: its [`Outcome::faults`] say so.
 pub fn run(config: &Config) -> Result<Outcome, BenchError> {
+    run_trial(config, Trial::default())
+}
+
+/// On a thread of its own, which takes its pinning with it when it ends.
+fn run_trial(config: &Config, trial: Trial) -> Result<Outcome, BenchError> {
     config.check()?;
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .name("fanout-tx".to_string())
+            .spawn_scoped(scope, || run_here(config, trial))
+            .map_err(|cause| error("sender thread", cause))?
+            .join()
+            .map_err(|_| BenchError("the sender thread panicked".to_string()))?
+    })
+}
+
+fn run_here(config: &Config, trial: Trial) -> Result<Outcome, BenchError> {
     let total = config
         .total()
         .ok_or_else(|| BenchError("too many messages".to_string()))?;
-    let epoch = Instant::now();
-    let shared = Arc::new(Shared::default());
-    let mut group = Group::start(config, total, epoch, &shared)?;
-    let addresses = group.addresses()?;
-    let mut sender = Sender::new(config, &addresses, epoch)?;
-    sender.joined(&group)?;
-    let mut lane = sender.lane()?;
-    let mut payload = vec![0x5a; config.message];
-    let watch = quiet::Watch::start();
-    let samples = send(config, &mut sender, &mut lane, &mut payload, &group)?;
-    let others = watch.and_then(quiet::Watch::stop);
-    let log = locked(&sender.log).clone();
-    let close = sender.close(&mut lane, &mut payload)?;
-    let arrivals = group.stop()?;
-
     let warm = usize::try_from(config.warmup).unwrap_or(usize::MAX);
-    let mut faults = log.faults(total);
-    faults.extend(receivers::faults(&arrivals, total));
+    let samples = Samples {
+        cycles: room(total.saturating_sub(warm))?,
+        duty: Duty::default(),
+        due: room(total)?,
+    };
+    let epoch = Instant::now();
+    // Before the sender is pinned: a thread starts where its parent may run.
+    let mut group = Group::start(config, total, epoch, trial)?;
+    let addresses = group.addresses()?;
+    if let Some(cpu) = config.sender_cpu {
+        place::pin(cpu)?;
+    }
+    let mut sender = Sender::new(config, &addresses, epoch)?;
+    sender.joined(&mut group)?;
+    let lane = sender.lane()?;
+    let mut run = Run {
+        config,
+        trial,
+        sender,
+        lane,
+        payload: vec![0x5a; config.message],
+        group,
+        samples,
+    };
+
+    let warmed = run.phase(0..warm, false)?;
+    let watch = quiet::Watch::start();
+    let used = place::used();
+    let begin = nanos(epoch);
+    let whole = warmed && run.phase(warm..total, true)?;
+    let measured_ns = nanos(epoch).saturating_sub(begin);
+    let sender_cpu_ns = place::used()
+        .zip(used)
+        .map(|(now, before)| now.saturating_sub(before));
+    let others = watch.and_then(quiet::Watch::stop);
+
+    let Run {
+        mut sender,
+        mut lane,
+        mut payload,
+        mut group,
+        samples,
+        ..
+    } = run;
+    let mut faults = Vec::new();
+    if !whole {
+        faults.push(format!(
+            "stalled for {} ms without a copy or a delivery",
+            trial.stall.as_millis()
+        ));
+    }
+    let (copies, spread, end) = {
+        let log = locked(&sender.log);
+        faults.extend(log.faults(total));
+        let (spread, _, end) = log.spread(warm, total);
+        (log.copies(), spread, end)
+    };
+    let close = if whole {
+        sender.close(&mut lane, &mut payload)?
+    } else {
+        None
+    };
     if close.is_some_and(|close| close.late > 0) {
         faults.push("a copy left after the close".to_string());
     }
-    let (spread, first, end) = log.spread(warm, total);
-    let last: Vec<u64> = (warm..total)
-        .filter_map(|index| {
-            let arrived = arrivals
-                .iter()
-                .map(|one| one.at.get(index).copied())
-                .collect::<Option<Vec<u64>>>()?;
-            let due = samples.due.get(index)?;
-            Some(arrived.into_iter().max()?.saturating_sub(*due))
-        })
-        .collect();
-    let none = |what: &str| BenchError(format!("no sample of {what}"));
-    let span = Duration::from_nanos(end.saturating_sub(first)).as_secs_f64();
-    let measured = config
-        .messages
-        .saturating_mul(u64::try_from(config.destinations).unwrap_or(u64::MAX));
-    #[allow(clippy::cast_precision_loss, reason = "a rate for a reader")]
-    let datagrams_per_second = if span > 0.0 {
-        measured as f64 / span
-    } else {
-        0.0
+    let (arrivals, receiver_cpus) = group.stop()?;
+    faults.extend(receivers::faults(&arrivals, total));
+
+    let last = (warm..total).filter_map(|index| {
+        let arrived = arrivals
+            .iter()
+            .map(|one| one.at.get(index).copied().flatten())
+            .collect::<Option<Vec<u64>>>()?;
+        let due = samples.due.get(index)?;
+        Some(arrived.into_iter().max()?.saturating_sub(*due))
+    });
+    let measured = samples
+        .cycles
+        .iter()
+        .fold(0u64, |sum, (_, _, copies)| sum.saturating_add(*copies));
+    let of = |pick: fn(&(u64, u64, u64)) -> (u64, u64)| {
+        Quantiles::weighted(samples.cycles.iter().map(pick).collect())
     };
     Ok(Outcome {
-        config: *config,
-        copies: log.copies(),
-        copy: Quantiles::of(samples.copy).ok_or_else(|| none("a duty cycle"))?,
-        backend: Quantiles::of(samples.backend).ok_or_else(|| none("a flush"))?,
-        spread: Quantiles::of(spread).ok_or_else(|| none("a datagram"))?,
-        last: Quantiles::of(last).ok_or_else(|| none("a delivery"))?,
-        datagrams_per_second,
+        run: identity(),
+        config: config.clone(),
+        copies,
+        measured_ns,
+        copy: of(|(took, _, copies)| (*took, *copies)),
+        backend: of(|(_, inside, copies)| (*inside, *copies)),
+        sender: samples
+            .duty
+            .worked_ns
+            .saturating_mul(1000)
+            .checked_div(measured),
+        duty: samples.duty,
+        sender_cpu_ns,
+        sender_cpus: place::allowed().unwrap_or_else(|| "unknown".to_string()),
+        receiver_cpus,
+        spread: Quantiles::of(spread),
+        last: Quantiles::of(last),
+        datagrams_per_second: per_second(measured, end.saturating_sub(begin)),
         close,
         faults,
         others,
     })
+}
+
+/// `copies` in `ns`, for a second.
+fn per_second(copies: u64, ns: u64) -> f64 {
+    if ns == 0 {
+        return 0.0;
+    }
+    #[allow(clippy::cast_precision_loss, reason = "a rate for a reader")]
+    let rate = copies as f64 * 1e9 / ns as f64;
+    rate
 }
 
 #[cfg(test)]
@@ -869,6 +1182,20 @@ mod tests {
                 warmup: u64::MAX,
                 ..Config::new(Kind::Fanout, 1)
             },
+            // Fits a `usize`, and no memory.
+            Config {
+                messages: u64::MAX,
+                warmup: 0,
+                ..Config::new(Kind::Fanout, 1)
+            },
+            Config {
+                messages: 1 << 27,
+                ..Config::new(Kind::Fanout, 64)
+            },
+            Config {
+                receiver_cpus: vec![1],
+                ..Config::new(Kind::Fanout, 2)
+            },
         ] {
             assert!(bad.check().is_err(), "{bad}");
         }
@@ -881,28 +1208,46 @@ mod tests {
         }
     }
 
-    /// A loss, or a host that was busy or does not say, takes a run out of a
-    /// comparison, and its report and its record say so.
+    /// A loss, a short interval, or a host that was busy or does not say, takes a run
+    /// out of a comparison, and its report and its record say so.
     #[test]
-    fn a_run_with_a_fault_or_a_busy_host_does_not_count() {
-        let some = Quantiles::of(vec![1]).unwrap();
+    fn a_run_that_cannot_be_trusted_does_not_count() {
+        let some = Quantiles::of([1]);
+        let quiet = |counted| {
+            Some(quiet::Busy {
+                counted,
+                system: 0.0,
+                steal: 0.0,
+                interrupts: 50.0,
+            })
+        };
         let good = Outcome {
+            run: identity(),
             config: Config::new(Kind::Fanout, 1),
             copies: 1,
+            measured_ns: 2_000_000_000,
             copy: some,
             backend: some,
+            sender: Some(1),
+            duty: Duty::default(),
+            sender_cpu_ns: None,
+            sender_cpus: "0-3,8".to_string(),
+            receiver_cpus: "0-3,8|1".to_string(),
             spread: some,
             last: some,
             datagrams_per_second: 1.0,
             close: None,
             faults: Vec::new(),
-            others: Some(quiet::Busy::of_percent(quiet::LIMIT_PERCENT)),
+            others: quiet(quiet::LIMIT_PERCENT),
         };
         let labels = Labels::detect();
         let told = |outcome: &Outcome| {
             let line = outcome.line(&labels);
-            let counts = crate::report::field(&line, "counts") == Some("true");
+            let field = |name| crate::report::field(&line, name);
+            let counts = field("counts") == Some("true");
             assert_eq!(counts, outcome.counts(), "{line}");
+            assert_eq!(counts, field("rejected") == Some(""), "{line}");
+            assert_eq!(field("receiver_cpus"), Some("0-3,8|1"), "{line}");
             assert_eq!(!counts, outcome.text(&labels).contains("DOES NOT COUNT"));
             counts
         };
@@ -913,11 +1258,15 @@ mod tests {
                 ..good.clone()
             },
             Outcome {
+                measured_ns: 1_999_999_999,
+                ..good.clone()
+            },
+            Outcome {
                 others: None,
                 ..good.clone()
             },
             Outcome {
-                others: Some(quiet::Busy::of_percent(quiet::LIMIT_PERCENT + 0.1)),
+                others: quiet(quiet::LIMIT_PERCENT + 0.1),
                 ..good
             },
         ] {
@@ -925,10 +1274,102 @@ mod tests {
         }
     }
 
+    /// The case of the review: 128 of 131 copies took 200 ns, in the fewer cycles.
+    #[test]
+    fn a_cycle_weighs_as_many_as_it_sent() {
+        let all = Quantiles::weighted(vec![(100, 1), (200, 64), (100, 1), (200, 64), (100, 1)]);
+        assert_eq!(all.unwrap().p50, 200);
+        assert_eq!(Quantiles::weighted(vec![(5, 0)]), None);
+    }
+
+    /// Work in a cycle that sends nothing is sender time, and idle polling is not.
+    #[test]
+    fn work_without_a_copy_is_sender_time() {
+        let mut samples = Samples {
+            cycles: Vec::new(),
+            duty: Duty::default(),
+            due: Vec::new(),
+        };
+        samples.cycle(100, 40, 2, true);
+        samples.cycle(300, 0, 0, true);
+        samples.cycle(5_000, 0, 0, false);
+        assert_eq!(samples.cycles, [(50_000, 20_000, 2)]);
+        let expected = Duty {
+            worked: 2,
+            worked_ns: 400,
+            idle: 1,
+            idle_ns: 5_000,
+        };
+        assert_eq!(samples.duty, expected);
+    }
+
+    #[test]
+    fn a_rate_is_the_copies_of_its_interval() {
+        assert!((per_second(2, 2_000_000) - 1000.0).abs() < 1e-9);
+        assert!((per_second(1, 1_000_000) - 1000.0).abs() < 1e-9);
+        assert!(per_second(1, 0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn no_two_runs_have_one_identity() {
+        assert_ne!(identity(), identity());
+    }
+
+    #[test]
+    fn a_size_without_memory_is_an_error() {
+        assert!(room::<u64>(usize::MAX).is_err());
+    }
+
+    fn short(destinations: usize) -> Config {
+        Config {
+            messages: 200,
+            warmup: 20,
+            rate: None,
+            ..Config::new(Kind::Fanout, destinations)
+        }
+    }
+
+    /// A message that never arrives, in the middle or as the last one, which holds
+    /// the run up: a record that says so, and no error.
+    #[test]
+    fn a_lost_message_leaves_a_rejected_record() {
+        let labels = Labels::detect();
+        for (lose, stalls) in [(100, false), (219, true), (5, false), (19, true)] {
+            let trial = Trial {
+                stall: Duration::from_millis(500),
+                lose: Some(lose),
+                ..Trial::default()
+            };
+            let outcome = run_trial(&short(2), trial).unwrap();
+            let faults = outcome.faults.join("\n");
+            // A warm-up that stalls sends no more than itself.
+            let got = if lose == 19 { 19 } else { 219 };
+            let expected = format!("destination 0 got {got} of 220 messages");
+            assert!(faults.contains(&expected), "{lose}: {faults}");
+            assert_eq!(faults.contains("stalled"), stalls, "{lose}: {faults}");
+            let line = outcome.line(&labels);
+            assert_eq!(crate::report::field(&line, "counts"), Some("false"));
+            assert!(line.contains(&expected), "{line}");
+        }
+    }
+
+    /// The other receivers run on, and the cause comes at once all the same.
+    #[test]
+    fn a_receiver_that_does_not_start_stops_the_run() {
+        let trial = Trial {
+            no_start: Some(1),
+            ..Trial::default()
+        };
+        let begin = Instant::now();
+        let cause = run_trial(&short(4), trial).unwrap_err();
+        assert_eq!(cause.0, "a receiver that does not start");
+        assert!(begin.elapsed() < Duration::from_secs(30));
+    }
+
     #[test]
     fn quantiles_are_by_nearest_rank() {
-        assert_eq!(Quantiles::of(Vec::new()), None);
-        let all = Quantiles::of((1..=1000).rev().collect()).unwrap();
+        assert_eq!(Quantiles::of([]), None);
+        let all = Quantiles::of((1..=1000).rev()).unwrap();
         assert_eq!((all.p50, all.p99, all.p999, all.max), (500, 990, 999, 1000));
     }
 }

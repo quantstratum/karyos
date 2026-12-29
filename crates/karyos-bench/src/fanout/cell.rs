@@ -3,8 +3,8 @@
 //! How often the acknowledgement of a close finds the cell of a sender in the
 //! middle of a publication (`karyos-bench fanout-cell`): one thread publishes an
 //! [`AppliedEpoch`] at a fixed pace while another reads it as the driver does,
-//! with [`ACK_READ_ATTEMPTS`] attempts. A read that uses them all reports its
-//! sender as pending.
+//! with [`ACK_READ_ATTEMPTS`] attempts. A read that gets no value at any of them
+//! reports its sender as pending.
 
 use std::fmt;
 use std::hint::{black_box, spin_loop};
@@ -35,10 +35,10 @@ pub struct Outcome {
     pub config: Config,
     /// Publications meanwhile.
     pub published: u64,
-    /// Reads that needed more than one attempt and got a value.
-    pub again: u64,
-    /// Reads that used up their attempts.
-    pub exhausted: u64,
+    /// Reads that got a value, but not at the first attempt.
+    pub after_retries: u64,
+    /// Reads that got none at any attempt.
+    pub without_value: u64,
 }
 
 impl Outcome {
@@ -46,12 +46,12 @@ impl Outcome {
     #[must_use]
     pub fn line(&self, labels: &Labels) -> String {
         format!(
-            "{{\"probe\":\"cell\",\"reads\":{},\"period_ns\":{},\"attempts\":{ACK_READ_ATTEMPTS},\"published\":{},\"again\":{},\"exhausted\":{},\"host\":\"{}\",\"cpu\":\"{}\",\"profile\":\"{}\",\"commit\":\"{}\",\"environment\":\"{}\",\"decides_a_target\":false}}",
+            "{{\"probe\":\"cell\",\"reads\":{},\"period_ns\":{},\"attempts\":{ACK_READ_ATTEMPTS},\"published\":{},\"after_retries\":{},\"without_value\":{},\"host\":\"{}\",\"cpu\":\"{}\",\"profile\":\"{}\",\"commit\":\"{}\",\"environment\":\"{}\",\"decides_a_target\":false}}",
             self.config.reads,
             self.config.period_ns,
             self.published,
-            self.again,
-            self.exhausted,
+            self.after_retries,
+            self.without_value,
             labels.host,
             labels.cpu,
             labels.profile,
@@ -65,8 +65,12 @@ impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "fanout-cell reads={} period_ns={}: {} publications, {} reads needed another attempt, {} used all {ACK_READ_ATTEMPTS}",
-            self.config.reads, self.config.period_ns, self.published, self.again, self.exhausted
+            "fanout-cell reads={} period_ns={}: {} publications, {} reads got a value after a retry, {} got none in {ACK_READ_ATTEMPTS} attempts",
+            self.config.reads,
+            self.config.period_ns,
+            self.published,
+            self.after_retries,
+            self.without_value
         )
     }
 }
@@ -88,6 +92,31 @@ fn publish(cell: &AppliedEpoch, period: Duration, stop: &AtomicBool, published: 
                 spin_loop();
             }
         }
+    }
+}
+
+/// The first value that `read` gives in [`ACK_READ_ATTEMPTS`] attempts, and how many
+/// it needed.
+fn bounded<T>(mut read: impl FnMut() -> Option<T>) -> Option<(u32, T)> {
+    (1..=ACK_READ_ATTEMPTS).find_map(|attempt| read().map(|value| (attempt, value)))
+}
+
+/// What the reads found so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Tally {
+    after_retries: u64,
+    without_value: u64,
+}
+
+impl Tally {
+    /// Adds a read that needed `attempts`, or got nothing.
+    fn add(&mut self, attempts: Option<u32>) {
+        let count = match attempts {
+            Some(1) => return,
+            Some(_) => &mut self.after_retries,
+            None => &mut self.without_value,
+        };
+        *count = count.saturating_add(1);
     }
 }
 
@@ -119,16 +148,12 @@ pub fn run(config: Config) -> Result<Outcome, BenchError> {
         thread::yield_now();
     }
     let first = published.load(Ordering::Acquire);
-    let (mut again, mut exhausted, mut torn) = (0u64, 0u64, false);
+    let (mut tally, mut torn) = (Tally::default(), false);
     for _ in 0..config.reads {
-        let found = (0..ACK_READ_ATTEMPTS)
-            .find_map(|attempt| black_box(&*cell).try_read().map(|value| (attempt, value)));
-        match found {
-            Some((attempt, value)) => {
-                again = again.saturating_add(u64::from(attempt > 0));
-                torn |= value.positions != [value.epoch; 4] || value.in_flight != value.epoch;
-            }
-            None => exhausted = exhausted.saturating_add(1),
+        let found = bounded(|| black_box(&*cell).try_read());
+        tally.add(found.map(|(attempts, _)| attempts));
+        if let Some((_, value)) = found {
+            torn |= value.positions != [value.epoch; 4] || value.in_flight != value.epoch;
         }
     }
     let last = published.load(Ordering::Acquire);
@@ -142,7 +167,45 @@ pub fn run(config: Config) -> Result<Outcome, BenchError> {
     Ok(Outcome {
         config,
         published: last.saturating_sub(first),
-        again,
-        exhausted,
+        after_retries: tally.after_retries,
+        without_value: tally.without_value,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A read that finds a value at attempt `at`, or never.
+    fn read(at: Option<u32>) -> (u32, Option<u32>) {
+        let mut asked = 0;
+        let found = bounded(|| {
+            asked += 1;
+            (Some(asked) == at).then_some(())
+        });
+        (asked, found.map(|(attempts, ())| attempts))
+    }
+
+    /// A value at the last attempt is a value, and a read without one is no retry
+    /// that helped.
+    #[test]
+    fn a_read_is_counted_by_what_it_got() {
+        assert_eq!(ACK_READ_ATTEMPTS, 8);
+        for (at, after_retries, without_value) in [
+            (Some(1), 0, 0),
+            (Some(2), 1, 0),
+            (Some(8), 1, 0),
+            (None, 0, 1),
+        ] {
+            let (asked, got) = read(at);
+            assert_eq!((asked, got), (at.unwrap_or(8), at));
+            let mut tally = Tally::default();
+            tally.add(got);
+            let expected = Tally {
+                after_retries,
+                without_value,
+            };
+            assert_eq!(tally, expected, "{at:?}");
+        }
+    }
 }

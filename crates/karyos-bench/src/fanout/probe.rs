@@ -6,9 +6,12 @@
 //! The sender numbers its first sends from 1 and gives every other datagram the
 //! token 0, so a copy is told from a repair, a heartbeat or a control frame by its
 //! token. The end of a term is a first send too, of a header alone: its length
-//! tells it.
+//! tells it. Only a repair of a whole message shows here, not that of a record of a
+//! header alone, which looks like a heartbeat: the counters of the drivers tell
+//! those (`Arrivals::repaired` in `receivers.rs`).
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,7 +29,8 @@ use karyos_io::sockets::endpoint::EtfDrainError;
 use karyos_io::sockets::errqueue::ErrEntry;
 use karyos_sys::log_buffer::ReadLease;
 
-use super::{locked, nanos};
+use super::{locked, nanos, room};
+use crate::workloads::BenchError;
 
 /// What the backend took.
 #[derive(Debug, Clone)]
@@ -47,21 +51,26 @@ pub(super) struct Log {
 }
 
 impl Log {
-    pub(super) fn new(destinations: &[SocketAddr], message: usize, copies: usize) -> Self {
-        Self {
+    /// For up to `copies` copies to each destination.
+    pub(super) fn new(
+        destinations: &[SocketAddr],
+        message: usize,
+        copies: usize,
+    ) -> Result<Self, BenchError> {
+        Ok(Self {
             destinations: destinations.to_vec(),
             message,
             routes: Vec::new(),
             queues: Vec::new(),
             taken: destinations
                 .iter()
-                .map(|_| Vec::with_capacity(copies))
-                .collect(),
+                .map(|_| room(copies))
+                .collect::<Result<_, _>>()?,
             copies: 0,
             inside: 0,
             repairs: 0,
             unplaced: 0,
-        }
+        })
     }
 
     /// First sends of a message.
@@ -215,14 +224,24 @@ impl<G: SenderGate> SenderGate for Watched<'_, G> {
 pub(super) struct Probe<B> {
     backend: B,
     log: Arc<Mutex<Log>>,
+    /// Flushes asked for, in vain too: the sign of a cycle that worked. A claim is
+    /// none: a publication without a list claims a frame before it looks for data, so
+    /// it does in every idle cycle.
+    asked: Arc<AtomicU64>,
     epoch: Instant,
 }
 
 impl<B: Backend> Probe<B> {
-    pub(super) const fn new(backend: B, log: Arc<Mutex<Log>>, epoch: Instant) -> Self {
+    pub(super) const fn new(
+        backend: B,
+        log: Arc<Mutex<Log>>,
+        asked: Arc<AtomicU64>,
+        epoch: Instant,
+    ) -> Self {
         Self {
             backend,
             log,
+            asked,
             epoch,
         }
     }
@@ -232,6 +251,7 @@ impl<B: Backend> Probe<B> {
             tx: TxSeat {
                 seat: seats.tx,
                 log: Arc::clone(&self.log),
+                asked: Arc::clone(&self.asked),
                 epoch: self.epoch,
             },
             rx: seats.rx,
@@ -244,6 +264,7 @@ impl<B: Backend> Probe<B> {
 pub(super) struct TxSeat<S> {
     seat: S,
     log: Arc<Mutex<Log>>,
+    asked: Arc<AtomicU64>,
     epoch: Instant,
 }
 
@@ -256,6 +277,7 @@ impl<S: Seat<Half: TxHalf>> Seat for TxSeat<S> {
         Ok(Tx {
             half: self.seat.open()?,
             log: self.log,
+            asked: self.asked,
             epoch: self.epoch,
             message,
         })
@@ -270,8 +292,16 @@ impl<S: Seat<Half: TxHalf>> Seat for TxSeat<S> {
 pub(super) struct Tx<H> {
     half: H,
     log: Arc<Mutex<Log>>,
+    asked: Arc<AtomicU64>,
     epoch: Instant,
     message: usize,
+}
+
+impl<H> Tx<H> {
+    #[inline]
+    fn ask(&self) {
+        let _ = self.asked.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[deny(clippy::missing_trait_methods)]
@@ -293,6 +323,7 @@ impl<H: TxHalf> TxBackend for Tx<H> {
         gate: &mut G,
         report: &mut TxReport,
     ) -> FlushOutcome {
+        self.ask();
         let mut watched = Watched {
             gate,
             message: self.message,
@@ -472,6 +503,8 @@ impl<B: Backend> Backend for Probe<B> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests, as ADR-0007 allows")]
+
     use super::*;
 
     const DATA: u16 = 1056;
@@ -480,7 +513,7 @@ mod tests {
         let addresses: Vec<SocketAddr> = (0..destinations)
             .map(|_| SocketAddr::from(([127, 0, 0, 1], 9)))
             .collect();
-        Log::new(&addresses, usize::from(DATA), 4)
+        Log::new(&addresses, usize::from(DATA), 4).unwrap()
     }
 
     /// Only what the backend took counts, and only messages: not a heartbeat, not

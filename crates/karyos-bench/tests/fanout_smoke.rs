@@ -10,7 +10,7 @@
 )]
 
 use karyos_bench::env::Labels;
-use karyos_bench::fanout::{Config, Kind, LIMITS, Outcome, cell, run};
+use karyos_bench::fanout::{COMMIT, Config, Kind, LIMITS, Outcome, cell, run};
 use karyos_bench::report::field;
 
 #[cfg(feature = "alloc-count")]
@@ -33,7 +33,11 @@ fn whole(config: &Config) -> Outcome {
     let messages = config.messages + config.warmup;
     let destinations = u64::try_from(config.destinations).unwrap();
     assert_eq!(outcome.copies, messages * destinations, "{config}");
-    assert!(outcome.backend.p50 <= outcome.copy.max, "{config}");
+    let (copy, backend) = (outcome.copy.unwrap(), outcome.backend.unwrap());
+    assert!(backend.p50 <= copy.max, "{config}");
+    assert!(outcome.sender.unwrap() > 0, "{config}");
+    // Too short to count, and the record says so.
+    assert!(!outcome.counts(), "{config}");
     outcome
 }
 
@@ -47,7 +51,11 @@ fn every_destination_gets_every_message_once() {
             };
             let outcome = whole(&config);
             assert_eq!(outcome.close, None);
-            assert_eq!(outcome.spread.max == 0, destinations == 1, "{config}");
+            assert_eq!(
+                outcome.spread.unwrap().max == 0,
+                destinations == 1,
+                "{config}"
+            );
         }
     }
 }
@@ -85,13 +93,14 @@ fn a_record_can_be_read_back() {
         ("rate", "2000"),
         ("decides_a_target", "false"),
         ("copies", "330"),
-        ("faults", ""),
+        ("commit", COMMIT),
+        ("run", &outcome.run),
     ] {
         assert_eq!(field(&line, name), Some(value), "{line}");
     }
     assert_eq!(
         field(&line, "copy_p50_ps"),
-        Some(outcome.copy.p50.to_string().as_str())
+        Some(outcome.copy.unwrap().p50.to_string().as_str())
     );
     assert_eq!(
         field(&line, "counts"),
@@ -108,7 +117,7 @@ fn the_cell_is_read_whole_or_not_at_all() {
             period_ns,
         };
         let outcome = cell::run(config).unwrap();
-        assert!(outcome.again + outcome.exhausted <= config.reads);
+        assert!(outcome.after_retries + outcome.without_value <= config.reads);
         let line = outcome.line(&Labels::detect());
         assert_eq!(field(&line, "attempts"), Some("8"), "{line}");
     }

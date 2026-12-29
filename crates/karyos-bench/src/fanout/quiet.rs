@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Whether the host was quiet during a run: the processor time that other
-//! processes used meanwhile. Known on Linux only.
+//! Whether the host was quiet during the measured interval: the processor time
+//! that others used meanwhile. Known on Linux only.
 //!
-//! Only time in user mode counts. The kernel moves the datagrams of the run itself
-//! partly outside this process, so its time says nothing about others.
+//! The limit is on the time of other processes, in user and in system mode, and on
+//! what a hypervisor took (steal). Interrupt time is reported apart and does not
+//! count: the kernel moves the datagrams of the run itself there, and nothing tells
+//! that from the work of others. It is one figure for the whole interval, so a
+//! short burst weighs little in a long one.
 
 use std::fmt;
 
@@ -12,26 +15,25 @@ use std::fmt;
 /// A compiler or a test takes a whole one, and an idle service close to none.
 pub const LIMIT_PERCENT: f64 = 10.0;
 
-/// The processor time of others during a run.
+/// The processor time of others, each part in percent of one processor.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Busy(f64);
+pub struct Busy {
+    /// What the limit is on: user, system and steal.
+    pub counted: f64,
+    /// The part of it in system mode. The kernel splits the time of a process by
+    /// samples, so this is less exact than the sum.
+    pub system: f64,
+    /// The part of it that a hypervisor took.
+    pub steal: f64,
+    /// Interrupts, those of the run too: not counted.
+    pub interrupts: f64,
+}
 
 impl Busy {
-    #[cfg(test)]
-    pub(super) const fn of_percent(percent: f64) -> Self {
-        Self(percent)
-    }
-
-    /// In percent of one processor.
-    #[must_use]
-    pub const fn percent(self) -> f64 {
-        self.0
-    }
-
     /// Whether it is within [`LIMIT_PERCENT`].
     #[must_use]
     pub fn quiet(self) -> bool {
-        self.0 <= LIMIT_PERCENT
+        self.counted <= LIMIT_PERCENT
     }
 }
 
@@ -39,8 +41,8 @@ impl fmt::Display for Busy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "other processes used {:.1} percent of one processor (at most {LIMIT_PERCENT} for a run that counts)",
-            self.0
+            "others used {:.1} percent of one processor (at most {LIMIT_PERCENT} for a run that counts), {:.1} of it in system mode and {:.1} stolen; interrupts, not counted: {:.1}",
+            self.counted, self.system, self.steal, self.interrupts
         )
     }
 }
@@ -48,12 +50,16 @@ impl fmt::Display for Busy {
 /// The ticks of the host and of this process at one instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ticks {
-    /// User time of every process.
+    /// Of every process.
     user: u64,
+    system: u64,
+    interrupts: u64,
+    steal: u64,
     /// All time of every processor.
     all: u64,
-    /// User time of this process.
-    own: u64,
+    /// Of this process.
+    own_user: u64,
+    own_system: u64,
     processors: u64,
 }
 
@@ -67,6 +73,9 @@ fn parse(stat: &str, own: &str) -> Option<Ticks> {
         .take(8)
         .map(|field| field.parse().ok())
         .collect::<Option<_>>()?;
+    let [user, nice, system, _, _, irq, softirq, steal] = fields.as_slice() else {
+        return None;
+    };
     let processors = stat
         .lines()
         .filter(|line| {
@@ -75,53 +84,73 @@ fn parse(stat: &str, own: &str) -> Option<Ticks> {
         })
         .count();
     // The name, in parentheses, can hold spaces: `utime` is the 12th field after
-    // it.
-    let own = own.rsplit_once(')')?.1.split_whitespace().nth(11)?;
+    // it, and `stime` the next one.
+    let mut own = own.rsplit_once(')')?.1.split_whitespace().skip(11);
     Some(Ticks {
-        user: fields.first()?.checked_add(*fields.get(1)?)?,
+        user: user.checked_add(*nice)?,
+        system: *system,
+        interrupts: irq.checked_add(*softirq)?,
+        steal: *steal,
         all: fields
             .iter()
             .try_fold(0u64, |sum, one| sum.checked_add(*one))?,
-        own: own.parse().ok()?,
+        own_user: own.next()?.parse().ok()?,
+        own_system: own.next()?.parse().ok()?,
         processors: u64::try_from(processors).ok()?,
     })
 }
 
 fn between(from: Ticks, to: Ticks) -> Option<Busy> {
-    let own = to.own.checked_sub(from.own)?;
-    // The two files are read one after the other, so it can come out below 0.
-    let others = to.user.checked_sub(from.user)?.saturating_sub(own);
+    let own_system = to.own_system.checked_sub(from.own_system)?;
+    let own = to
+        .own_user
+        .checked_sub(from.own_user)?
+        .checked_add(own_system)?;
+    let system = to.system.checked_sub(from.system)?;
+    // Steal can go back a little on some hypervisors.
+    let steal = to.steal.saturating_sub(from.steal);
+    let others = to
+        .user
+        .checked_sub(from.user)?
+        .checked_add(system)?
+        .saturating_sub(own)
+        .checked_add(steal)?;
     let one = to
         .all
         .checked_sub(from.all)?
         .checked_div(from.processors)
         .filter(|ticks| *ticks > 0)?;
     #[allow(clippy::cast_precision_loss, reason = "a percentage for a reader")]
-    Some(Busy(others as f64 * 100.0 / one as f64))
+    let percent = |ticks: u64| ticks as f64 * 100.0 / one as f64;
+    Some(Busy {
+        counted: percent(others),
+        system: percent(system.saturating_sub(own_system)),
+        steal: percent(steal),
+        interrupts: percent(to.interrupts.saturating_sub(from.interrupts)),
+    })
 }
 
-/// A run being watched.
+/// An interval being watched.
 #[derive(Debug)]
 pub struct Watch(Ticks);
 
 impl Watch {
-    fn read() -> Option<Ticks> {
-        parse(
-            &std::fs::read_to_string("/proc/stat").ok()?,
-            &std::fs::read_to_string("/proc/self/stat").ok()?,
-        )
-    }
-
     /// From now on; `None` where the host does not say.
     #[must_use]
     pub fn start() -> Option<Self> {
-        Self::read().map(Self)
+        // The host first here and last in `stop`: what this process uses between
+        // the two reads counts as the work of others, never the reverse.
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let own = std::fs::read_to_string("/proc/self/stat").ok()?;
+        parse(&stat, &own).map(Self)
     }
 
-    /// What others used since; `None` for a run too short to tell.
+    /// What others used since; `None` for less than a tick.
     #[must_use]
     pub fn stop(self) -> Option<Busy> {
-        between(self.0, Self::read()?)
+        let own = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        between(self.0, parse(&stat, &own)?)
     }
 }
 
@@ -131,22 +160,45 @@ mod tests {
 
     use super::*;
 
-    fn at(user: u64, idle: u64, own: u64) -> Ticks {
-        let stat = format!("cpu  {user} 0 10 {idle} 0 0 5 0 99 0\ncpu0 1 2\ncpu1 1 2\nintr 5\n");
-        let own = format!("42 (a (b) c) S 1 1 1 0 -1 4194304 1 0 0 0 {own} 7 0 0 20 0 1 0 9 9 9");
+    /// `host` is user, system, idle, soft interrupts and steal.
+    fn at(host: [u64; 5], own: [u64; 2]) -> Ticks {
+        let [user, system, idle, soft, steal] = host;
+        let stat = format!(
+            "cpu  {user} 0 {system} {idle} 0 0 {soft} {steal} 99 0\ncpu0 1 2\ncpu1 1 2\nintr 5\n"
+        );
+        let [utime, stime] = own;
+        let own = format!("42 (a (b) c) S 1 1 1 0 -1 4194304 1 0 0 0 {utime} {stime} 0 0 20 0 1");
         parse(&stat, &own).unwrap()
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
     }
 
     #[test]
     fn others_are_what_this_process_did_not_use() {
-        let from = at(100, 1000, 50);
-        assert_eq!((from.user, from.own, from.processors), (100, 50, 2));
-        // 200 ticks over two processors: 100 for one. Others used 5 of them.
-        let busy = between(from, at(195, 1105, 140)).unwrap();
-        assert!((busy.percent() - 5.0).abs() < 1e-9, "{busy}");
+        let from = at([100, 40, 1000, 7, 0], [50, 30]);
+        assert_eq!((from.user, from.system, from.processors), (100, 40, 2));
+        // 200 ticks over two processors: 100 for one. This process used 90 of the
+        // 95 in user mode and 20 of the 24 in system mode.
+        let busy = between(from, at([195, 64, 1070, 18, 0], [140, 50])).unwrap();
+        assert!(near(busy.counted, 9.0) && near(busy.system, 4.0), "{busy}");
+        assert!(near(busy.interrupts, 11.0), "{busy}");
         assert!(busy.quiet());
-        assert!(!between(from, at(200, 1100, 100)).unwrap().quiet());
         assert_eq!(between(from, from), None);
+    }
+
+    /// Work of others in the kernel, or time that a hypervisor took, is no quiet
+    /// host either.
+    #[test]
+    fn system_time_and_steal_count() {
+        let from = at([0; 5], [0; 2]);
+        let kernel = between(from, at([0, 11, 189, 0, 0], [0; 2])).unwrap();
+        let stolen = between(from, at([0, 0, 189, 0, 11], [0; 2])).unwrap();
+        assert!(!kernel.quiet() && near(kernel.system, 11.0), "{kernel}");
+        assert!(!stolen.quiet() && near(stolen.steal, 11.0), "{stolen}");
+        let interrupts = between(from, at([0, 0, 100, 100, 0], [0; 2])).unwrap();
+        assert!(interrupts.quiet(), "{interrupts}");
     }
 
     #[test]

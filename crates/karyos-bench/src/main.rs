@@ -76,7 +76,8 @@
 //! karyos-bench fanout [--kind fanout|plain|guarded] [--destinations <n>]
 //!              [--message <bytes>] [--messages <n>] [--warmup <n>]
 //!              [--rate <messages/s>|max] [--term-length <bytes>]
-//!              [--receiver-threads <n>] [--runs <n>] [--record <file>]
+//!              [--receiver-threads <n>] [--sender-cpu <n>]
+//!              [--receiver-cpus <n>,<n>...] [--runs <n>] [--record <file>]
 //! karyos-bench fanout-cell [--reads <n>] [--period-ns <ns>] [--record <file>]
 //! karyos-bench fanout-compare --old <file> --again <file> --new <file>
 //! ```
@@ -487,11 +488,22 @@ fn fanout_command(args: &[String], out: &mut impl Write) -> Result<bool, String>
             "--rate" => config.rate = Some(number(flag, value)?),
             "--term-length" => config.term_length = number(flag, value)?,
             "--receiver-threads" => config.receiver_threads = number(flag, value)?,
+            "--sender-cpu" => config.sender_cpu = Some(number(flag, value)?),
+            "--receiver-cpus" => {
+                config.receiver_cpus = value
+                    .split(',')
+                    .map(|cpu| number(flag, cpu))
+                    .collect::<Result<_, _>>()?;
+            }
             "--runs" => runs = number(flag, value)?,
             "--record" => record = Some(PathBuf::from(value)),
             other => return Err(format!("unknown argument {other}")),
         }
     }
+    if runs == 0 {
+        return Err("--runs is at least 1".to_string());
+    }
+    config.check().map_err(|e| e.0)?;
     karyos_bench::enc_cost::timing_build(cfg!(feature = "alloc-count")).map_err(|e| e.0)?;
     let labels = Labels::detect();
     let mut all = true;
@@ -540,10 +552,7 @@ fn fanout_compare_command(args: &[String], out: &mut impl Write) -> Result<bool,
         return Err("fanout-compare needs --old, --again and --new, in this order".to_string());
     }
     let read = |path: &String| std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"));
-    let rows = compare(&read(old)?, &read(again)?, &read(new)?);
-    if rows.is_empty() {
-        return Err("no record of a fan-out in these files".to_string());
-    }
+    let rows = compare(&read(old)?, &read(again)?, &read(new)?).map_err(|e| e.0)?;
     for row in &rows {
         let _ = writeln!(out, "{row}");
     }
