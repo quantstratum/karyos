@@ -12,8 +12,8 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use karyos_io::backend::driver::{
     BackendCounter, BackendCounterKind, BackendCountersError, BufferSize, CapabilitySet,
     CapabilitySnapshot, ClockInfo, ContractVersion, CopyMode, EndpointRequest, GroupTx,
-    InterfaceSel, MAX_BACKEND_COUNTERS, Membership, ObservationPoints, Platform, Progress, QueueAssignment,
-    check_backend_counters,
+    InterfaceSel, MAX_BACKEND_COUNTERS, Membership, ObservationPoints, Platform, Progress,
+    QueueAssignment, check_backend_counters,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, BorrowError, Budget, Capability, CapabilityState,
