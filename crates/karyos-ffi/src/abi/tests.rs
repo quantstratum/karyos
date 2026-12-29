@@ -4213,3 +4213,70 @@ fn a_network_publication_its_endpoint_cannot_hold_is_refused_with_its_limit() {
     assert_eq!((value >> 32) & 0x00FF_FFFF, 1024, "the endpoint's capacity");
     assert!(value & 0xFFFF_FFFF > 1024, "what it would take: {value:#x}");
 }
+
+/// karyos#1578: a C caller receives `KARYOS_E_REFUSED` with `detail.code == 4`
+/// and `detail.value >> 56 != 4` when another program holds the port, and
+/// `detail.value >> 56 == 4` with `(uint32_t)stream_id` in the low 32 bits
+/// while the driver's own removed endpoint is still closing.
+#[test]
+#[cfg_attr(miri, ignore = "driver integration; covered natively")]
+fn c_caller_marks_network_busy_when_closing_and_omits_mark_for_other_program() {
+    let _drivers = crate::test_drivers::drivers(1);
+    const STREAM: i32 = 10;
+    let (status, driver, client) = network_driver(api::driver::NETWORK_ON);
+    assert_eq!(status, Status::Ok.code());
+    let _opened = Opened {
+        driver,
+        client,
+        ..Opened::default()
+    };
+
+    // 1. Another program holds the port → no top-byte 4 mark.
+    let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let held_port = held.local_addr().unwrap().port();
+    let held_uri =
+        std::ffi::CString::new(format!("karyos:udp?endpoint=127.0.0.1:{held_port}")).unwrap();
+    let mut sub = 0u64;
+    let mut detail = Detail {
+        size: size_of_u32::<Detail>(),
+        reserved: 0,
+        code: 0,
+        value: 0,
+    };
+    // SAFETY: live C string, live `u64`, sized `Detail`.
+    let status = unsafe {
+        karyos_client_add_subscription(client, held_uri.as_ptr(), STREAM, &mut sub, &mut detail)
+    };
+    assert_eq!(status, Status::Refused.code());
+    assert_eq!(detail.code, 4, "resources unavailable");
+    assert_ne!(
+        detail.value >> 56,
+        4,
+        "external port must not be marked busy"
+    );
+    drop(held);
+
+    // 2. Closing endpoint on the driver → top byte 4 and stream_id in low 32 bits.
+    let free_port = test_port();
+    let uri = std::ffi::CString::new(format!("karyos:udp?endpoint=127.0.0.1:{free_port}")).unwrap();
+    let mut saw_busy = false;
+    for _ in 0..500 {
+        detail.code = 0;
+        detail.value = 0;
+        // SAFETY: live C string, live `u64`, sized `Detail`.
+        let status = unsafe {
+            karyos_client_add_subscription(client, uri.as_ptr(), STREAM, &mut sub, &mut detail)
+        };
+        if status == Status::Ok.code() {
+            karyos_subscription_close(sub);
+        } else {
+            assert_eq!(status, Status::Refused.code());
+            assert_eq!(detail.code, 4);
+            assert_eq!(detail.value >> 56, 4);
+            assert_eq!(detail.value & u64::from(u32::MAX), u64::from(STREAM as u32));
+            saw_busy = true;
+            break;
+        }
+    }
+    assert!(saw_busy, "never observed NetworkBusy mark on C caller");
+}

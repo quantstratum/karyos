@@ -1807,6 +1807,74 @@ mod remote {
             }
         }
     }
+
+    /// karyos#1578: a daemon client receives `is_network_busy() == false` when
+    /// another program holds the port, and `is_network_busy() == true` while its
+    /// own removed subscription's endpoint is still closing.
+    #[test]
+    fn daemon_client_marks_network_busy_when_closing_and_omits_mark_for_other_program() {
+        let mut network = NetworkConfig::default();
+        network.stream_defaults.term_length = 64 * 1024;
+        let config = DriverConfig {
+            network: Some(network),
+            ..DriverConfig::default()
+        };
+        let (_driver, dir, _paused) = ipc_driver_with("busy-mark", 16, config);
+        let mut client = Client::connect(
+            Context::builder()
+                .dir(&dir)
+                .idle_strategy(IdleStrategy::Sleep(Duration::from_micros(100)))
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Another program holds the port → ResourcesUnavailable without mark.
+        let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let held_port = held.local_addr().unwrap().port();
+        let held_uri = format!("karyos:udp?endpoint=127.0.0.1:{held_port}");
+        let err = client
+            .add_subscription(&held_uri, StreamId::new(10))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClientError::Refused {
+                    code: karyos_protocol::cnc::ErrorCode::ResourcesUnavailable,
+                    ..
+                }
+            ),
+            "expected ResourcesUnavailable, got {err:?}"
+        );
+        assert!(
+            !err.is_network_busy(),
+            "external port refusal must not be marked busy: {err:?}"
+        );
+        drop(held);
+
+        // 2. Closing endpoint on the daemon → ResourcesUnavailable with mark.
+        let free_port = port();
+        let uri = format!("karyos:udp?endpoint=127.0.0.1:{free_port}");
+        let mut saw_busy = false;
+        for _ in 0..500 {
+            match client.add_subscription(&uri, StreamId::new(10)) {
+                Ok(sub) => client.remove_subscription(sub),
+                Err(err) if err.is_network_busy() => {
+                    assert!(matches!(
+                        err,
+                        ClientError::Refused {
+                            code: karyos_protocol::cnc::ErrorCode::ResourcesUnavailable,
+                            detail,
+                        } if detail >> 56 == 4 && (detail & u64::from(u32::MAX)) == 10
+                    ));
+                    saw_busy = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(saw_busy, "never observed is_network_busy on daemon client");
+    }
 }
 
 /// Runs `work` on another thread while `driver` is served here, and
