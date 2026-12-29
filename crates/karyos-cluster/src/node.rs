@@ -1018,7 +1018,6 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             out.push(taker.wrap(Delivery::NotLeader { leader: None }));
             return;
         }
-        let term = core.term();
         let mut view = LogView::new(log).with_base(base);
         let refused = match self.container.propose_with(
             &envelope,
@@ -1026,7 +1025,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             &mut self.encoded,
         ) {
             Ok(()) => {
-                let index = core.received();
+                let (index, term) = (core.received(), core.term());
                 if let Some(key) = pending_of(&envelope) {
                     self.wait(index, term, (key, taker), out);
                 }
@@ -1180,8 +1179,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     }
 
     /// A core that stopped leading, or moved to another term, cannot know
-    /// what becomes of the requests it took: each is answered
-    /// [`Answer::Unknown`] (decision D5). A registration is dropped; the
+    /// what becomes of the requests it took, and neither can a node that
+    /// went down: each is answered [`Answer::Unknown`] (decision D5),
+    /// whether or not a duty had seen it lead. A registration is dropped; the
     /// client registers again, and a session opened meanwhile expires
     /// unused. A server whose container stopped applies none of them
     /// either and gives them up the same way, once: it takes no more.
@@ -1191,11 +1191,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             .as_ref()
             .and_then(|(core, _)| core.leads().then(|| core.term()));
         let halted = self.halted.is_some();
-        if halted || (self.led.is_some() && self.led != now) {
-            for waiter in self.pending.drain(..) {
-                Self::unknown(waiter, out);
+        self.pending.retain(|waiter| {
+            let waits = !halted && now == Some(waiter.term);
+            if !waits {
+                Self::unknown(*waiter, out);
             }
-        }
+            waits
+        });
         if self.led != now {
             self.fired.clear();
             self.bounds_proposed = false;
@@ -1205,9 +1207,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         // proposing it now forwards it to the leader this core knows,
         // or answers NotLeader with that hint. A server that leads
         // again keeps it held until the bounds apply, which they never do
-        // once its container stopped.
-        if halted || (self.led != now && now.is_none()) {
+        // once its container stopped. A node that went down names nobody.
+        if (halted || now.is_none()) && !self.deferred.is_empty() {
             for taker in std::mem::take(&mut self.deferred) {
+                if self.running.is_none() {
+                    out.push(taker.wrap(Delivery::NotLeader { leader: None }));
+                    continue;
+                }
                 let envelope = Envelope::Register {
                     client: u64::from(taker.client),
                 };
@@ -1285,6 +1291,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// server took.
     fn duty(&mut self, out: &mut Outbox<Delivery<C::Message>>) {
         let Some((mut core, mut log)) = self.running.take() else {
+            self.give_up(out);
             return;
         };
         let mut committed = std::mem::take(&mut self.committed);

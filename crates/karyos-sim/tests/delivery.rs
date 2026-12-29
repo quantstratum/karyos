@@ -964,6 +964,19 @@ fn test_delivery_a_leader_restored_before_the_entry_commits_answers_the_retry_by
     );
 }
 
+/// The retry is the first call after the leadership is back.
+#[test]
+fn test_delivery_a_retry_right_after_the_leader_is_restored_is_answered_by_its_own() {
+    retried_before_the_first_entry_commits(
+        |group| {
+            depose(LEADER);
+            group.run(1, false);
+            restore();
+        },
+        &[Answer::Unknown],
+    );
+}
+
 #[test]
 fn test_delivery_a_leader_restarted_before_the_entry_commits_answers_the_retry_by_its_own() {
     retried_before_the_first_entry_commits(
@@ -980,6 +993,8 @@ fn test_delivery_a_leader_restarted_before_the_entry_commits_answers_the_retry_b
 const OTHER_ENTRY: u8 = 0;
 const OTHER_TERM: u8 = 1;
 const NO_INDEX: u8 = 2;
+/// No fault: it saves its hard state again with every entry, as it may.
+const RESAVES: u8 = 3;
 
 /// The reference core, broken: it writes another request's entry where it
 /// took request 0, tells a term its entries do not carry, or names no
@@ -1017,7 +1032,11 @@ impl<const FAULT: u8> ConsensusCore for Broken<FAULT> {
     }
 
     fn ready(&mut self, log: &mut LogView<'_>) -> Option<Ready<Message>> {
-        self.0.ready(log)
+        let mut ready = self.0.ready(log)?;
+        if FAULT == RESAVES && !ready.entries.is_empty() {
+            ready.hard_state = ready.hard_state.or_else(|| log.hard_state());
+        }
+        Some(ready)
     }
 
     fn advance(&mut self, persisted: Persisted, log: &mut LogView<'_>) {
@@ -1039,6 +1058,46 @@ impl<const FAULT: u8> ConsensusCore for Broken<FAULT> {
     fn committed(&self) -> Option<u64> {
         self.0.committed()
     }
+}
+
+/// A restarted leader takes a request before its first tick, and its disk
+/// fails one flush of that duty, each in turn: of the entries, or of the
+/// hard state after the entries are durable. The node goes down and the
+/// client hears that its outcome is unknown. Restarted, the node leads the
+/// same term again, and the retry is answered by its own entry: with the
+/// reply kept if the first entry survived.
+#[test]
+fn test_delivery_a_persistence_failure_before_the_first_tick_answers_every_waiter() {
+    let leader = LEADER as usize;
+    let (mut survived, mut lost) = (0, 0);
+    for flush in 1..200 {
+        let (mut group, epoch) = Direct::<Broken<RESAVES>>::registered();
+        let disk = group.disk.clone();
+        group.nodes[leader].crash();
+        group.nodes[leader].restart(disk.clone());
+        let before = group.nodes[leader].core().unwrap().received();
+        let _ = disk.clone().with_failed_syncs([flush]);
+        group.client(append(epoch, 0, 7), false);
+        if group.nodes[leader].core().is_some() {
+            continue;
+        }
+        assert_eq!(group.answers(), [Answer::Unknown]);
+        assert_eq!(group.nodes[leader].pending_requests(), 0);
+        group.nodes[leader].restart(disk);
+        let kept = group.nodes[leader].core().unwrap().received() > before;
+        group.client(append(epoch, 0, 7), false);
+        group.run(40, true);
+        let count = 1u64.to_le_bytes().to_vec();
+        let answer = if kept {
+            survived += 1;
+            Answer::Retained(count)
+        } else {
+            lost += 1;
+            Answer::Applied(count)
+        };
+        assert_eq!(group.answers(), [Answer::Unknown, answer]);
+    }
+    assert!(survived > 0 && lost > 0, "{survived} survived, {lost} lost");
 }
 
 /// A request whose index applies as another entry gets one unknown
