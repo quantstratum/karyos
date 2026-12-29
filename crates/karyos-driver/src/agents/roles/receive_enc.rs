@@ -3262,10 +3262,22 @@ impl<T: StreamTerms> ReceiverRole<T> {
         now: u64,
         start: u64,
     ) -> Option<(u64, super::ReportGuard)> {
+        self.sending_probe_on(slot, 0, now, start)
+    }
+
+    /// [`Self::sending_probe`] on path `path` (tests).
+    #[cfg(test)]
+    pub(crate) fn sending_probe_on(
+        &mut self,
+        slot: SlotRef,
+        path: usize,
+        now: u64,
+        start: u64,
+    ) -> Option<(u64, super::ReportGuard)> {
         let image = self.images.iter_mut().find(|image| image.slot == slot)?;
-        image.rtt.rebind(0);
-        let probe = image.rtt.due(0, now)?;
-        let path = image.probes.get_mut(0)?;
+        image.rtt.rebind(path);
+        let probe = image.rtt.due(path, now)?;
+        let path = image.probes.get_mut(path)?;
         path.pending = Some(probe);
         let mut guard = super::ReportGuard::take(&path.slot);
         guard.sending(start);

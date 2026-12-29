@@ -2607,6 +2607,12 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
         self.role.drop_data(nth);
     }
 
+    /// How many round trips each path of the first image has measured (tests).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn path_samples(&self) -> Vec<usize> {
+        self.role.path_samples(None)
+    }
+
     /// Loses the first arrival of the DATA at each first term offset of
     /// `at` (tests).
     #[cfg(all(test, target_os = "linux"))]

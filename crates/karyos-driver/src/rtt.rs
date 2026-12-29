@@ -461,6 +461,18 @@ impl<I: ProbeIds> RttProbes<I> {
             .filter(|outstanding| outstanding.probe_id == probe.probe_id)
     }
 
+    /// The path whose outstanding probe is `probe_id`; `None` when no path
+    /// has it, and when two have. Reads only.
+    pub(crate) fn probing(&self, probe_id: u64) -> Option<usize> {
+        let mut open = self.paths.iter().enumerate().filter(|(_, state)| {
+            state
+                .outstanding
+                .is_some_and(|outstanding| outstanding.probe_id == probe_id)
+        });
+        let (path, _) = open.next()?;
+        open.next().is_none().then_some(path)
+    }
+
     /// A validated RTTM REPLY with `probe_id` from `path` at binding
     /// `generation`, seen by the receive owner at `now`.
     pub fn reply(&mut self, path: usize, generation: u64, probe_id: u64, now: u64) -> ReplyOutcome {
@@ -620,6 +632,12 @@ impl<I: ProbeIds> RttProbes<I> {
             bump(&mut self.counts.early_probes, &mut self.counts.overflows);
         }
         moved
+    }
+
+    /// How many samples each path holds (tests).
+    #[cfg(test)]
+    pub(crate) fn sampled(&self) -> Vec<usize> {
+        self.paths.iter().map(|path| path.samples.len()).collect()
     }
 
     /// `path`'s estimate: the largest of its last accepted samples, or

@@ -11977,6 +11977,8 @@ mod multicast_auth;
 /// H10 R4 evidence for the encrypted class: timed, ignored (manifest 7).
 mod r4_flood;
 #[cfg(test)]
+mod replies;
+#[cfg(test)]
 mod shard_receive;
 #[cfg(test)]
 mod verify_workers;

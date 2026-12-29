@@ -1076,8 +1076,9 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     founding_sms: u64,
     /// The epoch of each endpoint's RX half last seen, at most
     /// `max_endpoints` (allocated at creation): a new one is the endpoint's
-    /// reset, which resolves its images' uncertain NAKs (RC-6).
-    rx_epochs: Vec<(EndpointId, karyos_io::backend::BackendEpoch)>,
+    /// reset, which resolves its images' uncertain NAKs (RC-6). With it the
+    /// local address, whose port the replies to it come to (karyos#1728).
+    rx_epochs: Vec<(EndpointId, karyos_io::backend::BackendEpoch, SocketAddr)>,
     /// The most endpoints the agent holds (`max_endpoints`).
     max_endpoints: usize,
     /// Duty cycles run, for the reset request cadence.
@@ -2108,6 +2109,40 @@ fn unrecoverable<T: StreamTerms>(
     }
 }
 
+/// Tells the loss state of `image` the first hole of `lane` as the image has
+/// it now, and hands one that is unrecoverable to the skip policy.
+fn observe_hole<T: StreamTerms>(
+    image: &mut Installed<T>,
+    counters: &mut ReceiverCounters,
+    trace: &mut super::net_trace::ReceiverTrace,
+    lane: Lane,
+    now: u64,
+) {
+    let at = usize::from(lane.get());
+    let first = match image.owner.first_hole(lane) {
+        Ok(hole) => hole.map(|(start, length)| Hole { start, length }),
+        Err(_) => {
+            tally(counters, |c| &mut c.hole_query_errors);
+            None
+        }
+    };
+    // A covered hole ends any tail wait: a later tail waits its RTT afresh.
+    if first.is_some()
+        && let Some(since) = image.tail_since.get_mut(at)
+    {
+        *since = None;
+    }
+    let hole = first.or_else(|| tail_hole(image, lane, at, now, counters));
+    if let Observation::Unrecoverable {
+        hole,
+        lowest_retained,
+        ..
+    } = image.loss.observe(lane, hole, now)
+    {
+        unrecoverable(image, counters, trace, lane, hole, lowest_retained, now);
+    }
+}
+
 /// The end of `lane`'s receive window `{r, r + 1}` of `owner`: two terms
 /// past the start of the rebuild position's term. `None` past `u64`.
 fn window_end<T: StreamTerms>(
@@ -2606,7 +2641,7 @@ pub(super) fn roles<T: StreamTerms>(
             #[cfg(test)]
             dropped: None,
             #[cfg(test)]
-            drop_once_at: Vec::new(),
+            drop_once_at: lost_from_start(),
             #[cfg(test)]
             repeat_data_from: None,
             #[cfg(test)]
@@ -3958,6 +3993,47 @@ impl<T: StreamTerms> ReceiverRole<T> {
         self.drop_once_at = at.to_vec();
     }
 
+    /// Makes each of `endpoints` a data endpoint of a group, bound to the
+    /// address given with it, until the next duty reads the real one (tests).
+    #[cfg(test)]
+    pub(super) fn receives_groups(&mut self, endpoints: &[(EndpointId, SocketAddr)]) {
+        for &(endpoint, local) in endpoints {
+            let mut held = false;
+            for entry in &mut self.subscriptions {
+                if entry.0 == endpoint {
+                    (entry.4, held) = (true, true);
+                }
+            }
+            if !held {
+                let entry = (endpoint, 99, u32::MAX, true, true);
+                self.subscriptions.push(entry);
+            }
+            self.rx_epochs.retain(|(held, ..)| *held != endpoint);
+            let epoch = karyos_io::backend::BackendEpoch::FIRST;
+            self.rx_epochs.push((endpoint, epoch, local));
+        }
+    }
+
+    /// Puts the sequence floor of the image at `slot` at `seq_floor` (tests).
+    #[cfg(test)]
+    pub(super) fn raise_floor(&mut self, slot: SlotRef, seq_floor: u64) {
+        let image = self.images.iter_mut().find(|image| image.slot == slot);
+        let auth = image.unwrap().auth.as_deref_mut().unwrap();
+        let floor = auth.floor().unwrap();
+        auth.set_floor(crate::wire_auth::SeqFloor { seq_floor, ..floor });
+    }
+
+    /// How many round trips each path of the image at `slot` has measured, or
+    /// of the first image without one (tests).
+    #[cfg(test)]
+    pub(super) fn path_samples(&self, slot: Option<SlotRef>) -> Vec<usize> {
+        let mut images = self.images.iter();
+        images
+            .find(|image| slot.is_none_or(|slot| image.slot == slot))
+            .map(|image| image.rtt.sampled())
+            .unwrap_or_default()
+    }
+
     /// Records into `held` the position and length of each DATA datagram
     /// `drop_data` loses from now on (tests).
     #[cfg(all(test, target_os = "linux"))]
@@ -4818,19 +4894,24 @@ impl<T: StreamTerms> ReceiverRole<T> {
         }
     }
 
-    /// Records the epoch of `endpoint`'s RX half: a new one (the endpoint
-    /// was reset and both halves reopened) resolves the uncertain NAKs of
-    /// its images (RC-6), and their NAKs resume.
-    fn rx_epoch(&mut self, endpoint: EndpointId, epoch: karyos_io::backend::BackendEpoch) {
+    /// Records the epoch of `endpoint`'s RX half and the address `local` it is
+    /// bound to: a new epoch (the endpoint was reset and both halves reopened)
+    /// resolves the uncertain NAKs of its images (RC-6), and their NAKs resume.
+    fn rx_epoch(
+        &mut self,
+        endpoint: EndpointId,
+        epoch: karyos_io::backend::BackendEpoch,
+        local: SocketAddr,
+    ) {
         let room = self.rx_epochs.len() < self.max_endpoints;
         match self
             .rx_epochs
             .iter_mut()
-            .find(|(held, _)| *held == endpoint)
+            .find(|(held, ..)| *held == endpoint)
         {
-            Some((_, seen)) if *seen == epoch => {}
-            Some((_, seen)) => {
-                *seen = epoch;
+            Some((_, seen, at)) if *seen == epoch => *at = local,
+            Some((_, seen, at)) => {
+                (*seen, *at) = (epoch, local);
                 for image in &mut self.images {
                     if image.key.endpoint == endpoint {
                         image.loss.uncertain_resolved();
@@ -4851,7 +4932,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             }
             // At most `max_endpoints` halves: a full table is not reached.
             None if room => {
-                self.rx_epochs.push((endpoint, epoch));
+                self.rx_epochs.push((endpoint, epoch, local));
             }
             None => {}
         }
@@ -4925,29 +5006,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             if !image.reliable {
                 continue;
             }
-            let first = match image.owner.first_hole(lane) {
-                Ok(hole) => hole.map(|(start, length)| Hole { start, length }),
-                Err(_) => {
-                    tally(counters, |c| &mut c.hole_query_errors);
-                    None
-                }
-            };
-            // A covered hole ends any tail wait: a later tail waits its RTT
-            // afresh.
-            if first.is_some()
-                && let Some(since) = image.tail_since.get_mut(at)
-            {
-                *since = None;
-            }
-            let hole = first.or_else(|| tail_hole(image, lane, at, now, counters));
-            if let Observation::Unrecoverable {
-                hole,
-                lowest_retained,
-                ..
-            } = image.loss.observe(lane, hole, now)
-            {
-                unrecoverable(image, counters, trace, lane, hole, lowest_retained, now);
-            }
+            observe_hole(image, counters, trace, lane, now);
             // A multicast hole's NAK waits for its cycle's drawn delay; a
             // no-op on a unicast image.
             let cycles = image.loss.counters().cycles;
@@ -5483,7 +5542,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
             .ok_or(overflow.clone())?;
         for (endpoint, half) in halves.iter() {
             if let Half::Rx(rx) = half {
-                self.rx_epoch(*endpoint, rx.capabilities().epoch);
+                let (epoch, local) = (rx.capabilities().epoch, rx.capabilities().local);
+                self.rx_epoch(*endpoint, epoch, local);
             }
         }
         // ADR-0127: the receive shards of encrypted endpoints whose half
@@ -7477,17 +7537,16 @@ impl<T: StreamTerms> Intake<'_, T> {
             Ok(Datagram::Control(control)) => {
                 let bare_for_publication = receiver_control_alias(&control)
                     .is_some_and(|alias| self.published_authenticated(alias));
+                let target = self.reply_target(source, &control, None);
                 if bare_for_publication
                     || sender_frame_alias(&control)
                         .is_some_and(|alias| self.authenticated(source, alias))
+                    || target.is_some_and(|target| self.target_authenticated(target))
                 {
                     self.role.count(|c| &mut c.auth_bare);
                     return;
                 }
-                // The path's queued DATA first: a reply this control causes
-                // (an ERR) never overtakes it.
-                self.drain_own_queue();
-                self.control(source, control);
+                self.control_at(source, control, target);
             }
             Ok(Datagram::DataBatch(data) | Datagram::Heartbeat(data)) => {
                 if self.authenticated(source, data.alias()) {
@@ -7624,7 +7683,10 @@ impl<T: StreamTerms> Intake<'_, T> {
     /// An envelope: only its `session_id`, `stream_id` and source are read
     /// to find the binding; its image's key checks the fields, the tag and
     /// the replay window, and only then are the inner frames classified,
-    /// which must be a domain 1 datagram of that same binding.
+    /// which must be a domain 1 datagram of that same binding. Without a
+    /// binding on this endpoint, a reply goes to the one image it names
+    /// ([`Self::sealed_reply_target`]) and is checked the same way there;
+    /// nothing but a reply that still names it is recorded.
     fn sealed(&mut self, source: SocketAddr, bytes: &[u8]) {
         let Some(alias) = receive_auth::envelope_alias(bytes) else {
             self.role.auth_unattributed.bump(AuthReason::Short);
@@ -7633,7 +7695,13 @@ impl<T: StreamTerms> Intake<'_, T> {
         };
         // A multicast image's floor drops, before any MAC, a datagram under
         // another sender's key or below its floor (ADR-0129 decision 4).
-        let floor = self.bound_image(source, alias).and_then(|index| {
+        let bound = self.bound_image(source, alias);
+        let steered = bound.is_none();
+        let image = bound.or_else(|| {
+            self.sealed_reply_target(source, alias, bytes)
+                .map(|target| target.image)
+        });
+        let floor = image.and_then(|index| {
             self.role
                 .images
                 .get(index)?
@@ -7645,7 +7713,7 @@ impl<T: StreamTerms> Intake<'_, T> {
             self.floor_drop(drop);
             return;
         }
-        let found = self.bound_image(source, alias).and_then(|index| {
+        let found = image.and_then(|index| {
             let auth = self.role.images.get(index)?.auth.as_deref()?;
             let now = auth.now();
             Some((index, now, auth.check(bytes, now)))
@@ -7720,6 +7788,11 @@ impl<T: StreamTerms> Intake<'_, T> {
             }
             _ => None,
         };
+        let target = match &accepted {
+            Some(Err(control)) => self.reply_target(source, control, Some(index)),
+            _ => None,
+        };
+        let accepted = accepted.filter(|_| !steered || target.is_some());
         let Some(accepted) = accepted else {
             self.reject(index, AuthReason::Inner);
             self.role.count(|c| &mut c.auth_inner_invalid);
@@ -7746,10 +7819,7 @@ impl<T: StreamTerms> Intake<'_, T> {
         }
         match accepted {
             Ok(data) => self.deliver(source, alias, data),
-            Err(control) => {
-                self.drain_own_queue();
-                self.control(source, control);
-            }
+            Err(control) => self.control_at(source, control, target),
         }
     }
 
@@ -13811,12 +13881,27 @@ fn purge_closed_guard_announces_for_slot<T: StreamTerms>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a receiver made on this thread loses from its start, as
+    /// [`ReceiverRole::drop_data_at`] does for one that is reached: for the
+    /// threading modes where it runs on a thread of its own (tests).
+    pub(crate) static LOST_FROM_START: std::cell::RefCell<Vec<u32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn lost_from_start() -> Vec<u32> {
+    LOST_FROM_START.with_borrow(Clone::clone)
+}
+
 mod bind_auth;
 mod path_intake;
 pub(crate) mod publish_auth;
 pub(crate) mod publish_enc;
 pub(crate) mod receive_auth;
 pub(crate) mod receive_enc;
+mod replies;
 mod short_room;
 mod turns;
 

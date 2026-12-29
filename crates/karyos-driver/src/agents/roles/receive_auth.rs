@@ -803,6 +803,18 @@ pub(crate) fn envelope_alias(bytes: &[u8]) -> Option<Alias> {
     })
 }
 
+/// The inner frames of an envelope no longer than one control can be, read
+/// before their tag only to choose the image whose key checks it; `None` for
+/// a longer datagram, or one with no room for them.
+pub(crate) fn envelope_control(bytes: &[u8]) -> Option<&[u8]> {
+    use karyos_protocol::protection::hmac_sha256::{HEADER_LEN, TAG_LEN};
+
+    let end = bytes.len().checked_sub(TAG_LEN)?;
+    bytes
+        .get(HEADER_LEN..end)
+        .filter(|frames| frames.len() <= karyos_protocol::network::MAX_CONTROL_LENGTH)
+}
+
 /// The process's monotonic clock in nanoseconds, for the in-band epoch
 /// overlap (H8 finding 7): a wall clock correction never moves it back.
 /// After about 584 years it reads the last tick, which ends every overlap.
