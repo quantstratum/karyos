@@ -24,8 +24,8 @@ use karyos_cluster::custom::Custom;
 use karyos_cluster::driver::{ConsensusCore, NodeId};
 use karyos_cluster::node::{Answer, ClusterNode, Delivery, Storage};
 use karyos_cluster::service::{
-    ActiveVersion, ClusteredService, ContainerConfig, Context, CoordinatedStop, CoreRefusal,
-    Envelope, SessionBounds,
+    Activation, ActiveVersion, ClusteredService, ContainerConfig, Context, CoordinatedStop,
+    CoreRefusal, Envelope, SessionBounds,
 };
 use karyos_cluster::{Entry, HardState, RaftLog, Request};
 
@@ -421,4 +421,63 @@ fn an_earlier_leaders_refused_entry_answers_nobody() {
     cluster.run(50);
     assert_eq!(cluster.answers(), vec![(1, Answer::Applied(Vec::new()))]);
     cluster.assert_worked(1);
+}
+
+/// Service version 3, which this binary does not run, from the entry
+/// after its own: the leader's first, so its container stops there.
+fn unsupported() -> Vec<u8> {
+    Activation::new(ActiveVersion::new(3, 1), 1, &[])
+        .to_vec()
+        .unwrap()
+}
+
+/// A leader whose container stopped answers the request it took unknown,
+/// once, and takes no more, however often the client tries: none of them
+/// is logged, and none waits.
+#[test]
+fn a_leader_whose_container_stopped_takes_no_more() {
+    let register = Envelope::Register {
+        client: u64::from(CLIENT),
+    };
+    let mut cluster = Cluster::over(&[bounds(), register.to_vec().unwrap(), unsupported()], 0);
+    let leader = cluster.elect();
+    cluster.deliver(CLIENT, leader, request(2, 0, WORK));
+    cluster.deliver(CLIENT, leader, request(2, 0, WORK));
+    assert_eq!(cluster.node(leader).pending_requests(), 2);
+    cluster.run(50);
+    assert!(cluster.node(leader).halted().is_some());
+    assert!(cluster.node(leader).core().unwrap().leads());
+    assert_eq!(
+        cluster.answers(),
+        vec![(0, Answer::Unknown), (0, Answer::Unknown)]
+    );
+    cluster.received.clear();
+    let last = cluster.node(leader).core().unwrap().received();
+    let follower = (leader + 1) % 3;
+    for _ in 0..1000 {
+        for message in [request(2, 0, WORK), Delivery::Register] {
+            cluster.deliver(CLIENT, leader, message.clone());
+            cluster.deliver(CLIENT, follower, message);
+            assert_eq!(cluster.node(leader).pending_requests(), 0);
+        }
+        cluster.run(1);
+    }
+    assert_eq!(
+        cluster.received,
+        vec![Delivery::NotLeader { leader: None }; 4000]
+    );
+    assert_eq!(cluster.node(leader).core().unwrap().received(), last);
+}
+
+/// A registration held for bounds that will never apply is answered too.
+#[test]
+fn a_leader_whose_container_stopped_answers_the_registrations_it_held() {
+    let mut cluster = Cluster::over(&[unsupported()], 0);
+    let leader = cluster.elect();
+    cluster.deliver(CLIENT, leader, Delivery::Register);
+    assert_eq!(cluster.node(leader).held_registrations(), 1);
+    cluster.run(50);
+    assert!(cluster.node(leader).halted().is_some());
+    assert_eq!(cluster.node(leader).held_registrations(), 0);
+    assert_eq!(cluster.received, vec![Delivery::NotLeader { leader: None }]);
 }

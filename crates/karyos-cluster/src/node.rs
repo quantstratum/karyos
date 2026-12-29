@@ -30,6 +30,10 @@
 //! - **Unknown outcomes** (decision D5). A server whose core stops
 //!   leading, or moves to another term, answers every request it took
 //!   [`Answer::Unknown`]: the entry may still commit.
+//! - **A stopped container** ([`ClusterNode::halted`]). A leader whose
+//!   container stopped answers what it took [`Answer::Unknown`], once,
+//!   and proposes nothing more: a client's message gets
+//!   [`Delivery::NotLeader`] with no leader. A follower still forwards.
 //! - **Timers and configuration** (decision D6). A leader proposes a
 //!   [`Envelope::TimerFired`] for every scheduled timer due at its clock
 //!   that it has not proposed in its leadership; a new leadership proposes
@@ -876,6 +880,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let Some((core, log)) = self.running.as_mut() else {
             return Err(GuardProposal::NotLeader(NotLeader::new(None)));
         };
+        // Its container stopped: it proposes nothing more.
+        if self.halted.is_some() && core.leads() {
+            return Err(GuardProposal::NotLeader(NotLeader::new(None)));
+        }
         Proposer::new(core, &mut LogView::new(log).with_base(base))
             .propose(payload)
             .map_err(GuardProposal::NotLeader)
@@ -1001,6 +1009,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let Some((core, log)) = self.running.as_mut() else {
             return;
         };
+        // Its container stopped, so nothing it proposed would apply here:
+        // no server it could name takes the message (karyos#1722).
+        if self.halted.is_some() && core.leads() {
+            out.push(taker.wrap(Delivery::NotLeader { leader: None }));
+            return;
+        }
         let term = core.term();
         let mut view = LogView::new(log).with_base(base);
         let refused = match self.container.propose_with(
@@ -1104,13 +1118,15 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// what becomes of the requests it took: each is answered
     /// [`Answer::Unknown`] (decision D5). A registration is dropped; the
     /// client registers again, and a session opened meanwhile expires
-    /// unused.
-    fn unknown_on_leadership_loss(&mut self, out: &mut Outbox<Delivery<C::Message>>) {
+    /// unused. A server whose container stopped applies none of them
+    /// either and gives them up the same way, once: it takes no more.
+    fn give_up(&mut self, out: &mut Outbox<Delivery<C::Message>>) {
         let now = self
             .running
             .as_ref()
             .and_then(|(core, _)| core.leads().then(|| core.term()));
-        if self.led.is_some() && self.led != now {
+        let halted = self.halted.is_some();
+        if halted || (self.led.is_some() && self.led != now) {
             for waiter in self.pending.drain(..) {
                 if let Pending::Request(client, epoch, sequence) = waiter.key {
                     let request = Request::new(client, epoch, sequence, sequence);
@@ -1125,17 +1141,18 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             self.fired.clear();
             self.bounds_proposed = false;
             self.guard_bounds_proposed = false;
-            // A held registration is answered, never dropped silently:
-            // proposing it now forwards it to the leader this core knows,
-            // or answers NotLeader with that hint. A server that leads
-            // again keeps it held until the bounds apply.
-            if now.is_none() {
-                for taker in std::mem::take(&mut self.deferred) {
-                    let envelope = Envelope::Register {
-                        client: u64::from(taker.client),
-                    };
-                    self.propose(taker, envelope, &Delivery::Register, out);
-                }
+        }
+        // A held registration is answered, never dropped silently:
+        // proposing it now forwards it to the leader this core knows,
+        // or answers NotLeader with that hint. A server that leads
+        // again keeps it held until the bounds apply, which they never do
+        // once its container stopped.
+        if halted || (self.led != now && now.is_none()) {
+            for taker in std::mem::take(&mut self.deferred) {
+                let envelope = Envelope::Register {
+                    client: u64::from(taker.client),
+                };
+                self.propose(taker, envelope, &Delivery::Register, out);
             }
         }
         self.led = now;
@@ -1153,6 +1170,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             if self.guards {
                 self.container.forget_renewal();
             }
+            return;
+        }
+        // A stopped container applies no firing, bounds or lease.
+        if self.halted.is_some() {
             return;
         }
         // The guard bounds once per leadership while the log carries none,
@@ -1276,7 +1297,29 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         for to in snapshot_to {
             self.send_snapshot(to, out);
         }
-        self.unknown_on_leadership_loss(out);
+        self.give_up(out);
+        debug_assert!(
+            self.pending.len() <= self.unapplied(),
+            "a waiter without an entry left to apply"
+        );
+    }
+
+    /// The entries of its log that its container can still apply: the
+    /// most it has waiters for, since each waits for one of them.
+    fn unapplied(&self) -> usize {
+        if self.halted.is_some() {
+            return 0;
+        }
+        let applied = self
+            .container
+            .applied()
+            .max(self.base.map(|base| base.index));
+        self.running
+            .as_ref()
+            .and_then(|(_, log)| log.last_index())
+            .map_or(0, |last| last.saturating_sub(applied.unwrap_or(0)))
+            .try_into()
+            .unwrap_or(usize::MAX)
     }
 
     /// Takes a snapshot of the container when the store's policy says one
