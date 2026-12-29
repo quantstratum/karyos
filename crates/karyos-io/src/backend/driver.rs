@@ -576,7 +576,9 @@ pub enum Progress {
 #[non_exhaustive]
 pub struct EndpointRequest {
     /// The local address; port 0 lets the backend choose. A reopen names the
-    /// address that the endpoint had.
+    /// address that the endpoint had. For a membership the driver may ask for the
+    /// address of the group here: it selects what the endpoint receives, and is no
+    /// source address.
     pub local: SocketAddr,
     /// The multicast group that the endpoint joins, if any. It also says how the
     /// endpoint sends to groups, to this one and to others: with this TTL and this
