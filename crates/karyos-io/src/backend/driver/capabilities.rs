@@ -249,8 +249,9 @@ pub struct CapabilitySnapshot {
     /// request selects an interface for groups:
     ///
     /// - With [`group_tx`](super::EndpointRequest::group_tx), a specified address in
-    ///   `local` selects it. There is always one to name: an open or a reopen that
-    ///   finds none is refused.
+    ///   `local` selects it, and so does a scope ID other than 0 in an IPv6 `local`,
+    ///   also with the unspecified address. There is always one to name: an open or a
+    ///   reopen that finds none is refused.
     /// - With [`multicast`](super::EndpointRequest::multicast), a specified
     ///   [`InterfaceSel::Address`] or an [`InterfaceSel::Index`] other than 0 selects
     ///   it, whatever `local` is. A backend that joined the group and cannot find out

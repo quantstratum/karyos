@@ -579,8 +579,11 @@ pub struct EndpointRequest {
     /// address that the endpoint had.
     pub local: SocketAddr,
     /// The multicast group that the endpoint joins, if any. It also says how the
-    /// endpoint sends to groups: over this interface, with this TTL and this
-    /// loopback. A request with [`group_tx`](Self::group_tx) too is refused.
+    /// endpoint sends to groups, to this one and to others: with this TTL and this
+    /// loopback, and over the interface of the join when the membership selects one, by
+    /// a specified address or an index other than 0. When it selects none, the backend
+    /// may choose the interface, subject to the scope of the destination. A request
+    /// with [`group_tx`](Self::group_tx) too is refused.
     pub multicast: Option<MulticastConfig>,
     /// The endpoint sends to multicast groups without joining one, and how
     /// ([`GroupTx`]). `None` with no `multicast` either: it sends to no group, and

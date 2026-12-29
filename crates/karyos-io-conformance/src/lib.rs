@@ -40,8 +40,8 @@
 //!   the suite sees that there is one and that it is not 0, also after a reset;
 //! - what an endpoint that joins a group names as its interface: that of the join, or
 //!   none if the backend cannot find it, and never a guess;
-//! - how such an endpoint sends to this group and to others: over the interface of the
-//!   join, with its TTL and its loopback;
+//! - how such an endpoint sends to this group and to others: with the TTL and the
+//!   loopback of the join, and over its interface when the membership selects one;
 //! - a scope ID in the local address or in a group, also after a reset;
 //! - that no join is needed or made to send to a group;
 //! - that an event releases each item which its flush reported with
