@@ -88,8 +88,8 @@ use karyos_sys::sizing::TermLength;
 
 use super::chain::{ImageChain, SessionCommand, SessionEnd, SessionEvent};
 use super::control::{
-    ControlItem, ControlRoutes, ControlSeal, ControlSendError, ItemGuard, ReportGuard, ReportSlot,
-    RouteSlot, SealedBytes, SendReport, SharedSealer, SmGuard, SmSlot,
+    Asked, ControlItem, ControlRoutes, ControlSeal, ControlSendError, ItemGuard, ReportGuard,
+    ReportSlot, RouteSlot, SealedBytes, SendReport, SharedSealer, SmGuard, SmSlot,
 };
 use super::data::Outbound;
 
@@ -9211,7 +9211,11 @@ impl<T: StreamTerms> SenderRole<T> {
                     endpoint,
                     &mut slot.routes,
                 );
-                slot.routes.close_lingering(tx, now);
+                let asked = Asked {
+                    withholds: &|alias| withheld(&self.publications, endpoint, alias),
+                    sender: None,
+                };
+                slot.routes.close_lingering_asked(tx, now, asked);
             }
         }
         // The entries still in flight are closed again: closed, they go;
@@ -9296,9 +9300,7 @@ impl<T: StreamTerms> SenderRole<T> {
     /// Whether the guard of the publication `alias` on `endpoint` keeps back
     /// its controls now.
     fn withheld(&self, endpoint: EndpointId, alias: Alias) -> bool {
-        self.publications.iter().any(|outbound| {
-            outbound.serves(endpoint) && outbound.alias() == alias && outbound.controls_withheld()
-        })
+        withheld(&self.publications, endpoint, alias)
     }
 
     /// Records that a live route or queue of `endpoint` did not close in
@@ -9975,7 +9977,8 @@ impl<T: StreamTerms> SenderRole<T> {
                     held = Some((index, false));
                     break;
                 }
-                let sent = self.send_raw(halves, endpoint, destination, bytes.get());
+                // The abort of a close leaves after it.
+                let sent = self.send_raw(halves, endpoint, destination, bytes.get(), None);
                 paid = sent == Sent::NoRoom;
                 if paid {
                     self.short_room.found_full(Kind::Abort, endpoint, others);
@@ -10237,13 +10240,15 @@ impl<T: StreamTerms> SenderRole<T> {
     }
 
     /// Sends prepared datagram bytes (a sealed or signed control) on
-    /// `endpoint` to `destination`, now or not at all.
+    /// `endpoint` to `destination`, now or not at all. `sender`: the
+    /// publication whose guard can keep it back.
     fn send_raw<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         bytes: &[u8],
+        sender: Option<Alias>,
     ) -> Sent {
         // Prepared datagrams (signed, sealed, or a guard challenge) leave
         // only while the key fence admits the sender (H8 R3-1).
@@ -10281,7 +10286,12 @@ impl<T: StreamTerms> SenderRole<T> {
         // Do not let another control drain queued ANNOUNCEs of a publication
         // whose guard has closed (karyos#1483).
         purge_closed_guard_announces_for_slot(&self.publications, endpoint, &mut slot.routes);
-        match slot.routes.send_raw(tx, destination, bytes) {
+        let asked = Asked {
+            withholds: &|alias| withheld(&self.publications, endpoint, alias),
+            sender,
+        };
+        match slot.routes.send_raw_asked(tx, destination, bytes, asked) {
+            Err(ControlSendError::Withheld) => Sent::NotSubmitted,
             Ok(()) => {
                 self.count(|c| &mut c.raw_sent);
                 Sent::Submitted
@@ -10835,22 +10845,28 @@ impl<T: StreamTerms> SenderRole<T> {
         // Do not let another control drain queued ANNOUNCEs of a publication
         // whose guard has closed (karyos#1483).
         purge_closed_guard_announces_for_slot(&self.publications, endpoint, &mut slot.routes);
+        let asked = Asked {
+            withholds: &|alias| withheld(&self.publications, endpoint, alias),
+            sender: sender_of(control),
+        };
         let result = match (mode, seal) {
             (Mode::Now, Some(seal)) => slot
                 .routes
-                .send_sealed(tx, destination, control, seal)
+                .send_sealed_asked(tx, destination, control, seal, asked)
                 .map(|()| true),
             // Only a control sent now is ever sealed: anything else with a
             // seal is refused rather than sent bare.
             (_, Some(_)) => Err(ControlSendError::Encode),
-            (Mode::Wait, None) => slot.routes.send_or_wait(tx, destination, control),
-            (Mode::Now, None) => slot.routes.send(tx, destination, control).map(|()| true),
-            (Mode::Reply, None) => slot
+            (Mode::Wait, None) => slot
                 .routes
-                .send_reply(tx, destination, control)
+                .send_or_wait_asked(tx, destination, control, asked),
+            (Mode::Now | Mode::Reply, None) => slot
+                .routes
+                .send_asked(tx, destination, control, mode == Mode::Reply, asked)
                 .map(|()| true),
         };
         match result {
+            Err(ControlSendError::Withheld) => Sent::NotSubmitted,
             Ok(false) => {
                 self.count(|c| &mut c.controls_waiting);
                 Sent::NotSubmitted
@@ -11167,7 +11183,7 @@ impl<T: StreamTerms> SenderRole<T> {
                         self.count(|c| &mut c.seal_failures);
                         continue;
                     }
-                    let _ = self.send_raw(halves, endpoint, destination, bytes.get());
+                    let _ = self.send_raw(halves, endpoint, destination, bytes.get(), None);
                 }
             }
         }
@@ -11288,6 +11304,11 @@ impl<T: StreamTerms> SenderRole<T> {
                 // Not served yet, but a guard close still applies (the
                 // close acknowledgement waits for it).
                 if let Some(outbound) = self.publications.get_mut(index) {
+                    for (held, half) in halves.iter() {
+                        if let Half::Tx(tx) = half {
+                            outbound.seats_after_reset(*held, tx.capabilities().epoch);
+                        }
+                    }
                     outbound.guard_tick(now);
                     promote_sessions(&mut self.sessions, &mut self.deferred_sessions, outbound);
                     // What serving it would bring up to date (karyos#1594).
@@ -13836,6 +13857,26 @@ fn outbound_guard_closed<T: StreamTerms>(outbound: &Outbound<T>) -> bool {
     outbound
         .guard_gate()
         .is_some_and(crate::guard_gate::GuardGate::guard_closed)
+}
+
+/// The publication that sends `control`, if a publication does.
+fn sender_of(control: &Control) -> Option<Alias> {
+    match control {
+        Control::SetupAnnounce(announce) => Some(announce.alias),
+        Control::SetupAnswer(answer) => Some(answer.alias),
+        _ => sender_frame_alias(control),
+    }
+}
+
+/// [`SenderRole::withheld`] of `publications`.
+fn withheld<T: StreamTerms>(
+    publications: &[Box<Outbound<T>>],
+    endpoint: EndpointId,
+    alias: Alias,
+) -> bool {
+    publications.iter().any(|outbound| {
+        outbound.serves(endpoint) && outbound.alias() == alias && outbound.controls_withheld()
+    })
 }
 
 /// Purges queued `SETUP ANNOUNCE`s in `routes` for every publication on

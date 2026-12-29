@@ -235,6 +235,10 @@ pub(crate) enum Waiting {
     /// A path refused it as it is, for example as too large: it may never
     /// leave.
     Refused,
+    /// The rate could pay for it, and its queue or its socket did not take it.
+    /// Only a guard over several destinations says so: they share the rate and
+    /// not the queues.
+    Queue,
 }
 
 /// One incarnation's repair scheduler.
@@ -413,7 +417,7 @@ impl<R: RepairRead, S: RepairSubmit> LaneSource for Source<'_, R, S> {
                 }
                 match waiting {
                     Some(Waiting::Rate(_)) => self.jobs.unpaid(selected.job),
-                    Some(Waiting::Gate(_)) => self.jobs.not_unpaid(selected.job),
+                    Some(Waiting::Gate(_) | Waiting::Queue) => self.jobs.not_unpaid(selected.job),
                     // It may never leave: the others go before it next time.
                     // Those that this call did not come to wait no more.
                     Some(Waiting::Refused) => {
@@ -429,7 +433,13 @@ impl<R: RepairRead, S: RepairSubmit> LaneSource for Source<'_, R, S> {
                 self.counts.bump(|c| &mut c.unresolved);
                 Service::Uncertain
             }
-            Submit::NoRoom => Service::Backpressure,
+            Submit::NoRoom => {
+                // The queue is every lane's, so none of them can leave.
+                if self.waiting.take() == Some(Waiting::Queue) {
+                    self.jobs.forget_unpaid(None);
+                }
+                Service::Backpressure
+            }
             Submit::Broken => {
                 self.jobs.forget_unpaid(None);
                 Service::Halt

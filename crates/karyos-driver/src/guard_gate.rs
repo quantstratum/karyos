@@ -1485,13 +1485,24 @@ impl GuardGate {
     /// later exposure, and a submission the backend still reports keeps
     /// its position counted (`left`) but not its refunded charge, so the
     /// bucket errs generous by at most the heads in flight at the close.
+    ///
+    /// Over several destinations such a head keeps its charge (ADR-0151,
+    /// section 6): its report, or what takes it back, decides.
     fn abort(&mut self, index: usize, cause: AbortCause) {
+        let seated = self.seats.is_some();
         if let Some(state) = self.lanes.get_mut(index)
             && state.aborting.is_none()
         {
             state.aborting = Some(cause);
             for charge in &mut state.charges {
-                if !charge.sent {
+                let end = charge.head.end;
+                let exposed = seated
+                    && state
+                        .heads
+                        .iter()
+                        .flatten()
+                        .any(|entry| entry.exposed && entry.head.end == end);
+                if !charge.sent && !exposed {
                     refund(&mut self.limiter, charge);
                 }
             }
@@ -1634,6 +1645,15 @@ impl GuardGate {
     ) {
         self.lease = lease;
         self.handoff.bound = handoff_bound;
+    }
+
+    /// Tests: `from` to `to` of `lane` has not provably left, as when the
+    /// backend dropped it.
+    #[cfg(test)]
+    pub(crate) fn note_unsent(&mut self, lane: usize, (from, to): (u64, u64)) {
+        if let Some(state) = self.lanes.get_mut(lane) {
+            state.frontier.unsent.ranges = vec![(from, to)];
+        }
     }
 
     /// Tests: the clock a managed gate's check reads.
@@ -2188,12 +2208,13 @@ impl LaneGate for GuardGate {
             // The records diverged: the lane cannot be trusted any more, and
             // the item's fate is unknown, so it stays in flight until a
             // reopen, as an `Unknown` one does. Nothing the lane staged can
-            // be trusted as unsent any more.
+            // be trusted as unsent any more. Over several destinations its
+            // charge stays with it.
             if let Some(charge) = settle(
                 &mut self.limiter,
                 charges,
                 entry.head.end,
-                false,
+                seat.is_some(),
                 Fate::MaybeSent,
             ) {
                 frontier.decided(&charge, aborting.is_some(), false);

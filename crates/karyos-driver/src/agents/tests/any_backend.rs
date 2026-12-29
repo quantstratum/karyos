@@ -94,6 +94,12 @@ pub(crate) enum RepairFault {
     LaterHeld,
     /// It leaves, and its frame stays in flight: the queue is only full.
     Busy,
+    /// It leaves, and the flush reports nothing.
+    Missing,
+    /// It leaves, and the flush reports another datagram, as returned.
+    Stray,
+    /// It leaves, and the flush reports it twice, last as returned.
+    Twice,
 }
 
 /// What happens to the frames that a queue of more than one submits, from its
@@ -729,7 +735,8 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
         if self.needs_reset(request.queue) {
             return outcome;
         }
-        if self.next_fault(request.queue) == Some(RepairFault::Unknown) {
+        let fault = self.next_fault(request.queue);
+        if fault == Some(RepairFault::Unknown) {
             let mut taken = TxReport::new();
             let _ = self
                 .used()
@@ -760,6 +767,22 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
         } else {
             (self.used().flush(request, gate, report), Vec::new())
         };
+        if let Some(fault @ (RepairFault::Missing | RepairFault::Stray | RepairFault::Twice)) =
+            fault
+        {
+            let sent = report.pop_front().unwrap();
+            let returned = unsent(0);
+            let mut writer = report.writer().unwrap();
+            match fault {
+                RepairFault::Stray => writer.push(returned).unwrap(),
+                RepairFault::Twice => {
+                    writer.push(sent).unwrap();
+                    let outcome = returned.outcome;
+                    writer.push(TxEntry { outcome, ..sent }).unwrap();
+                }
+                _ => {}
+            }
+        }
         let mut device = self.device.lock().unwrap();
         device.withheld.extend(withheld);
         device.submitted(queue, usize::from(flushed.submitted));

@@ -2351,6 +2351,7 @@ fn an_intervening_guard_close_purges_waiting_announces_on_send_with_send_raw_and
                     ENDPOINT,
                     unrelated_dest(5000),
                     &raw,
+                    None,
                 );
                 assert!(sent.submitted(), "send_raw trigger must transmit");
                 assert_eq!(

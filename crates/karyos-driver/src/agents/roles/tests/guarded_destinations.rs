@@ -43,6 +43,8 @@ use super::super::super::data::{DestinationChange, GuardSpec};
 use super::super::super::{AgentCommand, AgentConfig, AgentEvent, EndpointId, Half};
 use super::{FRAME, Halves, alias, identity, loopback, publication};
 use crate::agents::test_backend::Os;
+use crate::guard_gate::GuardGate;
+use crate::membership::{PublicationRoles, Strategy};
 
 const ENDPOINT: EndpointId = EndpointId(1);
 /// The lease's cutoff, on [`lease_clock`]. The time of the cycles stays below.
@@ -138,6 +140,31 @@ enum Record {
 
 type Wire = Arc<Mutex<Vec<(SocketAddr, Kind)>>>;
 
+/// What a [`Fan`] is built with.
+#[derive(Clone, Copy)]
+struct Shape<'a> {
+    reliable: bool,
+    rate: Option<RatePolicy>,
+    /// None: one path, to A.
+    destinations: &'a [SocketAddr],
+    required: &'a [SocketAddr],
+    strategy: Strategy,
+    control_routes: usize,
+}
+
+impl Default for Shape<'_> {
+    fn default() -> Self {
+        Self {
+            reliable: false,
+            rate: None,
+            destinations: &[],
+            required: &[],
+            strategy: Strategy::Min,
+            control_routes: AgentConfig::default().control_routes,
+        }
+    }
+}
+
 struct Fan {
     sender: super::super::SenderRole,
     role: super::super::ReceiverRole,
@@ -171,7 +198,20 @@ impl Fan {
     /// A publication over A and B, reliable or not, guarded by an open epoch 2
     /// under a lease that admits, with room for three destinations.
     fn new(reliable: bool, rate: Option<RatePolicy>) -> Self {
-        let (mut sender, role) = super::super::roles(&AgentConfig::default()).unwrap();
+        Self::of(Shape {
+            reliable,
+            rate,
+            destinations: &[a(), b()],
+            ..Shape::default()
+        })
+    }
+
+    fn of(shape: Shape<'_>) -> Self {
+        let config = AgentConfig {
+            control_routes: shape.control_routes,
+            ..AgentConfig::default()
+        };
+        let (mut sender, role) = super::super::roles(&config).unwrap();
         CLOCK.with(|clock| clock.set(0));
         // The bucket starts at the first cycle's time, not the host's.
         sender.set_clock(|| 0);
@@ -195,11 +235,18 @@ impl Fan {
             a(),
             publication(ENDPOINT).term,
             1,
-            reliable,
+            shape.reliable,
         );
-        outbound
-            .set_destinations(3, &[a(), b()], &[], Some(true))
-            .unwrap();
+        if !shape.destinations.is_empty() {
+            outbound
+                .set_destinations(3, shape.destinations, shape.required, Some(true))
+                .unwrap();
+        }
+        let roles = PublicationRoles {
+            strategy: shape.strategy,
+            required: Vec::new(),
+            tags: Vec::new(),
+        };
         let (replies, _keep) =
             super::super::ring::ring::<AgentEvent<Os>>(NonZeroUsize::new(8).unwrap());
         let added = sender.command(AgentCommand::<Os>::AddPublication {
@@ -213,12 +260,12 @@ impl Fan {
                 cell: Arc::clone(&cell),
                 epoch: 2,
                 empty_since: None,
-                rate,
+                rate: shape.rate,
                 reserve: None,
                 policy: None,
                 frontier: Arc::clone(&frontier),
             }),
-            roles: None,
+            roles: Some(Box::new(roles)),
         });
         assert!(matches!(
             added,
@@ -291,6 +338,11 @@ impl Fan {
 
     /// The receiver at `address` answers and sends its first status message.
     fn join(&mut self, address: SocketAddr) {
+        self.join_with(address, 32_768);
+    }
+
+    /// [`Fan::join`] with a receive window of `window` bytes.
+    fn join_with(&mut self, address: SocketAddr, window: u32) {
         let receiver = receiver(address);
         let answer = SetupAnswer {
             alias: alias(),
@@ -310,7 +362,7 @@ impl Fan {
             group_tag: 0,
             lanes: Lanes::new(&[LaneStatus {
                 consumption: 0,
-                window: 32_768,
+                window,
             }])
             .unwrap(),
         };
@@ -320,10 +372,14 @@ impl Fan {
 
     fn append(&mut self, messages: usize) {
         for _ in 0..messages {
-            let _ = self.log.publications[0]
-                .append(&[7; 1000], AppendOptions::default())
-                .unwrap();
+            self.append_of(1000);
         }
+    }
+
+    fn append_of(&mut self, length: usize) {
+        let _ = self.log.publications[0]
+            .append(&vec![7; length], AppendOptions::default())
+            .unwrap();
     }
 
     /// The socket takes the next `count` datagrams. With none left it would
@@ -392,8 +448,16 @@ impl Fan {
     }
 
     fn tokens(&self) -> u64 {
-        let gate = self.sender.publications[0].guard_gate().unwrap();
-        gate.message_tokens().unwrap()
+        self.gate().message_tokens().unwrap()
+    }
+
+    fn gate(&self) -> &GuardGate {
+        self.sender.publications[0].guard_gate().unwrap()
+    }
+
+    fn destinations(&self) -> Vec<SocketAddr> {
+        let destinations = self.sender.publications[0].destinations().unwrap();
+        destinations.collect()
     }
 
     /// A NAK of the receiver at `source`.
@@ -440,6 +504,13 @@ impl Fan {
     fn remove(&mut self, destination: SocketAddr) {
         assert_eq!(self.change(destination, false), DestinationChange::Removed);
         self.sender.report_removals(|_: AgentEvent<Os>| true);
+    }
+
+    /// [`Fan::reset`], and the endpoint comes back at another local address, so
+    /// the session is no longer established.
+    fn reset_elsewhere(&mut self) {
+        self.config.local = SocketAddr::from(([127, 0, 0, 1], 7_999));
+        self.reset();
     }
 
     /// Resets the endpoint and opens it again in a new epoch.
@@ -825,16 +896,36 @@ fn a_reset_ends_what_a_removed_destination_had_in_flight() {
     assert_eq!(fan.applied(), (3, 0));
 }
 
-/// A required destination that never answers holds no close back.
+/// ADR-0151, 4.5: a required destination that never answered, or that went
+/// silent with DATA sent to it, holds no close back.
 #[test]
-fn a_close_waits_for_no_receiver() {
-    let mut fan = Fan::live(false, None);
-    fan.append(2);
-    fan.accept(1);
-    fan.duty();
-    fan.close();
-    fan.duty();
-    assert_eq!(fan.applied(), (3, 0));
+fn a_close_waits_for_no_required_receiver() {
+    for answered in [false, true] {
+        let mut fan = Fan::of(Shape {
+            destinations: &[a(), b()],
+            required: &[b()],
+            ..Shape::default()
+        });
+        assert!(fan.sender.publications[0].required_destinations().eq([b()]));
+        fan.join(a());
+        if answered {
+            fan.join(b());
+        }
+        fan.accept(8);
+        fan.append(2);
+        fan.duty();
+        let sent = fan.count(Kind::Data);
+        assert_eq!(sent, if answered { 4 } else { 0 }, "held without it");
+        fan.close();
+        fan.duty();
+        assert_eq!(fan.applied(), (3, 0), "{answered}");
+        let record = if answered {
+            Record::Unknown
+        } else {
+            Record::Aborted
+        };
+        assert_eq!(fan.record(0), record, "{answered}");
+    }
 }
 
 /// The gate allocates nothing while a guarded fan-out sends.
@@ -847,7 +938,290 @@ fn a_guarded_cycle_allocates_nothing() {
     fan.append(4);
     fan.accept(8);
     let before = fan.wire.lock().unwrap().len();
+    let checks = fan.gate().counts().checks;
     let ((), allocations) = karyos_sys::alloc_count::count_allocations(|| fan.duty());
     assert_eq!(fan.wire.lock().unwrap().len(), before + 8);
     assert_eq!(allocations, 0);
+    // The gate let them through, and took the tokens of four datagrams.
+    assert_eq!(fan.gate().counts().checks, checks + 8);
+    assert_eq!(fan.tokens(), 95);
+}
+
+/// A receiver that waits for nothing of its own is not slow: what the rate or
+/// the lease holds in its queue says nothing of it (MD-7). One whose own window
+/// is shut still is, also while the rate holds the others.
+#[test]
+fn a_destination_that_the_guard_holds_is_not_slow() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Held {
+        Rate,
+        Lease,
+        Window,
+        WindowAndRate,
+    }
+    for held in [Held::Rate, Held::Lease, Held::Window, Held::WindowAndRate] {
+        let limited = matches!(held, Held::Rate | Held::WindowAndRate);
+        let mut fan = Fan::of(Shape {
+            rate: limited.then(|| rate(2)),
+            destinations: &[a(), b()],
+            strategy: Strategy::Max,
+            ..Shape::default()
+        });
+        fan.accept(64);
+        let shut = matches!(held, Held::Window | Held::WindowAndRate);
+        // A window of two frames, and nothing that its receiver consumes.
+        let window = if shut { 2 * FRAME } else { 32_768 };
+        fan.join_with(a(), u32::try_from(window).unwrap());
+        fan.duty();
+        fan.append(if shut { 2 } else { 1 });
+        fan.duty();
+        if held == Held::Lease {
+            CLOCK.with(|clock| clock.set(CUTOFF));
+        }
+        // A alone fills its queue. Then B comes, whose queue has room.
+        fan.append(12);
+        for _ in 0..4 {
+            fan.duty();
+        }
+        fan.join(b());
+        for _ in 0..16 {
+            // A token for each cycle: B goes on, and A's window stays shut.
+            fan.now += if held == Held::WindowAndRate {
+                1_000
+            } else {
+                0
+            };
+            fan.duty();
+        }
+        let slow = fan.sender.publications[0].counters().removed_slow;
+        assert_eq!(slow, u64::from(shut), "{held:?}");
+        fan.sender.report_removals(|_: AgentEvent<Os>| true);
+        assert_eq!(fan.destinations().contains(&a()), !shut, "{held:?}");
+        assert!(fan.destinations().contains(&b()), "{held:?}");
+    }
+}
+
+/// An endpoint that is reset ends what was in flight there, also when it comes
+/// back at another address: then the session is not established any more, and a
+/// closed publication is not served again.
+#[test]
+fn a_reset_ends_what_was_in_flight_also_for_a_session_that_ended() {
+    for reliable in [false, true] {
+        for close_first in [false, true] {
+            for remove in [false, true] {
+                let what = format!("{reliable} {close_first} {remove}");
+                let mut fan = Fan::live(reliable, None);
+                fan.append(1);
+                fan.accept(1);
+                fan.unknown();
+                fan.duty();
+                let lost = fan.sent()[1].0;
+                if remove {
+                    fan.sender.close_in_flight = 100;
+                    fan.remove(lost);
+                }
+                if close_first {
+                    fan.close();
+                    fan.duty();
+                    assert_eq!(fan.applied(), (3, 1), "{what}");
+                }
+                fan.reset_elsewhere();
+                fan.duty();
+                if !close_first {
+                    assert_eq!(fan.gate().in_flight(), Some(0), "{what}");
+                    fan.close();
+                }
+                fan.duty();
+                assert_eq!(fan.applied(), (3, 0), "{what}");
+                assert_eq!(fan.record(0), Record::Unknown, "{what}");
+            }
+        }
+    }
+}
+
+/// After such a reset the publication goes on once its receivers answer again:
+/// what the reset took back is not lost and not paid for twice.
+#[test]
+fn an_open_publication_goes_on_after_a_reset_at_another_address() {
+    let mut fan = Fan::live(true, Some(rate(10)));
+    fan.append(2);
+    fan.accept(2);
+    fan.duty();
+    let served = fan.sent()[0].0;
+    assert_eq!(fan.tokens(), 8);
+    fan.reset_elsewhere();
+    fan.duty();
+    let _ = fan.sent();
+    fan.join(a());
+    fan.join(b());
+    fan.append(1);
+    fan.accept(32);
+    for _ in 0..4 {
+        fan.duty();
+    }
+    let sent = fan.sent();
+    let to = |address| {
+        let data = sent.iter().filter(|sent| **sent == (address, Kind::Data));
+        data.count()
+    };
+    let other = if served == a() { b() } else { a() };
+    assert_eq!((to(served), to(other)), (1, 3), "{sent:?}");
+    assert_eq!(fan.tokens(), 7);
+}
+
+impl Fan {
+    /// ANNOUNCEs to four more addresses, which wait behind control routes that
+    /// do not close. Returns how many wait.
+    fn waiting_announces(&mut self) -> usize {
+        self.accept(64);
+        let announce = self.announce();
+        for port in 6_000..6_004 {
+            let _ = self.send_announce(port, &announce);
+            self.hold_routes(true);
+        }
+        let _ = self.sent();
+        let waiting = self.sender.routes[0].routes.waiting();
+        assert!(waiting >= 2, "{waiting}");
+        waiting
+    }
+
+    fn announce(&self) -> Control {
+        Control::SetupAnnounce(karyos_protocol::network::SetupAnnounce {
+            alias: alias(),
+            identity: identity(),
+            term: publication(ENDPOINT).term,
+            lane_count: 1,
+        })
+    }
+
+    fn send_announce(&mut self, port: u16, announce: &Control) -> super::super::Sent {
+        let to = SocketAddr::from(([10, 0, 0, 20], port));
+        self.sender
+            .send_or_wait(&mut self.halves, ENDPOINT, to, announce)
+    }
+
+    fn hold_routes(&mut self, hold: bool) {
+        self.sender.routes[0].routes.hold_closes = hold;
+    }
+}
+
+/// The ANNOUNCEs that wait behind a closing control route ask the gate each on
+/// its own, in a duty and before another control, which asks it too.
+#[test]
+fn an_end_among_waiting_announces_keeps_back_the_rest() {
+    for by_duty in [true, false] {
+        for end in ENDS {
+            let mut fan = Fan::of(Shape {
+                destinations: &[a(), b()],
+                control_routes: 1,
+                ..Shape::default()
+            });
+            let waiting = fan.waiting_announces();
+            fan.hold_routes(false);
+            fan.end_after(end, Kind::Announce, 1);
+            if by_duty {
+                fan.duty();
+            } else {
+                let announce = fan.announce();
+                let _ = fan.send_announce(6_010, &announce);
+            }
+            let sent = fan.count(Kind::Announce);
+            match end {
+                None => assert!(sent > waiting, "{by_duty}: {sent} of {waiting}"),
+                Some(end) => {
+                    assert_eq!(sent, 1, "{by_duty} {end:?}");
+                    fan.stays_silent(end, Kind::Announce);
+                }
+            }
+        }
+    }
+}
+
+/// The control right behind the ones that waited, when these were through.
+#[test]
+fn an_end_at_the_last_waiting_announce_keeps_back_the_control_behind_it() {
+    for end in ENDS {
+        let mut fan = Fan::of(Shape {
+            destinations: &[a(), b()],
+            control_routes: 1,
+            ..Shape::default()
+        });
+        let waiting = fan.waiting_announces();
+        fan.hold_routes(false);
+        fan.end_after(end, Kind::Announce, waiting);
+        let announce = fan.announce();
+        let sent = fan.send_announce(6_010, &announce);
+        assert_eq!(sent.submitted(), end.is_none(), "{end:?}");
+        let expected = waiting + usize::from(end.is_none());
+        assert_eq!(fan.count(Kind::Announce), expected, "{end:?}");
+    }
+}
+
+/// A datagram that packs what was paid for with what was not takes the tokens of
+/// all of it as a catch-up, at its exposure, and the next destination's takes
+/// none.
+#[test]
+fn a_mixed_catch_up_takes_tokens_when_it_leaves() {
+    for turns in 0..2 {
+        let mut fan = Fan::live(true, Some(rate(3)));
+        for _ in 0..turns {
+            fan.duty();
+        }
+        // The first message is sent to one destination, which then pays for the
+        // second. The socket takes nothing more, so nobody pays for the third.
+        fan.accept(1);
+        for left in [2, 1, 1] {
+            fan.append_of(100);
+            fan.duty();
+            assert_eq!(fan.tokens(), left);
+        }
+        let served = fan.sent()[0].0;
+        fan.reset();
+        fan.now += 3_000;
+        fan.accept(16);
+        fan.duty();
+        let sent = fan.sent();
+        assert!(sent.iter().all(|(_, kind)| *kind == Kind::Data));
+        assert_eq!(sent.len(), 2, "one datagram to each: {sent:?}");
+        let messages = if sent[0].0 == served { 2 } else { 3 };
+        assert_eq!(fan.tokens(), 3 - messages, "{sent:?}");
+    }
+}
+
+/// On one path too, an ERR does not leave once a repair of its round found the
+/// guard closed. A repair asks the gate there when what it holds has not
+/// provably left before.
+#[test]
+fn an_err_on_one_path_does_not_leave_after_a_close_among_the_repairs() {
+    for end in [None, Some(End::Close)] {
+        let mut fan = Fan::of(Shape {
+            reliable: true,
+            ..Shape::default()
+        });
+        fan.join(a());
+        fan.accept(32);
+        fan.duty();
+        fan.append(3);
+        fan.duty();
+        assert_eq!(fan.count(Kind::Data), 3);
+        let publication = &mut fan.sender.publications[0];
+        publication
+            .guard_gate_mut()
+            .unwrap()
+            .note_unsent(0, (FRAME, 2 * FRAME));
+        fan.nak(a(), 2 * FRAME + 32, 512);
+        fan.nak(a(), 0, FRAME);
+        fan.nak(a(), FRAME, FRAME);
+        fan.end_after(end, Kind::Data, 1);
+        let checks = fan.gate().counts().checks;
+        fan.duty();
+        assert_eq!(fan.gate().counts().checks, checks + 1, "one asks");
+        let sent = fan.sent();
+        let of = |kind| sent.iter().filter(|(_, sent)| *sent == kind).count();
+        assert_eq!(of(Kind::Data), if end.is_some() { 1 } else { 2 }, "{end:?}");
+        assert_eq!(of(Kind::Err), usize::from(end.is_none()), "{end:?}");
+        if end.is_some() {
+            assert_eq!(fan.applied(), (3, 0));
+        }
+    }
 }

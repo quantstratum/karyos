@@ -33,7 +33,7 @@ use karyos_io::backend::{
     PendingCause, QueueError, RouteId, SenderGate, SenderToken, TxFrame, TxItemOutcome, TxOptions,
     TxQueueConfig, TxQueueId, TxReport,
 };
-use karyos_protocol::network::{Control, MAX_CONTROL_LENGTH};
+use karyos_protocol::network::{Alias, Control, MAX_CONTROL_LENGTH};
 
 use karyos_protocol::protection::hmac_sha256::Domain;
 
@@ -321,7 +321,31 @@ impl SealedBytes {
     }
 }
 
-/// The gate of control traffic: every candidate is permitted.
+/// Whether a guard keeps back what a publication sends, asked right before each
+/// submission of one of its controls: it can end between two of them.
+#[derive(Clone, Copy)]
+pub(crate) struct Asked<'a> {
+    /// Whether the guard of the publication with this alias does so now.
+    pub(crate) withholds: &'a dyn Fn(Alias) -> bool,
+    /// The publication that sends the control given; `None` for one of a
+    /// receiver, and for what leaves after a close too.
+    pub(crate) sender: Option<Alias>,
+}
+
+impl Asked<'_> {
+    /// Nothing is kept back.
+    const NEVER: Self = Asked {
+        withholds: &|_| false,
+        sender: None,
+    };
+
+    fn withheld(&self) -> bool {
+        self.sender.is_some_and(self.withholds)
+    }
+}
+
+/// The gate of control traffic: every candidate is permitted, since the guard
+/// was asked before ([`Asked`]).
 #[derive(Debug, Clone, Copy, Default)]
 struct ControlGate;
 
@@ -362,6 +386,8 @@ pub enum ControlSendError {
     /// ([`ControlRoutes::send_or_wait`]); any other control is refused
     /// (#849).
     Blocked,
+    /// The guard of the publication that sends it keeps it back.
+    Withheld,
 }
 
 /// One cached control destination.
@@ -952,6 +978,17 @@ impl ControlRoutes {
     /// half of another epoch dropped them all in its reset. `X` is the TX
     /// half.
     pub fn close_lingering<X: TxHalf>(&mut self, tx: &mut X, now: u64) {
+        self.close_lingering_asked(tx, now, Asked::NEVER);
+    }
+
+    /// [`ControlRoutes::close_lingering`], and each control waiting is `asked`
+    /// for.
+    pub(crate) fn close_lingering_asked<X: TxHalf>(
+        &mut self,
+        tx: &mut X,
+        now: u64,
+        asked: Asked<'_>,
+    ) {
         if self.epoch != Some(tx.capabilities().epoch) {
             self.entries.clear();
             self.drop_waiting();
@@ -987,7 +1024,7 @@ impl ControlRoutes {
                 }
             }
         }
-        self.send_waiting(tx);
+        self.send_waiting(tx, asked);
     }
 
     /// Closes again the closing entries that have closed since, keeping
@@ -1007,19 +1044,16 @@ impl ControlRoutes {
     /// Drops the ANNOUNCEs of `alias` waiting, to `destination` only when
     /// given: a destination removed, or the publication removed, announces
     /// nothing stale (#849).
-    pub fn purge_announces(
-        &mut self,
-        alias: karyos_protocol::network::Alias,
-        destination: Option<SocketAddr>,
-    ) {
+    pub fn purge_announces(&mut self, alias: Alias, destination: Option<SocketAddr>) {
         self.waiting.retain(|(address, control)| {
             !(matches!(control, Control::SetupAnnounce(announce) if announce.alias == alias)
                 && destination.is_none_or(|destination| destination == *address))
         });
     }
 
-    /// Sends the controls waiting, in order, until one is blocked again.
-    fn send_waiting<X: TxHalf>(&mut self, tx: &mut X) {
+    /// Sends the controls waiting, in order, until one is blocked again. An
+    /// ANNOUNCE that its publication's guard keeps back by then is dropped.
+    fn send_waiting<X: TxHalf>(&mut self, tx: &mut X, asked: Asked<'_>) {
         // Waiting since an epoch the endpoint has left: none goes out on
         // the new one; all are dropped, counted.
         if self
@@ -1030,8 +1064,15 @@ impl ControlRoutes {
             return;
         }
         while let Some((address, control)) = self.waiting.pop_front() {
-            match self.send_now(tx, address, &control, false) {
-                Ok(()) => {}
+            let asked = Asked {
+                sender: match &control {
+                    Control::SetupAnnounce(announce) => Some(announce.alias),
+                    _ => None,
+                },
+                ..asked
+            };
+            match self.send_now(tx, address, &control, false, asked) {
+                Ok(()) | Err(ControlSendError::Withheld) => {}
                 Err(ControlSendError::Blocked) => {
                     self.waiting.push_front((address, control));
                     return;
@@ -1249,11 +1290,24 @@ impl ControlRoutes {
         address: SocketAddr,
         control: &Control,
     ) -> Result<(), ControlSendError> {
-        self.send_waiting(tx);
+        self.send_asked(tx, address, control, false, Asked::NEVER)
+    }
+
+    /// [`ControlRoutes::send`], or [`ControlRoutes::send_reply`] for a
+    /// `transient` one, `asked` for.
+    pub(crate) fn send_asked<X: TxHalf>(
+        &mut self,
+        tx: &mut X,
+        address: SocketAddr,
+        control: &Control,
+        transient: bool,
+        asked: Asked<'_>,
+    ) -> Result<(), ControlSendError> {
+        self.send_waiting(tx, asked);
         if self.waiting.iter().any(|(at, _)| *at == address) {
             return Err(ControlSendError::Blocked);
         }
-        self.send_now(tx, address, control, false)
+        self.send_now(tx, address, control, transient, asked)
     }
 
     /// [`ControlRoutes::send`] of a reply to a REGISTER or to a registrant's
@@ -1271,11 +1325,7 @@ impl ControlRoutes {
         address: SocketAddr,
         control: &Control,
     ) -> Result<(), ControlSendError> {
-        self.send_waiting(tx);
-        if self.waiting.iter().any(|(at, _)| *at == address) {
-            return Err(ControlSendError::Blocked);
-        }
-        self.send_now(tx, address, control, true)
+        self.send_asked(tx, address, control, true, Asked::NEVER)
     }
 
     /// [`ControlRoutes::send`], except that a control refused because every
@@ -1293,9 +1343,20 @@ impl ControlRoutes {
         address: SocketAddr,
         control: &Control,
     ) -> Result<bool, ControlSendError> {
-        self.send_waiting(tx);
+        self.send_or_wait_asked(tx, address, control, Asked::NEVER)
+    }
+
+    /// [`ControlRoutes::send_or_wait`], `asked` for.
+    pub(crate) fn send_or_wait_asked<X: TxHalf>(
+        &mut self,
+        tx: &mut X,
+        address: SocketAddr,
+        control: &Control,
+        asked: Asked<'_>,
+    ) -> Result<bool, ControlSendError> {
+        self.send_waiting(tx, asked);
         let result = if self.waiting.is_empty() {
-            self.send_now(tx, address, control, false)
+            self.send_now(tx, address, control, false, asked)
         } else {
             Err(ControlSendError::Blocked)
         };
@@ -1341,11 +1402,23 @@ impl ControlRoutes {
         control: &Control,
         seal: &mut dyn ControlSeal,
     ) -> Result<(), ControlSendError> {
-        self.send_waiting(tx);
+        self.send_sealed_asked(tx, address, control, seal, Asked::NEVER)
+    }
+
+    /// [`ControlRoutes::send_sealed`], `asked` for.
+    pub(crate) fn send_sealed_asked<X: TxHalf>(
+        &mut self,
+        tx: &mut X,
+        address: SocketAddr,
+        control: &Control,
+        seal: &mut dyn ControlSeal,
+        asked: Asked<'_>,
+    ) -> Result<(), ControlSendError> {
+        self.send_waiting(tx, asked);
         if self.waiting.iter().any(|(at, _)| *at == address) {
             return Err(ControlSendError::Blocked);
         }
-        self.send_encoded(tx, address, control, false, Some(seal))
+        self.send_encoded(tx, address, control, (false, asked), Some(seal))
     }
 
     fn send_now<X: TxHalf>(
@@ -1354,8 +1427,9 @@ impl ControlRoutes {
         address: SocketAddr,
         control: &Control,
         transient: bool,
+        asked: Asked<'_>,
     ) -> Result<(), ControlSendError> {
-        self.send_encoded(tx, address, control, transient, None)
+        self.send_encoded(tx, address, control, (transient, asked), None)
     }
 
     fn send_encoded<X: TxHalf>(
@@ -1363,7 +1437,7 @@ impl ControlRoutes {
         tx: &mut X,
         address: SocketAddr,
         control: &Control,
-        transient: bool,
+        how: (bool, Asked<'_>),
         seal: Option<&mut dyn ControlSeal>,
     ) -> Result<(), ControlSendError> {
         let mut bytes = [0u8; MAX_CONTROL_LENGTH + crate::wire_enc::MAX_CONTROL_ENVELOPE];
@@ -1382,7 +1456,7 @@ impl ControlRoutes {
                 .ok_or(ControlSendError::Encode)?;
         }
         let encoded = bytes.get(..length).ok_or(ControlSendError::Encode)?;
-        self.send_bytes(tx, address, encoded, transient)
+        self.send_bytes(tx, address, encoded, how)
     }
 
     /// Sends prepared datagram bytes to `address`: a control sealed or signed
@@ -1397,11 +1471,22 @@ impl ControlRoutes {
         address: SocketAddr,
         bytes: &[u8],
     ) -> Result<(), ControlSendError> {
-        self.send_waiting(tx);
+        self.send_raw_asked(tx, address, bytes, Asked::NEVER)
+    }
+
+    /// [`ControlRoutes::send_raw`], `asked` for.
+    pub(crate) fn send_raw_asked<X: TxHalf>(
+        &mut self,
+        tx: &mut X,
+        address: SocketAddr,
+        bytes: &[u8],
+        asked: Asked<'_>,
+    ) -> Result<(), ControlSendError> {
+        self.send_waiting(tx, asked);
         if self.waiting.iter().any(|(at, _)| *at == address) {
             return Err(ControlSendError::Blocked);
         }
-        self.send_bytes(tx, address, bytes, false)
+        self.send_bytes(tx, address, bytes, (false, asked))
     }
 
     fn send_bytes<X: TxHalf>(
@@ -1409,7 +1494,7 @@ impl ControlRoutes {
         tx: &mut X,
         address: SocketAddr,
         encoded: &[u8],
-        transient: bool,
+        (transient, asked): (bool, Asked<'_>),
     ) -> Result<(), ControlSendError> {
         // A reply that reuses a destination's own route (karyos#977
         // review): failing, it must not take that route with it.
@@ -1419,6 +1504,10 @@ impl ControlRoutes {
                 .iter()
                 .any(|entry| entry.address == address && !entry.closing && !entry.transient);
         let queue = self.queue(tx, address, transient)?;
+        // The last thing before the frame is claimed, written and flushed.
+        if asked.withheld() {
+            return Err(ControlSendError::Withheld);
+        }
         // A half that waits for its link, or for the end of its reset, which
         // drops every queue anyway (karyos#1631).
         let mut inactive = false;

@@ -233,6 +233,9 @@ struct TargetLane {
     /// The end of the last catch-up queued: its jobs read up to it, also above
     /// `high`, which follows them only as they are submitted.
     catch_up_to: u64,
+    /// Its next head was past the destination's own edge when it was last
+    /// looked at.
+    at_edge: bool,
     /// A head left out of staging order.
     mismatched: bool,
     /// A head was submitted this cycle.
@@ -356,6 +359,9 @@ pub(super) struct Target {
     /// Its last serve found nothing it could send while it had staged
     /// heads: it waits at its own edge, not on the socket or the budget.
     stalled: bool,
+    /// The publication's guard kept something back in its last serve
+    /// ([`TargetGate::guard_held`]).
+    guard_held: bool,
     /// Per lane, since when it submitted nothing: its idle heartbeat is
     /// due `sender_heartbeat_interval` later.
     idle_since: [Option<u64>; 4],
@@ -440,6 +446,7 @@ impl Target {
                     catch_up: None,
                     catch_up_job: None,
                     catch_up_to: 0,
+                    at_edge: false,
                     mismatched: false,
                     submitted: false,
                     lost: false,
@@ -454,6 +461,7 @@ impl Target {
             edges: [0; 4],
             bounds: false,
             stalled: false,
+            guard_held: false,
             idle_since: [None; 4],
             path_sent: None,
             counters: TargetCounters::default(),
@@ -596,6 +604,9 @@ struct TargetGate<'a> {
     seal: Option<super::SealGate<'a>>,
     /// The lane whose head the backend is about to expose.
     flushing: Option<usize>,
+    /// The guard, its lease or its rate kept back a head: no fault of the
+    /// destination.
+    guard_held: bool,
 }
 
 impl TargetGate<'_> {
@@ -621,7 +632,9 @@ impl SenderGate for TargetGate<'_> {
             }
         }
         if let Some(guard) = self.guard.as_deref_mut() {
-            return guard.check(candidate);
+            let decision = guard.check(candidate);
+            self.guard_held |= matches!(decision, GateDecision::Deny);
+            return decision;
         }
         match u16::try_from(candidate.tokens.len())
             .ok()
@@ -654,13 +667,20 @@ impl LaneGate for TargetGate<'_> {
             .get(lane)
             .and_then(|track| track.staged.front())
             .is_none_or(|(_, next, _)| self.edges.get(lane).is_some_and(|edge| next <= edge));
+        self.guard_held |= !guarded;
+        if let Some(track) = self.lanes.get_mut(lane) {
+            track.at_edge = !fits;
+        }
         guarded && !self.held && fits && self.sealed_head_admits(lane)
     }
 
     fn rate(&mut self, lane: usize, head: Staged) -> HeadRate {
-        self.guard
+        let rate = self
+            .guard
             .as_deref_mut()
-            .map_or(HeadRate::Paid, |guard| guard.rate(lane, head))
+            .map_or(HeadRate::Paid, |guard| guard.rate(lane, head));
+        self.guard_held |= matches!(rate, HeadRate::Held);
+        rate
     }
 
     fn aborting(&self, lane: usize) -> bool {
@@ -1560,6 +1580,8 @@ impl<T: StreamTerms> Outbound<T> {
             // leaves the gap to the receivers' gap policy.
             fanout.pending.fill(None);
             if let Some(guard) = self.guard.as_deref_mut() {
+                // Again, if the publication was not served meanwhile
+                // ([`Self::seats_after_reset`]): then nothing is left.
                 guard.seats_reset(self.reliable && fanout.repair.is_none());
             }
             if self.reliable && fanout.repair.is_some() {
@@ -1582,6 +1604,24 @@ impl<T: StreamTerms> Outbound<T> {
         }
         self.opened = Some(epoch);
         true
+    }
+
+    /// For a guarded publication not served: its `endpoint` is held in `epoch`.
+    /// If that is a later one than it was served in, a reset ended all that was
+    /// in flight. A closed publication may never be served again, so its gate
+    /// is told here (ADR-0151, 4.6). What the reset took back is read or caught
+    /// up when it is served again.
+    pub(crate) fn seats_after_reset(&mut self, endpoint: EndpointId, epoch: BackendEpoch) {
+        let earlier = self.opened.is_some_and(|opened| opened != epoch);
+        let (Some(fanout), Some(guard), true) = (
+            self.fanout.as_deref_mut(),
+            self.guard.as_deref_mut(),
+            self.endpoint == endpoint && earlier,
+        ) else {
+            return;
+        };
+        fanout.pending.fill(None);
+        guard.seats_reset(self.reliable && fanout.repair.is_none());
     }
 
     /// The publisher's endpoint moved to another local address at `now`:
@@ -1799,8 +1839,10 @@ impl<T: StreamTerms> Outbound<T> {
                     },
                 ),
                 flushing: None,
+                guard_held: false,
             };
             let report = target.sender.serve(tx, &mut gate, budget);
+            target.guard_held = gate.guard_held;
             if report.failure.is_some() {
                 failure = report.failure;
             }
@@ -2001,6 +2043,7 @@ impl<T: StreamTerms> Outbound<T> {
                     edges: target.edges,
                     seal: None,
                     flushing: None,
+                    guard_held: false,
                 };
                 match target.sender.cancel(tx, lane, &mut gate) {
                     Ok(()) => cancelled = true,
@@ -2213,7 +2256,7 @@ impl<T: StreamTerms> Outbound<T> {
                     continue;
                 }
                 let Some(queue) = target.queues.get(lane).copied().filter(|_| has_room) else {
-                    if slow(target, held, backpressure, advancing) {
+                    if slow(target, lane, held, backpressure, advancing) {
                         // MD-7: removed at once, so the others never wait
                         // for it.
                         remove_target(target, RemovalReason::Slow, now);
@@ -2518,9 +2561,17 @@ impl<T: StreamTerms> Outbound<T> {
 /// (MD-7): it waits at its own edge while some live target takes
 /// datagrams, the publisher is not held by a required loss, the shared
 /// socket did not push back, and it does not bound the strategy edge
-/// (design 4.5, 6.5).
-fn slow(target: &Target, held: bool, backpressure: bool, advancing: bool) -> bool {
-    !target.required && !target.bounds && target.stalled && !held && !backpressure && advancing
+/// (design 4.5, 6.5). While the publication's guard keeps something of it back,
+/// by a close, its lease or its rate, only `lane`'s own edge says that.
+fn slow(target: &Target, lane: usize, held: bool, backpressure: bool, advancing: bool) -> bool {
+    let at_edge = || target.lanes.get(lane).is_some_and(|track| track.at_edge);
+    !target.required
+        && !target.bounds
+        && target.stalled
+        && (!target.guard_held || at_edge())
+        && !held
+        && !backpressure
+        && advancing
 }
 
 /// Moves a target that goes live to `positions`, the lanes' cursors, when
@@ -3350,6 +3401,7 @@ mod tests {
             catch_up: None,
             catch_up_job: None,
             catch_up_to: 0,
+            at_edge: false,
             mismatched: false,
             submitted: false,
             lost: false,
@@ -3488,6 +3540,7 @@ mod tests {
             edges: [u64::MAX; 4],
             seal: None,
             flushing: None,
+            guard_held: false,
         };
         gate.left(0, staged, Left::Returned);
         assert_eq!(
@@ -3506,6 +3559,7 @@ mod tests {
             edges: [u64::MAX; 4],
             seal: None,
             flushing: None,
+            guard_held: false,
         };
         gate.left(0, staged, Left::Returned);
         assert_eq!(
@@ -3933,6 +3987,7 @@ mod tests {
                     fence: None,
                 }),
                 flushing: None,
+                guard_held: false,
             };
             assert_eq!(LaneGate::admits(&mut gate, 0), admitted, "sealed {sealed}");
             LaneGate::flushing(&mut gate, 0);
@@ -4782,16 +4837,28 @@ mod tests {
     #[test]
     fn only_an_optional_destination_stalled_at_its_own_edge_is_slow() {
         let optional = target(false);
-        assert!(slow(&optional, false, false, true));
-        assert!(!slow(&target(true), false, false, true), "required");
+        assert!(slow(&optional, 0, false, false, true));
+        assert!(!slow(&target(true), 0, false, false, true), "required");
         let mut bounding = target(false);
         bounding.bounds = true;
-        assert!(!slow(&bounding, false, false, true), "min or tagged");
-        assert!(!slow(&optional, true, false, true), "held");
-        assert!(!slow(&optional, false, true, true), "backpressure");
-        assert!(!slow(&optional, false, false, false), "nothing advances");
+        assert!(!slow(&bounding, 0, false, false, true), "min or tagged");
+        assert!(!slow(&optional, 0, true, false, true), "held");
+        assert!(!slow(&optional, 0, false, true, true), "backpressure");
+        assert!(!slow(&optional, 0, false, false, false), "nothing advances");
         let mut busy = target(false);
         busy.stalled = false;
-        assert!(!slow(&busy, false, false, true), "cut short, not stalled");
+        assert!(
+            !slow(&busy, 0, false, false, true),
+            "cut short, not stalled"
+        );
+        let mut guarded = target(false);
+        guarded.guard_held = true;
+        assert!(!slow(&guarded, 0, false, false, true), "the guard holds it");
+        guarded.lanes[0].at_edge = true;
+        assert!(slow(&guarded, 0, false, false, true), "at its own edge too");
+        assert!(
+            !slow(&guarded, 1, false, false, true),
+            "another lane's edge"
+        );
     }
 }

@@ -238,7 +238,11 @@ enum Report {
 
 /// A copy to the second seat was exposed and its report is `report`.
 fn exposed(report: Report) -> Fixture {
-    let mut f = Fixture::new(None);
+    exposed_with(report, None)
+}
+
+fn exposed_with(report: Report, rate: Option<RatePolicy>) -> Fixture {
+    let mut f = Fixture::new(rate);
     f.read(0, &[0, 1]);
     f.gate.serve_seat(1);
     let (ticket, token) = {
@@ -419,6 +423,50 @@ fn the_tokens_come_back_with_the_last_copy_that_never_left() {
     assert_eq!(f.serve(0), 1);
     f.cancel(1, 0);
     assert_eq!(f.gate.message_tokens(), Some(0));
+}
+
+/// ADR-0151, section 6: an abort gives no tokens back for a copy that was
+/// exposed and has no report, or one that contradicts it. Here the other lane
+/// stays open and would spend them. Nor do they come back when the other copy
+/// does, or with the seat.
+#[test]
+fn an_abort_gives_nothing_back_for_a_copy_that_may_have_left() {
+    for report in REPORTS {
+        for removed in [false, true] {
+            let mut f = exposed_with(report, Some(rate(2)));
+            assert_eq!(f.gate.message_tokens(), Some(1), "{report:?}");
+            if matches!(report, Report::Contradictory) {
+                assert_eq!(f.gate.abort_cause(1), None, "the other lane is open");
+            } else {
+                f.close();
+                f.gate.between_gates();
+            }
+            assert_eq!(f.gate.message_tokens(), Some(1), "{report:?}");
+            f.cancel(0, 0);
+            if removed {
+                f.gate.leave_seat(1, None);
+            }
+            assert_eq!(f.gate.message_tokens(), Some(1), "{report:?} {removed}");
+            f.gate.seats_reset(false);
+            assert_eq!(f.gate.message_tokens(), Some(1), "{report:?} {removed}");
+        }
+    }
+}
+
+/// What an abort finds exposed and the backend then gives back never left: its
+/// tokens come back with it.
+#[test]
+fn a_copy_that_comes_back_after_an_abort_gives_its_tokens_back() {
+    let mut f = Fixture::new(Some(rate(2)));
+    f.read(0, &[0, 1]);
+    // The socket would block: exposed, and still pending.
+    let _ = f.serve(1);
+    assert_eq!(f.gate.message_tokens(), Some(1));
+    f.close();
+    f.gate.between_gates();
+    f.cancel(0, 0);
+    f.cancel(1, 0);
+    assert_eq!(f.gate.message_tokens(), Some(2));
 }
 
 /// A seat for each destination and no more.
