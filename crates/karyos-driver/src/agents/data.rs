@@ -388,7 +388,9 @@ pub struct OutboundCounters {
     pub staged: u64,
     /// Canonical PAD or ABORTED records staged.
     pub records: u64,
-    /// Bytes of the datagrams and records staged (M2b).
+    /// Bytes of the datagrams and records staged (M2b), each with the
+    /// envelope of a protected channel. With a list of destinations a
+    /// datagram counts once, when it is read for them (karyos#1724).
     pub bytes: u64,
     /// Datagrams the backend submitted.
     pub submitted: u64,
@@ -941,22 +943,26 @@ impl<T: StreamTerms> Outbound<T> {
             return;
         };
         let counters = &self.counters;
-        let repair = self
-            .repair
-            .as_deref()
-            .map(RepairPath::counts)
-            .unwrap_or_default();
-        // Every NAK the repair path took in, whatever became of it.
-        let naks = [repair.jobs_joined, repair.lingering, repair.jobs_full]
-            .into_iter()
-            .try_fold(repair.jobs_created, u64::checked_add);
+        // With a list each destination has its own repair path, and the
+        // fan-out holds their sums (karyos#1720).
+        let (retransmits, naks) = match self.fanout.as_deref() {
+            Some(fanout) => (fanout.retransmits, Some(fanout.naks)),
+            None => {
+                let repair = self
+                    .repair
+                    .as_deref()
+                    .map(RepairPath::counts)
+                    .unwrap_or_default();
+                (repair.submitted, repair.naks())
+            }
+        };
         let frames = counters.staged.checked_add(counters.records);
         // A sum past `u64::MAX` keeps the last value stored; no allocation
         // on the duty cycle.
         let counts = [
             frames,
             Some(counters.bytes),
-            Some(repair.submitted),
+            Some(retransmits),
             naks,
             Some(u64::from(self.admission)),
             Some(
