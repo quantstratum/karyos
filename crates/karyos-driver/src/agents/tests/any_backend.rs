@@ -142,6 +142,9 @@ pub(crate) struct Device {
     pub(crate) asked: usize,
     /// The port of the endpoint for groups on this address is in use at each reopen.
     pub(crate) taken: Option<IpAddr>,
+    /// An open at the address of a group is refused, as by a backend that binds
+    /// only to addresses of the host.
+    pub(crate) no_group_bind: bool,
     /// The interface of the endpoints for groups on each address, from their next
     /// open or reopen on.
     pub(crate) interfaces: Vec<(IpAddr, u32)>,
@@ -468,9 +471,17 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         instance: InstanceId,
     ) -> Result<(Self::Endpoint, Seats<Self>), OpenError> {
         self.calls.note(Call::Open);
-        let busy = self.device.lock().unwrap().busy;
+        let device = self.device.lock().unwrap();
+        let (busy, no_group_bind) = (device.busy, device.no_group_bind);
+        drop(device);
         if let Some((Call::Open, Err(error))) = busy {
             return Err(error);
+        }
+        if no_group_bind && request.local.ip().is_multicast() {
+            return Err(OpenError::InvalidConfig {
+                field: "local",
+                value: 0,
+            });
         }
         let (held, seats) = self.sockets.open(request, instance)?;
         let endpoint = LocalEndpoint {

@@ -618,6 +618,147 @@ fn the_data_of_a_group_arrives_beside_a_control_group_endpoint() {
     }
 }
 
+/// A control group endpoint is bound to its group, at the first open, after a
+/// reset and when it is replaced. For an add on its port it counts as one at the
+/// unspecified address, while it is reset and just after it closed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_control_group_endpoint_is_bound_to_its_group() {
+    let (mut driver, _, handle, old) = subscribed(ThreadingMode::Shared);
+    let port = SocketAddr::from(([0, 0, 0, 0], 4002));
+    driver.net.as_mut().unwrap().set_clock(|| 1);
+    let bound = |driver: &Scripted, endpoint| {
+        let endpoints = &driver.net.as_ref().unwrap().endpoints;
+        endpoints.local_address(endpoint)
+    };
+    assert_eq!(bound(&driver, old), Some(at(96, 4002)));
+
+    let (endpoints, links) = driver.net.as_mut().unwrap().endpoints_mut();
+    endpoints.reset(links, old).unwrap();
+    assert!(endpoints.reserved(port, None));
+    let _ = wait_control(&mut driver, STREAM, 0, None);
+    assert_eq!(bound(&driver, old), Some(at(96, 4002)));
+    assert!(!driver.net.as_ref().unwrap().endpoints.reserved(port, None));
+
+    assert!(!driver.net.as_ref().unwrap().endpoints.vacated(port, 1));
+    assert!(driver.remove_network_subscription(handle).unwrap());
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints.is_empty()
+    });
+    assert!(driver.net.as_ref().unwrap().endpoints.vacated(port, 1));
+
+    let (mut driver, device, _handle, old) = subscribed(ThreadingMode::Shared);
+    fail_for_good(&mut driver, &device, old);
+    let new = wait_control(&mut driver, STREAM, 0, Some(old));
+    assert_eq!(bound(&driver, new), Some(at(96, 4002)));
+}
+
+/// A backend that binds to no group address gets the unspecified one, at the
+/// first open and at a replacement. Neither is a failed join.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_backend_that_binds_to_no_group_keeps_its_control_groups() {
+    let (mut driver, device) = scripted(config(ThreadingMode::Shared));
+    device.lock().unwrap().no_group_bind = true;
+    let _ = driver.add_network_subscription(STREAM, &plain()).unwrap();
+    let old = wait_control(&mut driver, STREAM, 0, None);
+    fail_for_good(&mut driver, &device, old);
+    let new = wait_control(&mut driver, STREAM, 0, Some(old));
+    let address = driver.net.as_ref().unwrap().endpoints.local_address(new);
+    assert_eq!(address, Some(SocketAddr::from(([0, 0, 0, 0], 4002))));
+    assert_eq!(driver.network_control_join_failures(), 0);
+}
+
+/// The replies of a publisher to an image reach it on a port that a control
+/// group endpoint has too, that of its own subscription or of another one, at
+/// the first open and after the endpoint was replaced. Linux gives a unicast
+/// datagram to only one socket of a port. Without the reply that a hole is gone
+/// for good the image would ask for it for ever and never close.
+#[cfg(target_os = "linux")]
+#[test]
+fn unicast_replies_reach_an_image_beside_a_control_group_endpoint() {
+    if let Err(why) = multicast_probe() {
+        crate::test_ports::skipped("host", why);
+        return;
+    }
+    let to = |group, nak_control| UdpConfig {
+        destination: Destination::Multicast { group, ttl: None },
+        nak_control,
+        ..channel(ANY_PORT, true)
+    };
+    for (own, replaced) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("own {own}, replaced {replaced}");
+        let port = free_port();
+        let (group, control) = (at(103, port), at(104, port));
+        let mut a = over(OsLocal::os(), config(ThreadingMode::Shared)).unwrap();
+        let backend = OsLocal::os();
+        let device = Arc::clone(&backend.device);
+        let mut b = over(backend, config(ThreadingMode::Shared)).unwrap();
+        let (holder, data) = if own {
+            (STREAM, to(group, vec![control]))
+        } else {
+            let other = to(at(105, free_port()), vec![control]);
+            let _ = b.add_network_subscription(STREAM + 1, &other).unwrap();
+            (STREAM + 1, to(group, Vec::new()))
+        };
+        let _ = b.add_network_subscription(STREAM, &data).unwrap();
+        let old = wait_control(&mut b, holder, 0, None);
+        if replaced {
+            fail_for_good(&mut b, &device, old);
+            let _ = wait_control(&mut b, holder, 0, Some(old));
+        }
+        let small = UdpConfig {
+            retransmit_window: Some(4096),
+            ..to(group, Vec::new())
+        };
+        let publication = a
+            .add_network_publication(aggregate(STREAM, 3, 1), &small)
+            .unwrap();
+        let mut image = None;
+        pump(&mut [&mut a, &mut b], |drivers| {
+            image = drivers[1].network_image(STREAM, 3);
+            image.is_some()
+        });
+        let mut reader = b
+            .subscribe_aggregate(&image.unwrap(), Role::Required)
+            .unwrap();
+        let mut lane = a
+            .publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap();
+        exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..8);
+
+        // The publisher goes past what it keeps, and only then hears the NAKs.
+        shared(&mut a).sender.ignore_naks();
+        shared(&mut b).receiver.drop_data(&[1]);
+        let mut sent = 0;
+        pump(&mut [&mut a, &mut b], |_| {
+            if matches!(
+                lane.offer(&[7u8; 1000]).unwrap(),
+                OfferOutcome::Accepted { .. }
+            ) {
+                sent += 1;
+            }
+            sent == 32
+        });
+        run_for(&mut a, Duration::from_millis(5));
+        shared(&mut a).sender.heed_naks();
+        let counters =
+            |driver: &LocalDriver| driver.net.as_ref().unwrap().receiver_counters().unwrap();
+        let begin = Instant::now();
+        while counters(&b).images_closed_unrecoverable == 0 {
+            assert!(
+                begin.elapsed() < Duration::from_secs(20),
+                "{case}: no reply came: {:?}",
+                counters(&b)
+            );
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        assert_eq!(counters(&b).group_nak_not_nak, 0, "{case}");
+    }
+}
+
 /// What the receivers of a group lose and get back, on images that exist all
 /// the time. While the control endpoints of B and C are gone, a loss of B is
 /// repaired by the NAK to the publisher, and no copy is sent. Once they are

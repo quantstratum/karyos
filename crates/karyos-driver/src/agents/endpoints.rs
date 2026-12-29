@@ -828,7 +828,7 @@ impl<B: Backend> Endpoints<B> {
     pub fn reserved(&self, bind: std::net::SocketAddr, multicast: Option<MulticastConfig>) -> bool {
         bind.port() != 0
             && self.entries.iter().any(|entry| {
-                entry.local == bind
+                kept(entry.local) == bind
                     && !(self.isolates_paths
                         && on_two_interfaces(entry.request.multicast, multicast))
                     && matches!(
@@ -871,6 +871,7 @@ impl<B: Backend> Endpoints<B> {
 
     /// Notes that the endpoint at `local` closed for good at `now`.
     fn vacate(&mut self, local: std::net::SocketAddr, now: u64) {
+        let local = kept(local);
         self.vacated
             .retain(|(held, at)| *held != local && !elapsed(*at, now, REOPEN_BOUND));
         if self.vacated.len() >= self.max {
@@ -906,7 +907,9 @@ impl<B: Backend> Endpoints<B> {
 
     /// [`Endpoints::open`] for the endpoint of a NAK control group: the receiver
     /// knows it as one from its attachment on, also after a reset, and takes
-    /// only NAKs from it (karyos#1695).
+    /// only NAKs from it (karyos#1695). On Linux it is bound to its group, so
+    /// that the unicast datagrams of the port are left to the endpoints which
+    /// read them ([`group_bind`]).
     ///
     /// # Errors
     ///
@@ -919,10 +922,22 @@ impl<B: Backend> Endpoints<B> {
         self.open_for(links, request, true)
     }
 
+    /// One open of `request`. Whatever the backend did with an identity, it never
+    /// gets it again.
+    fn open_one(
+        &mut self,
+        request: &EndpointRequest,
+    ) -> Result<(EndpointId, Opened<B>), EndpointError> {
+        let instance = self.next.ok_or(EndpointError::Exhausted)?;
+        self.next = instance.next().ok();
+        let id = EndpointId(instance.get().get());
+        Ok((id, self.backend.open(request, instance)))
+    }
+
     fn open_for<T: StreamTerms>(
         &mut self,
         links: &AgentLinks<B, T>,
-        request: EndpointRequest,
+        mut request: EndpointRequest,
         control_group: bool,
     ) -> Result<EndpointId, EndpointError> {
         if self.entries.len() >= self.max {
@@ -934,10 +949,19 @@ impl<B: Backend> Endpoints<B> {
         }
         let to_sender = links.sender.prepare().map_err(EndpointError::Agent)?;
         let to_receiver = links.receiver.prepare().map_err(EndpointError::Agent)?;
-        let instance = self.next.ok_or(EndpointError::Exhausted)?;
-        // Whatever the backend did with an identity, it never gets it again.
-        self.next = instance.next().ok();
-        let (endpoint, seats) = self.backend.open(&request, instance).map_err(|error| {
+        let at_group = if control_group {
+            group_bind(&request)
+        } else {
+            None
+        };
+        let (mut id, mut opened) = self.open_one(&at_group.unwrap_or(request))?;
+        if at_group.is_some() && matches!(opened, Err(OpenError::InvalidConfig { .. })) {
+            // The backend takes no such address: as any other endpoint then.
+            (id, opened) = self.open_one(&request)?;
+        } else if let Some(at_group) = at_group {
+            request = at_group;
+        }
+        let (endpoint, seats) = opened.map_err(|error| {
             self.count_missing(&error);
             EndpointError::Open(error)
         })?;
@@ -948,8 +972,7 @@ impl<B: Backend> Endpoints<B> {
         } = seats;
         let local = capabilities.local;
         // Whoever finds the address in use from here on finds this one.
-        self.vacated.retain(|(held, _)| *held != local);
-        let id = EndpointId(instance.get().get());
+        self.vacated.retain(|(held, _)| *held != kept(local));
         // A failed sender commit drops the endpoint and both seats: nothing was
         // posted.
         links
@@ -2287,6 +2310,35 @@ fn on_two_interfaces(one: Option<MulticastConfig>, other: Option<MulticastConfig
             one != other && one != 0 && other != 0
         }
         _ => false,
+    }
+}
+
+/// What an open of the backend returns.
+type Opened<B> = Result<(<B as Backend>::Endpoint, Seats<B>), OpenError>;
+
+/// `request`, of the endpoint of a NAK control group, bound to its group instead
+/// of the unspecified address. Linux gives a unicast datagram to only one of the
+/// sockets that share a port. A control group endpoint reads only NAKs to its
+/// group, so the replies to an image of the same port would be lost there. Bound
+/// to the group it gets none. `None` where the bind stays as it is.
+fn group_bind(request: &EndpointRequest) -> Option<EndpointRequest> {
+    let group = request.multicast?.group;
+    let plain = cfg!(target_os = "linux") && request.local.ip().is_unspecified();
+    (plain && group.is_ipv4() && request.local.is_ipv4()).then(|| {
+        let mut at_group = *request;
+        at_group.local.set_ip(group);
+        at_group
+    })
+}
+
+/// The address that an endpoint bound to `local` keeps from others: one bound to
+/// its group ([`group_bind`]) has the port as one at the unspecified address.
+fn kept(local: std::net::SocketAddr) -> std::net::SocketAddr {
+    match local {
+        std::net::SocketAddr::V4(at) if at.ip().is_multicast() => {
+            std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), at.port())
+        }
+        _ => local,
     }
 }
 

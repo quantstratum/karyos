@@ -656,8 +656,9 @@ pub(crate) type KeyOptions = (
 struct Reopen {
     /// Pending until the receiver was told of a new endpoint.
     retry: Option<ReopenRetry>,
-    /// The pause and when it ended with a new endpoint (network clock, ns): one
-    /// that fails before it was held for `REOPEN_RETRY_MAX_NS` goes on from it.
+    /// The pause and when the receiver was told of the endpoint that ended it
+    /// (network clock, ns): one that fails less than `REOPEN_RETRY_MAX_NS` after
+    /// that goes on from it.
     backoff: Option<(u64, u64)>,
 }
 
@@ -1369,7 +1370,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     control_group_uses: control_group::Uses,
     /// Control group joins that failed, at an add or when a failed endpoint is
     /// replaced (karyos#1695): those keys run without peer suppression input
-    /// (RC-15), in the second case until a later try succeeds.
+    /// (RC-15), in the second case until a later try succeeds. An add counts
+    /// every failure. A replacement does not count a try that was refused as
+    /// busy.
     control_join_failures: u64,
     /// Unicast control endpoints that could not open (plan 164).
     solicit_endpoint_failures: u64,
