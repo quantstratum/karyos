@@ -17,7 +17,14 @@
 //! while a thread of the run is in its send call. That time is in the time of the
 //! thread too, unless the kernel is built to tell the two apart. So it is taken away
 //! with the thread, and without the interrupts it would hide as much work of others.
-//! Where the kernel tells them apart, a run is rejected rather than trusted.
+//! Where the kernel tells them apart, a run is rejected rather than trusted. Then the
+//! build with more interrupts loses more runs, so the comparison gives no verdict
+//! when the sets lose very different numbers. Where it does not, an interrupt of
+//! others that comes on top of a thread of the run is in the time of that thread and
+//! is not seen here.
+//!
+//! Steal is added apart and never taken for time of a thread: a kernel can leave it in
+//! the time of the thread that it was stolen from.
 //!
 //! On the whole host the limit is on the time of other processes, in user and in
 //! system mode, and on steal. Interrupt time is reported apart and does not count,
@@ -25,6 +32,13 @@
 //!
 //! It is one figure for the whole interval, so a short burst weighs little in a long
 //! one.
+//!
+//! **The limit is on an estimate.** The time of a processor is counted in ticks, and
+//! on most kernels by what runs at each of them, while that of a thread is exact. With
+//! 100 ticks in a second, one tick is 0.5 percent of an interval of 2 seconds and 0.25
+//! percent of one of 4 seconds. Each processor can be off by about one tick at each end,
+//! and the errors of several add up. Work in step with the ticks can be off by more. No
+//! margin is taken: a run close to the limit can fall on either side of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -109,16 +123,15 @@ impl Line {
         })
     }
 
-    /// Everything but idle time.
+    /// The time in which it did something: not idle and not stolen.
     fn busy(&self) -> Option<u64> {
         self.user
             .checked_add(self.system)?
-            .checked_add(self.interrupts)?
-            .checked_add(self.steal)
+            .checked_add(self.interrupts)
     }
 
     fn all(&self) -> Option<u64> {
-        self.busy()?.checked_add(self.idle)
+        self.busy()?.checked_add(self.steal)?.checked_add(self.idle)
     }
 }
 
@@ -200,7 +213,8 @@ fn between(from: &Ticks, to: &Ticks) -> Option<Busy> {
 
 /// What others used of the processors in `cores` together. `own` is what the pinned
 /// threads of the run used of each, in ns. What one processor is short of, by the
-/// size of a tick, hides nothing on another one.
+/// size of a tick, hides nothing on another one, and no steal. `None` if the time of a
+/// processor went back.
 fn on_cores(
     from: &Ticks,
     to: &Ticks,
@@ -212,10 +226,15 @@ fn on_cores(
     for core in cores {
         let (from, to) = (from.each.get(core)?, to.each.get(core)?);
         let all = to.all()?.checked_sub(from.all()?).filter(|all| *all > 0)?;
-        let busy = to.busy()?.saturating_sub(from.busy()?);
-        let busy = busy.checked_mul(tick_ns)?;
+        let busy = to.busy()?.checked_sub(from.busy()?)?;
         let own = own.get(core).copied().unwrap_or(0);
-        sum += percent(busy.saturating_sub(own), all.checked_mul(tick_ns)?);
+        // Steal can go back a little on some hypervisors.
+        let stolen = to.steal.saturating_sub(from.steal);
+        let others = busy
+            .checked_mul(tick_ns)?
+            .saturating_sub(own)
+            .checked_add(stolen.checked_mul(tick_ns)?)?;
+        sum += percent(others, all.checked_mul(tick_ns)?);
     }
     Some(sum)
 }
@@ -471,6 +490,19 @@ mod tests {
             of(&[[90, 0, 10, 0, 0], [12, 0, 88, 0, 0], idle], &[(0, 100)]),
             12.0
         ));
+        // Steal in the time of the thread too, as some kernels leave it: it counts.
+        assert!(near(
+            of(&[[85, 0, 0, 0, 15], idle, idle], &[(0, 100)]),
+            15.0
+        ));
+        // A processor whose time went back is not known to be quiet.
+        let later = processors(&[[5, 0, 200, 0, 0], idle, idle]);
+        let back = processors(&[[4, 0, 300, 0, 0], busy, busy]);
+        let first = BTreeSet::from([0]);
+        assert_eq!(
+            on_cores(&later, &back, &first, &BTreeMap::new(), TICK),
+            None
+        );
         // A processor that the host does not name is not known to be quiet.
         let missing = BTreeSet::from([7]);
         let to = processors(&[busy; 3]);

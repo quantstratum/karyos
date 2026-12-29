@@ -16,6 +16,12 @@
 //! verdict**; what the other figures say is still shown. Otherwise a new build that
 //! is slower by one figure is slower.
 //!
+//! What a build does itself, its interrupts for example, can make its runs count less
+//! often, and then those that count are a selection. So a configuration gets no
+//! verdict either if its sets have not as many runs as each other, or if one lost over
+//! [`MAX_LOST_APART`] more of them than another one. How many runs of each set count
+//! and why the others do not is always shown.
+//!
 //! The records say which build made them and which run they are of. A file is
 //! refused as a whole if a line is not one record with every field that a run
 //! writes (`FIELDS`, `COUNTED`, `CLOSED`), or if it names no clean commit, no
@@ -37,6 +43,10 @@ pub const TOLERANCE_PERCENT: u64 = 3;
 
 /// The fewest runs of a set, for each configuration.
 pub const MIN_RUNS: usize = 3;
+
+/// The most that the numbers of runs that do not count may differ by between two
+/// sets of a configuration.
+pub const MAX_LOST_APART: usize = 1;
 
 /// What has to be the same in the runs that are compared: numbers and strings.
 const NUMBERS: [&str; 6] = [
@@ -179,15 +189,21 @@ pub struct Figure {
 pub struct Row {
     /// The configuration, as `name=value` pairs.
     pub key: String,
+    /// For each set, how many runs count and why the others do not.
+    pub sets: [String; 3],
     /// Each figure.
     pub figures: Vec<Figure>,
-    /// The answer: none if one figure has none, else slower if one is.
+    /// The answer: none if one figure has none or the sets lost very different
+    /// numbers of runs, else slower if one is.
     pub verdict: Verdict,
 }
 
 impl fmt::Display for Row {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{}", self.key)?;
+        for set in &self.sets {
+            writeln!(f, "  {set}")?;
+        }
         for figure in &self.figures {
             if let (Some(old), Some(new)) = (figure.old, figure.new) {
                 writeln!(f, "  {}: old {old} ps, new {new} ps", figure.name)?;
@@ -203,8 +219,33 @@ impl fmt::Display for Row {
 struct Set {
     /// For each run that counts, its [`FIGURES`].
     runs: Vec<[u64; 3]>,
-    /// Runs that do not count.
-    left_out: usize,
+    /// How many runs do not count, for each reason.
+    left_out: BTreeMap<String, usize>,
+}
+
+impl Set {
+    fn lost(&self) -> usize {
+        self.left_out.values().sum()
+    }
+
+    /// What a reader has to know of the runs of the set `name`.
+    fn tally(&self, name: &str) -> String {
+        let why: Vec<String> = self
+            .left_out
+            .iter()
+            .map(|(why, runs)| format!("{why} ({runs})"))
+            .collect();
+        let why = if why.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", why.join("; "))
+        };
+        format!(
+            "set {name}: {} runs count, {} do not{why}",
+            self.runs.len(),
+            self.lost()
+        )
+    }
 }
 
 /// A file of records.
@@ -219,8 +260,8 @@ struct Record {
     run: String,
     commit: String,
     key: String,
-    /// `None` for a run that does not count.
-    figures: Option<[u64; 3]>,
+    /// Why it does not count, for a run that does not.
+    figures: Result<[u64; 3], String>,
 }
 
 /// The record of a line; `None` for one of the cell.
@@ -262,7 +303,11 @@ fn record(line: &str) -> Result<Option<Record>, BenchError> {
         run: object.string("run")?.to_string(),
         commit: commit.to_string(),
         key: key.join(" "),
-        figures: counts.then(|| figures(&object)).transpose()?,
+        figures: if counts {
+            Ok(figures(&object)?)
+        } else {
+            Err(object.string("rejected")?.to_string())
+        },
     }))
 }
 
@@ -313,15 +358,19 @@ fn figures(object: &Object) -> Result<[u64; 3], BenchError> {
     Ok([copy, sender, sender_whole])
 }
 
-/// Whether the limit on others was on the whole host, or on processors that include
-/// the one of each thread.
+/// Whether the record has the place of each thread, and the limit on others was on the
+/// whole host or on processors that include them all.
 fn limited_where_it_ran(object: &Object) -> Result<bool, BenchError> {
     let on = object.string("others_on")?;
+    let receivers = object.string("receiver_cpus")?.split('|');
+    let threads = u64::try_from(receivers.clone().count()).ok();
+    if threads != Some(object.number("receiver_threads")?) {
+        return Ok(false);
+    }
+    let mut places = receivers.chain([object.string("sender_cpus")?]);
     if on == quiet::HOST {
         return Ok(true);
     }
-    let receivers = object.string("receiver_cpus")?.split('|');
-    let mut places = receivers.chain([object.string("sender_cpus")?]);
     let on = quiet::cores(on).unwrap_or_default();
     Ok(places.all(|place| place.parse().is_ok_and(|core: usize| on.contains(&core))))
 }
@@ -342,8 +391,11 @@ pub(super) fn read(name: &str, text: &str) -> Result<Records, BenchError> {
         }
         let set = sets.entry(found.key).or_default();
         match found.figures {
-            Some(figures) => set.runs.push(figures),
-            None => set.left_out = set.left_out.saturating_add(1),
+            Ok(figures) => set.runs.push(figures),
+            Err(why) => {
+                let runs = set.left_out.entry(why).or_default();
+                *runs = runs.saturating_add(1);
+            }
         }
         if let Some(run) = runs.replace(found.run) {
             return Err(refuse(format!("the run {run} is there twice")));
@@ -374,7 +426,7 @@ fn unfit(name: &str, set: &Set, values: &[u64]) -> Option<String> {
         return Some(format!(
             "{} runs of the set {name} count and {} do not; it needs {MIN_RUNS}",
             values.len(),
-            set.left_out
+            set.lost()
         ));
     }
     let (least, most) = (values.iter().min()?, values.iter().max()?);
@@ -414,6 +466,27 @@ fn judge(at: usize, name: &'static str, [old, again, new]: [&Set; 3]) -> Figure 
         new: new_median,
         verdict,
     }
+}
+
+/// Why the runs that count can be a selection that is not the same in each set.
+fn uneven(sets: [&Set; 3]) -> Option<String> {
+    let lost = sets.map(Set::lost);
+    let all = sets.map(|set| set.runs.len().saturating_add(set.lost()));
+    let apart = |of: [usize; 3]| {
+        let (least, most) = (of.iter().min(), of.iter().max());
+        most.zip(least)
+            .map_or(0, |(most, least)| most.abs_diff(*least))
+    };
+    let list = |[old, again, new]: [usize; 3]| format!("{old} (old), {again} (again), {new} (new)");
+    if apart(all) > 0 {
+        return Some(format!("the sets have not as many runs: {}", list(all)));
+    }
+    (apart(lost) > MAX_LOST_APART).then(|| {
+        format!(
+            "the runs that do not count differ by more than {MAX_LOST_APART} between the sets: {}",
+            list(lost)
+        )
+    })
 }
 
 /// The answer of a configuration by those of its figures. Noise in one of them
@@ -473,7 +546,12 @@ pub fn compare(old: &str, again: &str, new: &str) -> Result<Vec<Row>, BenchError
                 .collect();
             Row {
                 key: key.clone(),
-                verdict: together(&figures),
+                sets: [
+                    sets[0].tally("old"),
+                    sets[1].tally("again"),
+                    sets[2].tally("new"),
+                ],
+                verdict: uneven(sets).map_or_else(|| together(&figures), Verdict::None),
                 figures,
             }
         })
@@ -635,6 +713,55 @@ mod tests {
         );
     }
 
+    /// The runs of each set are always shown. Sets that lost one run more than another
+    /// one can be compared, and with two the runs that count are a selection.
+    #[test]
+    fn sets_that_lose_very_different_numbers_give_no_verdict() {
+        let five = |name: &str, commit, lost: usize| -> String {
+            let mut lines: Vec<String> = set(name, commit, &[[1000; 3]; 5])
+                .lines()
+                .map(str::to_string)
+                .collect();
+            for (at, line) in lines.iter_mut().take(lost).enumerate() {
+                let why = ["the host was not quiet", "1 repairs"][at % 2];
+                *line = line
+                    .replace("\"counts\":true", "\"counts\":false")
+                    .replace("\"rejected\":\"\"", &format!("\"rejected\":\"{why}\""));
+            }
+            lines.join("\n")
+        };
+        for (lost, none) in [
+            ([0, 0, 0], false),
+            ([1, 2, 2], false),
+            ([2, 2, 1], false),
+            ([0, 0, 2], true),
+            ([2, 0, 1], true),
+        ] {
+            let [old, again, new] = lost;
+            let mut rows =
+                compare(&five("o", A, old), &five("a", A, again), &five("n", B, new)).unwrap();
+            let row = rows.remove(0);
+            assert_eq!(matches!(row.verdict, Verdict::None(_)), none, "{row}");
+            let shown = row.to_string();
+            assert!(
+                shown.contains(&format!("set new: {} runs count, {new} do not", 5 - new)),
+                "{shown}"
+            );
+            if new == 2 {
+                assert!(
+                    shown.contains("do not: 1 repairs (1); the host was not quiet (1)"),
+                    "{shown}"
+                );
+            }
+        }
+        // A set that was cut short.
+        let (old, again) = (five("o", A, 0), five("a", A, 0));
+        let short = compare(&old, &again, &flat("n", B, 1000))
+            .unwrap()
+            .remove(0);
+        assert!(short.to_string().contains("not as many runs"), "{short}");
+    }
+
     #[test]
     fn runs_are_counted_once() {
         let (old, again) = (flat("o", A, 1000), flat("a", A, 1000));
@@ -674,6 +801,12 @@ mod tests {
             .replace("\"sender_cpus\":\"0-3,8\"", "\"sender_cpus\":\"8\"")
             .replace("\"others_on\":\"host\"", "\"others_on\":\"1,2,3,4,8,9\"");
         assert!(read("x", &good).is_ok());
+        // One of the four receiver threads has no place in the record.
+        for places in ["1|2|3", "1|2|3|4|4"] {
+            let bad = good.replace("\"1|2|3|4\"", &format!("\"{places}\""));
+            assert_ne!(bad, good);
+            assert!(read("x", &bad).is_err(), "{places}");
+        }
         for on in ["1,2,3,8,9", "1,2,3,4,9", "unknown"] {
             let bad = good.replace("1,2,3,4,8,9", on);
             assert!(read("x", &bad).is_err(), "{on}");

@@ -1282,7 +1282,7 @@ mod tests {
             },
             sender_cpu_ns: None,
             sender_cpus: "0-3,8".to_string(),
-            receiver_cpus: "0-3,8|1".to_string(),
+            receiver_cpus: "0-3,8".to_string(),
             spread: some,
             last: some,
             datagrams_per_second: 1.0,
@@ -1301,7 +1301,7 @@ mod tests {
             let counts = field("counts") == Some("true");
             assert_eq!(counts, outcome.counts(), "{line}");
             assert_eq!(counts, field("rejected") == Some(""), "{line}");
-            assert_eq!(field("receiver_cpus"), Some("0-3,8|1"), "{line}");
+            assert_eq!(field("receiver_cpus"), Some("0-3,8"), "{line}");
             assert_eq!(!counts, outcome.text(&labels).contains("DOES NOT COUNT"));
             // The comparison reads what is written here. This binary is a build for
             // tests, and its sources may have changed.
