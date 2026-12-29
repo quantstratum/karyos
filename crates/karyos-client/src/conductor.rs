@@ -698,9 +698,19 @@ impl<T: TermBytes> ClientConductor<T> {
         })
     }
 
-    /// Initialises the per-lap list of subscriptions to re-query for the
-    /// remote client's lap-recovery path and returns its length (karyos#1571).
-    /// Call once when `take_lapped` returns `true`.
+    /// Whether there are subscriptions still pending a cutover query in the
+    /// current lap-recovery pass (karyos#1571).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "remote clients exist only on Linux")
+    )]
+    pub(crate) fn has_pending_subscription_cutover(&self) -> bool {
+        !self.pending_sub_cutover.is_empty()
+    }
+
+    /// Initialises the per-lap list of subscriptions to re-query for a
+    /// remote client's lap-recovery path (karyos#1571). Call only on a
+    /// fresh lap (`take_lapped` returned true and the list was empty).
     #[cfg_attr(
         not(target_os = "linux"),
         allow(dead_code, reason = "remote clients exist only on Linux")
@@ -714,20 +724,33 @@ impl<T: TermBytes> ClientConductor<T> {
             .collect();
     }
 
-    /// Pops the next subscription registration to re-query after a lap;
-    /// skips any that have since had a failure confirmed. `None` when the
-    /// list is empty (karyos#1571).
+    /// Peeks the next subscription to re-query without removing it; skips
+    /// any that have since had a failure confirmed (karyos#1571).
     #[cfg_attr(
         not(target_os = "linux"),
         allow(dead_code, reason = "remote clients exist only on Linux")
     )]
-    pub(crate) fn pop_pending_subscription_cutover(&mut self) -> Option<u64> {
+    pub(crate) fn peek_pending_subscription_cutover(&mut self) -> Option<u64> {
         loop {
-            let r = self.pending_sub_cutover.first().copied()?;
-            self.pending_sub_cutover.remove(0);
-            if !self.subscription_endpoint_failures.contains(&r) {
-                return Some(r);
+            match self.pending_sub_cutover.first().copied() {
+                None => return None,
+                Some(r) if self.subscription_endpoint_failures.contains(&r) => {
+                    self.pending_sub_cutover.remove(0);
+                }
+                Some(r) => return Some(r),
             }
+        }
+    }
+
+    /// Advances past the head of the pending subscription cutover list after a
+    /// successful query (karyos#1571).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "remote clients exist only on Linux")
+    )]
+    pub(crate) fn advance_pending_subscription_cutover(&mut self) {
+        if !self.pending_sub_cutover.is_empty() {
+            self.pending_sub_cutover.remove(0);
         }
     }
 
@@ -1136,16 +1159,15 @@ impl<T: TermBytes> ClientConductor<T> {
         &mut self,
         registration: u64,
     ) -> Result<u64, ConductorError> {
-        let result = self.submit(Kind::Remove, None, |sequence| {
-            Command::RemoveSubscription {
-                sequence,
-                registration,
-            }
+        let result = self.submit(Kind::Remove, None, |sequence| Command::RemoveSubscription {
+            sequence,
+            registration,
         });
         if result.is_ok() {
             self.subscription_endpoint_failures
                 .retain(|&r| r != registration);
             self.network_subscriptions.retain(|&r| r != registration);
+            self.pending_sub_cutover.retain(|&r| r != registration);
         }
         result
     }
@@ -2451,13 +2473,109 @@ impl<T: TermBytes> Drop for ClientConductor<T> {
 mod tests {
     use super::*;
     use crate::link::{HandOverEntry, Lease, LeaseEnd, StreamLeases};
-    use karyos_protocol::cnc::RequestId;
+    use karyos_protocol::cnc::{Command, RequestId};
     use karyos_sys::broadcast::broadcast;
     use karyos_sys::command_ring::command_ring;
     use karyos_sys::frame::Lane;
     use karyos_sys::log_buffer::{LogBuffer, LogBufferConfig, PublicationMode};
     use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
     use karyos_sys::term::TermId;
+
+    fn make_conductor(
+        transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
+        max_pending: usize,
+    ) -> ClientConductor<karyos_sys::term_bytes::HeapTerms> {
+        let (producer, _consumer) = command_ring(1024).unwrap();
+        let link = Arc::new(ClientLink::<karyos_sys::term_bytes::HeapTerms>::new());
+        let owner = Owner {
+            driver: 1,
+            client: 1,
+        };
+        ClientConductor::new(owner, producer, transmitter.receiver(), link, max_pending)
+    }
+
+    fn make_conductor_with_consumer(
+        transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
+        max_pending: usize,
+    ) -> (
+        ClientConductor<karyos_sys::term_bytes::HeapTerms>,
+        karyos_sys::command_ring::RingConsumer,
+    ) {
+        let (producer, consumer) = command_ring(1024).unwrap();
+        let link = Arc::new(ClientLink::<karyos_sys::term_bytes::HeapTerms>::new());
+        let owner = Owner {
+            driver: 1,
+            client: 1,
+        };
+        (
+            ClientConductor::new(owner, producer, transmitter.receiver(), link, max_pending),
+            consumer,
+        )
+    }
+
+    fn register_network_subscription(
+        client: &mut ClientConductor<karyos_sys::term_bytes::HeapTerms>,
+        transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
+        stream_id: i32,
+        registration: u64,
+    ) -> u64 {
+        let seq = client
+            .add_network_subscription(
+                "karyos:udp?endpoint=127.0.0.1:20121",
+                stream_id,
+                SubscriberRole::Required,
+            )
+            .unwrap();
+        let response = Response::NetworkSubscriptionReady {
+            request: RequestId {
+                client: 1,
+                sequence: seq,
+            },
+            registration,
+            bound: Some("127.0.0.1:20121".parse().unwrap()),
+        };
+        let mut payload = [0u8; karyos_protocol::cnc::MAX_RESPONSE_LENGTH];
+        let length = response.encode(&mut payload).unwrap();
+        transmitter
+            .transmit(response.type_id(), &payload[..length])
+            .unwrap();
+        client.poll(usize::MAX, |_| {});
+        seq
+    }
+
+    fn inject_subscription_endpoint_failed(
+        transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
+        registration: u64,
+    ) {
+        let event = Event::SubscriptionEndpointFailed {
+            stream: StreamKey {
+                stream_id: 1,
+                session_id: 0,
+            },
+            registration,
+        };
+        let mut payload = [0u8; karyos_protocol::cnc::MAX_EVENT_LENGTH];
+        let length = event.encode(&mut payload).unwrap();
+        transmitter
+            .transmit(event.type_id(), &payload[..length])
+            .unwrap();
+    }
+
+    fn inject_lapped(transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter) {
+        // Fill the 4096-byte ring with enough padding to lap a slow reader.
+        let event = Event::SubscriptionEndpointFailed {
+            stream: StreamKey {
+                stream_id: 99,
+                session_id: 0,
+            },
+            registration: 9999,
+        };
+        let mut payload = [0u8; karyos_protocol::cnc::MAX_EVENT_LENGTH];
+        let length = event.encode(&mut payload).unwrap();
+        for _ in 0..200 {
+            let _ = transmitter.transmit(event.type_id(), &payload[..length]);
+        }
+    }
 
     // A capability of another kind than the request is never converted: a
     // driver defect the real driver cannot produce, injected by hand.
@@ -2692,5 +2810,102 @@ mod tests {
         let _ = client.poll(usize::MAX, |_| {});
         assert_eq!(client.events_undecoded(), 1);
         assert_eq!(client.take_events().count(), 0);
+    }
+
+    /// karyos#1571 test a: `remove_network_subscription` failing with pending
+    /// requests full (karyos#1571's R15) does not prevent
+    /// `SubscriptionEndpointFailed` from being recorded for the still-live
+    /// subscription.
+    #[test]
+    fn endpoint_failed_recorded_when_remove_pending_full_failed() {
+        let mut transmitter = broadcast(4096).unwrap();
+        let mut client = make_conductor(&mut transmitter, 1);
+        // Register the subscription that will fail.
+        register_network_subscription(&mut client, &mut transmitter, 1, 10);
+        // Fill the pending slot with an unrelated subscription (not processed).
+        client
+            .add_network_subscription(
+                "karyos:udp?endpoint=127.0.0.1:20122",
+                2,
+                SubscriberRole::Required,
+            )
+            .unwrap();
+        // Now pending is full: remove_network_subscription must fail.
+        assert!(client.remove_network_subscription(10).is_err());
+        // The subscription is still live: inject its endpoint-failed event.
+        inject_subscription_endpoint_failed(&mut transmitter, 10);
+        client.poll(usize::MAX, |_| {});
+        assert!(
+            client.network_subscription_endpoint_failed(10),
+            "endpoint-failed state must be recorded even after remove_network_subscription failed"
+        );
+    }
+
+    /// karyos#1571 test b: with max_pending=1, a healthy subscription followed
+    /// by a failed one; after one lap the failed subscription's endpoint state
+    /// is re-established correctly through several polls.
+    #[test]
+    fn endpoint_failed_re_established_after_lap_with_max_pending_one() {
+        let mut transmitter = broadcast(4096).unwrap();
+        let (mut client, mut consumer) = make_conductor_with_consumer(&mut transmitter, 1);
+        // Register two subscriptions: a healthy (11) and a to-fail (12).
+        register_network_subscription(&mut client, &mut transmitter, 1, 11);
+        register_network_subscription(&mut client, &mut transmitter, 2, 12);
+        // Drive the endpoint-failed event for sub 12.
+        inject_subscription_endpoint_failed(&mut transmitter, 12);
+        client.poll(usize::MAX, |_| {});
+        assert!(client.network_subscription_endpoint_failed(12));
+        // Drain the AddNetworkSubscription commands from earlier registrations.
+        while let Ok(Some(_)) = consumer.read() {}
+        // Inject a lap to clear the state and trigger the cutover path.
+        inject_lapped(&mut transmitter);
+        client.poll(usize::MAX, |_| {}); // lap detected here
+        client.poll(usize::MAX, |_| {}); // resync_admissions submits QueryCutover(sub_11)
+        // After the lap the failed state is cleared; the conductor queued a
+        // QueryCutover for sub 11 (max_pending=1, so sub 12 must wait).
+        assert!(!client.network_subscription_endpoint_failed(12));
+        // Drain the QueryCutover for sub 11 from the command ring and answer it.
+        let query_seq_11 = {
+            let msg = consumer.read().unwrap().unwrap();
+            let cmd = Command::decode(msg.type_id, msg.payload).unwrap();
+            let Command::QueryCutover { sequence, .. } = cmd else {
+                panic!("expected QueryCutover for sub 11, got {cmd:?}");
+            };
+            sequence
+        };
+        let cutover_11 = Response::CutoverState {
+            request: RequestId {
+                client: 1,
+                sequence: query_seq_11,
+            },
+            registration: 11,
+            state: karyos_protocol::cnc::CutoverState::Current,
+        };
+        let mut payload = [0u8; karyos_protocol::cnc::MAX_RESPONSE_LENGTH];
+        let length = cutover_11.encode(&mut payload).unwrap();
+        transmitter
+            .transmit(cutover_11.type_id(), &payload[..length])
+            .unwrap();
+        // This poll clears sub 11's pending slot (CutoverState read mid-poll).
+        client.poll(usize::MAX, |_| {});
+        // resync_admissions ran at the top of that poll while sub 11 was still
+        // pending, so sub 12 could not be queued yet. The next poll queues it.
+        client.poll(usize::MAX, |_| {});
+        // Now drain and answer sub 12's QueryCutover.
+        let _query_seq_12 = {
+            let msg = consumer.read().unwrap().unwrap();
+            let cmd = Command::decode(msg.type_id, msg.payload).unwrap();
+            let Command::QueryCutover { sequence, .. } = cmd else {
+                panic!("expected QueryCutover for sub 12, got {cmd:?}");
+            };
+            sequence
+        };
+        // The driver detects sub 12 is still failed and re-broadcasts the event.
+        inject_subscription_endpoint_failed(&mut transmitter, 12);
+        client.poll(usize::MAX, |_| {});
+        assert!(
+            client.network_subscription_endpoint_failed(12),
+            "endpoint-failed state re-established after lap with max_pending=1"
+        );
     }
 }

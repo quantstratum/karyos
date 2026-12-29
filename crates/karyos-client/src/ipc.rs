@@ -1591,7 +1591,11 @@ impl RemoteClient {
         if conductor.take_lapped()
             && let Some(session) = &self.session
         {
-            conductor.init_pending_subscription_cutover();
+            // Only populate the list on a fresh lap; on retry it already
+            // holds the remaining subscriptions to query (karyos#1571).
+            if !conductor.has_pending_subscription_cutover() {
+                conductor.init_pending_subscription_cutover();
+            }
             let mut ok = true;
             for registration in session.live_registrations() {
                 if conductor.query_cutover(registration).is_err() {
@@ -1601,13 +1605,12 @@ impl RemoteClient {
                 }
             }
             if ok {
-                while let Some(registration) =
-                    conductor.pop_pending_subscription_cutover()
-                {
+                while let Some(registration) = conductor.peek_pending_subscription_cutover() {
                     if conductor.query_cutover(registration).is_err() {
                         conductor.mark_lapped();
                         break;
                     }
+                    conductor.advance_pending_subscription_cutover();
                 }
             }
         }
