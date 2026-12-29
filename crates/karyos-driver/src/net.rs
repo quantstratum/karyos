@@ -4564,7 +4564,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             &self.links,
             now,
             |event| {
-                if let crate::agents::endpoints::EndpointEvent::Reopened { endpoint, .. } = event {
+                if let crate::agents::endpoints::EndpointEvent::Reopened { .. } = event {
                     #[cfg(test)]
                     {
                         reopened = reopened.and_then(|count| count.checked_add(1));

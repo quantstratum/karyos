@@ -1580,7 +1580,6 @@ impl<B: Backend> Endpoints<B> {
             return;
         };
         let id = entry.id;
-        let local = entry.local;
         match &mut entry.state {
             State::Attaching {
                 sender: Answer::Attached,
@@ -1592,7 +1591,6 @@ impl<B: Backend> Endpoints<B> {
                     Some(returned) => EndpointEvent::Reopened {
                         endpoint: id,
                         returned: *returned,
-                        local,
                     },
                 };
                 entry.state = State::Active;
