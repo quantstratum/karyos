@@ -66,6 +66,7 @@ pub mod peer_frame;
 pub mod service;
 pub mod snapshot;
 pub mod standby;
+pub mod timed;
 
 pub use dedup::{DecodeError, DedupConfig, Outcome, Registered, Request, SessionTable};
 pub use hard_state::HardState;
