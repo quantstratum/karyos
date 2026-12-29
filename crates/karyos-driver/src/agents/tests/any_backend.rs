@@ -414,7 +414,11 @@ impl<O: SocketOps + Send + 'static> Local<O> {
         let mut named = device.interfaces.iter();
         let named = named.find(|(of, _)| *of == address).map(|(_, at)| *at);
         drop(device);
-        capabilities.interface = self.interface.or(named).or(capabilities.interface);
+        capabilities.interface = self
+            .interface
+            .or(named)
+            .or(capabilities.interface)
+            .or_else(|| self.interface_index(address));
         Seats {
             tx: LocalSeat {
                 half: seats.tx,
