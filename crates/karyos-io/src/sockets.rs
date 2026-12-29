@@ -8,8 +8,8 @@
 //! (feature `test-hooks`), the endpoint state machine over the seam
 //! ([`endpoint`]), the driver's view of it ([`backend`]) and the platform
 //! implementations of the seam,
-//! [`OsSocket`]: `rustix` on Linux (`linux`) and `std::net` on macOS
-//! (`portable`), decisions O-1 and O-2.
+//! [`OsSocket`]: `rustix` on Linux (`linux`), and on macOS `std::net` with three
+//! options of `rustix` (`portable`), decisions O-1 and O-2.
 
 #![forbid(unsafe_code)]
 
@@ -33,7 +33,8 @@ mod std_results;
 #[cfg(target_os = "linux")]
 pub type OsSocket = linux::LinuxSocket;
 
-/// The [`ops::SocketOps`] of this platform (3.9): `std::net` on macOS.
+/// The [`ops::SocketOps`] of this platform (3.9): `std::net` with three options of
+/// `rustix` on macOS.
 #[cfg(target_os = "macos")]
 pub type OsSocket = portable::PortableSocket;
 

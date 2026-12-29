@@ -90,6 +90,19 @@ pub enum ErrorCode {
     /// timeout. The key is the endpoint's id and the new port; the message has
     /// both addresses.
     EndpointPortMoved = 18,
+    /// Two redundant paths of a channel to a group are on one interface since an
+    /// endpoint was reset, because an address moved, or the interface of a path is
+    /// no longer known (karyos#1711). The paths stay and work, but one failure can
+    /// stop both. The gauge `network channels with paths not apart` says how many
+    /// channels are so now; an open endpoint stays on its interface until it is
+    /// opened again. Each finding has a record of its own. The key is the channel,
+    /// a publication's registration or a subscription's first endpoint and stream,
+    /// and then its kind, 1 for a publication and 2 for a subscription, with the
+    /// number of the finding in the bits from 8: 0 to 5 for a pair of paths, from 6
+    /// for a path whose interface is not known. The upper 32 bits have the index of
+    /// the shared interface, or 0. The message has the addresses of the paths and the
+    /// interface.
+    PathsNotApart = 19,
 }
 
 /// The agent that reported an error.

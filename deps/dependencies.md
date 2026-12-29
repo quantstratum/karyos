@@ -18,7 +18,7 @@ reviewed by hand, because `cargo deny` does not establish their absence.
 | `libc` | 0.2.190 | crates.io | default features off, none enabled | runtime, `karyos-io`, direct: `IP_MULTICAST_ALL` and `IPV6_MULTICAST_ALL` off on every socket that joins a group (`src/linux_sys.rs`, a safe wrapper; with `uring::ring` the only `unsafe` of the crate), so redundant path sockets are isolated (owner item 12, karyos#624); already in the graph under `signal-hook` and `cpufeatures` | Linux only (`cfg(target_os = "linux")`) | MIT OR Apache-2.0 | ADR-0033 (`libc`); scope widening and policy exception admitted under R8, quantstratum-docs: karyos/reviews/dependency-admission-libc-linux-sockets.md (owner decision ACS 71206) |
 | `aya` | 0.16.0 (exact) | crates.io | default features off, none enabled (it enables `hashbrown`'s `default-hasher` itself, bringing `foldhash` 0.2.0 under the scoped Zlib exception in `deny.toml`) | runtime, `karyos-io`, optional behind feature `xdp`: loads the prebuilt XDP object (ADR-0038) | Linux only (`cfg(target_os = "linux")`) | MIT OR Apache-2.0 | ADR-0033 (`aya`, io, feature `xdp`); resolution admitted under R8, quantstratum-docs: karyos/reviews/dependency-admission-aya-af-xdp.md (owner decision ACS 71206) |
 | `libc` | 0.2.190 | crates.io | default features off | runtime, `karyos-io` only, in `src/linux_sys.rs` only: `recvmsg(MSG_ERRQUEUE | MSG_DONTWAIT)` on an `etf` socket and the `msghdr`, `iovec` and `MSG_*` items it needs; no other call | Linux only (`cfg(target_os = "linux")`) | MIT OR Apache-2.0 | joint Linux `libc` record of owner items 12 and 29, quantstratum-docs: karyos/reviews/dependency-admission-libc-linux-sockets.md (owner decision ACS 71206) |
-| `rustix` | 1.1.6 | crates.io | default features off; `std`, `event`, `fs`, `mm`, `net`, `param`, `process`, `rand`, `time` (`net` and `process` owner approved 2026-10-15 for IPC, quantstratum-docs: karyos/design/ipc-implementation.md; `event`, for polling the client's pidfd, owner approved 2026-10-15 for i3; `rand`, for `getrandom` behind `karyos_sys::random` and the driver's random `driver_id`, owner decision 2026-10-15, ACS 11410, confirmed by the coordinator in ACS 12439; `time`, for `host_monotonic_ns` over `clock_gettime(CLOCK_MONOTONIC)` (quantstratum-docs: karyos/design/observability-and-tools.md, Timestamps), owner decision 2026-10-15, ACS 12585; `thread`, for `sched_setaffinity` in the two-host R4 test only, approved by the team lead, 2026-11-30, karyos#650) | runtime, `karyos-sys`; `karyos-io` (sockets backend datagram send and receive, Linux only, declared directly with `std`, `net`, `time` and `linux_4_11`, no `event`; owner decision 2026-10-16 O-1, quantstratum-docs: karyos/design/sockets-backend.md 11.0; `time` for `SO_TXTIME`'s clock id under the joint `libc` record, and `linux_4_11`, an empty feature exposing `CLOCK_TAI`, karyos#625); dev, `karyos-driver` (declared directly with `thread`, Linux only: the two-host R4 test moves the receiver's threads off the receive softirq CPU with `sched_setaffinity`; tests only, no library build sees it; approved by the team lead, 2026-11-30, karyos#650) | Linux only (`cfg(target_os = "linux")`) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | ADR-0033 (`rustix`, sys and io) |
+| `rustix` | 1.1.6 | crates.io | default features off; `std`, `event`, `fs`, `mm`, `net`, `param`, `process`, `rand`, `time` (`net` and `process` owner approved 2026-10-15 for IPC, quantstratum-docs: karyos/design/ipc-implementation.md; `event`, for polling the client's pidfd, owner approved 2026-10-15 for i3; `rand`, for `getrandom` behind `karyos_sys::random` and the driver's random `driver_id`, owner decision 2026-10-15, ACS 11410, confirmed by the coordinator in ACS 12439; `time`, for `host_monotonic_ns` over `clock_gettime(CLOCK_MONOTONIC)` (quantstratum-docs: karyos/design/observability-and-tools.md, Timestamps), owner decision 2026-10-15, ACS 12585; `thread`, for `sched_setaffinity` in the two-host R4 test only, approved by the team lead, 2026-11-30, karyos#650) | runtime, `karyos-sys`; `karyos-io` (sockets backend datagram send and receive, Linux only, declared directly with `std`, `net`, `time` and `linux_4_11`, no `event`; owner decision 2026-10-16 O-1, quantstratum-docs: karyos/design/sockets-backend.md 11.0; `time` for `SO_TXTIME`'s clock id under the joint `libc` record, and `linux_4_11`, an empty feature exposing `CLOCK_TAI`, karyos#625); `karyos-io` on macOS (declared directly with `std` and `net`: the setters of `IP_MULTICAST_IF`, `IPV6_MULTICAST_IF` and `IPV6_MULTICAST_HOPS` in `src/sockets/portable.rs`, and their getters in its tests; no other call; admitted under R8, quantstratum-docs: karyos/reviews/dependency-admission-rustix-macos.md, karyos#1708); dev, `karyos-driver` (declared directly with `thread`, Linux only: the two-host R4 test moves the receiver's threads off the receive softirq CPU with `sched_setaffinity`; tests only, no library build sees it; approved by the team lead, 2026-11-30, karyos#650) | Linux (`cfg(target_os = "linux")`); macOS for `karyos-io` only (`cfg(target_os = "macos")`) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | ADR-0033 (`rustix`, sys and io) |
 | `syn` | 3.0.8 | crates.io | default features off; `derive`, `parsing`, `printing`, `proc-macro`, `clone-impls` (its default set, as `thiserror-impl` resolves it) | compile time only, `karyos-codec-derive` (the codec derive, karyos#661); `make codec-derive-check` shows it in no runtime graph and that it is the `syn` major `thiserror-impl` already builds | all | MIT OR Apache-2.0 | ADR-0033 (`syn`, `quote`, `proc-macro2` for the codec derive); resolution review under owner decision 2026-10-21 item 15, which needs no second family vote (karyos#661) |
 | `quote` | 1.0.47 | crates.io | default features off; `proc-macro` | compile time only, `karyos-codec-derive` | all | MIT OR Apache-2.0 | as `syn` |
 | `proc-macro2` | 1.0.107 | crates.io | default features off; `proc-macro` | compile time only, `karyos-codec-derive` | all | MIT OR Apache-2.0 | as `syn` |
@@ -456,7 +456,8 @@ or build-script change cannot reuse old admission evidence. Reach classes:
 
 - `runtime`: may be linked into Karyos builds. On the supported targets the
   evaluated runtime graph of the library crates is `thiserror`, plus
-  `rustix`, `bitflags` and `linux-raw-sys` on Linux, plus `karyos-archive`'s
+  `rustix`, `bitflags` and `linux-raw-sys` on Linux and `rustix`, `bitflags`,
+  `errno` and `libc` on macOS (under `karyos-io`), plus `karyos-archive`'s
   `sha2`, `digest`, `block-buffer`, `crypto-common`, `hybrid-array`,
   `typenum`, `cpufeatures` and `cfg-if` everywhere, its `ed25519-dalek`,
   `curve25519-dalek`, `ed25519`, `signature`, `subtle` and `zeroize`
@@ -469,7 +470,7 @@ or build-script change cannot reuse old admission evidence. Reach classes:
   `crossbeam-queue` and `crossbeam-utils` (karyos#646). The raw edges also list `libc` and
   `errno` under `rustix`, either as optional dependencies of the
   `linux_raw` backend that only the unused `use-libc` feature enables, or
-  behind `rustix_use_libc` or `miri`; neither applies to normal builds.
+  behind `rustix_use_libc` or `miri`; on Linux neither applies to normal builds.
 - `build`: runs only at compile time, as a proc macro or its dependency
   (`thiserror-impl`, `syn`, `quote`, `proc-macro2`, `unicode-ident`), and
   `karyos-sbe`'s build script's `ironsbe-codegen`, `ironsbe-schema`,
@@ -498,8 +499,10 @@ calls through Rust inline assembly and the pure-Rust `linux-raw-sys`
 bindings, with no `libc`. The `karyosd` and `karyos-agent` binaries link
 `libc` through `signal-hook-registry`, which installs the `sigaction`
 handler; no library code installs one, and `karyos-agent`'s library has
-the edge only as a package dependency. Its `libc` backend (`errno`, `libc`) is selected
-only by `--cfg rustix_use_libc`, which Karyos never sets, or under Miri.
+the edge only as a package dependency. On Linux the `libc` backend of
+`rustix` (`errno`, `libc`) is selected only by `--cfg rustix_use_libc`, which
+Karyos never sets, or under Miri. On macOS it is the only backend, and
+`karyos-io` uses it for three socket options.
 
 Effective target conditions that exclude packages from the supported
 targets: `windows-sys`, `windows-result` and `windows-link` (`cfg(windows)`)
@@ -514,12 +517,12 @@ supported target (x86_64 and aarch64 Linux, aarch64 macOS):
 | --- | --- | --- |
 | `thiserror` 2.0.21 | runtime | Runs `rustc --version` and a probe compile to set cfgs |
 | `proc-macro2` 1.0.107 | build | Runs `rustc --version` and a probe compile to set cfgs |
-| `rustix` 1.1.6 | runtime (Linux) | Runs `rustc` probes to select the backend and set cfgs; no build dependencies |
+| `rustix` 1.1.6 | runtime (Linux; macOS under `karyos-io`) | Runs `rustc` probes to select the backend and set cfgs; no build dependencies |
 | `quote` 1.0.47 | build | Runs `rustc --version` to set cfgs |
 | `signal-hook` 0.4.5 | runtime, `karyos-tools` only | Empty `main` unless the `extended-siginfo-raw` feature is on, which would compile `extract.c` with the optional `cc` build dependency; Karyos leaves it off, so `cc` is not requested |
 | `curve25519-dalek` 5.1.0 | runtime, `karyos-archive` and `karyos-driver` (under `ed25519-dalek`) | Reads the target's pointer width and features through `rustc_version` to emit `curve25519_dalek_bits` and `curve25519_dalek_backend` cfgs; compiles nothing |
 | `rustversion` 1.0.23 | loom | Runs `rustc --version` to generate version constants |
-| `libc` 0.2.190 | runtime, `karyos-io` directly on Linux (`src/linux_sys.rs`, karyos#624); runtime, `karyos-archive` under `sha2`'s `cpufeatures` on aarch64 Linux and macOS (CPU feature detection); runtime, `karyos-tools`, under `signal-hook` and `signal-hook-registry` on every supported target; loom; dev, under `getrandom` on macOS and Linux `gnu`/`musl` (tests only); also behind `rustix`'s libc backend (`rustix_use_libc` or Miri), never in library builds on supported targets | Runs `rustc --version`; queries `freebsd-version` or `emcc` only on FreeBSD or Emscripten targets; compiles nothing |
+| `libc` 0.2.190 | runtime, `karyos-io` directly on Linux (`src/linux_sys.rs`, karyos#624); runtime, `karyos-archive` under `sha2`'s `cpufeatures` on aarch64 Linux and macOS (CPU feature detection); runtime, `karyos-tools`, under `signal-hook` and `signal-hook-registry` on every supported target; loom; dev, under `getrandom` on macOS and Linux `gnu`/`musl` (tests only); also behind `rustix`'s libc backend: in library builds on macOS under `karyos-io`, on Linux only with `rustix_use_libc` or Miri | Runs `rustc --version`; queries `freebsd-version` or `emcc` only on FreeBSD or Emscripten targets; compiles nothing |
 | `generator` 0.8.10 | loom | Invokes `cc` to assemble `asm_ppc64le_elf.S` only when the target architecture is `powerpc64`, which Karyos does not support |
 | `valuable` 0.1.1 | loom | Emits atomic-support cfgs from the target name |
 | `getrandom` 0.3.4 | dev | Runs `rustc --version` to choose cfgs (sanitizer and old Windows backends); compiles nothing |

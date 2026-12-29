@@ -1225,6 +1225,129 @@ fn a_paired_path_sends_from_its_interface_to_its_endpoint() {
     );
 }
 
+/// The channel of `uri`.
+fn udp(uri: &str) -> UdpConfig {
+    match karyos_protocol::channel::ChannelConfig::parse(uri)
+        .unwrap()
+        .media
+    {
+        karyos_protocol::channel::Media::Udp(channel) => channel,
+        other => panic!("{uri}: {other:?}"),
+    }
+}
+
+/// karyos#1708: the scope ID of an IPv6 group goes into the address to bind, with
+/// and without `interface`; karyos#1709: the TTL is the channel's, else 1.
+#[test]
+fn a_group_gives_its_scope_and_its_ttl_to_the_endpoint() {
+    for (uri, bind, ttl) in [
+        ("group=239.1.1.1:4000", "0.0.0.0:0", 1),
+        (
+            "group=239.1.1.1:4000|interface=10.0.0.5|ttl=9",
+            "10.0.0.5:0",
+            9,
+        ),
+        ("group=[ff15::1]:4000", "[::]:0", 1),
+        ("group=[ff15::1%3]:4000|ttl=255", "[::%3]:0", 255),
+        (
+            "group=[ff12::1%3]:4000|interface=fe80::5",
+            "[fe80::5%3]:0",
+            1,
+        ),
+        ("group=[ff15::1]:4000|interface=fd80::5", "[fd80::5]:0", 1),
+    ] {
+        let channel = udp(&format!("karyos:udp?{uri}"));
+        let (destination, binds) = super::route(&channel, false).unwrap();
+        assert_eq!(binds, [(bind.parse().unwrap(), destination)], "{uri}");
+        assert_eq!(super::group_ttl(&channel), Some(ttl), "{uri}");
+    }
+    let unicast = udp("karyos:udp?endpoint=[fd80::6]:4000|interface=fd80::5");
+    assert_eq!(super::group_ttl(&unicast), None);
+}
+
+/// ADR-0150: a multicast address anywhere but in `group` is refused at the add,
+/// since its endpoint would not be opened to send to groups.
+#[test]
+fn a_group_in_another_place_is_refused() {
+    let multicast = SocketAddr::from(([239, 1, 1, 1], 4000));
+    let mut channels = vec![udp("karyos:udp?endpoint=127.0.0.1:4000")];
+    channels[0].destination = Destination::Unicast(multicast);
+    let mut paired = paired_channel("127.0.0.1@127.0.0.1:40123;10.0.0.5@10.1.0.5:40124");
+    if let Destination::PairedPaths { endpoints } = &mut paired.destination {
+        endpoints[1] = multicast;
+    }
+    channels.push(paired);
+    for (destinations, control, mode) in [
+        (
+            vec![SocketAddr::from(([10, 0, 0, 1], 4000)), multicast],
+            None,
+            karyos_protocol::channel::ControlMode::Manual,
+        ),
+        (
+            Vec::new(),
+            Some(multicast),
+            karyos_protocol::channel::ControlMode::Dynamic,
+        ),
+    ] {
+        let mut channel = udp("karyos:udp?endpoint=127.0.0.1:4000");
+        channel.destination = Destination::MultiDestination {
+            destinations,
+            control,
+            mode,
+        };
+        channels.push(channel);
+    }
+    for channel in channels {
+        assert_eq!(
+            super::route(&channel, true),
+            Err(DriverError::UnsupportedChannel),
+            "{channel:?}"
+        );
+    }
+}
+
+/// Publications share an endpoint only with the same TTL and with a group beside a
+/// group, and each keeps its own. On a fixed port, which one endpoint alone can
+/// have, another TTL is refused as such.
+#[test]
+fn each_ttl_has_a_send_endpoint_of_its_own() {
+    let mut driver = driver();
+    let net = driver.net.as_mut().unwrap();
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut hold = |bind, ttl| net.hold_send_endpoint(bind, ttl);
+    let unicast = hold(any, None).unwrap();
+    let one = hold(any, Some(1)).unwrap();
+    let five = hold(any, Some(5)).unwrap();
+    assert!(unicast != one && one != five && unicast != five);
+    assert_eq!(hold(any, Some(5)), Ok(five));
+    assert_eq!(hold(any, None), Ok(unicast));
+
+    // The port is free when it is picked; another process can take it first.
+    let fixed = (0..8)
+        .map(|_| SocketAddr::from(([127, 0, 0, 1], crate::test_ports::test_port())))
+        .find(|&fixed| hold(fixed, Some(1)).is_ok())
+        .unwrap();
+    let conflict = Err(DriverError::GroupTxConflict { local: fixed });
+    assert_eq!(hold(fixed, Some(5)), conflict);
+    assert_eq!(hold(fixed, None), conflict);
+    assert!(hold(fixed, Some(1)).is_ok());
+}
+
+/// A publication to a group over an address that no interface has (RFC 5737) is
+/// refused by the name of the field, also where the bind refuses it first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_group_over_an_address_of_no_interface_is_refused_by_name() {
+    let channel = udp("karyos:udp?group=239.255.82.9:4000|interface=192.0.2.99");
+    let refused = driver().add_network_publication(aggregate(10, 1), &channel);
+    assert_eq!(
+        refused.err(),
+        Some(DriverError::GroupTxUnsupported {
+            field: "group_tx.interface"
+        })
+    );
+}
+
 /// Only the error for an address that no interface has says so: a process out
 /// of descriptors is not told that its interface is unknown.
 #[test]
@@ -2928,6 +3051,43 @@ fn the_etf_route_is_refused_without_its_declaration() {
     config.stream.buffer.schedule_capacity = 4;
     let other = driver.add_timed_network_publication(config, &declared(4, 100_000), None, etf);
     assert!(other.is_ok(), "{other:?}");
+}
+
+/// The interface of an etf publication is looked up once, and the queue that was
+/// checked is the one it gets: a later lookup can fail while the address is fine.
+/// One that fails at once refuses the publication.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_etf_publication_keeps_the_queue_that_was_checked() {
+    use karyos_client::schedule::{ScheduleOptions, TimedRoute};
+    use karyos_protocol::channel::EtfDeclaration;
+
+    let channel = UdpConfig {
+        interface: Some(Interface::Address(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+        etf: Some(EtfDeclaration {
+            priority: 3,
+            delta: Duration::from_nanos(100_000),
+        }),
+        ..channel(Destination::Unicast("127.0.0.1:9".parse().unwrap()))
+    };
+    let options = ScheduleOptions::default().with_route(TimedRoute::Etf { advance: 500_000 });
+    let mut asked = 0;
+    let mut once = |address| {
+        asked += 1;
+        assert_eq!(address, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        (asked == 1).then_some(7)
+    };
+    assert_eq!(
+        super::timed_supported(&channel, options, None, &mut once),
+        Ok(Some(karyos_io::backend::EtfQueue::new(7, 3, 100_000)))
+    );
+    assert_eq!(
+        super::timed_supported(&channel, options, None, &mut once),
+        Err(DriverError::TimedNetworkUnsupported {
+            reason: crate::error::TimedNetworkUnsupported::EtfDeclarationInvalid,
+        })
+    );
+    assert_eq!(asked, 2, "once for each publication");
 }
 
 /// ADR-0109 (#625): the `etf` route is set only by a network

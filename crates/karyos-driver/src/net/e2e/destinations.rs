@@ -680,6 +680,12 @@ fn an_optional_destination_moves_by_removal_and_addition() {
         answer(&mut a, &mut receivers, &publication),
         (addresses[0], DestinationChange::Removed)
     );
+    // A group is refused before the sender gets a command: the next answer is that
+    // of the next change (ADR-0150).
+    assert_eq!(
+        a.add_network_destination(&publication, SocketAddr::from(([239, 1, 1, 1], 4000))),
+        Err(crate::error::DriverError::UnsupportedChannel)
+    );
     a.add_network_destination(&publication, addresses[2])
         .unwrap();
     assert_eq!(

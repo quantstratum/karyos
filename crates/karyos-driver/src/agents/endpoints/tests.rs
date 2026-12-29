@@ -530,6 +530,72 @@ fn a_reset_at_another_address_fails() {
     assert!(endpoints.is_empty());
 }
 
+/// Paths of one channel to a group are told apart by the interface that each endpoint
+/// reports. One on a given address has to report it if the backend isolates paths.
+#[test]
+fn paths_are_told_apart_by_the_interface_they_report() {
+    let agent_config = AgentConfig::default();
+    let (mut agents, links, mut endpoints) = table(&agent_config);
+    let mut halves = NetworkHalves::for_agents(&agents);
+    let [first, second, beside_first, silent] = [Some(3), Some(4), Some(3), None].map(|at| {
+        let socket = ScriptedSocket::new();
+        let mut probes = karyos_io::sockets::scripted::default_probes(&config());
+        probes.interface = at;
+        socket.observer().push_open(Ok(probes));
+        let id = endpoints.open_over(&links, request(), socket).unwrap();
+        assert_eq!(
+            settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
+            [EndpointEvent::Opened(id)]
+        );
+        id
+    });
+    assert!(endpoints.isolates_paths());
+    let apart = |paths: &[EndpointId]| {
+        let paths: Vec<_> = paths.iter().map(|path| (*path, true)).collect();
+        endpoints.paths_apart(&paths)
+    };
+    assert!(apart(&[first, second]));
+    assert!(apart(&[first, first]), "one endpoint is one path");
+    assert!(!apart(&[first, beside_first]));
+    assert!(!apart(&[second, first, beside_first]));
+    assert!(!apart(&[first, silent]) && !apart(&[silent, first]));
+    // On the unspecified address a missing interface is allowed, a shared one not.
+    assert!(endpoints.paths_apart(&[(first, true), (silent, false)]));
+    assert!(!endpoints.paths_apart(&[(first, true), (beside_first, false)]));
+}
+
+/// The table tells once that an endpoint became active, stopped being so, was reset
+/// or is gone, also if it was opened and went between two calls.
+#[test]
+fn a_change_of_what_is_active_is_told_once() {
+    let agent_config = AgentConfig::default();
+    let (mut agents, links, mut endpoints) = table(&agent_config);
+    let mut halves = NetworkHalves::for_agents(&agents);
+    let told = |endpoints: &mut Endpoints<Scripted>| {
+        let first = endpoints.activity_changed();
+        assert!(!endpoints.activity_changed(), "told twice");
+        first
+    };
+    let socket = ScriptedSocket::new();
+    let observer = socket.observer();
+    let id = endpoints.open_over(&links, request(), socket).unwrap();
+    assert!(!told(&mut endpoints), "not attached yet");
+    settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
+    assert!(told(&mut endpoints), "opened");
+    endpoints.reset(&links, id).unwrap();
+    assert!(told(&mut endpoints), "away");
+    settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
+    assert!(told(&mut endpoints), "back");
+    endpoints.reset(&links, id).unwrap();
+    settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
+    assert!(told(&mut endpoints), "away and back");
+    observer.push_open(Err(OpenError::BoundExpired));
+    endpoints.reset(&links, id).unwrap();
+    let events = settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
+    assert!(matches!(events[..], [EndpointEvent::Failed { .. }]));
+    assert!(endpoints.is_empty() && told(&mut endpoints), "gone");
+}
+
 /// The bind error of an address in use.
 const IN_USE: OpenError = OpenError::Os {
     operation: "bind",
@@ -1904,4 +1970,54 @@ fn an_interface_left_to_the_system_is_not_told_apart() {
         );
     }
     assert!(!on_two_interfaces(on(index(1)), None));
+}
+
+/// ADR-0150: the scope ID of the first request comes back with every reopen, also
+/// at a new port, though the backend reports the address without it.
+#[test]
+fn a_reopen_keeps_the_scope_of_the_request() {
+    for (scope, reported) in [(7, 0), (0, 7)] {
+        reopened_with_the_scope(scope, reported);
+    }
+}
+
+fn reopened_with_the_scope(wanted: u32, reported: u32) {
+    let (mut agents, links, mut endpoints) = table(&AgentConfig::default());
+    let mut halves = NetworkHalves::for_agents(&agents);
+    let socket = ScriptedSocket::new();
+    let observer = socket.observer();
+    let at = |port, scope| {
+        let ip = std::net::Ipv6Addr::new(0xfd84, 0, 0, 0, 0, 0, 0, 1);
+        SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, scope))
+    };
+    let probes = |port| default_probes(&SocketsConfig::new(at(port, reported)));
+    let mut request = EndpointRequest::new(at(0, wanted));
+    request.group_tx = Some(karyos_io::backend::driver::GroupTx::new());
+    for answer in [Ok(probes(41)), Ok(probes(41)), Err(IN_USE), Ok(probes(42))] {
+        observer.push_open(answer);
+    }
+    let id = endpoints.open_over(&links, request, socket).unwrap();
+    endpoints.allow_move(id);
+    settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
+    for now in [0, 1_000_000_000] {
+        endpoints.requested(&links, id, None, now);
+        let events = poll_at(&mut endpoints, &mut agents, &mut halves, &links, now);
+        assert!(
+            matches!(events.last(), Some(EndpointEvent::Reopened { .. })),
+            "{events:?}"
+        );
+    }
+    assert_eq!(endpoints.local_address(id), Some(at(42, reported)));
+    let asked: Vec<_> = observer
+        .opened()
+        .iter()
+        .map(|config| config.local)
+        .collect();
+    assert_eq!(asked, [0, 41, 41, 0].map(|port| at(port, wanted)));
+    assert!(
+        observer
+            .opened()
+            .iter()
+            .all(|config| config.group_tx == request.group_tx)
+    );
 }

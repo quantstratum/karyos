@@ -77,6 +77,9 @@ use super::{
     EndpointId, HalfBack, HalfSeat, NetworkAgents,
 };
 use crate::embedded::StreamTerms;
+use paths::PathAt;
+
+pub(crate) mod paths;
 
 /// Why an endpoint operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -401,6 +404,8 @@ struct Entry<B: Backend> {
     /// The effective capabilities of the current epoch.
     capabilities: CapabilitySnapshot,
     state: State<B>,
+    /// The epoch in which [`Endpoints::activity_changed`] last saw it active.
+    noted: Option<karyos_io::backend::BackendEpoch>,
     /// The least interval between two requested resets (ns).
     backoff: u64,
     /// When the last requested reset started.
@@ -538,6 +543,8 @@ pub struct Endpoints<B: Backend> {
     polled: u64,
     /// The last poll tried a waiting reopen again ([`Endpoints::retried`]).
     retried: bool,
+    /// How many endpoints [`Endpoints::activity_changed`] last saw active.
+    active: usize,
     /// Tests: each reset binds a socket to the endpoint's address between
     /// its close and its rebind, as another process taking the port would
     /// ([`Endpoints::occupy_on_reset`]).
@@ -610,6 +617,7 @@ impl<B: Backend> Endpoints<B> {
             uncalled: Vec::with_capacity(max.saturating_mul(2)),
             polled: 0,
             retried: false,
+            active: 0,
             #[cfg(test)]
             occupy_on_reset: false,
             #[cfg(test)]
@@ -640,6 +648,84 @@ impl<B: Backend> Endpoints<B> {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == endpoint) {
             entry.pinned = true;
         }
+    }
+
+    /// Whether the `paths` of one channel to a group, each with whether the channel
+    /// gives its address, are on interfaces of their own, as their backend reports
+    /// them ([`CapabilitySnapshot::interface`]); by the rules of [`paths`]. It asks
+    /// the endpoints and not the system, since one that is shared can be on an
+    /// interface which its address has left.
+    #[must_use]
+    pub(crate) fn paths_apart(&self, paths: &[(EndpointId, bool)]) -> bool {
+        let paths: Vec<Option<PathAt>> = paths
+            .iter()
+            .map(|&(endpoint, addressed)| {
+                let entry = self.entries.iter().find(|entry| entry.id == endpoint);
+                Some(PathAt {
+                    endpoint,
+                    addressed,
+                    interface: entry.and_then(|entry| entry.capabilities.interface),
+                })
+            })
+            .collect();
+        paths::findings(&paths, self.isolates_paths)
+            .next()
+            .is_none()
+    }
+
+    /// `endpoint` as a path to a group, if it is one and is active: only then does
+    /// its interface say where it sends and receives now.
+    pub(crate) fn active_group_path(&self, endpoint: EndpointId) -> Option<PathAt> {
+        let entry = self.entries.iter().find(|entry| entry.id == endpoint)?;
+        if !matches!(entry.state, State::Active) {
+            return None;
+        }
+        let request = &entry.request;
+        let addressed = match request.multicast {
+            Some(_) => paths::names_address(request.multicast),
+            None if request.group_tx.is_some() => !request.local.ip().is_unspecified(),
+            None => return None,
+        };
+        Some(PathAt {
+            endpoint,
+            addressed,
+            interface: entry.capabilities.interface,
+        })
+    }
+
+    /// The address that a channel gives `endpoint` as a path to a group, for a
+    /// message, and the interface it reports.
+    pub(crate) fn path_place(
+        &self,
+        endpoint: EndpointId,
+    ) -> Option<(std::net::IpAddr, Option<u32>)> {
+        let entry = self.entries.iter().find(|entry| entry.id == endpoint)?;
+        let address = match entry.request.multicast.map(|config| config.interface) {
+            Some(InterfaceSel::Address(address)) => address.into(),
+            _ => entry.request.local.ip(),
+        };
+        Some((address, entry.capabilities.interface))
+    }
+
+    /// Whether an endpoint became active, stopped being so or was reset since the
+    /// last call.
+    pub(crate) fn activity_changed(&mut self) -> bool {
+        let (mut active, mut changed) = (0_usize, false);
+        for entry in &mut self.entries {
+            let now = matches!(entry.state, State::Active).then_some(entry.capabilities.epoch);
+            // Written only when it differs: this runs in every poll.
+            if entry.noted != now {
+                entry.noted = now;
+                changed = true;
+            }
+            active = active.saturating_add(usize::from(now.is_some()));
+        }
+        // One that was active is gone.
+        if active != self.active {
+            self.active = active;
+            changed = true;
+        }
+        changed
     }
 
     /// Tests: every later reset finds its endpoint's address taken by
@@ -869,6 +955,7 @@ impl<B: Backend> Endpoints<B> {
                     pinned: false,
                     local,
                     capabilities,
+                    noted: None,
                     backoff: RESET_BACKOFF_MIN,
                     last_reset: None,
                     deferred: false,
@@ -896,6 +983,7 @@ impl<B: Backend> Endpoints<B> {
             local,
             capabilities,
             state,
+            noted: None,
             backoff: RESET_BACKOFF_MIN,
             last_reset: None,
             deferred: false,
@@ -1784,7 +1872,7 @@ impl<B: Backend> Endpoints<B> {
         // takes a new port, and only when its own was taken.
         let bound = entry.local;
         let mut request = entry.request;
-        request.local = bound;
+        request.local = keep_scope(bound, entry.request.local);
         let movable = entry.movable && !entry.pinned;
         let mut moved = false;
         let reopened = match self.backend.reopen(&mut entry.endpoint, &request) {
@@ -2168,6 +2256,20 @@ fn on_two_interfaces(one: Option<MulticastConfig>, other: Option<MulticastConfig
         }
         _ => false,
     }
+}
+
+/// `bound` with the scope ID of `asked`, also if that is 0: the scope names the
+/// interface of the endpoint, or leaves it open. A backend can report the address
+/// without it, as Linux does for a global one, or with the interface it chose.
+fn keep_scope(
+    mut bound: std::net::SocketAddr,
+    asked: std::net::SocketAddr,
+) -> std::net::SocketAddr {
+    if let (std::net::SocketAddr::V6(bound), std::net::SocketAddr::V6(asked)) = (&mut bound, asked)
+    {
+        bound.set_scope_id(asked.scope_id());
+    }
+    bound
 }
 
 /// Takes what the half of `endpoint` gave back out of `backs`.

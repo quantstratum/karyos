@@ -23,6 +23,16 @@
 //! - a commit of a frame that was claimed before the link went down;
 //! - `share_recv` and `shared_recv_failed`;
 //! - `submit_borrowed`, and a queue with the timed route;
+//! - what a datagram to a group is on the wire, as the suite has one address and
+//!   joins nothing: that it leaves over the interface that has the local address,
+//!   with this address as its source and with the TTL and the loopback of
+//!   `group_tx`, for the whole epoch; and that it fails, and takes no other
+//!   interface, when that one can no longer send;
+//! - that the index which a backend names for groups is that of this interface:
+//!   the suite sees that there is one and that it is not 0, also after a reset;
+//! - what an endpoint that joins a group names as its interface;
+//! - a scope ID in the local address or in a group, also after a reset;
+//! - that no join is needed or made to send to a group;
 //! - that an event releases each item which its flush reported with
 //!   `Release::Deferred`, and that only one does;
 //! - frames in flight at a close: that a reset names one of them is no failure,

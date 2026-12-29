@@ -35,6 +35,8 @@ struct Bench {
     later: bool,
     /// Holds the memory of the last datagrams until more follow.
     rarely: bool,
+    /// Both ends lose the interface for sends to groups at a reset.
+    losing_groups: bool,
     /// The ring of the backend under test is often full.
     often_full: bool,
     /// The backend under test offers one datagram for each flush.
@@ -65,6 +67,7 @@ impl Bench {
             port: false,
             later: false,
             rarely: false,
+            losing_groups: false,
             often_full: false,
             one_by_one: false,
             faltering: false,
@@ -97,6 +100,9 @@ impl Harness for Bench {
         }
         if self.rarely {
             (cable, other) = (cable.releasing_rarely(), other.releasing_rarely());
+        }
+        if self.losing_groups {
+            (cable, other) = (cable.losing_groups(), other.losing_groups());
         }
         if self.often_full {
             cable = cable.often_full();
@@ -200,6 +206,17 @@ fn a_device_like_a_port_passes() {
 fn a_device_that_releases_later_passes() {
     let report = Suite::new(|| Bench {
         later: true,
+        ..Bench::new()
+    })
+    .run();
+    assert!(report.is_good() && report.not_run() == 0, "{report}");
+}
+
+/// An address can leave every interface before a reopen, which is then refused.
+#[test]
+fn a_device_that_loses_its_groups_at_a_reset_passes() {
+    let report = Suite::new(|| Bench {
+        losing_groups: true,
         ..Bench::new()
     })
     .run();
@@ -348,7 +365,27 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 85] = [
+const DEFECTS: [(Defect, &[&str]); 93] = [
+    (
+        Defect::TakesAnyGroup,
+        &["halves_refuse_a_group_without_its_settings"],
+    ),
+    (
+        Defect::TakesTwoWays,
+        &["halves_refuse_two_ways_to_send_to_groups"],
+    ),
+    (Defect::HidesGroupTx, &["halves_send_to_groups_or_say_so"]),
+    (Defect::ForgetsGroupTx, &["halves_send_to_groups_or_say_so"]),
+    (
+        Defect::HidesGroupTxLater,
+        &["halves_send_to_groups_or_say_so"],
+    ),
+    (Defect::HidesInterface, &["halves_send_to_groups_or_say_so"]),
+    (
+        Defect::NamesNoInterface,
+        &["halves_send_to_groups_or_say_so"],
+    ),
+    (Defect::LosesInterface, &["halves_send_to_groups_or_say_so"]),
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -483,6 +520,7 @@ const DEFECTS: [(Defect, &[&str]); 85] = [
     (
         Defect::ReopensAtOnce,
         &[
+            "halves_send_to_groups_or_say_so",
             "halves_open_again_without_room_for_another",
             "halves_open_again_after_a_reset",
             "counters_stay_the_set_that_they_were",

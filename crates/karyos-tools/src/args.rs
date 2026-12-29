@@ -1008,7 +1008,8 @@ struct IoOptions {
 
 /// Reads `--config`, applies `--io-backend` and `--io-require` over it and
 /// checks the result against `schema`. A configuration beyond the defaults
-/// needs `--network on`. With the sockets backend selected, its table sets
+/// needs `--network on`. `multicast_loopback` holds for every backend. With the
+/// sockets backend selected, its table sets
 /// the endpoint tables and `require` the capabilities every endpoint needs.
 fn io_config(options: &mut Options, schema: &IoSchema, io: IoOptions) -> Result<(), ConfigError> {
     let mut config = match &io.file {
@@ -1028,6 +1029,7 @@ fn io_config(options: &mut Options, schema: &IoSchema, io: IoOptions) -> Result<
             .network
             .as_mut()
             .ok_or(ConfigError::NetworkOff)?;
+        network.multicast_loopback = config.multicast_loopback();
         if config.backend() == <SocketsBackend as IoBackend>::NAME {
             sockets(network, &config);
         }
@@ -3426,6 +3428,7 @@ mod tests {
         assert_eq!(network.endpoint_tables.max_routes.get(), 32);
         assert_eq!(network.require, CapabilitySet::EMPTY.with(Capability::Gso));
         assert_eq!(parsed.io.require(), ["gso"]);
+        assert!(network.multicast_loopback, "the default");
         // The command line overrides the file: any --io-require replaces
         // its list.
         let parsed = options(&[
@@ -3478,6 +3481,14 @@ mod tests {
             run(&["--dir", "d", "--io-require", "gso"]),
             Err(ArgsError::Config(ConfigError::NetworkOff))
         );
+        std::fs::write(&path, "[io]\nmulticast_loopback = false\n").unwrap();
+        assert_eq!(
+            run(&["--dir", "d", "--config", file]),
+            Err(ArgsError::Config(ConfigError::NetworkOff))
+        );
+        // It goes to the driver, whatever the backend (karyos#1709).
+        let parsed = options(&["--dir", "d", "--network", "on", "--config", file]);
+        assert!(!parsed.driver.network.unwrap().multicast_loopback);
         // A file that configures nothing beyond the defaults is accepted.
         let empty = config_file("empty", "");
         let parsed = options(&["--dir", "d", "--config", empty.to_str().unwrap()]);

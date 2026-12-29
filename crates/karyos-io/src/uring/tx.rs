@@ -503,13 +503,16 @@ impl<R: RingOps> UringTx<R> {
     ///
     /// # Errors
     ///
-    /// `NotActive`, `Unsupported` for an unspecified address or port 0,
-    /// `RouteLimit`, `IdentityExhausted`.
+    /// `NotActive`, `Unsupported` for an unspecified address, port 0 or a
+    /// multicast group, `RouteLimit`, `IdentityExhausted`. This endpoint cannot
+    /// be told over which interface and with which TTL to send to a group
+    /// (ADR-0150).
     pub fn add_route(&mut self, destination: SocketAddr) -> Result<RouteId, RouteError> {
         if self.state != State::Active {
             return Err(RouteError::NotActive);
         }
-        if destination.ip().is_unspecified() || destination.port() == 0 {
+        let ip = destination.ip();
+        if ip.is_unspecified() || ip.is_multicast() || destination.port() == 0 {
             return Err(RouteError::Unsupported);
         }
         self.routes

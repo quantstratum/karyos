@@ -56,6 +56,23 @@ pub enum Defect {
     SilentEnd(End),
     /// An address in use opens again.
     SharedAddress,
+    /// An endpoint that did not ask to send to groups takes a route to one.
+    TakesAnyGroup,
+    /// A request that says in two ways how to send to groups is taken.
+    TakesTwoWays,
+    /// A request to send to groups is refused, and the error names another part of
+    /// it.
+    HidesGroupTx,
+    /// An endpoint no longer sends to groups after a reset.
+    ForgetsGroupTx,
+    /// A reopen that cannot send to groups any more names another field.
+    HidesGroupTxLater,
+    /// An endpoint that sends to groups does not say on which interface.
+    HidesInterface,
+    /// It says 0, which is no interface.
+    NamesNoInterface,
+    /// It says so at the open and no longer after a reset.
+    LosesInterface,
     /// A claimed slot that is dropped never comes back.
     SlotLost,
     /// Items that a full report has no room for are lost.
@@ -407,6 +424,8 @@ struct Device {
     later: bool,
     /// Behaves as [`Cable::releasing_rarely`] says.
     rarely: bool,
+    /// Behaves as [`Cable::losing_groups`] says.
+    losing_groups: bool,
     /// Behaves as [`Cable::often_full`] says.
     often_full: bool,
     /// Behaves as [`Cable::one_by_one`] says.
@@ -761,6 +780,14 @@ impl Cable {
         self.releasing_later()
     }
 
+    /// This end as a device that sends to groups in the first epoch of an endpoint
+    /// alone: the address has left every interface at the reopen, which says so.
+    #[must_use]
+    pub fn losing_groups(self) -> Self {
+        lock(&self.device.0).losing_groups = true;
+        self
+    }
+
     /// This end as a device whose ring is often full. Of the flushes that a gate
     /// permits less than it was offered, the first one of three exposes nothing and
     /// does not tell the gate, and the others expose the head alone, also when the
@@ -814,7 +841,15 @@ impl Cable {
     }
 
     fn seats(&self, endpoint: &Endpoint) -> Seats<Self> {
-        let capabilities = snapshot(endpoint);
+        // The device has one interface.
+        let defect = lock(&self.device.0).defect;
+        let interface = match defect {
+            Some(Defect::HidesInterface) => None,
+            Some(Defect::NamesNoInterface) => Some(0),
+            Some(Defect::LosesInterface) if endpoint.epoch != BackendEpoch::FIRST => None,
+            _ => Some(1),
+        };
+        let capabilities = snapshot(endpoint, interface);
         let place = || Place {
             inbox: Arc::clone(&endpoint.inbox),
             device: self.device.clone(),
@@ -953,7 +988,8 @@ impl Drop for Endpoint {
     }
 }
 
-fn snapshot(endpoint: &Endpoint) -> CapabilitySnapshot {
+/// The capabilities of `endpoint`, whose device names `interface` for groups.
+fn snapshot(endpoint: &Endpoint, interface: Option<u32>) -> CapabilitySnapshot {
     let mut snapshot = CapabilitySnapshot::new(
         endpoint.instance,
         endpoint.epoch,
@@ -962,6 +998,9 @@ fn snapshot(endpoint: &Endpoint) -> CapabilitySnapshot {
         ClockInfo::new(ClockDomain::HostMonotonic, ClockEpoch::new(1), 1),
     );
     snapshot.dont_fragment = CapabilityState::Active;
+    if endpoint.request.group_tx.is_some() {
+        snapshot.interface = interface;
+    }
     snapshot
 }
 
@@ -983,7 +1022,15 @@ impl Backend for Cable {
         request: &EndpointRequest,
         instance: InstanceId,
     ) -> Result<(Endpoint, Seats<Self>), OpenError> {
-        if request.multicast.is_some() || request.etf_route {
+        let two = request.group_tx.is_some() && (request.multicast.is_some() || request.etf_route);
+        let taken = two && self.has(Defect::TakesTwoWays);
+        if request.group_tx.is_some() && self.has(Defect::HidesGroupTx) {
+            return Err(OpenError::InvalidConfig {
+                field: "local",
+                value: 0,
+            });
+        }
+        if (request.multicast.is_some() || request.etf_route) && !taken {
             return Err(OpenError::InvalidConfig {
                 field: "multicast or etf_route",
                 value: 1,
@@ -1082,6 +1129,13 @@ impl Backend for Cable {
         if self.has(Defect::LosesItsShare) && lock(&self.device.0).full {
             return Err(OpenError::NoCapacity);
         }
+        let hides = self.has(Defect::HidesGroupTxLater);
+        if request.group_tx.is_some() && (hides || lock(&self.device.0).losing_groups) {
+            return Err(OpenError::InvalidConfig {
+                field: if hides { "local" } else { "group_tx.interface" },
+                value: 0,
+            });
+        }
         // The old halves are gone, so only the endpoint uses its address.
         if request.local != endpoint.inbox.local {
             if lock(&self.device.0).port && request.local.port() != 0 {
@@ -1108,6 +1162,9 @@ impl Backend for Cable {
         *lock(&endpoint.inbox.peer) = Peer::Unknown;
         endpoint.epoch = endpoint.epoch.next()?;
         endpoint.request = *request;
+        if self.has(Defect::ForgetsGroupTx) {
+            endpoint.request.group_tx = None;
+        }
         endpoint.unsent = None;
         endpoint.began = None;
         endpoint.short = false;
@@ -2025,7 +2082,12 @@ impl TxHalf for Tx {
         if destination.is_ipv4() != self.common.place.inbox.local.is_ipv4() {
             return Err(RouteError::FamilyMismatch);
         }
-        if destination.port() == 0 || destination.ip().is_multicast() {
+        // It has one interface and nobody else on it: a datagram for a group
+        // reaches no one, with any TTL and loopback.
+        let group = destination.ip().is_multicast()
+            && self.request.group_tx.is_none()
+            && !self.common.place.device.has(Defect::TakesAnyGroup);
+        if destination.port() == 0 || group {
             return Err(RouteError::Unsupported);
         }
         if self.routes.len() >= usize::from(self.request.max_routes.get()) {
