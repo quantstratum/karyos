@@ -1646,6 +1646,116 @@ fn each_destination_takes_only_its_own_receivers_sealer() {
     assert!(fanned.lend_sealer_to(destinations[1]).is_none());
 }
 
+/// karyos#1724: with a list a datagram and its sealed length count once, also
+/// when no destination can seal it at first and each seals it later.
+#[test]
+fn a_seal_that_fails_and_is_tried_again_counts_its_bytes_once() {
+    use karyos_protocol::network::{LaneStatus, Lanes, Receiver, StatusMessage};
+
+    use crate::membership::{Membership, MembershipConfig, Roles, SmKey};
+    use crate::wire_auth::{Party, Sealer};
+    use crate::wire_enc::VmGenerationWatch;
+    use crate::wire_enc::vm_generation::{self, InjectedSignal};
+
+    let (mut tx, seen, mut path, _log) = recorded_path();
+    let destinations = [
+        (SocketAddr::from(([127, 0, 0, 1], 41_001)), 77),
+        (SocketAddr::from(([127, 0, 0, 1], 41_002)), 78),
+    ];
+    let addresses = destinations.map(|(to, _)| to);
+    // Required, so a datagram neither can seal is kept and tried again.
+    path.set_destinations(4, &addresses, &addresses, Some(true))
+        .unwrap();
+    path.require_auth().unwrap();
+    path.key_destinations(&destinations);
+    let (file, party) = sender_key();
+    let Party::Sender {
+        identity,
+        lane_count,
+        receiver_boot_id,
+        ..
+    } = party
+    else {
+        panic!("not a sender: {party:?}");
+    };
+    for (to, receiver) in destinations {
+        let party = Party::Sender {
+            identity,
+            lane_count,
+            receiver_boot_id,
+            nonce: [5, receiver],
+        };
+        path.install_sealer_to(to, receiver, Sealer::new(&file, party, AUTH_ALIAS).unwrap())
+            .unwrap();
+    }
+
+    let membership = Membership::new(
+        MembershipConfig::new(1, 1360, 32_768),
+        identity,
+        AUTH_ALIAS,
+        &Roles {
+            required: &[],
+            tags: &[],
+        },
+        0,
+    )
+    .unwrap();
+    path.attach_membership(Box::new(membership));
+    for (source, receiver_id) in destinations {
+        let key = SmKey {
+            endpoint: EndpointId(1),
+            alias: AUTH_ALIAS,
+            source,
+            identity,
+            receiver: Receiver {
+                receiver_boot_id: [3, 4],
+                receiver_id,
+            },
+        };
+        let sm = StatusMessage {
+            alias: AUTH_ALIAS,
+            identity,
+            receiver: key.receiver,
+            group_tag: 0,
+            lanes: Lanes::new(&[LaneStatus {
+                consumption: 0,
+                window: 32_768,
+            }])
+            .unwrap(),
+        };
+        let _ = path.membership_mut().unwrap().status(&key, &sm, 0);
+    }
+
+    vm_generation::register();
+    let (signal, injector) = InjectedSignal::new();
+    let mut watch = VmGenerationWatch::new(Box::new(signal));
+    injector.change();
+    let generation = watch.poll(0);
+    for now in 1..4 {
+        let _ = path.serve(&mut tx, AUTH_BUDGET, None, now).unwrap();
+    }
+    assert!(path.counters().seal_failures >= 4, "{:?}", path.counters());
+    assert!(seen.lock().unwrap().is_empty());
+    vm_generation::redrawn(generation);
+    for now in 4..12 {
+        let _ = path.serve(&mut tx, AUTH_BUDGET, None, now).unwrap();
+    }
+    let sent: Vec<u64> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|datagram| u64::try_from(datagram.len()).unwrap())
+        .collect();
+    let counters = path.counters();
+    assert!(sent.len() >= 8, "{} datagrams", sent.len());
+    // Each went to both destinations.
+    assert_eq!(
+        (counters.staged + counters.records) * 2,
+        u64::try_from(sent.len()).unwrap()
+    );
+    assert_eq!(counters.bytes * 2, sent.iter().sum::<u64>());
+}
+
 /// Authentication is set before any traffic: a publication that already
 /// staged or sent bare datagrams refuses it, so nothing bare can still
 /// leave from its queue. A second sealer of the same establishment is

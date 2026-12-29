@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#![allow(clippy::unwrap_used, reason = "tests, as ADR-0007 allows")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests, as ADR-0007 allows"
+)]
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use super::*;
+use crate::spawn_window::LOCK_SPAWN_WINDOW;
 
 /// A fresh base directory, mode `0755`, owned by this process.
 fn base(tag: &str) -> PathBuf {
@@ -123,45 +131,127 @@ fn files_are_refused_by_link_type_mode_and_size() {
     fs::remove_dir_all(&base).unwrap();
 }
 
-/// karyos#1067: opening and locking the directory again and again while
-/// other threads spawn children is never refused as `Locked`: a child's
-/// fork-to-exec window holds a closed descriptor's lock for a moment, and
-/// the lock's retry outlasts it, unless a disk busy with syncs delays the
-/// exec beyond `LOCK_SPAWN_WINDOW` (karyos#1693).
-#[test]
-#[cfg_attr(miri, ignore = "host syscalls")]
-fn relocks_raced_against_spawns_are_never_refused_as_locked() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let base = base("spawn");
-    let stop = Arc::new(AtomicBool::new(false));
-    let spawners: Vec<_> = (0..4)
-        .map(|_| {
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let _ = std::process::Command::new("true").status();
-                }
-            })
-        })
-        .collect();
-    let (mut locked, mut tries) = (0u32, 0u32);
-    let start = std::time::Instant::now();
-    while start.elapsed() < std::time::Duration::from_secs(2) {
-        let dir = SecureDir::open_beneath(&base, Path::new("keys"), me()).unwrap();
-        match dir.lock_exclusive() {
-            Ok(()) => {}
-            Err(SecureDirError::Locked) => locked += 1,
+/// How long a directory that nobody has open may stay locked: a child's exec
+/// ends its hold.
+const FREE_WITHIN: Duration = Duration::from_secs(60);
+
+/// Opens, locks and closes the directory, which nobody else has open. A slow
+/// exec can hold a closed lock beyond `LOCK_SPAWN_WINDOW` (karyos#1693), so
+/// `Locked` is allowed, but only after the whole window, and a later try must
+/// succeed within [`FREE_WITHIN`]. No other error is allowed.
+fn relock(base: &Path) {
+    let first = Instant::now();
+    let mut refused = false;
+    loop {
+        let dir = SecureDir::open_beneath(base, Path::new("keys"), me()).unwrap();
+        let start = Instant::now();
+        let outcome = dir.lock_exclusive();
+        let waited = start.elapsed();
+        refused |= outcome == Err(SecureDirError::Locked);
+        // Before a success is accepted: one that comes later is a failure.
+        assert!(
+            !refused || first.elapsed() < FREE_WITHIN,
+            "a closed directory stayed locked: {:?} since the first try",
+            first.elapsed()
+        );
+        match outcome {
+            Ok(()) => return,
+            Err(SecureDirError::Locked) => assert!(
+                waited >= LOCK_SPAWN_WINDOW,
+                "refused after {waited:?}, without the retry"
+            ),
             Err(error) => panic!("{error:?}"),
         }
-        tries += 1;
     }
-    stop.store(true, Ordering::Relaxed);
-    for spawner in spawners {
-        spawner.join().unwrap();
+}
+
+/// karyos#1067: the directory is locked again and again while other threads
+/// start processes. A child holds a closed descriptor's lock from its fork
+/// until its exec, and the lock is tried again meanwhile.
+#[test]
+#[cfg_attr(miri, ignore = "host syscalls")]
+fn a_relock_raced_against_spawns_is_retried_for_the_window_and_then_succeeds() {
+    let base = base("spawn");
+    let stop = AtomicBool::new(false);
+    let (relocked, spawned) = std::thread::scope(|scope| {
+        // Stops the spawners when a relock panics too: the scope joins them.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stopper = Stop(&stop);
+        let spawners: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut spawned = 0_u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        assert!(Command::new("true").status().unwrap().success());
+                        spawned += 1;
+                    }
+                    spawned
+                })
+            })
+            .collect();
+        let mut relocked = 0_u32;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            relock(&base);
+            relocked += 1;
+        }
+        drop(stopper);
+        let spawned: u32 = spawners
+            .into_iter()
+            .map(|spawner| spawner.join().unwrap())
+            .sum();
+        (relocked, spawned)
+    });
+    assert!(
+        relocked > 0 && spawned > 0,
+        "{relocked} relocks beside {spawned} spawns"
+    );
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// The time between a fork and an exec, made to last: a child shares the lock
+/// of a descriptor this process has closed. Without the retry the refusal
+/// comes at once, every time (karyos#1725).
+#[test]
+#[cfg_attr(miri, ignore = "host syscalls")]
+fn a_closed_lock_that_a_child_still_shares_is_refused_only_after_the_window() {
+    /// Ends the child when the test does, by a panic too.
+    struct Sharer(Child);
+    impl Drop for Sharer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
-    assert!(tries > 0);
-    assert_eq!(locked, 0, "{locked} of {tries} relocks refused as Locked");
+    let base = base("child");
+    let shared = fs::File::open(base.join("keys")).unwrap();
+    shared.try_lock().unwrap();
+    // It ends by itself too, so a lock that waits without a bound returns
+    // `Ok` and fails below.
+    let sharer = Sharer(
+        Command::new("sleep")
+            .arg("60")
+            .stdout(Stdio::from(shared))
+            .spawn()
+            .unwrap(),
+    );
+    let dir = SecureDir::open_beneath(&base, Path::new("keys"), me()).unwrap();
+    let start = Instant::now();
+    let outcome = dir.lock_exclusive();
+    let waited = start.elapsed();
+    drop(sharer);
+    assert_eq!(outcome, Err(SecureDirError::Locked));
+    assert!(
+        waited >= LOCK_SPAWN_WINDOW,
+        "refused after {waited:?}, without the retry"
+    );
+    drop(dir);
+    relock(&base);
     fs::remove_dir_all(&base).unwrap();
 }
 
