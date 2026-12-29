@@ -455,6 +455,9 @@ impl Outcome {
         }
         match &self.others {
             Some(busy) if busy.quiet() => {}
+            Some(busy) if busy.steal_ticks > 0 => {
+                why.push("a hypervisor took time of the host".to_string());
+            }
             Some(_) => why.push("the host was not quiet".to_string()),
             None => why.push("whether the host was quiet is not known".to_string()),
         }
@@ -531,15 +534,19 @@ impl Outcome {
         out
     }
 
-    /// The record, one JSON line that [`crate::report::field`] reads. A figure
+    /// The record of this run in the round `round` of a comparison, one JSON line that
+    /// [`crate::report::field`] reads. A figure
     /// without a sample is left out. The names are those of `compare::names`, where
     /// the comparison looks for each.
     #[must_use]
-    pub fn line(&self, labels: &Labels) -> String {
+    pub fn line(&self, labels: &Labels, round: u64) -> String {
         let config = &self.config;
+        let number =
+            |known: Option<u64>| known.map_or_else(|| "null".to_string(), |all| all.to_string());
         let mut fields = vec![
             format!("\"kind\":\"{}\"", config.kind.name()),
             format!("\"run\":\"{}\"", self.run),
+            format!("\"round\":{round}"),
             format!("\"commit\":\"{COMMIT}\""),
             format!("\"destinations\":{}", config.destinations),
             format!("\"message\":{}", config.message),
@@ -570,11 +577,7 @@ impl Outcome {
             format!("\"cycles_worked_ns\":{}", self.duty.worked_ns),
             format!("\"cycles_idle\":{}", self.duty.idle),
             format!("\"cycles_idle_ns\":{}", self.duty.idle_ns),
-            format!(
-                "\"sender_cpu_ns\":{}",
-                self.sender_cpu_ns
-                    .map_or_else(|| "null".to_string(), |used| used.to_string())
-            ),
+            format!("\"sender_cpu_ns\":{}", number(self.sender_cpu_ns)),
         ];
         for (name, unit, quantiles) in [
             ("copy", "ps", self.copy),
@@ -601,11 +604,14 @@ impl Outcome {
                 ("counted", busy.counted),
                 ("host", busy.host),
                 ("system", busy.system),
-                ("steal", busy.steal),
                 ("interrupts", busy.interrupts),
             ] {
                 fields.push(format!("\"others_{name}_percent\":{percent:.1}"));
             }
+            let [hard, soft] = busy.taken.map(number);
+            fields.push(format!("\"steal_ticks\":{}", busy.steal_ticks));
+            fields.push(format!("\"interrupts\":{hard}"));
+            fields.push(format!("\"soft_interrupts\":{soft}"));
         }
         let rejected: Vec<String> = self
             .rejected()
@@ -1257,8 +1263,9 @@ mod tests {
                 counted,
                 host: counted,
                 system: 0.0,
-                steal: 0.0,
                 interrupts: 50.0,
+                steal_ticks: 0,
+                taken: [Some(5), None],
             })
         };
         let good = Outcome {
@@ -1296,7 +1303,7 @@ mod tests {
             ..Labels::detect()
         };
         let told = |outcome: &Outcome| {
-            let line = outcome.line(&labels);
+            let line = outcome.line(&labels, 1);
             let field = |name| crate::report::field(&line, name);
             let counts = field("counts") == Some("true");
             assert_eq!(counts, outcome.counts(), "{line}");
@@ -1356,6 +1363,13 @@ mod tests {
             },
             Outcome {
                 others: quiet(quiet::LIMIT_PERCENT + 0.1),
+                ..good.clone()
+            },
+            Outcome {
+                others: quiet(0.0).map(|busy| quiet::Busy {
+                    steal_ticks: 1,
+                    ..busy
+                }),
                 ..good
             },
         ] {
@@ -1441,7 +1455,7 @@ mod tests {
             let expected = format!("destination 0 got {got} of 220 messages");
             assert!(faults.contains(&expected), "{lose}: {faults}");
             assert_eq!(faults.contains("stalled"), stalls, "{lose}: {faults}");
-            let line = outcome.line(&labels);
+            let line = outcome.line(&labels, 1);
             assert_eq!(crate::report::field(&line, "counts"), Some("false"));
             assert!(line.contains(&expected), "{line}");
         }

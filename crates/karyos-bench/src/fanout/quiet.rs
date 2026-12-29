@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Whether the host was quiet during the measured interval: the processor time
-//! that others used meanwhile. Known on Linux only.
+//! that others used meanwhile, and that none was stolen. Known on Linux only.
 //!
 //! **On which processors.** A run whose threads are all pinned is limited on the
 //! processors that it is pinned to and on their hyperthread siblings, all of them
@@ -12,8 +12,7 @@
 //! runs of a set shows that.
 //!
 //! **What counts there.** On the processors of a pinned run, all time that was not
-//! idle and that no pinned thread of the run used: other processes, steal and
-//! interrupts. The kernel moves the datagrams of the run in interrupt time, mostly
+//! idle and that no pinned thread of the run used: other processes and interrupts. The kernel moves the datagrams of the run in interrupt time, mostly
 //! while a thread of the run is in its send call. That time is in the time of the
 //! thread too, unless the kernel is built to tell the two apart. So it is taken away
 //! with the thread, and without the interrupts it would hide as much work of others.
@@ -21,13 +20,16 @@
 //! build with more interrupts loses more runs, so the comparison gives no verdict
 //! when the sets lose very different numbers. Where it does not, an interrupt of
 //! others that comes on top of a thread of the run is in the time of that thread and
-//! is not seen here.
+//! is not seen here. It is in what the run measures all the same. So the interrupts
+//! and soft interrupts that the processors of the run took are counted and recorded.
+//! They limit nothing: most are of the run itself, and nobody can tell which are not.
 //!
-//! Steal is added apart and never taken for time of a thread: a kernel can leave it in
-//! the time of the thread that it was stolen from.
+//! **Steal.** A run with one tick of it, on any processor of the host, does not count,
+//! nor one in which the counter went back. A kernel can leave stolen time in the time
+//! of the thread that it was stolen from, so no sum over the two is safe.
 //!
 //! On the whole host the limit is on the time of other processes, in user and in
-//! system mode, and on steal. Interrupt time is reported apart and does not count,
+//! system mode. Interrupt time is reported apart and does not count,
 //! so there the interrupts of the run can hide as much work of others.
 //!
 //! It is one figure for the whole interval, so a short burst weighs little in a long
@@ -59,22 +61,25 @@ pub struct Busy {
     pub on: String,
     /// What the limit is on.
     pub counted: f64,
-    /// What others used of the whole host: user, system and steal.
+    /// What others used of the whole host, in user and in system mode.
     pub host: f64,
     /// The part of that in system mode. The kernel splits the time of a process by
     /// samples, so this is less exact than the sum.
     pub system: f64,
-    /// The part of it that a hypervisor took.
-    pub steal: f64,
     /// Interrupts of the whole host, those of the run too.
     pub interrupts: f64,
+    /// What a hypervisor took of the whole host, in ticks.
+    pub steal_ticks: u64,
+    /// How many interrupts and soft interrupts came on the processors of `on`, those
+    /// of the run too. `None` if a counter went back or is not there.
+    pub taken: [Option<u64>; 2],
 }
 
 impl Busy {
-    /// Whether it is within [`LIMIT_PERCENT`].
+    /// Whether it is within [`LIMIT_PERCENT`] and nothing was stolen.
     #[must_use]
     pub fn quiet(&self) -> bool {
-        self.counted <= LIMIT_PERCENT
+        self.steal_ticks == 0 && self.counted <= LIMIT_PERCENT
     }
 }
 
@@ -85,10 +90,13 @@ impl fmt::Display for Busy {
         } else {
             format!("processors {}", self.on)
         };
+        let [hard, soft] = self
+            .taken
+            .map(|taken| taken.map_or_else(|| "unknown".to_string(), |all| all.to_string()));
         write!(
             f,
-            "others used {:.1} percent of one processor on {on} (at most {LIMIT_PERCENT} for a run that counts); of the whole host {:.1}, {:.1} of it in system mode and {:.1} stolen, and {:.1} in interrupts",
-            self.counted, self.host, self.system, self.steal, self.interrupts
+            "others used {:.1} percent of one processor on {on} (at most {LIMIT_PERCENT} for a run that counts); of the whole host {:.1}, {:.1} of it in system mode, and {:.1} in interrupts; {} ticks stolen; {hard} interrupts and {soft} soft ones on {on}",
+            self.counted, self.host, self.system, self.interrupts, self.steal_ticks
         )
     }
 }
@@ -185,15 +193,12 @@ fn between(from: &Ticks, to: &Ticks) -> Option<Busy> {
         .checked_sub(from.own_user)?
         .checked_add(own_system)?;
     let system = to.host.system.checked_sub(from.host.system)?;
-    // Steal can go back a little on some hypervisors.
-    let steal = to.host.steal.saturating_sub(from.host.steal);
     let others = to
         .host
         .user
         .checked_sub(from.host.user)?
         .checked_add(system)?
-        .saturating_sub(own)
-        .checked_add(steal)?;
+        .saturating_sub(own);
     let one = to
         .host
         .all()?
@@ -206,14 +211,16 @@ fn between(from: &Ticks, to: &Ticks) -> Option<Busy> {
         counted: host,
         host,
         system: percent(system.saturating_sub(own_system), one),
-        steal: percent(steal, one),
-        interrupts: percent(to.host.interrupts.saturating_sub(from.host.interrupts), one),
+        interrupts: percent(to.host.interrupts.checked_sub(from.host.interrupts)?, one),
+        // It can go back on some hypervisors: then nobody knows what it was.
+        steal_ticks: to.host.steal.checked_sub(from.host.steal)?,
+        taken: [None; 2],
     })
 }
 
 /// What others used of the processors in `cores` together. `own` is what the pinned
 /// threads of the run used of each, in ns. What one processor is short of, by the
-/// size of a tick, hides nothing on another one, and no steal. `None` if the time of a
+/// size of a tick, hides nothing on another one. `None` if the time of a
 /// processor went back.
 fn on_cores(
     from: &Ticks,
@@ -228,15 +235,61 @@ fn on_cores(
         let all = to.all()?.checked_sub(from.all()?).filter(|all| *all > 0)?;
         let busy = to.busy()?.checked_sub(from.busy()?)?;
         let own = own.get(core).copied().unwrap_or(0);
-        // Steal can go back a little on some hypervisors.
-        let stolen = to.steal.saturating_sub(from.steal);
-        let others = busy
-            .checked_mul(tick_ns)?
-            .saturating_sub(own)
-            .checked_add(stolen.checked_mul(tick_ns)?)?;
+        let others = busy.checked_mul(tick_ns)?.saturating_sub(own);
         sum += percent(others, all.checked_mul(tick_ns)?);
     }
     Some(sum)
+}
+
+/// How many interrupts each processor took so far, of all kinds: `table` is
+/// `/proc/interrupts` or `/proc/softirqs`. A line without a number for each processor
+/// is not of the processors.
+fn taken(table: &str) -> Option<BTreeMap<usize, u64>> {
+    let mut lines = table.lines();
+    let cores: Vec<usize> = lines
+        .next()?
+        .split_whitespace()
+        .map(|name| name.strip_prefix("CPU")?.parse().ok())
+        .collect::<Option<_>>()?;
+    let mut all: BTreeMap<usize, u64> = cores.iter().map(|core| (*core, 0)).collect();
+    for line in lines {
+        let of_each: Vec<u64> = line
+            .split_whitespace()
+            .skip(1)
+            .map_while(|field| field.parse().ok())
+            .take(cores.len())
+            .collect();
+        if of_each.len() == cores.len() {
+            for (sum, more) in all.values_mut().zip(of_each) {
+                *sum = sum.checked_add(more)?;
+            }
+        }
+    }
+    Some(all)
+}
+
+/// Both tables now.
+fn taken_now() -> [Option<BTreeMap<usize, u64>>; 2] {
+    ["/proc/interrupts", "/proc/softirqs"].map(|path| taken(&std::fs::read_to_string(path).ok()?))
+}
+
+/// What the processors in `on` took between the two, or all of them.
+fn taken_between(
+    from: &BTreeMap<usize, u64>,
+    to: &BTreeMap<usize, u64>,
+    on: Option<&BTreeSet<usize>>,
+) -> Option<u64> {
+    let all: BTreeSet<usize>;
+    let on = match on {
+        Some(on) => on,
+        None => {
+            all = from.keys().copied().collect();
+            &all
+        }
+    };
+    on.iter().try_fold(0u64, |sum, core| {
+        sum.checked_add(to.get(core)?.checked_sub(*from.get(core)?)?)
+    })
 }
 
 /// The processors of a list as `0-3,8`.
@@ -326,6 +379,7 @@ struct Cores {
 #[derive(Debug)]
 pub struct Watch {
     ticks: Ticks,
+    taken: [Option<BTreeMap<usize, u64>>; 2],
     /// `None` for the whole host.
     cores: Option<Cores>,
 }
@@ -346,6 +400,7 @@ impl Watch {
                 Some((with_siblings(&cores)?, 1_000_000_000u64.checked_div(ticks)?))
             }
         };
+        let taken = taken_now();
         // The host first here and last in `stop`: what this process uses between
         // the two reads counts as the work of others, never the reverse.
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
@@ -360,6 +415,7 @@ impl Watch {
         };
         Some(Self {
             ticks: parse(&stat, &own)?,
+            taken,
             cores,
         })
     }
@@ -375,6 +431,13 @@ impl Watch {
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
         let now = parse(&stat, &own)?;
         let mut busy = between(&self.ticks, &now)?;
+        let on = self.cores.as_ref().map(|cores| &cores.on);
+        for ((from, to), all) in self.taken.iter().zip(taken_now()).zip(&mut busy.taken) {
+            *all = from
+                .as_ref()
+                .zip(to)
+                .and_then(|(from, to)| taken_between(from, &to, on));
+        }
         if let Some((cores, threads)) = threads {
             let own = used_between(&cores.own, &threads);
             busy.counted = on_cores(&self.ticks, &now, &cores.on, &own, cores.tick_ns)?;
@@ -425,15 +488,17 @@ mod tests {
         assert_eq!(between(&from, &from), None);
     }
 
-    /// Work of others in the kernel, or time that a hypervisor took, is no quiet
-    /// host either.
+    /// Work of others in the kernel is no quiet host either, nor is one tick that a
+    /// hypervisor took. If its counter went back, nobody knows.
     #[test]
-    fn system_time_and_steal_count() {
+    fn system_time_counts_and_no_steal_is_quiet() {
         let from = at([0; 5], [0; 2]);
         let kernel = between(&from, &at([0, 11, 189, 0, 0], [0; 2])).unwrap();
-        let stolen = between(&from, &at([0, 0, 189, 0, 11], [0; 2])).unwrap();
+        let stolen = between(&from, &at([0, 0, 199, 0, 1], [0; 2])).unwrap();
+        let back = between(&at([0, 0, 0, 0, 2], [0; 2]), &at([0, 0, 200, 0, 1], [0; 2]));
+        assert_eq!(back, None);
         assert!(!kernel.quiet() && near(kernel.system, 11.0), "{kernel}");
-        assert!(!stolen.quiet() && near(stolen.steal, 11.0), "{stolen}");
+        assert!(!stolen.quiet() && near(stolen.counted, 0.0), "{stolen}");
         let interrupts = between(&from, &at([0, 0, 100, 100, 0], [0; 2])).unwrap();
         assert!(interrupts.quiet(), "{interrupts}");
     }
@@ -479,7 +544,7 @@ mod tests {
         let busy = [100, 0, 0, 0, 0];
         // The third processor is not of the run.
         assert!(near(of(&[[60, 40, 0, 0, 0], idle, busy], &[(0, 100)]), 0.0));
-        assert!(near(of(&[busy, [4, 3, 90, 2, 1], busy], &[(0, 100)]), 10.0));
+        assert!(near(of(&[busy, [4, 3, 90, 2, 1], busy], &[(0, 100)]), 9.0));
         // 30 of the interrupts are in the time of the thread too, and hide nothing.
         assert!(near(
             of(&[[50, 20, 0, 30, 0], idle, idle], &[(0, 80)]),
@@ -489,11 +554,6 @@ mod tests {
         assert!(near(
             of(&[[90, 0, 10, 0, 0], [12, 0, 88, 0, 0], idle], &[(0, 100)]),
             12.0
-        ));
-        // Steal in the time of the thread too, as some kernels leave it: it counts.
-        assert!(near(
-            of(&[[85, 0, 0, 0, 15], idle, idle], &[(0, 100)]),
-            15.0
         ));
         // A processor whose time went back is not known to be quiet.
         let later = processors(&[[5, 0, 200, 0, 0], idle, idle]);
@@ -507,6 +567,26 @@ mod tests {
         let missing = BTreeSet::from([7]);
         let to = processors(&[busy; 3]);
         assert_eq!(on_cores(&from, &to, &missing, &BTreeMap::new(), TICK), None);
+    }
+
+    /// The interrupts of the processors of a run, or of all. A line that is not of the
+    /// processors is none, and a counter that went back is not known.
+    #[test]
+    fn interrupts_are_counted_for_each_processor() {
+        let table = |a: u64, b: u64| {
+            taken(&format!(
+                "      CPU0  CPU2\n 8:  {a}  5  IO-APIC  8-edge  rtc0\nLOC:  10  {b}  Local timer\nERR:  7\n"
+            ))
+            .unwrap()
+        };
+        let (from, to) = (table(1, 20), table(4, 90));
+        assert_eq!(from, BTreeMap::from([(0, 11), (2, 25)]));
+        let on = |core| BTreeSet::from([core]);
+        assert_eq!(taken_between(&from, &to, Some(&on(0))), Some(3));
+        assert_eq!(taken_between(&from, &to, None), Some(73));
+        assert_eq!(taken_between(&from, &to, Some(&on(1))), None);
+        assert_eq!(taken_between(&to, &from, Some(&on(2))), None);
+        assert_eq!(taken("no table"), None);
     }
 
     /// Only a run with each thread in its place is limited on its processors.
