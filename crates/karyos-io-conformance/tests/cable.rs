@@ -11,8 +11,10 @@
 
 use std::cell::Cell;
 use std::net::IpAddr;
+use std::sync::mpsc;
 use std::time::Duration;
 
+use karyos_driver::agents::AgentKind;
 use karyos_io_conformance::cable::{Cable, Defect, End, Fall, Handle, Untrue};
 use karyos_io_conformance::{Fault, Harness, Need, Outcome, Report, Suite, UnknownCase};
 
@@ -52,6 +54,9 @@ struct Bench {
     /// The thread of the sender stands still for longer than the bound before a
     /// half fails. In Shared mode that is the thread of the driver.
     late: bool,
+    /// The thread of the receiver, which is not that of the driver, stands still for two
+    /// seconds from when the idle TX half has done its work.
+    slow: bool,
 }
 
 impl Bench {
@@ -75,6 +80,7 @@ impl Bench {
             idle: false,
             bound: BOUND,
             late: false,
+            slow: false,
         }
     }
 
@@ -179,7 +185,17 @@ impl Harness for Bench {
     }
 
     fn work_done(&self) -> bool {
-        self.handle.as_ref().is_some_and(Handle::work_done)
+        let handle = self.handle.as_ref();
+        let done = handle.is_some_and(Handle::work_done);
+        if let Some(handle) = handle.filter(|_| done && self.slow) {
+            let (stands, still) = mpsc::channel();
+            handle.trap(AgentKind::Receiver, move || {
+                stands.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(2));
+            });
+            still.recv().unwrap();
+        }
+        done
     }
 }
 
@@ -881,6 +897,22 @@ fn a_late_driver_does_not_use_up_the_bound() {
         "end_with_a_reset_past_its_bound/shared",
     ] {
         let outcome = suite.run_one(name).unwrap().outcome;
+        assert!(matches!(outcome, Outcome::Passed), "{name}: {outcome:?}");
+    }
+}
+
+/// An agent whose thread stands still when the driver stops is waited for, as on a
+/// loaded host: the backend did nothing wrong (karyos#1715).
+#[test]
+fn a_slow_agent_is_no_fault_of_the_backend() {
+    let mut suite = Suite::new(|| Bench {
+        slow: true,
+        limit: Duration::from_secs(60),
+        ..Bench::new()
+    });
+    for mode in ["dedicated", "shared_network"] {
+        let name = format!("driver_lets_an_idle_half_work/{mode}");
+        let outcome = suite.run_one(&name).unwrap().outcome;
         assert!(matches!(outcome, Outcome::Passed), "{name}: {outcome:?}");
     }
 }

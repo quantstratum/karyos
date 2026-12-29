@@ -80,11 +80,15 @@ impl<B: Backend> Rig<B> {
         threading: ThreadingMode,
         bound: Option<Duration>,
     ) -> Result<Self, String> {
+        let mut network = NetworkConfig {
+            threading,
+            ..NetworkConfig::default()
+        };
+        // An agent that is slow to stop is no fault of the backend: on a loaded host its
+        // thread may not run for longer than the default.
+        network.agents.stop_timeout = limit;
         let config = DriverConfig {
-            network: Some(NetworkConfig {
-                threading,
-                ..NetworkConfig::default()
-            }),
+            network: Some(network),
             ..DriverConfig::default()
         };
         let (backend, seen) = Watched::new(backend, bound);
