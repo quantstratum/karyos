@@ -545,6 +545,10 @@ pub struct ClientConductor<T: TermBytes = HeapTerms> {
     /// re-synchronisation after a lap (karyos#1571). Mirrors `admissions`
     /// for subscriptions: cleared when the subscription is removed.
     network_subscriptions: Vec<u64>,
+    /// Subscriptions still to be queried in the current lap-recovery pass,
+    /// in order: populated fresh at each new lap, drained as queries are
+    /// sent so retries resume where they left off (karyos#1571).
+    pending_sub_cutover: Vec<u64>,
     cutover_events: Vec<Event>,
     /// A remote client fell a lap behind the broadcast buffer since its
     /// control path last asked: cutover events may be lost.
@@ -604,6 +608,7 @@ impl<T: TermBytes> ClientConductor<T> {
             admission_resync: false,
             subscription_endpoint_failures: Vec::new(),
             network_subscriptions: Vec::new(),
+            pending_sub_cutover: Vec::new(),
             cutover_events: Vec::new(),
             lapped: false,
             laps: 0,
@@ -693,19 +698,37 @@ impl<T: TermBytes> ClientConductor<T> {
         })
     }
 
-    /// Network subscriptions whose endpoint-failure state must be re-queried
-    /// after a lap: those without a confirmed failure. For use by a remote
-    /// client's lap-recovery path (karyos#1571).
+    /// Initialises the per-lap list of subscriptions to re-query for the
+    /// remote client's lap-recovery path and returns its length (karyos#1571).
+    /// Call once when `take_lapped` returns `true`.
     #[cfg_attr(
         not(target_os = "linux"),
         allow(dead_code, reason = "remote clients exist only on Linux")
     )]
-    pub(crate) fn pending_subscription_cutover_registrations(&self) -> Vec<u64> {
-        self.network_subscriptions
+    pub(crate) fn init_pending_subscription_cutover(&mut self) {
+        self.pending_sub_cutover = self
+            .network_subscriptions
             .iter()
             .copied()
             .filter(|r| !self.subscription_endpoint_failures.contains(r))
-            .collect()
+            .collect();
+    }
+
+    /// Pops the next subscription registration to re-query after a lap;
+    /// skips any that have since had a failure confirmed. `None` when the
+    /// list is empty (karyos#1571).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "remote clients exist only on Linux")
+    )]
+    pub(crate) fn pop_pending_subscription_cutover(&mut self) -> Option<u64> {
+        loop {
+            let r = self.pending_sub_cutover.first().copied()?;
+            self.pending_sub_cutover.remove(0);
+            if !self.subscription_endpoint_failures.contains(&r) {
+                return Some(r);
+            }
+        }
     }
 
     /// The admission state of the network publication `registration`, as
@@ -758,11 +781,11 @@ impl<T: TermBytes> ClientConductor<T> {
             }
         }
         // Also resync subscription endpoint-failure states (karyos#1571).
-        for index in 0..self.network_subscriptions.len() {
-            let Some(&registration) = self.network_subscriptions.get(index) else {
-                continue;
-            };
+        // Drain from the per-lap list so retries continue from where they
+        // left off, not from the first subscription each time.
+        while let Some(registration) = self.pending_sub_cutover.first().copied() {
             if self.subscription_endpoint_failures.contains(&registration) {
+                self.pending_sub_cutover.remove(0);
                 continue;
             }
             if self
@@ -773,7 +796,9 @@ impl<T: TermBytes> ClientConductor<T> {
                 .is_err()
             {
                 self.admission_resync = true;
+                return;
             }
+            self.pending_sub_cutover.remove(0);
         }
     }
 
@@ -1111,13 +1136,18 @@ impl<T: TermBytes> ClientConductor<T> {
         &mut self,
         registration: u64,
     ) -> Result<u64, ConductorError> {
-        self.subscription_endpoint_failures
-            .retain(|&r| r != registration);
-        self.network_subscriptions.retain(|&r| r != registration);
-        self.submit(Kind::Remove, None, |sequence| Command::RemoveSubscription {
-            sequence,
-            registration,
-        })
+        let result = self.submit(Kind::Remove, None, |sequence| {
+            Command::RemoveSubscription {
+                sequence,
+                registration,
+            }
+        });
+        if result.is_ok() {
+            self.subscription_endpoint_failures
+                .retain(|&r| r != registration);
+            self.network_subscriptions.retain(|&r| r != registration);
+        }
+        result
     }
 
     /// Requests a concurrent publication handle on the stream; returns the
@@ -1999,7 +2029,18 @@ impl<T: TermBytes> ClientConductor<T> {
                         .retain(|r| !owned.contains(r));
                     let has_work =
                         !self.admissions.is_empty() || !self.network_subscriptions.is_empty();
-                    self.admission_resync |= !self.remote && has_work;
+                    if !self.remote && has_work {
+                        self.admission_resync = true;
+                        // Populate the per-lap list fresh so retries resume
+                        // where they left off rather than restarting from
+                        // the first subscription (karyos#1571).
+                        self.pending_sub_cutover = self
+                            .network_subscriptions
+                            .iter()
+                            .copied()
+                            .filter(|r| !self.subscription_endpoint_failures.contains(r))
+                            .collect();
+                    }
                     if let Some(laps) = self.laps.checked_add(1) {
                         self.laps = laps;
                     }

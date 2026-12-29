@@ -397,7 +397,8 @@ reason = "no Karyos build runs on Windows"
 # by `scripts/compat-test.sh <tree of v0.1.0-alpha.8> 0.1.0-alpha.5` (its
 # run, head and command: the pull request of karyos#1497) with the Rust
 # client and the C client of each build. The frame version and the C ABI
-# version are the same as before it.
+# version are the same as before it. All entries below that name `main`
+# were observed when main's C ABI was 0.1.10 (before karyos#1571).
 [[entry]]
 surface = "admission"
 from = "main"

@@ -1591,6 +1591,7 @@ impl RemoteClient {
         if conductor.take_lapped()
             && let Some(session) = &self.session
         {
+            conductor.init_pending_subscription_cutover();
             let mut ok = true;
             for registration in session.live_registrations() {
                 if conductor.query_cutover(registration).is_err() {
@@ -1600,7 +1601,9 @@ impl RemoteClient {
                 }
             }
             if ok {
-                for registration in conductor.pending_subscription_cutover_registrations() {
+                while let Some(registration) =
+                    conductor.pop_pending_subscription_cutover()
+                {
                     if conductor.query_cutover(registration).is_err() {
                         conductor.mark_lapped();
                         break;
