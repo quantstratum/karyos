@@ -3139,11 +3139,11 @@ fn an_etf_publication_keeps_the_queue_that_was_checked() {
         (asked == 1).then_some(7)
     };
     assert_eq!(
-        super::timed_supported(&channel, options, None, &mut once),
+        super::timed_supported_with(&channel, options, None, true, &mut once),
         Ok(Some(karyos_io::backend::EtfQueue::new(7, 3, 100_000)))
     );
     assert_eq!(
-        super::timed_supported(&channel, options, None, &mut once),
+        super::timed_supported_with(&channel, options, None, true, &mut once),
         Err(DriverError::TimedNetworkUnsupported {
             reason: crate::error::TimedNetworkUnsupported::EtfDeclarationInvalid,
         })

@@ -46,7 +46,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use karyos_io::backend::driver::Backend;
 use karyos_io::sockets::endpoint::{DEFAULT_MULTICAST_TTL, InterfaceSel, MulticastConfig};
-use karyos_io::sockets::path_interface;
 use karyos_protocol::channel::{ControlMode, Destination, Interface, UdpConfig};
 
 use super::{LATER_PATHS, LaterRoute, NetworkSubscription};
