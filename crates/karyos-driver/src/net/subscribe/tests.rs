@@ -1252,6 +1252,12 @@ fn paired_paths_off_linux_checks_known_egresses_when_source_is_none() {
         paired_paths_on_distinct_interfaces_with(&paired, |_| None, route),
         Ok(())
     );
+    // Path not known at all (both route_interface and interface_index are None)
+    // passes outside Linux.
+    assert_eq!(
+        paired_paths_on_distinct_interfaces_with(&paired, |_| None, |_| None),
+        Ok(())
+    );
     // Equal known egresses are still refused even when source interface is None.
     assert_eq!(
         paired_paths_on_distinct_interfaces_with(&paired, |_| None, |_| Some(2)),
