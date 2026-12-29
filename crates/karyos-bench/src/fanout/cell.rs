@@ -16,8 +16,14 @@ use std::time::{Duration, Instant};
 use karyos_driver::guard_ack::ACK_READ_ATTEMPTS;
 use karyos_sys::applied_epoch::{Applied, AppliedEpoch};
 
+use super::COMMIT;
 use crate::env::Labels;
+use crate::wire::stage::BUILD;
 use crate::workloads::{BenchError, error};
+
+/// What no probe establishes, printed with each one.
+pub const LIMITS: &str = "no performance target is decided: two threads share one host and its \
+cores, one of them publishes without a pause but for the period, and no sender does its work";
 
 /// One probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +52,7 @@ impl Outcome {
     #[must_use]
     pub fn line(&self, labels: &Labels) -> String {
         format!(
-            "{{\"probe\":\"cell\",\"reads\":{},\"period_ns\":{},\"attempts\":{ACK_READ_ATTEMPTS},\"published\":{},\"after_retries\":{},\"without_value\":{},\"host\":\"{}\",\"cpu\":\"{}\",\"profile\":\"{}\",\"commit\":\"{}\",\"environment\":\"{}\",\"decides_a_target\":false}}",
+            "{{\"probe\":\"cell\",\"reads\":{},\"period_ns\":{},\"attempts\":{ACK_READ_ATTEMPTS},\"published\":{},\"after_retries\":{},\"without_value\":{},\"host\":\"{}\",\"cpu\":\"{}\",\"profile\":\"{}\",\"commit\":\"{COMMIT}\",\"build\":\"{BUILD}\",\"environment\":\"{}\",\"decides_a_target\":false}}",
             self.config.reads,
             self.config.period_ns,
             self.published,
@@ -55,7 +61,6 @@ impl Outcome {
             labels.host,
             labels.cpu,
             labels.profile,
-            labels.commit,
             labels.qualification
         )
     }
@@ -65,7 +70,7 @@ impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "fanout-cell reads={} period_ns={}: {} publications, {} reads got a value after a retry, {} got none in {ACK_READ_ATTEMPTS} attempts",
+            "fanout-cell reads={} period_ns={}: {} publications, {} reads got a value after a retry, {} got none in {ACK_READ_ATTEMPTS} attempts; build {BUILD}, commit {COMMIT}\n  {LIMITS}",
             self.config.reads,
             self.config.period_ns,
             self.published,

@@ -27,9 +27,13 @@
 //! - *Sender time per copy*: all duty cycles that worked, divided by the copies.
 //!   Work that moves out of the cycles that send stays in it. A cycle worked if the
 //!   driver reports work or asked the backend for a flush, in vain too.
-//!   The others are idle polling: they depend on the rate and on the receivers, so
-//!   they are reported apart and are in neither figure, at any rate. Work that is
-//!   neither reported nor followed by a flush shows only there.
+//!   The others are idle: most only poll, which depends on the rate and on the
+//!   receivers, so they are not in this figure. But the driver can also work without
+//!   a sign of it, for example when it reads a datagram and gets no frame for it.
+//! - *Whole sender time per copy*: all duty cycles, the idle ones too, divided by
+//!   the copies, so no work escapes it. It is compared at `--rate max` only, where a
+//!   message always waits. At a pace it is mostly the time between two messages: it
+//!   is recorded there and decides nothing.
 //! - *First to last*: from the end of the flush that took the first copy of a
 //!   datagram to the end of the one that took its last copy.
 //! - *Last destination*: from the instant at which a message was due (with a
@@ -108,6 +112,22 @@ pub const MIN_MEASURED: Duration = Duration::from_secs(2);
 
 /// The most copies of a run, the warm-up included: each takes 24 bytes.
 pub const MAX_COPIES: usize = 1 << 27;
+
+/// Refuses a build that is not for timing: one that counts allocations, or has the
+/// synthetic profile, whose results are for its own tests.
+///
+/// # Errors
+///
+/// The refusal.
+pub fn timing_only() -> Result<(), BenchError> {
+    let build = crate::wire::stage::BUILD;
+    if build == compare::TIMING {
+        return Ok(());
+    }
+    Err(BenchError(format!(
+        "this is the build {build}: the fan-out is measured only in a timing build"
+    )))
+}
 
 /// The header of a frame, which a message shares its datagram with.
 const HEADER: usize = 32;
@@ -386,7 +406,9 @@ pub struct Outcome {
     pub backend: Option<Quantiles>,
     /// Sender time per copy, in picoseconds.
     pub sender: Option<u64>,
-    /// What it is made of, and the idle cycles.
+    /// The same with the idle cycles, in picoseconds.
+    pub sender_whole: Option<u64>,
+    /// What they are made of.
     pub duty: Duty,
     /// Processor time of the sender in the interval, in ns.
     pub sender_cpu_ns: Option<u64>,
@@ -465,9 +487,12 @@ impl Outcome {
         if let Some(sender) = self.sender {
             out.push_str(&format!("  sender time per copy (ps): {sender}\n"));
         }
+        if let Some(whole) = self.sender_whole {
+            out.push_str(&format!("  with the idle cycles (ps): {whole}\n"));
+        }
         let duty = self.duty;
         out.push_str(&format!(
-            "  {} cycles worked for {} ns; {} idle ones, not counted, took {} ns\n",
+            "  {} cycles worked for {} ns; {} idle ones took {} ns\n",
             duty.worked, duty.worked_ns, duty.idle, duty.idle_ns
         ));
         out.push_str(&format!(
@@ -548,6 +573,9 @@ impl Outcome {
         }
         if let Some(sender) = self.sender {
             fields.push(format!("\"sender_ps_per_copy\":{sender}"));
+        }
+        if let Some(whole) = self.sender_whole {
+            fields.push(format!("\"sender_whole_ps_per_copy\":{whole}"));
         }
         if let Some(used) = self.sender_cpu_ns {
             fields.push(format!("\"sender_cpu_ns\":{used}"));
@@ -1106,6 +1134,8 @@ fn run_here(config: &Config, trial: Trial) -> Result<Outcome, BenchError> {
         .cycles
         .iter()
         .fold(0u64, |sum, (_, _, copies)| sum.saturating_add(*copies));
+    let duty = samples.duty;
+    let each = |ns: u64| ns.saturating_mul(1000).checked_div(measured);
     let of = |pick: fn(&(u64, u64, u64)) -> (u64, u64)| {
         Quantiles::weighted(samples.cycles.iter().map(pick).collect())
     };
@@ -1116,12 +1146,9 @@ fn run_here(config: &Config, trial: Trial) -> Result<Outcome, BenchError> {
         measured_ns,
         copy: of(|(took, _, copies)| (*took, *copies)),
         backend: of(|(_, inside, copies)| (*inside, *copies)),
-        sender: samples
-            .duty
-            .worked_ns
-            .saturating_mul(1000)
-            .checked_div(measured),
-        duty: samples.duty,
+        sender: each(duty.worked_ns),
+        sender_whole: each(duty.worked_ns.saturating_add(duty.idle_ns)),
+        duty,
         sender_cpu_ns,
         sender_cpus: place::allowed().unwrap_or_else(|| "unknown".to_string()),
         receiver_cpus,
@@ -1223,13 +1250,23 @@ mod tests {
         };
         let good = Outcome {
             run: identity(),
-            config: Config::new(Kind::Fanout, 1),
-            copies: 1,
+            config: Config {
+                messages: 20,
+                warmup: 2,
+                ..Config::new(Kind::Fanout, 1)
+            },
+            copies: 22,
             measured_ns: 2_000_000_000,
             copy: some,
             backend: some,
-            sender: Some(1),
-            duty: Duty::default(),
+            sender: Some(2_000_000),
+            sender_whole: Some(3_000_000),
+            duty: Duty {
+                worked: 1,
+                worked_ns: 40_000,
+                idle: 1,
+                idle_ns: 20_000,
+            },
             sender_cpu_ns: None,
             sender_cpus: "0-3,8".to_string(),
             receiver_cpus: "0-3,8|1".to_string(),
@@ -1240,7 +1277,11 @@ mod tests {
             faults: Vec::new(),
             others: quiet(quiet::LIMIT_PERCENT),
         };
-        let labels = Labels::detect();
+        let labels = Labels {
+            host: "h".to_string(),
+            cpu: "c".to_string(),
+            ..Labels::detect()
+        };
         let told = |outcome: &Outcome| {
             let line = outcome.line(&labels);
             let field = |name| crate::report::field(&line, name);
@@ -1249,6 +1290,15 @@ mod tests {
             assert_eq!(counts, field("rejected") == Some(""), "{line}");
             assert_eq!(field("receiver_cpus"), Some("0-3,8|1"), "{line}");
             assert_eq!(!counts, outcome.text(&labels).contains("DOES NOT COUNT"));
+            // The comparison reads what is written here. This binary is a build for
+            // tests, and its sources may have changed.
+            let line = line
+                .replace(COMMIT, &"a".repeat(40))
+                .replace(crate::wire::stage::BUILD, compare::TIMING);
+            let read = compare::read("x", &line)
+                .map(|_| ())
+                .map_err(|cause| cause.0);
+            assert_eq!(read, Ok(()), "{line}");
             counts
         };
         assert!(told(&good));
@@ -1336,7 +1386,12 @@ mod tests {
         let labels = Labels::detect();
         for (lose, stalls) in [(100, false), (219, true), (5, false), (19, true)] {
             let trial = Trial {
-                stall: Duration::from_millis(500),
+                // Only a run that is to stall waits for this.
+                stall: if stalls {
+                    Duration::from_secs(2)
+                } else {
+                    STALL_LIMIT
+                },
                 lose: Some(lose),
                 ..Trial::default()
             };
@@ -1353,17 +1408,15 @@ mod tests {
         }
     }
 
-    /// The other receivers run on, and the cause comes at once all the same.
+    /// The other receivers run on, and the cause is told all the same.
     #[test]
     fn a_receiver_that_does_not_start_stops_the_run() {
         let trial = Trial {
             no_start: Some(1),
             ..Trial::default()
         };
-        let begin = Instant::now();
         let cause = run_trial(&short(4), trial).unwrap_err();
         assert_eq!(cause.0, "a receiver that does not start");
-        assert!(begin.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

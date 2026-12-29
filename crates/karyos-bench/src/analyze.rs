@@ -59,7 +59,7 @@ const BASELINE: &str = "trusted";
 
 /// One value of a flat JSON object as `measure` writes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Json {
+pub(crate) enum Json {
     /// A string, unescaped.
     Str(String),
     /// A list of strings.
@@ -155,7 +155,7 @@ impl Cursor<'_> {
 }
 
 /// The fields of one flat JSON object line.
-fn parse_object(line: &str) -> Result<Vec<(String, Json)>, BenchError> {
+pub(crate) fn parse_object(line: &str) -> Result<Vec<(String, Json)>, BenchError> {
     let mut cursor = Cursor {
         chars: line.trim().chars().peekable(),
     };
@@ -185,10 +185,10 @@ fn parse_object(line: &str) -> Result<Vec<(String, Json)>, BenchError> {
 }
 
 /// Typed access to one parsed object.
-struct Object(Vec<(String, Json)>);
+pub(crate) struct Object(pub(crate) Vec<(String, Json)>);
 
 impl Object {
-    fn get(&self, key: &str) -> Result<&Json, BenchError> {
+    pub(crate) fn get(&self, key: &str) -> Result<&Json, BenchError> {
         self.0
             .iter()
             .find(|(known, _)| known == key)
@@ -196,7 +196,7 @@ impl Object {
             .ok_or_else(|| BenchError(format!("no field {key}")))
     }
 
-    fn string(&self, key: &str) -> Result<&str, BenchError> {
+    pub(crate) fn string(&self, key: &str) -> Result<&str, BenchError> {
         match self.get(key)? {
             Json::Str(text) => Ok(text),
             _ => Err(BenchError(format!("{key} is not a string"))),
@@ -211,12 +211,20 @@ impl Object {
         }
     }
 
-    fn number(&self, key: &str) -> Result<u64, BenchError> {
+    pub(crate) fn number(&self, key: &str) -> Result<u64, BenchError> {
         match self.get(key)? {
-            Json::Raw(raw) => raw
+            Json::Raw(raw) if !raw.starts_with('+') => raw
                 .parse()
                 .map_err(|_| BenchError(format!("{key} is not a number"))),
             _ => Err(BenchError(format!("{key} is not a number"))),
+        }
+    }
+
+    pub(crate) fn boolean(&self, key: &str) -> Result<bool, BenchError> {
+        match self.get(key)? {
+            Json::Raw(raw) if raw == "true" => Ok(true),
+            Json::Raw(raw) if raw == "false" => Ok(false),
+            _ => Err(BenchError(format!("{key} is not a boolean"))),
         }
     }
 

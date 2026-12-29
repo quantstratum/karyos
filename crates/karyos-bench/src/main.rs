@@ -504,7 +504,7 @@ fn fanout_command(args: &[String], out: &mut impl Write) -> Result<bool, String>
         return Err("--runs is at least 1".to_string());
     }
     config.check().map_err(|e| e.0)?;
-    karyos_bench::enc_cost::timing_build(cfg!(feature = "alloc-count")).map_err(|e| e.0)?;
+    karyos_bench::fanout::timing_only().map_err(|e| e.0)?;
     let labels = Labels::detect();
     let mut all = true;
     for _ in 0..runs {
@@ -534,7 +534,7 @@ fn fanout_cell_command(args: &[String], out: &mut impl Write) -> Result<bool, St
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    karyos_bench::enc_cost::timing_build(cfg!(feature = "alloc-count")).map_err(|e| e.0)?;
+    karyos_bench::fanout::timing_only().map_err(|e| e.0)?;
     let outcome = run(config).map_err(|e| e.0)?;
     let _ = writeln!(out, "{outcome}");
     append(record.as_ref(), &outcome.line(&Labels::detect()))?;

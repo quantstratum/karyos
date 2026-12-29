@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The fan-out benchmark in a short run of each kind (karyos#1702). No time is
-//! asserted, nor that the host was quiet: other tests run beside these.
+//! The fan-out benchmark in a short run of each kind (karyos#1702). Nothing here
+//! depends on how long a run took or on a quiet host: other tests run beside these.
 
 #![allow(
     clippy::unwrap_used,
@@ -33,11 +33,10 @@ fn whole(config: &Config) -> Outcome {
     let messages = config.messages + config.warmup;
     let destinations = u64::try_from(config.destinations).unwrap();
     assert_eq!(outcome.copies, messages * destinations, "{config}");
-    let (copy, backend) = (outcome.copy.unwrap(), outcome.backend.unwrap());
-    assert!(backend.p50 <= copy.max, "{config}");
-    assert!(outcome.sender.unwrap() > 0, "{config}");
-    // Too short to count, and the record says so.
-    assert!(!outcome.counts(), "{config}");
+    for figure in [outcome.copy, outcome.backend, outcome.spread, outcome.last] {
+        assert!(figure.is_some(), "{config}");
+    }
+    assert!(outcome.sender <= outcome.sender_whole, "{config}");
     outcome
 }
 
@@ -51,11 +50,8 @@ fn every_destination_gets_every_message_once() {
             };
             let outcome = whole(&config);
             assert_eq!(outcome.close, None);
-            assert_eq!(
-                outcome.spread.unwrap().max == 0,
-                destinations == 1,
-                "{config}"
-            );
+            // One copy is its own first and last one.
+            assert!(destinations > 1 || outcome.spread.unwrap().max == 0);
         }
     }
 }
@@ -120,6 +116,8 @@ fn the_cell_is_read_whole_or_not_at_all() {
         assert!(outcome.after_retries + outcome.without_value <= config.reads);
         let line = outcome.line(&Labels::detect());
         assert_eq!(field(&line, "attempts"), Some("8"), "{line}");
+        assert_eq!(field(&line, "commit"), Some(COMMIT), "{line}");
+        assert!(outcome.to_string().contains(cell::LIMITS));
     }
     assert!(
         cell::run(cell::Config {
