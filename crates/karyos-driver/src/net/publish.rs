@@ -578,7 +578,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ///
     /// [`DriverError::ManagedRouteUnsupported`] for a managed guard over a
     /// backend that does not bound its handoffs
-    /// ([`Backend::supports_managed_guards`]), and
+    /// ([`Backend::supports_managed_guards`]), and over any backend on a host
+    /// that is not Linux, and
     /// those of [`EmbeddedDriver::add_network_publication`], of
     /// [`EmbeddedDriver::guard_stream`] and of
     /// [`EmbeddedDriver::register_guard_sender`]. Nothing is left
@@ -714,7 +715,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             return Err(DriverError::NetworkUnavailable);
         };
         // A managed guard needs a backend that bounds its handoffs (design §4,
-        // ADR-0149): refused before a lane exists.
+        // ADR-0149), and a host clock for the gate: refused before a lane exists.
         if guard.is_some_and(|guard| self.guards.lease(guard.guard).is_some())
             && !net.carries_managed_guards()
         {

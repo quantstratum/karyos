@@ -210,8 +210,8 @@ fn signing(
     })
 }
 
-/// The production host with the daemon's free-space floor in front of it. `B`,
-/// the backend of the driver's network, is unstable until R-CORE-26.
+/// The production host with the daemon's free-space floor in front of it. `B`
+/// is the backend of the driver's network.
 pub struct DaemonHost<B: Backend = DefaultBackend> {
     inner: DriverHost<SharedTerms, B>,
     dir: PathBuf,
@@ -559,8 +559,8 @@ impl Requester {
 }
 
 /// The Archive of a running daemon: the control server over the daemon's
-/// driver, and the daemon's own requests. `B`, the backend of the driver's
-/// network, is unstable until R-CORE-26.
+/// driver, and the daemon's own requests. `B` is the backend of the driver's
+/// network.
 pub struct DaemonArchive<B: Backend = DefaultBackend> {
     server: ControlServer<DaemonHost<B>, Requests, Responses>,
     requester: Requester,

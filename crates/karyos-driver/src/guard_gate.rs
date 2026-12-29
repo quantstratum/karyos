@@ -847,15 +847,16 @@ struct Checked {
     cutoff: u64,
 }
 
+/// Whether [`host_clock`] is a clock here. Without one no managed gate ever
+/// permits a send, so the driver refuses the publication instead (ADR-0149).
+pub(crate) const HAS_HOST_CLOCK: bool = cfg!(target_os = "linux");
+
 /// The host clock a managed gate's check reads; on a host without one, the
 /// largest time, so every check refuses (fail closed).
 fn host_clock() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
+    if HAS_HOST_CLOCK {
         karyos_sys::host_clock::host_monotonic_ns()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
+    } else {
         u64::MAX
     }
 }

@@ -21,6 +21,10 @@
 //! ABI under its own `0.y.z` rule; `karyos-cluster-sim` is the public
 //! simulation surface of the Cluster. Depend on the `karyos` facade rather
 //! than on this crate.
+//!
+//! One part has a promise of its own: the network backend contract, which
+//! [`backend::driver`] describes. It has a version, and a backend written for it
+//! keeps building and working over every release that serves the same major.
 
 /// Counts this test binary's allocations, for the data calls that must not
 /// allocate (`karyos_sys::alloc_count`).

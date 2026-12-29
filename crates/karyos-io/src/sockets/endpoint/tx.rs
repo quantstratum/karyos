@@ -1329,6 +1329,8 @@ impl Drop for TxCore {
 
 /// Why an etf queue's error queue was not drained
 /// ([`SocketsTx::drain_etf`](super::SocketsTx::drain_etf)).
+///
+/// Part of the backend contract ([`backend::driver`](crate::backend::driver)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EtfDrainError {
