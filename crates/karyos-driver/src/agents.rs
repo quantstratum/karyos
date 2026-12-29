@@ -2375,6 +2375,15 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
             .map(|gate| gate.counts().aborted)
     }
 
+    /// The clock that the gate of its `index`-th publication reads for the
+    /// lease of a managed guard (the Linux end to end tests).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn set_guard_lease_clock(&mut self, index: usize, clock: fn() -> u64) {
+        if let Some(outbound) = self.role.outbound_mut(index) {
+            outbound.set_guard_lease_clock(clock);
+        }
+    }
+
     /// What the etf drop ledger of its `index`-th publication counted, on
     /// the etf route (the Linux end to end tests).
     #[cfg(all(test, target_os = "linux"))]

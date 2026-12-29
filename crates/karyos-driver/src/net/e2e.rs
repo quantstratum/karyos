@@ -1897,6 +1897,7 @@ mod failed_endpoint;
 mod failed_half;
 
 mod guard_lanes;
+mod guard_roles;
 
 #[cfg(target_os = "linux")]
 mod idle_paths;
