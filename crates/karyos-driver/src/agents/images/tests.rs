@@ -3375,6 +3375,72 @@ fn each_paths_control_group_gets_the_nak_copy() {
     assert_eq!(counters.group_nak_unbound, 0, "{counters:?}");
 }
 
+/// karyos#1695: the control group endpoint of one path is replaced, on an image
+/// that exists. While there is none the NAKs are copied to the other path's
+/// group only; then to both again. What still names the endpoint that failed
+/// finds no image, and a command for a stream without a subscription does
+/// nothing.
+#[test]
+fn a_replaced_control_group_reaches_the_images_of_its_path() {
+    let setup = Setup {
+        reliable: true,
+        repairs: false,
+        control_group: true,
+        ..Setup::default()
+    };
+    // The first path's group, then the later path's.
+    for later in [false, true] {
+        let (mut rig, b) = Rig::new(setup.again());
+        let slot = established(&mut rig);
+        let b2 = rig.second_path(&setup, announce(setup.term_length), None);
+        rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+        let endpoint = if later { b2 } else { b };
+        let replace = |rig: &mut Rig, stream_id, control_group| {
+            rig.links
+                .receiver
+                .post(|reply| AgentCommand::ReplaceControlGroup {
+                    reply,
+                    endpoint,
+                    stream_id,
+                    control_group,
+                })
+                .unwrap();
+            rig.round(true);
+        };
+        let groups = |rig: &Rig| rig.agents.receiver.role.control_groups_of(slot);
+        let before = groups(&rig);
+        assert_eq!(before.len(), 2, "{before:?}");
+        let (old, group) = rig.agents.receiver.role.control_group_at(endpoint).unwrap();
+        let new = EndpointId(1000);
+
+        replace(&mut rig, alias().stream_id, None);
+        let left: Vec<_> = before
+            .iter()
+            .copied()
+            .filter(|held| held.0 != old)
+            .collect();
+        assert_eq!(groups(&rig), left, "later {later}");
+        replace(&mut rig, alias().stream_id + 1, Some((new, group)));
+        assert_eq!(groups(&rig), left, "another stream");
+        replace(&mut rig, alias().stream_id, Some((new, group)));
+        let mut now = groups(&rig);
+        now.sort_unstable();
+        let mut expected = left;
+        expected.push((new, group));
+        expected.sort_unstable();
+        assert_eq!(now, expected, "later {later}");
+
+        let bytes = encoded(karyos_protocol::network::Control::Nak(peer_nak(HOLE)));
+        for (from, unbound, taken) in [(old, 1, 0), (new, 1, 1)] {
+            let role = &mut rig.agents.receiver.role;
+            role.inject_group(from, &bytes, rig.now);
+            let counters = rig.agents.receiver.counters();
+            assert_eq!(counters.group_nak_unbound, unbound, "{counters:?}");
+            assert_eq!(counters.group_naks, taken, "{counters:?}");
+        }
+    }
+}
+
 /// The setup of the control group tests: a reliable multicast image with
 /// a control group (C), whose sender does not repair, so holes persist.
 fn control_setup(nak_delay: u64) -> Setup {

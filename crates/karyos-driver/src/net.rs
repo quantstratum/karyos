@@ -645,20 +645,100 @@ pub(crate) type KeyOptions = (
     u8,
 );
 
-/// Pending replacement state after a multicast `solicit` endpoint failed
-/// for good (karyos#1569).
+/// What a multicast subscription does after one of its control endpoints, the
+/// one for SOLICITs or that of a NAK control group, failed for good
+/// (karyos#1569, karyos#1695).
+#[derive(Debug, Clone, Copy, Default)]
+struct Reopen {
+    /// Pending until the receiver was told of a new endpoint.
+    retry: Option<ReopenRetry>,
+    /// The pause and when it ended with a new endpoint (network clock, ns): one
+    /// that fails before it was held for `REOPEN_RETRY_MAX_NS` goes on from it.
+    backoff: Option<(u64, u64)>,
+}
+
+/// A new endpoint that is still to open, or that the receiver does not know yet.
 #[derive(Debug, Clone, Copy)]
-struct SolicitRetry {
-    /// Whether `SetSolicitEndpoint(None)` still needs to be posted once.
+struct ReopenRetry {
+    /// Whether the receiver still has to be told once that there is none.
     clear_pending: bool,
-    /// Driver clock (ns) of the last failed `hold_solicit_endpoint` attempt.
-    last_try_at: Option<u64>,
+    /// When the endpoint failed, or the last try did (network clock, ns).
+    last_try_at: u64,
     /// Pause (ns) before the next attempt, doubling from 10 ms to 1 s.
     pause_ns: u64,
 }
 
-const SOLICIT_RETRY_INITIAL_NS: u64 = 10_000_000;
-const SOLICIT_RETRY_MAX_NS: u64 = 1_000_000_000;
+const REOPEN_RETRY_INITIAL_NS: u64 = 10_000_000;
+const REOPEN_RETRY_MAX_NS: u64 = 1_000_000_000;
+
+/// The pause after `pause_ns`.
+fn next_reopen_pause(pause_ns: u64) -> u64 {
+    pause_ns
+        .checked_mul(2)
+        .map_or(REOPEN_RETRY_MAX_NS, |next| next.min(REOPEN_RETRY_MAX_NS))
+}
+
+impl Reopen {
+    /// The endpoint failed for good at `now`: the first try waits, and longer
+    /// if the one before it was replaced a moment ago.
+    fn failed(&mut self, now: u64) {
+        let recent = self.backoff.take().and_then(|(pause_ns, since)| {
+            (karyos_sys::host_clock::age_ns(now, since) < REOPEN_RETRY_MAX_NS).then_some(pause_ns)
+        });
+        let before = recent.or(self.retry.map(|retry| retry.pause_ns));
+        self.retry = Some(ReopenRetry {
+            clear_pending: true,
+            last_try_at: now,
+            pause_ns: before.map_or(REOPEN_RETRY_INITIAL_NS, next_reopen_pause),
+        });
+    }
+
+    /// Whether a new endpoint is to be opened at `now`. Not while there is one,
+    /// `held`, that the receiver does not know yet.
+    fn due(&self, now: u64, held: Option<EndpointId>) -> bool {
+        held.is_none()
+            && self.retry.is_some_and(|retry| {
+                karyos_sys::host_clock::age_ns(now, retry.last_try_at) >= retry.pause_ns
+            })
+    }
+
+    /// The try at `now` opened nothing: the next one waits twice as long.
+    fn refused(&mut self, now: u64) {
+        if let Some(retry) = &mut self.retry {
+            retry.last_try_at = now;
+            retry.pause_ns = next_reopen_pause(retry.pause_ns);
+        }
+    }
+
+    /// What the receiver has to be told, if anything: the new endpoint `held`,
+    /// or once that there is none.
+    fn news(&self, held: Option<EndpointId>) -> Option<Option<EndpointId>> {
+        self.retry
+            .filter(|retry| held.is_some() || retry.clear_pending)
+            .map(|_| held)
+    }
+
+    /// The receiver was told of `news` at `now`. A command that found no room is
+    /// posted again in the next cycle instead.
+    fn told(&mut self, now: u64, news: Option<EndpointId>) {
+        match &mut self.retry {
+            Some(retry) if news.is_some() => {
+                self.backoff = Some((retry.pause_ns, now));
+                self.retry = None;
+            }
+            Some(retry) => retry.clear_pending = false,
+            None => {}
+        }
+    }
+}
+
+/// The replacement of the NAK control group endpoint of one path.
+#[derive(Debug, Clone, Copy, Default)]
+struct ControlReopen {
+    /// Where the failed endpoint was bound, and the group it had joined.
+    route: Option<(SocketAddr, MulticastConfig)>,
+    reopen: Reopen,
+}
 
 /// A network subscription of this driver (W3): the receiver holds one
 /// entry per endpoint and stream, so the handles of one key are counted
@@ -678,11 +758,11 @@ struct NetSubscription {
     /// Address family of `solicit` (`true` for IPv6), kept in case the
     /// primary data endpoint also failed for good (karyos#1569).
     solicit_v6: bool,
-    /// Pending replacement state after `solicit` failed for good (karyos#1569).
-    solicit_retry: Option<SolicitRetry>,
-    /// Backoff `(pause_ns, active_since_ns)` carried across replacements
-    /// until the replacement has stayed active for `SOLICIT_RETRY_MAX_NS`.
-    solicit_backoff: Option<(u64, u64)>,
+    /// Replaces `solicit` after it failed for good (karyos#1569).
+    solicit_reopen: Reopen,
+    /// Replaces each path's control group endpoint after it failed for good,
+    /// first path first (karyos#1695).
+    control_reopens: [ControlReopen; LATER_PATHS + 1],
     /// The receiver identity every handle of this key shares (MC-1).
     identity: Option<crate::membership::ReceiverIdentity>,
     /// The conflated lane and the view's table configuration every handle
@@ -721,7 +801,8 @@ struct NetSubscription {
     /// first path first: `Some(None)` for an admitted path with none (no
     /// entry, a failed join, an unreliable key), `None` for a path not
     /// admitted. A second handle naming `nak-control` must ask for the same
-    /// ones (karyos#1086 review).
+    /// ones (karyos#1086 review). It stays while the endpoint is replaced
+    /// (karyos#1695).
     control_admitted: ControlAdmitted,
     /// The authenticated or encrypted channel every handle of the key
     /// shares (karyos#648, ADR-0114); `None` for a trusted one.
@@ -738,6 +819,14 @@ impl NetSubscription {
     fn serves(&self, endpoint: EndpointId, stream_id: i32) -> bool {
         self.stream_id == stream_id
             && (self.endpoint == endpoint || self.later.contains(&Some(endpoint)))
+    }
+
+    /// Whether a control endpoint of it is being replaced.
+    fn reopens(&self) -> bool {
+        let controls = self.control_reopens.iter().map(|control| control.reopen);
+        std::iter::once(self.solicit_reopen)
+            .chain(controls)
+            .any(|reopen| reopen.retry.is_some())
     }
 
     /// The receiver entries it holds: its first path's and each later one's.
@@ -904,6 +993,11 @@ pub(crate) struct FailedEndpoint {
     /// subscriptions had on it; `None` when it failed while it retired,
     /// with none left, or at the close.
     pub(crate) held: Option<(SocketAddr, usize)>,
+    /// The group it had joined.
+    joined: Option<MulticastConfig>,
+    /// Every hold was one as a control endpoint, which the driver replaces by
+    /// itself (karyos#1569, karyos#1695).
+    pub(crate) replaced: bool,
 }
 
 /// A half of an endpoint that stopped on a failure, for the conductor's error
@@ -1269,8 +1363,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// The users of each entry a channel's `nak-control` added
     /// (karyos#1086).
     control_group_uses: control_group::Uses,
-    /// Control group joins that failed: those keys run without peer
-    /// suppression input (RC-15).
+    /// Control group joins that failed, at an add or when a failed endpoint is
+    /// replaced (karyos#1695): those keys run without peer suppression input
+    /// (RC-15), in the second case until a later try succeeds.
     control_join_failures: u64,
     /// Unicast control endpoints that could not open (plan 164).
     solicit_endpoint_failures: u64,
@@ -2138,9 +2233,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 return Err(DriverError::UnsupportedChannel);
             }
             // Its NAKs to a control group leave from one endpoint, which has one
-            // TTL (karyos#1709). Without one the TTL has no effect.
-            let controls =
-                entry.control.is_some() || entry.later_controls.iter().any(Option::is_some);
+            // TTL (karyos#1709). Without one the TTL has no effect. One that is
+            // being replaced counts (karyos#1695).
+            let controls = entry.control_admitted.iter().flatten().any(Option::is_some);
             if controls && entry.ttl != ttl {
                 release(&mut self.send_endpoints, endpoint);
                 return Err(DriverError::MulticastTtlMismatch);
@@ -2403,8 +2498,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             control: control.map(|(control, _)| control),
             solicit,
             solicit_v6: bind.is_ipv6(),
-            solicit_retry: None,
-            solicit_backoff: None,
+            solicit_reopen: Reopen::default(),
+            control_reopens: Default::default(),
             identity,
             conflated,
             register_at,
@@ -2785,6 +2880,177 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         }
     }
 
+    /// Notes each control endpoint of a subscription that is among the endpoints
+    /// that have just failed for good: it is no longer held, and
+    /// [`Self::reopen_controls`] replaces it.
+    fn note_failed_controls(&mut self, now: u64) {
+        for failure in &mut self.failed_endpoints {
+            let Some((bind, users)) = failure.held else {
+                continue;
+            };
+            let failed = Some(failure.endpoint);
+            // The holds that are not replaced.
+            let mut others = Some(users);
+            let noted = |others: &mut Option<usize>| {
+                *others = others.and_then(|others| others.checked_sub(1));
+            };
+            for entry in &mut self.subscriptions {
+                if entry.solicit == failed {
+                    entry.solicit = None;
+                    entry.solicit_reopen.failed(now);
+                    noted(&mut others);
+                }
+                let controls = std::iter::once(&mut entry.control).chain(&mut entry.later_controls);
+                for (control, state) in controls.zip(&mut entry.control_reopens) {
+                    if *control == failed
+                        && let Some(group) = failure.joined
+                    {
+                        *control = None;
+                        state.route = Some((bind, group));
+                        state.reopen.failed(now);
+                        noted(&mut others);
+                    }
+                }
+            }
+            failure.replaced |= users > 0 && others == Some(0);
+        }
+    }
+
+    /// Opens a new endpoint for each control endpoint that failed for good, with
+    /// a pause that doubles, and tells the receiver once per change
+    /// (karyos#1569, karyos#1695).
+    fn reopen_controls(&mut self, now: u64) {
+        for index in 0..self.subscriptions.len() {
+            // In steady state nothing waits.
+            if self
+                .subscriptions
+                .get(index)
+                .is_none_or(|entry| !entry.reopens())
+            {
+                continue;
+            }
+            self.reopen_solicit(index, now);
+            for path in 0..=LATER_PATHS {
+                self.reopen_control_group(index, path, now);
+            }
+        }
+    }
+
+    fn reopen_solicit(&mut self, index: usize, now: u64) {
+        let Some(entry) = self.subscriptions.get(index) else {
+            return;
+        };
+        let (mut reopen, mut solicit) = (entry.solicit_reopen, entry.solicit);
+        if reopen.retry.is_none() {
+            return;
+        }
+        let (stream_id, v6) = (entry.stream_id, entry.solicit_v6);
+        let paths = path_endpoints(entry.endpoint, &entry.later);
+        if reopen.due(now, solicit) {
+            let any = if v6 {
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            };
+            solicit = self.hold_solicit_endpoint(SocketAddr::new(any, 0));
+            if solicit.is_none() {
+                reopen.refused(now);
+            }
+        }
+        if let Some(solicit_from) = reopen.news(solicit) {
+            // Every path, also after one that found no room.
+            let posted = paths.fold(true, |posted, endpoint| {
+                let post = self
+                    .links
+                    .receiver
+                    .post(|reply| AgentCommand::SetSolicitEndpoint {
+                        reply,
+                        endpoint,
+                        stream_id,
+                        solicit_from,
+                    });
+                posted && post.is_ok()
+            });
+            if posted {
+                reopen.told(now, solicit_from);
+            }
+        }
+        if let Some(entry) = self.subscriptions.get_mut(index) {
+            entry.solicit = solicit;
+            entry.solicit_reopen = reopen;
+        }
+    }
+
+    /// The new control group endpoint of `path`, the first one being 0, joins
+    /// the group of the failed one, whatever the table names by now: that is
+    /// the one its other handles are compared with.
+    fn reopen_control_group(&mut self, index: usize, path: usize, now: u64) {
+        let Some(entry) = self.subscriptions.get(index) else {
+            return;
+        };
+        let state = entry.control_reopens.get(path).copied();
+        let Some(ControlReopen {
+            route: Some((bind, config)),
+            mut reopen,
+        }) = state
+        else {
+            return;
+        };
+        let of_path = |first, later: &[Option<EndpointId>; LATER_PATHS]| match path.checked_sub(1) {
+            None => first,
+            Some(at) => later.get(at).copied().flatten(),
+        };
+        let Some(endpoint) = of_path(Some(entry.endpoint), &entry.later) else {
+            return;
+        };
+        if reopen.retry.is_none() {
+            return;
+        }
+        let mut control = of_path(entry.control, &entry.later_controls);
+        let stream_id = entry.stream_id;
+        if reopen.due(now, control) {
+            control = match self.hold_endpoint(bind, Some(config)) {
+                Ok(control) => Some(control),
+                // The address is another endpoint's for a moment: no failed join.
+                Err(DriverError::NetworkBusy) => None,
+                Err(_) => {
+                    if let Some(count) = self.control_join_failures.checked_add(1) {
+                        self.control_join_failures = count;
+                    }
+                    None
+                }
+            };
+            if control.is_none() {
+                reopen.refused(now);
+            }
+        }
+        if let Some(news) = reopen.news(control) {
+            let group = SocketAddr::new(config.group, bind.port());
+            let posted = self
+                .links
+                .receiver
+                .post(|reply| AgentCommand::ReplaceControlGroup {
+                    reply,
+                    endpoint,
+                    stream_id,
+                    control_group: news.map(|control| (control, group)),
+                });
+            if posted.is_ok() {
+                reopen.told(now, news);
+            }
+        }
+        let Some(entry) = self.subscriptions.get_mut(index) else {
+            return;
+        };
+        let mut controls = std::iter::once(&mut entry.control).chain(&mut entry.later_controls);
+        if let Some(held) = controls.nth(path) {
+            *held = control;
+        }
+        if let Some(state) = entry.control_reopens.get_mut(path) {
+            state.reopen = reopen;
+        }
+    }
+
     /// The driver's unicast control endpoints that send SOLICITs (plan
     /// 164), with their bound addresses: port and family. Empty with no
     /// multicast subscription.
@@ -2808,6 +3074,28 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     #[cfg(test)]
     pub(crate) fn solicit_endpoint_id(&self) -> Option<EndpointId> {
         self.subscriptions.iter().find_map(|entry| entry.solicit)
+    }
+
+    /// Tests: the endpoint joined to the NAK control group of each path of the
+    /// subscription to `stream_id`, first path first.
+    #[cfg(test)]
+    pub(crate) fn control_endpoints(&self, stream_id: i32) -> Vec<Option<EndpointId>> {
+        self.subscriptions
+            .iter()
+            .filter(|entry| entry.stream_id == stream_id)
+            .flat_map(|entry| std::iter::once(entry.control).chain(entry.later_controls))
+            .collect()
+    }
+
+    /// Tests: whether the subscription to `stream_id` waits for a control
+    /// group endpoint, or its receiver for the news of one.
+    #[cfg(test)]
+    pub(crate) fn control_reopening(&self, stream_id: i32) -> bool {
+        self.subscriptions
+            .iter()
+            .filter(|entry| entry.stream_id == stream_id)
+            .flat_map(|entry| entry.control_reopens)
+            .any(|state| state.reopen.retry.is_some())
     }
 
     /// Tests: the address a new endpoint for `bind` binds: a port of
@@ -4551,6 +4839,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                         endpoint,
                         error,
                         held: None,
+                        joined: None,
+                        replaced: false,
                     });
                 }
                 events = events.and_then(|count| count.checked_add(1));
@@ -4628,129 +4918,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 let gone = failure.is_some();
                 if let Some(failure) = failure {
                     failure.held = Some((row.bind, row.users));
+                    failure.joined = row.groups.joined();
                 }
                 !gone
             });
-            for entry in &mut self.subscriptions {
-                if entry.solicit.is_some()
-                    && let Some((_, active_since)) = entry.solicit_backoff
-                    && karyos_sys::host_clock::age_ns(now, active_since) >= SOLICIT_RETRY_MAX_NS
-                {
-                    entry.solicit_backoff = None;
-                }
-                if let Some(solicit) = entry.solicit
-                    && self
-                        .failed_endpoints
-                        .iter()
-                        .any(|held| held.endpoint == solicit)
-                {
-                    let pause_ns = entry.solicit_backoff.take().map_or(
-                        SOLICIT_RETRY_INITIAL_NS,
-                        |(prev, _)| {
-                            prev.checked_mul(2)
-                                .map_or(SOLICIT_RETRY_MAX_NS, |next| next.min(SOLICIT_RETRY_MAX_NS))
-                        },
-                    );
-                    entry.solicit = None;
-                    entry.solicit_retry = Some(SolicitRetry {
-                        clear_pending: true,
-                        last_try_at: Some(now),
-                        pause_ns,
-                    });
-                }
-            }
+            self.note_failed_controls(now);
         }
-        // Reopen any failed multicast SOLICIT control endpoint (with a
-        // doubling pause when opening fails) and update the receiver's
-        // `solicit_from` mapping once per change (karyos#1569).
-        for index in 0..self.subscriptions.len() {
-            let Some((endpoint, stream_id, later, current_solicit, solicit_v6, mut retry)) =
-                self.subscriptions.get(index).and_then(|entry| {
-                    entry.solicit_retry.map(|retry| {
-                        (
-                            entry.endpoint,
-                            entry.stream_id,
-                            entry.later,
-                            entry.solicit,
-                            entry.solicit_v6,
-                            retry,
-                        )
-                    })
-                })
-            else {
-                continue;
-            };
-            let mut replacement = current_solicit;
-            if replacement.is_none() {
-                let due = retry
-                    .last_try_at
-                    .is_none_or(|last| karyos_sys::host_clock::age_ns(now, last) >= retry.pause_ns);
-                if due {
-                    let bind = if solicit_v6 {
-                        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
-                    } else {
-                        SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
-                    };
-                    replacement = self.hold_solicit_endpoint(bind);
-                    if replacement.is_some() {
-                        retry.clear_pending = false;
-                    } else {
-                        retry.last_try_at = Some(now);
-                        retry.pause_ns = retry
-                            .pause_ns
-                            .checked_mul(2)
-                            .map_or(SOLICIT_RETRY_MAX_NS, |next| next.min(SOLICIT_RETRY_MAX_NS));
-                    }
-                }
-            }
-            let post_for = |solicit_from| {
-                let mut all_posted = self
-                    .links
-                    .receiver
-                    .post(|reply| AgentCommand::SetSolicitEndpoint {
-                        reply,
-                        endpoint,
-                        stream_id,
-                        solicit_from,
-                    })
-                    .is_ok();
-                for later_ep in later.into_iter().flatten() {
-                    if self
-                        .links
-                        .receiver
-                        .post(|reply| AgentCommand::SetSolicitEndpoint {
-                            reply,
-                            endpoint: later_ep,
-                            stream_id,
-                            solicit_from,
-                        })
-                        .is_err()
-                    {
-                        all_posted = false;
-                    }
-                }
-                all_posted
-            };
-            let (next_retry, next_backoff) = if let Some(new_ep) = replacement {
-                if post_for(Some(new_ep)) {
-                    (None, Some((retry.pause_ns, now)))
-                } else {
-                    (Some(retry), None)
-                }
-            } else {
-                if retry.clear_pending && post_for(None) {
-                    retry.clear_pending = false;
-                }
-                (Some(retry), None)
-            };
-            if let Some(entry) = self.subscriptions.get_mut(index) {
-                entry.solicit = replacement;
-                entry.solicit_retry = next_retry;
-                if next_backoff.is_some() {
-                    entry.solicit_backoff = next_backoff;
-                }
-            }
-        }
+        self.reopen_controls(now);
         // A send endpoint no publication holds any more retires; one not
         // active yet is tried again next cycle.
         let (endpoints, links) = (&mut self.endpoints, &self.links);
@@ -4877,6 +5051,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                         endpoint,
                         error,
                         held: None,
+                        joined: None,
+                        replaced: false,
                     });
                 }
             };

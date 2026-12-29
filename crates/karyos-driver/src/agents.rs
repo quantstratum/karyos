@@ -975,6 +975,21 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// The new control endpoint, or `None` to fall back to `endpoint`.
         solicit_from: Option<EndpointId>,
     },
+    /// Receiver only: replace or clear the endpoint joined to the NAK control
+    /// group of `(endpoint, stream_id)`, for the images that exist too, after
+    /// the one before it failed for good (karyos#1695). No reply: the unit is
+    /// released. A subscription that is gone gets none.
+    ReplaceControlGroup {
+        /// The reply's slot, unused.
+        reply: Reservation,
+        /// The subscription's endpoint.
+        endpoint: EndpointId,
+        /// The subscribed stream.
+        stream_id: i32,
+        /// The new endpoint and the group's address, or `None` while there is
+        /// none: no copies of the NAKs and no peer suppression input.
+        control_group: Option<(EndpointId, std::net::SocketAddr)>,
+    },
     /// Close journal `number`, of `lane` of `publication`. Answer
     /// [`AgentEvent::NetworkJournalClosed`]. The number, not the
     /// publication and lane, names the journal, so a stale close never
@@ -1740,7 +1755,8 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
                 | AgentCommand::CloseNetworkJournal { .. }
                 | AgentCommand::AttachImageCells { .. }
                 | AgentCommand::RelinkView { .. }
-                | AgentCommand::SetSolicitEndpoint { .. }) => {
+                | AgentCommand::SetSolicitEndpoint { .. }
+                | AgentCommand::ReplaceControlGroup { .. }) => {
                     if let Some((reply, event)) = role(command)
                         && self.reply(reply, event)?
                     {

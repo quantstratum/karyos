@@ -59,7 +59,9 @@ pub enum ErrorCode {
     /// not bind its address again (karyos#1567): its socket is closed, and
     /// the publications and subscriptions on it send and receive nothing
     /// there. The key is the endpoint's id; the message has the reason, the
-    /// address it was opened for and how many held it.
+    /// address it was opened for and how many held it, and whether they have to
+    /// be added again: the driver replaces a control endpoint of multicast
+    /// subscriptions by itself (karyos#1569, karyos#1695).
     EndpointFailed = 13,
     /// The sending or receiving half of a network endpoint stopped on a
     /// failure, for example because its socket was destroyed from outside

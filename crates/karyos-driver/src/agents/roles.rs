@@ -3116,7 +3116,66 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 }
                 None
             }
+            AgentCommand::ReplaceControlGroup {
+                endpoint,
+                stream_id,
+                control_group,
+                ..
+            } => {
+                self.replace_control_group(endpoint, stream_id, control_group);
+                None
+            }
             _ => None,
+        }
+    }
+
+    /// Gives the subscription of `stream_id` on `endpoint` the control group
+    /// `new` in place of the one it has, and its images with it: each took its
+    /// group when it was made or when its path bound.
+    fn replace_control_group(
+        &mut self,
+        endpoint: EndpointId,
+        stream_id: i32,
+        new: Option<(EndpointId, SocketAddr)>,
+    ) {
+        let subscribed = self
+            .subscriptions
+            .iter()
+            .any(|(held, stream, ..)| (*held, *stream) == (endpoint, stream_id));
+        if !subscribed {
+            return;
+        }
+        let old = self
+            .groups
+            .iter()
+            .position(|(held, stream, ..)| (*held, *stream) == (endpoint, stream_id))
+            .map(|index| self.groups.swap_remove(index))
+            .map(|(.., control, _)| control);
+        // At most one per subscription, which the table has room for.
+        if let Some((control, group)) = new {
+            self.groups.push((endpoint, stream_id, control, group));
+        }
+        let paths = self.sessions.paths();
+        for image in self
+            .images
+            .iter_mut()
+            .filter(|image| image.key.alias.stream_id == stream_id)
+        {
+            if image.key.endpoint == endpoint {
+                image.control_group = new;
+            }
+            for (path, slot) in image.path_groups.iter_mut().enumerate() {
+                let bound = paths
+                    .key(image.slot, path)
+                    .is_some_and(|key| key.endpoint == endpoint);
+                // That of a path which is no longer bound goes too.
+                if slot.is_some_and(|(control, _)| Some(control) == old) {
+                    *slot = None;
+                }
+                if bound {
+                    *slot = new;
+                }
+            }
         }
     }
 
@@ -3399,6 +3458,34 @@ impl<T: StreamTerms> ReceiverRole<T> {
             work: 0,
         };
         intake.bytes(bytes);
+    }
+
+    /// Each distinct control group that the image at `slot` copies its NAKs to
+    /// (tests).
+    #[cfg(test)]
+    pub(super) fn control_groups_of(&self, slot: SlotRef) -> Vec<(EndpointId, SocketAddr)> {
+        let image = self.images.iter().find(|image| image.slot == slot);
+        let mut found = Vec::new();
+        for held in image.into_iter().flat_map(|image| {
+            let later = image.path_groups.iter().flatten();
+            image.control_group.iter().chain(later)
+        }) {
+            if !found.contains(held) {
+                found.push(*held);
+            }
+        }
+        found
+    }
+
+    /// The control group of the subscription on `endpoint` (tests).
+    #[cfg(test)]
+    pub(super) fn control_group_at(
+        &self,
+        endpoint: EndpointId,
+    ) -> Option<(EndpointId, SocketAddr)> {
+        let mut groups = self.groups.iter();
+        let held = groups.find(|(held, ..)| *held == endpoint);
+        held.map(|(_, _, control, group)| (*control, *group))
     }
 
     /// The receiver block this receiver puts in the NAKs of the image at
