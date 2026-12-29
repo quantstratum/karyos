@@ -48,8 +48,8 @@
 //!   limits or is a new leader's empty no-op, so the core's send-alone
 //!   exception for an entry larger than the byte window never applies.
 //! - Time under the harness (a host's two clocks are in
-//!   [`crate::timed`]): the first tick sets the clock's baseline; each later tick runs
-//!   the core once per unit of time passed, at most
+//!   [`crate::timed`]): the first tick sets the clock's baseline; each
+//!   later tick runs the core once per unit of time passed, at most
 //!   [`MAX_TICKS_PER_CALL`] per call, and the rest in the next calls.
 //!   Its entries, proposals and a new leader's no-op alike, are stamped
 //!   with [`crate::stamp`]: the latest reading clamped to the

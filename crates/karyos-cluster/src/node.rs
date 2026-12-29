@@ -53,6 +53,10 @@
 //! - **Restart.** [`ClusterNode::restart`] reopens the log, recovers the
 //!   core, and rebuilds the container from the committed entries the core
 //!   hands out again.
+//! - **Clocks** (karyos#1723). A host runs a [`TimedNode`]: a monotonic
+//!   clock for the elections and the local duties, and an event time for
+//!   the entries ([`crate::timed`]). [`ClusterNode::tick`] takes one
+//!   number for all of it, for a harness that counts steps.
 //! - **Replicated guards** (karyos#683, opt in with
 //!   [`ClusterNode::with_guards`]). A leader proposes the guard table's
 //!   bounds once per leadership while the log carries none

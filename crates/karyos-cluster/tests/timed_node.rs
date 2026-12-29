@@ -23,8 +23,9 @@ use karyos_cluster::consensus::{
 };
 use karyos_cluster::custom::{Custom, StartError};
 use karyos_cluster::driver::{ConsensusCore, Limits, NodeId};
+use karyos_cluster::guards::Lease;
 use karyos_cluster::node::{
-    Answer, ClusterNode, Delivery, NodeError, Outbox, TimedConfig, TimedMessage, TimedNode,
+    Answer, ClusterNode, Delivery, NodeError, Outbox, Storage, TimedConfig, TimedMessage, TimedNode,
 };
 use karyos_cluster::service::{ClusteredService, ContainerConfig, Context};
 use karyos_cluster::timed::{ClockError, ClockSample};
@@ -86,6 +87,13 @@ impl Node {
         }
     }
 
+    fn timed(&mut self) -> &mut TimedNode<Journal, StdDisk> {
+        match self {
+            Self::Timed(node) => node,
+            Self::Harness(_) => panic!("a node on one clock"),
+        }
+    }
+
     fn deliver(&mut self, from: NodeId, message: TimedMessage, out: &mut Outbox<TimedMessage>) {
         match self {
             Self::Timed(node) => node.deliver(from, message, out),
@@ -143,6 +151,19 @@ fn create(
         Journal::default(),
         config,
     )
+}
+
+fn open(root: &Root, id: NodeId, config: &TimedConfig) -> TimedNode<Journal, StdDisk> {
+    TimedNode::open(
+        id,
+        vec![0, 1, 2],
+        (StdDisk, &root.server(id)),
+        geometry(),
+        Journal::default(),
+        config,
+        Storage::default(),
+    )
+    .unwrap()
 }
 
 /// When the messages of a step travel.
@@ -305,6 +326,13 @@ impl Cluster {
             other => panic!("not an answer: {other:?}"),
         }
     }
+
+    fn lease(&self, id: NodeId) -> u64 {
+        match self.read(id).container().guards().lease() {
+            Lease::Active { issued, .. } => issued,
+            other => panic!("no lease: {other:?}"),
+        }
+    }
 }
 
 const APPLIED: Answer = Answer::Applied(Vec::new());
@@ -454,4 +482,217 @@ fn an_idle_log_is_sealed_after_a_second() {
     assert!(before == bytes(&dir), "sealed too early");
     cluster.run(140);
     assert!(before != bytes(&dir), "not sealed");
+}
+
+/// Runs `node` in steps of 1 ms from `monotonic` until it asks for votes:
+/// the ticks it took.
+fn ticks_to_campaign(node: &mut TimedNode<Journal, StdDisk>, mut monotonic: u64) -> u32 {
+    let mut out = Vec::new();
+    for ticks in 0..1_000 {
+        node.tick(
+            ClockSample {
+                monotonic_ns: monotonic,
+                event_time_ns: EPOCH,
+            },
+            &mut out,
+        );
+        if !out.is_empty() {
+            return ticks;
+        }
+        monotonic += MS;
+    }
+    panic!("no campaign");
+}
+
+/// The profile holds for a new node, after a restart and in a new process,
+/// and each start takes its first sample as the baseline, whatever the
+/// monotonic origin is.
+#[test]
+fn every_start_keeps_the_profile_and_takes_a_new_baseline() {
+    let root = Root::new();
+    let config = config(LAN_SHARED);
+    let range = LAN_SHARED.election_min..LAN_SHARED.election_max;
+    let mut node = create(&root, 0, &config).unwrap();
+    assert!(range.contains(&ticks_to_campaign(&mut node, 5_000 * SECOND)));
+    // A host that started again: its monotonic clock is far below.
+    node.restart(StdDisk).unwrap();
+    assert!(range.contains(&ticks_to_campaign(&mut node, 3)));
+    assert_eq!(node.clock_backwards(), 0);
+    node.crash();
+    // And far above.
+    node.restart(StdDisk).unwrap();
+    assert!(range.contains(&ticks_to_campaign(&mut node, 9_000 * SECOND)));
+    node.shutdown().unwrap();
+    let mut node = open(&root, 0, &config);
+    assert!(range.contains(&ticks_to_campaign(&mut node, 40 * SECOND)));
+}
+
+/// A long pause runs no whole election timeout at once and leaves no debt.
+#[test]
+fn a_long_pause_starts_no_election_by_itself() {
+    let mut cluster = Cluster::new(&config(SAME_HOST), Order::AfterEachTick);
+    let leader = cluster.elect();
+    let term = |cluster: &Cluster| cluster.read(leader).core().unwrap().term();
+    let before = term(&cluster);
+    // Every server stops for an hour, as a suspended host does.
+    cluster.step(3_600 * SECOND);
+    cluster.run(200);
+    assert_eq!(cluster.leader(), Some(leader));
+    assert_eq!(term(&cluster), before);
+}
+
+/// A restart says why it fails, leaves the node down, and works once the
+/// cause is gone.
+#[test]
+fn a_restart_that_fails_says_so_and_can_be_repeated() {
+    let root = Root::new();
+    let mut node = create(&root, 0, &config(SAME_HOST)).unwrap();
+    node.shutdown().unwrap();
+    let (dir, away) = (root.server(0), root.0.join("away"));
+    std::fs::rename(&dir, &away).unwrap();
+    assert!(matches!(node.restart(StdDisk), Err(NodeError::Log(_))));
+    assert!(!node.node().is_up());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::rename(&away, &dir).unwrap();
+    node.restart(StdDisk).unwrap();
+    assert!(node.node().is_up());
+}
+
+/// The whole cluster starts again with other monotonic origins: it elects,
+/// commits, and its event time goes on.
+#[test]
+fn a_restarted_cluster_commits_on_other_monotonic_origins() {
+    let mut cluster = Cluster::new(&config(SAME_HOST), Order::AfterEachTick);
+    let (leader, epoch) = cluster.register();
+    assert_eq!(cluster.command(leader, epoch, b"before"), APPLIED);
+    cluster.run(40);
+    let before = cluster.service(0).commands.clone();
+    for id in 0..3 {
+        cluster.nodes[id].timed().restart(StdDisk).unwrap();
+    }
+    cluster.monotonic = [0, 5, 7 * SECOND];
+    cluster.queue.clear();
+    let leader = cluster.elect();
+    assert_eq!(cluster.command(leader, epoch, b"after"), APPLIED);
+    cluster.run(40);
+    for id in 0..3 {
+        let commands = &cluster.service(id).commands;
+        assert_eq!(commands[..1], before);
+        assert_eq!(commands.len(), 2);
+        assert!(commands[1] > before[0] && commands[1] < before[0] + SECOND);
+    }
+}
+
+/// A session lives its configured time in nanoseconds of event time, and
+/// not one more.
+#[test]
+fn a_session_expires_after_its_nanoseconds_of_event_time() {
+    let ttl = DedupConfig::default().ttl;
+    assert_eq!(ttl, 60 * SECOND);
+    for (idle, answer) in [(ttl - 1, APPLIED), (ttl, Answer::SessionExpired)] {
+        let mut cluster = Cluster::new(&config(SAME_HOST), Order::AfterEachTick);
+        let (leader, epoch) = cluster.register();
+        assert_eq!(cluster.command(leader, epoch, b"first"), APPLIED);
+        // Only the event time moves: the expiry has nothing to do with the
+        // monotonic clock.
+        cluster.event[leader as usize] += idle;
+        cluster.sample(leader);
+        assert_eq!(cluster.command(leader, epoch, b"later"), answer, "{idle}");
+    }
+}
+
+/// The last sample stamps an entry between two samples, also when it ran
+/// no tick and went back: a higher sample that stamped nothing leaves no
+/// trace, in an entry, a due timer or a lease.
+#[test]
+fn a_lower_sample_replaces_a_higher_one_that_stamped_nothing() {
+    let mut cluster = Cluster::new(&config(SAME_HOST), Order::AfterEachTick);
+    let (leader, epoch) = cluster.register();
+    let at = leader as usize;
+    let start = cluster.event[at];
+    let deadline = start + 20 * SECOND;
+    assert_eq!(
+        cluster.command(leader, epoch, &deadline.to_le_bytes()),
+        APPLIED
+    );
+    cluster.event[at] = start + 10 * SECOND;
+    cluster.sample(leader);
+    cluster.event[at] = start + SECOND;
+    cluster.sample(leader);
+    assert_eq!(cluster.command(leader, epoch, b"x"), APPLIED);
+    assert_eq!(cluster.service(leader).commands, [start, start + SECOND]);
+    // The next renewal is due on the monotonic clock.
+    cluster.run(600);
+    let issued = cluster.lease(leader);
+    assert!(issued > start + SECOND && issued <= start + SECOND + 600 * MS);
+    // The timer waits for its own time, and fires once.
+    cluster.event[at] = deadline - 1;
+    cluster.sample(leader);
+    cluster.pump();
+    assert!(cluster.service(leader).fired.is_empty());
+    cluster.event[at] = deadline;
+    cluster.sample(leader);
+    cluster.pump();
+    cluster.run(40);
+    assert_eq!(cluster.service(leader).fired, [deadline]);
+    assert_eq!(cluster.leader(), Some(leader));
+}
+
+/// A clock that goes back: the monotonic one is counted and gives no time,
+/// and the event time never takes a stamp below the log's.
+#[test]
+fn clocks_that_go_back_cost_no_leader_and_no_order() {
+    let mut cluster = Cluster::new(&config(SAME_HOST), Order::AfterEachTick);
+    let (leader, epoch) = cluster.register();
+    let at = leader as usize;
+    let start = cluster.event[at];
+    let deadline = start + 2 * SECOND;
+    assert_eq!(
+        cluster.command(leader, epoch, &deadline.to_le_bytes()),
+        APPLIED
+    );
+    cluster.monotonic[at] -= 10 * MS;
+    cluster.event[at] -= 3_600 * SECOND;
+    cluster.run(9);
+    assert_eq!(cluster.nodes[at].timed().clock_backwards(), 9);
+    cluster.run(200);
+    assert_eq!(cluster.nodes[at].timed().clock_backwards(), 9);
+    assert_eq!(cluster.leader(), Some(leader));
+    assert_eq!(cluster.command(leader, epoch, b"x"), APPLIED);
+    assert_eq!(cluster.service(leader).commands, [start, start]);
+    assert!(cluster.service(leader).fired.is_empty());
+    // The clock is right again.
+    cluster.event[at] = deadline;
+    cluster.sample(leader);
+    cluster.pump();
+    cluster.run(40);
+    assert_eq!(cluster.service(leader).fired, [deadline]);
+}
+
+/// A new leader whose clock is behind the log's time: it fires what is due
+/// by the log's time and renews the lease at it, not at its own reading.
+#[test]
+fn a_leader_behind_the_log_uses_the_logs_time() {
+    let mut cluster = Cluster::new(&config(SAME_HOST), Order::AfterEachTick);
+    let (leader, epoch) = cluster.register();
+    let at = leader as usize;
+    let start = cluster.event[at];
+    let ahead = start + 3 * SECOND;
+    // Its clock runs ahead and stamps an entry, then it goes down before
+    // its next sample, so it does not fire the timer.
+    cluster.event[at] = ahead;
+    cluster.sample(leader);
+    let deadline = start + 2 * SECOND;
+    assert_eq!(
+        cluster.command(leader, epoch, &deadline.to_le_bytes()),
+        APPLIED
+    );
+    cluster.down = Some(leader);
+    cluster.last_leader = None;
+    let next = cluster.elect();
+    assert_ne!(next, leader);
+    cluster.run(600);
+    assert!(cluster.event[next as usize] < deadline);
+    assert_eq!(cluster.service(next).fired, [ahead]);
+    assert_eq!(cluster.lease(next), ahead);
 }
