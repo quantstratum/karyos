@@ -235,6 +235,11 @@ fn a_key_of_io_with_the_wrong_type_is_refused() {
             "an array of strings",
         ),
         ("[io]\nrequire = [1]\n", "io.require", "an array of strings"),
+        (
+            "[io]\nmulticast_loopback = \"no\"\n",
+            "io.multicast_loopback",
+            "a boolean",
+        ),
     ] {
         assert_eq!(
             IoSchema::core().load(text),
@@ -312,6 +317,7 @@ fn a_backend_registered_twice_or_badly_named_is_refused() {
     named!(Digit, "1nic");
     named!(Backend, "backend");
     named!(Require, "require");
+    named!(Loopback, "multicast_loopback");
     for refused in [
         schema.register::<Empty>(),
         schema.register::<Upper>(),
@@ -319,6 +325,7 @@ fn a_backend_registered_twice_or_badly_named_is_refused() {
         schema.register::<Digit>(),
         schema.register::<Backend>(),
         schema.register::<Require>(),
+        schema.register::<Loopback>(),
     ] {
         assert!(
             matches!(refused, Err(RegisterError::InvalidName(_))),

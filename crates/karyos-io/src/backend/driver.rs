@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unstable until R-CORE-26. What the driver asks of a backend beyond the
-//! data calls of [`TxBackend`] and [`RxBackend`] (`quantstratum-docs:
+//! What the driver asks of a backend beyond the data calls of [`TxBackend`]
+//! and [`RxBackend`] (`quantstratum-docs:
 //! karyos/adr/0145-a-driver-and-daemon-over-one-backend-type.md`;
 //! karyos#1566).
 //!
@@ -35,14 +35,40 @@
 //! [`FlushRequest`](super::FlushRequest), [`Commit`](super::Commit),
 //! [`Exposure`](super::Exposure), [`Handoff`](super::Handoff), [`Seats`],
 //! [`TxEntry`](super::TxEntry) and [`TxEvent`](super::TxEvent). A new field or
-//! value there would be one that the other side passes over in silence.
+//! value there would be one that the other side passes over in silence. So are
+//! [`CommitRejected`](super::CommitRejected),
+//! [`BorrowRejected`](super::BorrowRejected) and
+//! [`RecvResult`](crate::sockets::ops::RecvResult).
+//!
+//! Most types are `Copy`, among them the capability snapshot, the requests and the
+//! errors, and to take that away is a new major. So none of them gets a field that
+//! owns memory, such as a `String` or a `Vec`: what needs one comes with a new
+//! method that has a default.
+//!
+//! **Where the items stand.** Most are here and in [`backend`](super). Some that
+//! the signatures lead to are elsewhere, and their paths belong to the contract too:
+//! [`MulticastConfig`] and [`EtfDrainError`] in
+//! [`sockets::endpoint`](crate::sockets::endpoint), [`ErrEntry`] and
+//! [`TxtimeCode`](crate::sockets::errqueue::TxtimeCode) in
+//! [`sockets::errqueue`](crate::sockets::errqueue), [`Errno`], [`SharedRecv`] and
+//! `RecvResult` in [`sockets::ops`](crate::sockets::ops), and
+//! [`ReadLease`](karyos_sys::log_buffer::ReadLease) and
+//! [`LeaseCopyError`](karyos_sys::log_buffer::LeaseCopyError) in `karyos_sys`. The
+//! rest of those modules is no part of it.
 //!
 //! **The version.** The contract has a version of its own, [`SERVED_CONTRACT`]
 //! ([`ContractVersion`] says what raises it). A backend names the one it is
 //! written for in [`Backend::CONTRACT`], and a driver over a backend that does
-//! not fit does not build. Version 1.0 is not released yet (R-CORE-26), which
-//! [`SERVED_CONTRACT_RELEASED`] says. Until then a release may change every
-//! item here, so an implementation pins the exact version of this crate.
+//! not fit does not build.
+//!
+//! **The promise.** Over the releases of this crate that serve the same major, a
+//! backend that keeps the rules still builds and still works, without a change of
+//! its sources (ADR-0147 rule 6). [`SERVED_CONTRACT_RELEASED`] says whether the served
+//! version is released: only a released one promises this. A release can bring a
+//! new major, also while the crates are alpha, and its changelog says what a
+//! backend must change. The version of this crate is another one and says nothing
+//! of the contract. The driver, the daemon and how a binary makes them have no
+//! such promise.
 
 mod boxed;
 mod capabilities;
@@ -68,13 +94,14 @@ use super::{
     RxBackend, TxBackend, TxQueueConfig, TxQueueId, TxReport,
 };
 use crate::sockets::endpoint::{
-    DEFAULT_MAX_QUEUES, DEFAULT_MAX_ROUTES, DEFAULT_TX_SLOTS, EtfDrainError, MulticastConfig,
+    DEFAULT_MAX_QUEUES, DEFAULT_MAX_ROUTES, DEFAULT_MULTICAST_TTL, DEFAULT_TX_SLOTS, EtfDrainError,
+    MulticastConfig,
 };
 use crate::sockets::errqueue::ErrEntry;
 use crate::sockets::ops::{Errno, SharedRecv};
 
-/// Unstable until R-CORE-26. A backend as the driver's conductor uses it:
-/// one value for each driver, which opens, resets and retires endpoints.
+/// A backend as the driver's conductor uses it: one value for each driver,
+/// which opens, resets and retires endpoints.
 ///
 /// **Thread.** Every method runs on the conductor's thread, and so does the
 /// drop of an endpoint. None waits: [`reset`](Self::reset) and
@@ -146,8 +173,10 @@ pub trait Backend: 'static {
     ///
     /// # Errors
     ///
-    /// Returns an [`OpenError`]; nothing stays open then. An address that an
-    /// older half may still use is refused. An address in use is
+    /// Returns an [`OpenError`]; nothing stays open then. A request with both
+    /// `multicast` and `group_tx`, or with `etf_route` and one of them, is
+    /// [`OpenError::InvalidConfig`]. An address that an older half may still use is
+    /// refused. An address in use is
     /// [`OpenError::Os`] with `EADDRINUSE`
     /// ([`OpenError::address_in_use`]), and nothing else is: only for that
     /// error does the driver try a reopen again or call an add retryable.
@@ -177,8 +206,11 @@ pub trait Backend: 'static {
     /// report and empties it after every call.
     ///
     /// An item that a flush reported `Submitted`, and whose release the backend
-    /// has seen by now, also after [`Seat::close`], was sent: no report has it
-    /// again. One without that evidence comes back as
+    /// has seen by now, also after [`Seat::close`], is in no report again. That says
+    /// that its storage is free, not that the datagram was sent or arrived: a
+    /// cancelled or failed operation releases its storage too
+    /// ([`TxItemOutcome::Submitted`](super::TxItemOutcome::Submitted)). One without
+    /// that evidence comes back as
     /// [`TxItemOutcome::Unknown`](super::TxItemOutcome::Unknown) when the
     /// device under it ends with the reset. When the device goes on, for example
     /// because other endpoints use the same port, the report may leave such an
@@ -208,6 +240,11 @@ pub trait Backend: 'static {
     /// whose endpoints never find their own address in use need not take port 0
     /// either.
     ///
+    /// The request has the `group_tx` that the endpoint had, and in `local` the
+    /// scope ID that the first request had, whatever scope the backend reported with
+    /// the bound address. The backend looks for the interface again and can refuse
+    /// now what it took at the open.
+    ///
     /// An endpoint keeps its share of the backend, such as its queues, from its
     /// open to its end, also during a reset. So a reopen does not answer
     /// [`OpenError::NoCapacity`] for what the endpoint had before.
@@ -224,7 +261,7 @@ pub trait Backend: 'static {
     ) -> Result<Seats<Self>, OpenError>;
 
     /// Retires a joined endpoint for good, one step at a time, as
-    /// [`reset`](Self::reset) does.
+    /// [`reset`](Self::reset) does, with the same rules for the report.
     ///
     /// # Errors
     ///
@@ -263,21 +300,21 @@ pub trait Backend: 'static {
     /// for good. `None`, the default, waits without a bound. The driver asks
     /// once, when it starts.
     ///
-    /// The driver adds up its clock from one duty cycle to the next, from the
-    /// first one that finds the half out: a clock that steps back adds nothing,
-    /// and one that jumps ahead counts. A half that arrived in time is served
-    /// first, however late the duty cycle is. The endpoint fails at the earliest
-    /// in the duty cycle after that first one, also with a bound of zero. In
-    /// Shared mode the agents have run by then, so zero suits that mode alone.
+    /// This wait never fails an endpoint before the bound has passed on the driver's
+    /// clock since the driver wanted the half back, and a half that arrived in time
+    /// is served first. An agent that is only slow to open a seat, of an endpoint that
+    /// nobody wants back, has no bound. A bound of zero suits Shared mode alone,
+    /// where the agents run before the driver looks again.
     ///
-    /// The time also counts while the agent has no room for the call, or has not
-    /// opened its seat yet. It starts again when the agent has opened the seat,
-    /// or, while there is no room for the call, has taken a command, also when
-    /// others have filled its queue again: such an agent works, and has the whole
-    /// bound for the next step. One that hangs fails the endpoint one bound after
-    /// the last such sign. An agent that is only slow to open a seat, of an
-    /// endpoint that nobody wants back, has no bound. A reset that an agent asked
-    /// for counts as wanted until no agent is in its way.
+    /// How the driver counts beyond that is no part of the contract, and a later
+    /// release can give an agent more time. Today it adds up its clock from one
+    /// duty cycle to the next, from the first one that finds the half out: a clock
+    /// that steps back adds nothing, and one that jumps ahead counts. The time also
+    /// counts while the agent has no room for the call, or has not opened its seat
+    /// yet. It starts again when the agent has opened the seat, or, while there is
+    /// no room for the call, has taken a command, also when others have filled its
+    /// queue again. A reset that an agent asked for counts as wanted until no agent
+    /// is in its way.
     ///
     /// After the bound the driver drops the endpoint, while its agent can still
     /// use the half or open the seat. It calls the half back as soon as it can,
@@ -299,7 +336,8 @@ pub trait Backend: 'static {
     /// does not wait for it. With `false` it waits.
     ///
     /// A backend that answers `true` must also answer
-    /// [`path_interface`](Self::path_interface), and
+    /// [`interface_index`](Self::interface_index) and
+    /// [`route_interface`](Self::route_interface), and
     /// [`owns_address`](Self::owns_address) for paired paths.
     ///
     /// The answer does not change during the life of the value.
@@ -309,52 +347,45 @@ pub trait Backend: 'static {
     }
 
     /// Unstable until R-CORE-26. Whether this backend owns `address` as a
-    /// local interface address. `false`, the default, means known to be
-    /// absent; paired-paths admission refuses a non-unspecified source
-    /// address, and [`SocketOps::owns_address`](crate::sockets::ops::SocketOps::owns_address)
-    /// treats every bind error except `AddrNotAvailable` as owned.
+    /// local interface address. The default checks the host with
+    /// [`SocketOps::owns_address`](crate::sockets::ops::SocketOps::owns_address),
+    /// treating every bind error except `AddrNotAvailable` as owned.
     #[must_use]
     fn owns_address(&self, address: std::net::IpAddr) -> bool {
-        let _ = address;
-        false
+        crate::sockets::ops::owns_address_with(address, std::net::UdpSocket::bind)
     }
 
-    /// Unstable until R-CORE-26. The name of the interface owning
-    /// `address`, or, when `address` is unspecified, the interface of the
-    /// route to `target`. `None`, the default, when it cannot be resolved.
+    /// Unstable until R-CORE-26. The interface that has `address`.
+    /// Defaults to querying the host's interfaces.
     #[must_use]
-    fn path_interface(
-        &self,
-        address: std::net::Ipv4Addr,
-        target: std::net::Ipv4Addr,
-    ) -> Option<String> {
-        let _ = (address, target);
-        None
+    fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
+        crate::sockets::path_interface::interface_index(address)
+    }
+
+    /// Unstable until R-CORE-26. The interface over which a datagram to
+    /// `target` leaves. Defaults to querying the host's routing table.
+    #[must_use]
+    fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {
+        crate::sockets::path_interface::route_interface(target)
     }
 
     /// Unstable until R-CORE-26. Whether this backend supports ETF
-    /// scheduled transmission (`SO_TXTIME` or equivalent). With `false`,
-    /// the default, ETF declarations are refused as unavailable.
+    /// scheduled transmission (`SO_TXTIME` or equivalent). Defaults to
+    /// `cfg!(target_os = "linux")`.
     #[must_use]
     fn etf_supported(&self) -> bool {
-        false
-    }
-
-    /// Unstable until R-CORE-26. The interface identifier of `address`, for
-    /// ETF queue admission: a number that the backend chooses, the same for
-    /// every address of one interface and different between interfaces; for
-    /// sockets it is the index of the operating system. `None`, the
-    /// default, when no interface owns it.
-    #[must_use]
-    fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
-        let _ = address;
-        None
+        cfg!(target_os = "linux")
     }
 
     /// Whether the driver can bound when the halves expose a datagram, which a
     /// managed guard needs (ADR-0128, ADR-0149). With `false`, the default, the
     /// driver refuses each network publication that names a managed guard. Local
     /// guards, and a managed guard over local streams alone, do not need it.
+    ///
+    /// On a host that is not Linux the driver refuses such a publication whatever
+    /// the backend answers: its gate has no clock there yet and would never permit
+    /// a send. A backend may answer `true` there all the same. A later release can
+    /// then serve it.
     ///
     /// `true` promises, for every route on which a TX half can send, also after
     /// a reopen:
@@ -365,6 +396,8 @@ pub trait Backend: 'static {
     /// - [`Handoff::t0`](super::Handoff::t0) and
     ///   [`Handoff::t1`](super::Handoff::t1) are times of the clock that
     ///   [`host_monotonic_ns`](karyos_sys::host_clock::host_monotonic_ns) reads.
+    ///   That function belongs to the contract, although no signature leads to it:
+    ///   its path and its clock stay for the whole major.
     ///   `t0` lies between the check of the gate and the operation that exposes,
     ///   and `t1` is read right after that operation returned. The gate measures
     ///   from its own reading in the check, so an earlier delay is not hidden.
@@ -449,9 +482,8 @@ pub trait Backend: 'static {
     }
 }
 
-/// Unstable until R-CORE-26. The place of one half: it travels to the
-/// thread of the agent that will hold the half, which the half itself never
-/// leaves.
+/// The place of one half: it travels to the thread of the agent that will hold
+/// the half, which the half itself never leaves.
 pub trait Seat: Send + 'static {
     /// The half.
     type Half: 'static;
@@ -478,8 +510,8 @@ pub trait Seat: Send + 'static {
     /// ([`TxBackend::poll_completions`]) any more. The backend looks for the
     /// release of what was still in flight itself, in [`Backend::reset`] or
     /// [`Backend::retire`], and [`Progress::NotYet`] gives the device the time
-    /// for it. A frame whose release is seen by then is not reported. Only one
-    /// without that evidence is, as
+    /// for it. A frame whose release is seen by then is not reported, whether it was
+    /// sent or not. Only one without that evidence is, as
     /// [`TxItemOutcome::Unknown`](super::TxItemOutcome::Unknown).
     ///
     /// When the RX half closes, handles of [`RxHalf::share_recv`] can still
@@ -499,14 +531,14 @@ pub trait Seat: Send + 'static {
     fn close(half: Self::Half) -> Self::Back;
 }
 
-/// Unstable until R-CORE-26. What the TX half of a backend gives back.
+/// What the TX half of a backend gives back.
 pub type TxBack<B> = <<B as Backend>::TxSeat as Seat>::Back;
 
-/// Unstable until R-CORE-26. What the RX half of a backend gives back.
+/// What the RX half of a backend gives back.
 pub type RxBack<B> = <<B as Backend>::RxSeat as Seat>::Back;
 
-/// Unstable until R-CORE-26. The seats of one epoch of an endpoint, and its
-/// capabilities, which the conductor needs before a half exists.
+/// The seats of one epoch of an endpoint, and its capabilities, which the
+/// conductor needs before a half exists.
 #[derive(Debug)]
 pub struct Seats<B: Backend + ?Sized> {
     /// The seat for the sender agent.
@@ -517,8 +549,7 @@ pub struct Seats<B: Backend + ?Sized> {
     pub capabilities: CapabilitySnapshot,
 }
 
-/// Unstable until R-CORE-26. How far one call of [`Backend::reset`] or
-/// [`Backend::retire`] came.
+/// How far one call of [`Backend::reset`] or [`Backend::retire`] came.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum Progress {
@@ -538,26 +569,37 @@ pub enum Progress {
     /// later one may give the endpoint up.
     ///
     /// When the driver stops there is no next duty cycle. It then asks all its
-    /// endpoints again once per millisecond, after a call of
-    /// [`Backend::poll`], and waits for the longest of these bounds. Meanwhile
-    /// it serves no client and its heartbeat stands still, so clients can take
-    /// it for dead. A short bound keeps a stop short.
+    /// endpoints again and again, each time after a call of [`Backend::poll`],
+    /// and waits for the longest of these bounds. It pauses between two rounds;
+    /// how long is no part of the contract (today it is one millisecond).
+    /// Meanwhile it serves no client and its heartbeat stands still, so clients
+    /// can take it for dead. A short bound keeps a stop short.
     NotYet,
     /// Finished.
     Done,
 }
 
-/// Unstable until R-CORE-26. What the driver chooses for one endpoint;
-/// everything else is configuration of the backend.
+/// What the driver chooses for one endpoint; everything else is configuration
+/// of the backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EndpointRequest {
     /// The local address; port 0 lets the backend choose. A reopen names the
     /// address that the endpoint had.
     pub local: SocketAddr,
-    /// The multicast group, if any.
+    /// The multicast group that the endpoint joins, if any. It also says how the
+    /// endpoint sends to groups, to this one and to others: with this TTL and this
+    /// loopback, and over the interface of the join when the membership selects one, by
+    /// a specified address or an index other than 0. When it selects none, the backend
+    /// may choose the interface, subject to the scope of the destination. A request
+    /// with [`group_tx`](Self::group_tx) too is refused.
     pub multicast: Option<MulticastConfig>,
-    /// The endpoint carries timed queues (ADR-0109). Unicast only.
+    /// The endpoint sends to multicast groups without joining one, and how
+    /// ([`GroupTx`]). `None` with no `multicast` either: it sends to no group, and
+    /// [`TxHalf::add_route`] refuses one.
+    pub group_tx: Option<GroupTx>,
+    /// The endpoint carries timed queues (ADR-0109). Unicast only: a request with
+    /// `multicast` or `group_tx` too is refused.
     pub etf_route: bool,
     /// TX slots. A new endpoint can begin with fewer free ones, as [`Backend`]
     /// says. The table sizes stay the same over a reopen.
@@ -572,13 +614,14 @@ pub struct EndpointRequest {
 }
 
 impl EndpointRequest {
-    /// Unstable until R-CORE-26. A unicast endpoint at `local` with the
-    /// default table sizes and no required capability.
+    /// A unicast endpoint at `local` with the default table sizes and no
+    /// required capability.
     #[must_use]
     pub const fn new(local: SocketAddr) -> Self {
         Self {
             local,
             multicast: None,
+            group_tx: None,
             etf_route: false,
             tx_slots: DEFAULT_TX_SLOTS,
             max_queues: DEFAULT_MAX_QUEUES,
@@ -588,9 +631,86 @@ impl EndpointRequest {
     }
 }
 
-/// Unstable until R-CORE-26. The TX half of an endpoint as the sender agent
-/// uses it: the data calls of [`TxBackend`] and the routes and queues they
-/// need.
+/// How an endpoint sends to multicast groups that it does not join (ADR-0150).
+///
+/// It holds for every datagram that the endpoint sends to a group, on every
+/// route and queue. It changes nothing for unicast datagrams of the same
+/// endpoint.
+///
+/// **The interface** is that of [`EndpointRequest::local`]:
+///
+/// - With a specified address, the backend chooses at the open one interface of
+///   its own that has this address, in IPv4 and in IPv6. Every datagram for a
+///   group leaves over it, with the address as its source. Neither a routing
+///   table nor the group changes that. If more than one interface has the
+///   address, which one is chosen is not promised. If none has it, the request
+///   is refused.
+/// - A scope ID other than 0 in an IPv6 address names the interface by its index,
+///   also with the unspecified address. The request is refused if that interface
+///   does not have the specified address. A link-local address needs a scope ID:
+///   without one a backend may refuse the request.
+/// - With the unspecified address and no scope ID, the backend decides the
+///   interface and the source address.
+///
+/// The source port is the bound port of the endpoint.
+///
+/// An interface fixed by a specified local address or a nonzero local scope ID
+/// stays fixed for the epoch, also when the address moves to another interface or
+/// goes away. A specified local address stays the source address. With an
+/// unspecified local address, the backend may select the source address for each
+/// datagram. Without either constraint, it may also select the interface for each
+/// datagram, subject to the scope of the destination. If sending under these
+/// constraints becomes impossible, it fails as any send does. A reopen resolves
+/// the interface again.
+///
+/// **No membership.** Sending to a group needs no join, for no group. The backend
+/// joins none for this. It is not promised that nothing sent to a group arrives
+/// at the endpoint: the driver drops what is not for it.
+///
+/// A backend that does not support what the request asks refuses the open or the
+/// reopen with [`OpenError::InvalidConfig`] and a `field` that begins with
+/// `group_tx`. It never opens the endpoint with other values. A failure of the
+/// system is reported as in every open, for example as [`OpenError::Os`]. What
+/// concerns one group alone is refused by [`TxHalf::add_route`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GroupTx {
+    /// TTL (IPv4) or hop limit (IPv6) of the datagrams. With 0 none leaves the
+    /// host.
+    pub ttl: u8,
+    /// Whether datagrams that this endpoint sends can also reach receivers on the
+    /// chosen interface within the networking domain of the backend: for sockets,
+    /// those of the host. With `true` they are eligible for it, and the ordinary
+    /// rules of reception and loss apply. With `false` they are not delivered
+    /// there; on an interface that is itself the loopback of the host, nothing is
+    /// promised for `false`.
+    ///
+    /// A backend that cannot deliver them refuses `true`. One in whose domain no
+    /// such receiver can exist during the epoch has nothing to deliver and may
+    /// take it. That a device belongs to one process does not show this: the same
+    /// backend can have a subscription.
+    pub loopback: bool,
+}
+
+impl GroupTx {
+    /// TTL 1 and loopback on.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            ttl: DEFAULT_MULTICAST_TTL,
+            loopback: true,
+        }
+    }
+}
+
+impl Default for GroupTx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The TX half of an endpoint as the sender agent uses it: the data calls of
+/// [`TxBackend`] and the routes and queues they need.
 ///
 /// Every call runs on the thread of the agent that holds the half, and none
 /// waits.
@@ -611,6 +731,16 @@ pub trait TxHalf: TxBackend {
     fn failure(&self) -> Option<BackendFailure>;
 
     /// Adds a route to `destination`.
+    ///
+    /// A multicast group needs an endpoint that was opened with
+    /// [`EndpointRequest::group_tx`] or [`EndpointRequest::multicast`]. With
+    /// neither, the answer is [`RouteError::Unsupported`]. The endpoint does not
+    /// need to have joined this group.
+    ///
+    /// A scope ID other than 0 in the group must name the interface that is fixed for
+    /// the epoch. If the request fixed none, it selects the interface for this route.
+    /// A backend that cannot do that, or a scope ID that names another interface, is
+    /// `Unsupported`.
     ///
     /// # Errors
     ///
@@ -636,7 +766,14 @@ pub trait TxHalf: TxBackend {
 
     /// Returns the pending items of `queue` with `QueueClosed`, up to the
     /// report capacity, then closes it; call again while `more` is true.
-    /// Until then the queue takes no claim, commit or flush.
+    /// From the first call on the queue takes no claim, commit or flush: each is
+    /// refused with `UnknownQueue`, and no gate is asked.
+    ///
+    /// `more` is true exactly when pending items remain, and then `returned` is
+    /// positive. Submitted items do not delay the close. They remain the endpoint's
+    /// responsibility under [`poll_completions`](TxBackend::poll_completions), reset
+    /// and retirement. Closing the queue does not release their storage, and their
+    /// completions change nothing in a queue that is opened later.
     ///
     /// # Errors
     ///
@@ -661,6 +798,10 @@ pub trait TxHalf: TxBackend {
     /// it wrote. The default refuses: only a backend with the timed route
     /// has them.
     ///
+    /// The entries have the form of the Linux error queue, and until now only the
+    /// sockets backend has them. A second form, for a device that tells of its
+    /// drops in another way, can come beside this one as a method with a default.
+    ///
     /// # Errors
     ///
     /// [`EtfDrainError::Queue`] with `NotActive`, `UnknownQueue`, or
@@ -677,13 +818,15 @@ pub trait TxHalf: TxBackend {
 
     /// `CLOCK_TAI` now, in nanoseconds, as the flushes of a timed queue
     /// read it (ADR-0109 point 3). The default has no such clock: `None`.
+    ///
+    /// Until now only the sockets backend has one. A timed route with another
+    /// clock can come beside this as a method with a default.
     fn tai_now_ns(&mut self) -> Option<u64> {
         None
     }
 }
 
-/// Unstable until R-CORE-26. The RX half of an endpoint as the receiver
-/// agent uses it.
+/// The RX half of an endpoint as the receiver agent uses it.
 ///
 /// Every call runs on the thread of the agent that holds the half, and none
 /// waits.

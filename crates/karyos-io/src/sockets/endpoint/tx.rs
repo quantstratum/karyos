@@ -440,6 +440,18 @@ impl TxCore {
         if destination.is_ipv4() != self.config.local.is_ipv4() {
             return Err(RouteError::FamilyMismatch);
         }
+        if destination.ip().is_multicast() {
+            // Only an endpoint that was opened for it has the interface, the TTL
+            // and the loopback of its sends to groups (ADR-0150).
+            if self.config.multicast.is_none() && self.config.group_tx.is_none() {
+                return Err(RouteError::Unsupported);
+            }
+            if let std::net::SocketAddr::V6(group) = destination
+                && !ops.serves_scope(&group)
+            {
+                return Err(RouteError::Unsupported);
+            }
+        }
         if !self.routes.has_free() {
             return Err(RouteError::RouteLimit);
         }
@@ -1317,6 +1329,8 @@ impl Drop for TxCore {
 
 /// Why an etf queue's error queue was not drained
 /// ([`SocketsTx::drain_etf`](super::SocketsTx::drain_etf)).
+///
+/// Part of the backend contract ([`backend::driver`](crate::backend::driver)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EtfDrainError {

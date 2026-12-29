@@ -25,7 +25,7 @@
 //!   its log with an L_send reservation (S2 2.1), so a publisher never
 //!   overruns what the sender has not sent.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 
 use crate::embedded::StreamTerms;
@@ -38,6 +38,7 @@ use karyos_sys::submission_frontier::SubmissionFrontier;
 
 use super::{NetworkPublicationState, SenderChannel};
 use karyos_io::lanes::routes::MAX_ROUTES;
+use karyos_io::sockets::endpoint::DEFAULT_MULTICAST_TTL;
 
 use crate::agents::EndpointId;
 use crate::agents::data::{GuardSpec, Outbound};
@@ -73,6 +74,13 @@ pub(crate) fn skew_ns(channel: &UdpConfig) -> Result<Option<u64>, DriverError> {
 /// `control-mode=dynamic` channel is served only when `dynamic` (its
 /// publication carries an allowlist): its endpoint binds `control`, where
 /// receivers register, and it has no destination until one joins.
+///
+/// A multicast address is served in `group` only: anywhere else the endpoint
+/// would not be opened to send to groups (ADR-0150).
+///
+/// The scope ID of an IPv6 group names the interface, so it goes into the
+/// address to bind, which an `interface` parameter cannot give one: a
+/// link-local `interface` needs it.
 fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), DriverError> {
     if let Destination::PairedPaths { endpoints } = &channel.destination {
         return paired_route(channel, endpoints);
@@ -80,7 +88,7 @@ fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), 
     let destination = match &channel.destination {
         // Port 0 asks a subscription for an ephemeral port; a publication
         // cannot send to it (karyos#656).
-        Destination::Unicast(address) if address.port() == 0 => {
+        Destination::Unicast(address) if address.port() == 0 || address.ip().is_multicast() => {
             return Err(DriverError::UnsupportedChannel);
         }
         Destination::Unicast(address) => *address,
@@ -94,9 +102,15 @@ fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), 
             destinations,
             control: None,
             mode: ControlMode::Manual,
-        } if channel.paths.is_empty() => *destinations
-            .first()
-            .ok_or(DriverError::UnsupportedChannel)?,
+        } if channel.paths.is_empty()
+            && !destinations
+                .iter()
+                .any(|destination| destination.ip().is_multicast()) =>
+        {
+            *destinations
+                .first()
+                .ok_or(DriverError::UnsupportedChannel)?
+        }
         // Dynamic registration: only with an allowlist (ADR-0082, decision
         // 1), with no listed destination, no redundant path and no
         // interface other than `control`'s (design 3.2; karyos#644). Only
@@ -108,6 +122,7 @@ fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), 
             mode: ControlMode::Dynamic,
         } if dynamic => {
             if control.port() == 0
+                || control.ip().is_multicast()
                 || !destinations.is_empty()
                 || !channel.paths.is_empty()
                 || channel.interface.is_some()
@@ -148,7 +163,23 @@ fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), 
         None if destination.is_ipv4() => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         None => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
-    Ok((destination, vec![(SocketAddr::new(ip, 0), destination)]))
+    let bind = match (ip, destination) {
+        (IpAddr::V6(ip), SocketAddr::V6(group)) if group.ip().is_multicast() => {
+            SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, group.scope_id()))
+        }
+        _ => SocketAddr::new(ip, 0),
+    };
+    Ok((destination, vec![(bind, destination)]))
+}
+
+/// The TTL of what a publication on `channel` sends to its multicast group:
+/// its `ttl`, else 1 (karyos#1709). `None` for a channel without a group.
+pub(super) const fn group_ttl(channel: &UdpConfig) -> Option<u8> {
+    match channel.destination {
+        Destination::Multicast { ttl: Some(ttl), .. } => Some(ttl),
+        Destination::Multicast { ttl: None, .. } => Some(DEFAULT_MULTICAST_TTL),
+        _ => None,
+    }
 }
 
 /// Each paired path's source address belongs to an interface of this host
@@ -204,7 +235,7 @@ fn paired_route(
         let Interface::Address(ip) = interface else {
             return Err(DriverError::UnsupportedChannel);
         };
-        if ip.is_ipv4() != endpoint.is_ipv4() {
+        if ip.is_ipv4() != endpoint.is_ipv4() || endpoint.ip().is_multicast() {
             return Err(DriverError::UnsupportedChannel);
         }
         paths.push((SocketAddr::new(*ip, 0), *endpoint));
@@ -319,11 +350,25 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`EmbeddedDriver::network_publication_state`]. Removing the
     /// aggregate stops it.
     ///
+    /// On a manual multi-destination channel (`control-mode=manual`), each
+    /// destination must be a distinct receiver driver (karyos#1607): an
+    /// optional second destination at the same receiver driver adds no
+    /// second receiver (only a second copy of each message to the same
+    /// image) and increments `network duplicate receiver`; a required
+    /// second destination at the same receiver driver is refused and never
+    /// joins.
+    ///
     /// # Errors
     ///
     /// [`DriverError::NetworkUnavailable`] without a network,
     /// [`DriverError::UnsupportedChannel`] (`fc=tagged:0` included: a
-    /// tagged group is never 0), [`DriverError::NetworkEndpoint`],
+    /// tagged group is never 0, and a multicast address anywhere but in
+    /// `group`), [`DriverError::GroupTxUnsupported`] for a channel to a
+    /// group if the backend cannot send as it asks, if no interface has the
+    /// address of `interface`, or if the group's scope ID names another one,
+    /// [`DriverError::GroupTxConflict`] if its send endpoint has a fixed port
+    /// where one with other multicast settings is open,
+    /// [`DriverError::NetworkEndpoint`],
     /// [`DriverError::NetworkBusy`], [`DriverError::ExportIdsExhausted`] and
     /// the errors of [`EmbeddedDriver::add_aggregate`]. Nothing is left
     /// configured on error. The key of a removed network publication stays
@@ -376,6 +421,18 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// bound the sender and are never removed, and the others are optional
     /// (ADR-0056, ADR-0082; design MD-11, MD-17; karyos#630). `roles`
     /// gives the strategy and any required or tagged receiver ids.
+    ///
+    /// Each destination must be a distinct receiver driver (karyos#1607).
+    /// If two destinations (or a required destination after another) belong
+    /// to the same receiver driver, a required second destination is
+    /// refused, `network duplicate receiver` grows, and the publication
+    /// stays `NotJoined`; an optional second destination is served as a
+    /// duplicate copy to the same image and also increments `network
+    /// duplicate receiver`. `network duplicate receiver` counts once for an
+    /// optional destination when it binds and once per message for a refused
+    /// required one. Order matters: if the optional destination joins
+    /// first, the required one at the same receiver is refused and the
+    /// publication never opens.
     ///
     /// # Errors
     ///
@@ -512,7 +569,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ///
     /// [`DriverError::ManagedRouteUnsupported`] for a managed guard over a
     /// backend that does not bound its handoffs
-    /// ([`Backend::supports_managed_guards`]), and
+    /// ([`Backend::supports_managed_guards`]), and over any backend on a host
+    /// that is not Linux, and
     /// those of [`EmbeddedDriver::add_network_publication`], of
     /// [`EmbeddedDriver::guard_stream`] and of
     /// [`EmbeddedDriver::register_guard_sender`]. Nothing is left
@@ -648,7 +706,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             return Err(DriverError::NetworkUnavailable);
         };
         // A managed guard needs a backend that bounds its handoffs (design §4,
-        // ADR-0149): refused before a lane exists.
+        // ADR-0149), and a host clock for the gate: refused before a lane exists.
         if guard.is_some_and(|guard| self.guards.lease(guard.guard).is_some())
             && !net.carries_managed_guards()
         {
@@ -746,16 +804,20 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 reason: crate::error::TimedNetworkUnsupported::EtfWithoutRoute,
             });
         }
-        let mut etf = None;
-        if let Some(options) = timed {
-            let liveness = self.config.network.map(|network| {
-                (
-                    network.agents.image_liveness_timeout,
-                    network.agents.sender_heartbeat_interval,
-                )
-            });
-            etf = timed_supported(channel, options, liveness, net.backend())?;
-        }
+        // The etf queue is looked up here alone: a second answer could be none,
+        // and the frames would then leave without their time.
+        let etf = match timed {
+            Some(options) => {
+                let liveness = self.config.network.map(|network| {
+                    (
+                        network.agents.image_liveness_timeout,
+                        network.agents.sender_heartbeat_interval,
+                    )
+                });
+                timed_supported(channel, options, liveness, net.backend())?
+            }
+            None => None,
+        };
         // Redundant paths need sockets isolated per interface; without it
         // they are refused and counted, as for subscriptions.
         if !channel.paths.is_empty() && !net.paths_isolated() {
@@ -893,6 +955,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             destinations: destinations.0,
             required_destinations: destinations.1,
             binds,
+            group_ttl: group_ttl(channel),
             paired: matches!(channel.destination, Destination::PairedPaths { .. }),
             reliable: channel.reliable,
             quanta,
@@ -984,10 +1047,16 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`EmbeddedDriver::network_removed_destinations`] finds the slot
     /// free.
     ///
+    /// Each destination must be a distinct receiver driver (karyos#1607):
+    /// an optional destination pointing to an already-joined receiver
+    /// driver adds no second receiver (only a duplicate copy of each
+    /// message) and increments `network duplicate receiver`.
+    ///
     /// # Errors
     ///
     /// [`DriverError::NetworkUnavailable`], [`DriverError::InvalidConfig`]
     /// for no such active network publication,
+    /// [`DriverError::UnsupportedChannel`] for a multicast group,
     /// [`DriverError::EndpointCapacity`] when its endpoint cannot hold one
     /// more route with its queues, counting the additions not answered yet
     /// (karyos#859; retryable once room is freed),
@@ -1226,6 +1295,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             destinations,
             required_destinations,
             binds,
+            group_ttl,
             paired,
             reliable,
             quanta,
@@ -1363,32 +1433,45 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             } else if paired {
                 net.hold_path_endpoint(bind)
             } else {
-                net.hold_send_endpoint(bind)
+                net.hold_send_endpoint(bind, group_ttl)
             };
             match opened {
-                Ok(endpoint) => {
-                    // A trusted publisher on port 0 may move to a new port
-                    // when a reset finds its port taken: its receivers
-                    // bind the new source through its ANNOUNCE. An
-                    // authenticated one may not: a receiver's challenge
-                    // from the new source would rebind its boot id under a
-                    // new nonce, which the publisher rule refuses
-                    // (ADR-0086 section 7), so it fails closed as before;
-                    // its shared endpoint never moves either. An etf
-                    // socket joins its endpoint's port: never moved.
-                    if auth.is_none() && etf.is_none() {
-                        net.allow_endpoint_move(endpoint);
-                    } else {
-                        net.pin_endpoint(endpoint);
-                    }
-                    held.push((endpoint, to));
-                }
+                Ok(endpoint) => held.push((endpoint, to)),
                 Err(error) => {
                     for (endpoint, _) in held {
                         net.release_send_endpoint(endpoint);
                     }
                     return Err(error);
                 }
+            }
+        }
+        // Checked again on what was opened: an address can have moved since the
+        // admission, and a shared endpoint is where it was opened. Paired paths
+        // have their check of the routes.
+        let paths: Vec<(EndpointId, bool)> = held
+            .iter()
+            .zip(&binds)
+            .map(|((endpoint, _), (bind, _))| (*endpoint, !bind.ip().is_unspecified()))
+            .collect();
+        if paths.len() > 1 && !paired && !net.paths_apart(&paths) {
+            for (endpoint, _) in paths {
+                net.release_send_endpoint(endpoint);
+            }
+            net.count_paths_refused();
+            return Err(DriverError::UnsupportedChannel);
+        }
+        for (endpoint, _) in paths {
+            // A trusted publisher on port 0 may move to a new port when a
+            // reset finds its port taken: its receivers bind the new source
+            // through its ANNOUNCE. An authenticated one may not: a receiver's
+            // challenge from the new source would rebind its boot id under a
+            // new nonce, which the publisher rule refuses (ADR-0086 section 7),
+            // so it fails closed as before; its shared endpoint never moves
+            // either. An etf socket joins its endpoint's port: never moved.
+            if auth.is_none() && etf.is_none() {
+                net.allow_endpoint_move(endpoint);
+            } else {
+                net.pin_endpoint(endpoint);
             }
         }
         let &(endpoint, _) = held.first().ok_or(DriverError::InvalidConfig)?;
@@ -1592,7 +1675,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 }
 
 /// Refuses what a timed network publication does not support yet (P2.11
-/// PR1).
+/// PR1), and gives the etf queue of one on the `etf` route.
+/// `interface_index` names the interface that has an address.
 fn timed_supported(
     channel: &UdpConfig,
     options: karyos_client::schedule::ScheduleOptions,
@@ -1601,19 +1685,13 @@ fn timed_supported(
 ) -> Result<Option<karyos_io::backend::EtfQueue>, DriverError> {
     use crate::error::TimedNetworkUnsupported as Unsupported;
 
+    let refused = |reason| Err(DriverError::TimedNetworkUnsupported { reason });
     if !channel.paths.is_empty() {
-        return Err(DriverError::TimedNetworkUnsupported {
-            reason: Unsupported::Routed,
-        });
+        return refused(Unsupported::Routed);
     }
-    let etf = match etf_refused(channel, options, backend) {
-        Ok(etf) => etf,
-        Err(reason) => return Err(DriverError::TimedNetworkUnsupported { reason }),
-    };
+    let etf = etf_admitted(channel, options, backend).or_else(refused)?;
     if options.domain == karyos_client::schedule::ClockDomain::Tai {
-        return Err(DriverError::TimedNetworkUnsupported {
-            reason: Unsupported::TaiDomain,
-        });
+        return refused(Unsupported::TaiDomain);
     }
     if liveness.is_some_and(|(liveness, heartbeat)| {
         // A lane's last heartbeat can come one interval before its held
@@ -1623,21 +1701,18 @@ fn timed_supported(
             .checked_add(heartbeat)
             .is_none_or(|silence| silence >= liveness)
     }) {
-        return Err(DriverError::TimedNetworkUnsupported {
-            reason: Unsupported::HorizonPastLiveness,
-        });
+        return refused(Unsupported::HorizonPastLiveness);
     }
     Ok(etf)
 }
 
-/// What refuses the `etf` route of `options` on `channel` (ADR-0109
-/// points 2 and 5), if anything, returning the validated `EtfQueue` when
-/// the `etf` route is in use: a declaration and the route go together,
-/// on a unicast destination of a backend that supports ETF, with the
-/// leaf's `delta` at most the declared advance. The priority's isolation is
-/// checked against the driver's other etf publications when the endpoint is
-/// held.
-fn etf_refused(
+/// The etf queue for the `etf` route of `options` on `channel`, `None`
+/// without that route, or what refuses it (ADR-0109 points 2 and 5): a
+/// declaration and the route go together, on a unicast destination of a
+/// backend that supports ETF, with the leaf's `delta` at most the declared
+/// advance. The priority's isolation is checked against the driver's other
+/// etf publications when the endpoint is held.
+fn etf_admitted(
     channel: &UdpConfig,
     options: karyos_client::schedule::ScheduleOptions,
     backend: &impl karyos_io::backend::driver::Backend,
@@ -1655,16 +1730,12 @@ fn etf_refused(
         {
             Err(Unsupported::EtfUnavailable)
         }
-        (advance, Some(etf)) => {
-            let Some(queue) = etf_queue(channel, backend) else {
-                return Err(Unsupported::EtfDeclarationInvalid);
-            };
-            let delta = u64::try_from(etf.delta.as_nanos()).unwrap_or(u64::MAX);
-            if delta > advance {
-                Err(Unsupported::EtfDeltaAboveAdvance)
-            } else {
-                Ok(Some(queue))
+        (advance, Some(_)) => {
+            let queue = etf_queue(channel, backend).ok_or(Unsupported::EtfDeclarationInvalid)?;
+            if u64::from(queue.delta_ns) > advance {
+                return Err(Unsupported::EtfDeltaAboveAdvance);
             }
+            Ok(Some(queue))
         }
     }
 }
@@ -1673,9 +1744,9 @@ fn etf_refused(
 /// the channel's declaration, with the index of the interface that owns
 /// the channel's `interface` address. `None` for a declaration a URI could
 /// not give (a zero `delta` or one of 2^32 ns or more, no interface
-/// address) or an address no interface of this backend owns; [`etf_refused`]
-/// refuses those. The declaration is recorded; only the priority reaches
-/// the kernel.
+/// address), or for an address that no interface of this backend owns;
+/// [`etf_admitted`] refuses those. The declaration is recorded; only the
+/// priority reaches the kernel.
 fn etf_queue(
     channel: &UdpConfig,
     backend: &impl karyos_io::backend::driver::Backend,

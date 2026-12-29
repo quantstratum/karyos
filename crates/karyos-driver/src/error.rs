@@ -248,6 +248,28 @@ pub enum DriverError {
     /// A network endpoint could not be opened or its table is full.
     #[error("network endpoint unavailable")]
     NetworkEndpoint,
+    /// The backend cannot send to multicast groups as this channel asks: over
+    /// the interface that has its `interface` address, with its `ttl` and with
+    /// the driver's loopback setting (karyos#1708, karyos#1709). Refused at the
+    /// add; nothing is sent otherwise than asked.
+    #[error("the backend cannot send to multicast groups as asked: {field}")]
+    GroupTxUnsupported {
+        /// The part of the request that the backend refused.
+        field: &'static str,
+    },
+    /// A send endpoint on a fixed port is open with other multicast settings
+    /// (`ttl`, loopback, or none): one socket has one set of them, and two
+    /// cannot have the port.
+    #[error("the endpoint at {local} sends to multicast groups with other settings")]
+    GroupTxConflict {
+        /// The local address asked for.
+        local: std::net::SocketAddr,
+    },
+    /// A second subscription of one endpoint and stream with a NAK control group
+    /// asks for another `ttl` than the first: they share the endpoint that
+    /// sends their NAKs to that group (karyos#1709).
+    #[error("the stream is already subscribed with another multicast ttl")]
+    MulticastTtlMismatch,
     /// A path of a paired unicast paths channel names an interface address
     /// this host does not have (`EADDRNOTAVAIL` at its bind), refused at
     /// channel admission (karyos#1043). With a backend other than the default
@@ -349,19 +371,18 @@ pub enum DriverError {
     /// A control-channel limit or size is invalid.
     #[error("invalid driver configuration")]
     InvalidConfig,
-    /// Unstable until R-CORE-26. `EmbeddedDriver::with_backend` or
-    /// `with_ipc_backend` got a configuration without a network
-    /// (`DriverConfig::network`), which would never use the backend.
+    /// `EmbeddedDriver::with_backend` or `with_ipc_backend` got a
+    /// configuration without a network (`DriverConfig::network`), which would
+    /// never use the backend.
     #[error("invalid driver configuration: a backend was given, but the network is off")]
     BackendWithoutNetwork,
-    /// Unstable until R-CORE-26. The backend of the network says that nothing
-    /// is left to serve (`karyos_io::backend::driver::Backend::poll`). The
-    /// duty cycle returns it once, and the driver is in its terminal state
+    /// The backend of the network says that nothing is left to serve
+    /// (`karyos_io::backend::driver::Backend::poll`). The duty cycle returns
+    /// it once, and the driver is in its terminal state
     /// (`EmbeddedDriver::is_terminal`).
     #[error("the network backend has nothing left to serve")]
     BackendEnded,
-    /// Unstable until R-CORE-26. The backend of the network names counters
-    /// that a driver does not take
+    /// The backend of the network names counters that a driver does not take
     /// (`karyos_io::backend::driver::check_backend_counters`). The driver was
     /// not built: no agent started, and the backend was dropped.
     #[error("the counters of the network backend are refused: {0}")]
@@ -446,7 +467,8 @@ pub enum DriverError {
     /// A network publication named a managed guard, and the backend does not
     /// bound its handoffs
     /// ([`Backend::supports_managed_guards`](karyos_io::backend::driver::Backend::supports_managed_guards);
-    /// karyos#683, design §4). Never a silent fallback.
+    /// karyos#683, design §4), or the host is not Linux: the gate of a managed
+    /// guard has no clock there. Never a silent fallback.
     #[error("a managed guard cannot use this backend: its handoffs cannot be bounded")]
     ManagedRouteUnsupported,
     /// `guard_stream` named a lane of a network publication. A network

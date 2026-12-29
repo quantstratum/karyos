@@ -944,13 +944,13 @@ impl ControlRoutes {
         }
     }
 
-    /// The sender's duty at `now`: closes again the entries evicted with frames
-    /// in flight (each cycle, however many controls it sends). One that closes
-    /// leaves the cache; a close error, or [`CONTROL_CLOSE_TIMEOUT`] in flight
-    /// from the first duty that found it so, counts as a failed close;
+    /// The sender's duty at `now`: closes again the entries evicted with
+    /// frames in flight (each cycle, however many controls it sends). One that
+    /// closes leaves the cache; a close error, or [`CONTROL_CLOSE_TIMEOUT`] in
+    /// flight from the first duty that found it so, counts as a failed close;
     /// otherwise it keeps its place. Then the controls waiting go, in order. A
-    /// half of another epoch dropped them all in its reset. `X`, the TX half,
-    /// is unstable until R-CORE-26.
+    /// half of another epoch dropped them all in its reset. `X` is the TX
+    /// half.
     pub fn close_lingering<X: TxHalf>(&mut self, tx: &mut X, now: u64) {
         if self.epoch != Some(tx.capabilities().epoch) {
             self.entries.clear();
@@ -1236,7 +1236,7 @@ impl ControlRoutes {
     ///
     /// The controls waiting go first, so none to the same destination is
     /// overtaken: a receiver never sees a control before the ANNOUNCE it
-    /// refers to (#847). `X`, the TX half, is unstable until R-CORE-26.
+    /// refers to (#847). `X` is the TX half.
     ///
     /// # Errors
     ///
@@ -1259,9 +1259,8 @@ impl ControlRoutes {
     /// [`ControlRoutes::send`] of a reply to a REGISTER or to a registrant's
     /// first SM: its route, when it opens one, is transient (karyos#977).
     /// Transient routes hold at most half the cache, at least one, and make
-    /// room only by evicting the least recently used transient route; with none
-    /// to evict the reply is refused `Blocked`. `X`, the TX half, is unstable
-    /// until R-CORE-26.
+    /// room only by evicting the least recently used transient route; with
+    /// none to evict the reply is refused `Blocked`. `X` is the TX half.
     ///
     /// # Errors
     ///
@@ -1283,7 +1282,7 @@ impl ControlRoutes {
     /// cached route is closing waits, in order behind those already waiting,
     /// and goes at the next send or duty (#838): every destination gets it.
     /// `Ok(false)` when it waits; one past the waiting queue's room is dropped
-    /// and counted, `Blocked`. `X`, the TX half, is unstable until R-CORE-26.
+    /// and counted, `Blocked`. `X` is the TX half.
     ///
     /// # Errors
     ///
@@ -1324,13 +1323,13 @@ impl ControlRoutes {
         }
     }
 
-    /// [`ControlRoutes::send`] of a control on an authenticated channel: sealed
-    /// by `seal` in the domain its kind belongs to (ADR-0086 section 7a),
-    /// encoded and sealed afresh at the send, so every transmission takes a
-    /// fresh envelope sequence. A sealed control never waits for a later cycle;
-    /// while another control to `address` waits it is refused `Blocked`, and
-    /// one that cannot be sealed is refused `Encode` without anything being
-    /// queued. `X`, the TX half, is unstable until R-CORE-26.
+    /// [`ControlRoutes::send`] of a control on an authenticated channel:
+    /// sealed by `seal` in the domain its kind belongs to (ADR-0086 section
+    /// 7a), encoded and sealed afresh at the send, so every transmission takes
+    /// a fresh envelope sequence. A sealed control never waits for a later
+    /// cycle; while another control to `address` waits it is refused
+    /// `Blocked`, and one that cannot be sealed is refused `Encode` without
+    /// anything being queued. `X` is the TX half.
     ///
     /// # Errors
     ///
@@ -1387,8 +1386,7 @@ impl ControlRoutes {
     }
 
     /// Sends prepared datagram bytes to `address`: a control sealed or signed
-    /// by its owner, never encoded here. `X`, the TX half, is unstable until
-    /// R-CORE-26.
+    /// by its owner, never encoded here. `X` is the TX half.
     ///
     /// # Errors
     ///

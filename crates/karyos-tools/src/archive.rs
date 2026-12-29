@@ -62,9 +62,9 @@ struct Ended<T: StreamTerms> {
 /// publication linger's interim value (owner item 16).
 pub const DEFAULT_REPLAY_LINGER: Duration = Duration::from_secs(5);
 
-/// The Archive's host over a driver: its recordings read the driver's
-/// local streams, and its replays open targets on it. `B`, the backend of the
-/// driver's network, is unstable until R-CORE-26.
+/// The Archive's host over a driver: its recordings read the driver's local
+/// streams, and its replays open targets on it. `B` is the backend of the
+/// driver's network.
 pub struct DriverHost<T: StreamTerms, B: Backend = DefaultBackend> {
     driver: EmbeddedDriver<T, B>,
     ended: (Sender<Ended<T>>, Receiver<Ended<T>>),

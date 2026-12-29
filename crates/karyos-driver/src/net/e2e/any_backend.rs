@@ -9,7 +9,7 @@ use crate::agents::tests::any_backend::{Call, Device, Local, RepairFault, SlotFa
 use crate::agents::{AgentCommand, AgentEvent, AgentKind, EndpointId};
 use crate::clock::SystemClock;
 use crate::diagnostics::ErrorCode;
-use crate::net::{DefaultBackend, EndpointPurpose, NetworkShutdown};
+use crate::net::{DefaultBackend, EndpointPurpose, Groups, NetworkShutdown};
 use karyos_io::backend::OpenError;
 use karyos_io::sockets::OsSocket;
 use std::sync::Arc;
@@ -312,6 +312,33 @@ fn only_the_publication_of_a_managed_guard_needs_bounded_handoffs() {
     a.guard_stream(stream, managed, 2, None).unwrap();
 }
 
+/// ADR-0149: the gate of a managed guard has a clock on Linux alone. Elsewhere the
+/// driver refuses the publication, also over a backend that answers `true`: it would
+/// never send.
+#[test]
+fn a_managed_guard_needs_a_host_clock_whatever_the_backend_answers() {
+    use karyos_io::backend::driver::Backend;
+
+    let backend = OsLocal::os();
+    backend.device.lock().unwrap().bounds = true;
+    assert!(backend.supports_managed_guards());
+    let mut a = over(backend, config(ThreadingMode::Shared)).unwrap();
+    let there = channel(silent().local_addr().unwrap(), true);
+    let guard = crate::net::NetworkGuard {
+        guard: a.add_managed_guard("managed").unwrap(),
+        messages: 2,
+        rate: None,
+    };
+    let mut lanes = aggregate(10, 3, 2);
+    lanes.stream.buffer.spare_slots = 4;
+    let added = a.add_guarded_network_publication(lanes, &there, guard);
+    if cfg!(target_os = "linux") {
+        let _ = added.unwrap();
+    } else {
+        assert_eq!(added.unwrap_err(), DriverError::ManagedRouteUnsupported);
+    }
+}
+
 /// A publication to `there` behind an open managed guard.
 #[cfg(target_os = "linux")]
 fn managed_publication(
@@ -517,6 +544,73 @@ fn a_refused_path_names_the_address_that_the_system_does_not_know() {
     }
 }
 
+/// A backend that isolates paths has to say on which interface each path to a group
+/// is. Over one that does not, a publication that the system's sockets serve is
+/// refused, and a subscription has its first path alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn paths_over_a_backend_that_hides_its_interfaces_are_not_told_apart() {
+    let mut paths = unknown_paths();
+    paths.paths = vec![
+        Interface::Address(LOOPBACK),
+        Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+    ];
+    let mut names = OsLocal::os();
+    names.isolates = true;
+    let mut driver = over(names, config(ThreadingMode::Shared)).unwrap();
+    if let Err(error) = driver.add_network_publication(aggregate(11, 3, 1), &paths) {
+        crate::test_ports::skipped("host", format!("no second path to a group: {error}"));
+        return;
+    }
+    let _ = driver.add_network_subscription(10, &paths).unwrap();
+    assert_eq!(driver.network_path_counters(), (0, 0));
+
+    let mut hides = Local::new();
+    hides.isolates = true;
+    let mut driver = EmbeddedDriver::with_backend(
+        config(ThreadingMode::Shared),
+        Box::new(SystemClock::new()),
+        hides,
+    )
+    .unwrap();
+    let refused = DriverError::UnsupportedChannel;
+    let added = driver.add_network_publication(aggregate(11, 3, 1), &paths);
+    assert_eq!(added.unwrap_err(), refused);
+    let _ = driver.add_network_subscription(10, &paths).unwrap();
+    assert_eq!(driver.network_path_counters(), (1, 1));
+    paths.paths.reverse();
+    let _ = driver.add_network_subscription(11, &paths).unwrap();
+    assert_eq!(driver.network_path_counters(), (1, 2));
+}
+
+/// Paired unicast paths have their check of the routes. The interface that a backend
+/// reports for their endpoints is not compared, but that of paths to a group is.
+#[cfg(target_os = "linux")]
+#[test]
+fn paired_paths_are_not_compared_by_the_reported_interface() {
+    let label = "paired_paths_are_not_compared_by_the_reported_interface";
+    let Some(paired) = paired_paths_here(label, true) else {
+        return;
+    };
+    let mut backend = OsLocal::os();
+    backend.isolates = true;
+    backend.interface = Some(7);
+    let mut driver = over(backend, config(ThreadingMode::Shared)).unwrap();
+    let _ = driver.add_network_subscription(10, &paired).unwrap();
+    let _ = driver
+        .add_network_publication(aggregate(10, 4, 1), &paired)
+        .unwrap();
+    assert_eq!(driver.network_path_counters(), (0, 0));
+
+    let mut group = unknown_paths();
+    group.paths = paired.paths;
+    let _ = driver.add_network_subscription(11, &group).unwrap();
+    assert_eq!(driver.network_path_counters(), (0, 1));
+    let added = driver.add_network_publication(aggregate(11, 3, 1), &group);
+    assert_eq!(added.unwrap_err(), DriverError::UnsupportedChannel);
+    assert_eq!(driver.network_path_counters(), (1, 1));
+}
+
 /// An add at the address of an endpoint that fails for good is refused as
 /// retryable while a half of it is out, and opens a new endpoint once the
 /// failed one has gone.
@@ -561,6 +655,20 @@ fn an_add_without_a_free_queue_is_final() {
         operation: "bind",
         errno: karyos_io::sockets::ops::Errno::ADDRINUSE.raw(),
     };
+    // ADR-0150: what the backend cannot do for a group has an error of its own. A
+    // failure of the system has not, and neither has another field.
+    let of = |field| OpenError::InvalidConfig { field, value: 1 };
+    let group_tx = |field| DriverError::GroupTxUnsupported { field };
+    for (error, answer) in [
+        (of("group_tx"), group_tx("group_tx")),
+        (of("group_tx.loopback"), group_tx("group_tx.loopback")),
+        (of("local"), DriverError::NetworkEndpoint),
+    ] {
+        device.lock().unwrap().busy = Some((Call::Open, Err(error)));
+        let net = driver.net.as_mut().unwrap();
+        let refused = net.hold_send_endpoint(SocketAddr::new(LOOPBACK, 0), Some(3));
+        assert_eq!(refused, Err(answer), "{error:?}");
+    }
     for (error, answer) in [
         (OpenError::NoCapacity, DriverError::NetworkEndpoint),
         (in_use, DriverError::NetworkBusy),
@@ -1064,7 +1172,7 @@ fn an_add_waits_for_a_reset_at_its_address() {
     let there = SocketAddr::new(LOOPBACK, 4001);
     let add = |driver: &mut EmbeddedDriver<HeapTerms, Local>, share| {
         let net = driver.net.as_mut().unwrap();
-        net.hold_for(there, None, EndpointPurpose::Data, share)
+        net.hold_for(there, Groups::None, EndpointPurpose::Data, share)
     };
     let net = driver.net.as_mut().unwrap();
     net.endpoints.reset(&net.links, endpoint).unwrap();

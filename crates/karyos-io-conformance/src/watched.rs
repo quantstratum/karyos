@@ -437,20 +437,16 @@ impl<B: Backend> Backend for Watched<B> {
         self.backend.owns_address(address)
     }
 
-    fn path_interface(
-        &self,
-        address: std::net::Ipv4Addr,
-        target: std::net::Ipv4Addr,
-    ) -> Option<String> {
-        self.backend.path_interface(address, target)
+    fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
+        self.backend.interface_index(address)
+    }
+
+    fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {
+        self.backend.route_interface(target)
     }
 
     fn etf_supported(&self) -> bool {
         self.backend.etf_supported()
-    }
-
-    fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
-        self.backend.interface_index(address)
     }
 
     fn supports_managed_guards(&self) -> bool {

@@ -2429,12 +2429,14 @@ mod sampling_evidence {
         let (rec0, samp0, _) = decode_payload(&page.records[0]).unwrap();
         assert_eq!(rec0.point, Point::Publish);
         assert_eq!(samp0, None);
+        assert_eq!(page.records[0].sampling(), Ok(None));
         assert_eq!(page_bound_publish_sampling(&page, &page.records[0]), None);
 
         // seq 1: v5 Publish (All + RootSelected) -> page-bound.
         let (rec1, samp1, _) = decode_payload(&page.records[1]).unwrap();
         assert_eq!(rec1.point, Point::Publish);
         assert_eq!(samp1, Some(decl_all_root));
+        assert_eq!(page.records[1].sampling(), Ok(Some(decl_all_root)));
         assert_eq!(
             page_bound_publish_sampling(&page, &page.records[1]),
             Some(decl_all_root)
@@ -2444,12 +2446,14 @@ mod sampling_evidence {
         let (rec2, samp2, _) = decode_payload(&page.records[2]).unwrap();
         assert_eq!(rec2.point, v4_rec.point);
         assert_eq!(samp2, None);
+        assert_eq!(page.records[2].sampling(), Ok(None));
         assert_eq!(page_bound_publish_sampling(&page, &page.records[2]), None);
 
         // seq 3: v5 Publish (Sampled(4) + RootSelected) -> page-bound, not confused with v4.
         let (rec3, samp3, _) = decode_payload(&page.records[3]).unwrap();
         assert_eq!(rec3.point, Point::Publish);
         assert_eq!(samp3, Some(decl_sampled_root));
+        assert_eq!(page.records[3].sampling(), Ok(Some(decl_sampled_root)));
         assert_eq!(
             page_bound_publish_sampling(&page, &page.records[3]),
             Some(decl_sampled_root)
@@ -2460,6 +2464,10 @@ mod sampling_evidence {
             decode_payload(&page.records[4]),
             Err(TraceError::SamplingPolicy)
         );
+        assert_eq!(
+            page.records[4].sampling(),
+            Err(crate::api::SamplingError::Trace(TraceError::SamplingPolicy))
+        );
         assert_eq!(page_bound_publish_sampling(&page, &page.records[4]), None);
 
         // seq 5: later valid v5 Publish (Sampled(4) + ChildForced) -> recovers and binds.
@@ -2468,9 +2476,23 @@ mod sampling_evidence {
         assert!(!rec5.root);
         assert_eq!(rec5.ids.parent_span_id, 0xBEEF);
         assert_eq!(samp5, Some(decl_sampled_child));
+        assert_eq!(page.records[5].sampling(), Ok(Some(decl_sampled_child)));
         assert_eq!(
             page_bound_publish_sampling(&page, &page.records[5]),
             Some(decl_sampled_child)
+        );
+
+        // Wrong payload length returns PayloadLength, not TraceError::Version.
+        let short = crate::api::ExportRecord {
+            payload: vec![0; karyos_trace::OBSERVATION_WORDS],
+            ..page.records[0].clone()
+        };
+        assert_eq!(
+            short.sampling(),
+            Err(crate::api::SamplingError::PayloadLength {
+                expected: karyos_trace::RECORD_WORDS,
+                actual: karyos_trace::OBSERVATION_WORDS,
+            })
         );
     }
 

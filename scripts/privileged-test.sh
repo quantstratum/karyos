@@ -14,7 +14,8 @@
 #    of multicast, path MTU and a small send buffer, then the driver's
 #    `privileged_etf` end to end test of the etf route (karyos#625) over e0
 #    to e1 in peer, behind a prio qdisc with an etf leaf, and the driver's
-#    test that destroys its sockets with `ss -K` (karyos#1572).
+#    test that destroys its sockets with `ss -K` (karyos#1572), and its tests
+#    of what it sends to multicast groups over g0 and g1 (karyos#1708).
 # 2. Seccomp: the probe test twice, under a profile that answers
 #    `sendmmsg` with ENOSYS, then with EPERM, each naming its profile in
 #    KARYOS_PRIVILEGED_SECCOMP.
@@ -48,11 +49,16 @@ volumes=(
 )
 test_args=(-p karyos-io --lib --locked)
 
-# Each run's log must show exactly the expected number of tests passed,
-# so a test renamed out of the filter fails the gate.
+# check_ran LOG WHAT COUNT...: the log must show one test run for each COUNT, in
+# that order, each with exactly that number of tests passed and none failed, so a
+# test renamed out of the filter fails the gate, and no run stands in for another.
 check_ran() {
-    if ! grep -Eq "test result: ok\. $3 passed" "$1"; then
-        echo "FAILED: $2 did not pass exactly $3 privileged tests"
+    local log="$1" what="$2" runs passed
+    shift 2
+    runs="$(grep -c '^test result: ' "$log" || true)"
+    passed="$(sed -n 's/^test result: ok\. \([0-9]*\) passed; 0 failed;.*/\1/p' "$log" | tr '\n' ' ')"
+    if [ "$runs" -ne "$#" ] || [ "$passed" != "$* " ]; then
+        echo "FAILED: $what passed [$passed] privileged tests in $runs runs, not [$* ]"
         exit 4
     fi
 }
@@ -113,6 +119,15 @@ docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN \
         ip link set s0 up
         ip -n peer link set s1 up
         tc qdisc add dev s0 root tbf rate 100kbit burst 1600 limit 1000000
+        # g0 and g1: two interfaces of different MTU, for the route MTU of a
+        # group (karyos#1706). What they send ends at their other ends.
+        ip link add g0 mtu 1400 type veth peer name g0p mtu 1400
+        ip link add g1 mtu 1520 type veth peer name g1p mtu 1520
+        ip addr add 10.81.0.1/24 dev g0
+        ip addr add 10.82.0.1/24 dev g1
+        ip addr add fd81::1/64 dev g0 nodad
+        ip addr add fd82::1/64 dev g1 nodad
+        for link in g0 g0p g1 g1p; do ip link set "$link" up; done
         # e0 to e1 in peer: the etf route (karyos#625). Priority 3 maps to
         # band 0 (class 1:1), which holds an etf leaf on CLOCK_TAI with a
         # 300 ms delta; every other priority takes band 1.
@@ -130,12 +145,14 @@ docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN \
         # The driver end to end etf test, whose receiver half runs in peer,
         # and the one of a destroyed socket.
         KARYOS_PRIVILEGED_NET=1 cargo test -p karyos-driver --lib --locked \
-            -- --ignored --test-threads=1 privileged_etf_drops privileged_a_destroyed_socket
+            -- --ignored --test-threads=1 privileged_etf_drops privileged_a_destroyed_socket \
+            net::e2e::group_tx::
     ' sh "${test_args[@]}" 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 [ "$status" -eq 0 ] || exit "$status"
-check_ran "$log" network 4
-check_ran "$log" "the driver's etf route and destroyed socket" 2
+# The sockets backend, then the driver: its etf route, its destroyed socket and
+# what it sends to groups.
+check_ran "$log" "network, the sockets and then the driver," 11 12
 
 for profile in enosys:38 eperm:1; do
     name="${profile%%:*}"

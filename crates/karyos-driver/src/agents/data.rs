@@ -964,6 +964,11 @@ impl<T: StreamTerms> Outbound<T> {
                     .as_deref()
                     .map_or(0, |gate| gate.counts().policies_refused),
             ),
+            Some(
+                self.membership
+                    .as_deref()
+                    .map_or(0, |membership| membership.counters().duplicate_receiver),
+            ),
         ];
         // Its gate's rate limiters (R-CORE-40, karyos#741); all 0 without
         // a gate, whose limiters word says none exists.
@@ -1502,8 +1507,7 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// Serves its repairs on `tx` within `budget`, which it spends, at `now`;
     /// returns the heads submitted. Step 8 ERRs wait for
-    /// [`Outbound::drain_repair_replies`]. `X`, the TX half, is unstable until
-    /// R-CORE-26.
+    /// [`Outbound::drain_repair_replies`]. `X` is the TX half.
     pub fn serve_repair<X: TxHalf>(
         &mut self,
         tx: &mut X,
@@ -2216,8 +2220,8 @@ impl<T: StreamTerms> Outbound<T> {
     /// One cycle: stage what each lane has committed, serve the lanes within
     /// `budget`, and move each reader's registered position. `consumption`
     /// gives, per lane, the least position every bound receiver consumed: a
-    /// reliable lane's restart position follows it (it bounds nothing). Returns
-    /// the work done. `X`, the TX half, is unstable until R-CORE-26.
+    /// reliable lane's restart position follows it (it bounds nothing).
+    /// Returns the work done. `X` is the TX half.
     ///
     /// # Errors
     ///

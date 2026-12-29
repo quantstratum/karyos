@@ -124,8 +124,8 @@ pub enum CopyMode {
 pub enum QueueAssignment {
     /// Sockets do not choose NIC queues.
     KernelSelected,
-    /// Unstable until R-CORE-26. The backend gives each endpoint its queues
-    /// itself, for example those of a port that it drives.
+    /// The backend gives each endpoint its queues itself, for example those of
+    /// a port that it drives.
     BackendAssigned,
 }
 
@@ -142,14 +142,17 @@ pub struct ObservationPoints {
 }
 
 impl ObservationPoints {
-    /// Unstable until R-CORE-26. The endpoint observes no point.
+    /// The endpoint observes no point.
     pub const NONE: Self = Self {
         send_return: false,
         recv_return: false,
     };
 }
 
-/// The clock of the endpoint's observations.
+/// The clock that the endpoint's observations have, where they do not say another
+/// one. Each [`Observation`](crate::backend::Observation) names its own domain, epoch
+/// and uncertainty, and these count: an endpoint can observe a receive on the clock of
+/// the host and a stamp on that of the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ClockInfo {
@@ -157,14 +160,15 @@ pub struct ClockInfo {
     pub domain: ClockDomain,
     /// The clock epoch the driver recorded.
     pub epoch: ClockEpoch,
-    /// The reading granularity in ns, at least 1; the `uncertainty_ns` of
-    /// every observation. A placeholder of 1 until S3 probes the clock.
+    /// The step in which this clock is read, in ns, at least 1. It is no bound for
+    /// the uncertainty of an observation, which can be larger and differ from one to
+    /// the next. The sockets backend gives 1 for both until it probes the clock.
     pub granularity_ns: u64,
 }
 
 impl ClockInfo {
-    /// Unstable until R-CORE-26. The clock `domain` in `epoch`, read in steps
-    /// of `granularity_ns`, at least 1.
+    /// The clock `domain` in `epoch`, read in steps of `granularity_ns`, at
+    /// least 1.
     #[must_use]
     pub const fn new(domain: ClockDomain, epoch: ClockEpoch, granularity_ns: u64) -> Self {
         Self {
@@ -208,7 +212,7 @@ pub struct Membership {
 }
 
 impl Membership {
-    /// Unstable until R-CORE-26. `group`, joined on `interface`.
+    /// `group`, joined on `interface`.
     #[must_use]
     pub const fn new(group: IpAddr, interface: InterfaceSel) -> Self {
         Self { group, interface }
@@ -235,7 +239,31 @@ pub struct CapabilitySnapshot {
     pub copy_mode: CopyMode,
     /// The bound local address.
     pub local: SocketAddr,
-    /// Index of the interface owning `local`; `None` for a wildcard.
+    /// Index of the interface that carries the endpoint's groups, joined or
+    /// only sent to, or that has `local`: the one that is really used in this epoch.
+    /// Never 0, and never a guess. `None` where the backend does not know it or leaves
+    /// the choice to the system.
+    ///
+    /// A backend that says `true` to
+    /// [`isolates_paths`](super::Backend::isolates_paths) names it in each epoch if the
+    /// request selects an interface for groups:
+    ///
+    /// - With [`group_tx`](super::EndpointRequest::group_tx), a specified address in
+    ///   `local` selects it, and so does a scope ID other than 0 in an IPv6 `local`,
+    ///   also with the unspecified address. There is always one to name: an open or a
+    ///   reopen that finds none is refused.
+    /// - With [`multicast`](super::EndpointRequest::multicast), a specified
+    ///   [`InterfaceSel::Address`] or an [`InterfaceSel::Index`] other than 0 selects
+    ///   it, whatever `local` is. A backend that joined the group and cannot find out
+    ///   the index says `None`.
+    ///
+    /// The driver tells redundant paths to a group apart by it. It cannot do so for two
+    /// paths on one interface, nor for a path whose request selects one while this is
+    /// `None`. What it does with such paths is no promise, neither when it adds the
+    /// channel nor after a reset. Today, when it compares the snapshots at the add, it
+    /// refuses a publication, and skips and counts a later path of a subscription; an
+    /// earlier check of the channel can refuse all of it. After a reset it compares them
+    /// again, keeps them, and reports them in its error log and in a gauge.
     pub interface: Option<u32>,
     /// Sockets do not choose NIC queues: `KernelSelected`. A backend with
     /// queues of its own: `BackendAssigned`.
@@ -245,7 +273,8 @@ pub struct CapabilitySnapshot {
     /// The points the endpoint observes: `RecvReturn` only in the
     /// baseline (see [`ObservationPoints`]).
     pub observation_points: ObservationPoints,
-    /// Domain, epoch and reading granularity of the observation clock.
+    /// The base clock of the observations: its domain, its epoch and the step in
+    /// which it is read. An observation on another clock says so itself.
     pub clock: ClockInfo,
     /// Don't fragment.
     pub dont_fragment: CapabilityState,
@@ -283,9 +312,9 @@ pub struct CapabilitySnapshot {
 }
 
 impl CapabilitySnapshot {
-    /// Unstable until R-CORE-26. The snapshot of one epoch of the endpoint
-    /// `instance`, bound to `local`, with a datagram limit of
-    /// `max_datagram` bytes and observations on `clock`.
+    /// The snapshot of one epoch of the endpoint `instance`, bound to `local`,
+    /// with a datagram limit of `max_datagram` bytes and observations on
+    /// `clock`.
     ///
     /// Everything else says that the backend has nothing to report: this
     /// platform, staged copies, queues that the kernel selects, no
@@ -353,9 +382,8 @@ impl CapabilitySnapshot {
         }
     }
 
-    /// Unstable until R-CORE-26. Sets what [`state`](Self::state) answers
-    /// for `capability`, also for one without a field of its own. The sizes
-    /// of a buffer stay as they are.
+    /// Sets what [`state`](Self::state) answers for `capability`, also for one
+    /// without a field of its own. The sizes of a buffer stay as they are.
     ///
     /// The driver has no gauge for a capability without a field, and does not
     /// count its fallback. Only [`state`](Self::state) and

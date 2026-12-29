@@ -12,8 +12,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 use crate::backend::driver::{
-    CapabilitySet, CapabilitySnapshot, ClockInfo, CopyMode, InterfaceSel, ObservationPoints,
-    Platform, QueueAssignment,
+    CapabilitySet, CapabilitySnapshot, ClockInfo, CopyMode, GroupTx, InterfaceSel,
+    ObservationPoints, Platform, QueueAssignment,
 };
 use crate::backend::{
     BackendEpoch, Budget, CapabilityState, ClockDomain, ClockEpoch, InstanceId, OpenError, PathId,
@@ -102,6 +102,8 @@ pub enum Protection {
 }
 
 /// One multicast group of the endpoint (one per endpoint, 5.1).
+///
+/// Part of the backend contract ([`backend::driver`](crate::backend::driver)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MulticastConfig {
@@ -157,6 +159,9 @@ pub struct SocketsConfig {
     pub recv_buffer: Option<NonZeroU32>,
     /// The multicast group, if any.
     pub multicast: Option<MulticastConfig>,
+    /// How the endpoint sends to groups without joining one (ADR-0150). With
+    /// neither this nor `multicast`, a route to a group is refused.
+    pub group_tx: Option<GroupTx>,
     /// Whether `poll_rx` reads the host monotonic clock after each receive.
     pub rx_observation: bool,
     /// The epoch the driver records for `host_monotonic_ns`, carried by
@@ -191,6 +196,7 @@ impl SocketsConfig {
             send_buffer: Some(DEFAULT_SEND_BUFFER),
             recv_buffer: Some(DEFAULT_RECV_BUFFER),
             multicast: None,
+            group_tx: None,
             rx_observation: false,
             clock_epoch: ClockEpoch::new(0),
             rx_budget_datagrams: DEFAULT_RX_BUDGET_DATAGRAMS,
@@ -284,6 +290,15 @@ impl SocketsConfig {
             }
             // Multicast delivery is not decided by the reuseport
             // selection that keeps inbound datagrams off the etf socket.
+            if self.etf_route {
+                return Err(invalid("etf_route", 1));
+            }
+        }
+        if self.group_tx.is_some() {
+            // The join brings its own interface, TTL and loopback.
+            if self.multicast.is_some() {
+                return Err(invalid("group_tx", 1));
+            }
             if self.etf_route {
                 return Err(invalid("etf_route", 1));
             }

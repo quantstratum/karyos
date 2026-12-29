@@ -1052,6 +1052,77 @@ pub struct ExportRecord {
     pub payload: Vec<u64>,
 }
 
+impl ExportRecord {
+    /// Decodes the publisher-declared sampling policy in force for a layout
+    /// version 5 `Publish` record (`karyos#1460`), returning `None` for
+    /// layout versions 1 to 4 or non-`Publish` records (never inferred from
+    /// cadence).
+    ///
+    /// This value is only the publisher's declaration on the record and
+    /// does not confirm it on its own. A consumer may use it only when the
+    /// [`ExportPage`] that delivers the record confirms it: matching page
+    /// epoch, one live publisher journal with the same stream, lane, and
+    /// incarnation, a registration above 0, and the wire ids of ADR-0144;
+    /// contradicting records also leave the policy unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SamplingError::PayloadLength`] if `self.payload.len()` is
+    /// not [`karyos_trace::RECORD_WORDS`], or [`SamplingError::Trace`] if
+    /// the record fails validation.
+    pub fn sampling(&self) -> Result<Option<karyos_trace::PublishSampling>, SamplingError> {
+        let words: &[u64; karyos_trace::RECORD_WORDS] = self
+            .payload
+            .as_slice()
+            .try_into()
+            .map_err(|_| SamplingError::PayloadLength {
+                expected: karyos_trace::RECORD_WORDS,
+                actual: self.payload.len(),
+            })?;
+        karyos_trace::decode_record_with_sampling(words)
+            .map(|(_, sampling, _)| sampling)
+            .map_err(SamplingError::Trace)
+    }
+}
+
+/// Failure decoding an [`ExportRecord`]'s sampling declaration (`karyos#1460`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SamplingError {
+    /// The exported record payload did not hold `expected` words.
+    PayloadLength {
+        /// Expected word count ([`karyos_trace::RECORD_WORDS`]).
+        expected: usize,
+        /// Actual word count in `ExportRecord::payload`.
+        actual: usize,
+    },
+    /// The record failed `karyos_trace` validation.
+    Trace(karyos_trace::TraceError),
+}
+
+impl std::fmt::Display for SamplingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PayloadLength { expected, actual } => {
+                write!(
+                    f,
+                    "expected {expected} words in exported record payload, got {actual}"
+                )
+            }
+            Self::Trace(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SamplingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::PayloadLength { .. } => None,
+            Self::Trace(error) => Some(error),
+        }
+    }
+}
+
 /// Mirror sequences `first..=last` an export never delivers, and why
 /// (R-CORE-13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

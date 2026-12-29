@@ -152,11 +152,11 @@ fn reopen_closes_the_old_socket_and_a_failed_open_keeps_none() {
     assert!(!socket.is_open());
 }
 
-/// What `std` cannot express is refused, never replaced: an IPv4
-/// membership by a nonzero interface index, an IPv6 hop limit other than
-/// the macOS default and an IPv6 group on an IPv4 interface address.
+/// What cannot be expressed here is refused, never replaced: an IPv4
+/// membership by a nonzero interface index and an IPv6 group on an IPv4 interface
+/// address.
 #[test]
-fn multicast_options_std_cannot_set_are_refused() {
+fn memberships_that_cannot_be_named_are_refused() {
     let mut socket = PortableSocket::new();
     let mut by_index = config(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
     by_index.multicast = Some(MulticastConfig::new(
@@ -174,32 +174,320 @@ fn multicast_options_std_cannot_set_are_refused() {
 
     let group = IpAddr::V6("ff02::1:2".parse().unwrap());
     let local = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
-    let mut hops = config(local);
-    let mut multicast = MulticastConfig::new(group, InterfaceSel::Index(1));
-    multicast.ttl = 8;
-    hops.multicast = Some(multicast);
     let mut on_address = config(local);
     on_address.multicast = Some(MulticastConfig::new(
         group,
         InterfaceSel::Address(Ipv4Addr::LOCALHOST),
     ));
-    let refusals = [
-        (hops, "multicast.ttl", 8),
-        (on_address, "multicast.interface", 0),
-    ];
-    for (wanted, field, value) in refusals {
-        match socket.open(&wanted) {
-            Err(OpenError::InvalidConfig {
-                field: refused,
-                value: got,
-            }) => assert_eq!((refused, got), (field, value)),
-            Err(OpenError::Os { operation, errno }) => {
-                skip(&format!("IPv6 unavailable ({operation}: os error {errno})"));
-            }
-            other => panic!("unexpected {other:?}"),
+    match socket.open(&on_address) {
+        Err(OpenError::InvalidConfig { field, value }) => {
+            assert_eq!((field, value), ("multicast.interface", 0));
         }
+        Err(OpenError::Os { operation, errno }) => {
+            skip(&format!("IPv6 unavailable ({operation}: os error {errno})"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(!socket.is_open());
+}
+
+/// The index of `lo0`, which has `fe80::1`.
+const LO0: u32 = 1;
+const LINK_LOCAL: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+
+fn scoped(ip: Ipv6Addr, port: u16, scope: u32) -> std::net::SocketAddrV6 {
+    std::net::SocketAddrV6::new(ip, port, 0, scope)
+}
+
+fn no_interface_of(scope: u32) -> OpenError {
+    OpenError::InvalidConfig {
+        field: "group_tx.interface",
+        value: u64::from(scope),
+    }
+}
+
+/// A configuration on `local` for sends to groups.
+fn sender(local: SocketAddr, ttl: u8, loopback: bool) -> SocketsConfig {
+    let mut asked = config(local);
+    let mut group_tx = GroupTx::new();
+    group_tx.ttl = ttl;
+    group_tx.loopback = loopback;
+    asked.group_tx = Some(group_tx);
+    asked
+}
+
+/// Opens `asked` on an IPv6 address, or says that the host has none and returns
+/// `None`. A plain bind tells, so no refusal of the endpoint hides behind it.
+fn open_ipv6(asked: &SocketsConfig) -> Option<PortableSocket> {
+    if let Err(error) = UdpSocket::bind(asked.local) {
+        skip(&format!("no {}: {error}", asked.local));
+        return None;
+    }
+    let mut socket = PortableSocket::new();
+    match socket.open(asked) {
+        Ok(_) => Some(socket),
+        Err(other) => panic!("{}: {other:?}", asked.local),
+    }
+}
+
+/// ADR-0150: a sender to IPv4 groups has the interface of its address, and the TTL
+/// and the loopback that were asked for. The unicast TTL stays.
+#[test]
+fn group_tx_sets_the_options_of_ipv4() {
+    for (ttl, loopback) in [(0, true), (1, true), (5, false), (255, true)] {
+        let mut socket = PortableSocket::new();
+        let probes = socket
+            .open(&sender(ipv4_any_port(), ttl, loopback))
+            .unwrap();
+        assert_eq!(probes.multicast, None, "it joins nothing");
+        let std = socket.socket.as_ref().unwrap();
+        assert_eq!(sockopt::ip_multicast_if(std), Ok(Ipv4Addr::LOCALHOST));
+        assert_eq!(std.multicast_ttl_v4().unwrap(), u32::from(ttl));
+        assert_eq!(std.multicast_loop_v4().unwrap(), loopback);
+        let ordinary = UdpSocket::bind(ipv4_any_port()).unwrap();
+        assert_eq!(std.ttl().unwrap(), ordinary.ttl().unwrap());
+    }
+    let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    let mut socket = PortableSocket::new();
+    let _ = socket.open(&sender(any, 7, true)).unwrap();
+    let std = socket.socket.as_ref().unwrap();
+    assert_eq!(sockopt::ip_multicast_if(std), Ok(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(std.multicast_ttl_v4().unwrap(), 7);
+}
+
+/// An address that no interface has fails at the bind already, at the open and at a
+/// reopen, and another endpoint gets the error of the bind. If the address goes
+/// between the two, the option refuses it: asked here of a socket that is bound to
+/// none.
+#[test]
+fn an_ipv4_address_without_an_interface_is_refused_by_name() {
+    use crate::backend::{InstanceId, TxReport};
+    use crate::sockets::endpoint::SocketsEndpoint;
+
+    let nowhere = Ipv4Addr::new(203, 0, 113, 7);
+    let asked = sender(SocketAddr::from((nowhere, 0)), 1, true);
+    let refused = Err(no_interface_of(0));
+    assert_eq!(PortableSocket::new().open(&asked).map(|_| ()), refused);
+    let usual = sender(ipv4_any_port(), 1, true);
+    let mut endpoint =
+        SocketsEndpoint::open(&usual, InstanceId::FIRST, PortableSocket::new()).unwrap();
+    while endpoint.reset(&mut TxReport::new()).more {}
+    assert_eq!(endpoint.reopen(&asked).map(|_| ()), refused);
+    let mut unicast = asked;
+    unicast.group_tx = None;
+    assert_eq!(
+        PortableSocket::new().open(&unicast).map(|_| ()),
+        Err(OpenError::Os {
+            operation: "bind",
+            errno: Errno::ADDRNOTAVAIL.raw(),
+        })
+    );
+
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    assert_eq!(
+        group_tx(
+            &socket,
+            SocketAddr::from((nowhere, 0)),
+            GroupInterface::V4(nowhere),
+            GroupTx::new(),
+        ),
+        Err(no_interface_of(0))
+    );
+}
+
+/// The same for IPv6, where a scope ID names the interface of a link-local or of
+/// the unspecified address. A scope ID of a group has to agree with it.
+#[test]
+fn group_tx_sets_the_options_of_ipv6() {
+    for ip in [LINK_LOCAL, Ipv6Addr::UNSPECIFIED] {
+        for (ttl, loopback) in [(0, true), (1, true), (5, false), (255, true)] {
+            let local = SocketAddr::V6(scoped(ip, 0, LO0));
+            let Some(socket) = open_ipv6(&sender(local, ttl, loopback)) else {
+                break;
+            };
+            let std = socket.socket.as_ref().unwrap();
+            assert_eq!(sockopt::ipv6_multicast_if(std), Ok(LO0));
+            assert_eq!(sockopt::ipv6_multicast_hops(std), Ok(u32::from(ttl)));
+            assert_eq!(std.multicast_loop_v6().unwrap(), loopback);
+            let duplicate = socket.try_clone().unwrap();
+            for segment in [0xff12, 0xff15] {
+                let group = |scope| scoped(Ipv6Addr::new(segment, 0, 0, 0, 0, 0, 0, 1), 1, scope);
+                for socket in [&socket, &duplicate] {
+                    assert!(socket.serves_scope(&group(0)));
+                    assert!(socket.serves_scope(&group(LO0)));
+                    assert!(!socket.serves_scope(&group(LO0 + 1)));
+                }
+            }
+        }
+    }
+    // Without a scope ID the kernel chooses, and follows that of a link-local group.
+    let any = SocketAddr::V6(scoped(Ipv6Addr::UNSPECIFIED, 0, 0));
+    let Some(socket) = open_ipv6(&sender(any, 9, true)) else {
+        return;
+    };
+    let std = socket.socket.as_ref().unwrap();
+    assert_eq!(sockopt::ipv6_multicast_if(std), Ok(0));
+    assert_eq!(sockopt::ipv6_multicast_hops(std), Ok(9));
+    let group = |segment| scoped(Ipv6Addr::new(segment, 0, 0, 0, 0, 0, 0, 1), 1, LO0);
+    assert!(socket.serves_scope(&group(0xff12)));
+    assert!(!socket.serves_scope(&group(0xff15)));
+}
+
+/// No call finds the interface of an IPv6 address, so every other one is refused by
+/// name, also one that the host has; and so is an index that no interface has.
+#[test]
+fn an_ipv6_address_without_a_known_interface_is_refused_by_name() {
+    let global = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    for (ip, scope) in [
+        (Ipv6Addr::LOCALHOST, 0),
+        (Ipv6Addr::LOCALHOST, LO0),
+        (global, 0),
+        (global, LO0),
+        (LINK_LOCAL, 0),
+        // The kernel would bind it as `fe80::1%1`.
+        (Ipv6Addr::new(0xfe80, 2, 0, 0, 0, 0, 0, 1), LO0),
+        // An interface without the address, and none at all: the bind says so.
+        (Ipv6Addr::new(0xfe80, 0, 0, 0, 0xdead, 0, 0, 1), LO0),
+        (LINK_LOCAL, 9_999),
+    ] {
+        let mut socket = PortableSocket::new();
+        assert_eq!(
+            socket.open(&sender(SocketAddr::V6(scoped(ip, 0, scope)), 1, true)),
+            Err(no_interface_of(scope)),
+            "{ip}%{scope}"
+        );
         assert!(!socket.is_open());
     }
+    let Ok(socket) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) else {
+        skip("no IPv6");
+        return;
+    };
+    let index = NonZeroU32::new(9_999).unwrap();
+    assert_eq!(
+        group_tx(
+            &socket,
+            SocketAddr::V6(scoped(Ipv6Addr::UNSPECIFIED, 0, 9_999)),
+            GroupInterface::V6(index),
+            GroupTx::new(),
+        ),
+        Err(no_interface_of(9_999))
+    );
+}
+
+/// A port that is taken stays the error of the bind, for a sender too.
+#[test]
+fn a_taken_port_is_no_missing_interface() {
+    let taken = UdpSocket::bind(ipv4_any_port()).unwrap();
+    let asked = sender(taken.local_addr().unwrap(), 1, true);
+    assert_eq!(
+        PortableSocket::new().open(&asked).map(|_| ()),
+        Err(OpenError::Os {
+            operation: "bind",
+            errno: Errno::ADDRINUSE.raw(),
+        })
+    );
+}
+
+/// A reopen looks for the interface again: with another scope ID the one of the
+/// epoch before is gone, also without any.
+#[test]
+fn a_reopen_forgets_the_interface_of_the_epoch_before() {
+    let asked = sender(SocketAddr::V6(scoped(LINK_LOCAL, 0, LO0)), 1, true);
+    let Some(mut socket) = open_ipv6(&asked) else {
+        return;
+    };
+    let group = |scope| scoped(Ipv6Addr::new(0xff15, 0, 0, 0, 0, 0, 0, 1), 1, scope);
+    assert!(socket.serves_scope(&group(LO0)));
+    socket.close();
+    let any = sender(SocketAddr::V6(scoped(Ipv6Addr::UNSPECIFIED, 0, 0)), 1, true);
+    assert_eq!(socket.open(&any).unwrap().interface, None);
+    assert!(!socket.serves_scope(&group(LO0)));
+    socket.close();
+    let nowhere = sender(SocketAddr::V6(scoped(LINK_LOCAL, 0, 9_999)), 1, true);
+    assert_eq!(
+        socket.open(&nowhere).map(|_| ()),
+        Err(no_interface_of(9_999))
+    );
+    assert!(!socket.is_open());
+    assert_eq!(socket.open(&asked).unwrap().interface, Some(LO0));
+}
+
+/// What such a sender sends leaves over `lo0`: a receiver that joined there gets it,
+/// with the TTL 0 too. A host that sends to no group at all is no fault of it.
+#[test]
+fn a_group_gets_what_is_sent_over_the_interface_of_the_address() {
+    let v4 = Ipv4Addr::new(239, 255, 87, 8);
+    let here = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    here.join_multicast_v4(&v4, &Ipv4Addr::LOCALHOST).unwrap();
+    arrives(
+        &sender(ipv4_any_port(), 0, true),
+        &here,
+        SocketAddr::from((v4, here.local_addr().unwrap().port())),
+    );
+
+    let v6 = Ipv6Addr::new(0xff12, 0, 0, 0, 0, 0, 0x17, 8);
+    let asked = sender(SocketAddr::V6(scoped(LINK_LOCAL, 0, LO0)), 0, true);
+    if open_ipv6(&asked).is_some() {
+        let here = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+        here.join_multicast_v6(&v6, LO0).unwrap();
+        let port = here.local_addr().unwrap().port();
+        arrives(&asked, &here, SocketAddr::V6(scoped(v6, port, 0)));
+    }
+}
+
+fn arrives(asked: &SocketsConfig, here: &UdpSocket, group: SocketAddr) {
+    let mut socket = PortableSocket::new();
+    let from = socket.open(asked).unwrap().local;
+    let sent = socket.send(&RouteAddr::new(group), &[b"group"]);
+    if sent == SendResult::Error(Errno::HOSTUNREACH) && no_group_is_reachable(group) {
+        skip(&format!("the host has no route to {group}"));
+        return;
+    }
+    assert_eq!(sent, SENT_ONE, "{group}");
+    here.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut buffer = [0_u8; 16];
+    let (len, source) = here.recv_from(&mut buffer).unwrap();
+    assert_eq!((&buffer[..len], source), (&b"group"[..], from), "{group}");
+}
+
+/// Whether a socket of `std` without any option cannot send to `group` either.
+fn no_group_is_reachable(group: SocketAddr) -> bool {
+    let any: IpAddr = match group {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let plain = UdpSocket::bind((any, 0)).unwrap();
+    plain
+        .send_to(b"plain", group)
+        .is_err_and(|error| raw(&error) == Errno::HOSTUNREACH.raw())
+}
+
+/// A joined endpoint sends to groups over the interface of its membership, with
+/// every hop limit.
+#[test]
+fn a_join_sets_the_interface_for_sends_too() {
+    let mut asked = config(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    asked.multicast = Some(MulticastConfig::new(
+        IpAddr::V4(Ipv4Addr::new(239, 255, 87, 9)),
+        InterfaceSel::Address(Ipv4Addr::LOCALHOST),
+    ));
+    let mut socket = PortableSocket::new();
+    let _ = socket.open(&asked).unwrap();
+    let std = socket.socket.as_ref().unwrap();
+    assert_eq!(sockopt::ip_multicast_if(std), Ok(Ipv4Addr::LOCALHOST));
+
+    let mut asked = config(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)));
+    let group = Ipv6Addr::new(0xff12, 0, 0, 0, 0, 0, 0x17, 9);
+    let mut multicast = MulticastConfig::new(IpAddr::V6(group), InterfaceSel::Index(LO0));
+    multicast.ttl = 8;
+    asked.multicast = Some(multicast);
+    let Some(socket) = open_ipv6(&asked) else {
+        return;
+    };
+    let std = socket.socket.as_ref().unwrap();
+    assert_eq!(sockopt::ipv6_multicast_if(std), Ok(LO0));
+    assert_eq!(sockopt::ipv6_multicast_hops(std), Ok(8));
+    assert!(!socket.serves_scope(&scoped(group, 1, LO0 + 1)));
 }
 
 #[test]

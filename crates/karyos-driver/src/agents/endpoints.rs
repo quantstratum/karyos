@@ -77,6 +77,9 @@ use super::{
     EndpointId, HalfBack, HalfSeat, NetworkAgents,
 };
 use crate::embedded::StreamTerms;
+use paths::PathAt;
+
+pub(crate) mod paths;
 
 /// Why an endpoint operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -111,13 +114,11 @@ pub enum EndpointError {
     /// past the bound of the backend ([`EndpointError::DetachBound`]).
     #[error("the {0:?} agent refused a half")]
     Refused(AgentKind),
-    /// Unstable until R-CORE-26. A half that was called back gave nothing
-    /// back: its agent is gone.
+    /// A half that was called back gave nothing back: its agent is gone.
     #[error("a half of the endpoint gave nothing back")]
     HalfMissing,
-    /// Unstable until R-CORE-26. An agent did not give a half back within the
-    /// bound of the backend ([`Backend::detach_bound`]). The half can still be
-    /// open.
+    /// An agent did not give a half back within the bound of the backend
+    /// ([`Backend::detach_bound`]). The half can still be open.
     #[error("the {agent:?} agent did not give its half back within {} ms", bound.as_millis())]
     DetachBound {
         /// The agent. The sender when both halves are out.
@@ -125,17 +126,14 @@ pub enum EndpointError {
         /// The bound.
         bound: Duration,
     },
-    /// Unstable until R-CORE-26. The backend did not join the halves handed
-    /// back (a broken invariant).
+    /// The backend did not join the halves handed back (a broken invariant).
     #[error("the endpoint's halves did not join: {0}")]
     Join(OpenError),
-    /// Unstable until R-CORE-26. The backend could not finish a reset or a
-    /// retirement, for example within its own bound
-    /// ([`OpenError::BoundExpired`]).
+    /// The backend could not finish a reset or a retirement, for example
+    /// within its own bound ([`OpenError::BoundExpired`]).
     #[error("the endpoint did not drain: {0}")]
     Drain(OpenError),
-    /// Unstable until R-CORE-26. A reset or a retirement returned more items
-    /// than an endpoint can hold.
+    /// A reset or a retirement returned more items than an endpoint can hold.
     #[error(
         "the endpoint still returned items after {} calls in one cycle",
         MAX_DRAIN_CALLS
@@ -212,10 +210,9 @@ pub enum EndpointEvent {
         /// The address it is bound to now.
         to: std::net::SocketAddr,
     },
-    /// Unstable until R-CORE-26. A half of an endpoint that was failing already
-    /// did not come back within the bound of the backend
-    /// ([`Backend::detach_bound`]), and can still be open.
-    /// [`EndpointEvent::Failed`] follows, with the first error.
+    /// A half of an endpoint that was failing already did not come back within
+    /// the bound of the backend ([`Backend::detach_bound`]), and can still be
+    /// open. [`EndpointEvent::Failed`] follows, with the first error.
     HalfOverdue {
         /// The endpoint.
         endpoint: EndpointId,
@@ -401,6 +398,8 @@ struct Entry<B: Backend> {
     /// The effective capabilities of the current epoch.
     capabilities: CapabilitySnapshot,
     state: State<B>,
+    /// The epoch in which [`Endpoints::activity_changed`] last saw it active.
+    noted: Option<karyos_io::backend::BackendEpoch>,
     /// The least interval between two requested resets (ns).
     backoff: u64,
     /// When the last requested reset started.
@@ -434,9 +433,9 @@ pub const RESET_BACKOFF_MIN: u64 = 1_000_000_000;
 /// The longest interval between two requested resets of an endpoint (ns).
 pub const RESET_BACKOFF_MAX: u64 = 60_000_000_000;
 
-/// Unstable until R-CORE-26. How long a reset tries to bind the endpoint's own
-/// address again while it is in use, and how long after a retirement its
-/// address counts as still closing ([`Endpoints::vacated`]) (ns).
+/// How long a reset tries to bind the endpoint's own address again while it is
+/// in use, and how long after a retirement its address counts as still closing
+/// ([`Endpoints::vacated`]) (ns).
 ///
 /// A closed socket can hold its port a little longer: a child process that
 /// the driver's process just started has a copy of it until its `exec`, and
@@ -508,7 +507,7 @@ impl EndpointCounters {
     }
 }
 
-/// Unstable until R-CORE-26. The conductor's endpoint table.
+/// The conductor's endpoint table.
 pub struct Endpoints<B: Backend> {
     entries: Vec<Entry<B>>,
     /// After the entries, so that it is dropped after the last endpoint.
@@ -517,7 +516,8 @@ pub struct Endpoints<B: Backend> {
     detach_bound: Option<Duration>,
     /// [`Backend::isolates_paths`], asked once.
     isolates_paths: bool,
-    /// [`Backend::supports_managed_guards`], asked once.
+    /// [`Backend::supports_managed_guards`], asked once, and `false` on a host
+    /// where the gate has no clock.
     supports_managed_guards: bool,
     max: usize,
     next: Option<InstanceId>,
@@ -538,6 +538,8 @@ pub struct Endpoints<B: Backend> {
     polled: u64,
     /// The last poll tried a waiting reopen again ([`Endpoints::retried`]).
     retried: bool,
+    /// How many endpoints [`Endpoints::activity_changed`] last saw active.
+    active: usize,
     /// Tests: each reset binds a socket to the endpoint's address between
     /// its close and its rebind, as another process taking the port would
     /// ([`Endpoints::occupy_on_reset`]).
@@ -599,7 +601,8 @@ impl<B: Backend> Endpoints<B> {
             entries: Vec::with_capacity(max),
             detach_bound: backend.detach_bound(),
             isolates_paths: backend.isolates_paths(),
-            supports_managed_guards: backend.supports_managed_guards(),
+            supports_managed_guards: backend.supports_managed_guards()
+                && crate::guard_gate::HAS_HOST_CLOCK,
             backend,
             max,
             next: Some(InstanceId::FIRST),
@@ -610,6 +613,7 @@ impl<B: Backend> Endpoints<B> {
             uncalled: Vec::with_capacity(max.saturating_mul(2)),
             polled: 0,
             retried: false,
+            active: 0,
             #[cfg(test)]
             occupy_on_reset: false,
             #[cfg(test)]
@@ -646,6 +650,84 @@ impl<B: Backend> Endpoints<B> {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == endpoint) {
             entry.pinned = true;
         }
+    }
+
+    /// Whether the `paths` of one channel to a group, each with whether the channel
+    /// gives its address, are on interfaces of their own, as their backend reports
+    /// them ([`CapabilitySnapshot::interface`]); by the rules of [`paths`]. It asks
+    /// the endpoints and not the system, since one that is shared can be on an
+    /// interface which its address has left.
+    #[must_use]
+    pub(crate) fn paths_apart(&self, paths: &[(EndpointId, bool)]) -> bool {
+        let paths: Vec<Option<PathAt>> = paths
+            .iter()
+            .map(|&(endpoint, addressed)| {
+                let entry = self.entries.iter().find(|entry| entry.id == endpoint);
+                Some(PathAt {
+                    endpoint,
+                    addressed,
+                    interface: entry.and_then(|entry| entry.capabilities.interface),
+                })
+            })
+            .collect();
+        paths::findings(&paths, self.isolates_paths)
+            .next()
+            .is_none()
+    }
+
+    /// `endpoint` as a path to a group, if it is one and is active: only then does
+    /// its interface say where it sends and receives now.
+    pub(crate) fn active_group_path(&self, endpoint: EndpointId) -> Option<PathAt> {
+        let entry = self.entries.iter().find(|entry| entry.id == endpoint)?;
+        if !matches!(entry.state, State::Active) {
+            return None;
+        }
+        let request = &entry.request;
+        let addressed = match request.multicast {
+            Some(_) => paths::names_address(request.multicast),
+            None if request.group_tx.is_some() => !request.local.ip().is_unspecified(),
+            None => return None,
+        };
+        Some(PathAt {
+            endpoint,
+            addressed,
+            interface: entry.capabilities.interface,
+        })
+    }
+
+    /// The address that a channel gives `endpoint` as a path to a group, for a
+    /// message, and the interface it reports.
+    pub(crate) fn path_place(
+        &self,
+        endpoint: EndpointId,
+    ) -> Option<(std::net::IpAddr, Option<u32>)> {
+        let entry = self.entries.iter().find(|entry| entry.id == endpoint)?;
+        let address = match entry.request.multicast.map(|config| config.interface) {
+            Some(InterfaceSel::Address(address)) => address.into(),
+            _ => entry.request.local.ip(),
+        };
+        Some((address, entry.capabilities.interface))
+    }
+
+    /// Whether an endpoint became active, stopped being so or was reset since the
+    /// last call.
+    pub(crate) fn activity_changed(&mut self) -> bool {
+        let (mut active, mut changed) = (0_usize, false);
+        for entry in &mut self.entries {
+            let now = matches!(entry.state, State::Active).then_some(entry.capabilities.epoch);
+            // Written only when it differs: this runs in every poll.
+            if entry.noted != now {
+                entry.noted = now;
+                changed = true;
+            }
+            active = active.saturating_add(usize::from(now.is_some()));
+        }
+        // One that was active is gone.
+        if active != self.active {
+            self.active = active;
+            changed = true;
+        }
+        changed
     }
 
     /// Tests: every later reset finds its endpoint's address taken by
@@ -724,15 +806,14 @@ impl<B: Backend> Endpoints<B> {
             .map(|entry| entry.local)
     }
 
-    /// Unstable until R-CORE-26. Whether `bind`, a fixed port, belongs for a
-    /// moment to an endpoint that is retiring, being reset or waiting to
-    /// reopen, so that a new one there must wait. A retiring one keeps the
-    /// address until both halves come back (karyos#994) and the backend is
-    /// done, and one that fails for good until its halves are back. One that is
-    /// being reset keeps it until both agents hold the new halves: it opens
-    /// there again, and while it waits to reopen it has no socket, so a new
-    /// endpoint would take its port (karyos#1573). A port 0 bind never
-    /// conflicts.
+    /// Whether `bind`, a fixed port, belongs for a moment to an endpoint that
+    /// is retiring, being reset or waiting to reopen, so that a new one there
+    /// must wait. A retiring one keeps the address until both halves come back
+    /// (karyos#994) and the backend is done, and one that fails for good until
+    /// its halves are back. One that is being reset keeps it until both agents
+    /// hold the new halves: it opens there again, and while it waits to reopen
+    /// it has no socket, so a new endpoint would take its port (karyos#1573).
+    /// A port 0 bind never conflicts.
     ///
     /// `multicast` is the group that the new endpoint joins, if any. Over a
     /// backend with isolated paths ([`Backend::isolates_paths`]) the endpoints
@@ -764,8 +845,8 @@ impl<B: Backend> Endpoints<B> {
             })
     }
 
-    /// Unstable until R-CORE-26. Whether `endpoint` is failing for good: a half
-    /// of it is still to come back, and then it leaves the table.
+    /// Whether `endpoint` is failing for good: a half of it is still to come
+    /// back, and then it leaves the table.
     #[must_use]
     pub fn is_failing(&self, endpoint: EndpointId) -> bool {
         self.entries
@@ -773,13 +854,13 @@ impl<B: Backend> Endpoints<B> {
             .any(|entry| entry.id == endpoint && matches!(entry.state, State::Failing { .. }))
     }
 
-    /// Unstable until R-CORE-26. Whether an endpoint bound to `bind` retired
-    /// less than [`REOPEN_BOUND`] before `now` (driver clock, ns): its socket
-    /// is closed, but a copy of it can still hold the port, so a new endpoint
-    /// that finds the address in use may succeed a little later (karyos#1573).
-    /// A clock behind the retirement (stepped back) counts as past it: the
-    /// caller then gets the error of the open. The next poll forgets the
-    /// address, so it does not count again once the clock has caught up.
+    /// Whether an endpoint bound to `bind` retired less than [`REOPEN_BOUND`]
+    /// before `now` (driver clock, ns): its socket is closed, but a copy of it
+    /// can still hold the port, so a new endpoint that finds the address in
+    /// use may succeed a little later (karyos#1573). A clock behind the
+    /// retirement (stepped back) counts as past it: the caller then gets the
+    /// error of the open. The next poll forgets the address, so it does not
+    /// count again once the clock has caught up.
     #[must_use]
     pub fn vacated(&self, bind: std::net::SocketAddr, now: u64) -> bool {
         self.vacated
@@ -875,6 +956,7 @@ impl<B: Backend> Endpoints<B> {
                     pinned: false,
                     local,
                     capabilities,
+                    noted: None,
                     backoff: RESET_BACKOFF_MIN,
                     last_reset: None,
                     deferred: false,
@@ -902,6 +984,7 @@ impl<B: Backend> Endpoints<B> {
             local,
             capabilities,
             state,
+            noted: None,
             backoff: RESET_BACKOFF_MIN,
             last_reset: None,
             deferred: false,
@@ -1132,7 +1215,9 @@ impl<B: Backend> Endpoints<B> {
         self.isolates_paths
     }
 
-    /// The answer of [`Backend::supports_managed_guards`].
+    /// Whether a network publication may name a managed guard: the backend
+    /// answers so ([`Backend::supports_managed_guards`]), and the gate has a
+    /// clock on this host.
     pub(crate) const fn supports_managed_guards(&self) -> bool {
         self.supports_managed_guards
     }
@@ -1790,7 +1875,7 @@ impl<B: Backend> Endpoints<B> {
         // takes a new port, and only when its own was taken.
         let bound = entry.local;
         let mut request = entry.request;
-        request.local = bound;
+        request.local = keep_scope(bound, entry.request.local);
         let movable = entry.movable && !entry.pinned;
         let mut moved = false;
         let reopened = match self.backend.reopen(&mut entry.endpoint, &request) {
@@ -2174,6 +2259,20 @@ fn on_two_interfaces(one: Option<MulticastConfig>, other: Option<MulticastConfig
         }
         _ => false,
     }
+}
+
+/// `bound` with the scope ID of `asked`, also if that is 0: the scope names the
+/// interface of the endpoint, or leaves it open. A backend can report the address
+/// without it, as Linux does for a global one, or with the interface it chose.
+fn keep_scope(
+    mut bound: std::net::SocketAddr,
+    asked: std::net::SocketAddr,
+) -> std::net::SocketAddr {
+    if let (std::net::SocketAddr::V6(bound), std::net::SocketAddr::V6(asked)) = (&mut bound, asked)
+    {
+        bound.set_scope_id(asked.scope_id());
+    }
+    bound
 }
 
 /// Takes what the half of `endpoint` gave back out of `backs`.

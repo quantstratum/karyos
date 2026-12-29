@@ -67,6 +67,7 @@ struct Script {
     next_recv: usize,
     opens: Vec<Result<SocketProbes, OpenError>>,
     next_open: usize,
+    opened: Vec<SocketsConfig>,
     clone_failures: Vec<Errno>,
     route_mtu: Option<u32>,
     send_limit: Option<usize>,
@@ -193,6 +194,12 @@ impl ScriptedSocket {
     pub fn push_open(&self, result: Result<SocketProbes, OpenError>) -> &Self {
         self.lock().opens.push(result);
         self
+    }
+
+    /// The configurations of the open calls so far, in order.
+    #[must_use]
+    pub fn opened(&self) -> Vec<SocketsConfig> {
+        self.lock().opened.clone()
     }
 
     /// Makes the next `try_clone` fail with `errno`.
@@ -468,6 +475,7 @@ impl SocketOps for ScriptedSocket {
         self.close();
         let mut script = self.lock();
         bump(&mut script.open_calls, 1);
+        script.opened.push(*config);
         let result = match script.opens.get(script.next_open) {
             Some(result) => {
                 let result = *result;

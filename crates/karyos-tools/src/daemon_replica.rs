@@ -318,8 +318,8 @@ impl std::fmt::Debug for OpenedReplicas {
 
 impl Replicas {
     /// Opens each replica's store and subscribes its stream at its bind
-    /// endpoint: [`Replicas::open`], then [`Replicas::subscribe`]. `B`, the
-    /// backend of the driver's network, is unstable until R-CORE-26.
+    /// endpoint: [`Replicas::open`], then [`Replicas::subscribe`]. `B` is the
+    /// backend of the driver's network.
     ///
     /// # Errors
     ///
@@ -372,8 +372,8 @@ impl Replicas {
     }
 
     /// Subscribes the stream of each opened replica at its bind endpoint, in
-    /// their order; `location` is this copy's. `B`, the backend of the driver's
-    /// network, is unstable until R-CORE-26.
+    /// their order; `location` is this copy's. `B` is the backend of the
+    /// driver's network.
     ///
     /// # Errors
     ///
@@ -441,8 +441,8 @@ impl Replicas {
         self.listeners.get(index)?.lag(now)
     }
 
-    /// One duty of every replica; returns whether anything moved. `B`, the
-    /// backend of the driver's network, is unstable until R-CORE-26.
+    /// One duty of every replica; returns whether anything moved. `B` is the
+    /// backend of the driver's network.
     pub fn duty<B: Backend>(&mut self, driver: &mut EmbeddedDriver<SharedTerms, B>) -> bool {
         let now = Instant::now();
         let mut worked = false;
@@ -452,8 +452,8 @@ impl Replicas {
         worked
     }
 
-    /// Drops every reader and subscription, and syncs every store. `B`, the
-    /// backend of the driver's network, is unstable until R-CORE-26.
+    /// Drops every reader and subscription, and syncs every store. `B` is the
+    /// backend of the driver's network.
     pub fn shutdown<B: Backend>(self, driver: &mut EmbeddedDriver<SharedTerms, B>) {
         if !self.listeners.is_empty() {
             tracing::info!(counters = ?self.counters, "replicas stopped");

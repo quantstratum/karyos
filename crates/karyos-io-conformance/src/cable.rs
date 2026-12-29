@@ -32,6 +32,8 @@ use karyos_io::backend::{
     SenderToken, Spent, SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame,
     TxItemOutcome, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
+use karyos_io::sockets::endpoint::EtfDrainError;
+use karyos_io::sockets::errqueue::ErrEntry;
 use karyos_io::sockets::ops::Errno;
 use karyos_sys::host_clock::host_monotonic_ns;
 
@@ -56,6 +58,23 @@ pub enum Defect {
     SilentEnd(End),
     /// An address in use opens again.
     SharedAddress,
+    /// An endpoint that did not ask to send to groups takes a route to one.
+    TakesAnyGroup,
+    /// A request that says in two ways how to send to groups is taken.
+    TakesTwoWays,
+    /// A request to send to groups is refused, and the error names another part of
+    /// it.
+    HidesGroupTx,
+    /// An endpoint no longer sends to groups after a reset.
+    ForgetsGroupTx,
+    /// A reopen that cannot send to groups any more names another field.
+    HidesGroupTxLater,
+    /// An endpoint that sends to groups does not say on which interface.
+    HidesInterface,
+    /// It says 0, which is no interface.
+    NamesNoInterface,
+    /// It says so at the open and no longer after a reset.
+    LosesInterface,
     /// A claimed slot that is dropped never comes back.
     SlotLost,
     /// Items that a full report has no room for are lost.
@@ -195,6 +214,23 @@ pub enum Defect {
     /// A flush that submits all that a queue of one datagram can hold says that it
     /// found no room.
     FullAtOnce,
+    /// A timed queue opens like any other.
+    OpensTimed,
+    /// A send time is taken and forgotten.
+    ForgetsSendTime,
+    /// A queue that is not timed says that it has no drops to tell.
+    NoDropsToTell,
+    /// A queue goes on with claims and flushes while its close still returns items.
+    ServesWhileClosing,
+    /// Releases later, and calls a pool without a free slot exhausted for good.
+    NamesNoWay,
+    /// Releases later, and once no slot was free none comes back before a reset.
+    StaysDry,
+    /// Every claim of a slot has the same generation.
+    SameGeneration,
+    /// Releases later, and the completions of a closed queue make room in the newest
+    /// one.
+    LateDischarge,
 }
 
 /// What [`Defect::Handoff`] tells the gate.
@@ -407,6 +443,8 @@ struct Device {
     later: bool,
     /// Behaves as [`Cable::releasing_rarely`] says.
     rarely: bool,
+    /// Behaves as [`Cable::losing_groups`] says.
+    losing_groups: bool,
     /// Behaves as [`Cable::often_full`] says.
     often_full: bool,
     /// Behaves as [`Cable::one_by_one`] says.
@@ -595,9 +633,9 @@ impl Handle {
     }
 
     /// How often each TX half was asked for its completions
-    /// ([`TxBackend::poll_completions`]), in the order of the first call. A half
-    /// that was never asked is not there, and one that is gone keeps its count.
-    /// Unstable until R-CORE-26.
+    /// ([`TxBackend::poll_completions`]), in the order of the first call. A
+    /// half that was never asked is not there, and one that is gone keeps its
+    /// count.
     #[must_use]
     pub fn completion_polls(&self) -> Vec<u64> {
         let device = lock(&self.0);
@@ -715,7 +753,13 @@ impl Cable {
     /// An end with `defect`.
     #[must_use]
     pub fn with(self, defect: Defect) -> Self {
-        lock(&self.device.0).defect = Some(defect);
+        let mut device = lock(&self.device.0);
+        device.defect = Some(defect);
+        device.later |= matches!(
+            defect,
+            Defect::NamesNoWay | Defect::StaysDry | Defect::LateDischarge
+        );
+        drop(device);
         self
     }
 
@@ -759,6 +803,14 @@ impl Cable {
     pub fn releasing_rarely(self) -> Self {
         lock(&self.device.0).rarely = true;
         self.releasing_later()
+    }
+
+    /// This end as a device that sends to groups in the first epoch of an endpoint
+    /// alone: the address has left every interface at the reopen, which says so.
+    #[must_use]
+    pub fn losing_groups(self) -> Self {
+        lock(&self.device.0).losing_groups = true;
+        self
     }
 
     /// This end as a device whose ring is often full. Of the flushes that a gate
@@ -814,7 +866,15 @@ impl Cable {
     }
 
     fn seats(&self, endpoint: &Endpoint) -> Seats<Self> {
-        let capabilities = snapshot(endpoint);
+        // The device has one interface.
+        let defect = lock(&self.device.0).defect;
+        let interface = match defect {
+            Some(Defect::HidesInterface) => None,
+            Some(Defect::NamesNoInterface) => Some(0),
+            Some(Defect::LosesInterface) if endpoint.epoch != BackendEpoch::FIRST => None,
+            _ => Some(1),
+        };
+        let capabilities = snapshot(endpoint, interface);
         let place = || Place {
             inbox: Arc::clone(&endpoint.inbox),
             device: self.device.clone(),
@@ -953,7 +1013,8 @@ impl Drop for Endpoint {
     }
 }
 
-fn snapshot(endpoint: &Endpoint) -> CapabilitySnapshot {
+/// The capabilities of `endpoint`, whose device names `interface` for groups.
+fn snapshot(endpoint: &Endpoint, interface: Option<u32>) -> CapabilitySnapshot {
     let mut snapshot = CapabilitySnapshot::new(
         endpoint.instance,
         endpoint.epoch,
@@ -962,6 +1023,9 @@ fn snapshot(endpoint: &Endpoint) -> CapabilitySnapshot {
         ClockInfo::new(ClockDomain::HostMonotonic, ClockEpoch::new(1), 1),
     );
     snapshot.dont_fragment = CapabilityState::Active;
+    if endpoint.request.group_tx.is_some() {
+        snapshot.interface = interface;
+    }
     snapshot
 }
 
@@ -983,7 +1047,15 @@ impl Backend for Cable {
         request: &EndpointRequest,
         instance: InstanceId,
     ) -> Result<(Endpoint, Seats<Self>), OpenError> {
-        if request.multicast.is_some() || request.etf_route {
+        let two = request.group_tx.is_some() && (request.multicast.is_some() || request.etf_route);
+        let taken = two && self.has(Defect::TakesTwoWays);
+        if request.group_tx.is_some() && self.has(Defect::HidesGroupTx) {
+            return Err(OpenError::InvalidConfig {
+                field: "local",
+                value: 0,
+            });
+        }
+        if (request.multicast.is_some() || request.etf_route) && !taken {
             return Err(OpenError::InvalidConfig {
                 field: "multicast or etf_route",
                 value: 1,
@@ -1082,6 +1154,13 @@ impl Backend for Cable {
         if self.has(Defect::LosesItsShare) && lock(&self.device.0).full {
             return Err(OpenError::NoCapacity);
         }
+        let hides = self.has(Defect::HidesGroupTxLater);
+        if request.group_tx.is_some() && (hides || lock(&self.device.0).losing_groups) {
+            return Err(OpenError::InvalidConfig {
+                field: if hides { "local" } else { "group_tx.interface" },
+                value: 0,
+            });
+        }
         // The old halves are gone, so only the endpoint uses its address.
         if request.local != endpoint.inbox.local {
             if lock(&self.device.0).port && request.local.port() != 0 {
@@ -1108,6 +1187,9 @@ impl Backend for Cable {
         *lock(&endpoint.inbox.peer) = Peer::Unknown;
         endpoint.epoch = endpoint.epoch.next()?;
         endpoint.request = *request;
+        if self.has(Defect::ForgetsGroupTx) {
+            endpoint.request.group_tx = None;
+        }
         endpoint.unsent = None;
         endpoint.began = None;
         endpoint.short = false;
@@ -1144,13 +1226,18 @@ impl Backend for Cable {
         true
     }
 
-    fn path_interface(&self, address: Ipv4Addr, target: Ipv4Addr) -> Option<String> {
-        let at = if address.is_unspecified() {
-            target
-        } else {
-            address
-        };
-        Some(at.to_string())
+    fn interface_index(&self, address: IpAddr) -> Option<u32> {
+        match address {
+            IpAddr::V4(v4) => Some(u32::from(v4)),
+            IpAddr::V6(_) => None,
+        }
+    }
+
+    fn route_interface(&self, target: IpAddr) -> Option<u32> {
+        match target {
+            IpAddr::V4(v4) => Some(u32::from(v4)),
+            IpAddr::V6(_) => None,
+        }
     }
 
     /// The other end has a datagram when the flush returns.
@@ -1371,6 +1458,8 @@ impl Seat for TxSeat {
             held: Vec::new(),
             partial: 0,
             last: None,
+            dry: false,
+            orphans: 0,
         })
     }
 
@@ -1467,6 +1556,10 @@ struct Queue {
     config: TxQueueConfig,
     destination: SocketAddr,
     pending: VecDeque<Pending>,
+    /// A close has begun and has items left to return.
+    closing: bool,
+    /// Room beyond its own, for [`Defect::LateDischarge`].
+    extra: usize,
     /// Its flushes, for an end that falters.
     flushes: u32,
     /// The gate permitted its last flush, for [`Untrue::Unasked`].
@@ -1504,13 +1597,18 @@ pub struct Tx {
     partial: u32,
     /// The last datagram that was submitted.
     last: Option<TxEntry>,
+    /// A claim found no free slot, for [`Defect::StaysDry`].
+    dry: bool,
+    /// Items in flight of queues that are closed, for [`Defect::LateDischarge`].
+    orphans: usize,
 }
 
 impl Tx {
+    /// The queue `id`, unless it is closed or closing.
     fn queue(&mut self, id: TxQueueId) -> Result<&mut Queue, QueueError> {
         self.queues
             .iter_mut()
-            .find(|queue| queue.id == id)
+            .find(|queue| queue.id == id && !queue.closing)
             .ok_or(QueueError::UnknownQueue)
     }
 
@@ -1594,7 +1692,11 @@ impl TxFrame for Frame<'_> {
         let error = match commit.len {
             0 => Some(CommitError::Empty),
             len if len > capacity => Some(CommitError::LengthExceedsClaim { len, capacity }),
-            _ if !commit.options.is_none() => Some(CommitError::UnsupportedOption),
+            _ if !commit.options.is_none()
+                && !self.tx.common.place.device.has(Defect::ForgetsSendTime) =>
+            {
+                Some(CommitError::UnsupportedOption)
+            }
             _ => None,
         };
         if let Some(error) = error {
@@ -1648,7 +1750,8 @@ impl TxBackend for Tx {
             return Err(ClaimError::NotActive);
         }
         let open = self.queue(queue).map_err(|_| ClaimError::UnknownQueue)?;
-        let (most, waiting) = (open.config.max_pending.get(), open.pending.len());
+        let most = open.config.max_pending.get();
+        let waiting = open.pending.len().saturating_sub(open.extra);
         if len == 0 {
             return Err(ClaimError::Empty);
         }
@@ -1667,8 +1770,21 @@ impl TxBackend for Tx {
             // The lowest one last.
             self.free.sort_unstable_by(|one, other| other.cmp(one));
         }
-        let slot = self.free.pop().ok_or(ClaimError::PoolExhausted)?;
+        let dry = self.dry && self.common.place.device.has(Defect::StaysDry);
+        let Some(slot) = self.free.pop().filter(|_| !dry) else {
+            self.dry = true;
+            return Err(if self.common.place.device.has(Defect::NamesNoWay) {
+                ClaimError::IdentityExhausted
+            } else {
+                ClaimError::PoolExhausted
+            });
+        };
         self.claims = generation.get();
+        let generation = if self.common.place.device.has(Defect::SameGeneration) {
+            NonZeroU64::MIN
+        } else {
+            generation
+        };
         Ok(Frame {
             tx: self,
             queue,
@@ -1699,7 +1815,8 @@ impl TxBackend for Tx {
             outcome.stop = FlushStop::ReportNotEmpty;
             return outcome;
         };
-        let found = self.queues.iter_mut().find(|open| open.id == request.queue);
+        let mut open = self.queues.iter_mut();
+        let found = open.find(|open| open.id == request.queue && !open.closing);
         let Some(queue) = found else {
             outcome.stop = FlushStop::Queue(QueueError::UnknownQueue);
             return outcome;
@@ -1991,6 +2108,11 @@ impl TxBackend for Tx {
         let back = most.min(self.used.len());
         outcome.spent.datagrams = u32::try_from(back).unwrap_or(u32::MAX);
         self.free.extend(self.used.drain(..back));
+        let late = back.min(self.orphans);
+        self.orphans = self.orphans.saturating_sub(late);
+        if let Some(newest) = self.queues.last_mut() {
+            newest.extra = newest.extra.saturating_add(late);
+        }
         if !device.unproven {
             self.free.append(&mut self.missing);
         } else if self.free.is_empty() {
@@ -2019,6 +2141,9 @@ impl TxBackend for Tx {
         {
             self.leak(open);
         }
+        if report.is_empty() {
+            let _ = self.queue(queue)?;
+        }
         let mut outcome = self.give_back(queue, report, ReturnReason::Cancelled)?;
         outcome.more |= self.common.place.device.has(Defect::EndlessCancel);
         Ok(outcome)
@@ -2038,7 +2163,12 @@ impl TxHalf for Tx {
         if destination.is_ipv4() != self.common.place.inbox.local.is_ipv4() {
             return Err(RouteError::FamilyMismatch);
         }
-        if destination.port() == 0 || destination.ip().is_multicast() {
+        // It has one interface and nobody else on it: a datagram for a group
+        // reaches no one, with any TTL and loopback.
+        let group = destination.ip().is_multicast()
+            && self.request.group_tx.is_none()
+            && !self.common.place.device.has(Defect::TakesAnyGroup);
+        if destination.port() == 0 || group {
             return Err(RouteError::Unsupported);
         }
         if self.routes.len() >= usize::from(self.request.max_routes.get()) {
@@ -2064,7 +2194,7 @@ impl TxHalf for Tx {
     fn open_queue(&mut self, config: TxQueueConfig) -> Result<TxQueueId, QueueError> {
         let known = self.routes.iter().find(|(id, _)| *id == config.route);
         let destination = known.ok_or(QueueError::RouteUnknown)?.1;
-        if config.etf.is_some() {
+        if config.etf.is_some() && !self.common.place.device.has(Defect::OpensTimed) {
             return Err(QueueError::EtfUnavailable {
                 reason: Reason::LibraryApi,
             });
@@ -2091,6 +2221,8 @@ impl TxHalf for Tx {
             config,
             destination,
             pending: VecDeque::new(),
+            closing: false,
+            extra: 0,
             flushes: 0,
             permitted: false,
         });
@@ -2105,12 +2237,30 @@ impl TxHalf for Tx {
         let outcome = self.give_back(queue, report, ReturnReason::QueueClosed)?;
         if !outcome.more {
             self.queues.retain(|open| open.id != queue);
+            if self.common.place.device.has(Defect::LateDischarge) {
+                self.orphans = self.used.len();
+            }
+        } else if !self.common.place.device.has(Defect::ServesWhileClosing)
+            && let Some(open) = self.queues.iter_mut().find(|open| open.id == queue)
+        {
+            open.closing = true;
         }
         Ok(outcome)
     }
 
     fn retry_queue(&mut self, queue: TxQueueId) -> Result<(), QueueError> {
         self.queue(queue).map(|_| ())
+    }
+
+    fn drain_etf(
+        &mut self,
+        _queue: TxQueueId,
+        _out: &mut [ErrEntry],
+    ) -> Result<usize, EtfDrainError> {
+        if self.common.place.device.has(Defect::NoDropsToTell) {
+            return Ok(0);
+        }
+        Err(EtfDrainError::Queue(QueueError::EtfRefused))
     }
 }
 

@@ -1225,10 +1225,133 @@ fn a_paired_path_sends_from_its_interface_to_its_endpoint() {
     );
 }
 
-/// The four new admission methods on [`karyos_io::backend::driver::Backend`]
-/// default to refusing.
+/// The channel of `uri`.
+fn udp(uri: &str) -> UdpConfig {
+    match karyos_protocol::channel::ChannelConfig::parse(uri)
+        .unwrap()
+        .media
+    {
+        karyos_protocol::channel::Media::Udp(channel) => channel,
+        other => panic!("{uri}: {other:?}"),
+    }
+}
+
+/// karyos#1708: the scope ID of an IPv6 group goes into the address to bind, with
+/// and without `interface`; karyos#1709: the TTL is the channel's, else 1.
 #[test]
-fn backend_admission_defaults_refuse() {
+fn a_group_gives_its_scope_and_its_ttl_to_the_endpoint() {
+    for (uri, bind, ttl) in [
+        ("group=239.1.1.1:4000", "0.0.0.0:0", 1),
+        (
+            "group=239.1.1.1:4000|interface=10.0.0.5|ttl=9",
+            "10.0.0.5:0",
+            9,
+        ),
+        ("group=[ff15::1]:4000", "[::]:0", 1),
+        ("group=[ff15::1%3]:4000|ttl=255", "[::%3]:0", 255),
+        (
+            "group=[ff12::1%3]:4000|interface=fe80::5",
+            "[fe80::5%3]:0",
+            1,
+        ),
+        ("group=[ff15::1]:4000|interface=fd80::5", "[fd80::5]:0", 1),
+    ] {
+        let channel = udp(&format!("karyos:udp?{uri}"));
+        let (destination, binds) = super::route(&channel, false).unwrap();
+        assert_eq!(binds, [(bind.parse().unwrap(), destination)], "{uri}");
+        assert_eq!(super::group_ttl(&channel), Some(ttl), "{uri}");
+    }
+    let unicast = udp("karyos:udp?endpoint=[fd80::6]:4000|interface=fd80::5");
+    assert_eq!(super::group_ttl(&unicast), None);
+}
+
+/// ADR-0150: a multicast address anywhere but in `group` is refused at the add,
+/// since its endpoint would not be opened to send to groups.
+#[test]
+fn a_group_in_another_place_is_refused() {
+    let multicast = SocketAddr::from(([239, 1, 1, 1], 4000));
+    let mut channels = vec![udp("karyos:udp?endpoint=127.0.0.1:4000")];
+    channels[0].destination = Destination::Unicast(multicast);
+    let mut paired = paired_channel("127.0.0.1@127.0.0.1:40123;10.0.0.5@10.1.0.5:40124");
+    if let Destination::PairedPaths { endpoints } = &mut paired.destination {
+        endpoints[1] = multicast;
+    }
+    channels.push(paired);
+    for (destinations, control, mode) in [
+        (
+            vec![SocketAddr::from(([10, 0, 0, 1], 4000)), multicast],
+            None,
+            karyos_protocol::channel::ControlMode::Manual,
+        ),
+        (
+            Vec::new(),
+            Some(multicast),
+            karyos_protocol::channel::ControlMode::Dynamic,
+        ),
+    ] {
+        let mut channel = udp("karyos:udp?endpoint=127.0.0.1:4000");
+        channel.destination = Destination::MultiDestination {
+            destinations,
+            control,
+            mode,
+        };
+        channels.push(channel);
+    }
+    for channel in channels {
+        assert_eq!(
+            super::route(&channel, true),
+            Err(DriverError::UnsupportedChannel),
+            "{channel:?}"
+        );
+    }
+}
+
+/// Publications share an endpoint only with the same TTL and with a group beside a
+/// group, and each keeps its own. On a fixed port, which one endpoint alone can
+/// have, another TTL is refused as such.
+#[test]
+fn each_ttl_has_a_send_endpoint_of_its_own() {
+    let mut driver = driver();
+    let net = driver.net.as_mut().unwrap();
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut hold = |bind, ttl| net.hold_send_endpoint(bind, ttl);
+    let unicast = hold(any, None).unwrap();
+    let one = hold(any, Some(1)).unwrap();
+    let five = hold(any, Some(5)).unwrap();
+    assert!(unicast != one && one != five && unicast != five);
+    assert_eq!(hold(any, Some(5)), Ok(five));
+    assert_eq!(hold(any, None), Ok(unicast));
+
+    // The port is free when it is picked; another process can take it first.
+    let fixed = (0..8)
+        .map(|_| SocketAddr::from(([127, 0, 0, 1], crate::test_ports::test_port())))
+        .find(|&fixed| hold(fixed, Some(1)).is_ok())
+        .unwrap();
+    let conflict = Err(DriverError::GroupTxConflict { local: fixed });
+    assert_eq!(hold(fixed, Some(5)), conflict);
+    assert_eq!(hold(fixed, None), conflict);
+    assert!(hold(fixed, Some(1)).is_ok());
+}
+
+/// A publication to a group over an address that no interface has (RFC 5737) is
+/// refused by the name of the field, also where the bind refuses it first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_group_over_an_address_of_no_interface_is_refused_by_name() {
+    let channel = udp("karyos:udp?group=239.255.82.9:4000|interface=192.0.2.99");
+    let refused = driver().add_network_publication(aggregate(10, 1), &channel);
+    assert_eq!(
+        refused.err(),
+        Some(DriverError::GroupTxUnsupported {
+            field: "group_tx.interface"
+        })
+    );
+}
+
+/// The admission defaults on [`karyos_io::backend::driver::Backend`] match
+/// the host's own answers.
+#[test]
+fn backend_admission_defaults_match_host() {
     use karyos_io::backend::driver::Backend;
     use karyos_io::sockets::OsSocket;
     use karyos_io::sockets::backend::Sockets;
@@ -1294,12 +1417,16 @@ fn backend_admission_defaults_refuse() {
 
     let stub = DefaultStub;
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    assert!(!stub.owns_address(ip));
+    assert!(stub.owns_address(ip));
     assert_eq!(
-        stub.path_interface(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST),
-        None
+        stub.interface_index(ip),
+        karyos_io::sockets::path_interface::interface_index(ip)
     );
-    assert!(!stub.etf_supported());
+    assert_eq!(
+        stub.route_interface(ip),
+        karyos_io::sockets::path_interface::route_interface(ip)
+    );
+    assert_eq!(stub.etf_supported(), cfg!(target_os = "linux"));
     assert_eq!(stub.interface_index(ip), None);
 }
 
@@ -2987,6 +3114,43 @@ fn the_etf_route_is_refused_without_its_declaration() {
     assert!(other.is_ok(), "{other:?}");
 }
 
+/// The interface of an etf publication is looked up once, and the queue that was
+/// checked is the one it gets: a later lookup can fail while the address is fine.
+/// One that fails at once refuses the publication.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_etf_publication_keeps_the_queue_that_was_checked() {
+    use karyos_client::schedule::{ScheduleOptions, TimedRoute};
+    use karyos_protocol::channel::EtfDeclaration;
+
+    let channel = UdpConfig {
+        interface: Some(Interface::Address(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+        etf: Some(EtfDeclaration {
+            priority: 3,
+            delta: Duration::from_nanos(100_000),
+        }),
+        ..channel(Destination::Unicast("127.0.0.1:9".parse().unwrap()))
+    };
+    let options = ScheduleOptions::default().with_route(TimedRoute::Etf { advance: 500_000 });
+    let mut asked = 0;
+    let mut once = |address| {
+        asked += 1;
+        assert_eq!(address, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        (asked == 1).then_some(7)
+    };
+    assert_eq!(
+        super::timed_supported(&channel, options, None, &mut once),
+        Ok(Some(karyos_io::backend::EtfQueue::new(7, 3, 100_000)))
+    );
+    assert_eq!(
+        super::timed_supported(&channel, options, None, &mut once),
+        Err(DriverError::TimedNetworkUnsupported {
+            reason: crate::error::TimedNetworkUnsupported::EtfDeclarationInvalid,
+        })
+    );
+    assert_eq!(asked, 2, "once for each publication");
+}
+
 /// ADR-0109 (#625): the `etf` route is set only by a network
 /// publication's creation, which checks it: the public `schedule_stream`
 /// refuses it, typed, on any lane.
@@ -3033,7 +3197,7 @@ fn backend_interface_admission_uses_the_backend_over_non_host_interfaces() {
     use karyos_io::sockets::backend::Sockets;
     use karyos_protocol::channel::EtfDeclaration;
 
-    use super::{etf_refused, paired_sources_owned};
+    use super::{etf_admitted, paired_sources_owned};
 
     struct VirtualBackend(Sockets<OsSocket>);
 
@@ -3105,33 +3269,26 @@ fn backend_interface_admission_uses_the_backend_over_non_host_interfaces() {
                         || ip == Ipv4Addr::new(198, 51, 100, 3)
             )
         }
-        fn path_interface(&self, address: Ipv4Addr, target: Ipv4Addr) -> Option<String> {
-            let pick = if address.is_unspecified() {
-                target
-            } else {
-                address
-            };
-            if pick == Ipv4Addr::new(198, 51, 100, 1)
-                || pick == Ipv4Addr::new(198, 51, 100, 3)
-                || pick == Ipv4Addr::new(203, 0, 113, 1)
-            {
-                Some("virt0".to_owned())
-            } else if pick == Ipv4Addr::new(198, 51, 100, 2)
-                || pick == Ipv4Addr::new(203, 0, 113, 2)
-            {
-                Some("virt1".to_owned())
-            } else {
-                None
-            }
-        }
         fn etf_supported(&self) -> bool {
             true
         }
         fn interface_index(&self, address: IpAddr) -> Option<u32> {
             match address {
-                IpAddr::V4(ip) if ip == Ipv4Addr::new(198, 51, 100, 1) => Some(10),
+                IpAddr::V4(ip)
+                    if ip == Ipv4Addr::new(198, 51, 100, 1)
+                        || ip == Ipv4Addr::new(198, 51, 100, 3) =>
+                {
+                    Some(10)
+                }
                 IpAddr::V4(ip) if ip == Ipv4Addr::new(198, 51, 100, 2) => Some(11),
                 _ => None,
+            }
+        }
+        fn route_interface(&self, target: IpAddr) -> Option<u32> {
+            match target {
+                IpAddr::V4(ip) if ip == Ipv4Addr::new(203, 0, 113, 1) => Some(10),
+                IpAddr::V4(ip) if ip == Ipv4Addr::new(203, 0, 113, 2) => Some(11),
+                _ => self.interface_index(target),
             }
         }
     }
@@ -3188,7 +3345,7 @@ fn backend_interface_admission_uses_the_backend_over_non_host_interfaces() {
     });
     let options = ScheduleOptions::default().with_route(TimedRoute::Etf { advance: 100_000 });
     assert_eq!(
-        etf_refused(&etf_ch, options, &backend),
+        etf_admitted(&etf_ch, options, &backend),
         Ok(Some(EtfQueue::new(10, 3, 50_000)))
     );
 }

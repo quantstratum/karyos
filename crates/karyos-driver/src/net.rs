@@ -62,7 +62,7 @@
 use karyos_sys::frame::Lane;
 use std::net::{IpAddr, SocketAddr};
 
-use karyos_io::backend::driver::{Backend, EndpointRequest};
+use karyos_io::backend::driver::{Backend, EndpointRequest, GroupTx};
 use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::backend::Sockets;
 use karyos_io::sockets::endpoint::{CapabilitySet, InterfaceSel, MulticastConfig};
@@ -75,6 +75,7 @@ use crate::agents::{AgentCommand, AgentEvent, EndpointId};
 use crate::sessions::send::Publication;
 
 use crate::agents::endpoints::Endpoints;
+use crate::agents::endpoints::paths::{Finding, MAX_PATHS, PathWatch, names_address};
 use crate::agents::images::{ImageEvent, ImageTable, ImageTemplate, LaneSource};
 use crate::backend_counters::BackendCells;
 use karyos_sys::counters::Counter;
@@ -132,6 +133,19 @@ pub struct NetworkConfig {
     /// port; the drivers of one host then share the group port's
     /// `setup_answer_rate` bucket at the publisher. Default `true`.
     pub control_endpoint: bool,
+    /// Whether what this driver sends to multicast groups can also reach
+    /// receivers on its own host (karyos#1709). Default `true`.
+    ///
+    /// With `false`, subscriptions on this host, also those of this driver, get
+    /// nothing of its multicast publications: no SETUP, no data, no repair.
+    /// Receivers on this host no longer see each other's NAKs on a NAK control
+    /// group, so each asks for a loss that all of them have; their NAKs still
+    /// reach the publisher, and no loss stays open. Receivers on other hosts are
+    /// not affected. The loopback interface is an exception: what is sent over it
+    /// comes back to this host as from a network, whatever this says. It is for a backend whose device cannot give a sender its own
+    /// multicast back: such a backend refuses `true`
+    /// ([`DriverError::GroupTxUnsupported`]).
+    pub multicast_loopback: bool,
 }
 
 /// The tables of a network endpoint (karyos#859): what its publications
@@ -174,6 +188,7 @@ impl Default for NetworkConfig {
             endpoint_tables: EndpointTables::default(),
             require: CapabilitySet::EMPTY,
             control_endpoint: true,
+            multicast_loopback: true,
         }
     }
 }
@@ -296,8 +311,8 @@ impl Default for NetworkStreamDefaults {
     }
 }
 
-/// Unstable until R-CORE-26. The backend of a driver that names none
-/// (ADR-0145 rule 1): the operating system's sockets.
+/// The backend of a driver that names none (ADR-0145 rule 1): the operating
+/// system's sockets.
 pub type DefaultBackend = Sockets<OsSocket>;
 
 /// Where the agents are.
@@ -310,8 +325,7 @@ enum Agents<T: StreamTerms, B: Backend> {
     Closed,
 }
 
-/// What closing the network left behind. `B`, the backend of the network, is
-/// unstable until R-CORE-26.
+/// What closing the network left behind. `B` is the backend of the network.
 #[non_exhaustive]
 pub struct NetworkShutdown<T: StreamTerms = HeapTerms, B: Backend = DefaultBackend> {
     /// Endpoints retired cleanly.
@@ -402,6 +416,8 @@ struct NetPublication {
     /// The endpoints of its later paths (redundant-paths.md): each holds a
     /// send endpoint and the receiver's published alias, as `endpoint` does.
     later: [Option<EndpointId>; LATER_PATHS],
+    /// What the last comparison of its paths found (karyos#1711).
+    watch: PathWatch,
     alias: Alias,
     state: NetworkPublicationState,
     /// Whether `RemovePublication` is posted; retried while the ring is
@@ -481,6 +497,9 @@ pub(crate) struct SenderChannel {
     /// sends to its group, path `i` of a paired unicast paths channel to
     /// its own endpoint (karyos#1043).
     pub(crate) binds: Vec<publish::Path>,
+    /// The TTL of what it sends to its group, for a multicast channel: the
+    /// channel's `ttl`, else 1 (karyos#1709). `None` for a unicast one.
+    pub(crate) group_ttl: Option<u8>,
     /// Whether it is a paired unicast paths channel, whose interface
     /// addresses this host must have (karyos#1043).
     pub(crate) paired: bool,
@@ -552,7 +571,7 @@ pub(crate) enum ReincarnationPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SendEndpoint {
     bind: SocketAddr,
-    multicast: Option<MulticastConfig>,
+    groups: Groups,
     /// What it is for: a data endpoint and the SOLICIT endpoint of one
     /// address are never shared (plan 169), so a publication with no
     /// interface, bound to the unspecified address on port 0, does not
@@ -563,6 +582,34 @@ struct SendEndpoint {
     users: usize,
     /// Its routes, queues and TX slots, fixed at open (karyos#859).
     capacity: TxDemand,
+}
+
+/// What a [`SendEndpoint`] has to do with multicast groups, part of its key: a
+/// socket has one TTL and one loopback for all that it sends to groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Groups {
+    /// Nothing: unicast only.
+    None,
+    /// It joins this one.
+    Joins(MulticastConfig),
+    /// It sends to groups and joins none (ADR-0150).
+    Sends(GroupTx),
+}
+
+impl Groups {
+    /// The group that it joins, if any.
+    const fn joined(self) -> Option<MulticastConfig> {
+        match self {
+            Self::Joins(multicast) => Some(multicast),
+            Self::None | Self::Sends(_) => None,
+        }
+    }
+}
+
+impl From<Option<MulticastConfig>> for Groups {
+    fn from(multicast: Option<MulticastConfig>) -> Self {
+        multicast.map_or(Self::None, Self::Joins)
+    }
 }
 
 /// What a [`SendEndpoint`] is for, part of its key.
@@ -586,13 +633,15 @@ enum EndpointPurpose {
 
 /// What every handle of one subscription key shares, as
 /// [`Network::add_subscription`] takes it: the receiver identity, the
-/// conflated lane and view configuration, the dynamic `control` address
-/// and the channel's `path-skew` in ns.
+/// conflated lane and view configuration, the dynamic `control` address,
+/// the channel's `path-skew` in ns and the TTL of its NAKs to a control
+/// group.
 pub(crate) type KeyOptions = (
     Option<crate::membership::ReceiverIdentity>,
     Option<(Lane, karyos_sys::conflation::ConflationConfig)>,
     Option<SocketAddr>,
     Option<u64>,
+    u8,
 );
 
 /// Pending replacement state after a multicast `solicit` endpoint failed
@@ -644,6 +693,9 @@ struct NetSubscription {
     /// The channel's `path-skew` in ns, which every handle of the key
     /// shares (karyos#1056).
     path_skew: Option<u64>,
+    /// The TTL of its NAKs to a control group, which every handle of the key
+    /// shares if it has one (karyos#1709).
+    ttl: u8,
     /// The key's registration state, which its receiver writes
     /// (karyos#941 item 3); with `register_at` only.
     registration: Option<std::sync::Arc<crate::sessions::register::RegistrationStatus>>,
@@ -651,6 +703,8 @@ struct NetSubscription {
     /// own receiver entry (redundant-paths.md; the first path is
     /// `endpoint`).
     later: [Option<EndpointId>; LATER_PATHS],
+    /// What the last comparison of its paths found (karyos#1711).
+    watch: PathWatch,
     /// Each later path's NAK control group endpoint, joined from the
     /// driver's table for that path's interface (RC-15; karyos#1064).
     later_controls: [Option<EndpointId>; LATER_PATHS],
@@ -773,7 +827,7 @@ impl NetworkViewCounters {
 
 /// The later paths a network subscription holds beside its first: the
 /// channel URI allows four paths (karyos-protocol `channel.rs`).
-pub(crate) const LATER_PATHS: usize = 3;
+pub(crate) const LATER_PATHS: usize = MAX_PATHS - 1;
 
 /// A later path's local bind and the multicast group it joins there; none
 /// for a paired unicast path, which receives at its own endpoint
@@ -914,6 +968,91 @@ pub(crate) struct MovedEndpoint {
     pub(crate) to: SocketAddr,
 }
 
+/// A channel with several paths, as the conductor's error log names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathChannel {
+    /// A publication.
+    Publication {
+        /// Its aggregate's registration.
+        registration: u64,
+        /// Its session and stream.
+        alias: Alias,
+    },
+    /// The subscriptions to one stream on one first path.
+    Subscription {
+        /// The endpoint of the first path.
+        endpoint: EndpointId,
+        /// The stream.
+        stream_id: i32,
+    },
+}
+
+/// A new finding on the paths of a channel, for the conductor's error log
+/// (karyos#1711).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PathReport {
+    /// The channel.
+    pub(crate) channel: PathChannel,
+    /// What was found.
+    pub(crate) finding: Finding,
+    /// The address of the path, or of the first of the two.
+    pub(crate) address: IpAddr,
+    /// The address of the other path on the same interface.
+    pub(crate) other: Option<IpAddr>,
+    /// The interface; `None` if it is not known.
+    pub(crate) interface: Option<u32>,
+}
+
+impl PathReport {
+    /// The key of its record: the channel, then its kind (1 a publication, 2 a
+    /// subscription) in the low byte, the number of the finding above it, and the
+    /// interface in the upper half. So a record names the interface it is about.
+    pub(crate) fn key(&self) -> [u64; 2] {
+        let (channel, kind) = match self.channel {
+            PathChannel::Publication { registration, .. } => (registration, 1),
+            PathChannel::Subscription {
+                endpoint,
+                stream_id,
+            } => (
+                u64::from(endpoint.0) << 32 | u64::from(stream_id.cast_unsigned()),
+                2,
+            ),
+        };
+        // Below 10: it fits.
+        let finding = u64::try_from(self.finding.number()).unwrap_or(0);
+        let interface = u64::from(self.interface.unwrap_or(0));
+        [channel, interface << 32 | finding << 8 | kind]
+    }
+}
+
+impl std::fmt::Display for PathReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.channel {
+            PathChannel::Publication { alias, .. } => write!(
+                f,
+                "publication of stream {}, session {}: ",
+                alias.stream_id, alias.session_id
+            )?,
+            PathChannel::Subscription { stream_id, .. } => {
+                write!(f, "subscription to stream {stream_id}: ")?;
+            }
+        }
+        let address = self.address;
+        match (self.other, self.interface) {
+            (Some(other), Some(interface)) => write!(
+                f,
+                "paths {address} and {other} share interface {interface}: both work, but are not \
+                 redundant"
+            ),
+            _ => write!(
+                f,
+                "the interface of path {address} is not known: it cannot be told apart from the \
+                 others"
+            ),
+        }
+    }
+}
+
 impl ScheduleViolations {
     fn push(&mut self, violation: ScheduleViolation) {
         if self.pending.len() < self.pending.capacity() {
@@ -1046,6 +1185,14 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// The endpoints that moved to a new port in the last cycle, for the
     /// conductor's error log: at most the table's size, reserved at start.
     moved_endpoints: Vec<MovedEndpoint>,
+    /// A channel was added or went: the paths are compared after the next poll of
+    /// the endpoint table, as when an endpoint became active or stopped being so.
+    compare_paths: bool,
+    /// The last comparison found something, and its new findings are not taken yet
+    /// ([`Self::take_path_reports`]).
+    path_reports: bool,
+    /// The channels whose paths are not all on interfaces of their own.
+    channels_not_apart: u64,
     subscriptions: Vec<NetSubscription>,
     /// Subscriptions whose removal found the receiver's ring full: retried
     /// each cycle.
@@ -1128,6 +1275,8 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     solicit_endpoint_failures: u64,
     /// [`NetworkConfig::control_endpoint`].
     control_endpoint: bool,
+    /// [`NetworkConfig::multicast_loopback`].
+    multicast_loopback: bool,
     /// Tests: every control endpoint creation fails (ADR-0097
     /// validation).
     #[cfg(test)]
@@ -1142,7 +1291,8 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     last_open_failure: Option<(SocketAddr, crate::agents::endpoints::EndpointError)>,
     /// [`Backend::isolates_paths`], read once at the start.
     paths_isolated: bool,
-    /// [`Backend::supports_managed_guards`], read once at the start.
+    /// Whether a publication may name a managed guard
+    /// (`Endpoints::supports_managed_guards`), read once at the start.
     managed_guards: bool,
     /// Channels with `paths` refused because they cannot be isolated.
     paths_refused: u64,
@@ -1266,6 +1416,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             failed_halves: Vec::with_capacity(config.agents.max_endpoints.saturating_mul(2)),
             overdue_halves: Vec::with_capacity(config.agents.max_endpoints),
             moved_endpoints: Vec::with_capacity(config.agents.max_endpoints),
+            compare_paths: false,
+            path_reports: false,
+            channels_not_apart: 0,
             subscriptions: Vec::with_capacity(config.agents.subscriptions),
             subscription_capacity: config.agents.subscriptions,
             pending_unsubscribe: Vec::with_capacity(config.agents.subscriptions),
@@ -1331,6 +1484,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             control_join_failures: 0,
             solicit_endpoint_failures: 0,
             control_endpoint: config.control_endpoint,
+            multicast_loopback: config.multicast_loopback,
             #[cfg(test)]
             fail_control_endpoint: false,
             #[cfg(test)]
@@ -1559,7 +1713,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     ) -> Result<(), DriverError> {
         let mut endpoints = Vec::with_capacity(controls.len());
         for &control in controls {
-            match self.hold_send_endpoint(control) {
+            match self.hold_send_endpoint(control, None) {
                 Ok(endpoint) => endpoints.push(endpoint),
                 Err(error) => {
                     for endpoint in endpoints {
@@ -1644,16 +1798,25 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     }
 
     /// The send endpoint bound to `bind`, opened on first use; one more
-    /// publication holds it.
+    /// publication holds it. With `group_ttl` it sends to multicast groups with
+    /// that TTL, over the interface that has `bind`'s address (ADR-0150).
     ///
     /// # Errors
     ///
+    /// [`DriverError::GroupTxUnsupported`] when the backend cannot do that,
     /// [`DriverError::NetworkEndpoint`] when it cannot open.
     pub(crate) fn hold_send_endpoint(
         &mut self,
         bind: SocketAddr,
+        group_ttl: Option<u8>,
     ) -> Result<EndpointId, DriverError> {
-        self.hold_endpoint(bind, None)
+        let groups = group_ttl.map_or(Groups::None, |ttl| {
+            let mut group_tx = GroupTx::new();
+            group_tx.ttl = ttl;
+            group_tx.loopback = self.multicast_loopback;
+            Groups::Sends(group_tx)
+        });
+        self.hold_for(bind, groups, EndpointPurpose::Data, true)
     }
 
     /// Lets the publisher's `endpoint` move to a new ephemeral port when a
@@ -1661,6 +1824,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// ([`crate::agents::endpoints::Endpoints::allow_move`]).
     pub(crate) fn allow_endpoint_move(&mut self, endpoint: EndpointId) {
         self.endpoints.allow_move(endpoint);
+    }
+
+    /// Whether the opened `paths` of one channel to a group are on interfaces of
+    /// their own ([`crate::agents::endpoints::Endpoints::paths_apart`]).
+    pub(crate) fn paths_apart(&self, paths: &[(EndpointId, bool)]) -> bool {
+        self.endpoints.paths_apart(paths)
     }
 
     /// Keeps `endpoint` at its address for good
@@ -1677,7 +1846,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         &mut self,
         bind: SocketAddr,
     ) -> Result<EndpointId, DriverError> {
-        self.hold_for_open(bind, None, EndpointPurpose::Data, true)
+        self.hold_for_open(bind, Groups::None, EndpointPurpose::Data, true)
             .map_err(|(error, errno)| match errno {
                 Some(errno)
                     if std::io::Error::from_raw_os_error(errno).kind()
@@ -1725,7 +1894,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 reason: crate::error::TimedNetworkUnsupported::EtfPriorityShared,
             });
         }
-        self.hold_for(bind, None, purpose, false)
+        self.hold_for(bind, Groups::None, purpose, false)
     }
 
     /// The data endpoint bound to `bind`, joined to `multicast` if any,
@@ -1735,7 +1904,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         bind: SocketAddr,
         multicast: Option<MulticastConfig>,
     ) -> Result<EndpointId, DriverError> {
-        self.hold_for(bind, multicast, EndpointPurpose::Data, true)
+        self.hold_for(bind, multicast.into(), EndpointPurpose::Data, true)
     }
 
     /// [`Self::hold_endpoint`] for `purpose`: an entry of another purpose
@@ -1744,11 +1913,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     fn hold_for(
         &mut self,
         bind: SocketAddr,
-        multicast: Option<MulticastConfig>,
+        groups: Groups,
         purpose: EndpointPurpose,
         share: bool,
     ) -> Result<EndpointId, DriverError> {
-        self.hold_for_open(bind, multicast, purpose, share)
+        self.hold_for_open(bind, groups, purpose, share)
             .map_err(|(error, _)| error)
     }
 
@@ -1757,12 +1926,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     fn hold_for_open(
         &mut self,
         bind: SocketAddr,
-        multicast: Option<MulticastConfig>,
+        groups: Groups,
         purpose: EndpointPurpose,
         share: bool,
     ) -> Result<EndpointId, (DriverError, Option<i32>)> {
         if let Some(entry) = self.send_endpoints.iter_mut().find(|entry| {
-            share && (entry.bind, entry.multicast, entry.purpose) == (bind, multicast, purpose)
+            share && (entry.bind, entry.groups, entry.purpose) == (bind, groups, purpose)
         }) {
             // One that fails for good serves nobody more, and its row goes
             // with it: the next add opens a new endpoint.
@@ -1775,6 +1944,19 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 .ok_or((DriverError::NetworkEndpoint, None))?;
             return Ok(entry.endpoint);
         }
+        // Two sockets cannot have one port, and one cannot send to groups in two
+        // ways: said as such, not as an address in use.
+        let other = self.send_endpoints.iter().any(|entry| {
+            entry.bind == bind
+                && entry.groups != groups
+                && [entry.groups, groups]
+                    .iter()
+                    .any(|groups| matches!(groups, Groups::Sends(_)))
+        });
+        if bind.port() != 0 && other {
+            return Err((DriverError::GroupTxConflict { local: bind }, None));
+        }
+        let multicast = groups.joined();
         // An endpoint retiring or failing at this fixed address still holds
         // it, and one being reset there needs it again: the add is refused as
         // retryable (karyos#994, karyos#1573). A group on another interface
@@ -1789,6 +1971,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let local = bind;
         let mut request = EndpointRequest::new(local);
         request.multicast = multicast;
+        request.group_tx = match groups {
+            Groups::Sends(group_tx) => Some(group_tx),
+            Groups::None | Groups::Joins(_) => None,
+        };
         request.etf_route = matches!(purpose, EndpointPurpose::Etf { .. });
         request.tx_slots = self.endpoint_tables.tx_slots;
         request.max_queues = self.endpoint_tables.max_queues;
@@ -1805,6 +1991,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             self.last_open_failure = Some((local, error.clone()));
         }
         let endpoint = opened.map_err(|error| {
+            if let crate::agents::endpoints::EndpointError::Open(
+                karyos_io::backend::OpenError::InvalidConfig { field, .. },
+            ) = error
+                && field.starts_with("group_tx")
+            {
+                return (DriverError::GroupTxUnsupported { field }, None);
+            }
             let (errno, in_use) = match error {
                 crate::agents::endpoints::EndpointError::Open(open) => (
                     match open {
@@ -1825,7 +2018,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         })?;
         self.send_endpoints.push(SendEndpoint {
             bind,
-            multicast,
+            groups,
             purpose,
             endpoint,
             users: 1,
@@ -1857,6 +2050,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// [`DriverError::ReliabilityMismatch`],
     /// [`DriverError::ReceiverIdentityMismatch`],
     /// [`DriverError::ConflationMismatch`],
+    /// [`DriverError::MulticastTtlMismatch`],
     /// [`DriverError::ControlGroupConflict`] for a second handle whose
     /// channel names `nak-control` groups (`names_control`) other than
     /// those the key's paths joined.
@@ -1871,7 +2065,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         later: &[LaterRoute],
         max_term_length: u32,
         (reliable, own_port, names_control): (bool, bool, bool),
-        (identity, conflated, register_at, path_skew): KeyOptions,
+        (identity, conflated, register_at, path_skew, ttl): KeyOptions,
         auth: Option<wire::SubscriptionGrant>,
     ) -> Result<NetworkSubscription, DriverError> {
         let group = multicast.is_some();
@@ -1881,7 +2075,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         // address with port 0 would otherwise match. The embedded calls
         // keep sharing a bind address's endpoint, port 0 included.
         let ephemeral = own_port && bind.port() == 0 && multicast.is_none();
-        let endpoint = self.hold_for(bind, multicast, EndpointPurpose::Data, !ephemeral)?;
+        let endpoint = self.hold_for(bind, multicast.into(), EndpointPurpose::Data, !ephemeral)?;
         // Publishers send to its address: a reset never moves it.
         self.endpoints.pin(endpoint);
         let handle = NetworkSubscription {
@@ -1943,6 +2137,14 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 release(&mut self.send_endpoints, endpoint);
                 return Err(DriverError::UnsupportedChannel);
             }
+            // Its NAKs to a control group leave from one endpoint, which has one
+            // TTL (karyos#1709). Without one the TTL has no effect.
+            let controls =
+                entry.control.is_some() || entry.later_controls.iter().any(Option::is_some);
+            if controls && entry.ttl != ttl {
+                release(&mut self.send_endpoints, endpoint);
+                return Err(DriverError::MulticastTtlMismatch);
+            }
             // Its admitted paths' receiver entries run with the control
             // groups they joined, and do not follow a later change: a second
             // handle whose own `nak-control` (`names_control`) asks for
@@ -1997,7 +2199,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         // group, if the table names one (RC-15). A failed join leaves the
         // key without peer suppression input, counted; it refuses nothing.
         let control = match (reliable, multicast) {
-            (true, Some(config)) => self.hold_control_group(bind, config),
+            (true, Some(config)) => self.hold_control_group(bind, config, ttl),
             _ => None,
         };
         // Every entry the table selects for its held paths is counted for
@@ -2101,6 +2303,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         // publication (RP-1). A path that cannot open or be posted leaves
         // the subscription with the paths it has, counted.
         let mut held = [None; LATER_PATHS];
+        // The paths to a group that are held, to compare each further one with.
+        let mut apart = Vec::with_capacity(later.len().saturating_add(1));
+        apart.push((endpoint, names_address(multicast)));
         let mut later_routes = [None; LATER_PATHS];
         let mut later_controls = [None; LATER_PATHS];
         let mut control_admitted: ControlAdmitted = [None; LATER_PATHS + 1];
@@ -2119,7 +2324,6 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 self.count_path_failure();
                 continue;
             };
-            self.endpoints.pin(path);
             // A later path on an endpoint another subscription of the
             // stream already uses would merge their receiver entries, and
             // removing one would remove the other's: skipped, counted
@@ -2134,12 +2338,24 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 self.count_path_failure();
                 continue;
             }
+            // On the interface of a path that is held already, as when the
+            // endpoint is shared and its address has moved since: one
+            // physical path would count twice. Paired paths have their check
+            // of the routes.
+            apart.push((path, names_address(*config)));
+            if config.is_some() && !self.paths_apart(&apart) {
+                apart.pop();
+                release(&mut self.send_endpoints, path);
+                self.count_path_failure();
+                continue;
+            }
+            self.endpoints.pin(path);
             // Its own NAK control group, if the table names one for its
             // interface (karyos#1064), as the first path's.
             // A paired unicast path joins no group, so it has none
             // (karyos#1043).
             let path_control = match config {
-                Some(config) if reliable => self.hold_control_group(*bind, *config),
+                Some(config) if reliable => self.hold_control_group(*bind, *config, ttl),
                 _ => None,
             };
             let path_slot = match config {
@@ -2164,6 +2380,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     path_skew,
                 });
             if posted.is_err() {
+                apart.pop();
                 release(&mut self.send_endpoints, path);
                 if let Some((control, _)) = path_control {
                     release(&mut self.send_endpoints, control);
@@ -2178,6 +2395,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             *control_slot = path_control.map(|(control, _)| control);
             *admitted = Some(path_control.map(|(_, group)| group));
         }
+        self.compare_paths = true;
         self.subscriptions.push(NetSubscription {
             endpoint,
             stream_id,
@@ -2191,8 +2409,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             conflated,
             register_at,
             path_skew,
+            ttl,
             registration,
             later: held,
+            watch: PathWatch::default(),
             later_controls,
             later_routes,
             control_held,
@@ -2473,17 +2693,22 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// The endpoint joined to the NAK control group of the data group
     /// `config` on `bind`'s port, and the group's address: `None` when the
     /// table names none, or when the join failed (counted, RC-15). The
-    /// endpoint loops its own sends back, so co-hosted receivers see each
-    /// other's NAKs; a receiver drops its own.
+    /// endpoint loops its own sends back, unless
+    /// [`NetworkConfig::multicast_loopback`] is off, so co-hosted receivers see
+    /// each other's NAKs; a receiver drops its own. They leave with `ttl`: a key
+    /// with another one gets an endpoint of its own on the same port, where the
+    /// backend can open it (karyos#1709).
     fn hold_control_group(
         &mut self,
         bind: SocketAddr,
         config: MulticastConfig,
+        ttl: u8,
     ) -> Option<(EndpointId, SocketAddr)> {
         let (_, group) = self.control_group_of(bind, config)?;
         let mut control = config;
         control.group = group.ip();
-        control.loopback = true;
+        control.ttl = ttl;
+        control.loopback = self.multicast_loopback;
         let local = SocketAddr::new(bind.ip(), group.port());
         match self.hold_endpoint(local, Some(control)) {
             Ok(endpoint) => Some((endpoint, group)),
@@ -2551,7 +2776,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         };
         match self.hold_for(
             SocketAddr::new(any, 0),
-            None,
+            Groups::None,
             EndpointPurpose::Solicit,
             true,
         ) {
@@ -2778,6 +3003,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     })
                     .map_err(|_| DriverError::NetworkBusy)?;
                 let entry = self.subscriptions.swap_remove(index);
+                self.compare_paths = true;
                 self.release_control_groups(&entry.control_held);
                 if let Some(control) = entry.control {
                     release(&mut self.send_endpoints, control);
@@ -3510,10 +3736,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
             return Err(DriverError::NetworkBusy);
         }
+        self.compare_paths = true;
         self.publications.push(NetPublication {
             registration,
             endpoint,
             later,
+            watch: PathWatch::default(),
             alias,
             state: NetworkPublicationState::Adding,
             remove_posted: false,
@@ -3615,6 +3843,95 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// log.
     pub(crate) fn pop_moved_endpoint(&mut self) -> Option<MovedEndpoint> {
         self.moved_endpoints.pop()
+    }
+
+    /// Gives each new finding on the paths of a channel to `each`, for the
+    /// conductor's error log (karyos#1711).
+    pub(crate) fn take_path_reports(&mut self, mut each: impl FnMut(PathReport)) {
+        if !std::mem::take(&mut self.path_reports) {
+            return;
+        }
+        let publications = self.publications.iter_mut().map(|entry| {
+            let channel = PathChannel::Publication {
+                registration: entry.registration,
+                alias: entry.alias,
+            };
+            (channel, entry.endpoint, entry.later, &mut entry.watch)
+        });
+        let subscriptions = self.subscriptions.iter_mut().map(|entry| {
+            let channel = PathChannel::Subscription {
+                endpoint: entry.endpoint,
+                stream_id: entry.stream_id,
+            };
+            (channel, entry.endpoint, entry.later, &mut entry.watch)
+        });
+        for (channel, first, later, watch) in publications.chain(subscriptions) {
+            let place = |place: usize| {
+                let path = path_endpoints(first, &later).nth(place)?;
+                self.endpoints.path_place(path)
+            };
+            while let Some(finding) = watch.report() {
+                let (one, other) = finding.places();
+                if let Some((address, interface)) = place(one) {
+                    each(PathReport {
+                        channel,
+                        finding,
+                        address,
+                        other: other.and_then(place).map(|(address, _)| address),
+                        interface,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The channels whose paths are not all on interfaces of their own now.
+    pub(crate) const fn channels_not_apart(&self) -> u64 {
+        self.channels_not_apart
+    }
+
+    /// Compares the paths of the channels if an endpoint became active or stopped
+    /// being so, or a channel was added or went.
+    fn refresh_paths(&mut self) {
+        let changed = self.endpoints.activity_changed();
+        if changed || self.compare_paths {
+            self.compare_paths();
+        }
+    }
+
+    /// Compares the paths of every channel to a group, by the interfaces that its
+    /// active endpoints report (karyos#1711). It takes nothing away: both paths of
+    /// one interface still work.
+    fn compare_paths(&mut self) {
+        self.compare_paths = false;
+        let (endpoints, mut not_apart) = (&self.endpoints, 0_u64);
+        let mut compare =
+            |first, later: &[Option<EndpointId>; LATER_PATHS], watch: &mut PathWatch| {
+                // Alone, whether its endpoint is active or not.
+                if later.iter().all(Option::is_none) {
+                    watch.clear();
+                    return;
+                }
+                let mut paths = [None; MAX_PATHS];
+                for (path, endpoint) in paths.iter_mut().zip(path_endpoints(first, later)) {
+                    *path = endpoints.active_group_path(endpoint);
+                }
+                watch.compare(&paths, endpoints.isolates_paths());
+                not_apart = not_apart.saturating_add(u64::from(watch.affected()));
+            };
+        for entry in &mut self.publications {
+            // A refused one has given its endpoints back.
+            if entry.state == NetworkPublicationState::Refused {
+                entry.watch.clear();
+            } else {
+                compare(entry.endpoint, &entry.later, &mut entry.watch);
+            }
+        }
+        for entry in &mut self.subscriptions {
+            compare(entry.endpoint, &entry.later, &mut entry.watch);
+        }
+        self.channels_not_apart = not_apart;
+        self.path_reports = not_apart > 0;
     }
 
     /// The late etf drop reports of the publication `registration`
@@ -3910,7 +4227,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     ///
     /// # Errors
     ///
-    /// [`DriverError::InvalidConfig`] for no such active publication;
+    /// [`DriverError::UnsupportedChannel`] for the addition of a multicast
+    /// group; [`DriverError::InvalidConfig`] for no such active publication;
     /// [`DriverError::EndpointCapacity`] for an addition its endpoint
     /// cannot hold with what it holds and the additions not answered yet
     /// (karyos#859); [`DriverError::NetworkBusy`] when the sender's ring is
@@ -3922,6 +4240,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         destination: std::net::SocketAddr,
         add: bool,
     ) -> Result<(), DriverError> {
+        // Its endpoint was not opened to send to groups. Refused here: the sender
+        // would take the addition and then send nothing.
+        if add && destination.ip().is_multicast() {
+            return Err(DriverError::UnsupportedChannel);
+        }
         let index = self
             .publications
             .iter()
@@ -4113,6 +4436,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         if let Some(agent) = self.failed {
             // The other agent can run on, on its own thread.
             self.read_failed_halves();
+            // A channel can still be removed.
+            self.refresh_paths();
             return Err(DriverError::NetworkAgent { agent });
         }
         self.wire_duty();
@@ -4162,6 +4487,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 self.read_failed_halves();
                 self.release_guard_senders(gates_stopped);
                 self.end_reincarnations();
+                // A channel can have been removed since the last cycle.
+                self.refresh_paths();
                 return Err(DriverError::NetworkAgent { agent });
             }
         };
@@ -4180,6 +4507,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let failed_halves = &mut self.failed_halves;
         let overdue_halves = &mut self.overdue_halves;
         let moved_endpoints = &mut self.moved_endpoints;
+        let compare_paths = &mut self.compare_paths;
         let (publications, send_endpoints, released, trace_events, reincarnations, cells) = (
             &mut self.publications,
             &mut self.send_endpoints,
@@ -4247,6 +4575,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 else {
                     return;
                 };
+                *compare_paths |= matches!(
+                    event,
+                    AgentEvent::PublicationRefused { .. } | AgentEvent::PublicationRemoved { .. }
+                );
                 // What the trace journals need of a publication's answer:
                 // its activation, and its identity once it is gone.
                 let added = match &event {
@@ -4444,6 +4776,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 index = next;
             }
         }
+        // Once nothing more goes in this cycle.
+        self.refresh_paths();
         // Removals the full ring refused earlier.
         let mut stale = Stale {
             queue: &mut self.stale_aliases,
@@ -4974,6 +5308,14 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     }
 }
 
+/// The endpoint of each path of a channel, `first` before the `later` ones.
+fn path_endpoints(
+    first: EndpointId,
+    later: &[Option<EndpointId>; LATER_PATHS],
+) -> impl Iterator<Item = EndpointId> + use<> {
+    core::iter::once(first).chain((*later).into_iter().flatten())
+}
+
 /// One publication less holds `endpoint` in `table`.
 fn release(table: &mut [SendEndpoint], endpoint: EndpointId) {
     if let Some(entry) = table.iter_mut().find(|entry| entry.endpoint == endpoint)
@@ -5108,7 +5450,7 @@ impl Stale<'_> {
 impl NetPublication {
     /// The endpoint of each of its paths, the founding one first.
     fn paths(&self) -> impl Iterator<Item = EndpointId> + '_ {
-        core::iter::once(self.endpoint).chain(self.later.into_iter().flatten())
+        path_endpoints(self.endpoint, &self.later)
     }
 
     /// Takes `need` more of `endpoint` into its demand (`take`), or gives

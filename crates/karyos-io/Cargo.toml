@@ -58,6 +58,13 @@ io-uring = { version = "0.7.16", default-features = false, optional = true }
 # feature (quantstratum-docs: karyos/reviews/dependency-admission-aya-af-xdp.md).
 aya = { version = "=0.16.0", default-features = false, optional = true }
 
+# The macOS sockets backend (`src/sockets/portable.rs`): the interface for
+# multicast in both families and the hop limit of IPv6, which `std` cannot set, and
+# their getters in tests; no other call (quantstratum-docs:
+# karyos/reviews/dependency-admission-rustix-macos.md).
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["std", "net"] }
+
 [dev-dependencies]
 # The counting allocator of the no allocation tests (`alloc_count`).
 karyos-sys = { workspace = true, features = ["test-hooks"] }

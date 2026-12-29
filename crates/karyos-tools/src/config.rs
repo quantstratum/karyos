@@ -9,6 +9,7 @@
 //! [io]
 //! backend = "sockets"            # sockets | io_uring | af_xdp | ef_vi | dpdk
 //! require = ["kernel-stamps"]    # an endpoint lacking one fails to open
+//! multicast_loopback = true      # false: nothing sent to a group reaches this host
 //!
 //! [io.sockets]
 //! tx_slots = 1024
@@ -63,7 +64,7 @@ const SPEC_BACKENDS: [(&str, Unsupported); 5] = [
 ];
 
 /// The keys of `[io]` that are not backend tables.
-const IO_KEYS: [&str; 2] = ["backend", "require"];
+const IO_KEYS: [&str; 3] = ["backend", "require", "multicast_loopback"];
 
 /// The backend selected when the file names none.
 pub const DEFAULT_BACKEND: &str = "sockets";
@@ -72,7 +73,7 @@ pub const DEFAULT_BACKEND: &str = "sockets";
 pub trait IoBackend: 'static {
     /// The table's name under `[io]`, and the value of `backend` that
     /// selects it: lowercase ASCII letters, digits and `_`, starting with a
-    /// letter, and neither `backend` nor `require`.
+    /// letter, and none of `backend`, `require` and `multicast_loopback`.
     const NAME: &'static str;
 
     /// The table, deserialized from `[io.<name>]`. A backend uses
@@ -264,6 +265,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 /// The backends a driver binary has, whose tables a configuration file
 /// may hold.
+///
+/// Like the entry points that take it, this type has no version, unlike the backend contract: a release may
+/// change it, and its changelog says what to write instead (ADR-0147).
 #[derive(Clone)]
 pub struct IoSchema {
     backends: Vec<Registered>,
@@ -300,8 +304,8 @@ impl IoSchema {
     ///
     /// [`RegisterError::InvalidName`] for a name that is not lowercase
     /// ASCII letters, digits and `_` starting with a letter, or is
-    /// `backend` or `require`; [`RegisterError::Duplicate`] for a name
-    /// registered already.
+    /// `backend`, `require` or `multicast_loopback`;
+    /// [`RegisterError::Duplicate`] for a name registered already.
     pub fn register<B: IoBackend>(&mut self) -> Result<(), RegisterError> {
         if !valid_name(B::NAME) {
             return Err(RegisterError::InvalidName(B::NAME));
@@ -366,6 +370,13 @@ impl IoSchema {
                             .to_owned();
                     }
                     "require" => config.require = Some(require(value)?),
+                    "multicast_loopback" => {
+                        config.multicast_loopback =
+                            Some(value.as_bool().ok_or(ConfigError::InvalidValue {
+                                key: "io.multicast_loopback".to_owned(),
+                                expected: "a boolean",
+                            })?);
+                    }
                     name => {
                         if !self.backends.iter().any(|backend| backend.name == name) {
                             return Err(self.missing(name, format!("io.{name}")));
@@ -574,6 +585,7 @@ impl Eq for LoadedTable {}
 pub struct IoConfig {
     backend: String,
     require: Option<Vec<String>>,
+    multicast_loopback: Option<bool>,
     tables: Vec<LoadedTable>,
 }
 
@@ -583,6 +595,7 @@ impl Default for IoConfig {
         Self {
             backend: DEFAULT_BACKEND.to_owned(),
             require: None,
+            multicast_loopback: None,
             tables: Vec::new(),
         }
     }
@@ -601,6 +614,15 @@ impl IoConfig {
     #[must_use]
     pub fn require(&self) -> &[String] {
         self.require.as_deref().unwrap_or_default()
+    }
+
+    /// Whether what the driver sends to multicast groups can also reach
+    /// receivers on this host, over any backend
+    /// (`NetworkConfig::multicast_loopback`): `true` unless the file says
+    /// `false`.
+    #[must_use]
+    pub fn multicast_loopback(&self) -> bool {
+        self.multicast_loopback.unwrap_or(true)
     }
 
     /// Backend `B`'s table, if the file holds it.
@@ -623,10 +645,14 @@ impl IoConfig {
     }
 
     /// Whether it configures anything beyond the defaults: a table, a
-    /// backend other than the default or a `require` list.
+    /// backend other than the default, a `require` list or
+    /// `multicast_loopback`.
     #[must_use]
     pub fn is_configured(&self) -> bool {
-        self.backend != DEFAULT_BACKEND || self.require.is_some() || !self.tables.is_empty()
+        self.backend != DEFAULT_BACKEND
+            || self.require.is_some()
+            || self.multicast_loopback.is_some()
+            || !self.tables.is_empty()
     }
 }
 

@@ -11,8 +11,10 @@
 
 use std::cell::Cell;
 use std::net::IpAddr;
+use std::sync::mpsc;
 use std::time::Duration;
 
+use karyos_driver::agents::AgentKind;
 use karyos_io_conformance::cable::{Cable, Defect, End, Fall, Handle, Untrue};
 use karyos_io_conformance::{Fault, Harness, Need, Outcome, Report, Suite, UnknownCase};
 
@@ -35,6 +37,8 @@ struct Bench {
     later: bool,
     /// Holds the memory of the last datagrams until more follow.
     rarely: bool,
+    /// Both ends lose the interface for sends to groups at a reset.
+    losing_groups: bool,
     /// The ring of the backend under test is often full.
     often_full: bool,
     /// The backend under test offers one datagram for each flush.
@@ -50,6 +54,9 @@ struct Bench {
     /// The thread of the sender stands still for longer than the bound before a
     /// half fails. In Shared mode that is the thread of the driver.
     late: bool,
+    /// The thread of the receiver, which is not that of the driver, stands still for two
+    /// seconds from when the idle TX half has done its work.
+    slow: bool,
 }
 
 impl Bench {
@@ -65,6 +72,7 @@ impl Bench {
             port: false,
             later: false,
             rarely: false,
+            losing_groups: false,
             often_full: false,
             one_by_one: false,
             faltering: false,
@@ -72,6 +80,7 @@ impl Bench {
             idle: false,
             bound: BOUND,
             late: false,
+            slow: false,
         }
     }
 
@@ -97,6 +106,9 @@ impl Harness for Bench {
         }
         if self.rarely {
             (cable, other) = (cable.releasing_rarely(), other.releasing_rarely());
+        }
+        if self.losing_groups {
+            (cable, other) = (cable.losing_groups(), other.losing_groups());
         }
         if self.often_full {
             cable = cable.often_full();
@@ -173,7 +185,17 @@ impl Harness for Bench {
     }
 
     fn work_done(&self) -> bool {
-        self.handle.as_ref().is_some_and(Handle::work_done)
+        let handle = self.handle.as_ref();
+        let done = handle.is_some_and(Handle::work_done);
+        if let Some(handle) = handle.filter(|_| done && self.slow) {
+            let (stands, still) = mpsc::channel();
+            handle.trap(AgentKind::Receiver, move || {
+                stands.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(2));
+            });
+            still.recv_timeout(self.limit).unwrap();
+        }
+        done
     }
 }
 
@@ -200,6 +222,17 @@ fn a_device_like_a_port_passes() {
 fn a_device_that_releases_later_passes() {
     let report = Suite::new(|| Bench {
         later: true,
+        ..Bench::new()
+    })
+    .run();
+    assert!(report.is_good() && report.not_run() == 0, "{report}");
+}
+
+/// An address can leave every interface before a reopen, which is then refused.
+#[test]
+fn a_device_that_loses_its_groups_at_a_reset_passes() {
+    let report = Suite::new(|| Bench {
+        losing_groups: true,
         ..Bench::new()
     })
     .run();
@@ -348,7 +381,27 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 85] = [
+const DEFECTS: [(Defect, &[&str]); 101] = [
+    (
+        Defect::TakesAnyGroup,
+        &["halves_refuse_a_group_without_its_settings"],
+    ),
+    (
+        Defect::TakesTwoWays,
+        &["halves_refuse_two_ways_to_send_to_groups"],
+    ),
+    (Defect::HidesGroupTx, &["halves_send_to_groups_or_say_so"]),
+    (Defect::ForgetsGroupTx, &["halves_send_to_groups_or_say_so"]),
+    (
+        Defect::HidesGroupTxLater,
+        &["halves_send_to_groups_or_say_so"],
+    ),
+    (Defect::HidesInterface, &["halves_send_to_groups_or_say_so"]),
+    (
+        Defect::NamesNoInterface,
+        &["halves_send_to_groups_or_say_so"],
+    ),
+    (Defect::LosesInterface, &["halves_send_to_groups_or_say_so"]),
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -368,12 +421,42 @@ const DEFECTS: [(Defect, &[&str]); 85] = [
     ),
     (Defect::SlotLost, &["halves_refuse_bad_claims_and_commits"]),
     (
+        Defect::OpensTimed,
+        &["halves_refuse_a_send_time_without_the_timed_route"],
+    ),
+    (
+        Defect::ForgetsSendTime,
+        &["halves_refuse_a_send_time_without_the_timed_route"],
+    ),
+    (
+        Defect::NoDropsToTell,
+        &["halves_refuse_a_send_time_without_the_timed_route"],
+    ),
+    (
+        Defect::NamesNoWay,
+        &["halves_get_slots_back_without_a_reset"],
+    ),
+    (
+        Defect::SameGeneration,
+        &["halves_get_slots_back_without_a_reset"],
+    ),
+    (
+        Defect::LateDischarge,
+        &["halves_keep_a_new_queue_from_late_completions"],
+    ),
+    (Defect::StaysDry, &["halves_get_slots_back_without_a_reset"]),
+    (
+        Defect::ServesWhileClosing,
+        &["halves_return_what_they_did_not_send"],
+    ),
+    (
         Defect::LostInReport,
         &["halves_return_what_they_did_not_send"],
     ),
     (
         Defect::LastFirst,
         &[
+            "halves_keep_a_new_queue_from_late_completions",
             "halves_carry_in_order",
             "halves_return_in_the_order_of_the_commits",
             "halves_stay_within_their_budgets",
@@ -483,6 +566,7 @@ const DEFECTS: [(Defect, &[&str]); 85] = [
     (
         Defect::ReopensAtOnce,
         &[
+            "halves_send_to_groups_or_say_so",
             "halves_open_again_without_room_for_another",
             "halves_open_again_after_a_reset",
             "counters_stay_the_set_that_they_were",
@@ -843,6 +927,22 @@ fn a_late_driver_does_not_use_up_the_bound() {
         "end_with_a_reset_past_its_bound/shared",
     ] {
         let outcome = suite.run_one(name).unwrap().outcome;
+        assert!(matches!(outcome, Outcome::Passed), "{name}: {outcome:?}");
+    }
+}
+
+/// An agent whose thread stands still when the driver stops is waited for, as on a
+/// loaded host: the backend did nothing wrong (karyos#1715).
+#[test]
+fn a_slow_agent_is_no_fault_of_the_backend() {
+    let mut suite = Suite::new(|| Bench {
+        slow: true,
+        limit: Duration::from_secs(60),
+        ..Bench::new()
+    });
+    for mode in ["dedicated", "shared_network"] {
+        let name = format!("driver_lets_an_idle_half_work/{mode}");
+        let outcome = suite.run_one(&name).unwrap().outcome;
         assert!(matches!(outcome, Outcome::Passed), "{name}: {outcome:?}");
     }
 }

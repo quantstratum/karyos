@@ -55,6 +55,8 @@ impl RouteAddr {
 /// (section 4.7) and probes (8.2), with the values of the build target:
 /// Linux on an `asm-generic` errno architecture (such as x86_64 and
 /// aarch64), or macOS. Any other target fails to compile.
+///
+/// Part of the backend contract ([`backend::driver`](crate::backend::driver)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Errno(i32);
 
@@ -183,9 +185,11 @@ mod codes {
     pub(super) const ENOSYS: i32 = 78;
 }
 
-/// A receive handle of its own for one thread (ADR-0127): the batched
-/// receive of [`SocketOps::recv_batch`] on a duplicate of a socket's
-/// descriptor. Never allocates.
+/// A receive handle of its own for one thread (ADR-0127), as
+/// [`RxHalf::share_recv`](crate::backend::driver::RxHalf::share_recv) gives it.
+/// It never allocates. Over sockets it is a duplicate of the descriptor.
+///
+/// Part of the backend contract ([`backend::driver`](crate::backend::driver)).
 pub trait SharedRecv: Send {
     /// Receives up to `results.len()` datagrams without waiting, the `i`th into
     /// the `i`th `stride` bytes of `slab`, and returns how many results it wrote,
@@ -200,6 +204,12 @@ impl<O: SocketOps + Send> SharedRecv for O {
     fn recv_batch(&mut self, slab: &mut [u8], stride: usize, results: &mut [RecvResult]) -> usize {
         SocketOps::recv_batch(self, slab, stride, results)
     }
+}
+
+/// Whether the scope ID of `group` chooses the interface of a send by itself: the
+/// kernel follows it for an interface-local and a link-local group only.
+pub(super) const fn scope_chooses(group: &std::net::Ipv6Addr) -> bool {
+    matches!(group.segments()[0] & 0x000f, 1 | 2)
 }
 
 /// The only place that performs socket system calls.
@@ -274,23 +284,22 @@ pub trait SocketOps: Sized {
         owns_address_with(address, std::net::UdpSocket::bind)
     }
 
-    /// The name of the interface owning `address`, or, when `address` is
-    /// unspecified, the interface of the route to `target`.
+    /// The interface that has `address`.
     #[must_use]
-    fn path_interface(address: std::net::Ipv4Addr, target: std::net::Ipv4Addr) -> Option<String> {
-        crate::sockets::path_interface::path_interface(address, target)
+    fn interface_index(address: std::net::IpAddr) -> Option<u32> {
+        crate::sockets::path_interface::interface_index(address)
+    }
+
+    /// The interface over which a datagram to `target` leaves.
+    #[must_use]
+    fn route_interface(target: std::net::IpAddr) -> Option<u32> {
+        crate::sockets::path_interface::route_interface(target)
     }
 
     /// Whether this socket backend supports ETF scheduled transmission.
     #[must_use]
     fn etf_supported() -> bool {
-        false
-    }
-
-    /// The interface index of `address`, for ETF queue admission.
-    #[must_use]
-    fn interface_index(address: std::net::IpAddr) -> Option<u32> {
-        crate::sockets::path_interface::interface_index(address)
+        cfg!(target_os = "linux")
     }
 
     /// Whether the kernel has taken the datagrams of a [`send`](Self::send) and
@@ -302,6 +311,14 @@ pub trait SocketOps: Sized {
     #[must_use]
     fn bounds_handoffs() -> bool {
         false
+    }
+    /// Whether the scope ID of `group` fits what the socket sends to groups: 0, or
+    /// the index of its multicast interface. Without a chosen interface, the
+    /// kernel follows the scope ID of an interface-local or link-local group and
+    /// ignores that of a wider one. The default knows of no chosen interface.
+    #[must_use]
+    fn serves_scope(&self, group: &std::net::SocketAddrV6) -> bool {
+        group.scope_id() == 0 || scope_chooses(group.ip())
     }
     /// Creates, configures and binds the socket for `config` (4.1) and
     /// runs the probes of 8.2. A failure leaves no socket open.
@@ -341,9 +358,17 @@ pub trait SocketOps: Sized {
     }
 
     /// Measures the route MTU towards `route` (4.5): `IP_MTU` or
-    /// `IPV6_MTU` on a connected temporary socket on Linux. `None` when it
-    /// cannot be measured, always on macOS, which selects the declared
-    /// fallback.
+    /// `IPV6_MTU` on a connected temporary socket on Linux. For a group that
+    /// socket has the multicast interface and the bound address of this one.
+    /// `None` when it cannot be measured, always on macOS, which selects the
+    /// declared fallback.
+    ///
+    /// The answer holds for that interface, that address and the destination, at
+    /// the time of the call. A routing rule that looks at the source port, which
+    /// the temporary socket does not share, can still give this socket another way
+    /// than the measured one. So can, for a joined group alone, an interface named
+    /// by an IPv4 address that no interface has, or whose owner could not be asked
+    /// for: the kernel then resolves the address at each call.
     fn route_mtu(&mut self, route: &RouteAddr) -> Option<u32>;
 
     /// Opens the `etf` socket of the etf queue at table index `queue`
@@ -422,7 +447,8 @@ pub trait SocketOps: Sized {
 pub struct SocketProbes {
     /// The bound local address, with the port the kernel chose for port 0.
     pub local: SocketAddr,
-    /// Index of the interface owning `local`; `None` for a wildcard.
+    /// Index of the interface set for groups, joined or only sent to. `None`
+    /// for a unicast endpoint, and where the kernel chooses.
     pub interface: Option<u32>,
     /// `IP_MTU_DISCOVER` set to `Do` and read back.
     pub dont_fragment: CapabilityState,
@@ -468,7 +494,9 @@ pub enum SendResult {
     },
 }
 
-/// The result of one [`SocketOps::recv`].
+/// The result of one receive, of a [`SharedRecv`] or of [`SocketOps::recv`].
+///
+/// Part of the backend contract ([`backend::driver`](crate::backend::driver)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvResult {
     /// One datagram; `len` bytes of `buffer` hold its start.
@@ -487,7 +515,7 @@ pub enum RecvResult {
     Error(Errno),
 }
 
-fn owns_address_with<T>(
+pub(crate) fn owns_address_with<T>(
     address: std::net::IpAddr,
     bind: impl Fn(std::net::SocketAddr) -> std::io::Result<T>,
 ) -> bool {

@@ -35,6 +35,9 @@ use karyos_io::sockets::errqueue::ErrEntry;
 use karyos_io::sockets::ops::{Errno, RecvResult, SharedRecv};
 use karyos_sys::log_buffer::ReadLease;
 
+/// The entries of a report in contract 1. A backend can have an array of this length.
+const _: () = assert!(TX_REPORT_CAPACITY == 64);
+
 /// The longest datagram.
 const MAX_DATAGRAM: u16 = 1472;
 /// The first port that the device chooses when a request names none.
@@ -368,6 +371,12 @@ fn limits_of(request: &EndpointRequest) -> Result<Limits, OpenError> {
         return Err(OpenError::InvalidConfig {
             field: "multicast",
             value: u64::from(multicast.group.is_multicast()),
+        });
+    }
+    if let Some(group_tx) = request.group_tx {
+        return Err(OpenError::InvalidConfig {
+            field: "group_tx",
+            value: u64::from(group_tx.ttl),
         });
     }
     if request.etf_route {
@@ -734,6 +743,8 @@ struct Queue {
     config: TxQueueConfig,
     destination: SocketAddr,
     pending: VecDeque<Pending>,
+    /// A close has begun and has items left to return.
+    closing: bool,
 }
 
 /// The TX half.
@@ -754,10 +765,11 @@ pub struct Tx {
 }
 
 impl Tx {
+    /// The queue `id`, unless it is closed or closing.
     fn queue(&mut self, id: TxQueueId) -> Result<&mut Queue, QueueError> {
         self.queues
             .iter_mut()
-            .find(|queue| queue.id == id)
+            .find(|queue| queue.id == id && !queue.closing)
             .ok_or(QueueError::UnknownQueue)
     }
 
@@ -933,7 +945,8 @@ impl TxBackend for Tx {
             outcome.stop = FlushStop::ReportNotEmpty;
             return outcome;
         };
-        let Some(queue) = self.queues.iter_mut().find(|open| open.id == queue) else {
+        let mut open = self.queues.iter_mut();
+        let Some(queue) = open.find(|open| open.id == queue && !open.closing) else {
             outcome.stop = FlushStop::Queue(QueueError::UnknownQueue);
             return outcome;
         };
@@ -1061,6 +1074,9 @@ impl TxBackend for Tx {
         queue: TxQueueId,
         report: &mut TxReport,
     ) -> Result<CancelOutcome, QueueError> {
+        if report.is_empty() {
+            let _ = self.queue(queue)?;
+        }
         self.give_back(queue, report, ReturnReason::Cancelled)
     }
 
@@ -1153,6 +1169,7 @@ impl TxHalf for Tx {
             config,
             destination,
             pending: VecDeque::new(),
+            closing: false,
         });
         Ok(id)
     }
@@ -1165,6 +1182,8 @@ impl TxHalf for Tx {
         let outcome = self.give_back(queue, report, ReturnReason::QueueClosed)?;
         if !outcome.more {
             self.queues.retain(|open| open.id != queue);
+        } else if let Some(open) = self.queues.iter_mut().find(|open| open.id == queue) {
+            open.closing = true;
         }
         Ok(outcome)
     }

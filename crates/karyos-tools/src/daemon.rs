@@ -130,8 +130,8 @@ pub const EXIT_TERMINAL: u8 = 4;
 pub enum StartError {
     /// IPC mode, and so the daemon, exists only on Linux.
     Unsupported,
-    /// Unstable until R-CORE-26. The options name another I/O backend than the
-    /// one that [`Daemon::start`] runs.
+    /// The options name another I/O backend than the one that
+    /// [`Daemon::start`] runs.
     Backend {
         /// The backend that the options name (`[io] backend`,
         /// `--io-backend`).
@@ -596,8 +596,8 @@ struct StartReport {
     cycle_error: Option<DriverError>,
 }
 
-/// A started daemon: its driver and the streams it configured. `B`, the backend
-/// of its network, is unstable until R-CORE-26.
+/// A started daemon: its driver and the streams it configured. `B` is the
+/// backend of its network.
 pub struct Daemon<B: Backend = DefaultBackend> {
     #[cfg(target_os = "linux")]
     serving: Serving<B>,
@@ -712,10 +712,12 @@ pub fn run_karyosd(
 }
 
 impl<B: Backend> Daemon<B> {
-    /// Unstable until R-CORE-26. [`Daemon::start`] with the network over
-    /// `backend`, for a binary with a backend of its own (ADR-0145 rule 11).
-    /// It then calls [`Daemon::run`] on the same thread: neither the backend
-    /// nor its halves have to be `Send`.
+    /// [`Daemon::start`] with the network over `backend`, for a binary with a
+    /// backend of its own (ADR-0145 rule 11). It then calls [`Daemon::run`] on
+    /// the same thread: neither the backend nor its halves have to be `Send`.
+    ///
+    /// This entry point has no version, unlike the backend contract: a release may
+    /// change it, and its changelog says what to write instead (ADR-0147).
     ///
     /// The backend is ready when it comes here. So the startup deadline does
     /// not cover its activation, during which no admission socket exists and
@@ -729,7 +731,8 @@ impl<B: Backend> Daemon<B> {
     ///   and the capabilities that it needs. With any other one they are the
     ///   defaults, and no capability is required, unless the binary sets
     ///   `endpoint_tables` and `require` in the network of
-    ///   [`Options::driver`] first.
+    ///   [`Options::driver`] first. `multicast_loopback` of the file is there
+    ///   already, for every backend.
     ///
     /// # Errors
     ///
@@ -935,6 +938,9 @@ impl<B: Backend> Daemon<B> {
     /// Runs duty cycles until `stop` is set, then shuts down as the module
     /// documentation describes. [`stop_flag`](crate::signals::stop_flag) gives
     /// one that `SIGTERM` and `SIGINT` set.
+    ///
+    /// This entry point has no version, unlike the backend contract: a release may
+    /// change it, and its changelog says what to write instead (ADR-0147).
     pub fn run(self, stop: &AtomicBool) -> Shutdown {
         #[cfg(target_os = "linux")]
         {

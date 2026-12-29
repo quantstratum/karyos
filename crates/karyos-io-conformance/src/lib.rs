@@ -22,9 +22,36 @@
 //! - a report that is not empty when a call gets it;
 //! - a commit of a frame that was claimed before the link went down;
 //! - `share_recv` and `shared_recv_failed`;
-//! - `submit_borrowed`, and a queue with the timed route;
+//! - `submit_borrowed`, and how long a backend that borrows keeps a lease;
+//! - a queue with the timed route: a case shows only that an endpoint without the
+//!   route refuses one, and none what `drain_etf` tells and `tai_now_ns` reads;
+//! - who says which interface has an address, for redundant paths and an `etf`
+//!   declaration (`isolates_paths`, `EtfQueue::interface`);
+//! - what the text leaves to the driver: how long it pauses between two rounds of a
+//!   stop (`Progress::NotYet`), how it counts a `detach_bound`, and what it does with
+//!   redundant paths to a group that it cannot tell apart, when it adds the channel
+//!   or after a reset (`CapabilitySnapshot::interface`);
+//! - what a datagram to a group is on the wire, as the suite has one address and
+//!   joins nothing: that it leaves over the interface that has the local address,
+//!   with this address as its source and with the TTL and the loopback of
+//!   `group_tx`, for the whole epoch; and that it fails, and takes no other
+//!   interface, when that one can no longer send;
+//! - that the index which a backend names for groups is that of this interface:
+//!   the suite sees that there is one and that it is not 0, also after a reset;
+//! - what an endpoint that joins a group names as its interface: that of the join, or
+//!   none if the backend cannot find it, and never a guess;
+//! - how such an endpoint sends to this group and to others: with the TTL and the
+//!   loopback of the join, and over its interface when the membership selects one;
+//! - a scope ID in the local address or in a group, also after a reset;
+//! - that no join is needed or made to send to a group;
 //! - that an event releases each item which its flush reported with
 //!   `Release::Deferred`, and that only one does;
+//! - a submitted item whose operation is cancelled or fails before the device read
+//!   it: that its release is no proof of a send can only be read;
+//! - how a flush reports a burst that the device takes in part, and which cause it
+//!   names for the first item that stays;
+//! - a gate that panics, in the check or when it learns of a handoff;
+//! - an observation on another clock than the base clock of the endpoint;
 //! - frames in flight at a close: that a reset names one of them is no failure,
 //!   and neither is that it names none;
 //! - what a counter of the backend means: a half that counts twice in a total, or
@@ -39,8 +66,8 @@
 //! [`cable::Cable`] is a backend in memory without any socket, over which
 //! the suite tests itself.
 //!
-//! Internal to the Karyos workspace, unstable until R-CORE-26, and not
-//! published.
+//! Internal to the Karyos workspace and not published. The contract has a promise
+//! of its own, and the suite has none: it can change in any release.
 
 pub mod cable;
 mod carry;

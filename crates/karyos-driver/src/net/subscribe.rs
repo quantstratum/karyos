@@ -45,7 +45,8 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use karyos_io::backend::driver::Backend;
-use karyos_io::sockets::endpoint::{InterfaceSel, MulticastConfig};
+use karyos_io::sockets::endpoint::{DEFAULT_MULTICAST_TTL, InterfaceSel, MulticastConfig};
+use karyos_io::sockets::path_interface;
 use karyos_protocol::channel::{ControlMode, Destination, Interface, UdpConfig};
 
 use super::{LATER_PATHS, LaterRoute, NetworkSubscription};
@@ -66,8 +67,12 @@ use karyos_sys::log_buffer::Role;
 /// routes through, would hold two memberships on that interface, so each
 /// socket receives every datagram even with `IP_MULTICAST_ALL` off and one
 /// physical path looks like two. Such a channel is refused, as is one whose
-/// path cannot be resolved where the backend isolates paths. The same
-/// address given twice shares one endpoint and is skipped as before.
+/// path cannot be resolved where the isolation is real (Linux). A path is on the
+/// interface that has its address, and with the unspecified address on that of the
+/// route to the group. If several have the address, it is the one that the sockets
+/// take now, by the same lookup; what they took is compared once they are open
+/// ([`crate::agents::endpoints::Endpoints::paths_apart`]). The same address
+/// given twice shares one endpoint and is skipped as before.
 /// Runs on the control path, so it may allocate.
 pub(super) fn paths_on_distinct_interfaces(
     channel: &UdpConfig,
@@ -76,15 +81,19 @@ pub(super) fn paths_on_distinct_interfaces(
     if !backend.isolates_paths() {
         return Ok(());
     }
-    paths_on_distinct_interfaces_with(channel, |address, target| {
-        backend.path_interface(address, target)
-    })
+    paths_on_distinct_interfaces_with(
+        channel,
+        |address| backend.interface_index(address),
+        |target| backend.route_interface(target),
+    )
 }
 
-/// [`paths_on_distinct_interfaces`] with the resolver given (tests).
+/// [`paths_on_distinct_interfaces`] with the two lookups given (tests): the
+/// interface that has an address, and the one over which a datagram leaves.
 pub(super) fn paths_on_distinct_interfaces_with(
     channel: &UdpConfig,
-    resolve: impl Fn(Ipv4Addr, Ipv4Addr) -> Option<String>,
+    interface_index: impl Fn(IpAddr) -> Option<u32>,
+    route_interface: impl Fn(IpAddr) -> Option<u32>,
 ) -> Result<(), DriverError> {
     if channel.paths.len() < 2 {
         return Ok(());
@@ -93,22 +102,32 @@ pub(super) fn paths_on_distinct_interfaces_with(
     let Destination::Multicast { group, .. } = &channel.destination else {
         return Ok(());
     };
-    let IpAddr::V4(group) = group.ip() else {
+    let group = group.ip();
+    if !group.is_ipv4() {
         return Ok(());
-    };
-    let mut seen: Vec<(Ipv4Addr, String)> = Vec::with_capacity(channel.paths.len());
+    }
+    let mut seen: Vec<(IpAddr, u32)> = Vec::with_capacity(channel.paths.len());
     for path in &channel.paths {
-        let Interface::Address(IpAddr::V4(address)) = path else {
+        let Interface::Address(address @ IpAddr::V4(_)) = path else {
             return Ok(());
         };
         if seen.iter().any(|(held, _)| held == address) {
             continue;
         }
-        let name = resolve(*address, group).ok_or(DriverError::UnsupportedChannel)?;
-        if seen.iter().any(|(_, held)| *held == name) {
+        let resolved = if address.is_unspecified() {
+            route_interface(group)
+        } else {
+            interface_index(*address)
+        };
+        let interface = match resolved {
+            Some(interface) => interface,
+            None if cfg!(target_os = "linux") => return Err(DriverError::UnsupportedChannel),
+            None => continue,
+        };
+        if seen.iter().any(|(_, held)| *held == interface) {
             return Err(DriverError::UnsupportedChannel);
         }
-        seen.push((*address, name));
+        seen.push((*address, interface));
     }
     Ok(())
 }
@@ -145,13 +164,13 @@ pub(super) fn path_refusal<B: Backend>(
 /// paths really leave through distinct interfaces. Binding a source
 /// address does not pin a datagram's egress on sockets: the route to the
 /// destination does. So for each path `i` the egress interface of the
-/// route to `endpoints[i]` must be the interface owning path `i`'s address,
-/// and the egress interfaces must differ pairwise; otherwise both paths
-/// could leave through one NIC and one physical path would count twice. A
-/// path that cannot be resolved is refused. IPv6 paired paths are refused
-/// as unverifiable. Checked wherever the backend isolates paths; elsewhere
-/// they are refused before this. Runs on the control path, so it may
-/// allocate.
+/// route to `endpoints[i]` must be the interface that has path `i`'s
+/// address, and the egress interfaces must differ pairwise; otherwise both
+/// paths could leave through one NIC and one physical path would count
+/// twice. A path that cannot be resolved is refused on Linux; outside Linux
+/// unresolved paths or IPv6 paired paths are skipped, while resolved equal
+/// or mismatched interfaces are still refused. Checked wherever the backend
+/// isolates paths. Runs on the control path, so it may allocate.
 pub(super) fn paired_paths_on_distinct_interfaces(
     channel: &UdpConfig,
     backend: &impl karyos_io::backend::driver::Backend,
@@ -159,32 +178,49 @@ pub(super) fn paired_paths_on_distinct_interfaces(
     if !backend.isolates_paths() {
         return Ok(());
     }
-    paired_paths_on_distinct_interfaces_with(channel, |address, target| {
-        backend.path_interface(address, target)
-    })
+    paired_paths_on_distinct_interfaces_with(
+        channel,
+        |address| backend.interface_index(address),
+        |target| backend.route_interface(target),
+    )
 }
 
-/// [`paired_paths_on_distinct_interfaces`] with the resolver given
-/// (tests): `resolve(address, target)` names the interface owning
-/// `address`, or, for the unspecified address, the one of the route to
-/// `target`.
+/// [`paired_paths_on_distinct_interfaces`] with the two lookups given (tests), as
+/// in [`paths_on_distinct_interfaces_with`].
 pub(super) fn paired_paths_on_distinct_interfaces_with(
     channel: &UdpConfig,
-    resolve: impl Fn(Ipv4Addr, Ipv4Addr) -> Option<String>,
+    interface_index: impl Fn(IpAddr) -> Option<u32>,
+    route_interface: impl Fn(IpAddr) -> Option<u32>,
 ) -> Result<(), DriverError> {
     let Destination::PairedPaths { endpoints } = &channel.destination else {
         return Ok(());
     };
-    let mut egresses: Vec<String> = Vec::with_capacity(channel.paths.len());
+    let mut egresses: Vec<u32> = Vec::with_capacity(channel.paths.len());
     for (path, endpoint) in channel.paths.iter().zip(endpoints) {
-        let (Interface::Address(IpAddr::V4(address)), IpAddr::V4(to)) = (path, endpoint.ip())
+        let (Interface::Address(address @ IpAddr::V4(_)), to @ IpAddr::V4(_)) =
+            (path, endpoint.ip())
         else {
             // An IPv6 path has no route lookup here to verify its egress;
             // a name or a family mismatch is refused by the routes too.
-            return Err(DriverError::UnsupportedChannel);
+            if cfg!(target_os = "linux") {
+                return Err(DriverError::UnsupportedChannel);
+            }
+            continue;
         };
-        let egress = resolve(Ipv4Addr::UNSPECIFIED, to).ok_or(DriverError::UnsupportedChannel)?;
-        let source = resolve(*address, to).ok_or(DriverError::UnsupportedChannel)?;
+        let egress = match route_interface(to) {
+            Some(egress) => egress,
+            None if cfg!(target_os = "linux") => return Err(DriverError::UnsupportedChannel),
+            None => continue,
+        };
+        let source = if address.is_unspecified() {
+            egress
+        } else {
+            match interface_index(*address) {
+                Some(source) => source,
+                None if cfg!(target_os = "linux") => return Err(DriverError::UnsupportedChannel),
+                None => continue,
+            }
+        };
         if source != egress || egresses.contains(&egress) {
             return Err(DriverError::UnsupportedChannel);
         }
@@ -197,10 +233,13 @@ pub(super) fn paired_paths_on_distinct_interfaces_with(
 /// path `i` at its own endpoint `endpoints[i]`, joining no group: these
 /// are the later paths' binds, the first path being [`receive_route`]'s.
 /// The interface before each `@` is the sender's, so the receiver binds
-/// only the endpoints. Runs on the control path, so it may allocate.
+/// only the endpoints, and none of them is a group. Runs on the control path, so it may allocate.
 fn later_routes(channel: &UdpConfig) -> Result<Vec<LaterRoute>, DriverError> {
     if let Destination::PairedPaths { endpoints } = &channel.destination {
-        if endpoints.len() != channel.paths.len() || endpoints.len() > LATER_PATHS + 1 {
+        if endpoints.len() != channel.paths.len()
+            || endpoints.len() > LATER_PATHS + 1
+            || endpoints.iter().any(|at| at.ip().is_multicast())
+        {
             return Err(DriverError::UnsupportedChannel);
         }
         return Ok(endpoints
@@ -252,6 +291,7 @@ fn receive_route(
     if let Destination::PairedPaths { endpoints } = &channel.destination {
         return endpoints
             .first()
+            .filter(|endpoint| !endpoint.ip().is_multicast())
             .map(|endpoint| (*endpoint, None))
             .ok_or(DriverError::UnsupportedChannel);
     }
@@ -263,6 +303,10 @@ fn receive_route(
         Some(_) => return Err(DriverError::UnsupportedChannel),
     };
     match &channel.destination {
+        // A bind to a group's address joins nothing: `group` names a group.
+        Destination::Unicast(address) if address.ip().is_multicast() => {
+            Err(DriverError::UnsupportedChannel)
+        }
         Destination::Unicast(address) => Ok((*address, None)),
         Destination::Multicast { group, .. } => {
             let IpAddr::V4(_) = group.ip() else {
@@ -293,7 +337,10 @@ fn receive_route(
             control: Some(control),
             mode: ControlMode::Dynamic,
         } if dynamic => {
-            if !destinations.is_empty() || !channel.paths.is_empty() {
+            // It sends its REGISTERs to `control`, from an endpoint that was not
+            // opened to send to groups.
+            if !destinations.is_empty() || !channel.paths.is_empty() || control.ip().is_multicast()
+            {
                 return Err(DriverError::UnsupportedChannel);
             }
             let ip = match interface {
@@ -335,10 +382,15 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// # Errors
     ///
     /// [`DriverError::NetworkUnavailable`] without a network,
-    /// [`DriverError::UnsupportedChannel`], [`DriverError::NetworkEndpoint`],
-    /// [`DriverError::NetworkBusy`], and
+    /// [`DriverError::UnsupportedChannel`] (a multicast address in
+    /// `endpoint` or in a paired path included),
+    /// [`DriverError::NetworkEndpoint`], [`DriverError::NetworkBusy`],
     /// [`DriverError::ReliabilityMismatch`] for a stream already subscribed
-    /// on the endpoint with another reliability.
+    /// on the endpoint with another reliability, and
+    /// [`DriverError::MulticastTtlMismatch`] for one that has a NAK control
+    /// group and is already subscribed with another `ttl`. A NAK control
+    /// endpoint that does not open fails no add:
+    /// [`EmbeddedDriver::network_control_join_failures`] counts it.
     pub fn add_network_subscription(
         &mut self,
         stream_id: i32,
@@ -886,7 +938,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             &later,
             DEFAULT_MAX_IMAGE_TERM_LENGTH,
             (channel.reliable, own_port, !channel.nak_control.is_empty()),
-            (identity, options.1, register_at(channel), path_skew),
+            (
+                identity,
+                options.1,
+                register_at(channel),
+                path_skew,
+                super::publish::group_ttl(channel).unwrap_or(DEFAULT_MULTICAST_TTL),
+            ),
             auth,
         );
         // The channel's entries stay counted while its key lives, beside
@@ -964,4 +1022,4 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
