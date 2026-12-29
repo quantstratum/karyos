@@ -70,13 +70,15 @@ use karyos_archive::control::HoldState;
 use karyos_archive::disk::Disk;
 use karyos_archive::segment::Geometry;
 
+use crate::consensus::TimeoutProfile;
+use crate::custom::{Custom, StartError};
 use crate::dedup::{ConfigError, Outcome, Request};
 use crate::driver::{
-    Change, ConsensusCore, Detail, DriveFault, LogView, NodeId, ReadyBuf, Refused, Release,
+    Change, ConsensusCore, Detail, DriveFault, Limits, LogView, NodeId, ReadyBuf, Refused, Release,
     SnapshotBase, Step, drive_inner,
 };
 use crate::guards::{GuardEffect, GuardEntry, GuardTable};
-use crate::log::HoldSource;
+use crate::log::{DEFAULT_SEAL_INTERVAL_NS, HoldSource};
 use crate::service::{
     Applied, ApplyError, ClusteredService, ContainerConfig, CoreRefusal, Envelope, NotLeader,
     Propose, ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot, SessionBounds,
@@ -84,6 +86,7 @@ use crate::service::{
 use crate::snapshot::{
     Section, SectionKind, SectionRead, SnapshotConfig, SnapshotError, SnapshotInfo, SnapshotStore,
 };
+use crate::timed::{ClockError, ClockSample, TickClock, TimedCore};
 use crate::{Entry, LogError, RaftLog};
 
 /// What a node sends: to whom, and the message.
@@ -146,6 +149,12 @@ pub enum NodeError {
     /// The container's refusal to restore the snapshot the log stands on.
     #[error("the node's snapshot restore: {0}")]
     Restore(#[from] RestoreError),
+    /// The core's refusal to start, of a node with two clocks.
+    #[error("the node's core: {0}")]
+    Core(#[from] StartError),
+    /// The timeout profile's tick, of a node with two clocks.
+    #[error("the node's clock: {0}")]
+    Clock(#[from] ClockError),
 }
 
 /// What [`ClusterNode::open`] reopens beside the log: the snapshot store
@@ -413,6 +422,48 @@ impl HoldSource for Hold<'_> {
     }
 }
 
+/// How a node starts its core: the harness's one clock
+/// ([`ConsensusCore::recover`]), or a host's two ([`TimedCore`]). It lasts
+/// as long as the node, so a restart keeps it.
+enum Start<C> {
+    Harness,
+    Timed {
+        profile: TimeoutProfile,
+        limits: Limits,
+        recover: RecoverTimed<C>,
+    },
+}
+
+/// [`TimedCore::recover_timed`].
+type RecoverTimed<C> =
+    fn(NodeId, &[NodeId], (&TimeoutProfile, &Limits), &mut LogView<'_>) -> Result<C, StartError>;
+
+impl<C: ConsensusCore> Start<C> {
+    fn recover(
+        &self,
+        id: NodeId,
+        peers: &[NodeId],
+        log: &mut LogView<'_>,
+    ) -> Result<C, StartError> {
+        match self {
+            Self::Harness => Ok(C::recover(id, peers, log)),
+            Self::Timed {
+                profile,
+                limits,
+                recover,
+            } => recover(id, peers, (profile, limits), log),
+        }
+    }
+
+    /// The seal interval of the node's clock.
+    const fn seal_interval(&self) -> u64 {
+        match self {
+            Self::Harness => DEFAULT_SEAL_INTERVAL,
+            Self::Timed { .. } => DEFAULT_SEAL_INTERVAL_NS,
+        }
+    }
+}
+
 /// A Cluster node: a core over C4's log in its own directory on its own
 /// disk, and a service container.
 pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
@@ -422,7 +473,10 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     disk: D,
     /// The log's directory on `disk`.
     dir: PathBuf,
-    /// The longest a committed tail waits unsealed, in the node's ticks.
+    /// How its core starts.
+    start: Start<C>,
+    /// The longest a committed tail waits unsealed, on the clock its seal
+    /// duty reads.
     seal_interval: u64,
     running: Option<(C, RaftLog<D>)>,
     /// The Ready the core fills in place, reused across duties.
@@ -533,16 +587,34 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         service: S,
         config: ContainerConfig,
     ) -> Result<Self, NodeError> {
+        Self::create_with(
+            (id, peers),
+            (disk, dir),
+            geometry,
+            service,
+            config,
+            Start::Harness,
+        )
+    }
+
+    fn create_with(
+        (id, peers): (NodeId, Vec<NodeId>),
+        (disk, dir): (D, &Path),
+        geometry: Geometry,
+        service: S,
+        config: ContainerConfig,
+        start: Start<C>,
+    ) -> Result<Self, NodeError> {
         let container = ServiceContainer::new(service.clone(), config)?;
         let mut log = RaftLog::create(disk.clone(), dir, geometry, 1)?;
-        let core = C::recover(id, &peers, &mut LogView::new(&mut log));
+        let core = start.recover(id, &peers, &mut LogView::new(&mut log))?;
         let mut node = Self::down(
-            id,
-            peers,
+            (id, peers),
             (disk, dir),
             geometry,
             (service, container),
             config,
+            start,
         );
         node.running = Some((core, log));
         Ok(node)
@@ -568,14 +640,34 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         config: ContainerConfig,
         storage: Storage<'_>,
     ) -> Result<Self, NodeError> {
+        Self::open_with(
+            (id, peers),
+            (disk, dir),
+            geometry,
+            service,
+            config,
+            storage,
+            Start::Harness,
+        )
+    }
+
+    fn open_with(
+        (id, peers): (NodeId, Vec<NodeId>),
+        (disk, dir): (D, &Path),
+        geometry: Geometry,
+        service: S,
+        config: ContainerConfig,
+        storage: Storage<'_>,
+        start: Start<C>,
+    ) -> Result<Self, NodeError> {
         let container = ServiceContainer::new(service.clone(), config)?;
         let mut node = Self::down(
-            id,
-            peers,
+            (id, peers),
             (disk, dir),
             geometry,
             (service, container),
             config,
+            start,
         );
         node.hold = storage.hold;
         if let Some((snapshots, config, parts)) = storage.snapshots {
@@ -587,12 +679,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
 
     /// A node that is not running yet.
     fn down(
-        id: NodeId,
-        peers: Vec<NodeId>,
+        (id, peers): (NodeId, Vec<NodeId>),
         (disk, dir): (D, &Path),
         geometry: Geometry,
         (service, container): (S, ServiceContainer<S>),
         config: ContainerConfig,
+        start: Start<C>,
     ) -> Self {
         Self {
             id,
@@ -600,7 +692,8 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             geometry,
             disk,
             dir: dir.to_path_buf(),
-            seal_interval: DEFAULT_SEAL_INTERVAL,
+            seal_interval: start.seal_interval(),
+            start,
             running: None,
             container,
             fresh: service,
@@ -1229,10 +1322,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.led = now;
     }
 
-    /// A leader proposes a firing for every scheduled timer due at its
-    /// clock `now` that it has not proposed in its leadership. A firing
-    /// its predecessor proposed too applies once (decision D6).
-    fn propose_due(&mut self, now: u64) {
+    /// A leader proposes a firing for every scheduled timer due at
+    /// `event_time` that it has not proposed in its leadership. A firing
+    /// its predecessor proposed too applies once (decision D6). The lease
+    /// is renewed on `now`.
+    fn propose_due(&mut self, now: u64, event_time: u64) {
         let base = self.base;
         let Some((core, log)) = self.running.as_mut() else {
             return;
@@ -1248,7 +1342,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             return;
         }
         // The guard bounds once per leadership while the log carries none,
-        // then the lease renewed on the core's clock (karyos#683).
+        // then the lease renewed (karyos#683).
         if self.guards {
             let mut view = LogView::new(log).with_base(base);
             let mut proposer = Proposer::new(core, &mut view);
@@ -1258,7 +1352,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 self.guard_bounds_proposed = true;
             }
             if self.container.guards().bounds_logged() {
-                let _ = self.container.propose_renew(&mut proposer, now);
+                let _ = self
+                    .container
+                    .propose_renew_at(&mut proposer, now, event_time);
             }
         }
         // The session bounds, once per leadership while the log carries
@@ -1274,7 +1370,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         }
         let due: Vec<_> = self
             .container
-            .due(now)
+            .due(event_time)
             .filter(|envelope| match *envelope {
                 Envelope::TimerFired { timer, deadline } => {
                     !self.fired.contains(&(timer, deadline))
@@ -1779,14 +1875,14 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             });
             configuration = consensus_section(&sections);
         }
-        let core = C::recover(
+        let core = self.start.recover(
             self.id,
             &self.peers,
             &mut LogView::new(&mut log)
                 .with_base(base)
                 .with_base_time(base.map(|_| container.sessions().log_time()))
                 .with_base_configuration(configuration.clone()),
-        );
+        )?;
         self.base = base;
         self.since = (base.map_or(0, |base| base.index), 0);
         self.configuration = configuration;
@@ -1811,17 +1907,28 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// Time passes: the node's clock reads `now`. The core ticks, the log
     /// seals a committed tail that waited its interval, due timers and
     /// held registrations are proposed, and the node does its duty.
+    ///
+    /// The clock of a harness: one number, one core tick for each unit of
+    /// it, and the event time of the entries. A host has two clocks, and
+    /// runs a [`TimedNode`].
     pub fn tick(&mut self, now: u64, out: &mut Outbox<Delivery<C::Message>>) {
         if let Some((core, log)) = self.running.as_mut() {
             core.tick(now, &mut LogView::new(log).with_base(self.base));
-            // The log's seal duty on the harness clock (karyos#1050
-            // review): a committed tail waits at most its seal interval
-            // unsealed. A failed seal poisons the log; the next drive
-            // stops the server.
+        }
+        self.after_ticks(now, now, out);
+    }
+
+    /// What follows the core's ticks: the local duties at `now`, the
+    /// proposals at `event_time`, and the node's duty.
+    fn after_ticks(&mut self, now: u64, event_time: u64, out: &mut Outbox<Delivery<C::Message>>) {
+        if let Some((_, log)) = self.running.as_mut() {
+            // The log's seal duty (karyos#1050 review): a committed tail
+            // waits at most its seal interval unsealed. A failed seal
+            // poisons the log; the next drive stops the server.
             log.set_seal_interval(self.seal_interval);
             let _ = log.tick(now);
         }
-        self.propose_due(now);
+        self.propose_due(now, event_time);
         // The registrations held for the bounds go once they apply.
         if self.container.bounds_logged() && !self.deferred.is_empty() {
             for taker in std::mem::take(&mut self.deferred) {
@@ -1863,6 +1970,226 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             _ => {}
         }
         self.duty(out);
+    }
+}
+
+/// The settings of a [`TimedNode`], the same after every restart.
+#[derive(Debug, Clone, Copy)]
+pub struct TimedConfig {
+    /// The tick, the election timeouts and the heartbeat.
+    pub profile: TimeoutProfile,
+    /// The core's limits.
+    pub limits: Limits,
+    /// The service container's.
+    pub container: ContainerConfig,
+}
+
+/// A node that a host runs on its two clocks (ADR-0152 section 4;
+/// karyos#1723): elections, heartbeats and local duties on a monotonic
+/// clock, the stamps of entries on an event time, both in nanoseconds.
+///
+/// It is a [`ClusterNode`] whose core started under a timeout profile, and
+/// gives no way to its harness constructors, restart or tick: with those
+/// the clock would be one number again.
+///
+/// **A directory whose event times are ticks is not supported.** A node
+/// that a harness ran, or a host that gave [`ClusterNode::tick`] a count
+/// of steps, stamped its entries with that count. Nothing converts such a
+/// directory and nothing here finds out: its sessions, timers and leases
+/// would all be due at once. Start from an empty one.
+pub struct TimedNode<S, D: Disk + Clone> {
+    node: ClusterNode<Custom, S, D>,
+    clock: TickClock,
+}
+
+/// A message of a [`TimedNode`].
+pub type TimedMessage = Delivery<<Custom as ConsensusCore>::Message>;
+
+impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
+    /// Server `id` of `peers`, with a new log in `dir` on `disk`, as
+    /// [`ClusterNode::new`]. A server that `peers` does not name joins.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError`]. A profile, a membership or limits that the core
+    /// refuses are found before anything is written.
+    pub fn create(
+        id: NodeId,
+        peers: Vec<NodeId>,
+        (disk, dir): (D, &Path),
+        geometry: Geometry,
+        service: S,
+        config: &TimedConfig,
+    ) -> Result<Self, NodeError> {
+        let clock = Self::check(id, &peers, config)?;
+        let node = ClusterNode::create_with(
+            (id, peers),
+            (disk, dir),
+            geometry,
+            service,
+            config.container,
+            Self::start(config),
+        )?;
+        Ok(Self { node, clock })
+    }
+
+    /// Server `id` of `peers` over the log in `dir` on `disk` that an
+    /// earlier process left, as [`ClusterNode::open`].
+    ///
+    /// # Errors
+    ///
+    /// As [`TimedNode::create`], or the log's or the store's refusal.
+    pub fn open(
+        id: NodeId,
+        peers: Vec<NodeId>,
+        (disk, dir): (D, &Path),
+        geometry: Geometry,
+        service: S,
+        config: &TimedConfig,
+        storage: Storage<'_>,
+    ) -> Result<Self, NodeError> {
+        let clock = Self::check(id, &peers, config)?;
+        let node = ClusterNode::open_with(
+            (id, peers),
+            (disk, dir),
+            geometry,
+            service,
+            config.container,
+            storage,
+            Self::start(config),
+        )?;
+        Ok(Self { node, clock })
+    }
+
+    /// The clock of `config`, once the core takes its configuration.
+    fn check(id: NodeId, peers: &[NodeId], config: &TimedConfig) -> Result<TickClock, NodeError> {
+        let clock = TickClock::new(&config.profile)?;
+        let _ = Custom::configure(id, peers, &config.limits, &config.profile)?;
+        Ok(clock)
+    }
+
+    fn start(config: &TimedConfig) -> Start<Custom> {
+        Start::Timed {
+            profile: config.profile,
+            limits: config.limits,
+            recover: Custom::recover_timed,
+        }
+    }
+
+    /// As [`ClusterNode::with_snapshots`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ClusterNode::with_snapshots`].
+    pub fn with_snapshots(
+        mut self,
+        dir: &Path,
+        config: SnapshotConfig,
+        parts: ServiceSnapshot,
+    ) -> Result<Self, NodeError> {
+        self.node = self.node.with_snapshots(dir, config, parts)?;
+        Ok(self)
+    }
+
+    /// As [`ClusterNode::with_guards`].
+    #[must_use]
+    pub fn with_guards(mut self) -> Self {
+        self.node = self.node.with_guards();
+        self
+    }
+
+    /// As [`ClusterNode::with_records`].
+    #[must_use]
+    pub fn with_records(mut self) -> Self {
+        self.node = self.node.with_records();
+        self
+    }
+
+    /// The node, to read.
+    #[must_use]
+    pub const fn node(&self) -> &ClusterNode<Custom, S, D> {
+        &self.node
+    }
+
+    /// The samples whose monotonic reading was below the highest one, since
+    /// the last start.
+    #[must_use]
+    pub const fn clock_backwards(&self) -> u64 {
+        self.clock.backwards()
+    }
+
+    /// Time passes: the host's clocks read `sample`. The first sample after
+    /// a start is the baseline and runs no tick. Between two samples an
+    /// entry is stamped with the event time of the last one, or with the
+    /// log's watermark when that is higher.
+    pub fn tick(&mut self, sample: ClockSample, out: &mut Outbox<TimedMessage>) {
+        let ticks = self.clock.read(sample.monotonic_ns);
+        let base = self.node.base;
+        let mut event_time = sample.event_time_ns;
+        if let Some((core, log)) = self.node.running.as_mut() {
+            let mut view = LogView::new(log).with_base(base);
+            core.run_ticks(ticks, sample.event_time_ns, &mut view);
+            event_time = core.event_time();
+        }
+        self.node.after_ticks(self.clock.now(), event_time, out);
+    }
+
+    /// As [`ClusterNode::deliver`].
+    pub fn deliver(&mut self, from: NodeId, message: TimedMessage, out: &mut Outbox<TimedMessage>) {
+        self.node.deliver(from, message, out);
+    }
+
+    /// As [`ClusterNode::propose_guard`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ClusterNode::propose_guard`].
+    pub fn propose_guard(&mut self, entry: GuardEntry) -> Result<(), GuardProposal> {
+        self.node.propose_guard(entry)
+    }
+
+    /// As [`ClusterNode::take_guard_changes`].
+    pub fn take_guard_changes(&mut self) -> Vec<GuardChange> {
+        self.node.take_guard_changes()
+    }
+
+    /// As [`ClusterNode::buffer`].
+    pub fn buffer(&mut self) -> Vec<u8> {
+        self.node.buffer()
+    }
+
+    /// As [`ClusterNode::recycle`].
+    pub fn recycle(&mut self, message: TimedMessage) {
+        self.node.recycle(message);
+    }
+
+    /// As [`ClusterNode::crash`].
+    pub fn crash(&mut self) {
+        self.node.crash();
+    }
+
+    /// As [`ClusterNode::shutdown`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ClusterNode::shutdown`].
+    pub fn shutdown(&mut self) -> Result<(), LogError> {
+        self.node.shutdown()
+    }
+
+    /// Starts again from what `disk` holds, under the same profile. A node
+    /// that still runs stops first, as in a crash. The next sample is a new
+    /// baseline, so the monotonic clock may have another origin; the event
+    /// time may not.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError`]: why it stays down. Another restart may try again.
+    pub fn restart(&mut self, disk: D) -> Result<(), NodeError> {
+        self.node.crash();
+        self.node.disk = disk;
+        self.clock.reset();
+        self.node.start()
     }
 }
 

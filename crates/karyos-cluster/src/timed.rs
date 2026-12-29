@@ -12,6 +12,8 @@
 //! - **The event time** stamps the entries a leader appends, clamped to
 //!   the log's watermark ([`crate::stamp`], ADR-0111). A due timer and a
 //!   lease renewal use the stamp that the next entry would get.
+//!
+//! [`crate::node::TimedNode`] is the node that runs on both.
 
 use std::num::NonZeroU64;
 
@@ -24,10 +26,9 @@ use crate::driver::{ConsensusCore, Limits, LogView, NodeId};
 ///
 /// It has no default, so a core whose one clock is the harness's cannot
 /// stamp ticks as an event time. Only [`crate::custom::Custom`] has it.
-#[cfg_attr(not(test), expect(dead_code, reason = "the node comes next"))]
 pub(crate) trait TimedCore: ConsensusCore {
     /// [`ConsensusCore::recover`] under the election timeouts and the
-    /// heartbeat of a profile, and the declared limits or the core's own.
+    /// heartbeat of a profile, and the declared limits.
     ///
     /// # Errors
     ///
@@ -35,7 +36,7 @@ pub(crate) trait TimedCore: ConsensusCore {
     fn recover_timed(
         id: NodeId,
         peers: &[NodeId],
-        settings: (&TimeoutProfile, Option<&Limits>),
+        settings: (&TimeoutProfile, &Limits),
         log: &mut LogView<'_>,
     ) -> Result<Self, StartError>;
 
@@ -108,6 +109,13 @@ impl TickClock {
             remainder: 0,
             backwards: 0,
         })
+    }
+
+    /// Forgets its readings: the next one is a new baseline.
+    pub const fn reset(&mut self) {
+        self.highest = None;
+        self.remainder = 0;
+        self.backwards = 0;
     }
 
     /// Takes a reading: the ticks to run for it.
@@ -215,7 +223,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("karyos-timed-core-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let start = |id: NodeId, peers: &[NodeId], profile: &TimeoutProfile, limits| {
+        let start = |id: NodeId, peers: &[NodeId], profile: &TimeoutProfile, limits: &Limits| {
             let dir: &Path = &dir.join("log");
             std::fs::create_dir_all(dir).unwrap();
             let geometry = Geometry::new(1 << 20, 1 << 24).unwrap();
@@ -244,16 +252,16 @@ mod tests {
         };
         for profile in [SAME_HOST, LAN_DEDICATED, LAN_SHARED] {
             for id in 0..3 {
-                let first = start(id, &[0, 1, 2], &profile, None).unwrap();
+                let first = start(id, &[0, 1, 2], &profile, &Limits::W2).unwrap();
                 assert!((profile.election_min..profile.election_max).contains(&first));
             }
         }
         // A server that joins never campaigns before it is a voter, and it
         // starts.
-        assert_eq!(start(3, &[0, 1, 2], &SAME_HOST, None), Ok(0));
+        assert_eq!(start(3, &[0, 1, 2], &SAME_HOST, &Limits::W2), Ok(0));
         let refused = |error| Err(StartError::Config(error));
         assert_eq!(
-            start(0, &[0, 1], &SAME_HOST, None),
+            start(0, &[0, 1], &SAME_HOST, &Limits::W2),
             refused(ConfigError::VoterCount(2))
         );
         let late = TimeoutProfile {
@@ -261,7 +269,7 @@ mod tests {
             ..SAME_HOST
         };
         assert_eq!(
-            start(0, &[0, 1, 2], &late, None),
+            start(0, &[0, 1, 2], &late, &Limits::W2),
             refused(ConfigError::Timeouts)
         );
         let limits = Limits {
@@ -269,7 +277,7 @@ mod tests {
             ..Limits::W2
         };
         assert_eq!(
-            start(0, &[0, 1, 2], &SAME_HOST, Some(&limits)),
+            start(0, &[0, 1, 2], &SAME_HOST, &limits),
             Err(StartError::Limits)
         );
         let _ = std::fs::remove_dir_all(&dir);

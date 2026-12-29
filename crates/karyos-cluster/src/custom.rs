@@ -1005,10 +1005,10 @@ impl TimedCore for Custom {
     fn recover_timed(
         id: NodeId,
         peers: &[NodeId],
-        (profile, limits): (&TimeoutProfile, Option<&Limits>),
+        (profile, limits): (&TimeoutProfile, &Limits),
         log: &mut LogView<'_>,
     ) -> Result<Self, StartError> {
-        Self::start(id, peers, limits, profile, log)
+        Self::start(id, peers, Some(limits), profile, log)
     }
 
     fn run_ticks(&mut self, ticks: u64, event_time_ns: u64, log: &mut LogView<'_>) {

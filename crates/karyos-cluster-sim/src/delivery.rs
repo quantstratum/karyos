@@ -86,7 +86,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone> DeliveryServer<C, S> {
             Ok(node) => node,
             Err(NodeError::Log(error)) => return Err(error),
             Err(
-                error @ (NodeError::Config(_) | NodeError::Snapshot(_) | NodeError::Restore(_)),
+                error @ (NodeError::Config(_)
+                | NodeError::Snapshot(_)
+                | NodeError::Restore(_)
+                | NodeError::Core(_)
+                | NodeError::Clock(_)),
             ) => {
                 panic!("a session table the harness can hold: {error:?}")
             }
