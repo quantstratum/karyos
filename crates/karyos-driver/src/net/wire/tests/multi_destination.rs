@@ -254,6 +254,118 @@ fn an_encrypted_manual_list_seals_toward_each_destination_under_its_own_key() {
     every_receiver_gets_every_message(&encrypted(), Shape::List(2), 48, 48);
 }
 
+/// The first receiver of a protected list goes, and its guard closes and opens
+/// again: the second one keeps its own key, not that of the first place
+/// (ADR-0151, 5.3). A new subscriber has it at the same address.
+fn a_reopened_list_keeps_each_key(layout: &Layout) {
+    use karyos_sys::guard::Closed;
+
+    let class = layout.class;
+    let subscribe = |receiver: &(u32, u64, &'static str, String), at: &str| {
+        let one = std::slice::from_ref(receiver);
+        let (mut subscriber, keys) = keyed(&layout.files(one));
+        subscriber
+            .add_network_subscription_as(
+                STREAM,
+                &layout.channel(&format!("endpoint={at}"), one),
+                identity(receiver.1),
+            )
+            .unwrap();
+        let address = subscriber.network_subscription_address(STREAM).unwrap();
+        (subscriber, keys, address)
+    };
+    let [first, second] = &layout.receivers;
+    let (mut one, _one_keys, gone) = subscribe(first, "127.0.0.1:0");
+    let (mut two, two_keys, kept) = subscribe(second, "127.0.0.1:0");
+
+    let (mut publisher, _keys) = keyed(&layout.files(&layout.receivers));
+    publisher.guarded_destinations = true;
+    publisher.net.as_mut().unwrap().alias_quarantine = 20_000_000;
+    let guard = publisher.add_guard("protected").unwrap();
+    assert_eq!(publisher.reopen_guard(guard, 1, 1), Ok(2));
+    let mut config = aggregate(STREAM);
+    config.stream.buffer.spare_slots = 4;
+    let handle = publisher
+        .add_guarded_network_publication(
+            config,
+            &layout.channel(&format!("destinations={gone};{kept}"), &layout.receivers),
+            crate::net::NetworkGuard {
+                guard,
+                messages: 4,
+                rate: None,
+            },
+        )
+        .unwrap();
+    let joined = pump(&mut [&mut publisher, &mut one, &mut two], |drivers| {
+        drivers[1..]
+            .iter()
+            .all(|driver| driver.network_image(STREAM, 1).is_some())
+    });
+    assert!(joined, "{class}: both establish");
+    publisher.remove_network_destination(&handle, gone).unwrap();
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        !drivers[0].network_removed_destinations(&handle).is_empty()
+    }));
+    let lane = handle.lane(Lane::ZERO).unwrap();
+    let Closed::Now { epoch } = publisher.close_guard(guard, 2).unwrap() else {
+        panic!("not closed");
+    };
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        drivers[0].seal_reason(lane) == Ok(Some(karyos_sys::log_buffer::SealReason::GuardClosed))
+    }));
+    let _ = publisher.reopen_guard(guard, epoch, epoch).unwrap();
+    let mut next = None;
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        match drivers[0].publication(lane) {
+            Err(DriverError::GuardSealed { .. } | DriverError::QuarantinedAlias { .. }) => false,
+            other => {
+                next = Some(other.unwrap());
+                true
+            }
+        }
+    }));
+    let mut next = next.unwrap();
+
+    // Its old image would keep the new incarnation out until its liveness.
+    drop((one, two, two_keys));
+    let (mut two, _two_keys, _) = subscribe(second, &kept.to_string());
+    let mut image = None;
+    let established = pump(&mut [&mut publisher, &mut two], |drivers| {
+        image = drivers[1].network_image(STREAM, 1);
+        image.is_some()
+    });
+    assert!(established, "{class}: the second one has another key");
+    let mut reader = two
+        .subscribe_aggregate(image.as_ref().unwrap(), Role::Required)
+        .unwrap();
+    let (mut sent, mut seen) = (0_u32, 0_u32);
+    let delivered = pump(&mut [&mut publisher, &mut two], |_| {
+        while sent < 4 {
+            match next.offer(&sent.to_le_bytes()).unwrap() {
+                OfferOutcome::Accepted { .. } => sent += 1,
+                _ => break,
+            }
+        }
+        let budget = Budget {
+            work: 256,
+            bytes: 1 << 22,
+        };
+        let _ = reader.poll(|_, _, _| seen += 1, budget);
+        seen == 4
+    });
+    assert!(delivered, "{class}: {seen} of {sent}");
+}
+
+#[test]
+fn an_authenticated_list_keeps_each_key_over_a_reopen() {
+    a_reopened_list_keeps_each_key(&authenticated());
+}
+
+#[test]
+fn an_encrypted_list_keeps_each_key_over_a_reopen() {
+    a_reopened_list_keeps_each_key(&encrypted());
+}
+
 /// karyos#1724: `network bytes sent` counts the datagrams as they are sent,
 /// with their envelope, whether the publication has a list of destinations or
 /// not, and once whatever the number of destinations. One message at a time,

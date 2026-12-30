@@ -575,7 +575,8 @@ pub struct SenderCounters {
     /// Pending aborts completed by a valid ACK and retired.
     pub aborts_completed: u64,
     /// Pending aborts past their deadline with no valid ACK: the session is
-    /// reported interrupted and its incarnation retired.
+    /// reported interrupted and its incarnation retired. Also those whose
+    /// session was removed first: its removal retires the incarnation.
     pub aborts_interrupted: u64,
     /// Abort attempts that submitted nothing: backed off like a resend. One
     /// that found no room in the send buffer goes on in the next duty and is
@@ -7462,7 +7463,8 @@ const ABORT_RESEND_MAX_NS: u64 = 1_000_000_000;
 /// A publication incarnation in `Aborting` (guards-and-abort.md, Session
 /// abort; H8 finding 5): the abort it carries, signed once, resent
 /// identically on the G3 backoff until a valid ACK completes it or its
-/// expiry reports it interrupted. One per incarnation, bounded by the
+/// expiry reports it interrupted, and the removal of its session settles it
+/// ([`SenderRole::settle_aborts`]). One per incarnation, bounded by the
 /// publications.
 #[derive(Debug)]
 struct PendingAbort {
@@ -7504,6 +7506,13 @@ struct PendingAbort {
     /// Whether the current round failed at a receiver in a way that is not
     /// tried again in the next duty.
     round_failed: bool,
+}
+
+/// Whether `a` and `b` are one incarnation of one registration. A change of
+/// the VM generation gives an incarnation a new `driver_id`, so that is not
+/// compared.
+fn same_incarnation(a: Identity, b: Identity) -> bool {
+    (a.registration_id, a.incarnation) == (b.registration_id, b.incarnation)
 }
 
 /// The alias of a frame a sender authenticates in domain 1 that names an
@@ -8604,6 +8613,20 @@ impl<T: StreamTerms> SenderRole<T> {
             .map(|pending| (pending.guard_epoch, pending.first, pending.deadline))
     }
 
+    /// The identity of the session of `alias` on `endpoint` (tests).
+    #[cfg(test)]
+    pub(super) fn session_identity(&self, endpoint: EndpointId, alias: Alias) -> Option<Identity> {
+        self.sessions.identity(endpoint, alias)
+    }
+
+    /// Gives every pending abort to the incarnation after its own (tests).
+    #[cfg(test)]
+    pub(super) fn misplace_aborts(&mut self) {
+        for pending in &mut self.aborts {
+            pending.identity.incarnation += 1;
+        }
+    }
+
     /// The incarnations in `Aborting` (tests).
     #[cfg(test)]
     pub(super) fn pending_aborts(&self) -> usize {
@@ -9246,6 +9269,7 @@ impl<T: StreamTerms> SenderRole<T> {
         match outbound.as_deref() {
             Some(outbound) => {
                 for path in outbound.route_endpoints() {
+                    self.settle_aborts(path, alias);
                     let _ = self.sessions.remove(path, alias);
                     for slot in &mut self.routes {
                         if slot.endpoint == Some(path) {
@@ -9258,6 +9282,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 });
             }
             None => {
+                self.settle_aborts(endpoint, alias);
                 let _ = self.sessions.remove(endpoint, alias);
                 for slot in &mut self.routes {
                     if slot.endpoint == Some(endpoint) {
@@ -9760,11 +9785,10 @@ impl<T: StreamTerms> SenderRole<T> {
         let Some(identity) = self.sessions.identity(endpoint, alias) else {
             return false;
         };
-        if let Some(held) = self
-            .aborts
-            .iter()
-            .find(|held| (held.endpoint, held.alias, held.identity) == (endpoint, alias, identity))
-        {
+        if let Some(held) = self.aborts.iter().find(|held| {
+            (held.endpoint, held.alias) == (endpoint, alias)
+                && same_incarnation(held.identity, identity)
+        }) {
             return (held.guard_id, held.guard_epoch) == (guard_id, guard_epoch);
         }
         if reason == 0 || guard_epoch == 0 || self.aborts.len() >= self.aborts.capacity() {
@@ -9840,7 +9864,10 @@ impl<T: StreamTerms> SenderRole<T> {
             let Some(identity) = self.sessions.identity(endpoint, alias) else {
                 continue;
             };
-            if auth.aborted == Some(identity) {
+            if auth
+                .aborted
+                .is_some_and(|aborted| same_incarnation(aborted, identity))
+            {
                 continue;
             }
             let Some(epoch) = self.applied_close(endpoint, alias) else {
@@ -9928,13 +9955,16 @@ impl<T: StreamTerms> SenderRole<T> {
         let Some(index) = self.publication_auth_index(endpoint, alias) else {
             return false;
         };
-        let identity = self.sessions.identity(endpoint, alias);
+        let Some(identity) = self.sessions.identity(endpoint, alias) else {
+            return false;
+        };
         self.publication_auth
             .get(index)
-            .is_some_and(|auth| identity.is_some() && auth.aborted == identity)
+            .and_then(|auth| auth.aborted)
+            .is_some_and(|aborted| same_incarnation(aborted, identity))
             || self.aborts.iter().any(|pending| {
                 (pending.endpoint, pending.alias) == (endpoint, alias)
-                    && Some(pending.identity) == identity
+                    && same_incarnation(pending.identity, identity)
             })
     }
 
@@ -9962,10 +9992,12 @@ impl<T: StreamTerms> SenderRole<T> {
         let aborted = self
             .publication_auth_index(endpoint, alias)
             .and_then(|index| self.publication_auth.get(index))
-            .is_some_and(|auth| auth.aborted == Some(identity));
+            .and_then(|auth| auth.aborted)
+            .is_some_and(|aborted| same_incarnation(aborted, identity));
         aborted
             || self.aborts.iter().any(|pending| {
-                (pending.endpoint, pending.alias, pending.identity) == (endpoint, alias, identity)
+                (pending.endpoint, pending.alias) == (endpoint, alias)
+                    && same_incarnation(pending.identity, identity)
             })
     }
 
@@ -9980,9 +10012,8 @@ impl<T: StreamTerms> SenderRole<T> {
     /// does not: it goes on at the same receiver in the next duty, or where
     /// [`ShortRoom`] admits it. A receiver that the kernel had no buffers for
     /// holds up nobody: the round goes on behind it, and it is tried again in
-    /// each duty. One where another pending abort is tried again like that
-    /// waits for the next round of this one. Returns the attempts made,
-    /// without those of a round that has receivers left.
+    /// each duty. Only a receiver bound to that incarnation gets it. Returns
+    /// the attempts made, without those of a round that has receivers left.
     fn send_aborts<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
@@ -10064,12 +10095,15 @@ impl<T: StreamTerms> SenderRole<T> {
                 let Some(binding) = self.bindings.get(index) else {
                     break;
                 };
-                if binding.endpoint != endpoint || binding.alias != alias {
+                // A receiver of another incarnation is not asked to end this
+                // one.
+                if (binding.endpoint, binding.alias, binding.identity)
+                    != (endpoint, alias, identity)
+                {
                     continue;
                 }
                 let destination = binding.source();
-                let mark = binding.missed_abort;
-                let again = mark == Some(identity);
+                let again = binding.missed_abort == Some(identity);
                 if !round && !again {
                     continue;
                 }
@@ -10110,15 +10144,7 @@ impl<T: StreamTerms> SenderRole<T> {
                     self.short_room.left(Kind::Abort, endpoint);
                     submitted = true;
                 }
-                // A binding has one mark. Two aborts that took it from each
-                // other would both pay in each duty.
-                let without = sent == Sent::NoBuffers
-                    && (again
-                        || !self.aborts.iter().any(|pending| {
-                            (pending.endpoint, pending.alias, Some(pending.identity))
-                                == (endpoint, alias, mark)
-                                && pending.ended.is_none()
-                        }));
+                let without = sent == Sent::NoBuffers;
                 if without {
                     self.short_room.note(Kind::Abort, endpoint, others);
                     missed = true;
@@ -10209,12 +10235,39 @@ impl<T: StreamTerms> SenderRole<T> {
         attempts
     }
 
+    /// Settles the pending abort of the incarnation of `alias` on
+    /// `endpoint` whose session goes now: no receiver of it is left to send
+    /// to, and its place in the table is the next incarnation's. Without a
+    /// valid ACK it counts as interrupted, once. Nothing is reported: the
+    /// conductor asked for this removal, which retires the incarnation.
+    fn settle_aborts(&mut self, endpoint: EndpointId, alias: Alias) {
+        let Some(identity) = self.sessions.identity(endpoint, alias) else {
+            return;
+        };
+        let mut at = 0;
+        while let Some(pending) = self.aborts.get(at) {
+            if (pending.endpoint, pending.alias) != (endpoint, alias)
+                || !same_incarnation(pending.identity, identity)
+            {
+                at += 1;
+                continue;
+            }
+            let interrupted = pending.ended.is_none();
+            self.aborts.swap_remove(at);
+            if interrupted {
+                self.count(|c| &mut c.aborts_interrupted);
+            }
+        }
+    }
+
     /// Posts, through `post`, the end of each incarnation whose abort
     /// completed or was interrupted, once, naming that exact incarnation:
     /// the conductor retires it through its removal, which quarantines its
     /// alias (network-sessions-sender.md 3.4). An ended abort moves to its
     /// publication's own retirement record first, which needs no room; one
-    /// the ring refused is posted again next cycle (H8 RNG-6, ABT-12).
+    /// the ring refused is posted again next cycle (H8 RNG-6, ABT-12). The
+    /// record of another incarnation is not written: that one may have a
+    /// report of its own to post.
     pub(super) fn report_aborts<B: Backend>(
         &mut self,
         mut post: impl FnMut(AgentEvent<B, T>) -> bool,
@@ -10231,9 +10284,14 @@ impl<T: StreamTerms> SenderRole<T> {
                 pending.identity,
                 pending.acked,
             );
-            if let Some(auth) = self
-                .publication_auth_index(endpoint, alias)
-                .and_then(|index| self.publication_auth.get_mut(index))
+            let current = self
+                .sessions
+                .identity(endpoint, alias)
+                .is_some_and(|held| same_incarnation(held, identity));
+            if current
+                && let Some(auth) = self
+                    .publication_auth_index(endpoint, alias)
+                    .and_then(|index| self.publication_auth.get_mut(index))
             {
                 auth.retire = Some(publish_auth::Retirement {
                     identity,

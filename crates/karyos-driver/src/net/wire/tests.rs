@@ -1692,6 +1692,9 @@ mod auth_mtu;
 /// destination (karyos#649).
 mod multi_destination;
 
+/// The reopen of a guarded authenticated publication.
+mod guard_reopen;
+
 /// Authenticated dynamic registration, REGISTER in domain 7 (ADR-0130;
 /// karyos#649).
 mod dynamic_registration;
