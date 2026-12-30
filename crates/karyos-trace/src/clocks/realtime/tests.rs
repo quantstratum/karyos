@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "tests, as ADR-0007 allows"
+)]
+
+use super::*;
+use crate::clocks::{Latency, Unavailable, latency};
+
+const DRIVER: [u64; 2] = [0x0123, 0x4567];
+const JOURNAL: ObserverId = ObserverId {
+    driver: DRIVER,
+    journal: 9,
+};
+const CLOCK: ClockKey = ClockKey {
+    observer: JOURNAL,
+    domain: 77,
+    epoch: HostMonotonicClock::EPOCH,
+};
+const FACTS: JournalFacts = JournalFacts {
+    observer: JOURNAL,
+    table: JournalTable::Live {
+        provenance: ClockProvenance::HostMonotonic,
+        namespace: WriterNamespace::Same,
+    },
+};
+/// A Unix time in ns, and so the offset of a clock that started then.
+const UNIX: i64 = 1_796_109_712_381_686_591;
+
+fn segment(sequence: u64, first: u64, last: u64, offset: i64, epoch: u64) -> NumberedRecord {
+    NumberedRecord {
+        sequence,
+        record: RealtimeRecord::Segment(Calibration {
+            from: driver_monotonic(DRIVER),
+            to: driver_realtime(DRIVER, epoch),
+            reference: first,
+            offset,
+            offset_uncertainty: 3,
+            drift: 0,
+            drift_uncertainty: 0,
+            valid_from: first,
+            valid_to: last,
+        }),
+    }
+}
+
+fn gap(sequence: u64, first: u64, last: u64) -> NumberedRecord {
+    NumberedRecord {
+        sequence,
+        record: RealtimeRecord::Gap {
+            first,
+            last,
+            reason: GapReason::ClockSet,
+        },
+    }
+}
+
+/// Two adjacent segments of one epoch, a clock set, and a segment after it.
+fn history() -> [NumberedRecord; 4] {
+    [
+        segment(0, 100, 199, UNIX, 1),
+        segment(1, 200, 299, UNIX, 1),
+        gap(2, 300, 349),
+        segment(3, 350, 449, UNIX + 5_000, 2),
+    ]
+}
+
+fn snapshot(
+    records: &[NumberedRecord],
+    cursor: u64,
+    covered_to: Option<u64>,
+) -> RealtimeSnapshot<'_> {
+    RealtimeSnapshot {
+        version: REALTIME_EVIDENCE_VERSION,
+        instance: DRIVER,
+        cursor,
+        covered_to,
+        collection: Collection::Running,
+        records,
+    }
+}
+
+fn between(low: i128, high: i128) -> SourceInterval {
+    SourceInterval {
+        clock: CLOCK,
+        low,
+        high,
+    }
+}
+
+type Answer = Result<RealtimeInterval, RealtimeUnavailable>;
+
+fn ask(snapshot: RealtimeSnapshot<'_>, low: i128, high: i128) -> Answer {
+    RealtimeEvidence::new(snapshot)
+        .unwrap()
+        .resolve(&FACTS, &between(low, high))
+}
+
+#[test]
+fn an_interval_converts_through_the_one_segment_that_covers_it() {
+    let records = history();
+    let answer = ask(snapshot(&records, 4, Some(449)), 210, 220).unwrap();
+    assert_eq!((answer.low, answer.high), (UNIX + 207, UNIX + 223));
+    assert_eq!(answer.sequence, 1);
+    // The calibration names the clock of the record, not the driver's.
+    assert_eq!(answer.calibration.from, CLOCK);
+    assert_eq!(answer.calibration.to, driver_realtime(DRIVER, 1));
+    // After the clock set, the other offset and the next epoch.
+    let after = ask(snapshot(&records, 4, Some(449)), 400, 400).unwrap();
+    assert_eq!((after.low, after.high), (UNIX + 5_397, UNIX + 5_403));
+    assert_eq!(after.calibration.to.epoch, 2);
+}
+
+/// The calibration in the answer is a direct one for `latency` too.
+#[test]
+fn the_calibration_of_the_answer_works_for_a_latency() {
+    let records = history();
+    let answer = ask(snapshot(&records, 4, Some(449)), 210, 210).unwrap();
+    let published = Observation {
+        clock: CLOCK,
+        time: 210,
+        uncertainty: 0,
+    };
+    let received = Observation {
+        clock: driver_realtime(DRIVER, 1),
+        time: u64::try_from(UNIX).unwrap() + 260,
+        uncertainty: 0,
+    };
+    assert_eq!(
+        latency(&published, &received, &[answer.calibration]),
+        Latency::Available { min: 47, max: 53 }
+    );
+}
+
+/// The record that `karyos-tools calibrate realtime` writes names no driver
+/// and no journal, so it matches no trace record.
+#[test]
+fn a_calibration_that_names_no_driver_converts_no_trace_record() {
+    let nobody = |domain| ClockKey {
+        observer: ObserverId {
+            driver: [0, 0],
+            journal: 0,
+        },
+        domain,
+        epoch: 1,
+    };
+    let mut record = segment(0, 0, 1_000, UNIX, 1);
+    let RealtimeRecord::Segment(calibration) = &mut record.record else {
+        unreachable!("a segment");
+    };
+    calibration.from = nobody(CLOCK.domain);
+    calibration.to = nobody(8);
+    let published = Observation {
+        clock: CLOCK,
+        time: 500,
+        uncertainty: 0,
+    };
+    let received = Observation {
+        clock: nobody(8),
+        ..published
+    };
+    assert_eq!(
+        latency(&published, &received, &[*calibration]),
+        Latency::Unavailable(Unavailable::NoCalibration)
+    );
+    let records = [record];
+    assert_eq!(
+        RealtimeEvidence::new(snapshot(&records, 1, Some(1_000))),
+        Err(EvidenceError::Record { index: 0 })
+    );
+}
+
+#[test]
+fn a_clock_that_is_not_the_drivers_is_unbound_with_its_reason() {
+    let records = history();
+    let evidence = RealtimeEvidence::new(snapshot(&records, 4, Some(449))).unwrap();
+    let live = |provenance, namespace| JournalFacts {
+        table: JournalTable::Live {
+            provenance,
+            namespace,
+        },
+        ..FACTS
+    };
+    let host = ClockProvenance::HostMonotonic;
+    let other_driver = ObserverId {
+        driver: [DRIVER[1], DRIVER[0]],
+        ..JOURNAL
+    };
+    let other_journal = ObserverId {
+        journal: 10,
+        ..JOURNAL
+    };
+    let no_journal = ObserverId {
+        journal: DRIVER_JOURNAL,
+        ..JOURNAL
+    };
+    let of = |observer| {
+        (
+            JournalFacts { observer, ..FACTS },
+            ClockKey { observer, ..CLOCK },
+        )
+    };
+    let next_epoch = ClockKey { epoch: 2, ..CLOCK };
+    for (facts, clock, reason) in [
+        (of(other_driver).0, of(other_driver).1, Unbound::Instance),
+        (of(other_driver).0, CLOCK, Unbound::Instance),
+        (FACTS, of(other_driver).1, Unbound::Instance),
+        (of(other_journal).0, CLOCK, Unbound::Journal),
+        (of(no_journal).0, of(no_journal).1, Unbound::Journal),
+        (
+            JournalFacts {
+                table: JournalTable::Unattested,
+                ..FACTS
+            },
+            CLOCK,
+            Unbound::Unattested,
+        ),
+        (
+            live(ClockProvenance::StdMonotonic, WriterNamespace::Same),
+            CLOCK,
+            Unbound::Provenance,
+        ),
+        (
+            live(ClockProvenance::Opaque, WriterNamespace::Same),
+            CLOCK,
+            Unbound::Provenance,
+        ),
+        (
+            live(host, WriterNamespace::Different),
+            CLOCK,
+            Unbound::OtherNamespace,
+        ),
+        (
+            live(host, WriterNamespace::Unknown),
+            CLOCK,
+            Unbound::UnknownNamespace,
+        ),
+        (FACTS, next_epoch, Unbound::Epoch),
+    ] {
+        let interval = SourceInterval {
+            clock,
+            ..between(210, 220)
+        };
+        assert_eq!(
+            evidence.resolve(&facts, &interval),
+            Err(RealtimeUnavailable::Unbound(reason)),
+            "{facts:?} {clock:?}"
+        );
+    }
+}
+
+#[test]
+fn both_ends_and_the_uncertainty_must_lie_in_one_segment() {
+    let records = history();
+    let evidence = snapshot(&records, 4, Some(449));
+    assert!(ask(evidence, 200, 299).is_ok());
+    // One nanosecond into the neighbour, which has the same offset and epoch:
+    // two segments are never joined.
+    for (low, high) in [(199, 200), (199, 299), (299, 300), (100, 299)] {
+        assert_eq!(
+            ask(evidence, low, high),
+            Err(RealtimeUnavailable::NotValid),
+            "[{low}, {high}]"
+        );
+    }
+    // The uncertainty of an observation counts.
+    let at = |time, uncertainty| {
+        SourceInterval::from(&Observation {
+            clock: CLOCK,
+            time,
+            uncertainty,
+        })
+    };
+    let evidence = RealtimeEvidence::new(evidence).unwrap();
+    assert!(evidence.resolve(&FACTS, &at(250, 49)).is_ok());
+    assert_eq!(
+        evidence.resolve(&FACTS, &at(250, 50)),
+        Err(RealtimeUnavailable::NotValid)
+    );
+}
+
+#[test]
+fn a_reversed_interval_is_invalid_before_anything_else() {
+    let records = history();
+    let evidence = RealtimeEvidence::new(snapshot(&records, 4, Some(449))).unwrap();
+    let unattested = JournalFacts {
+        table: JournalTable::Unattested,
+        ..FACTS
+    };
+    assert_eq!(
+        evidence.resolve(&unattested, &between(220, 219)),
+        Err(RealtimeUnavailable::InvalidInterval)
+    );
+}
+
+#[test]
+fn a_time_without_proof_is_missing_with_its_reason() {
+    let records = history();
+    let evidence = snapshot(&records, 4, Some(449));
+    assert_eq!(
+        ask(evidence, 300, 349),
+        Err(RealtimeUnavailable::Missing(Missing::Gap(
+            GapReason::ClockSet
+        )))
+    );
+    assert_eq!(
+        ask(evidence, -5, 99),
+        Err(RealtimeUnavailable::Missing(Missing::NotCollected))
+    );
+    // Over two gaps, the reason of the first one.
+    let mut second = gap(1, 20, 29);
+    if let RealtimeRecord::Gap { reason, .. } = &mut second.record {
+        *reason = GapReason::ReadFailed;
+    }
+    let gaps = [gap(0, 10, 19), second];
+    assert_eq!(
+        ask(snapshot(&gaps, 2, Some(29)), 15, 25),
+        Err(RealtimeUnavailable::Missing(Missing::Gap(
+            GapReason::ClockSet
+        )))
+    );
+    // Some of it is covered, so a calibration exists and does not hold.
+    assert_eq!(ask(evidence, 99, 100), Err(RealtimeUnavailable::NotValid));
+}
+
+#[test]
+fn a_time_past_the_evidence_is_pending_until_the_collection_ends() {
+    let records = history();
+    for (collection, expected) in [
+        (Collection::Running, RealtimeUnavailable::Pending),
+        (
+            Collection::Ended,
+            RealtimeUnavailable::Missing(Missing::CollectionEnded),
+        ),
+    ] {
+        let evidence = RealtimeSnapshot {
+            collection,
+            ..snapshot(&records, 4, Some(449))
+        };
+        assert_eq!(ask(evidence, 450, 451), Err(expected));
+        assert_eq!(ask(evidence, 449, 450), Err(expected));
+        // What the evidence reached stays as it was.
+        assert!(ask(evidence, 449, 449).is_ok());
+    }
+}
+
+#[test]
+fn a_driver_without_records_says_why() {
+    for (collection, expected) in [
+        (Collection::Running, RealtimeUnavailable::Pending),
+        (
+            Collection::Ended,
+            RealtimeUnavailable::Missing(Missing::CollectionEnded),
+        ),
+        (
+            Collection::Unsupported,
+            RealtimeUnavailable::Missing(Missing::Unsupported),
+        ),
+        (
+            Collection::NoDetector,
+            RealtimeUnavailable::Missing(Missing::NoDetector),
+        ),
+        (
+            Collection::Absent,
+            RealtimeUnavailable::Missing(Missing::NoProducer),
+        ),
+    ] {
+        let evidence = RealtimeSnapshot {
+            collection,
+            ..snapshot(&[], 0, None)
+        };
+        assert_eq!(ask(evidence, 1, 2), Err(expected), "{collection:?}");
+    }
+}
+
+#[test]
+fn records_that_contradict_each_other_are_ambiguous_also_with_equal_offsets() {
+    let lost = Err(RealtimeUnavailable::Ambiguous);
+    // Another record over the same time, whole or in part, and a gap.
+    for second in [
+        segment(1, 100, 199, UNIX, 1),
+        segment(1, 150, 260, UNIX, 1),
+        gap(1, 150, 260),
+        // The same number with other words.
+        segment(0, 100, 199, UNIX + 1, 1),
+    ] {
+        let records = [segment(0, 100, 199, UNIX, 1), second];
+        let evidence = snapshot(&records, second.sequence + 1, None);
+        assert_eq!(ask(evidence, 155, 160), lost, "{second:?}");
+    }
+    // Away from the contradiction, one record states the time.
+    let records = [segment(0, 100, 199, UNIX, 1), segment(1, 150, 260, UNIX, 1)];
+    assert!(ask(snapshot(&records, 2, None), 100, 149).is_ok());
+}
+
+#[test]
+fn the_same_record_delivered_twice_counts_once() {
+    let [first, second, ..] = history();
+    let records = [first, second, second];
+    assert!(ask(snapshot(&records, 2, Some(299)), 210, 220).is_ok());
+}
+
+#[test]
+fn a_lost_run_is_the_time_between_its_neighbours() {
+    let [first, _, _, last] = history();
+    let records = [first, last];
+    let evidence = snapshot(&records, 4, Some(449));
+    let lost = Err(RealtimeUnavailable::ExportLost);
+    assert!(ask(evidence, 100, 199).is_ok());
+    assert_eq!(ask(evidence, 199, 200), lost);
+    assert_eq!(ask(evidence, 250, 250), lost);
+    assert_eq!(ask(evidence, 349, 350), lost);
+    assert!(ask(evidence, 350, 449).is_ok());
+}
+
+#[test]
+fn a_loss_without_a_neighbour_reaches_as_far_as_the_evidence() {
+    let lost = Err(RealtimeUnavailable::ExportLost);
+    // Nothing before it: no time before the first record held is safe.
+    let [_, second, third, last] = history();
+    let records = [second, third, last];
+    let evidence = snapshot(&records, 4, Some(449));
+    assert_eq!(ask(evidence, 0, 1), lost);
+    assert_eq!(ask(evidence, 199, 199), lost);
+    assert!(ask(evidence, 200, 299).is_ok());
+    // Nothing after it: up to the coverage of the cursor, if it is known.
+    let [first, ..] = history();
+    let records = [first];
+    let known = snapshot(&records, 4, Some(449));
+    assert!(ask(known, 100, 199).is_ok());
+    assert_eq!(ask(known, 200, 200), lost);
+    assert_eq!(ask(known, 449, 450), lost);
+    assert_eq!(ask(known, 450, 450), Err(RealtimeUnavailable::Pending));
+    let unknown = snapshot(&records, 4, None);
+    assert!(ask(unknown, 100, 199).is_ok());
+    assert_eq!(ask(unknown, 450, 450), lost);
+    // Nothing at all.
+    assert_eq!(ask(snapshot(&[], 4, Some(449)), 1, 1), lost);
+}
+
+#[test]
+fn a_result_that_does_not_fit_is_an_overflow() {
+    let records = [segment(0, 0, u64::MAX, i64::MAX - 10, 1)];
+    let evidence = snapshot(&records, 1, Some(u64::MAX));
+    assert_eq!(
+        ask(evidence, 7, 7).unwrap().high,
+        i64::MAX,
+        "the last value that fits"
+    );
+    assert_eq!(ask(evidence, 8, 8), Err(RealtimeUnavailable::Overflow));
+    let records = [segment(0, 0, u64::MAX, i64::MIN, 1)];
+    let evidence = snapshot(&records, 1, Some(u64::MAX));
+    assert_eq!(ask(evidence, 2, 2), Err(RealtimeUnavailable::Overflow));
+    assert_eq!(ask(evidence, 3, 3).unwrap().low, i64::MIN);
+}
+
+#[test]
+fn a_snapshot_that_is_no_evidence_is_refused() {
+    let records = history();
+    let good = snapshot(&records, 4, Some(449));
+    assert_eq!(
+        RealtimeEvidence::new(RealtimeSnapshot { version: 2, ..good }),
+        Err(EvidenceError::Version { version: 2 })
+    );
+    // The records of one instance are not those of another.
+    assert_eq!(
+        RealtimeEvidence::new(RealtimeSnapshot {
+            instance: [1, 2],
+            ..good
+        }),
+        Err(EvidenceError::Record { index: 0 })
+    );
+    let backwards = [records[1], records[0]];
+    assert_eq!(
+        RealtimeEvidence::new(snapshot(&backwards, 4, None)),
+        Err(EvidenceError::Order { index: 1 })
+    );
+    assert_eq!(
+        RealtimeEvidence::new(snapshot(&records, 3, None)),
+        Err(EvidenceError::Order { index: 3 })
+    );
+    let reversed = [gap(0, 10, 9)];
+    assert_eq!(
+        RealtimeEvidence::new(snapshot(&reversed, 1, None)),
+        Err(EvidenceError::Record { index: 0 })
+    );
+    // One wrong thing in a segment is enough: the clock it converts from, the
+    // one it converts to, its domain, or a validity that ends before it
+    // starts.
+    let breaks: [fn(&mut Calibration); 4] = [
+        |segment| segment.from.epoch = 2,
+        |segment| segment.to.observer.driver = [1, 2],
+        |segment| segment.to.domain = DRIVER_MONOTONIC_DOMAIN,
+        |segment| segment.valid_to = segment.valid_from - 1,
+    ];
+    for (which, break_it) in breaks.iter().enumerate() {
+        let mut broken = records;
+        if let RealtimeRecord::Segment(calibration) = &mut broken[1].record {
+            break_it(calibration);
+        }
+        assert_eq!(
+            RealtimeEvidence::new(snapshot(&broken, 4, None)),
+            Err(EvidenceError::Record { index: 1 }),
+            "{which}"
+        );
+    }
+}
+
+/// A consumer that replays an old cursor with the coverage of today is
+/// refused, so it cannot take a pending time for a missing one.
+#[test]
+fn the_coverage_must_be_that_of_the_cursor() {
+    let records = history();
+    let refused = |covered_to| Err(EvidenceError::CoveredTo { covered_to });
+    let new = |records, cursor, covered_to| {
+        RealtimeEvidence::new(snapshot(records, cursor, Some(covered_to))).map(|_| ())
+    };
+    assert_eq!(new(&records[..2], 2, 299), Ok(()));
+    assert_eq!(new(&records[..2], 2, 449), refused(449));
+    assert_eq!(new(&records[..2], 2, 298), refused(298));
+    // With the last records lost, it is past the last one held.
+    assert_eq!(new(&records[..2], 4, 449), Ok(()));
+    assert_eq!(new(&records[..2], 4, 299), refused(299));
+    // No record, no coverage.
+    assert_eq!(new(&[], 0, 5), refused(5));
+}
+
+/// Every interval over the history and its edges.
+fn intervals() -> Vec<(i128, i128)> {
+    let edges = [
+        -1, 0, 99, 100, 101, 198, 199, 200, 201, 299, 300, 301, 349, 350, 351, 449, 450, 451,
+    ];
+    edges
+        .iter()
+        .flat_map(|low| edges.iter().map(move |high| (*low, *high)))
+        .collect()
+}
+
+/// A loss never changes an answer into another one: it is the answer of the
+/// whole evidence, or the loss is stated.
+#[test]
+fn any_loss_leaves_the_answer_or_states_the_loss() {
+    let whole = history();
+    let full = snapshot(&whole, 4, Some(449));
+    let mut stated = 0;
+    for held in 0u32..16 {
+        let records: Vec<_> = (0..4)
+            .filter(|bit| held & (1 << bit) != 0)
+            .map(|bit| whole[bit])
+            .collect();
+        for covered_to in [Some(449), None] {
+            for (low, high) in intervals() {
+                let truth = ask(full, low, high);
+                let got = ask(snapshot(&records, 4, covered_to), low, high);
+                if got == Err(RealtimeUnavailable::ExportLost) {
+                    stated += 1;
+                } else {
+                    assert_eq!(got, truth, "held {held:04b} [{low}, {high}]");
+                }
+            }
+        }
+    }
+    assert!(stated > 0);
+}
+
+/// The answer at a cursor is the same on every replay, and a later cursor
+/// changes only a pending one.
+#[test]
+fn later_records_change_no_answer_but_a_pending_one() {
+    let whole = history();
+    for cursor in 0..=4usize {
+        let covered_to = whole[..cursor].last().map(|held| held.record.span().1);
+        let frozen: Vec<_> = whole[..cursor].to_vec();
+        let then = snapshot(&frozen, cursor as u64, covered_to);
+        for (low, high) in intervals() {
+            let first = ask(then, low, high);
+            let now = ask(snapshot(&whole, 4, Some(449)), low, high);
+            assert_eq!(ask(then, low, high), first);
+            if first != Err(RealtimeUnavailable::Pending) {
+                assert_eq!(first, now, "cursor {cursor} [{low}, {high}]");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_resolution_allocates_nothing() {
+    let records = history();
+    let (answer, count) = karyos_sys::alloc_count::count(|| {
+        RealtimeEvidence::new(snapshot(&records, 4, Some(449)))
+            .map(|evidence| evidence.resolve(&FACTS, &between(210, 220)))
+    });
+    assert!(answer.unwrap().is_ok());
+    assert_eq!(count, 0);
+}
