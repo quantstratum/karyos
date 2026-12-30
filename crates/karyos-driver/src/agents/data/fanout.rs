@@ -2775,7 +2775,15 @@ fn remove_target(target: &mut Target, reason: RemovalReason, now: u64) {
 
 /// A destination's removal, for the conductor (design 4.5; MD-7, MD-12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DestinationRemoval {
+    /// The sender that removed it, on a guarded publication: a new one after
+    /// each reopen of the guard, as in
+    /// [`CloseAck::senders`](crate::guard_ack::CloseAck::senders). A
+    /// `membership` is of this sender only: another one can have the same slot
+    /// and generation for another receiver. `None` without a guard, and in the
+    /// event of the sender, where the conductor puts it.
+    pub sender: Option<crate::guard_ack::GuardSenderId>,
     /// The destination.
     pub destination: SocketAddr,
     /// Why.
@@ -2801,6 +2809,7 @@ impl<T: StreamTerms> Outbound<T> {
                 // queues' state; its report retires it in the same cycle.
                 let (reason, _) = target.removed.filter(|_| !target.reported)?;
                 Some(DestinationRemoval {
+                    sender: None,
                     destination: target.address,
                     reason,
                     membership: target.ended.map(|ended| ended.membership),

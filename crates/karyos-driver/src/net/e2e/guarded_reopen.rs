@@ -19,6 +19,8 @@ use crate::sessions::receive::{Ignored, SessionConfig};
 use karyos_sys::guard::Closed;
 use karyos_sys::outcome_ring::Kind;
 
+mod history;
+
 type Lane0 = karyos_client::ClientPublication<HeapTerms>;
 
 /// A driver whose aliases come back at once and whose images and removed

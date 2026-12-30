@@ -1195,7 +1195,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     }
 
     /// The sender's answers to the destination changes of `aggregate`,
-    /// oldest first (the latest `max_destinations`), taken.
+    /// oldest first (the latest `max_destinations`), taken. Those not taken yet
+    /// stay over a reopen of its guard.
     pub fn take_network_destination_changes(
         &mut self,
         aggregate: &AggregateHandle,
@@ -1211,6 +1212,12 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// reason: an optional destination whose queue was full (MD-7), whose
     /// sends kept faulting (MD-12), or removed by command (MD-3)
     /// (karyos#630). Empty for another publication.
+    ///
+    /// They stay over a reopen of the guard, together with what the sender of
+    /// each later incarnation removes, and
+    /// [`DestinationRemoval::sender`](crate::agents::data::DestinationRemoval::sender)
+    /// tells the incarnations apart. One that the old sender had not reported
+    /// when it ended is among them.
     #[must_use]
     pub fn network_removed_destinations(
         &self,
@@ -1225,6 +1232,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// How many removals of `aggregate`'s destinations were overwritten in
     /// [`Self::network_removed_destinations`], which keeps the newest
     /// `max_destinations` (karyos#630).
+    ///
+    /// The count goes on over a reopen of the guard. The counters of the
+    /// publication in the `CnC` file (`network frames sent` and the others) are
+    /// of one incarnation: the next one has new cells, which start at 0.
     #[must_use]
     pub fn network_removals_overwritten(&self, aggregate: &AggregateHandle) -> u64 {
         self.net

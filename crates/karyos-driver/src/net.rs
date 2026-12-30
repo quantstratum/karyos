@@ -453,9 +453,6 @@ struct NetPublication {
     /// The run-time destination additions posted and not answered yet:
     /// each holds `per_destination` in `demand` until its answer.
     adds_pending: Vec<std::net::SocketAddr>,
-    /// `max_destinations` (MD-6): the most destination changes and
-    /// removals kept, and additions in flight.
-    max_destinations: usize,
     /// The endpoint limit its sender reported, until it opened.
     limited: Option<EndpointLimit>,
     /// Its open sender journals to close before `RemovePublication`, in the
@@ -469,19 +466,69 @@ struct NetPublication {
     /// The channel's `linger` in ns; `None` for the network's.
     linger: Option<u64>,
     reincarnating: bool,
-    /// The destinations its sender removed, with why, the newest
-    /// `max_destinations`, oldest first (karyos#630), and how many older
-    /// ones were overwritten: a destination can be removed again after it
-    /// is added back.
-    removed_destinations: std::collections::VecDeque<crate::agents::data::DestinationRemoval>,
-    removals_overwritten: u64,
-    /// The answers to its run-time destination changes, oldest first, at
-    /// most `max_destinations` (karyos#630).
-    destination_changes:
-        std::collections::VecDeque<(std::net::SocketAddr, crate::agents::data::DestinationChange)>,
+    /// What the host reads of its destination changes and removals.
+    history: DestinationHistory,
     /// The slot its sender stores its admission state's code in each cycle
     /// (karyos#637; 0 before the first).
     admission: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+/// What the host reads of the run-time destination changes of a publication
+/// and of the destinations that its sender removed. It goes on over a reopen of
+/// its guard (karyos#1753).
+#[derive(Debug)]
+struct DestinationHistory {
+    /// `max_destinations`: the most answers and the most removals kept.
+    max: usize,
+    /// The guard sender of the current incarnation, named in its removals.
+    sender: Option<crate::guard_ack::GuardSenderId>,
+    /// The destinations its senders removed, with why, the newest `max`,
+    /// oldest first (karyos#630), and how many older ones were overwritten: a
+    /// destination can be removed again after it is added back.
+    removed: std::collections::VecDeque<crate::agents::data::DestinationRemoval>,
+    overwritten: u64,
+    /// The answers to its run-time destination changes, oldest first, at
+    /// most `max` (karyos#630).
+    changes:
+        std::collections::VecDeque<(std::net::SocketAddr, crate::agents::data::DestinationChange)>,
+}
+
+impl DestinationHistory {
+    fn new(max: usize, sender: Option<crate::guard_ack::GuardSenderId>) -> Self {
+        Self {
+            max,
+            sender,
+            removed: std::collections::VecDeque::with_capacity(max),
+            overwritten: 0,
+            changes: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Keeps the answer to a change, the newest `max`.
+    fn answered(
+        &mut self,
+        destination: std::net::SocketAddr,
+        outcome: crate::agents::data::DestinationChange,
+    ) {
+        if self.changes.len() >= self.max {
+            let _ = self.changes.pop_front();
+        }
+        self.changes.push_back((destination, outcome));
+    }
+
+    /// Keeps a removal of the current incarnation, the newest `max`; an older
+    /// one is overwritten and counted.
+    fn removed(&mut self, removal: crate::agents::data::DestinationRemoval) {
+        if self.removed.len() >= self.max {
+            let _ = self.removed.pop_front();
+            self.overwritten = self.overwritten.saturating_add(1);
+        }
+        self.removed
+            .push_back(crate::agents::data::DestinationRemoval {
+                sender: self.sender,
+                ..removal
+            });
+    }
 }
 
 /// What a network publication's sender is added with, kept for the next
@@ -554,6 +601,9 @@ struct Reincarnation {
     /// lanes, so a later call only posts its sender.
     swapped: bool,
     channel: SenderChannel,
+    /// The history of its destinations, once the entry of the old incarnation
+    /// is gone and until there is one of the next.
+    history: Option<DestinationHistory>,
 }
 
 impl Reincarnation {
@@ -4095,15 +4145,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             per_destination,
             adds_pending: Vec::with_capacity(self.max_destinations),
             etf_late_drop_reports: 0,
-            max_destinations: self.max_destinations,
             limited: None,
             trace_closes: Vec::new(),
             linger: channel.linger,
             channel: Some(channel),
             reincarnating: false,
-            removed_destinations: std::collections::VecDeque::with_capacity(self.max_destinations),
-            removals_overwritten: 0,
-            destination_changes: std::collections::VecDeque::new(),
+            history: DestinationHistory::new(self.max_destinations, guard_sender),
             admission,
         });
         Ok(())
@@ -4463,6 +4510,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             old: OldSender::Leaving,
             swapped: false,
             channel,
+            history: None,
         });
         let mut stale = Stale {
             queue: &mut self.stale_aliases,
@@ -4530,8 +4578,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     }
 
     /// Ends the reincarnation of `registration`: its sender was posted, or
-    /// its publication is removed. Releases the extra endpoint holds;
-    /// `false` when it was not reincarnating.
+    /// its publication is removed. Releases the extra endpoint holds, and gives
+    /// the next incarnation the history of the destinations; `false` when it
+    /// was not reincarnating.
     pub(crate) fn end_reincarnation(&mut self, registration: u64) -> bool {
         let Some(index) = self
             .reincarnations
@@ -4543,6 +4592,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let entry = self.reincarnations.swap_remove(index);
         for path in entry.held {
             release(&mut self.send_endpoints, path);
+        }
+        if let Some(history) = entry.history
+            && let Some(next) = self
+                .publications
+                .iter_mut()
+                .find(|next| next.registration == registration)
+        {
+            next.history = DestinationHistory {
+                sender: next.history.sender,
+                ..history
+            };
         }
         true
     }
@@ -4650,20 +4710,43 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         &mut self,
         registration: u64,
     ) -> Vec<(std::net::SocketAddr, crate::agents::data::DestinationChange)> {
-        self.publications
+        let history = match self
+            .publications
             .iter_mut()
             .find(|entry| entry.registration == registration)
-            .map(|entry| entry.destination_changes.drain(..).collect())
+        {
+            Some(entry) => Some(&mut entry.history),
+            None => self
+                .reincarnations
+                .iter_mut()
+                .find(|entry| entry.registration == registration)
+                .and_then(|entry| entry.history.as_mut()),
+        };
+        history
+            .map(|history| history.changes.drain(..).collect())
             .unwrap_or_default()
+    }
+
+    /// The history of the destinations of `registration`, also while no
+    /// incarnation of it has an entry.
+    fn destination_history(&self, registration: u64) -> Option<&DestinationHistory> {
+        self.publications
+            .iter()
+            .find(|entry| entry.registration == registration)
+            .map(|entry| &entry.history)
+            .or_else(|| {
+                self.reincarnations
+                    .iter()
+                    .find(|entry| entry.registration == registration)
+                    .and_then(|entry| entry.history.as_ref())
+            })
     }
 
     /// How many removals of the network publication `registration` were
     /// overwritten by newer ones in its history (karyos#630).
     pub(crate) fn removals_overwritten(&self, registration: u64) -> u64 {
-        self.publications
-            .iter()
-            .find(|entry| entry.registration == registration)
-            .map_or(0, |entry| entry.removals_overwritten)
+        self.destination_history(registration)
+            .map_or(0, |history| history.overwritten)
     }
 
     /// The destinations the sender of the network publication
@@ -4673,10 +4756,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         &self,
         registration: u64,
     ) -> Vec<crate::agents::data::DestinationRemoval> {
-        self.publications
-            .iter()
-            .find(|entry| entry.registration == registration)
-            .map(|entry| entry.removed_destinations.iter().copied().collect())
+        self.destination_history(registration)
+            .map(|history| history.removed.iter().copied().collect())
             .unwrap_or_default()
     }
 
@@ -5850,8 +5931,10 @@ fn publication_answer<T: StreamTerms, B: Backend>(
                                 .find(|next| next.registration == registration)
                         {
                             next.ended(clock(), None);
+                            next.history = Some(publications.swap_remove(index).history);
+                        } else {
+                            publications.swap_remove(index);
                         }
-                        publications.swap_remove(index);
                     }
                     Some(entry) => entry.state = NetworkPublicationState::Refused,
                     None => {}
@@ -6037,10 +6120,7 @@ fn publication_answer<T: StreamTerms, B: Backend>(
                         entry.hold(endpoint, need, false);
                     }
                 }
-                if entry.destination_changes.len() >= entry.max_destinations {
-                    let _ = entry.destination_changes.pop_front();
-                }
-                entry.destination_changes.push_back((destination, outcome));
+                entry.history.answered(destination, outcome);
             }
         }
         // Its sender's endpoint limit, until it opens (karyos#859).
@@ -6072,11 +6152,7 @@ fn publication_answer<T: StreamTerms, B: Backend>(
                 if let Some(need) = entry.per_destination {
                     entry.hold(endpoint, need, false);
                 }
-                if entry.removed_destinations.len() >= entry.max_destinations {
-                    let _ = entry.removed_destinations.pop_front();
-                    entry.removals_overwritten = entry.removals_overwritten.saturating_add(1);
-                }
-                entry.removed_destinations.push_back(removal);
+                entry.history.removed(removal);
             }
         }
         AgentEvent::PublicationRemoved {
@@ -6104,6 +6180,14 @@ fn publication_answer<T: StreamTerms, B: Backend>(
                         .find(|next| next.registration == registration)
                 {
                     let now = clock();
+                    // What the sender removed and could not report any more.
+                    if let Some(outbound) = outbound.as_mut() {
+                        while let Some(removal) = outbound.removal_unreported() {
+                            entry.history.removed(removal);
+                            outbound.removal_reported(removal.destination, now);
+                        }
+                    }
+                    next.history = Some(entry.history);
                     next.ended(
                         now,
                         outbound.and_then(|mut outbound| outbound.take_table(now)),
