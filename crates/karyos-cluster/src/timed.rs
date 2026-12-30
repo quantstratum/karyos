@@ -29,6 +29,8 @@ use crate::driver::{ConsensusCore, LogView, NodeId};
 pub(crate) trait TimedCore: ConsensusCore {
     /// [`ConsensusCore::recover`] under the election timeouts and the
     /// heartbeat of a profile, the declared limits and the largest frame.
+    /// Its Readys hold no committed entry: the node reads them from the log
+    /// up to [`ConsensusCore::committed`].
     ///
     /// # Errors
     ///

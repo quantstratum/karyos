@@ -25,15 +25,15 @@ use crate::custom::{Custom, StartError};
 use crate::driver::{ConsensusCore, Limit, Limits, LogView, NodeId, Refused};
 use crate::guards::Lease;
 use crate::node::{
-    Answer, ClusterNode, Delivery, NodeError, Outbox, Proposer, Storage, TimedConfig, TimedMessage,
-    TimedNode,
+    APPLY_BYTES, APPLY_ENTRIES, Answer, ApplyBudget, ClusterNode, Delivery, NodeError, Outbox,
+    Proposer, Storage, TimedConfig, TimedMessage, TimedNode,
 };
 use crate::peer_codec::{LARGEST_FRAME, LEAST_LARGEST_FRAME, MAX_ENTRY_PAYLOAD};
-use crate::service::{ClusteredService, ContainerConfig, Context, CoreRefused};
+use crate::service::{ClusteredService, ContainerConfig, Context, CoreRefused, Envelope};
 use crate::service::{Propose, ServiceSnapshot};
 use crate::snapshot::SnapshotConfig;
 use crate::timed::{ClockError, ClockSample, TimedCore};
-use crate::{DedupConfig, Request};
+use crate::{DedupConfig, Entry, HardState, RaftLog, Request};
 use karyos_archive::disk::{Disk, StdDisk};
 use karyos_archive::segment::Geometry;
 
@@ -1139,4 +1139,186 @@ fn a_leader_behind_the_log_uses_the_logs_time() {
     assert!(cluster.event[next as usize] < deadline);
     assert_eq!(cluster.service(next).fired, [ahead]);
     assert_eq!(cluster.lease(next), ahead);
+}
+
+/// Appends to the log in `dir`, committed: `rounds` times a command of the
+/// session `epoch` that schedules timer 1, an empty entry and the timer's
+/// firing, then one command more, whose timer has not fired. Every deadline
+/// is long past. The log's last index.
+fn history(dir: &Path, epoch: u64, rounds: u64) -> u64 {
+    let mut log = RaftLog::open(StdDisk, dir, geometry()).unwrap().log;
+    let state = log.hard_state().unwrap();
+    let last = log.last_index().unwrap();
+    let mut time = log.entries(last..last + 1, u64::MAX).unwrap()[0].event_time;
+    let mut entries = Vec::new();
+    for round in 0..=rounds {
+        time += 1;
+        let request = Request::new(u64::from(CLIENT), epoch, round, round);
+        let command = &time.to_le_bytes();
+        let (timer, deadline) = (1, time);
+        let payloads = [
+            Envelope::Request { request, command }.to_vec().unwrap(),
+            Vec::new(),
+            Envelope::TimerFired { timer, deadline }.to_vec().unwrap(),
+        ];
+        let kept = if round < rounds { 3 } else { 1 };
+        for payload in payloads.into_iter().take(kept) {
+            entries.push(Entry {
+                index: last + 1 + entries.len() as u64,
+                term: state.current_term,
+                event_time: time,
+                payload,
+            });
+        }
+    }
+    let _ = log.append(&entries).unwrap();
+    let _ = log.sync().unwrap();
+    let last = log.last_index().unwrap();
+    log.save_hard_state(HardState {
+        commit: Some(last),
+        ..state
+    })
+    .unwrap();
+    log.close().unwrap();
+    last
+}
+
+/// A server is elected in the middle of a long replay and keeps its term to
+/// the end of it: votes, appends and heartbeats do not wait for the entries.
+/// It takes a registration meanwhile, and answers it once it applied. And it
+/// proposes no firing for a timer that a later entry of the log fires: only
+/// the one that is due at the end, once.
+#[test]
+fn a_leader_elected_during_a_long_replay_keeps_its_term() {
+    const ROUNDS: u64 = 20_000;
+    let config = config(SAME_HOST);
+    let root = Root::new();
+    let nodes = (0..3)
+        .map(|id| Node::Timed(create(&root, id, &config).unwrap()))
+        .collect();
+    let mut cluster = Cluster::of(root, nodes, Order::AfterEachTick);
+    let (_, epoch) = cluster.register();
+    cluster.run(100);
+    for id in 0..3 {
+        cluster.nodes[id as usize].timed().shutdown().unwrap();
+        let _ = history(&cluster.root.server(id), epoch, ROUNDS);
+        cluster.nodes[id as usize] = Node::Timed(open(&cluster.root, id, &config).with_records());
+    }
+    cluster.queue.clear();
+    cluster.last_leader = None;
+    cluster.leader_changes = 0;
+    for _ in 0..20 {
+        if cluster.leader().is_none() {
+            cluster.step(15 * MS);
+        }
+    }
+    let leader = cluster.leader().unwrap();
+    let term = cluster.read(leader).core().unwrap().term();
+    let left: Vec<u64> = (0..3).map(|id| cluster.read(id).behind()).collect();
+    assert!(left.iter().all(|&left| left > 10_000), "{left:?}");
+    cluster.deliver(CLIENT, leader, Delivery::Register);
+    while cluster.read(leader).behind() > 0 {
+        assert!(cluster.received.is_empty(), "{:?}", cluster.received);
+        cluster.step(15 * MS);
+    }
+    cluster.run(40);
+    assert!(matches!(
+        cluster.received[..],
+        [Delivery::Registered { .. }]
+    ));
+    assert_eq!(
+        (cluster.leader(), cluster.leader_changes),
+        (Some(leader), 1)
+    );
+    assert_eq!(cluster.read(leader).core().unwrap().term(), term);
+    for id in 0..3 {
+        let kinds = cluster.read(id).kinds();
+        let firings = kinds.iter().filter(|(_, kind)| *kind == "timer").count();
+        assert_eq!(firings as u64, ROUNDS + 1, "server {id}");
+        assert_eq!(cluster.service(id).fired.len() as u64, ROUNDS + 1);
+        assert_eq!(cluster.service(id).commands.len() as u64, ROUNDS + 1);
+    }
+}
+
+/// A snapshot that is installed over a backlog moves the cursor to its base:
+/// none of the entries that waited applies any more, and a restart begins
+/// there too.
+#[test]
+fn a_snapshot_installed_over_a_backlog_moves_the_cursor_to_its_base() {
+    let config = config(SAME_HOST);
+    let mut cluster = Cluster::new(&config, Order::AfterEachTick);
+    let (_, epoch) = cluster.register();
+    cluster.run(100);
+    let over = |cluster: &Cluster, id: NodeId| {
+        let store = cluster.root.server(id).join("snapshots");
+        std::fs::create_dir_all(&store).unwrap();
+        let policy = SnapshotConfig::default()
+            .with_every_entries(500)
+            .with_allowance(0);
+        TimedNode::open(
+            id,
+            vec![0, 1, 2],
+            (StdDisk, &cluster.root.server(id)),
+            geometry(),
+            Journal::default(),
+            &config,
+            Storage {
+                snapshots: Some((&store, policy, ServiceSnapshot::new(1 << 16, 8))),
+                hold: None,
+            },
+        )
+        .unwrap()
+    };
+    let sample = ClockSample {
+        monotonic_ns: 1,
+        event_time_ns: EPOCH,
+    };
+    for id in 0..3 {
+        cluster.nodes[id as usize].timed().shutdown().unwrap();
+    }
+    let longest = history(&cluster.root.server(0), epoch, 2_000);
+    let mut ahead = over(&cluster, 0);
+    while ahead.node().behind() > 0 {
+        ahead.tick(sample, &mut Vec::new());
+    }
+    let (base, sections) = ahead.node().latest_snapshot().unwrap();
+    assert_eq!(base.index, longest);
+
+    let held = history(&cluster.root.server(1), epoch, 1_000);
+    let mut node = over(&cluster, 1);
+    node.tick(sample, &mut Vec::new());
+    let applied = node.node().container().applied().unwrap();
+    assert!(applied < held && held < base.index);
+    assert_eq!(node.node().behind(), held - applied);
+    node.deliver(0, Delivery::Snapshot { base, sections }, &mut Vec::new());
+    for restarted in [false, true] {
+        if restarted {
+            node.restart(StdDisk).unwrap();
+        }
+        for _ in 0..3 {
+            assert!(node.node().is_up());
+            assert_eq!(node.node().container().applied(), Some(base.index));
+            assert_eq!((node.node().base(), node.node().behind()), (Some(base), 0));
+            // This service restores nothing, so what it has it applied.
+            assert_eq!(node.node().container().service(), &Journal::default());
+            node.tick(sample, &mut Vec::new());
+        }
+    }
+    let sessions = |node: &TimedNode<Journal, StdDisk>| node.node().container().sessions().clone();
+    assert_eq!(sessions(&node), sessions(&ahead));
+}
+
+/// The first entry of a call is taken whatever its length; every other one
+/// only within what is left of both bounds, to the byte and to the entry.
+#[test]
+fn the_budget_of_a_call_takes_its_first_entry_and_then_what_fits() {
+    let mut budget = ApplyBudget::default();
+    assert!(budget.take(APPLY_BYTES + 1));
+    assert!(!budget.take(0));
+    let mut budget = ApplyBudget::default();
+    assert!(budget.take(1) && budget.take(APPLY_BYTES - 2));
+    assert!(!budget.take(2) && budget.take(1) && !budget.take(1));
+    let mut budget = ApplyBudget::default();
+    assert!((0..APPLY_ENTRIES).all(|_| budget.take(1)));
+    assert!(!budget.take(1));
 }

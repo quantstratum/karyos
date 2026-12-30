@@ -39,7 +39,8 @@
 //! - Committed entries are handed to apply in order, each once, as many
 //!   per Ready as the duty's read budget covers; the rest follow in the
 //!   next. After a restart they are applied again from the log's start,
-//!   as the node rebuilds its state.
+//!   as the node rebuilds its state. A host's core hands out none: its node
+//!   reads them from the log ([`crate::node`]).
 //! - Limits: [`Limits`] map to the core's: `log_read_bytes` is
 //!   [`CoreLimits::read_bytes`], charged in frame bytes, and a proposal
 //!   whose frame is larger is refused with [`Limit::LogRead`]; the core's
@@ -511,6 +512,8 @@ pub struct Custom {
     dirty: bool,
     /// The last index handed out to apply.
     handed: u64,
+    /// Whether it hands them out: a host's node reads them from its log.
+    hands_out: bool,
     /// Messages to send at once, and after persistence, filled.
     outgoing: Vec<(NodeId, Message)>,
     /// Followers the core asked a snapshot for, for the next Ready.
@@ -861,10 +864,10 @@ impl Custom {
             truncate: None,
             term_vote,
             dirty: false,
-            // The node applies from its log's start after a restart.
             // The node applies from its log's start after a restart: below
             // it, its snapshot holds the state.
             handed: log.first_index().saturating_sub(1),
+            hands_out: true,
             outgoing: Vec::with_capacity(READY_MESSAGES),
             snapshot_to: Vec::with_capacity(peers.len()),
             after: Vec::with_capacity(READY_MESSAGES),
@@ -1128,7 +1131,10 @@ impl TimedCore for Custom {
         // What another server sends is not held to this one's window.
         let batch = u64::try_from(MAX_ENTRIES).unwrap_or(BATCH);
         match Self::start(id, peers, (&settings.limits, batch), configured, log)? {
-            (core, true) => Ok(core),
+            (mut core, true) => {
+                core.hands_out = false;
+                Ok(core)
+            }
             (_, false) => Err(StartError::Unread),
         }
     }
@@ -1353,7 +1359,7 @@ impl ConsensusCore for Custom {
         // handed out, as many as the duty's reads cover: `drive` applies
         // them once this Ready is durable.
         let commit = self.core.commit();
-        if commit > self.handed {
+        if self.hands_out && commit > self.handed {
             let first = self.handed.saturating_add(1);
             let mut committed = std::mem::take(&mut out.ready.committed);
             // At most a Ready's bound: the rest in the next.

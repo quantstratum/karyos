@@ -4,6 +4,7 @@
 //! with every flush failed (karyos#1717, ADR-0152 section 2): what is left
 //! goes on with `create` or with `open`, never with both and never with
 //! neither, and what is durable of the voters and the identity is fixed.
+//! And the replay of a long log, cut short at every operation.
 
 #![allow(
     clippy::unwrap_used,
@@ -14,16 +15,16 @@
 use std::path::Path;
 
 use karyos_archive::segment::Geometry;
-use karyos_cluster::DedupConfig;
 use karyos_cluster::cluster_identity::{ClusterId, IdentityRecord};
 use karyos_cluster::cluster_members;
 use karyos_cluster::consensus::LAN_DEDICATED;
 use karyos_cluster::driver::Limits;
 use karyos_cluster::node::{NodeFault, TimedConfig};
 use karyos_cluster::persistent::{PersistentConfig, PersistentError, PersistentNode, Record};
-use karyos_cluster::service::{ClusteredService, ContainerConfig, Context};
-use karyos_cluster::snapshot::SnapshotConfig;
+use karyos_cluster::service::{ClusteredService, ContainerConfig, Context, Envelope};
+use karyos_cluster::snapshot::{SectionRead, SnapshotConfig};
 use karyos_cluster::timed::ClockSample;
+use karyos_cluster::{DedupConfig, Entry, HardState, RaftLog};
 use karyos_cluster_sim::disk::{SimDisk, Survives};
 
 #[derive(Debug, Clone)]
@@ -331,4 +332,96 @@ fn a_record_that_is_lost_afterwards_is_missing() {
             Some(PersistentError::Missing(Record::Identity))
         ));
     }
+}
+
+/// The entries of the long log: three shares of a call.
+const LONG: u64 = 2_700;
+
+/// A node on `disk` whose log has `LONG` committed entries, none applied.
+/// Some open a session, so the state is not the index alone.
+fn prepare(disk: &SimDisk, config: &PersistentConfig) {
+    drop(create(disk, config).unwrap());
+    let entries: Vec<Entry> = (1..=LONG)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            event_time: index,
+            payload: match index % 700 {
+                0 => Envelope::Register { client: index }.to_vec().unwrap(),
+                _ => Vec::new(),
+            },
+        })
+        .collect();
+    let mut log = RaftLog::open(disk.clone(), dir(), config.geometry)
+        .unwrap()
+        .log;
+    let _ = log.append(&entries).unwrap();
+    let _ = log.sync().unwrap();
+    log.save_hard_state(HardState {
+        current_term: 1,
+        voted_for: None,
+        commit: Some(LONG),
+    })
+    .unwrap();
+    log.close().unwrap();
+}
+
+/// Opens the node and lets it apply all it can: where it started from, and
+/// its last snapshot once it has applied every entry.
+fn replay(
+    disk: &SimDisk,
+    config: &PersistentConfig,
+) -> Result<(u64, Option<Vec<SectionRead>>), PersistentError> {
+    let mut node = open(disk, config)?;
+    let from = node.node().base().map_or(0, |base| base.index);
+    assert_eq!(node.node().behind(), LONG - from);
+    while node.node().behind() > 0 {
+        node.tick(
+            ClockSample {
+                monotonic_ns: 1,
+                event_time_ns: 1,
+            },
+            &mut Vec::new(),
+        );
+    }
+    let state = node.node().latest_snapshot().filter(|_| {
+        node.node().is_up() && node.node().base().is_some_and(|base| base.index == LONG)
+    });
+    Ok((from, state.map(|(_, sections)| sections)))
+}
+
+#[test]
+fn a_long_replay_cut_short_anywhere_ends_in_the_same_state() {
+    let mut config = config();
+    config.geometry = Geometry::new(1 << 16, 1 << 20).unwrap();
+    config.snapshots = config.snapshots.with_every_entries(500).with_keep(1);
+    let whole = SimDisk::new();
+    prepare(&whole, &config);
+    // The open of a whole log only reads it.
+    let opened = SimDisk::new();
+    prepare(&opened, &config);
+    drop(open(&opened, &config).unwrap());
+    let (from, state) = replay(&whole, &config).unwrap();
+    assert_eq!(from, 0);
+    let state = state.unwrap();
+    let mut starts = Vec::new();
+    for budget in opened.used()..whole.used() {
+        let cut = SimDisk::with_budget(budget);
+        prepare(&cut, &config);
+        let _ = replay(&cut, &config);
+        for survives in survivals() {
+            let at = format!("operation {budget}, {survives:?}");
+            let disk = cut.after_crash(survives).unwrap();
+            let (from, end) =
+                replay(&disk, &config).unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            starts.push(from);
+            if from < LONG {
+                assert_eq!(end.as_ref(), Some(&state), "{at} from {from}");
+            }
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    // It goes on from the last share whose snapshot is durable.
+    assert_eq!(starts, [0, 1_024, 2_048, LONG]);
 }

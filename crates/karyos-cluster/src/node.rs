@@ -53,6 +53,11 @@
 //! - **Restart.** [`ClusterNode::restart`] reopens the log, recovers the
 //!   core, and rebuilds the container from the committed entries the core
 //!   hands out again.
+//! - **Applying from the log** (ADR-0152 section 5). The core of a
+//!   [`TimedNode`] hands out no committed entry. The node reads them from
+//!   its log, after the last one its container applied, a bounded number in
+//!   each call. Votes, appends and heartbeats go on during a long replay,
+//!   and [`ClusterNode::behind`] says how much is left.
 //! - **Clocks** (karyos#1723). A host runs a [`TimedNode`]: a monotonic
 //!   clock for the elections and the local duties, and an event time for
 //!   the entries ([`crate::timed`]). [`ClusterNode::tick`] takes one
@@ -197,7 +202,8 @@ pub enum NodeError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum NodeFault {
-    /// The log or the hard state could not be made durable.
+    /// The log or the hard state could not be made durable, or a committed
+    /// entry could not be read back.
     #[error("the node's storage failed: {0:?}")]
     Storage(DriveError),
     /// A snapshot could not be written, of a node with a fixed
@@ -550,6 +556,13 @@ impl<C: ConsensusCore> Start<C> {
         }
     }
 
+    /// Whether the node reads what it applies from its log, a bounded part
+    /// in each call (ADR-0152 section 5). A harness's node applies what its
+    /// core hands out, all of it.
+    const fn applies_from_log(&self) -> bool {
+        matches!(self, Self::Timed { .. })
+    }
+
     /// The seal interval of the node's clock.
     const fn seal_interval(&self) -> u64 {
         match self {
@@ -559,8 +572,46 @@ impl<C: ConsensusCore> Start<C> {
     }
 }
 
+/// The most entries that one call of a host's node applies. The rest wait
+/// in the log for the next call, so a long replay holds up no heartbeat.
+const APPLY_ENTRIES: u64 = 1_024;
+
+/// The most bytes of frames that one call of a host's node reads to apply.
+/// The first entry is read whatever its length, so an apply always goes on.
+const APPLY_BYTES: u64 = 1 << 20;
+
+/// The most entries read at once.
+const APPLY_RUN: u64 = 64;
+
+/// What one call has read to apply.
+#[derive(Debug, Default)]
+struct ApplyBudget {
+    entries: u64,
+    bytes: u64,
+}
+
+impl ApplyBudget {
+    /// Takes the entry whose frame has `span` bytes, if it is the call's
+    /// first or fits what is left.
+    fn take(&mut self, span: u64) -> bool {
+        let bytes = self.bytes.saturating_add(span);
+        let fits = self.entries == 0 || (self.entries < APPLY_ENTRIES && bytes <= APPLY_BYTES);
+        if fits {
+            self.entries += 1;
+            self.bytes = bytes;
+        }
+        fits
+    }
+}
+
 /// A Cluster node: a core over C4's log in its own directory on its own
 /// disk, and a service container.
+///
+/// Under a harness it applies in a call all that its core hands out, so a
+/// call that finds more committed entries than 64 Readys hold (4,096 under
+/// [`Limits::W2`]) stops it with [`DriveError::WorkBudget`]. A
+/// [`TimedNode`] has no such limit: it applies from its log, a bounded part
+/// in each call.
 pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     id: NodeId,
     peers: Vec<NodeId>,
@@ -642,6 +693,8 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     /// back to.
     committed: Vec<Entry>,
     spare: Vec<Entry>,
+    /// The bytes of the frames that a host's node reads to apply.
+    window: Vec<u8>,
     /// Byte buffers for replies and commands: what the host gave back
     /// ([`ClusterNode::recycle`]) and the commands proposed.
     replies: Vec<Vec<u8>>,
@@ -836,6 +889,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             records: false,
             committed: Vec::new(),
             spare: Vec::new(),
+            window: Vec::new(),
             replies: Vec::new(),
             encoded: Vec::new(),
             snapshots: None,
@@ -1458,8 +1512,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// `event_time` that it has not proposed in its leadership. A firing
     /// its predecessor proposed too applies once (decision D6). The lease
     /// is renewed on `now`.
+    ///
+    /// A host's leader proposes none of these before an entry of its own
+    /// term has applied: until then its container is behind the entries it
+    /// inherited, and would propose again what they already did.
     fn propose_due(&mut self, now: u64, event_time: u64) {
         let base = self.base;
+        let applied = self.applied();
         let Some((core, log)) = self.running.as_mut() else {
             return;
         };
@@ -1471,6 +1530,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         }
         // A stopped container applies no firing, bounds or lease.
         if self.halted.is_some() {
+            return;
+        }
+        if self.start.applies_from_log()
+            && applied.and_then(|index| log.term(index)) != Some(core.term())
+        {
             return;
         }
         // The guard bounds once per leadership while the log carries none,
@@ -1568,9 +1632,19 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.ready = ready;
         // A failed persistence stops the node until a restart, as for
         // `ServerNode`; what it committed before still applies.
-        let failed = driven.is_err();
+        let mut failed = driven.is_err();
         if let Err(error) = driven {
             self.stopped = Some(NodeFault::Storage(error));
+        }
+        // A host's node applies nothing more after a failure: `open` goes on
+        // from what is durable.
+        if self.start.applies_from_log()
+            && !failed
+            && let Err(error) =
+                self.apply_from_log(&core, &mut log, &mut committed, &mut spare, out)
+        {
+            self.stopped = Some(NodeFault::Storage(error.into()));
+            failed = true;
         }
         // A released hold (R-CORE-4 hook 2): what waited applies first, in
         // order, before what this duty committed.
@@ -1607,6 +1681,76 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             self.pending.len() <= self.unapplied(),
             "a waiter without an entry left to apply"
         );
+    }
+
+    /// Applies the committed entries after [`Self::applied`] that are
+    /// durable here, read from the log in order, until the call's budget is
+    /// spent or the container stops. The cursor is the container's own, so
+    /// what is left waits in the log and nothing is applied twice.
+    ///
+    /// # Errors
+    ///
+    /// The log's, for an entry that cannot be read back. Nothing at or after
+    /// it has applied.
+    fn apply_from_log(
+        &mut self,
+        core: &C,
+        log: &mut RaftLog<D>,
+        run: &mut Vec<Entry>,
+        spare: &mut Vec<Entry>,
+        out: &mut Outbox<Delivery<C::Message>>,
+    ) -> Result<(), LogError> {
+        let end = core.committed().min(log.durable_index()).unwrap_or(0);
+        let mut budget = ApplyBudget::default();
+        while self.halted.is_none() {
+            let first = self.applied().unwrap_or(0).saturating_add(1);
+            // Decided before anything is read: a read of its own would let a
+            // long first entry in at every run.
+            let mut next = first;
+            while next <= end && next - first < APPLY_RUN {
+                let span = log.frame_span(next).ok_or(LogError::OutOfRange {
+                    index: next,
+                    first: log.first_index(),
+                    last: log.last_index(),
+                })?;
+                if !budget.take(span) {
+                    break;
+                }
+                next += 1;
+            }
+            if next == first {
+                break;
+            }
+            // The entries of earlier runs, for the read to reuse.
+            let wanted = usize::try_from(next - first).unwrap_or(0);
+            while run.len() < wanted {
+                let Some(entry) = spare.pop() else { break };
+                run.push(entry);
+            }
+            log.entries_into(first..next, u64::MAX, run, &mut self.window)?;
+            for entry in run.iter() {
+                self.apply(entry, out);
+                if self.halted.is_some() {
+                    break;
+                }
+            }
+            spare.append(run);
+        }
+        Ok(())
+    }
+
+    /// The committed entries that its container has still to apply: a host's
+    /// node applies a bounded number in each call, and the host may call
+    /// again at once. 0 while it is down, and once its container stopped.
+    #[must_use]
+    pub fn behind(&self) -> u64 {
+        if self.halted.is_some() {
+            return 0;
+        }
+        self.running
+            .as_ref()
+            .and_then(|(core, log)| core.committed().min(log.durable_index()))
+            .map_or(0, |end| end.saturating_sub(self.applied().unwrap_or(0)))
     }
 
     /// The last index its container applied, or its snapshot covers.

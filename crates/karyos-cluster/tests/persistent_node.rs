@@ -24,6 +24,7 @@ use karyos_archive::segment::Geometry;
 use karyos_cluster::cluster_identity::{ClusterId, IdentityRecord};
 use karyos_cluster::cluster_members;
 use karyos_cluster::consensus::{LAN_DEDICATED, Message as CoreMessage};
+use karyos_cluster::custom::Message;
 use karyos_cluster::driver::{Change, ConsensusCore as _, Limits, NodeId};
 use karyos_cluster::fixed::{MembershipFault, SectionProblem};
 use karyos_cluster::membership::{Membership, MembershipEntry};
@@ -34,8 +35,8 @@ use karyos_cluster::persistent::{
     LOCK_FILE, PersistentConfig, PersistentError, PersistentNode, Record, SNAPSHOTS_DIR,
 };
 use karyos_cluster::service::{
-    ClusteredService, ContainerConfig, Context, RestoreRefused, ServicePart, ServiceSnapshot,
-    SnapshotFull,
+    ClusteredService, ContainerConfig, Context, Envelope, MAX_COMMAND, RestoreRefused, ServicePart,
+    ServiceSnapshot, SnapshotFull,
 };
 use karyos_cluster::snapshot::{Section, SectionKind, SectionRead, SnapshotConfig, SnapshotStore};
 use karyos_cluster::timed::ClockSample;
@@ -1371,4 +1372,304 @@ fn a_refused_open_may_clean_its_snapshots_and_leaves_its_log() {
     ));
     assert_eq!(root_files(&dir), log);
     assert_eq!(files(&snapshots), published);
+}
+
+/// Appends `payloads` to the log in `dir`, one entry each, and
+/// commits all but the last `left`: the log's last index.
+fn extend(dir: &Path, payloads: impl IntoIterator<Item = Vec<u8>>, left: u64) -> u64 {
+    let mut log = RaftLog::open(StdDisk, dir, geometry()).unwrap().log;
+    let state = log.hard_state().unwrap();
+    let entries: Vec<Entry> = (log.next_index().unwrap()..)
+        .zip(payloads)
+        .map(|(index, payload)| Entry {
+            index,
+            term: state.current_term,
+            event_time: EPOCH,
+            payload,
+        })
+        .collect();
+    let _ = log.append(&entries).unwrap();
+    let _ = log.sync().unwrap();
+    let last = log.last_index().unwrap();
+    log.save_hard_state(HardState {
+        commit: Some(last - left),
+        ..state
+    })
+    .unwrap();
+    log.close().unwrap();
+    last
+}
+
+/// Appends empty entries, a leader's own, until the log in `dir` holds
+/// `total`, all committed.
+fn lengthen(dir: &Path, total: u64) {
+    let held = RaftLog::open(StdDisk, dir, geometry()).unwrap().log;
+    let next = held.next_index().unwrap();
+    held.close().unwrap();
+    assert_eq!(extend(dir, (next..=total).map(|_| Vec::new()), 0), total);
+}
+
+/// The commands of `cluster`'s session after the ones it sent.
+fn requests(
+    cluster: &Cluster,
+    commands: impl IntoIterator<Item = Vec<u8>>,
+) -> impl Iterator<Item = Vec<u8>> {
+    let (epoch, next) = cluster.session.unwrap();
+    (next..).zip(commands).map(move |(sequence, command)| {
+        let request = Request::new(u64::from(CLIENT), epoch, sequence, sequence);
+        let command = &command;
+        Envelope::Request { request, command }.to_vec().unwrap()
+    })
+}
+
+/// One tick of `node` alone: what it applied, and what it has left.
+fn ticked(node: &mut Node, now: u64) -> (u64, u64) {
+    node.tick(sample(now), &mut Vec::new());
+    assert!(node.node().is_up(), "{:?}", node.stopped());
+    let applied = node.node().container().applied().unwrap();
+    (applied, node.node().behind())
+}
+
+/// The entries and the bytes of frames that one call applies at most.
+const CALL_ENTRIES: u64 = 1_024;
+const CALL_BYTES: u64 = 1 << 20;
+
+/// A log of any length opens again: each call applies its share, in order,
+/// and leaves the rest. More entries than 64 Readys can hold are no fault.
+#[test]
+fn a_log_longer_than_64_readies_is_replayed_in_shares() {
+    for (window, total, over) in [
+        (64, 4_097, None),
+        (64, 9_000, None),
+        (64, 4_097, Some(4_000)),
+        (1, 200, None),
+    ] {
+        let (_cluster, dir, _, _) = recorded();
+        let mut config = config(0);
+        config.timed.limits.in_flight_entries = window;
+        if window == 1 {
+            config.timed.limits.in_flight_bytes = 65_581;
+        }
+        if let Some(over) = over {
+            lengthen(&dir, over);
+            let mut node = open(&dir).unwrap();
+            while ticked(&mut node, MS).1 > 0 {}
+            assert_eq!(node.node().base().unwrap().index, over);
+            node.close().unwrap();
+        }
+        lengthen(&dir, total);
+        for round in 0..2 {
+            let mut node = Node::open((StdDisk, &dir), Sized::default(), &config).unwrap();
+            let mut applied = node.node().base().unwrap().index;
+            assert_eq!(node.node().container().applied(), Some(applied));
+            assert_eq!(node.node().behind(), total - applied);
+            assert!(over.is_none() || round > 0 || applied == over.unwrap());
+            loop {
+                let share = CALL_ENTRIES.min(total - applied);
+                applied += share;
+                assert_eq!(
+                    ticked(&mut node, MS),
+                    (applied, total - applied),
+                    "{window} {total} {over:?} {round}"
+                );
+                if applied == total {
+                    break;
+                }
+            }
+            assert_eq!(node.log_extent().first_index, 1);
+            node.close().unwrap();
+        }
+    }
+}
+
+/// The bytes of a call bound it too: as many of the longest commands as
+/// 1 MiB of frames holds, and the session's answers stay whole.
+#[test]
+fn the_bytes_of_a_call_bound_the_longest_commands() {
+    let (cluster, dir, _, _) = recorded();
+    let before = RaftLog::open(StdDisk, &dir, geometry()).unwrap().log;
+    let (short, first) = (before.written(), before.last_index().unwrap());
+    before.close().unwrap();
+    let total = extend(&dir, requests(&cluster, vec![vec![9; MAX_COMMAND]; 40]), 0);
+    let log = RaftLog::open(StdDisk, &dir, geometry()).unwrap().log;
+    let span = log.frame_span(first + 2).unwrap();
+    assert!(log.written() - short > 2 * CALL_BYTES);
+    log.close().unwrap();
+    let mut node = open(&dir).unwrap();
+    // The short entries before them, with the first long ones.
+    let (mut applied, _) = ticked(&mut node, MS);
+    assert!(applied < first + 40);
+    while applied < total {
+        let next = ticked(&mut node, MS).0;
+        assert_eq!(next - applied, (CALL_BYTES / span).min(total - applied));
+        applied = next;
+    }
+    assert_eq!(node.node().container().service().commands, 48);
+    assert_eq!(node.node().container().service().bytes, 9);
+}
+
+/// Snapshots between two shares, with a crash and a restart from each: the
+/// whole state is the one of a node that replayed from the first entry with
+/// neither. The snapshot has the service, the sessions with their answers,
+/// the timers and the versions.
+#[test]
+fn a_replay_over_its_own_snapshots_ends_in_the_state_of_one_from_the_start() {
+    let (cluster, dir, (base, _), _) = recorded();
+    let commands = (0..3_000u32).map(|at| vec![u8::try_from(at % 50).unwrap()]);
+    let total = extend(&dir, requests(&cluster, commands), 0);
+
+    let whole = cluster.root.0.join("whole");
+    copy(&dir, &whole);
+    let snapshots = whole.join(SNAPSHOTS_DIR);
+    std::fs::remove_dir_all(&snapshots).unwrap();
+    std::fs::create_dir(&snapshots).unwrap();
+    let mut once = config(0);
+    once.snapshots = once.snapshots.with_every_entries(total);
+    let mut reference = Node::open((StdDisk, &whole), Sized::default(), &once).unwrap();
+    assert_eq!(reference.node().container().applied(), None);
+    while ticked(&mut reference, MS).1 > 0 {
+        assert_eq!(reference.node().base(), None);
+    }
+
+    let mut applied = base;
+    let mut restores = 0;
+    while applied < total {
+        let service = Sized::default();
+        let seen = Arc::clone(&service.restores);
+        let mut node = Node::open((StdDisk, &dir), service, &config(0)).unwrap();
+        assert_eq!(node.node().container().applied(), Some(applied));
+        restores += seen.load(Ordering::Relaxed);
+        applied = ticked(&mut node, MS).0;
+        assert_eq!(node.node().base().unwrap().index, applied);
+        if applied == total {
+            assert_eq!(node.node().container().service().commands, 3_008);
+            assert_eq!(node.node().container().service().bytes, 2_999 % 50);
+            assert_eq!(sections_of(&node), sections_of(&reference));
+        }
+        // As a crash does.
+        drop(node);
+    }
+    assert_eq!(restores, 3);
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let copied = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy(&path, &copied);
+        } else {
+            let _ = std::fs::copy(&path, &copied).unwrap();
+        }
+    }
+}
+
+/// Entries past the commit are read by nobody and change nothing.
+#[test]
+fn an_entry_that_is_not_committed_waits() {
+    let (_cluster, dir, _, _) = recorded();
+    let last = extend(&dir, vec![Vec::new(); 1_500], 200);
+    let mut node = open(&dir).unwrap();
+    while ticked(&mut node, MS).1 > 0 {}
+    for _ in 0..3 {
+        assert_eq!(ticked(&mut node, MS), (last - 200, 0));
+    }
+    assert_eq!(node.log_extent().entries, last);
+}
+
+/// The bytes of an entry that no service can take, easy to find in a file.
+const MARKED: &[u8] = b"an entry that is no envelope of schema 2";
+
+/// A log with `MARKED` in the middle of a long backlog, and its index.
+fn marked() -> (Cluster, PathBuf, u64) {
+    let (cluster, dir, _, _) = recorded();
+    let mut payloads = vec![Vec::new(); 4_000];
+    payloads[2_000] = MARKED.to_vec();
+    let last = extend(&dir, payloads, 0);
+    (cluster, dir, last - 1_999)
+}
+
+/// A container that stops ends the share there, and nothing after it
+/// applies, in that call or in a later one. The node stays up.
+#[test]
+fn a_container_that_stops_ends_the_replay_at_its_entry() {
+    let (_cluster, dir, at) = marked();
+    let mut node = open(&dir).unwrap();
+    for _ in 0..4 {
+        let _ = ticked(&mut node, MS);
+    }
+    assert!(node.node().halted().is_some());
+    for _ in 0..3 {
+        assert_eq!(ticked(&mut node, MS), (at - 1, 0));
+    }
+}
+
+/// A committed entry that can no longer be read back stops the node with
+/// the cause. Nothing at or after it applies.
+#[test]
+fn an_entry_that_cannot_be_read_back_stops_the_node() {
+    let (_cluster, dir, at) = marked();
+    let mut node = open(&dir).unwrap();
+    let first = ticked(&mut node, MS).0;
+    assert!(first < at);
+    let mut damaged = 0;
+    for (path, mut bytes) in files(&dir) {
+        if let Some(found) = bytes.windows(MARKED.len()).position(|part| part == MARKED) {
+            bytes[found] ^= 1;
+            // In place: the node has the file open.
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            std::os::unix::fs::FileExt::write_all_at(&file, &bytes, 0).unwrap();
+            damaged += 1;
+        }
+    }
+    assert_eq!(damaged, 1);
+    for _ in 0..4 {
+        node.tick(sample(MS), &mut Vec::new());
+    }
+    assert!(!node.node().is_up());
+    let fault = format!("{:?}", node.stopped());
+    assert!(
+        matches!(node.stopped(), Some(NodeFault::Storage(_))) && fault.contains("Chain"),
+        "{fault}"
+    );
+    let applied = node.node().container().applied().unwrap();
+    assert!((first..at).contains(&applied), "{applied} {at}");
+    assert_eq!(node.node().halted(), None);
+    assert_eq!(node.node().behind(), 0);
+}
+
+/// After a write that fails, nothing more of the backlog applies. An open
+/// goes on from what is durable.
+#[test]
+fn a_failed_write_ends_a_replay() {
+    let (_cluster, dir, _, _) = recorded();
+    let total = extend(&dir, vec![Vec::new(); 5_000], 0);
+    let disk = Failing::default();
+    let mut config = config(0);
+    // No snapshot: the vote is all there is to write.
+    config.snapshots = config.snapshots.with_every_entries(1 << 40);
+    let mut node = PersistentNode::open((disk.clone(), &dir), Sized::default(), &config).unwrap();
+    node.tick(sample(MS), &mut Vec::new());
+    let applied = node.node().container().applied();
+    assert!(node.node().behind() > 0);
+    disk.failing.store(true, Ordering::Relaxed);
+    let term = node.node().core().unwrap().term();
+    let vote = Message {
+        core: CoreMessage::Vote {
+            term: term + 1,
+            last_index: total,
+            last_term: term,
+        },
+        entries: Vec::new(),
+    };
+    let mut out = Vec::new();
+    node.deliver(1, Delivery::Core(vote), &mut out);
+    assert!(matches!(node.stopped(), Some(NodeFault::Storage(_))));
+    assert_eq!(node.node().container().applied(), applied);
+    assert!(out.is_empty(), "{out:?}");
+    drop(node);
+    let mut node = open(&dir).unwrap();
+    while ticked(&mut node, MS).1 > 0 {}
+    assert_eq!(node.node().container().applied(), Some(total));
 }
