@@ -112,6 +112,9 @@ pub enum StreamError {
     /// More bytes came than the stream has.
     #[error("more bytes than the stream has")]
     Excess,
+    /// The reader's count of the bytes does not hold: a fault of this crate.
+    #[error("the count of the stream's bytes does not hold")]
+    Count,
     /// The stream did not come whole.
     #[error("{left} bytes of the stream did not come")]
     Unfinished {
@@ -156,7 +159,7 @@ impl Rules {
             if self.parts >= MAX_SERVICE_PARTS {
                 return Err(StreamError::Parts);
             }
-            self.parts = self.parts.saturating_add(1);
+            self.parts = self.parts.checked_add(1).ok_or(StreamError::Parts)?;
         }
         self.last = this;
         Ok(())
@@ -166,7 +169,7 @@ impl Rules {
     fn missing(&self, next: u32) -> Result<(), StreamError> {
         let missing = REQUIRED
             .into_iter()
-            .find(|kind| (self.last.0.saturating_add(1)..next).contains(&kind.code()));
+            .find(|kind| self.last.0 < kind.code() && kind.code() < next);
         missing.map_or(Ok(()), |kind| Err(StreamError::Missing(kind)))
     }
 
@@ -175,8 +178,11 @@ impl Rules {
     }
 }
 
-/// What a [`StreamReader`] found next.
+/// What a [`StreamReader`] found next. **It is provisional:** a later byte can
+/// refuse the stream, and so can its digest once it is whole
+/// ([`StreamReader::finish`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StreamPiece<'a> {
     /// A section starts. Its bytes follow, unless it has none.
     Section(SectionHeader),
@@ -184,7 +190,8 @@ pub enum StreamPiece<'a> {
     Bytes(&'a [u8]),
 }
 
-/// A whole stream that was read or written.
+/// A stream that was written, or read and complete in its structure
+/// ([`StreamReader::finish`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StreamEnd {
@@ -230,15 +237,17 @@ impl<const N: usize> Held<N> {
     };
 
     /// Takes from `input` what is missing, and returns it.
-    fn take<'a>(&mut self, input: &mut &'a [u8]) -> &'a [u8] {
+    fn take<'a>(&mut self, input: &mut &'a [u8]) -> Result<&'a [u8], StreamError> {
         let room = self.bytes.get_mut(self.length..).unwrap_or_default();
         let (taken, rest) = input.split_at(room.len().min(input.len()));
         for (to, from) in room.iter_mut().zip(taken) {
             *to = *from;
         }
-        self.length = self.length.saturating_add(taken.len());
+        self.length = (self.length)
+            .checked_add(taken.len())
+            .ok_or(StreamError::Count)?;
         *input = rest;
-        taken
+        Ok(taken)
     }
 
     const fn whole(&self) -> bool {
@@ -302,8 +311,8 @@ impl StreamReader {
         if self.header.length == 0 && self.left < SECTION_HEADER as u64 {
             return Err(StreamError::Header { left: self.left });
         }
-        let taken = self.header.take(input);
-        self.count(taken);
+        let taken = self.header.take(input)?;
+        self.count(taken)?;
         if !self.header.whole() {
             return Ok(None);
         }
@@ -335,31 +344,34 @@ impl StreamReader {
         let most = usize::try_from(self.section).unwrap_or(usize::MAX);
         let (mut bytes, rest) = input.split_at(most.min(input.len()));
         *input = rest;
-        self.count(bytes);
-        self.section = self.section.saturating_sub(bytes.len() as u64);
+        self.count(bytes)?;
+        self.section = (self.section)
+            .checked_sub(bytes.len() as u64)
+            .ok_or(StreamError::Count)?;
         let piece = StreamPiece::Bytes(bytes);
         if self.membership.is_none() {
             // The consensus section, which is the first.
-            let _ = self.consensus.take(&mut bytes);
+            let _ = self.consensus.take(&mut bytes)?;
             if self.consensus.whole() {
-                let membership =
-                    section_membership(&self.consensus.bytes).map_err(StreamError::Consensus)?;
-                let mut servers = membership.voters().chain(membership.learners());
-                if let Some(id) = servers.find(|id| !CORE_IDS.contains(id)) {
-                    return Err(StreamError::Server(id));
-                }
-                self.membership = Some(membership);
+                self.membership = Some(membership_of(&self.consensus.bytes)?);
             }
         }
         Ok(Some(piece))
     }
 
-    fn count(&mut self, taken: &[u8]) {
+    fn count(&mut self, taken: &[u8]) -> Result<(), StreamError> {
         self.crc.update(taken);
-        self.left = self.left.saturating_sub(taken.len() as u64);
+        self.left = (self.left)
+            .checked_sub(taken.len() as u64)
+            .ok_or(StreamError::Count)?;
+        Ok(())
     }
 
-    /// The stream's end, once every byte came.
+    /// The stream's end, once every byte came: it is complete in its
+    /// structure, and no more than that. The caller has still to compare the
+    /// digest with the announced one and the membership with its own, and the
+    /// payloads can be refused as they are restored. It allows no one to
+    /// install or to publish anything.
     ///
     /// # Errors
     ///
@@ -379,6 +391,16 @@ impl StreamReader {
                 .membership
                 .ok_or(StreamError::Missing(SectionKind::Consensus))?,
         })
+    }
+}
+
+/// The membership of a consensus section, of ids that servers have.
+fn membership_of(bytes: &[u8]) -> Result<Membership, StreamError> {
+    let membership = section_membership(bytes).map_err(StreamError::Consensus)?;
+    let mut servers = membership.voters().chain(membership.learners());
+    match servers.find(|id| !CORE_IDS.contains(id)) {
+        Some(id) => Err(StreamError::Server(id)),
+        None => Ok(membership),
     }
 }
 
@@ -403,42 +425,84 @@ fn read_header(bytes: &[u8; SECTION_HEADER]) -> Result<SectionHeader, StreamErro
     })
 }
 
+/// Why [`write_stream`] wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WriteError {
+    /// The sections break a rule of the stream.
+    #[error(transparent)]
+    Rule(#[from] StreamError),
+    /// All of them together have more than `u64::MAX` bytes.
+    #[error("the stream has more than u64::MAX bytes")]
+    Length,
+    /// There is no memory for the stream.
+    #[error("the {bytes} bytes of the stream cannot be reserved")]
+    Memory {
+        /// Its bytes.
+        bytes: u64,
+    },
+}
+
 /// Appends the stream of `sections` to `out`, under the rules that
 /// [`StreamReader`] checks, and with the sessions section at the version
-/// that this build writes. The payloads of the others are the caller's.
+/// that this build writes. The payloads of the others are the caller's. The
+/// memory is reserved after every check and before the first byte is copied.
 ///
 /// # Errors
 ///
-/// The first rule that they break: `out` is as it was.
-pub fn write_stream(sections: &[Section<'_>], out: &mut Vec<u8>) -> Result<StreamEnd, StreamError> {
-    let start = out.len();
-    let end = append(sections, out, start);
-    if end.is_err() {
-        out.truncate(start);
+/// The first rule that they break, or no room for them: `out` is as it was.
+pub fn write_stream(sections: &[Section<'_>], out: &mut Vec<u8>) -> Result<StreamEnd, WriteError> {
+    let membership = check(sections)?;
+    let total = total(sections.iter().map(|section| section.bytes.len() as u64))?;
+    reserve(out, total)?;
+    let mut crc = Crc32c::new();
+    for section in sections {
+        let header = header_of(section.kind, section.version, section.bytes.len() as u64);
+        for bytes in [&header[..], section.bytes] {
+            crc.update(bytes);
+            out.extend_from_slice(bytes);
+        }
     }
-    end
+    Ok(StreamEnd {
+        total,
+        digest: crc.finish(),
+        membership,
+    })
 }
 
-fn append(
-    sections: &[Section<'_>],
-    out: &mut Vec<u8>,
-    start: usize,
-) -> Result<StreamEnd, StreamError> {
+/// The rules on the sections, in the order in which a reader finds them.
+fn check(sections: &[Section<'_>]) -> Result<Membership, StreamError> {
+    let mut rules = Rules::default();
+    let mut membership = None;
     for section in sections {
-        if section.kind == SectionKind::Sessions && section.version != SESSIONS_SECTION_VERSION {
-            return Err(StreamError::Version {
-                kind: section.kind,
-                version: section.version,
-            });
+        let (kind, version) = (section.kind, section.version);
+        if kind == SectionKind::Sessions && version != SESSIONS_SECTION_VERSION {
+            return Err(StreamError::Version { kind, version });
         }
-        let length = section.bytes.len() as u64;
-        out.extend_from_slice(&header_of(section.kind, section.version, length));
-        out.extend_from_slice(section.bytes);
+        rules.admit(kind, version)?;
+        if kind == SectionKind::Consensus {
+            membership = Some(membership_of(section.bytes)?);
+        }
     }
-    let mut stream = out.get(start..).unwrap_or_default();
-    let mut reader = StreamReader::new(stream.len() as u64);
-    while reader.next(&mut stream)?.is_some() {}
-    reader.finish()
+    rules.end()?;
+    membership.ok_or(StreamError::Missing(SectionKind::Consensus))
+}
+
+/// The bytes of a stream whose sections have payloads of `lengths`.
+fn total(mut lengths: impl Iterator<Item = u64>) -> Result<u64, WriteError> {
+    lengths
+        .try_fold(0u64, |total, length| {
+            total
+                .checked_add(SECTION_HEADER as u64)?
+                .checked_add(length)
+        })
+        .ok_or(WriteError::Length)
+}
+
+fn reserve(out: &mut Vec<u8>, bytes: u64) -> Result<(), WriteError> {
+    let refused = WriteError::Memory { bytes };
+    let more = usize::try_from(bytes).map_err(|_| refused)?;
+    out.try_reserve(more).map_err(|_| refused)
 }
 
 /// The longest stream of a node without guards whose session table has the

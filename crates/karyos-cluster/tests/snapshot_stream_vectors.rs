@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use karyos_archive::crc32c::crc32c;
 use karyos_cluster::snapshot::{Section, SectionKind};
 use karyos_cluster::snapshot_stream::{
-    StreamEnd, StreamError, StreamPiece, StreamReader, write_stream,
+    StreamEnd, StreamError, StreamPiece, StreamReader, WriteError, write_stream,
 };
 
 const VECTORS: &str = include_str!("vectors/snapshot-stream-v1.txt");
@@ -82,6 +82,7 @@ fn read<'a>(
                     sections.push((header.kind, header.version, at, Vec::new()));
                 }
                 StreamPiece::Bytes(bytes) => sections.last_mut().unwrap().3.extend(bytes),
+                other => panic!("{other:?}"),
             }
         }
         before += piece.len();
@@ -203,6 +204,12 @@ fn every_vector_has_its_verdict() {
                         Verdict::Refused(4)
                     };
                     assert_eq!(verdict(cut, 7, crc32c(cut)), expected, "{id} at {length}");
+                    // As it was announced, with the rest still to come.
+                    let total = stream.len() as u64;
+                    let left = total - length as u64;
+                    let begun = read(cut.chunks(7), total);
+                    assert_eq!(begun, Err(StreamError::Unfinished { left }), "{id}");
+                    assert_eq!(verdict(cut, 7, crc32c(stream)), Verdict::Refused(2));
                 }
             }
             other => panic!("a line of kind {other}"),
@@ -232,10 +239,11 @@ fn check_sections(id: &str, stream: &[u8], expected: &str) {
     let mut written = Vec::new();
     let result = write_stream(&sections, &mut written);
     if id == "sessions-version-1" {
-        assert!(matches!(
-            result,
-            Err(StreamError::Version { version: 1, .. })
-        ));
+        let version = StreamError::Version {
+            kind: SectionKind::Sessions,
+            version: 1,
+        };
+        assert_eq!(result, Err(WriteError::Rule(version)));
     } else {
         assert_eq!(result, Ok(end), "{id}");
         assert_eq!(written, stream, "{id}");

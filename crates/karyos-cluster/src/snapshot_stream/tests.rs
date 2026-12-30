@@ -96,7 +96,7 @@ fn refused_bytes(stream: &[u8]) -> StreamError {
     error
 }
 
-fn written(sections: &[Raw], out: &mut Vec<u8>) -> Result<StreamEnd, StreamError> {
+fn written(sections: &[Raw], out: &mut Vec<u8>) -> Result<StreamEnd, WriteError> {
     let sections: Vec<_> = sections
         .iter()
         .map(|(kind, version, bytes)| {
@@ -277,10 +277,79 @@ fn a_writer_refuses_what_a_reader_refuses_and_leaves_no_byte() {
     old[1].1 = 1;
     let mut swapped = whole();
     swapped.swap(4, 5);
-    for sections in [old, swapped, whole()[..2].to_vec(), Vec::new()] {
+    let mut other = whole();
+    other[0].2 = MembershipEntry(Membership::new(&[1, 2, 3], &[]).unwrap()).to_vec();
+    let mut short = whole();
+    let _ = short[0].2.pop();
+    // The last part is the one too many, after more bytes than are reserved.
+    let mut parts = whole();
+    parts.truncate(4);
+    parts.extend((0..65).map(|part| (5, word(part, 1), vec![7; 4096])));
+    for sections in [
+        old,
+        swapped,
+        whole()[..2].to_vec(),
+        Vec::new(),
+        other,
+        short,
+        parts,
+    ] {
         let mut out = b"before".to_vec();
-        assert!(written(&sections, &mut out).is_err());
-        assert_eq!(out, b"before");
+        out.shrink_to_fit();
+        let room = out.capacity();
+        let refused = written(&sections, &mut out).unwrap_err();
+        assert!(matches!(refused, WriteError::Rule(_)), "{refused:?}");
+        assert_eq!((&out[..], out.capacity()), (&b"before"[..], room));
+    }
+}
+
+/// Lengths whose sum has no number, and more bytes than an allocation has.
+#[test]
+fn a_stream_that_cannot_be_held_is_refused() {
+    let header = SECTION_HEADER as u64;
+    assert_eq!(total([u64::MAX - header].into_iter()), Ok(u64::MAX));
+    assert_eq!(
+        total([u64::MAX - header + 1].into_iter()),
+        Err(WriteError::Length)
+    );
+    assert_eq!(
+        total([u64::MAX - 2 * header, 1].into_iter()),
+        Err(WriteError::Length)
+    );
+    let mut out = b"before".to_vec();
+    let bytes = u64::MAX;
+    assert_eq!(reserve(&mut out, bytes), Err(WriteError::Memory { bytes }));
+    assert_eq!(out, b"before");
+}
+
+/// The widest membership, and its bytes with the learners in another order,
+/// one of them twice, and counts that no array has.
+#[test]
+fn five_voters_and_two_learners_are_the_most() {
+    let most = Membership::new(&[2, 3, 4, 5, 6], &[7, 8]).unwrap();
+    let good = MembershipEntry(most).to_vec();
+    let with = |changes: &[(usize, u8)]| {
+        let mut sections = whole();
+        sections[0].2.clone_from(&good);
+        for &(at, value) in changes {
+            sections[0].2[at] = value;
+        }
+        read(&raw(&sections), 7).map(|(_, end)| end.membership)
+    };
+    assert_eq!(with(&[]), Ok(most));
+    // The counts are at 12 and 13, the voters from 14 and the learners from 54.
+    assert_eq!((good[12], good[13], good[54], good[62]), (5, 2, 7, 8));
+    for changes in [
+        &[(54, 8), (62, 7)][..],
+        &[(62, 7)],
+        &[(12, 255)],
+        &[(13, 255)],
+    ] {
+        let got = with(changes);
+        assert!(
+            matches!(got, Err(StreamError::Consensus(SectionProblem::Entry(_)))),
+            "{got:?}"
+        );
     }
 }
 
