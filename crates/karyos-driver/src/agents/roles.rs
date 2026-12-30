@@ -997,6 +997,22 @@ fn drop_tail_frame(bytes: &[u8]) -> Option<(i32, u32, u32)> {
     Some((word0.frame_length(), offset, term))
 }
 
+/// Test only: whether the DATA frame `bytes` starts with is an idle heartbeat:
+/// a header alone, with no EOS.
+#[cfg(test)]
+fn is_idle_heartbeat(bytes: &[u8]) -> bool {
+    use karyos_sys::frame::{HEADER_LENGTH, Word0};
+
+    let eos = bytes
+        .get(..8)
+        .and_then(|word| word.try_into().ok())
+        .and_then(|word| Word0::unpack(u64::from_le_bytes(word)).ok())
+        .is_some_and(|word0| word0.flags().eos());
+    !eos && drop_tail_frame(bytes).is_some_and(|(length, ..)| {
+        u32::try_from(length).is_ok_and(|length| length <= HEADER_LENGTH)
+    })
+}
+
 /// Test only: a tail's first transmission lost (`ReceiverRole::drop_tail`):
 /// what it lost and from which sources its heartbeat showed all of it.
 #[cfg(test)]
@@ -6139,9 +6155,8 @@ impl<T: StreamTerms> Intake<'_, T> {
             }
             // An idle heartbeat carries nothing to lose, and a slow host makes
             // more of them, so it is not one of those `drop_data` counts.
-            let idle = drop_tail_frame(bytes).is_some_and(|(length, ..)| {
-                u32::try_from(length).is_ok_and(|length| length <= karyos_sys::frame::HEADER_LENGTH)
-            });
+            // An EOS is of header length too, and counts.
+            let idle = is_idle_heartbeat(bytes);
             let seen = self.role.data_seen;
             if !idle && let Some(next) = seen.checked_add(1) {
                 self.role.data_seen = next;
