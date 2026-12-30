@@ -1275,9 +1275,9 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
         match outcome {
             Submit::Submitted => self.counts.bump(|c| &mut c.submitted),
             Submit::NotSubmitted if refused => self.waiting.set(Some(Waiting::Refused)),
-            // The rate could pay for it, so it keeps no turn there: the other
-            // destinations go on (ADR-0151, section 6).
-            Submit::NotSubmitted | Submit::NoRoom if seated => {
+            // The rate could pay for it, so it keeps no turn there: first sends
+            // (karyos#1732) and other destinations (ADR-0151, section 6) go on.
+            Submit::NotSubmitted | Submit::NoRoom => {
                 self.waiting.set(Some(Waiting::Queue));
             }
             _ => {}

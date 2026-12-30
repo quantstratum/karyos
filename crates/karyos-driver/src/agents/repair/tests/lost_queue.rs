@@ -16,6 +16,7 @@ use crate::membership::{Membership, MembershipConfig, Roles, SmKey};
 
 mod guarded;
 mod lanes;
+mod rated;
 
 const TERM: TermParams = TermParams {
     term_length: 65_536,

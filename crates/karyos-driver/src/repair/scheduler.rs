@@ -235,9 +235,8 @@ pub(crate) enum Waiting {
     /// A path refused it as it is, for example as too large: it may never
     /// leave.
     Refused,
-    /// The rate could pay for it, and its queue or its socket did not take it.
-    /// Only a guard over several destinations says so: they share the rate and
-    /// not the queues.
+    /// The rate could pay for it, or has nothing to be paid, and its queue or its
+    /// socket did not take it: first sends do not wait for it (karyos#1732).
     Queue,
 }
 

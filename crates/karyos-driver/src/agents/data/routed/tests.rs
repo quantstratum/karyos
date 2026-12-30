@@ -2650,22 +2650,22 @@ fn the_wait_of_a_repair_ends_with_it() {
     }
 }
 
-/// karyos#1635: a repair that waited and is kept back by the moment, for lack
-/// of room or by the error of an earlier datagram, keeps its wait. One that a
-/// path refuses as it is, as too large, does not, also while the other path
-/// has no room: it may never leave, and first sends go on.
+/// karyos#1732: a repair that waited, and that the rate can pay for now, holds up
+/// no first send when no path takes it: for lack of room, by the error of an
+/// earlier datagram, or as it is, as too large (karyos#1635). It takes its turn
+/// again once it is the rate that it waits for.
 #[test]
 fn a_refused_repair_holds_up_no_first_send() {
     use crate::repair::scheduler::RepairBudget;
 
-    for (errno, waits) in [
-        (Errno::AGAIN, true),
-        (Errno::NOBUFS, true),
-        (Errno::INTR, true),
-        (Errno::CONNREFUSED, true),
-        (Errno::MSGSIZE, false),
+    for errno in [
+        Errno::AGAIN,
+        Errno::NOBUFS,
+        Errno::INTR,
+        Errno::CONNREFUSED,
+        Errno::MSGSIZE,
     ] {
-        let (mut outbound, _log, mut halves, observer_a, _seen_a, now) =
+        let (mut outbound, _log, mut halves, observer_a, seen_a, now) =
             waiting_rig((2, 6), |_, _, now| now);
         assert_eq!(observer_a.remaining_sends(), 0);
         let now = now + SECOND;
@@ -2679,8 +2679,19 @@ fn a_refused_repair_holds_up_no_first_send() {
         let _ = outbound
             .serve_routes(&mut halves, BUDGET, None, now)
             .unwrap();
-        let left = if waits { 2 } else { 0 };
-        assert_eq!(tokens(&outbound), Some(left), "{errno:?}");
+        assert_eq!(tokens(&outbound), Some(0), "{errno:?}: first sends");
+        // One token does not pay for its two messages, and two do.
+        for (second, left) in [(1, 1), (2, 0)] {
+            let now = now + second * SECOND;
+            let mut budget = RepairBudget::default();
+            let served = outbound.serve_repair_routes(&mut halves, &mut budget, now);
+            assert_eq!(served, u32::from(left == 0), "{errno:?}");
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+            assert_eq!(tokens(&outbound), Some(left), "{errno:?}: its turn");
+        }
+        assert_eq!(seen_a.lock().unwrap().last().unwrap().len(), 128);
     }
 }
 
