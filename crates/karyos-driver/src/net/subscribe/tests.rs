@@ -1409,6 +1409,7 @@ pub(in crate::net) fn entry(
         users: 1,
         pending_later: [None; crate::net::LATER_PATHS],
         pending_controls: [None; crate::net::LATER_PATHS + 1],
+        removing: false,
         first_names_address: false,
     }
 }

@@ -474,6 +474,131 @@ fn a_path_opens_through_a_ring_of_one_or_two_slots() {
     }
 }
 
+/// The removal of such a subscription ends too, a command at a time, asked again by
+/// its caller or by the driver, and nothing stays held. Once a path has left, the
+/// subscription takes no other handle and misses no path.
+#[test]
+fn a_removal_ends_through_a_ring_of_one_or_two_slots() {
+    for (capacity, deferred) in [(1, false), (1, true), (2, false), (2, true)] {
+        let table = [names(group(95, 4001), Some(2), group(96, 4003))];
+        let (mut driver, _device) = driver_of(&table, capacity);
+        let (bind, config) = path(1);
+        let net = driver.net.as_mut().unwrap();
+        let first = net.hold_endpoint(bind, config).unwrap();
+        run_for(&mut driver, Duration::from_millis(5));
+        let net = driver.net.as_mut().unwrap();
+        let solicit = net.hold_solicit_endpoint(bind).unwrap();
+        run_for(&mut driver, Duration::from_millis(5));
+        let handle = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1).unwrap();
+        let _ = wait_later(&mut driver);
+        pump(&mut [&mut driver], |drivers| !entry(&*drivers[0]).waits());
+        let net = driver.net.as_mut().unwrap();
+        net.release_send_endpoint(first);
+        net.release_send_endpoint(solicit);
+        run_for(&mut driver, Duration::from_millis(5));
+        let in_use = driver.network_control_groups_in_use();
+
+        if capacity == 1 {
+            let refused = driver.remove_network_subscription(handle);
+            assert_eq!(refused, Err(DriverError::NetworkBusy));
+            assert_eq!(later(&driver), None);
+            let second = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1);
+            assert_eq!(second.err(), Some(DriverError::NetworkBusy));
+            let _ = driver.do_work().unwrap();
+            assert_eq!(missing(&driver), 0);
+        }
+        if deferred {
+            let net = driver.net.as_mut().unwrap();
+            net.remove_subscription_later(handle);
+        }
+        pump(&mut [&mut driver], |drivers| {
+            if !deferred {
+                let _ = drivers[0].remove_network_subscription(handle);
+            }
+            let net = drivers[0].net.as_ref().unwrap();
+            net.endpoints.is_empty() && net.subscriptions.is_empty()
+        });
+        assert_eq!(driver.net.as_ref().unwrap().pending_unsubscribes(), 0);
+        assert_eq!(driver.network_held_endpoints(), 0);
+        assert_eq!(driver.network_control_groups_in_use(), in_use);
+    }
+}
+
+/// A removal that got as far as one of the paths ends the tries of another one, and
+/// what that one has open goes.
+#[test]
+fn a_removal_that_has_begun_ends_the_tries() {
+    let (mut driver, device) = driver();
+    leave_closing(&mut driver, &device, &[path(3)]);
+    let handle = subscribe(&mut driver, path(1), &[path(2), path(3)]);
+    free(&mut driver, &device);
+    // The path opens and the ring is full, then it has room for one command.
+    leave_room(&driver, 1);
+    retry(&mut driver);
+    let net = driver.net.as_mut().unwrap();
+    net.set_pending_next_try(0, u64::MAX);
+    let waits = net.subscriptions[0].pending_later[1].unwrap();
+    let opened = waits.opened.data.unwrap();
+    run_for(&mut driver, Duration::from_millis(1));
+    let held = driver.network_held_endpoints();
+    leave_room(&driver, 1);
+    let refused = driver.remove_network_subscription(handle);
+    assert_eq!(refused, Err(DriverError::NetworkBusy));
+    assert!(!entry(&driver).waits());
+    // The second path, its control group and the third path.
+    assert_eq!(driver.network_held_endpoints(), held - 3);
+    run_for(&mut driver, Duration::from_millis(5));
+    let net = driver.net.as_ref().unwrap();
+    assert_eq!(net.endpoints.local_address(opened), None);
+    assert!(driver.remove_network_subscription(handle).unwrap());
+    assert_eq!(driver.network_held_endpoints(), 0);
+}
+
+/// The tries of a control group count on when its path is there: as many in all as
+/// for a path, whenever that one joined.
+#[test]
+fn a_control_group_has_its_tries_once() {
+    for joins_at in [3, LATER_RETRY_MAX_ATTEMPTS] {
+        let (mut driver, device, _) = waiting();
+        // An endpoint on the port of the control group is closing.
+        let (port, config) = path_to(group(99, 4003), 2);
+        let net = driver.net.as_mut().unwrap();
+        let other = net.hold_endpoint(port, config).unwrap();
+        pump(&mut [&mut driver], |drivers| {
+            let endpoints = &drivers[0].net.as_ref().unwrap().endpoints;
+            endpoints.is_active(other)
+        });
+        device.lock().unwrap().busy = Some((Call::Retire, Ok(())));
+        driver.net.as_mut().unwrap().release_send_endpoint(other);
+        run_for(&mut driver, Duration::from_millis(1));
+
+        leave_room(&driver, 1);
+        for _ in 1..joins_at {
+            retry(&mut driver);
+        }
+        assert_eq!(later(&driver), None);
+        driver
+            .net
+            .as_mut()
+            .unwrap()
+            .set_pending_next_try(0, u64::MAX);
+        run_for(&mut driver, Duration::from_millis(1));
+        let mut tries = joins_at - 1;
+        while entry(&driver).waits() {
+            assert_eq!(driver.network_control_join_failures(), 0);
+            assert!(tries < LATER_RETRY_MAX_ATTEMPTS, "it goes on");
+            retry(&mut driver);
+            tries += 1;
+            assert!(later(&driver).is_some());
+        }
+        assert_eq!(tries, LATER_RETRY_MAX_ATTEMPTS);
+        assert_eq!(control_of(&driver, STREAM, 1), None);
+        assert_eq!(driver.network_control_join_failures(), 1);
+        assert_eq!(driver.network_path_counters(), (0, 0));
+        device.lock().unwrap().busy = None;
+    }
+}
+
 /// Two paths that are held moved to one interface. That is reported for them, and
 /// says nothing against a third one on an interface of its own.
 #[test]

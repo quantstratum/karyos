@@ -893,6 +893,9 @@ impl PendingLaterPath {
 struct OpenedPath {
     data: Option<EndpointId>,
     control: PathControl,
+    /// The tries that found the address of the control group busy. They count on
+    /// once the path is there: [`LATER_RETRY_MAX_ATTEMPTS`] in all.
+    control_attempts: u16,
 }
 
 /// The NAK control group of a later path whose receiver entry is not posted yet.
@@ -1070,6 +1073,9 @@ struct NetSubscription {
     pending_later: [Option<PendingLaterPath>; LATER_PATHS],
     /// NAK control groups refused with `NetworkBusy`, retried in duty.
     pending_controls: [Option<PendingControl>; LATER_PATHS + 1],
+    /// Its removal has begun: a later path has left the receiver, and the rest
+    /// waits for room in the ring. It takes no further handle.
+    removing: bool,
 }
 
 impl NetSubscription {
@@ -2498,6 +2504,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .iter_mut()
             .find(|entry| (entry.endpoint, entry.stream_id) == (endpoint, stream_id))
         {
+            // It has lost paths already, and goes once the ring has room.
+            if entry.removing {
+                release(&mut self.send_endpoints, endpoint);
+                return Err(DriverError::NetworkBusy);
+            }
             // One receiver entry per key: a reliable subscriber must not
             // share an unreliable one's delivery, nor the reverse.
             if entry.reliable != reliable {
@@ -2782,6 +2793,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             let route = (*bind, *config);
             let opened =
                 self.open_and_post_later_path(&spec, route, group, &mut reached, &mut apart);
+            // The add itself is no retry.
+            reached.control_attempts = 0;
             // Held also while the path waits: nobody else takes the entry then.
             if let Some((at, _)) = named
                 && !matches!(opened, Err(LaterPathError::Failed))
@@ -2857,6 +2870,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             users: 1,
             pending_later,
             pending_controls,
+            removing: false,
         });
         Ok(handle)
     }
@@ -3188,7 +3202,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         if let (Some(config), Some(group), PathControl::Open) = (config, group, opened.control) {
             opened.control = match self.try_hold_control_group(bind, config, group, spec.ttl) {
                 ControlGroupTry::Joined(endpoint) => PathControl::Joined(endpoint),
-                ControlGroupTry::Busy => PathControl::Open,
+                ControlGroupTry::Busy => {
+                    opened.control_attempts = opened.control_attempts.saturating_add(1);
+                    if opened.control_attempts >= LATER_RETRY_MAX_ATTEMPTS {
+                        self.count_control_join_failure();
+                        PathControl::Refused
+                    } else {
+                        PathControl::Open
+                    }
+                }
                 ControlGroupTry::Failed => PathControl::Refused,
             };
         }
@@ -3380,7 +3402,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     config,
                     group,
                     opened: None,
-                    attempts: 0,
+                    attempts: item.opened.control_attempts,
                     next_try_ns: retry_deadline(now),
                 });
             }
@@ -3475,6 +3497,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     pub(crate) fn missing_paths(&self) -> usize {
         self.subscriptions
             .iter()
+            .filter(|entry| !entry.removing)
             .map(|entry| {
                 entry
                     .later_routes
@@ -3901,10 +3924,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     ///
     /// [`DriverError::NetworkBusy`] when the receiver's ring is full. The
     /// table and the endpoints are then unchanged, but when the ring filled
-    /// part way through a subscription with later paths, the removals of
-    /// some later paths' receiver entries may already be posted. A retry
-    /// posts them again, which the receiver answers as not found, and
-    /// completes the removal.
+    /// part way through a subscription with later paths, those whose removal
+    /// is posted are gone and the subscription takes no further handle. A
+    /// retry goes on from there, so it ends with any capacity of the ring.
     pub(crate) fn remove_subscription(
         &mut self,
         subscription: NetworkSubscription,
@@ -3934,13 +3956,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 }
             }
             _ => {
-                // The later paths first: a removal posted again for a path
-                // already removed is answered not found, which is harmless.
-                let later = self
-                    .subscriptions
-                    .get(index)
-                    .map_or([None; LATER_PATHS], |entry| entry.later);
-                for path in later.into_iter().flatten() {
+                // The later paths first, each forgotten once its removal is
+                // posted: a ring with less room than paths takes them over
+                // several calls (karyos#1606).
+                for slot in 0..LATER_PATHS {
+                    let later = self.subscriptions.get(index).map(|entry| entry.later);
+                    let path = later.and_then(|later| later.get(slot).copied().flatten());
+                    let Some(path) = path else {
+                        continue;
+                    };
                     self.links
                         .receiver
                         .post(|reply| AgentCommand::RemoveSubscription {
@@ -3949,6 +3973,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                             stream_id,
                         })
                         .map_err(|_| DriverError::NetworkBusy)?;
+                    self.forget_later_path(index, slot);
                 }
                 // An authenticated key's cleanup goes in the same command,
                 // naming its installation (H8 R3-5).
@@ -3980,6 +4005,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                         }
                     })
                     .map_err(|_| DriverError::NetworkBusy)?;
+                self.end_tries(index);
                 let entry = self.subscriptions.swap_remove(index);
                 self.compare_paths = true;
                 self.release_control_groups(&entry.control_held);
@@ -3989,20 +4015,6 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 if let Some(solicit) = entry.solicit {
                     release(&mut self.send_endpoints, solicit);
                 }
-                for path in entry.later.into_iter().flatten() {
-                    release(&mut self.send_endpoints, path);
-                }
-                for control in entry.later_controls.into_iter().flatten() {
-                    release(&mut self.send_endpoints, control);
-                }
-                for pending in entry.pending_later.into_iter().flatten() {
-                    self.release_opened(pending.opened);
-                }
-                for pending in entry.pending_controls.into_iter().flatten() {
-                    if let Some(control) = pending.opened {
-                        release(&mut self.send_endpoints, control);
-                    }
-                }
             }
         }
         if let (Some(peer), Some(wire)) = (peer, self.wire.as_mut()) {
@@ -4010,6 +4022,38 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         }
         release(&mut self.send_endpoints, endpoint);
         Ok(true)
+    }
+
+    /// The removal of the later path in `slot` is posted: the subscription at
+    /// `index` holds nothing of it any more, and tries for no other one.
+    fn forget_later_path(&mut self, index: usize, slot: usize) {
+        self.end_tries(index);
+        self.compare_paths = true;
+        let Some(entry) = self.subscriptions.get_mut(index) else {
+            return;
+        };
+        entry.removing = true;
+        let path = entry.later.get_mut(slot).and_then(Option::take);
+        let control = entry.later_controls.get_mut(slot).and_then(Option::take);
+        for endpoint in [path, control].into_iter().flatten() {
+            release(&mut self.send_endpoints, endpoint);
+        }
+    }
+
+    /// Ends the tries of the subscription at `index`, and releases what they
+    /// have opened.
+    fn end_tries(&mut self, index: usize) {
+        let Some(entry) = self.subscriptions.get_mut(index) else {
+            return;
+        };
+        let paths = std::mem::take(&mut entry.pending_later);
+        let controls = std::mem::take(&mut entry.pending_controls);
+        for pending in paths.into_iter().flatten() {
+            self.release_opened(pending.opened);
+        }
+        for control in controls.into_iter().flatten().filter_map(|it| it.opened) {
+            release(&mut self.send_endpoints, control);
+        }
     }
 
     /// Removes `subscription` now, or once the receiver's ring has room
