@@ -553,22 +553,19 @@ mod watch {
         let mut positions = Some(BTreeMap::new());
         let start = Instant::now();
         'recordings: for id in recording {
-            if start.elapsed() >= DURABLE_DEADLINE {
-                break;
-            }
             query.ask(id);
             loop {
                 if signalled(signals).is_some() {
                     break 'recordings;
                 }
                 let _ = client.poll();
+                // Before each poll: the first one sends the query, and so does
+                // a later one when the stream had no room.
+                if start.elapsed() >= DURABLE_DEADLINE {
+                    break 'recordings;
+                }
                 match query.poll() {
-                    DurablePoll::Pending => {
-                        if start.elapsed() >= DURABLE_DEADLINE {
-                            break 'recordings;
-                        }
-                        std::thread::sleep(TICK);
-                    }
+                    DurablePoll::Pending => std::thread::sleep(TICK),
                     DurablePoll::Done(position) if position.recording_id == id => {
                         if let Some(positions) = &mut positions {
                             let _ = positions.insert(id, (position.written, position.durable));

@@ -33,14 +33,16 @@ use crate::report::{MAX_ROWS, Report, Rows, Unreported};
 /// The longest name an Archive gives, of a replica, a class or a reason, in
 /// bytes. It has no control character.
 pub const MAX_NAME: usize = 128;
-/// The longest of its fixed words, such as a mode or a scrub's reason.
+/// The longest of its fixed words, such as a mode or a scrub's reason: lowercase
+/// letters, digits, `.`, `_` and `-`, so a word takes its own length in JSON.
 pub const MAX_WORD: usize = 32;
 /// The most reasons one mismatch holds.
 pub const MAX_REASONS: usize = 16;
 /// The longest `last_error`, in bytes: a longer one is cut.
 pub const MAX_ERROR: usize = 256;
 /// The most bytes the groups take in an answer: [`MAX_ROWS`] rows of at most
-/// 1024, and the fields beside them.
+/// 1024, and the fields beside them. A name counts twice its length: JSON
+/// escapes a quotation mark and a backslash.
 pub const MAX_GROUP_BYTES: usize = MAX_ROWS * 1024 + 4096;
 
 fn name(text: Option<&str>) -> bool {
@@ -48,7 +50,12 @@ fn name(text: Option<&str>) -> bool {
 }
 
 fn word(text: Option<&str>) -> bool {
-    text.is_none_or(|text| text.len() <= MAX_WORD && !text.contains(char::is_control))
+    text.is_none_or(|text| {
+        text.len() <= MAX_WORD
+            && text
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+    })
 }
 
 /// Which way the agent learned an Archive's state.

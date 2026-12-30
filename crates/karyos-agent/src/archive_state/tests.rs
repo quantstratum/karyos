@@ -377,6 +377,15 @@ fn the_reasons_of_a_mismatch_are_bounded() {
     assert!(taken(&mismatch));
     mismatch.reasons.push("no_anchor");
     assert!(!taken(&mismatch));
+    // What JSON would escape is no word: 16 of these would double the row.
+    for grows in [
+        "\"".repeat(MAX_WORD),
+        "\\".repeat(MAX_WORD),
+        "\u{1}".to_owned(),
+    ] {
+        mismatch.reasons = vec![Box::leak(grows.into_boxed_str()); MAX_REASONS];
+        assert!(!taken(&mismatch));
+    }
 }
 
 /// Every group full, with the longest texts: the groups share the rows of an
@@ -384,8 +393,8 @@ fn the_reasons_of_a_mismatch_are_bounded() {
 #[test]
 fn the_rows_and_bytes_of_an_answer_are_bounded() {
     let full = u64::MAX;
-    // A quote takes two bytes in JSON.
-    let long = Some("\"".repeat(MAX_NAME));
+    // Each of these takes two bytes in JSON.
+    let long = Some("\"\\".repeat(MAX_NAME / 2));
     let mut replica = RecordingReplication::new(full, Some(State::Interrupted));
     replica.replica.clone_from(&long);
     replica.verified = Some(false);
