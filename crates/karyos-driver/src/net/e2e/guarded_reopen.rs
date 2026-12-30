@@ -10,9 +10,10 @@ use std::time::Instant;
 
 use super::destinations::destinations;
 use super::*;
-use crate::agents::data::DestinationChange;
+use crate::agents::data::{DestinationChange, RemovalReason};
 use crate::guard_ack::{CloseAck, GuardSenderId};
 use crate::guards::{GuardHandle, GuardRate};
+use crate::membership::{PublicationRoles, Strategy};
 use crate::net::{NetworkGuard, NetworkPublicationState};
 use crate::sessions::receive::SessionConfig;
 use karyos_sys::guard::Closed;
@@ -147,6 +148,68 @@ impl Fan {
 
     fn lane(&self) -> crate::embedded::StreamHandle {
         self.publication.lane(Lane::ZERO).unwrap()
+    }
+
+    /// Optional `listed` under `fc=max`: a slow one does not bound the others.
+    fn fastest(listed: &[SocketAddr]) -> Self {
+        let mut a = quick(LIVENESS);
+        let guard = a.add_guard("list").unwrap();
+        assert_eq!(a.reopen_guard(guard, 1, 1), Ok(2));
+        a.guarded_destinations = true;
+        let mut config = aggregate(10, 3, 1);
+        config.stream.buffer.spare_slots = 4;
+        let mut channel = destinations(listed, true);
+        channel.flow_control = Some(karyos_protocol::channel::FlowControl::Max);
+        let roles = PublicationRoles {
+            strategy: Strategy::Max,
+            required: Vec::new(),
+            tags: Vec::new(),
+        };
+        let publication = a
+            .add_network(
+                config,
+                &channel,
+                Some(guarded(guard, None)),
+                Some(Box::new(roles)),
+                None,
+                (&[], None),
+            )
+            .unwrap();
+        let mut fan = Self {
+            a,
+            guard,
+            publication,
+        };
+        fan.active(&mut []);
+        fan
+    }
+
+    /// Offers messages until the sender has removed a destination, which one and
+    /// why.
+    fn removal(
+        &mut self,
+        receivers: &mut [Receiver],
+        lane: &mut Lane0,
+    ) -> (SocketAddr, RemovalReason) {
+        let publication = self.publication;
+        let mut removed = Vec::new();
+        run(&mut self.a, receivers, |a| {
+            let _ = lane.offer(&[7; 1000]);
+            let _ = lane.poll_outcomes(64, |_, _| {}).unwrap();
+            removed = a.network_removed_destinations(&publication);
+            !removed.is_empty()
+        });
+        assert_eq!(removed.len(), 1, "{removed:?}");
+        (removed[0].destination, removed[0].reason)
+    }
+
+    /// Reopens after a removal by the sender: only the first receiver is served.
+    fn stays_out(mut self, receivers: &mut [Receiver], lane: Lane0) {
+        drop(lane);
+        let (epoch, _) = self.close(receivers);
+        let mut lane = self.reopen(receivers, epoch);
+        assert_eq!(self.served(), [receivers[0].address]);
+        self.deliver(receivers, &mut lane, 8);
     }
 
     /// The destinations its sender serves.
@@ -684,16 +747,43 @@ fn a_reopen_of_a_list_gives_no_new_burst() {
     assert!(lane.guard().unwrap().rate_tokens() < Some(BURST));
 }
 
-/// The same under a managed guard, which closes and opens by its own commands.
+/// A destination that the sender removed by itself stays out, as one removed by a
+/// command: here one whose receiver stopped.
+#[test]
+fn a_slow_destination_stays_out_after_a_reopen() {
+    let mut receivers = vec![receiver(), receiver()];
+    let [a, b] = [receivers[0].address, receivers[1].address];
+    let mut fan = Fan::fastest(&[a, b]);
+    let mut lane = fan.a.publication(fan.lane()).unwrap();
+    fan.deliver(&mut receivers, &mut lane, 4);
+    // It answers nothing any more.
+    let _stopped = receivers.pop();
+    let removed = fan.removal(&mut receivers, &mut lane);
+    assert_eq!(removed, (b, RemovalReason::Slow));
+    fan.stays_out(&mut receivers, lane);
+}
+
+/// The same under a managed guard, which closes and opens by its own commands;
+/// also with its endpoint reset in between, at its port and at another one.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_managed_guard_reopens_a_list() {
+    for (resets, moves) in [(false, false), (true, false), (true, true)] {
+        managed_reopen(resets, moves);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn managed_reopen(resets: bool, moves: bool) {
     use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedOutcome, ManagedRequest};
 
     let mut receivers = [receiver(), receiver()];
     let [a, c] = [receivers[0].address, receivers[1].address];
     let (_socket, b) = quiet();
     let mut driver = quick(LIVENESS);
+    // A loaded host can take longer than the default for a send, which closes
+    // the guard.
+    driver.config.managed_handoff_bound = 60_000 * MS;
     let guard = driver.add_managed_guard("managed").unwrap();
     let mut sequence = 0;
     let mut managed = |driver: &mut EmbeddedDriver, command: Option<ManagedCommand>| {
@@ -735,12 +825,23 @@ fn a_managed_guard_reopens_a_list() {
         fan.change(&mut receivers, c, true),
         DestinationChange::Added
     );
+    if moves {
+        fan.a.net.as_mut().unwrap().occupy_ports_on_reset();
+    }
+    let before = fan.a.net.as_ref().unwrap().reopened();
+    if resets {
+        force_reset(&fan.a, &fan.publication);
+    }
     let open = managed(&mut fan.a, None).word;
     let _ = managed(&mut fan.a, Some(ManagedCommand::Close { word: open }));
     let view = managed(&mut fan.a, None);
     let word = view.word;
     assert_eq!(word, open + 1);
     let _ = fan.closed(&mut receivers, word);
+    run(&mut fan.a, &mut receivers, |a| {
+        !resets || a.net.as_ref().unwrap().reopened() > before
+    });
+    assert_eq!(fan.a.net.as_ref().unwrap().ports_moved() > 0, moves);
     let _ = managed(
         &mut fan.a,
         Some(ManagedCommand::Reopen {
