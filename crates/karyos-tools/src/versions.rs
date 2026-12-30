@@ -15,7 +15,8 @@
 //! defined in `versions.md`: `exact` (the same number on both sides),
 //! `exact-0y-min-patch` (owner item 48: the exact `0.y` line and a
 //! library patch at least the header's) and `exact-major-min-minor` (the
-//! same major, and a minor of the core at least the backend's; ADR-0147). A
+//! same major, and a minor of the core at least the backend's; ADR-0147) and
+//! `min-reader` (the reader's number at least the writer's; karyos#1742). A
 //! new field is additive and
 //! keeps [`SCHEMA_VERSION`]; removing a field or changing its meaning
 //! increments it.
@@ -141,7 +142,7 @@ impl Versions {
                 r#""core":{{"release":"{}"}},"#,
                 r#""protocol":{{"admission":{},"frame":{},"rule":"exact"}},"#,
                 r#""c_abi":{{"version":"{}.{}.{}","rule":"exact-0y-min-patch"}},"#,
-                r#""wire":{{"frame":{},"archive_control":{},"cluster_log":{},"group_record":{},"capture_contract":{},"archive_durable":{},"rule":"exact"}},"#,
+                r#""wire":{{"frame":{},"archive_control":{},"cluster_log":{},"group_record":{},"capture_contract":{},"capture_contract_rule":"min-reader","archive_durable":{},"rule":"exact"}},"#,
                 r#""config":{{"schema_version":{},"rule":"exact"}},"#,
                 r#""backend_contract":{{"version":"{}","released":{},"rule":"exact-major-min-minor"}},"#,
                 r#""backends":["#
@@ -283,6 +284,7 @@ mod tests {
         for field in [
             r#""rule":"exact""#,
             r#""rule":"exact-0y-min-patch""#,
+            r#""capture_contract":2,"capture_contract_rule":"min-reader","#,
             r#"{"name":"io_uring","compiled":false}"#,
             r#"{"name":"af_xdp","compiled":false}"#,
             r#"{"name":"ef_vi","compiled":false}"#,

@@ -648,8 +648,8 @@ fn an_aborted_offer_needs_the_journals_contract() {
             GroupJournal::create(disk.clone(), Path::new(DIR), &under(contract), policy).unwrap();
         journal.append(&events(&[None]).concat()).unwrap();
         journal.close().unwrap();
-        let disk = disk.after_crash(Survives::Synced);
-        let mut journal = GroupJournal::recover(disk, Path::new(DIR), GROUP, policy)
+        let files = disk.after_crash(Survives::Synced);
+        let mut journal = GroupJournal::recover(files.clone(), Path::new(DIR), GROUP, policy)
             .unwrap()
             .journal;
         assert_eq!(journal.contract_version(), contract);
@@ -667,6 +667,18 @@ fn an_aborted_offer_needs_the_journals_contract() {
             journal.append(&[timer(2), end(2)].concat()).unwrap();
         }
         assert_eq!(journal.order().next_seq(), 3);
+        // Verified as it is: nothing to cut, and the same files after it.
+        let records = read_back(&mut journal);
+        journal.close().unwrap();
+        let before = files.snapshot();
+        let plan = GroupJournal::verify(files.clone(), Path::new(DIR), GROUP, policy).unwrap();
+        assert!(plan.cut.is_none());
+        assert!(files.snapshot().same_files(&before));
+        let mut journal = GroupJournal::recover(files, Path::new(DIR), GROUP, policy)
+            .unwrap()
+            .journal;
+        assert_eq!(journal.contract_version(), contract);
+        assert_eq!(read_back(&mut journal), records);
     }
 }
 

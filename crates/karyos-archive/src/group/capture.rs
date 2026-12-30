@@ -536,6 +536,12 @@ impl CaptureSender {
     /// message; `last_seq` is the event's `group_seq`, or the gap's last.
     /// Call it only after [`CaptureSender::admit`] took the event.
     ///
+    /// The records are not checked here. One that the journal refuses fails
+    /// the whole group when the job appends it, and nothing of its message is
+    /// written: among them an aborted offer sent to a journal of capture
+    /// contract 1 ([`JournalError::Contract`]). The live Gateway never sends
+    /// one; a caller that uses the sender directly must not.
+    ///
     /// # Errors
     ///
     /// [`Refusal::TooLarge`] for records above the event budget, and the

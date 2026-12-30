@@ -594,6 +594,7 @@ const OBJECTS: [(&str, &[&str], Option<&str>); 6] = [
             "cluster_log",
             "group_record",
             "capture_contract",
+            "capture_contract_rule",
             "archive_durable",
             "rule",
         ],
@@ -606,6 +607,11 @@ const OBJECTS: [(&str, &[&str], Option<&str>); 6] = [
         Some("exact-major-min-minor"),
     ),
 ];
+
+/// The rule of `wire.capture_contract`, in `wire.capture_contract_rule`: its
+/// own, while the object's `rule` holds for the other fields. A build whose
+/// contract is 1 names none (karyos#1742).
+const CAPTURE_CONTRACT_RULE: &str = "min-reader";
 
 /// The keys of each entry of `backends`.
 const BACKEND_KEYS: [&str; 2] = ["name", "compiled"];
@@ -713,6 +719,17 @@ pub fn side(text: &str) -> Result<Side, CompatError> {
     {
         return Err(schema("wire.frame differs from protocol.frame"));
     }
+    let capture_contract = integer(["wire", "capture_contract"])?;
+    match json
+        .get("wire")
+        .and_then(|wire| wire.get("capture_contract_rule"))
+    {
+        Some(Json::String(id)) if id == CAPTURE_CONTRACT_RULE => {}
+        Some(Json::String(id)) => unknown.push(format!("wire.capture_contract_rule={id}")),
+        None if capture_contract.is_none_or(|contract| contract <= 1) => {}
+        None => unknown.push("wire.capture_contract_rule missing".to_owned()),
+        Some(_) => return Err(schema("wire.capture_contract_rule")),
+    }
     let tuple = Tuple {
         admission: integer(["protocol", "admission"])?,
         frame,
@@ -720,7 +737,7 @@ pub fn side(text: &str) -> Result<Side, CompatError> {
         archive_control: integer(["wire", "archive_control"])?,
         cluster_log: integer(["wire", "cluster_log"])?,
         group_record: integer(["wire", "group_record"])?,
-        capture_contract: integer(["wire", "capture_contract"])?,
+        capture_contract,
         archive_durable: integer(["wire", "archive_durable"])?,
         config: integer(["config", "schema_version"])?,
     };
