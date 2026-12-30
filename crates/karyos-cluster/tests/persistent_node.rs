@@ -129,6 +129,7 @@ fn config(id: NodeId) -> PersistentConfig {
         timed: TimedConfig {
             profile: LAN_DEDICATED,
             limits: Limits::W2,
+            largest_frame: karyos_cluster::peer_codec::LARGEST_FRAME,
             container: ContainerConfig::default().with_dedup(
                 DedupConfig::default()
                     .with_sessions(4)
@@ -771,6 +772,9 @@ fn a_configuration_that_is_refused_touches_nothing() {
     refuses(&|config| config.timed.profile.tick_us = 0);
     refuses(&|config| config.snapshots = config.snapshots.with_keep(0));
     refuses(&|config| config.timed.limits.in_flight_entries = 0);
+    refuses(&|config| config.timed.limits.log_read_bytes = 65_616);
+    refuses(&|config| config.timed.largest_frame -= 65_536 * 16);
+    refuses(&|config| config.timed.largest_frame += 1);
     refuses(&|config| {
         config.timed.container =
             ContainerConfig::default().with_dedup(DedupConfig::default().with_sessions(0));

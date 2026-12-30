@@ -54,6 +54,7 @@ fn config() -> PersistentConfig {
         timed: TimedConfig {
             profile: LAN_DEDICATED,
             limits: Limits::W2,
+            largest_frame: karyos_cluster::peer_codec::LARGEST_FRAME,
             container: ContainerConfig::default().with_dedup(
                 DedupConfig::default()
                     .with_sessions(2)

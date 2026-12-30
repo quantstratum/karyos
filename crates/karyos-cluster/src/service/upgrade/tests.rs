@@ -12,8 +12,8 @@
 )]
 
 use super::super::{
-    Applied, ApplyError, ClusteredService, ContainerConfig, Context, Envelope, NotLeader, Propose,
-    ProposeRefused, RestoreError, SESSIONS_SECTION_VERSION, SESSIONS_SECTION_VERSION_1,
+    Applied, ApplyError, ClusteredService, ContainerConfig, Context, CoreRefused, Envelope,
+    Propose, ProposeRefused, RestoreError, SESSIONS_SECTION_VERSION, SESSIONS_SECTION_VERSION_1,
     ServiceContainer, ServiceSnapshot,
 };
 use super::*;
@@ -428,7 +428,7 @@ fn test_the_leader_refuses_a_command_the_active_version_cannot_run() {
     #[derive(Default)]
     struct Core(Vec<Vec<u8>>);
     impl Propose for Core {
-        fn propose(&mut self, payload: Vec<u8>) -> Result<(), NotLeader> {
+        fn propose(&mut self, payload: Vec<u8>) -> Result<(), CoreRefused> {
             self.0.push(payload);
             Ok(())
         }
@@ -558,7 +558,7 @@ fn test_c5_c6_a_coordinated_stop_stops_after_its_index() {
         assert_eq!(container.stop(), Some((at, 3)));
         struct Core;
         impl Propose for Core {
-            fn propose(&mut self, _: Vec<u8>) -> Result<(), NotLeader> {
+            fn propose(&mut self, _: Vec<u8>) -> Result<(), CoreRefused> {
                 Ok(())
             }
         }
@@ -856,7 +856,7 @@ fn test_the_leader_that_appended_a_stop_refuses_every_proposal() {
     #[derive(Default)]
     struct Core(usize);
     impl Propose for Core {
-        fn propose(&mut self, _: Vec<u8>) -> Result<(), NotLeader> {
+        fn propose(&mut self, _: Vec<u8>) -> Result<(), CoreRefused> {
             self.0 += 1;
             Ok(())
         }

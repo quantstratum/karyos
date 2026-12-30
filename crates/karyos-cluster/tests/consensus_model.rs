@@ -6,11 +6,21 @@
 //! election safety, log matching, leader completeness and state machine
 //! safety after every event; and the core's rules one by one.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "test helpers, as ADR-0007 allows in tests"
+)]
+
 use std::collections::BTreeMap;
 
 use karyos_cluster::consensus::{
-    AppendOutcome, Backpressure, Config, ConfigError, Core, Effects, Limits, LogTerms, Message,
-    ProposeError, Role, StepError, TermVote,
+    AppendLimits, AppendOutcome, Backpressure, Config, ConfigError, Core, Effects, Limits,
+    LogTerms, Message, ProposeError, Role, StepError, TermVote,
+};
+use karyos_cluster::peer_codec::{
+    LARGEST_FRAME, LEAST_LARGEST_FRAME, MAX_ENTRIES, MAX_ENTRY_PAYLOAD, MAX_TAIL,
+    append_frame_length,
 };
 
 /// A log of entry terms: index `i` is `terms[i - 1]`, and `ids[i - 1]`
@@ -366,6 +376,8 @@ impl Cluster {
                         self.history.push(format!("refused {id} {why:?}"));
                         self.refused += 1;
                     }
+                    // The model declares no limit of an append.
+                    Err(ProposeError::TooLarge) => unreachable!("no append limits"),
                     Err(ProposeError::NotLeader(_)) => {}
                 }
             }
@@ -573,7 +585,11 @@ fn leader(term: u64, log: &TestLog) -> Core {
 
 /// Node 1 elected in term `term + 1` over `log`, with `limits`.
 fn leader_with(term: u64, log: &TestLog, limits: Option<Limits>) -> Core {
-    let mut node = core_with(1, term, limits);
+    elected(core_with(1, term, limits), term, log)
+}
+
+/// `node`, node 1 in `term`, elected in the next one over `log`.
+fn elected(mut node: Core, term: u64, log: &TestLog) -> Core {
     let pre = tick_until_pre_vote(&mut node, log);
     let round = round_of(&pre);
     assert_eq!(node.role(), Role::PreCandidate);
@@ -1727,4 +1743,267 @@ fn a_duty_charges_the_read_cost_and_the_window_the_size() {
     assert_eq!(appends_to(&recorded, 2), vec![(4, 4)]);
     assert_eq!(node.in_flight(2), Some((4, 400)));
     assert_eq!(appends_to(&recorded, 3), vec![(4, 0)]);
+}
+
+/// Entries of term 2 with these payloads, each read in a frame of 36 bytes
+/// more: the log's own.
+struct Payloads(Vec<u64>);
+
+impl LogTerms for Payloads {
+    fn last_index(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn term(&self, index: u64) -> Option<u64> {
+        if index == 0 {
+            return Some(0);
+        }
+        self.size(index).map(|_| 2)
+    }
+
+    fn size(&self, index: u64) -> Option<u64> {
+        let at = usize::try_from(index.checked_sub(1)?).ok()?;
+        self.0.get(at).copied()
+    }
+
+    fn cost(&self, index: u64) -> Option<u64> {
+        self.size(index).map(|size| size.saturating_add(36))
+    }
+}
+
+const PAYLOAD: u64 = MAX_ENTRY_PAYLOAD as u64;
+const TAIL: u64 = MAX_TAIL as u64;
+const WIDE: Limits = Limits {
+    in_flight_entries: 64,
+    in_flight_bytes: u64::MAX,
+    queue: u64::MAX,
+    reads: u64::MAX,
+    read_bytes: u64::MAX,
+};
+
+/// The limits of schema 7 with this largest frame.
+fn framed(frame: u64) -> AppendLimits {
+    let length = |entries| append_frame_length(entries, 0).unwrap() as u64;
+    AppendLimits {
+        entries: MAX_ENTRIES as u64,
+        payload: PAYLOAD,
+        payloads: TAIL,
+        head: length(0),
+        entry_head: length(1) - length(0),
+        frame,
+    }
+}
+
+fn framed_config(limits: Limits, frame: u64) -> Result<Config, ConfigError> {
+    Config::new(
+        1,
+        &[1, 2, 3],
+        10,
+        20,
+        3,
+        limits.in_flight_entries.min(64),
+        1,
+    )?
+    .with_limits(limits)?
+    .with_append_limits(framed(frame))
+}
+
+/// A leader of term 2 that has sent nothing yet, over an empty log.
+fn framed_leader(limits: Limits, frame: u64) -> Core {
+    let config = framed_config(limits, frame).unwrap();
+    let vote = TermVote {
+        term: 1,
+        voted_for: None,
+    };
+    elected(Core::new(config, vote, 0), 1, &TestLog::default())
+}
+
+/// The first append of a leader with `limits` and `frame` over `log`.
+fn first_append(limits: Limits, frame: u64, log: &Payloads) -> u64 {
+    let mut recorded = Recorded::default();
+    let mut node = framed_leader(limits, frame);
+    node.replicate(log, &mut recorded);
+    let sent = appends_to(&recorded, 2);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 0);
+    let bytes = log.0.iter().take(sent[0].1 as usize).sum();
+    assert_eq!(node.in_flight(2), Some((sent[0].1, bytes)));
+    sent[0].1
+}
+
+/// The most entries of a prefix of `log` that the codec takes in `frame`.
+fn longest(log: &Payloads, frame: u64) -> u64 {
+    (1..=log.0.len())
+        .take_while(|&count| {
+            let prefix = &log.0[..count];
+            let bytes = usize::try_from(prefix.iter().sum::<u64>()).unwrap();
+            prefix.iter().all(|size| *size <= PAYLOAD)
+                && append_frame_length(count, bytes).is_some_and(|length| length as u64 <= frame)
+        })
+        .count() as u64
+}
+
+#[test]
+fn an_append_is_the_longest_prefix_that_its_frame_holds() {
+    let least = LEAST_LARGEST_FRAME as u64;
+    let most = LARGEST_FRAME as u64;
+    let mut rng = Rng(7);
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..4_000 {
+        let largest = [40, 2_000, 20_000, PAYLOAD][rng.below(4) as usize];
+        let count = 1 + rng.below(80);
+        let log = Payloads((0..count).map(|_| rng.below(largest + 1)).collect());
+        let frame = match rng.below(3) {
+            0 => least,
+            1 => most,
+            _ => least + rng.below(most - least),
+        };
+        let sent = first_append(WIDE, frame, &log);
+        assert_eq!(sent, longest(&log, frame), "{frame} {:?}", log.0);
+        seen.insert(sent);
+    }
+    assert!(seen.len() > 40, "{seen:?}");
+}
+
+#[test]
+fn each_bound_of_an_append_holds_to_the_byte() {
+    let most = LARGEST_FRAME as u64;
+    let frame = |entries, bytes| append_frame_length(entries, bytes).unwrap() as u64;
+    // The frame, one entry of the longest payload and one that ends it.
+    let two = Payloads(vec![PAYLOAD, 1_000]);
+    let exact = frame(2, MAX_ENTRY_PAYLOAD + 1_000);
+    assert_eq!(first_append(WIDE, exact, &two), 2);
+    assert_eq!(first_append(WIDE, exact - 1, &two), 1);
+    // The payloads alone: sixteen of the longest are over them, and their
+    // frame is not over the largest.
+    let sixteen = Payloads(vec![PAYLOAD; 16]);
+    assert!(PAYLOAD * 16 > TAIL && 104 + 24 * 16 + PAYLOAD * 16 <= most);
+    assert_eq!(first_append(WIDE, most, &sixteen), 15);
+    let mut whole = Payloads(vec![TAIL / 16; 16]);
+    assert_eq!(first_append(WIDE, most, &whole), 16);
+    whole.0[15] += 1;
+    assert_eq!(first_append(WIDE, most, &whole), 15);
+    // The entries, also when more may be in flight.
+    let wide = Limits {
+        in_flight_entries: 1_000,
+        ..WIDE
+    };
+    assert_eq!(first_append(wide, most, &Payloads(vec![0; 65])), 64);
+}
+
+/// The window's exception and the numbers at their end: no entry goes past
+/// the frame, and none is counted wrong.
+#[test]
+fn nothing_waives_the_frame_and_the_reads() {
+    let most = LARGEST_FRAME as u64;
+    for size in [PAYLOAD + 1, u64::MAX] {
+        assert_eq!(first_append(WIDE, most, &Payloads(vec![size])), 0);
+        assert_eq!(first_append(WIDE, most, &Payloads(vec![7, size])), 1);
+    }
+    // The least budget of reads takes the longest entry with its frame in
+    // the log, and one byte less never does.
+    let reads = |read_bytes| Limits { read_bytes, ..WIDE };
+    let one = Payloads(vec![PAYLOAD; 2]);
+    assert_eq!(first_append(reads(65_617), most, &one), 1);
+    assert_eq!(first_append(reads(65_616), most, &one), 0);
+}
+
+#[test]
+fn limits_that_can_never_send_an_entry_are_refused() {
+    let least = LEAST_LARGEST_FRAME as u64;
+    let with = |limits, frame| framed_config(limits, frame).map(|_| ());
+    let bytes = |in_flight_bytes, read_bytes| Limits {
+        in_flight_bytes,
+        read_bytes,
+        ..WIDE
+    };
+    assert_eq!(with(bytes(PAYLOAD, PAYLOAD), least), Ok(()));
+    for (limits, frame) in [
+        (WIDE, least - 1),
+        (bytes(PAYLOAD - 1, PAYLOAD), least),
+        (bytes(PAYLOAD, PAYLOAD - 1), least),
+    ] {
+        assert_eq!(with(limits, frame), Err(ConfigError::Limits));
+    }
+}
+
+#[test]
+fn an_entry_no_append_can_hold_is_refused_for_good() {
+    let node = framed_leader(WIDE, LARGEST_FRAME as u64);
+    let log = Payloads(Vec::new());
+    assert_eq!(node.propose(PAYLOAD, &log), Ok((1, 2)));
+    for size in [PAYLOAD + 1, u64::MAX] {
+        assert_eq!(node.propose(size, &log), Err(ProposeError::TooLarge));
+    }
+}
+
+/// An append that the frame cut short is lost: the resend covers the same
+/// entries, a part of it acknowledged keeps its whole share, and a
+/// rejection of before changes nothing.
+#[test]
+fn a_shortened_append_is_sent_again_with_the_same_account() {
+    let log = Payloads(vec![40_000, 20_000, 50_000, 60_000, 1_000]);
+    let mut node = framed_leader(WIDE, LEAST_LARGEST_FRAME as u64);
+    let step = |node: &mut Core, outcome, epoch| {
+        let reply = Message::AppendReply {
+            term: 2,
+            outcome,
+            epoch,
+        };
+        let mut recorded = Recorded::default();
+        assert_eq!(node.step(2, reply, &[], &log, &mut recorded), Ok(()));
+        appends_to(&recorded, 2)
+    };
+    let mut recorded = Recorded::default();
+    node.replicate(&log, &mut recorded);
+    assert_eq!(appends_to(&recorded, 2), [(0, 2)]);
+    // The next one, before any answer.
+    let mut recorded = Recorded::default();
+    node.replicate(&log, &mut recorded);
+    assert_eq!(appends_to(&recorded, 2), [(2, 1)]);
+    assert_eq!(node.in_flight(2), Some((3, 110_000)));
+    let first = epoch_of(&node, 2);
+    let lost = AppendOutcome::Rejected { probe: 2, hint: 0 };
+    assert_eq!(step(&mut node, lost, first), [(0, 2)]);
+    assert_eq!(node.in_flight(2), Some((2, 60_000)));
+    // Said twice: of an earlier pipeline.
+    assert_eq!(step(&mut node, lost, first), []);
+    assert_eq!(node.in_flight(2), Some((2, 60_000)));
+    let second = epoch_of(&node, 2);
+    let part = AppendOutcome::Accepted { index: 1 };
+    assert_eq!(step(&mut node, part, second), [(2, 1)]);
+    assert_eq!(node.in_flight(2), Some((3, 110_000)));
+    let whole = AppendOutcome::Accepted { index: 3 };
+    assert_eq!(step(&mut node, whole, second), [(3, 2)]);
+    assert_eq!(node.in_flight(2), Some((2, 61_000)));
+}
+
+/// The ring holds 64 sends to a follower, whatever the window is.
+#[test]
+fn a_full_ring_of_sends_waits_for_an_answer() {
+    let limits = Limits {
+        in_flight_entries: 1_000,
+        ..WIDE
+    };
+    let mut node = framed_leader(limits, LARGEST_FRAME as u64);
+    let mut log = Payloads(Vec::new());
+    let send = |node: &mut Core, log: &mut Payloads| {
+        log.0.push(10);
+        let mut recorded = Recorded::default();
+        node.replicate(log, &mut recorded);
+        appends_to(&recorded, 2)
+    };
+    for prev in 0..64 {
+        assert_eq!(send(&mut node, &mut log), [(prev, 1)]);
+    }
+    assert_eq!(send(&mut node, &mut log), [(64, 0)]);
+    assert_eq!(node.in_flight(2), Some((64, 640)));
+    let reply = Message::AppendReply {
+        term: 2,
+        outcome: AppendOutcome::Accepted { index: 1 },
+        epoch: epoch_of(&node, 2),
+    };
+    let mut recorded = Recorded::default();
+    assert_eq!(node.step(2, reply, &[], &log, &mut recorded), Ok(()));
+    assert_eq!(appends_to(&recorded, 2), [(64, 1)]);
 }

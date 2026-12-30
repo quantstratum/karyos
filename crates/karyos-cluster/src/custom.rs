@@ -95,10 +95,15 @@
 use std::cell::RefCell;
 
 use crate::consensus::{
-    Backpressure, ChangeError, Config, ConfigError, Core, Effects, Limits as CoreLimits, LogTerms,
-    Message as CoreMessage, ProposeError, Role, TermVote, TimeoutProfile,
+    AppendLimits, Backpressure, ChangeError, Config, ConfigError, Core, Effects,
+    Limits as CoreLimits, LogTerms, Message as CoreMessage, ProposeError, Role, TermVote,
+    TimeoutProfile,
 };
 use crate::membership::{MEMBERSHIP, Membership, MembershipChange, MembershipEntry};
+use crate::peer_codec::{
+    LARGEST_FRAME, LEAST_LARGEST_FRAME, MAX_ENTRIES, MAX_ENTRY_PAYLOAD, MAX_TAIL,
+    append_frame_length,
+};
 use crate::timed::TimedCore;
 use crate::{Entry, HardState, stamp};
 
@@ -127,7 +132,8 @@ const HARNESS: TimeoutProfile = TimeoutProfile {
     election_max: ELECTION_MAX,
     heartbeat: HEARTBEAT,
 };
-/// Entries per append at most: W1's primary batch limit.
+/// Entries per append at most under the harness: W1's primary batch limit. A
+/// host's node takes as many as a frame holds ([`MAX_ENTRIES`]).
 pub const BATCH: u64 = 16;
 /// Ticks one [`ConsensusCore::tick`] call runs at most.
 pub const MAX_TICKS_PER_CALL: u64 = 64;
@@ -410,6 +416,19 @@ pub enum StartError {
     /// more than can be counted.
     #[error("the core's limits cannot be held")]
     Limits,
+    /// A limit under which an entry of the longest payload could never be
+    /// sent.
+    #[error("the limit {limit:?} is below {least}")]
+    Below {
+        /// The limit.
+        limit: Limit,
+        /// Its least value.
+        least: u64,
+    },
+    /// The largest frame is not one from [`LEAST_LARGEST_FRAME`] to
+    /// [`LARGEST_FRAME`].
+    #[error("the largest frame cannot be {0} bytes")]
+    Frame(usize),
     /// The membership, the timeouts or a flow limit.
     #[error("the core's configuration: {0:?}")]
     Config(ConfigError),
@@ -422,6 +441,56 @@ pub enum StartError {
 impl From<ConfigError> for StartError {
     fn from(error: ConfigError) -> Self {
         Self::Config(error)
+    }
+}
+
+/// What a host's node starts its core with, beside the membership.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CoreSettings {
+    /// The election timeouts and the heartbeat.
+    pub profile: TimeoutProfile,
+    /// The flow limits.
+    pub limits: Limits,
+    /// The largest frame it sends to another server.
+    pub largest_frame: usize,
+}
+
+impl CoreSettings {
+    /// What an append may hold, once the largest entry can be sent and read
+    /// under these settings.
+    fn append(&self) -> Result<AppendLimits, StartError> {
+        if !(LEAST_LARGEST_FRAME..=LARGEST_FRAME).contains(&self.largest_frame) {
+            return Err(StartError::Frame(self.largest_frame));
+        }
+        let frame = |entries| append_frame_length(entries, 0).and_then(|len| len.try_into().ok());
+        let number = |bytes: usize| u64::try_from(bytes).map_err(|_| StartError::Limits);
+        let head: u64 = frame(0).ok_or(StartError::Limits)?;
+        let one: u64 = frame(1).ok_or(StartError::Limits)?;
+        let append = AppendLimits {
+            entries: number(MAX_ENTRIES)?,
+            payload: number(MAX_ENTRY_PAYLOAD)?,
+            payloads: number(MAX_TAIL)?,
+            head,
+            entry_head: one.checked_sub(head).ok_or(StartError::Limits)?,
+            frame: number(self.largest_frame)?,
+        };
+        // An entry is read from the log in its frame there.
+        let read = frame_len(MAX_ENTRY_PAYLOAD).ok_or(StartError::Limits)?;
+        for (limit, value, least) in [
+            (Limit::InFlightEntries, self.limits.in_flight_entries, 1),
+            (
+                Limit::InFlightBytes,
+                self.limits.in_flight_bytes,
+                append.payload,
+            ),
+            (Limit::Queue, self.limits.queue, 1),
+            (Limit::LogRead, self.limits.log_read_bytes, read),
+        ] {
+            if value < least {
+                return Err(StartError::Below { limit, least });
+            }
+        }
+        Ok(append)
     }
 }
 
@@ -701,14 +770,31 @@ impl Custom {
     pub(crate) fn configure(
         id: NodeId,
         peers: &[NodeId],
+        settings: &CoreSettings,
+    ) -> Result<(Config, Bounds), StartError> {
+        let append = settings.append()?;
+        let (config, bounds) = Self::configure_with(
+            (id, peers),
+            &settings.limits,
+            &settings.profile,
+            append.entries,
+        )?;
+        Ok((config.with_append_limits(append)?, bounds))
+    }
+
+    /// As [`Custom::configure`], with at most `batch` entries per append and
+    /// no limit of a frame: the harness's.
+    fn configure_with(
+        (id, peers): (NodeId, &[NodeId]),
         limits: &Limits,
         profile: &TimeoutProfile,
+        batch: u64,
     ) -> Result<(Config, Bounds), StartError> {
         let voters: Vec<u64> = peers.iter().map(|&peer| core_id(peer)).collect();
         let bounds = Bounds::of(limits, peers.len()).ok_or(StartError::Limits)?;
         // A batch never larger than the entries a follower may have in
         // flight.
-        let batch = BATCH.min(limits.in_flight_entries);
+        let batch = batch.min(limits.in_flight_entries);
         // Seeded by the run and the node: the same run reproduces the same
         // timeouts, and another seed draws others (`core::run_seed`).
         // A server that is not a bootstrap voter joins.
@@ -736,13 +822,10 @@ impl Custom {
     fn start(
         id: NodeId,
         peers: &[NodeId],
-        limits: Option<&Limits>,
-        profile: &TimeoutProfile,
+        (limits, batch): (&Limits, u64),
+        (config, bounds): (Config, Bounds),
         log: &mut LogView<'_>,
     ) -> Result<(Self, bool), StartError> {
-        let limits = limits.unwrap_or(&DEFAULT_LIMITS);
-        let (config, bounds) = Self::configure(id, peers, limits, profile)?;
-        let batch = BATCH.min(limits.in_flight_entries);
         prefill(&bounds);
         let stored = log.hard_state();
         let term_vote = stored.map_or_else(TermVote::default, |state| TermVote {
@@ -812,6 +895,18 @@ impl Custom {
             returned: Vec::with_capacity(READY_MESSAGES.saturating_mul(2)),
         };
         Ok((started, whole))
+    }
+
+    /// [`Custom::start`] with the harness's timing and batch.
+    fn start_harness(
+        id: NodeId,
+        peers: &[NodeId],
+        limits: &Limits,
+        log: &mut LogView<'_>,
+    ) -> Result<(Self, bool), StartError> {
+        let configured = Self::configure_with((id, peers), limits, &HARNESS, BATCH)?;
+        let batch = BATCH.min(limits.in_flight_entries);
+        Self::start(id, peers, (limits, batch), configured, log)
     }
 
     fn advance_ticks(&mut self, ticks: u64, log: &mut LogView<'_>) {
@@ -1026,10 +1121,13 @@ impl TimedCore for Custom {
     fn recover_timed(
         id: NodeId,
         peers: &[NodeId],
-        (profile, limits): (&TimeoutProfile, &Limits),
+        settings: &CoreSettings,
         log: &mut LogView<'_>,
     ) -> Result<Self, StartError> {
-        match Self::start(id, peers, Some(limits), profile, log)? {
+        let configured = Self::configure(id, peers, settings)?;
+        // What another server sends is not held to this one's window.
+        let batch = u64::try_from(MAX_ENTRIES).unwrap_or(BATCH);
+        match Self::start(id, peers, (&settings.limits, batch), configured, log)? {
             (core, true) => Ok(core),
             (_, false) => Err(StartError::Unread),
         }
@@ -1103,9 +1201,9 @@ impl ConsensusCore for Custom {
         // there, so it never leads and the harness reports no progress,
         // never a pass.
         let inert = [id, id.wrapping_add(1), id.wrapping_add(2)];
-        let mut core = Self::start(id, peers, None, &HARNESS, log);
+        let mut core = Self::start_harness(id, peers, &DEFAULT_LIMITS, log);
         if core.is_err() {
-            core = Self::start(id, &inert, None, &HARNESS, log);
+            core = Self::start_harness(id, &inert, &DEFAULT_LIMITS, log);
         }
         // Three distinct voters, one of them the node: always valid.
         #[allow(clippy::expect_used)]
@@ -1121,7 +1219,7 @@ impl ConsensusCore for Custom {
         limits: &Limits,
         log: &mut LogView<'_>,
     ) -> Result<Self, Unsupported> {
-        Self::start(id, peers, Some(limits), &HARNESS, log)
+        Self::start_harness(id, peers, limits, log)
             .map(|(core, _)| core)
             .map_err(|_| Unsupported)
     }
@@ -1137,6 +1235,7 @@ impl ConsensusCore for Custom {
         let proposed = self.call(log, &mut none, |core, view, _| core.propose(size, view));
         let (index, term) = proposed.map_err(|error| match error {
             ProposeError::NotLeader(_) => Refused::NotLeader(self.not_leader()),
+            ProposeError::TooLarge => Refused::TooLarge,
             ProposeError::Backpressure(Backpressure::InFlightBytes) => {
                 Refused::Backpressure(Limit::InFlightBytes)
             }

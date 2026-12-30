@@ -22,13 +22,15 @@ use crate::consensus::{
     ConfigError as CoreConfigError, LAN_DEDICATED, LAN_SHARED, SAME_HOST, TimeoutProfile,
 };
 use crate::custom::{Custom, StartError};
-use crate::driver::{ConsensusCore, Limits, NodeId};
+use crate::driver::{ConsensusCore, Limit, Limits, LogView, NodeId, Refused};
 use crate::guards::Lease;
 use crate::node::{
-    Answer, ClusterNode, Delivery, NodeError, Outbox, Storage, TimedConfig, TimedMessage, TimedNode,
+    Answer, ClusterNode, Delivery, NodeError, Outbox, Proposer, Storage, TimedConfig, TimedMessage,
+    TimedNode,
 };
-use crate::service::ServiceSnapshot;
-use crate::service::{ClusteredService, ContainerConfig, Context};
+use crate::peer_codec::{LARGEST_FRAME, LEAST_LARGEST_FRAME, MAX_ENTRY_PAYLOAD};
+use crate::service::{ClusteredService, ContainerConfig, Context, CoreRefused};
+use crate::service::{Propose, ServiceSnapshot};
 use crate::snapshot::SnapshotConfig;
 use crate::timed::{ClockError, ClockSample, TimedCore};
 use crate::{DedupConfig, Request};
@@ -138,6 +140,7 @@ fn config(profile: TimeoutProfile) -> TimedConfig {
     TimedConfig {
         profile,
         limits: Limits::W2,
+        largest_frame: LARGEST_FRAME,
         container: ContainerConfig::default().with_dedup(DedupConfig::default().with_sessions(4)),
     }
 }
@@ -191,6 +194,8 @@ struct Cluster {
     leader_changes: u32,
     last_leader: Option<NodeId>,
     sequence: u64,
+    /// The most entries of an append that was delivered.
+    longest_append: usize,
 }
 
 impl Cluster {
@@ -216,6 +221,7 @@ impl Cluster {
             leader_changes: 0,
             last_leader: None,
             sequence: 0,
+            longest_append: 0,
         }
     }
 
@@ -249,6 +255,9 @@ impl Cluster {
     }
 
     fn deliver(&mut self, from: NodeId, to: NodeId, message: TimedMessage) {
+        if let Delivery::Core(core) = &message {
+            self.longest_append = self.longest_append.max(core.entries.len());
+        }
         let mut out = Vec::new();
         self.nodes[to as usize].deliver(from, message, &mut out);
         self.send(to, out);
@@ -449,10 +458,124 @@ fn a_refused_profile_membership_or_limit_writes_nothing() {
         refused(&with(|_| {}), vec![0, 1]),
         NodeError::Core(StartError::Config(CoreConfigError::VoterCount(2)))
     ));
-    assert!(matches!(
-        refused(&with(|config| config.limits.queue = 0), vec![0, 1, 2]),
-        NodeError::Core(_)
-    ));
+    // One below each least limit, and one past each end of the frame.
+    for (limit, least, set) in LEAST {
+        let mut low = smallest();
+        set(&mut low, least - 1);
+        assert!(matches!(
+            refused(&low, vec![0, 1, 2]),
+            NodeError::Core(StartError::Below { limit: found, least: named })
+                if found == limit && named == least
+        ));
+    }
+    for frame in [0, LEAST_LARGEST_FRAME - 1, LARGEST_FRAME + 1, usize::MAX] {
+        let mut config = smallest();
+        config.largest_frame = frame;
+        assert!(matches!(
+            refused(&config, vec![0, 1, 2]),
+            NodeError::Core(StartError::Frame(found)) if found == frame
+        ));
+    }
+}
+
+/// The least value of each limit: the longest entry is 65,581 bytes, and
+/// the log reads it in a frame of 36 more.
+type Least = (Limit, u64, fn(&mut TimedConfig, u64));
+const LEAST: [Least; 4] = [
+    (Limit::InFlightEntries, 1, |config, value| {
+        config.limits.in_flight_entries = value;
+    }),
+    (Limit::InFlightBytes, 65_581, |config, value| {
+        config.limits.in_flight_bytes = value;
+    }),
+    (Limit::Queue, 1, |config, value| config.limits.queue = value),
+    (Limit::LogRead, 65_617, |config, value| {
+        config.limits.log_read_bytes = value;
+    }),
+];
+
+/// The smallest configuration that a start takes.
+fn smallest() -> TimedConfig {
+    let mut config = config(SAME_HOST);
+    config.largest_frame = LEAST_LARGEST_FRAME;
+    for (_, least, set) in LEAST {
+        set(&mut config, least);
+    }
+    config
+}
+
+#[test]
+fn the_longest_command_commits_under_the_smallest_configuration() {
+    let mut cluster = Cluster::new(&smallest(), Order::AfterAllTick);
+    let (leader, epoch) = cluster.register();
+    let command = vec![7; crate::service::MAX_COMMAND];
+    for _ in 0..3 {
+        assert_eq!(cluster.command(leader, epoch, &command), APPLIED);
+        cluster.run(40);
+    }
+    // A follower that comes back gets them from the leader's log.
+    let away = (leader + 1) % 3;
+    cluster.down = Some(away);
+    for _ in 0..3 {
+        assert_eq!(cluster.command(leader, epoch, &command), APPLIED);
+        cluster.run(40);
+    }
+    cluster.down = None;
+    cluster.run(400);
+    for id in 0..3 {
+        assert_eq!(cluster.service(id).commands.len(), 6, "server {id}");
+    }
+}
+
+/// A server's window and queue bound what it sends and proposes. One with a
+/// window of one takes the appends of a leader with another.
+#[test]
+fn an_append_of_64_entries_is_taken_whatever_the_window_of_its_receiver() {
+    let root = Root::new();
+    let nodes = (0..3)
+        .map(|id| {
+            let config = if id == 0 {
+                smallest()
+            } else {
+                config(SAME_HOST)
+            };
+            Node::Timed(create(&root, id, &config).unwrap())
+        })
+        .collect();
+    let mut cluster = Cluster::of(root, nodes, Order::AfterAllTick);
+    cluster.down = Some(0);
+    let (leader, epoch) = cluster.register();
+    for _ in 0..200 {
+        assert_eq!(cluster.command(leader, epoch, b"x"), APPLIED);
+    }
+    cluster.down = None;
+    cluster.longest_append = 0;
+    cluster.run(600);
+    assert_eq!(cluster.longest_append, 64);
+    assert_eq!(cluster.leader(), Some(leader));
+    assert_eq!(cluster.service(0), cluster.service(leader));
+    assert_eq!(cluster.service(0).commands.len(), 200);
+}
+
+/// An entry that no server can send to another is refused as that, and not
+/// as a leader's lack of room; the node stays as it was.
+#[test]
+fn an_entry_too_long_to_send_is_refused_for_good() {
+    let mut cluster = Cluster::new(&config(SAME_HOST), Order::AfterAllTick);
+    let (leader, epoch) = cluster.register();
+    let node = &mut cluster.nodes[leader as usize].timed().node;
+    let base = node.base;
+    let (core, log) = node.running.as_mut().unwrap();
+    let before = core.received();
+    let mut view = LogView::new(log).with_base(base);
+    let long = vec![0; MAX_ENTRY_PAYLOAD + 1];
+    assert_eq!(core.propose_slice(&long, &mut view), Err(Refused::TooLarge));
+    assert_eq!(
+        Proposer::new(core, &mut view).propose_slice(&long),
+        Err(CoreRefused::TooLarge)
+    );
+    assert_eq!(core.received(), before);
+    assert_eq!(cluster.command(leader, epoch, b"x"), APPLIED);
 }
 
 /// A profile whose tick is not a millisecond: the ticks are its own, and

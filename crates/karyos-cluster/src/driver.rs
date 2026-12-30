@@ -497,6 +497,9 @@ pub enum Refused {
     /// Taking it would pass a declared limit: typed, so the client knows
     /// to retry, and nothing is dropped silently.
     Backpressure(Limit),
+    /// The entry is larger than the core can ever send: no retry and no
+    /// other server takes it.
+    TooLarge,
 }
 
 impl From<NotLeader> for Refused {

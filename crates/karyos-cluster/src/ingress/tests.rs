@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::log::Entry;
-use crate::service::{Applied, ContainerConfig, Context};
+use crate::service::{Applied, ContainerConfig, Context, CoreRefused};
 
 /// A service that replies nothing: the ingress never reaches it.
 #[derive(Debug, Default)]
@@ -44,9 +44,9 @@ struct Recorder {
 }
 
 impl Propose for Recorder {
-    fn propose(&mut self, payload: Vec<u8>) -> Result<(), NotLeader> {
+    fn propose(&mut self, payload: Vec<u8>) -> Result<(), CoreRefused> {
         if self.follower {
-            return Err(NotLeader::new(Some(2)));
+            return Err(NotLeader::new(Some(2)).into());
         }
         self.proposed.push(payload);
         Ok(())
@@ -240,8 +240,8 @@ fn a_request_from_another_client_or_route_is_refused_before_admission() {
 struct Plain;
 
 impl Propose for Plain {
-    fn propose(&mut self, _: Vec<u8>) -> Result<(), NotLeader> {
-        Err(NotLeader::new(Some(2)))
+    fn propose(&mut self, _: Vec<u8>) -> Result<(), CoreRefused> {
+        Err(NotLeader::new(Some(2)).into())
     }
 }
 

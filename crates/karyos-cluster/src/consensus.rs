@@ -50,6 +50,11 @@
 //! written under a larger limit may hold: it is sent alone, into an empty
 //! window, so replication cannot stall on it.
 //!
+//! [`AppendLimits`], where they are declared, bound each append itself: it
+//! takes the longest prefix whose frame can be sent. They are checked before
+//! the send is recorded, and nothing waives them. An append received is not
+//! held to them, nor to this server's own window.
+//!
 //! A leader also bounds the entries clients may add while uncommitted
 //! (the request queue): a new leader's no-op and the entries it inherits
 //! are not refused, since refusing them would stall the very commits that
@@ -317,6 +322,44 @@ pub struct Limits {
     pub read_bytes: u64,
 }
 
+/// What one append may hold, so that its frame can be sent and received
+/// (ADR-0152 section 7). The core knows no encoding: these are its numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppendLimits {
+    /// Its entries.
+    pub entries: u64,
+    /// The payload of one entry.
+    pub payload: u64,
+    /// The payloads of all.
+    pub payloads: u64,
+    /// The bytes of its frame before the first entry.
+    pub head: u64,
+    /// The bytes of its frame for each entry, beside the payload.
+    pub entry_head: u64,
+    /// Its frame.
+    pub frame: u64,
+}
+
+impl AppendLimits {
+    /// Whether an append of `entries` entries with `payloads` bytes in all
+    /// keeps the limits. Each payload is held to its own limit apart.
+    const fn admits(&self, entries: u64, payloads: u64) -> bool {
+        if entries > self.entries || payloads > self.payloads {
+            return false;
+        }
+        let Some(heads) = entries.checked_mul(self.entry_head) else {
+            return false;
+        };
+        let Some(before) = self.head.checked_add(heads) else {
+            return false;
+        };
+        match before.checked_add(payloads) {
+            Some(frame) => frame <= self.frame,
+            None => false,
+        }
+    }
+}
+
 /// Which limit refused a proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backpressure {
@@ -337,6 +380,9 @@ pub enum ProposeError {
     NotLeader(NotLeader),
     /// A flow limit is reached; retry after commits.
     Backpressure(Backpressure),
+    /// The entry is larger than an append can ever hold
+    /// ([`AppendLimits::payload`]): no retry and no other server takes it.
+    TooLarge,
 }
 
 /// Why a membership change is refused ([`Core::propose_change`]).
@@ -494,6 +540,7 @@ pub struct Config {
     batch: u64,
     seed: u64,
     limits: Limits,
+    append: Option<AppendLimits>,
 }
 
 impl Config {
@@ -589,6 +636,7 @@ impl Config {
                 reads: u64::MAX,
                 read_bytes: u64::MAX,
             },
+            append: None,
         })
     }
 
@@ -608,6 +656,27 @@ impl Config {
             return Err(ConfigError::Limits);
         }
         self.limits = limits;
+        Ok(self)
+    }
+
+    /// The same configuration with appends held to `append`, beside the flow
+    /// limits, which it is checked against: call it after
+    /// [`Config::with_limits`]. Without it an append has no limit of its own
+    /// but the batch.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Limits`] when an append of one entry with the largest
+    /// payload does not keep `append`, or could never be sent under the flow
+    /// limits.
+    pub const fn with_append_limits(mut self, append: AppendLimits) -> Result<Self, ConfigError> {
+        if !append.admits(1, append.payload)
+            || append.payload > self.limits.in_flight_bytes
+            || append.payload > self.limits.read_bytes
+        {
+            return Err(ConfigError::Limits);
+        }
+        self.append = Some(append);
         Ok(self)
     }
 
@@ -987,6 +1056,7 @@ impl Core {
         let (index, term) = self.propose(size, log).map_err(|error| match error {
             ProposeError::NotLeader(not_leader) => ChangeError::NotLeader(not_leader),
             ProposeError::Backpressure(limit) => ChangeError::Backpressure(limit),
+            ProposeError::TooLarge => ChangeError::Invalid,
         })?;
         let based = Based::new(log, self.base);
         // The errata: an entry of its own term committed first, and one
@@ -1255,6 +1325,13 @@ impl Core {
             Role::PreCandidate | Role::Candidate => {
                 return Err(ProposeError::NotLeader(NotLeader { leader: None }));
             }
+        }
+        if self
+            .config
+            .append
+            .is_some_and(|append| size > append.payload)
+        {
+            return Err(ProposeError::TooLarge);
         }
         let limits = self.config.limits;
         if size > limits.in_flight_bytes {
@@ -1767,6 +1844,16 @@ impl Core {
             let (Some(size), Some(read)) = (log.size(index), log.cost(index)) else {
                 break;
             };
+            // What no frame can hold, before the exception below: that one
+            // is for the window only.
+            if let Some(append) = self.config.append
+                && (size > append.payload
+                    || bytes
+                        .checked_add(size)
+                        .is_none_or(|payloads| !append.admits(entries + 1, payloads)))
+            {
+                break;
+            }
             let total = peer.bytes.saturating_add(bytes).saturating_add(size);
             // An entry larger than the whole window goes alone into an
             // empty one (see the module notes).

@@ -276,6 +276,7 @@ fn a_recorded_log_and_snapshot_keep_their_bytes_and_replay_the_same() {
             &TimedConfig {
                 profile: SAME_HOST,
                 limits: Limits::W2,
+                largest_frame: karyos_cluster::peer_codec::LARGEST_FRAME,
                 container: container(),
             },
             Storage {

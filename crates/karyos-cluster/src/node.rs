@@ -78,7 +78,7 @@ use karyos_archive::disk::Disk;
 use karyos_archive::segment::Geometry;
 
 use crate::consensus::TimeoutProfile;
-use crate::custom::{Custom, StartError};
+use crate::custom::{CoreSettings, Custom, StartError};
 use crate::dedup::{ConfigError, Outcome, Request};
 use crate::driver::{
     Change, ConsensusCore, Detail, DriveError, DriveFault, Limits, LogView, NodeId, ReadyBuf,
@@ -92,8 +92,8 @@ use crate::guards::{GuardEffect, GuardEntry, GuardTable};
 use crate::log::{DEFAULT_SEAL_INTERVAL_NS, HoldSource};
 use crate::membership::{Membership, MembershipEntry};
 use crate::service::{
-    Applied, ApplyError, ClusteredService, ComposeError, ContainerConfig, CoreRefusal, Envelope,
-    NotLeader, Propose, ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot,
+    Applied, ApplyError, ClusteredService, ComposeError, ContainerConfig, CoreRefusal, CoreRefused,
+    Envelope, NotLeader, Propose, ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot,
     SessionBounds,
 };
 use crate::snapshot::{
@@ -143,6 +143,9 @@ pub enum GuardProposal {
     /// The entry does not encode.
     #[error("the guard entry does not encode: {0:?}")]
     Encode(karyos_codec::CodecError),
+    /// The entry is larger than any server can send to another.
+    #[error("the guard entry is too large")]
+    TooLarge,
 }
 
 /// The longest a committed tail waits unsealed by default, in ticks.
@@ -403,19 +406,20 @@ impl<C: ConsensusCore> Propose for Proposer<'_, '_, C> {
         self.core.leads()
     }
 
-    fn propose(&mut self, payload: Vec<u8>) -> Result<(), NotLeader> {
+    fn propose(&mut self, payload: Vec<u8>) -> Result<(), CoreRefused> {
         self.propose_slice(&payload)
     }
 
-    fn propose_slice(&mut self, payload: &[u8]) -> Result<(), NotLeader> {
+    fn propose_slice(&mut self, payload: &[u8]) -> Result<(), CoreRefused> {
         self.core
             .propose_slice(payload, self.log)
             .map_err(|refused| match refused {
-                Refused::NotLeader(refused) => NotLeader::new(refused.leader.map(u64::from)),
+                Refused::NotLeader(refused) => NotLeader::new(refused.leader.map(u64::from)).into(),
+                Refused::TooLarge => CoreRefused::TooLarge,
                 // The delivery cases declare no limits, so a core never
                 // pushes back here; were it to, the container retries as
                 // it does for a leader it does not know.
-                Refused::Backpressure(_) => NotLeader::new(None),
+                Refused::Backpressure(_) => NotLeader::new(None).into(),
             })
     }
 }
@@ -524,15 +528,14 @@ impl HoldSource for Hold<'_> {
 enum Start<C> {
     Harness,
     Timed {
-        profile: TimeoutProfile,
-        limits: Limits,
+        settings: CoreSettings,
         recover: RecoverTimed<C>,
     },
 }
 
 /// [`TimedCore::recover_timed`].
 type RecoverTimed<C> =
-    fn(NodeId, &[NodeId], (&TimeoutProfile, &Limits), &mut LogView<'_>) -> Result<C, StartError>;
+    fn(NodeId, &[NodeId], &CoreSettings, &mut LogView<'_>) -> Result<C, StartError>;
 
 impl<C: ConsensusCore> Start<C> {
     fn recover(
@@ -543,11 +546,7 @@ impl<C: ConsensusCore> Start<C> {
     ) -> Result<C, StartError> {
         match self {
             Self::Harness => Ok(C::recover(id, peers, log)),
-            Self::Timed {
-                profile,
-                limits,
-                recover,
-            } => recover(id, peers, (profile, limits), log),
+            Self::Timed { settings, recover } => recover(id, peers, settings, log),
         }
     }
 
@@ -1093,7 +1092,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         }
         Proposer::new(core, &mut LogView::new(log).with_base(base))
             .propose(payload)
-            .map_err(GuardProposal::NotLeader)
+            .map_err(|refused| match refused {
+                CoreRefused::NotLeader(refused) => GuardProposal::NotLeader(refused),
+                CoreRefused::TooLarge => GuardProposal::TooLarge,
+            })
     }
 
     /// Holds the application of committed entries from index `from` on
@@ -1273,8 +1275,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 return;
             }
             // A message schema 2 refuses (a zero client or epoch, a command
-            // too long) is never proposed, and is not answered.
-            Err(ProposeRefused::Codec(_)) => return,
+            // too long) is never proposed, and is not answered; nor is one
+            // that no server can send to another.
+            Err(ProposeRefused::Codec(_) | ProposeRefused::TooLarge) => return,
             Err(ProposeRefused::NotLeader(refused)) => {
                 refused.leader.and_then(|leader| u32::try_from(leader).ok())
             }
@@ -2202,10 +2205,26 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
 pub struct TimedConfig {
     /// The tick, the election timeouts and the heartbeat.
     pub profile: TimeoutProfile,
-    /// The core's limits.
+    /// The core's limits, this server's own. A start refuses the ones under
+    /// which an entry of the longest payload could never be sent.
     pub limits: Limits,
+    /// The largest frame it sends to another server, this server's own:
+    /// from [`LEAST_LARGEST_FRAME`](crate::peer_codec::LEAST_LARGEST_FRAME)
+    /// to [`LARGEST_FRAME`](crate::peer_codec::LARGEST_FRAME) bytes. An
+    /// append takes as many entries as fit it. It receives any legal frame.
+    pub largest_frame: usize,
     /// The service container's.
     pub container: ContainerConfig,
+}
+
+impl TimedConfig {
+    const fn core(&self) -> CoreSettings {
+        CoreSettings {
+            profile: self.profile,
+            limits: self.limits,
+            largest_frame: self.largest_frame,
+        }
+    }
 }
 
 /// A node that a host runs on its two clocks (karyos#1723; section 4 of
@@ -2376,14 +2395,13 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
     /// The clock of `config`, once the core takes its configuration.
     fn check(id: NodeId, peers: &[NodeId], config: &TimedConfig) -> Result<TickClock, NodeError> {
         let clock = TickClock::new(&config.profile)?;
-        let _ = Custom::configure(id, peers, &config.limits, &config.profile)?;
+        let _ = Custom::configure(id, peers, &config.core())?;
         Ok(clock)
     }
 
     fn start(config: &TimedConfig) -> Start<Custom> {
         Start::Timed {
-            profile: config.profile,
-            limits: config.limits,
+            settings: config.core(),
             recover: Custom::recover_timed,
         }
     }
