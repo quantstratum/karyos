@@ -798,9 +798,13 @@ fn a_container_that_stops_leaves_unknown_outcomes() {
     assert_eq!(one.node.left().outcomes, 0);
     one.cap = u64::MAX;
     one.last = [last; 4];
-    while one.node.node().halted().is_none() {
+    for _ in 0..5_000 {
+        if one.node.node().halted().is_some() {
+            break;
+        }
         one.run(1);
     }
+    assert!(one.node.node().halted().is_some(), "it does not stop");
     assert_eq!((one.node.left().outcomes, one.commands()), (2, 1));
     assert!(one.leads());
     assert_eq!(

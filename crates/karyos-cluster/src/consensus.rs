@@ -108,8 +108,11 @@
 //! their timeouts pass. If it left earlier, a server with a shorter log would
 //! need its vote and not get it. It waits for [`WITHDRAW_CHECKS`] quorum checks
 //! at most. While a quorum has not withdrawn, one of it can always be elected.
-//! Past that, a server that did not answer and lacks entries that the withdrawn
-//! ones hold cannot win until one of them is recovered again.
+//! Past that, a server that lacks entries that the withdrawn ones hold cannot win
+//! until one of them is recovered again: one that did not answer, and also one
+//! that answered at every check and did not catch up in time. The bound is a trade:
+//! without it the leader could bring that one up to its log, and with a voter
+//! that never catches up it would lead for ever and take nothing.
 //!
 //! A node takes an append of at least its own term from any sender, in
 //! its configuration or not, as from that term's leader, so a leader
@@ -1298,7 +1301,8 @@ impl Core {
     /// this core: its container stopped (karyos#1748). A candidate gives up at
     /// once, and a leader at a quorum check of [`Core::tick`], once every other
     /// voter that answers it holds its whole log, or at the check number
-    /// [`WITHDRAW_CHECKS`]. Until then it replicates, and its driver proposes
+    /// [`WITHDRAW_CHECKS`], also if a voter that answers has not caught up by
+    /// then. Until then it replicates, and its driver proposes
     /// nothing. It votes and acknowledges as before. Again, it changes nothing.
     pub fn withdraw(&mut self) {
         if self.withdrawn.is_some() {
