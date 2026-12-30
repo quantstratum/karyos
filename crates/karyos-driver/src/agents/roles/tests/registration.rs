@@ -2602,3 +2602,106 @@ fn a_multi_destination_membership_holds_every_destination_pending() {
     let membership = small.publications[0].membership().unwrap().config();
     assert_eq!(membership.max_pending, 16, "the default stays");
 }
+
+/// Two authenticated subscriptions that register one receiver at one
+/// publisher name one boot id in their REGISTERs. Once one of them is
+/// answered neither registers, until its image has gone.
+#[test]
+fn a_registration_never_replaces_another_of_its_receiver() {
+    use super::super::receive_auth::SubscriptionAuth;
+    use crate::sessions::receive::{AnswerOutcome, BindingKey, ReadyOutcome};
+
+    let config = AgentConfig::default();
+    let interval = config.setup_interval;
+    let (_sender, mut role) = receiver_with(config);
+    let (events, _link) = event_ring();
+    let control: SocketAddr = "10.0.0.9:5000".parse().unwrap();
+    let key = |name: &str, purpose: &str, body: &str| {
+        let text = format!(
+            "format=karyos-wire-key-v1\nkey_id={}\nfile_epoch=1\npurpose={purpose}\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret={}\n{body}",
+            &name[..1],
+            "33".repeat(32)
+        );
+        crate::wire_keys::parse(name, text.as_bytes()).unwrap()
+    };
+    let stream = alias().stream_id;
+    let channel = key(
+        "3-1.key",
+        "channel",
+        &format!("channel_id=7\nstream_id={stream}\n"),
+    );
+    let pairwise = key("9-1.key", "pairwise", "receiver_id=42\npublisher_id=5\n");
+    let (replies, _keep) =
+        super::super::super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(8).unwrap());
+    for endpoint in [EndpointId(1), EndpointId(2)] {
+        let _ = role.command(AgentCommand::<Os>::AddSubscription {
+            reply: replies.reserve().unwrap(),
+            endpoint,
+            stream_id: stream,
+            max_term_length: 1 << 20,
+            reliable: true,
+            multicast: false,
+            control_group: None,
+            identity: receiver_42(),
+            conflated: None,
+            solicit_from: None,
+            declared_paths: false,
+            register_at: Some((control, std::sync::Arc::default())),
+            path_skew: None,
+        });
+        role.authenticate_subscription(
+            SubscriptionAuth::new(endpoint, alias(), &channel, &pairwise, 42).unwrap(),
+        );
+    }
+    for step in 0..40 {
+        role.send_registers(&events, T0 + step * interval);
+    }
+    let sent = role.registered_boot_ids();
+    assert!(sent.len() > 4, "{sent:?}");
+    assert!(sent.iter().all(|boot_id| *boot_id == sent[0]), "{sent:?}");
+    assert_ne!(sent[0], role.sessions.boot_id());
+
+    let now = T0 + 40 * interval;
+    let mut first = intake(&mut role, &events, now);
+    first.role.verified_setup = true;
+    first.control(control, announce_of_stream());
+    let (_, boot_id, nonce) = role.pairs_sent()[0];
+    assert_eq!(boot_id, sent[0]);
+    let binding = BindingKey {
+        endpoint: EndpointId(1),
+        source: control,
+        alias: alias(),
+    };
+    let answer = karyos_protocol::network::SetupAnswer {
+        alias: alias(),
+        identity: identity(),
+        term: karyos_protocol::network::TermParams {
+            term_length: 65_536,
+            initial_term_id: 9,
+            mtu: 1408,
+        },
+        challenge: ChallengeBlock {
+            receiver_boot_id: boot_id,
+            nonce,
+        },
+        joins: karyos_protocol::network::Lanes::new(&[0]).unwrap(),
+    };
+    let outcome = role.sessions.answer(binding, &answer, now, || true);
+    let AnswerOutcome::CreateImage { slot, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    for step in 41..80 {
+        assert_eq!(role.send_registers(&events, T0 + step * interval), 0);
+    }
+    let ReadyOutcome::Installed(image) = role.sessions.image_ready(slot, now) else {
+        panic!("not installed");
+    };
+    for step in 81..120 {
+        assert_eq!(role.send_registers(&events, T0 + step * interval), 0);
+    }
+    assert!(role.sessions.retire(image, now));
+    assert!(role.send_registers(&events, T0 + 120 * interval) > 0);
+    let next = role.registered_boot_ids().split_off(sent.len());
+    assert!(next.iter().all(|boot_id| *boot_id == next[0]), "{next:?}");
+    assert_ne!(next[0], sent[0]);
+}

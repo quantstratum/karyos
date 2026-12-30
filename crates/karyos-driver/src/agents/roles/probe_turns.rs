@@ -10,7 +10,7 @@
 //! spends it on the probe that has been due for longest. A path that has sent one
 //! joins again behind those that wait, and a new path has no priority.
 
-use karyos_protocol::network::{Control, Receiver, Rttm, RttmKind};
+use karyos_protocol::network::{Control, Rttm, RttmKind};
 use karyos_sys::host_clock::age_ns;
 use karyos_sys::rate_limit::{Rate, RateLimiter, RatePolicy};
 
@@ -130,9 +130,9 @@ pub(super) fn request<T: StreamTerms>(
     image: &mut Installed<T>,
     (key, path): (&BindingKey, usize),
     endpoint: EndpointId,
-    receiver_boot_id: [u64; 2],
     now: u64,
 ) -> Option<ControlItem> {
+    let receiver = image.receiver();
     let probe = image.probes.get_mut(path)?;
     let due = image.rtt.due(path, now)?;
     probe.pending = Some(due);
@@ -142,10 +142,7 @@ pub(super) fn request<T: StreamTerms>(
         control: Control::Rttm(Rttm {
             alias: image.key.alias,
             identity: image.identity,
-            receiver: Receiver {
-                receiver_boot_id,
-                receiver_id: image.receiver_id,
-            },
+            receiver,
             probe_id: due.probe_id,
             kind: RttmKind::Request,
         }),
@@ -198,7 +195,6 @@ impl<T: StreamTerms> ReceiverRole<T> {
             }
         }
         turns.due.sort_unstable();
-        let receiver_boot_id = sessions.boot_id();
         let mut sent = 0u32;
         for at in 0..turns.due.len() {
             let Some(due) = turns.due.get(at).copied() else {
@@ -216,7 +212,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 continue;
             }
             let on = (&key, due.path);
-            let Some(item) = request(image, on, control, receiver_boot_id, now) else {
+            let Some(item) = request(image, on, control, now) else {
                 continue;
             };
             let posted = to_sender.try_post(item).is_ok();

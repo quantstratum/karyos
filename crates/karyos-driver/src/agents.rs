@@ -2640,6 +2640,12 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
         self.role.counters()
     }
 
+    /// The sender role (tests).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn role_mut(&mut self) -> &mut roles::SenderRole<T> {
+        &mut self.role
+    }
+
     /// The driver's dynamic registration counters (tests).
     #[cfg(test)]
     pub(crate) fn registration_counters(&self) -> crate::sessions::register::RegistrationCounters {
@@ -2684,6 +2690,12 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn path_samples(&self) -> Vec<usize> {
         self.role.path_samples(None)
+    }
+
+    /// The receiver role (tests).
+    #[cfg(test)]
+    pub(crate) fn role_mut(&mut self) -> &mut roles::ReceiverRole<T> {
+        &mut self.role
     }
 
     /// Loses the first arrival of the DATA at each first term offset of

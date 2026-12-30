@@ -1314,12 +1314,17 @@ fn inv_r5_an_authenticated_lifecycle_refuses_every_stale_or_foreign_response() {
     else {
         panic!("rebound");
     };
-    assert_eq!(new_boot, rig.agents.receiver.role.boot_id());
     assert_ne!(new_boot, boot);
     // The new establishment completes (its first SM) before the replay.
     for _ in 0..200 {
         rig.round(true);
     }
+    let image = rig.events.iter().rev().find_map(|event| match event {
+        ImageEvent::Installed { slot, .. } => Some(*slot),
+        _ => None,
+    });
+    let receiver = rig.agents.receiver.role.receiver_of(image.unwrap());
+    assert_eq!(new_boot, receiver.receiver_boot_id);
     let state = key_state(&rig);
     let retired = refused_for(&rig, AuthReason::Retired);
     challenge_a(&mut rig, b_at, &original, 20);

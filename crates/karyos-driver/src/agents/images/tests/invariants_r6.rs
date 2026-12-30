@@ -182,7 +182,7 @@ fn inv_r6_a_wire_ack_is_bounded_by_the_real_joins_and_highs() {
         outbound.submitted_high(1).unwrap(),
     ];
     assert!(highs[0] > joins[0], "{highs:?} {joins:?}");
-    let boot = rig.agents.receiver.role.boot_id();
+    let boot = rig.agents.receiver.role.receiver_of(slot).receiver_boot_id;
     let mut seal = rig.agents.receiver.role.image_sealer(slot).unwrap();
     let source = rig.endpoints.local_address(b).unwrap();
     let mut send = |rig: &mut Rig, lanes: [(u64, u64); 2]| {

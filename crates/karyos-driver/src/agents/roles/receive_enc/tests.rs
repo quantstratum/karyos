@@ -742,6 +742,8 @@ fn a_vm_generation_change_closes_every_image_and_redraws_the_boot_id() {
         mtu: 1408,
         initial_term_id: 0,
         joins: karyos_protocol::network::Lanes::new(&[0]).unwrap(),
+        boot_id: role.sessions.boot_id(),
+        ended: false,
         nonce: NONCE,
         enc: Some(enc_answer(2, 0, NONCE)),
         floor: None,

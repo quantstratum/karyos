@@ -47,7 +47,7 @@ fn sorted(mut addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
 }
 
 /// Runs `rig` until each of the first `paths` paths of `slot` has a sample.
-fn sampled(rig: &mut Rig, slot: SlotRef, paths: usize) {
+pub(super) fn sampled(rig: &mut Rig, slot: SlotRef, paths: usize) {
     rig.until(true, |rig| {
         let samples = rig.agents.receiver.role.path_samples(Some(slot));
         samples.iter().take(paths).all(|samples| *samples > 0)
@@ -276,7 +276,7 @@ fn a_nak_route_fault_resets_the_control_endpoint() {
 
 /// Closes the control endpoint of `rig` for good and tells the receiver, as the
 /// driver does. Returns the address it had.
-fn fail_control(rig: &mut Rig) -> SocketAddr {
+pub(super) fn fail_control(rig: &mut Rig) -> SocketAddr {
     let failed = rig.solicit.unwrap();
     let address = at(rig, failed);
     rig.endpoints.retire(&rig.links, failed).unwrap();
@@ -297,7 +297,7 @@ fn installed(rig: &Rig) -> usize {
     rig.events.iter().filter(installed).count()
 }
 
-fn tell(rig: &mut Rig, failed: EndpointId, news: ControlNews) {
+pub(super) fn tell(rig: &mut Rig, failed: EndpointId, news: ControlNews) {
     rig.links
         .receiver
         .post(|reply| AgentCommand::ControlEndpoint {
@@ -311,7 +311,7 @@ fn tell(rig: &mut Rig, failed: EndpointId, news: ControlNews) {
 
 /// Opens an endpoint at `address` and gives it to the receiver in place of the
 /// one that failed.
-fn replace_control(rig: &mut Rig, address: SocketAddr) -> EndpointId {
+pub(super) fn replace_control(rig: &mut Rig, address: SocketAddr) -> EndpointId {
     let failed = rig.solicit.unwrap();
     let request = EndpointRequest::new(address);
     let new = rig.endpoints.open(&rig.links, request).unwrap();
