@@ -45,7 +45,8 @@
 //!   whether it is paid or exempt, can be paid now, or cannot
 //!   ([`LaneGate::rate`]).
 //!   Tokens are reserved when an exposure is permitted and kept once the
-//!   head is reported submitted (or unknown, which may have left). A head
+//!   head is reported submitted (or unknown, which may have left), and while
+//!   its report is missing or contradicts the record (karyos#1736). A head
 //!   exposed again while pending is not charged twice; a head that left
 //!   without exposure, or that an abort or a reopen drops unexposed, gets its
 //!   tokens back. One that a reopen drops after its exposure and before its
@@ -1538,28 +1539,22 @@ impl GuardGate {
     }
 
     /// `index`'s incarnation aborts for good, once, with `cause`; the
-    /// tokens of its heads, which will never be sent, come back. That
-    /// includes a head exposed but not reported yet: an abort denies every
-    /// later exposure, and a submission the backend still reports keeps
-    /// its position counted (`left`) but not its refunded charge, so the
-    /// bucket errs generous by at most the heads in flight at the close.
-    ///
-    /// Over several destinations such a head keeps its charge (ADR-0151,
-    /// section 6): its report, or what takes it back, decides.
+    /// tokens of its heads that were not exposed, which will never be sent,
+    /// come back. A head exposed and not reported yet may have left, so it
+    /// keeps its charge: its report, or what takes it back, decides
+    /// (karyos#1736; ADR-0151, section 6).
     fn abort(&mut self, index: usize, cause: AbortCause) {
-        let seated = self.seats.is_some();
         if let Some(state) = self.lanes.get_mut(index)
             && state.aborting.is_none()
         {
             state.aborting = Some(cause);
             for charge in &mut state.charges {
                 let end = charge.head.end;
-                let exposed = seated
-                    && state
-                        .heads
-                        .iter()
-                        .flatten()
-                        .any(|entry| entry.exposed && entry.head.end == end);
+                let exposed = state
+                    .heads
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.exposed && entry.head.end == end);
                 if !charge.sent && !exposed {
                     refund(&mut self.limiter, charge);
                 }
@@ -2297,13 +2292,12 @@ impl LaneGate for GuardGate {
             // The records diverged: the lane cannot be trusted any more, and
             // the item's fate is unknown, so it stays in flight until a
             // reopen, as an `Unknown` one does. Nothing the lane staged can
-            // be trusted as unsent any more. Over several destinations its
-            // charge stays with it.
+            // be trusted as unsent any more. Its charge stays with it.
             if let Some(charge) = settle(
                 &mut self.limiter,
                 charges,
                 entry.head.end,
-                seat.is_some(),
+                true,
                 Fate::MaybeSent,
             ) {
                 frontier.decided(&charge, aborting.is_some(), false);

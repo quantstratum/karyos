@@ -291,12 +291,16 @@ impl LostRig {
 
     /// Resets the first endpoint.
     fn reset(&mut self) {
-        let (id, tx) = self.halves.remove(0);
-        let path = &mut self.paths[0];
+        self.reset_path(0);
+    }
+
+    fn reset_path(&mut self, index: usize) {
+        let (id, tx) = self.halves.remove(index);
+        let path = &mut self.paths[index];
         let rx = path.rx.take().unwrap();
         let (tx, rx) = path.backend.reset_halves(tx, rx, &config());
         path.rx = Some(rx);
-        self.halves.insert(0, (id, tx));
+        self.halves.insert(index, (id, tx));
     }
 }
 

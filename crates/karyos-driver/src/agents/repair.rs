@@ -1060,14 +1060,12 @@ fn submit_on<X: TxHalf>(
         conclusive &= outcome.is_none() && entry.ticket == ticket;
         outcome = Some(entry.outcome);
     }
-    // Over several destinations a copy may have left unless its own report, and no
-    // other, says what became of it (ADR-0151, 4.6). It is proven only if the gate
+    // A first exposure may have left unless its own report, and no other, says what
+    // became of it (karyos#1736; ADR-0151, 4.6). It is proven only if the gate
     // let it through too: a report that says that a denied copy left contradicts
     // the gate, which is a fault. A denied copy without any report did not leave.
     // The queue is not trusted until a reset, as after an unknown exposure.
-    if let Some(first) = gate.0
-        && first.guard.seated()
-    {
+    if let Some(first) = gate.0 {
         let permitted = std::mem::take(&mut first.permitted);
         let settled = conclusive
             && match outcome {

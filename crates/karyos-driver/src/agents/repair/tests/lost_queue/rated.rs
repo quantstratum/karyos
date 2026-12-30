@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A guard with a rate on one path and over redundant paths: when a repair keeps
-//! first sends waiting (karyos#1732).
+//! first sends waiting (karyos#1732), and what a datagram that may have left cost
+//! (karyos#1736).
 
 use super::*;
 
@@ -12,6 +13,20 @@ const SECOND: u64 = 1_000_000_000;
 /// third emptied the bucket.
 struct Rated {
     rig: LostRig,
+    word: Arc<karyos_client::HeapWords>,
+    /// How many messages there are.
+    count: u32,
+}
+
+/// Reports of a flush that do not say what became of the datagram.
+const REPORTS: [RepairFault; 3] = [RepairFault::Missing, RepairFault::Stray, RepairFault::Twice];
+
+/// What happens next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Close,
+    Send,
+    Reset,
 }
 
 impl Rated {
@@ -24,9 +39,14 @@ impl Rated {
             },
             bytes: None,
         };
-        let (spec, _) = guard_spec(&open_guard(), Some(policy));
+        let word = open_guard();
+        let (spec, _) = guard_spec(&word, Some(policy));
         rig.outbound.guard(spec, 0).unwrap();
-        let mut rated = Self { rig };
+        let mut rated = Self {
+            rig,
+            word,
+            count: 1,
+        };
         rated.publish(2);
         rated.rig.serve();
         assert_eq!(rated.sent(), 3);
@@ -34,7 +54,8 @@ impl Rated {
         rated
     }
 
-    fn publish(&mut self, count: usize) {
+    fn publish(&mut self, count: u32) {
+        self.count += count;
         for _ in 0..count {
             let _ = self.rig.log.publications[0]
                 .append(&[2; 1000], AppendOptions::default())
@@ -82,6 +103,55 @@ impl Rated {
         for path in &self.rig.paths {
             path.backend.device.lock().unwrap().repair_fault = Some(fault);
         }
+    }
+
+    /// What the next first send on every path meets.
+    fn first_send_fault(&self, fault: RepairFault) {
+        for path in &self.rig.paths {
+            // The queues of more than one frame are those of the lanes.
+            let mut device = path.backend.device.lock().unwrap();
+            let lanes: Vec<_> = device.rooms.iter().map(|(queue, _)| *queue).collect();
+            device.repairs = lanes;
+        }
+        self.fault(fault);
+    }
+
+    /// Both tokens are back.
+    fn refill(&mut self) {
+        self.rig.now += 2 * SECOND;
+        self.rig.cycle();
+        assert_eq!(self.tokens(), 2);
+    }
+
+    /// Goes on, up to a reset. One of the two tokens stays taken all the time, and
+    /// only a message that is sent for the first time takes the other one.
+    fn keeps_its_token(&mut self, next: Next, what: &str) {
+        let known = self.count;
+        assert_eq!(self.tokens(), 1, "{what}");
+        assert!(self.rig.outbound.needs_reset(), "{what}");
+        for next in [next, Next::Reset] {
+            self.go_on(next);
+            let new = self.rig.paths.iter().any(|path| {
+                let sent = path.sent.lock().unwrap();
+                sent.iter().any(|offset| *offset >= known * 1056)
+            });
+            assert_eq!(self.tokens(), 1 - u64::from(new), "{what}: {next:?}");
+        }
+    }
+
+    fn go_on(&mut self, next: Next) {
+        match next {
+            Next::Close => {
+                let _ = karyos_sys::guard::close(&self.word.words()[0]).unwrap();
+            }
+            Next::Send => self.publish(1),
+            Next::Reset => {
+                for path in 0..self.rig.paths.len() {
+                    self.rig.reset_path(path);
+                }
+            }
+        }
+        self.rig.serve();
     }
 }
 
@@ -148,5 +218,83 @@ fn a_repair_that_the_rate_cannot_pay_for_goes_before_first_sends() {
         rated.rig.now += SECOND;
         rated.rig.serve();
         assert_eq!(rated.sent(), 5, "{shape:?}: the first send");
+    }
+}
+
+/// karyos#1736: a first send that the gate let through, and whose report is missing,
+/// of another datagram or doubled on every path, may have left. Its token stays
+/// taken after a close, after the next send of the lane and after a reset.
+#[test]
+fn a_first_send_without_a_conclusive_report_keeps_its_token() {
+    for shape in [Shape::OnePath, Shape::TwoPaths] {
+        for fault in REPORTS {
+            for next in [Next::Close, Next::Send, Next::Reset] {
+                let what = format!("{shape:?} {fault:?} {next:?}");
+                let mut rated = Rated::new(shape);
+                // The first message is paid for too: a reset sends it again.
+                rated.refill();
+                rated.repair(0);
+                rated.refill();
+                rated.first_send_fault(fault);
+                rated.publish(1);
+                rated.rig.cycle();
+                assert_eq!(rated.sent(), 5, "{what}: it left");
+                rated.keeps_its_token(next, &what);
+            }
+        }
+    }
+}
+
+/// The same for a repair that is a first exposure.
+#[test]
+fn a_repair_without_a_conclusive_report_keeps_its_token() {
+    for shape in [Shape::OnePath, Shape::TwoPaths] {
+        for fault in REPORTS {
+            for next in [Next::Close, Next::Send, Next::Reset] {
+                let what = format!("{shape:?} {fault:?} {next:?}");
+                let mut rated = Rated::new(shape);
+                rated.refill();
+                rated.fault(fault);
+                rated.repair(0);
+                assert_eq!(rated.sent(), 4, "{what}: it left");
+                rated.keeps_its_token(next, &what);
+            }
+        }
+    }
+}
+
+/// A copy that is reported pending did not leave: its token comes back with it, as
+/// the close takes it back.
+#[test]
+fn a_first_send_that_comes_back_gives_its_token_back() {
+    for shape in [Shape::OnePath, Shape::TwoPaths] {
+        let mut rated = Rated::new(shape);
+        rated.refill();
+        rated.first_send_fault(RepairFault::Blocked);
+        rated.publish(1);
+        rated.rig.cycle();
+        assert_eq!(rated.sent(), 3, "{shape:?}: no room");
+        assert_eq!(rated.tokens(), 1, "{shape:?}: it is still to leave");
+        rated.go_on(Next::Close);
+        assert_eq!(rated.tokens(), 2, "{shape:?}");
+        assert_eq!(rated.sent(), 3, "{shape:?}");
+    }
+}
+
+/// A repair that the gate denied took no token. One that is reported as sent all the
+/// same may have left, and is a fault of its lane.
+#[test]
+fn a_denied_repair_that_may_have_left_is_a_fault() {
+    for (fault, faults) in [(RepairFault::Denied, 0), (RepairFault::DeniedSent, 1)] {
+        let mut rated = Rated::new(Shape::OnePath);
+        rated.refill();
+        rated.fault(fault);
+        let word = Some(Arc::clone(&rated.word));
+        rated.rig.paths[0].backend.device.lock().unwrap().closes = word;
+        rated.repair(0);
+        assert_eq!(rated.tokens(), 2, "{fault:?}");
+        let counts = rated.rig.outbound.guard_gate().unwrap().counts();
+        assert_eq!(counts.faults, faults, "{fault:?}");
+        assert_eq!(rated.rig.outbound.needs_reset(), faults == 1, "{fault:?}");
     }
 }

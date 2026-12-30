@@ -645,6 +645,21 @@ fn a_report_out_of_step_is_a_fault() {
     assert_eq!(f.gate.last_submitted(lane(0)), 0);
 }
 
+/// karyos#1736: the head that such a report was read for may have left, so its token
+/// stays taken, also after a reset. The other lane goes on and has one less.
+#[test]
+fn a_report_out_of_step_gives_no_tokens_back() {
+    let mut f = Fixture::new(2, Some(rate(1, 2)));
+    let (token, _, _) = f.stage(0);
+    let (_, _, other) = f.stage(1);
+    assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
+    f.gate.left(0, other, Left::Returned);
+    assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Fault));
+    assert_eq!(f.gate.message_tokens(), Some(1));
+    f.gate.reopen(&mut f.sender, 0, f.queues[0], false);
+    assert_eq!(f.gate.message_tokens(), Some(1));
+}
+
 /// The gate and the sender stay paired: lane counts at construction,
 /// records at each stage, and a reopen of both that refunds.
 #[test]
