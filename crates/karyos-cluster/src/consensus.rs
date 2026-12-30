@@ -108,11 +108,15 @@
 //! their timeouts pass. If it left earlier, a server with a shorter log would
 //! need its vote and not get it. It waits for [`WITHDRAW_CHECKS`] quorum checks
 //! at most. While a quorum has not withdrawn, one of it can always be elected.
-//! Past that, a server that lacks entries that the withdrawn ones hold cannot win
-//! until one of them is recovered again: one that did not answer, and also one
-//! that answered at every check and did not catch up in time. The bound is a trade:
-//! without it the leader could bring that one up to its log, and with a voter
-//! that never catches up it would lead for ever and take nothing.
+//! Past that, a server that has not withdrawn can win if its log is at least as
+//! current as those of a quorum, itself counted. It then brings the ones that lag
+//! up to its log, and no withdrawn server has to be recovered for that. If no
+//! server that has not withdrawn has such a log, for example because each of them
+//! lacks entries that every withdrawn one holds, nobody can win until a withdrawn
+//! one is recovered again. A server can lack them because it did not answer, and
+//! also because it answered at every check and did not catch up in time. The bound
+//! is a trade: without it the leader could bring that one up to its log, and with a
+//! voter that never catches up it would lead for ever and take nothing.
 //!
 //! A node takes an append of at least its own term from any sender, in
 //! its configuration or not, as from that term's leader, so a leader
