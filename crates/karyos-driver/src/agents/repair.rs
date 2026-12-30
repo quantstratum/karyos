@@ -44,8 +44,8 @@ use std::num::NonZeroU16;
 
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
-    ClaimError, Commit, Exposure, FlushRequest, GateDecision, PendingCause, SenderGate,
-    SenderToken, TxFrame, TxOptions, TxQueueId, TxReport,
+    ClaimError, Commit, FlushRequest, PendingCause, SenderToken, TxFrame, TxOptions, TxQueueId,
+    TxReport,
 };
 use karyos_io::lanes::routes::MAX_ROUTES;
 use karyos_protocol::frame::{FRAME_ALIGNMENT, Lane};
@@ -56,7 +56,7 @@ use karyos_protocol::network::{
 use karyos_sys::log_buffer::{NakRead, ReadError, ReadOutcome};
 use karyos_sys::sizing::align_frame;
 
-use super::alone::{Fate, fate, permit, said};
+use super::alone::{Alone, Check, Fate, fate, said};
 use super::data::{LaneReader, message_bounds, messages_within, record_bounds};
 use crate::embedded::StreamTerms;
 use crate::guard_gate::GuardGate;
@@ -929,6 +929,23 @@ struct Guarded<'a> {
     defied: bool,
 }
 
+impl Guarded<'_> {
+    /// The gate of one copy. A repeat is asked for the lane alone, one that may be
+    /// a first exposure for its rate too.
+    fn gate(&mut self) -> Alone<'_> {
+        let lane = self.lane;
+        let check = match &mut self.first {
+            Some(first) => Check::First {
+                lane,
+                cost: first.cost,
+                paid: &mut first.paid,
+            },
+            None => Check::Lane(lane),
+        };
+        Alone::new(Some(&mut *self.guard), check)
+    }
+}
+
 /// What a repair that may be a first exposure pays.
 struct FirstExposure {
     /// Its bytes and the messages it starts, as a first send is charged.
@@ -937,43 +954,6 @@ struct FirstExposure {
     charge: bool,
     /// It was paid for before, or a copy on an earlier route paid.
     paid: bool,
-}
-
-/// The gate of repair traffic: every candidate is permitted, unless it may
-/// be a first exposure, which passes its guard as a first send does. A
-/// guarded publication's close holds the others before this gate: the lanes
-/// in `closed`, read from a fresh load of the guard word each cycle, read
-/// nothing (GC-6).
-struct RepairGate<'a, 'g> {
-    guarded: Option<&'a mut Guarded<'g>>,
-    /// It let the copy through.
-    permitted: bool,
-}
-
-impl SenderGate for RepairGate<'_, '_> {
-    fn handed_over(&mut self, handoff: karyos_io::backend::Handoff) {
-        if let Some(guarded) = self.guarded.as_deref_mut()
-            && guarded.first.is_some()
-        {
-            guarded.guard.handed_over(handoff);
-        }
-    }
-
-    fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
-        if let Some(Guarded {
-            guard,
-            lane,
-            first: Some(first),
-            ..
-        }) = self.guarded.as_deref_mut()
-            && !guard.check_repair(*lane, first.cost, &mut first.paid)
-        {
-            return GateDecision::Deny;
-        }
-        let decision = permit(candidate);
-        self.permitted |= decision != GateDecision::Deny;
-        decision
-    }
 }
 
 /// Returns what the repair queue still holds after a flush; `false` when
@@ -1010,7 +990,7 @@ fn submit_on<X: TxHalf>(
     queue: TxQueueId,
     bytes: &[u8],
     seal: Option<&mut (dyn DatagramSeal + 'static)>,
-    guarded: Option<&mut Guarded<'_>>,
+    mut guarded: Option<&mut Guarded<'_>>,
     (report, counts, refused): (&mut TxReport, &mut RepairCounts, &mut bool),
 ) -> Submit {
     let frames = bytes.len();
@@ -1050,10 +1030,10 @@ fn submit_on<X: TxHalf>(
         *refused = true;
         return Submit::NotSubmitted;
     };
-    let mut gate = RepairGate {
-        guarded,
-        permitted: false,
-    };
+    let strict = guarded.is_some();
+    let mut gate = guarded
+        .as_deref_mut()
+        .map_or_else(|| Alone::new(None, Check::Publication), Guarded::gate);
     let _ = tx.flush(
         FlushRequest {
             queue,
@@ -1065,16 +1045,18 @@ fn submit_on<X: TxHalf>(
     );
     // A guarded publication's repair may have left unless its own report, and no
     // other, says what became of it (karyos#1736; ADR-0151, 4.6).
-    let fate = match gate.guarded {
-        Some(_) => fate(report, ticket, gate.permitted),
-        None => said(report).last,
+    let permitted = gate.permitted();
+    let fate = if strict {
+        fate(report, ticket, permitted)
+    } else {
+        said(report).last
     };
     match fate {
         Fate::Submitted => Submit::Submitted,
         Fate::Returned => Submit::NotSubmitted,
         // The queue is not trusted until a reset.
         Fate::Uncertain { defied } => {
-            if let Some(guarded) = gate.guarded {
+            if let Some(guarded) = guarded {
                 guarded.uncertain = true;
                 guarded.defied = defied;
                 let _ = cancel(tx, queue, report, counts);

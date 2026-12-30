@@ -2607,8 +2607,8 @@ impl<T: StreamTerms> Outbound<T> {
                 let Some(position) = self.readers.get(lane).map(|reader| reader.position()) else {
                     continue;
                 };
-                // Asked for each copy: a close between two stops the later one.
-                if self.header_withheld(lane) {
+                // Before anything is written: the flush asks again.
+                if self.eos_closed(lane) {
                     continue;
                 }
                 let result = self.with_target_auth(at, |outbound| {
@@ -2690,9 +2690,8 @@ impl<T: StreamTerms> Outbound<T> {
                             Some((queue, target.seat.unwrap_or(0)))
                         });
                     if let Some(queue) = queue {
-                        // The guard closed, now or at an earlier one: the rest
-                        // finds it closed at the next step.
-                        closed = closed || outbound.header_withheld(lane);
+                        // The guard kept back an earlier one: the rest finds it
+                        // closed at the next step.
                         if closed {
                             missed |= bit(at);
                             continue;
@@ -2707,9 +2706,12 @@ impl<T: StreamTerms> Outbound<T> {
                             })
                         };
                         full |= sent == HeaderSent::Full;
+                        closed |= sent == HeaderSent::Withheld;
                         match sent {
                             HeaderSent::Submitted => submitted |= bit(at),
-                            HeaderSent::Full | HeaderSent::Later => missed |= bit(at),
+                            HeaderSent::Full | HeaderSent::Later | HeaderSent::Withheld => {
+                                missed |= bit(at);
+                            }
                             // As for a heartbeat, not a fault of the
                             // destination.
                             HeaderSent::Faulted => {
@@ -2752,13 +2754,6 @@ impl<T: StreamTerms> Outbound<T> {
         if !std::mem::replace(&mut self.needs_reset, true) {
             self.counters.bump(|c| &mut c.send_faults, 1);
         }
-    }
-
-    /// Whether the guard, if any, keeps back a header-only frame of `lane` now.
-    fn header_withheld(&mut self, lane: usize) -> bool {
-        self.guard
-            .as_deref_mut()
-            .is_some_and(|guard| !guard.permits_header(lane))
     }
 }
 

@@ -17,6 +17,7 @@ use crate::membership::{Membership, MembershipConfig, Roles, SmKey};
 mod apart;
 mod guarded;
 mod lanes;
+mod leased;
 mod rated;
 
 const TERM: TermParams = TermParams {
@@ -74,8 +75,8 @@ fn destination(index: u8) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, index + 1], 41_000))
 }
 
-/// Room for two destinations, each with a lane queue and a repair queue, and for two
-/// queues more.
+/// Room for two destinations, each with a lane queue and a repair queue, and for the
+/// queues of two addresses that get controls.
 fn config() -> SocketsConfig {
     let mut config = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
     config.max_queues = NonZeroU16::new(6).unwrap();
@@ -154,7 +155,11 @@ impl LostRig {
         let cell = guard.as_ref().and_then(|_| outbound.destinations_cell());
         if let Some(mut guard) = guard {
             guard.cell = cell.clone().unwrap_or(guard.cell);
+            let leased = guard.lease.is_some();
             outbound.guard(guard, 0).unwrap();
+            if leased {
+                outbound.set_guard_lease_clock(leased::clock);
+            }
         }
         let (mut halves, mut paths) = (Vec::new(), Vec::new());
         let mut instance = InstanceId::FIRST;

@@ -511,37 +511,6 @@ impl GuardGate {
         }
     }
 
-    /// Whether a frame that goes past the lanes may leave now for `lane`: a
-    /// heartbeat or an EOS. The check of a first send, on a fresh reading of
-    /// the word and of the lease, without the rate.
-    pub(crate) fn permits_header(&mut self, lane: usize) -> bool {
-        let open = self.open_now(lane);
-        // No handoff of this frame is judged.
-        self.handoff.checked = None;
-        open
-    }
-
-    /// Whether the gate holds back what goes past the lanes, a SETUP or an ERR,
-    /// by the word and the lease as they are now. It applies nothing: the close
-    /// is applied at the next check.
-    pub(crate) fn withholds(&self) -> bool {
-        let now = (self.handoff.clock)();
-        self.guard_closed
-            || self.handoff.breached
-            || self.lanes.iter().any(|state| {
-                let open = GuardState {
-                    epoch: state.epoch,
-                    open: true,
-                };
-                guard::load_in(&*self.word, 0) != Ok(open)
-                    || self.lease.as_ref().is_some_and(|lease| {
-                        lease
-                            .read_with(|| self.word.load_acquire(0))
-                            .is_none_or(|read| !read.admits(state.epoch, now))
-                    })
-            })
-    }
-
     /// Whether the gate is one over several destinations.
     pub(crate) const fn seated(&self) -> bool {
         self.seats.is_some()

@@ -11,32 +11,78 @@
 use std::num::NonZeroU16;
 
 use karyos_io::backend::{
-    Exposure, GateDecision, PendingCause, SenderGate, TxItemOutcome, TxReport, TxTicket,
+    Exposure, GateDecision, Handoff, PendingCause, SenderGate, TxItemOutcome, TxReport, TxTicket,
 };
 
-/// The gate of a datagram whose guard was asked before: always permitted.
-#[derive(Debug, Default)]
-pub(super) struct Permits {
-    /// It was asked, so the datagram may have left.
-    pub(super) permitted: bool,
+use crate::guard_gate::GuardGate;
+
+/// What the guard of a datagram that is flushed alone is asked for.
+pub(super) enum Check<'a> {
+    /// A lane: a repeated repair or a header-only frame.
+    Lane(usize),
+    /// A lane and its rate: a repair that may be the first exposure of what it
+    /// holds.
+    First {
+        lane: usize,
+        /// Its bytes and the messages it starts, as a first send is charged.
+        cost: (u64, u64),
+        /// It was paid for before, or a copy on an earlier route paid.
+        paid: &'a mut bool,
+    },
+    /// The whole publication: a control.
+    Publication,
 }
 
-impl SenderGate for Permits {
-    fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
-        let decision = permit(candidate);
-        self.permitted |= decision != GateDecision::Deny;
-        decision
+/// The gate of a datagram that is flushed alone. A guard is asked for it with the
+/// word and the lease as they are then, and judges its handoff, as for a first send
+/// (karyos#1735). Without a guard it is permitted.
+pub(super) struct Alone<'a> {
+    guard: Option<&'a mut GuardGate>,
+    check: Check<'a>,
+    permitted: bool,
+}
+
+impl<'a> Alone<'a> {
+    pub(super) fn new(guard: Option<&'a mut GuardGate>, check: Check<'a>) -> Self {
+        Self {
+            guard,
+            check,
+            permitted: false,
+        }
+    }
+
+    /// It let the datagram through, which may have left then.
+    pub(super) const fn permitted(&self) -> bool {
+        self.permitted
     }
 }
 
-/// Permits all of `candidate`.
-pub(super) fn permit(candidate: &Exposure<'_>) -> GateDecision {
-    match u16::try_from(candidate.tokens.len())
-        .ok()
-        .and_then(NonZeroU16::new)
-    {
-        Some(count) => GateDecision::Permit { count },
-        None => GateDecision::Deny,
+impl SenderGate for Alone<'_> {
+    fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
+        let open = self
+            .guard
+            .as_deref_mut()
+            .is_none_or(|guard| match &mut self.check {
+                Check::Lane(lane) => guard.check_lane(*lane),
+                Check::First { lane, cost, paid } => guard.check_repair(*lane, *cost, paid),
+                Check::Publication => guard.check_publication(),
+            });
+        let count = u16::try_from(candidate.tokens.len())
+            .ok()
+            .and_then(NonZeroU16::new);
+        match count {
+            Some(count) if open => {
+                self.permitted = true;
+                GateDecision::Permit { count }
+            }
+            _ => GateDecision::Deny,
+        }
+    }
+
+    fn handed_over(&mut self, handoff: Handoff) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            SenderGate::handed_over(guard, handoff);
+        }
     }
 }
 

@@ -9213,7 +9213,10 @@ impl<T: StreamTerms> SenderRole<T> {
                     &mut slot.routes,
                 );
                 let asked = Asked {
-                    withholds: &|alias| withheld(&self.publications, endpoint, alias),
+                    guards: &mut GuardsOf {
+                        publications: &mut self.publications,
+                        endpoint,
+                    },
                     sender: None,
                 };
                 slot.routes.close_lingering_asked(tx, now, asked);
@@ -9302,7 +9305,7 @@ impl<T: StreamTerms> SenderRole<T> {
     /// Whether the guard of the publication `alias` on `endpoint` keeps back
     /// its controls now.
     fn withheld(&self, endpoint: EndpointId, alias: Alias) -> bool {
-        withheld(&self.publications, endpoint, alias) == Some(true)
+        withheld(&self.publications, endpoint, alias)
     }
 
     /// Records that a live route or queue of `endpoint` did not close in
@@ -10290,7 +10293,10 @@ impl<T: StreamTerms> SenderRole<T> {
         // whose guard has closed (karyos#1483).
         purge_closed_guard_announces_for_slot(&self.publications, endpoint, &mut slot.routes);
         let asked = Asked {
-            withholds: &|alias| withheld(&self.publications, endpoint, alias),
+            guards: &mut GuardsOf {
+                publications: &mut self.publications,
+                endpoint,
+            },
             sender,
         };
         let result = slot.routes.send_raw_asked(tx, destination, bytes, asked);
@@ -10853,7 +10859,10 @@ impl<T: StreamTerms> SenderRole<T> {
         // whose guard has closed (karyos#1483).
         purge_closed_guard_announces_for_slot(&self.publications, endpoint, &mut slot.routes);
         let asked = Asked {
-            withholds: &|alias| withheld(&self.publications, endpoint, alias),
+            guards: &mut GuardsOf {
+                publications: &mut self.publications,
+                endpoint,
+            },
             sender: match mode {
                 Mode::Reply(by) => Some(by),
                 Mode::Now | Mode::Wait => sender_of(control),
@@ -13920,18 +13929,29 @@ fn tell_doubt<T: StreamTerms>(
     }
 }
 
-/// [`SenderRole::withheld`] of `publications`; `None` if it has no guard.
+/// [`SenderRole::withheld`] of `publications`.
 fn withheld<T: StreamTerms>(
     publications: &[Box<Outbound<T>>],
     endpoint: EndpointId,
     alias: Alias,
-) -> Option<bool> {
-    let own = publications
-        .iter()
-        .filter(|outbound| outbound.serves(endpoint) && outbound.alias() == alias);
-    own.filter(|outbound| outbound.guard_gate().is_some())
-        .map(|outbound| outbound.controls_withheld())
-        .reduce(|one, other| one || other)
+) -> bool {
+    publications.iter().any(|outbound| {
+        outbound.serves(endpoint) && outbound.alias() == alias && outbound.controls_withheld()
+    })
+}
+
+/// The guards of `publications` on `endpoint`.
+struct GuardsOf<'a, T: StreamTerms> {
+    publications: &'a mut [Box<Outbound<T>>],
+    endpoint: EndpointId,
+}
+
+impl<T: StreamTerms> super::control::Guards for GuardsOf<'_, T> {
+    fn of(&mut self, alias: Alias) -> Option<&mut crate::guard_gate::GuardGate> {
+        let mut held = self.publications.iter_mut();
+        held.find(|outbound| outbound.serves(self.endpoint) && outbound.alias() == alias)?
+            .guard_gate_mut()
+    }
 }
 
 /// Purges queued `SETUP ANNOUNCE`s in `routes` for every publication on

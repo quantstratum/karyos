@@ -1519,14 +1519,11 @@ impl<T: StreamTerms> Outbound<T> {
         }
     }
 
-    /// Whether its guard keeps back the controls it would send: a SETUP, an
-    /// ERR or a PATH_HB. On one path and over redundant ones, once the gate
-    /// applied a close. Over several destinations also a close that it did not
-    /// apply yet and a lease that does not admit now (ADR-0151, 1.1).
+    /// Whether its guard keeps back the controls it would send, a SETUP, an ERR
+    /// or a PATH_HB, by its word now and its lease as of this cycle. It only saves
+    /// work: each control is asked again when it is flushed (karyos#1735).
     pub(crate) fn controls_withheld(&self) -> bool {
-        self.guard
-            .as_deref()
-            .is_some_and(|guard| guard.guard_closed() || (guard.seated() && guard.withholds()))
+        self.guard.as_deref().is_some_and(GuardGate::withholds)
     }
 
     /// `count` of its controls may have left on `endpoint` in `epoch`: its guard's
@@ -1583,8 +1580,7 @@ impl<T: StreamTerms> Outbound<T> {
         self.guard.as_deref()
     }
 
-    /// Tests: mutable access to the guard's gate.
-    #[cfg(test)]
+    /// The same, to ask it for a control and to tell it of its handoff.
     pub(crate) fn guard_gate_mut(&mut self) -> Option<&mut GuardGate> {
         self.guard.as_deref_mut()
     }

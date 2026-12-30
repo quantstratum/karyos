@@ -21,6 +21,10 @@
 //!   of the copy that it denies is still to come. One that says that the copy
 //!   left, or that contradicts itself, is in flight until its endpoint is reset
 //!   or gone, a fault of its lane, and asks for that reset.
+//! - **What goes past the lanes.** A repeated repair, a header-only frame and a
+//!   control ask the same word and the same lease when they are flushed, once for
+//!   each, and take no tokens. Their handoff is judged as that of a first send, so
+//!   a late control stops the gate as late DATA does (karyos#1735).
 //! - **Submission frontier.** For a guarded network publication
 //!   ([`GuardGate::set_frontier`]), the gate publishes per lane, every
 //!   cycle it changed, the frontier the driver's outcome walker records by
@@ -1963,18 +1967,62 @@ impl GuardGate {
         // A managed guard's lease, on a fresh clock reading: the word still
         // at the lane's epoch (I11), unlatched, before the cutoff, and no
         // late exposure reported by this gate (karyos#683).
-        if let Some(lease) = self.lease.as_ref() {
-            let now = (self.handoff.clock)();
-            let read = lease.read_with(|| self.word.load_acquire(0));
-            let admitted = read.filter(|read| read.admits(state.epoch, now));
-            match admitted {
-                Some(read) if !self.handoff.breached => {
-                    self.handoff.checked = read.cutoff.map(|cutoff| Checked { at: now, cutoff });
-                }
-                _ => return false,
+        let epoch = state.epoch;
+        self.lease_open(epoch)
+    }
+
+    /// Whether the lease, if any, permits an exposure at `epoch` now: the time that
+    /// it was compared with is what the handoff is measured from.
+    fn lease_open(&mut self, epoch: u64) -> bool {
+        let Some(lease) = self.lease.as_ref() else {
+            return true;
+        };
+        let now = (self.handoff.clock)();
+        let read = lease.read_with(|| self.word.load_acquire(0));
+        match read.filter(|read| read.admits(epoch, now)) {
+            Some(read) if !self.handoff.breached => {
+                self.handoff.checked = read.cutoff.map(|cutoff| Checked { at: now, cutoff });
+                true
             }
+            _ => false,
         }
-        true
+    }
+
+    /// The check of what goes past the lanes and takes no tokens, for `lane`: a
+    /// repeated repair, a heartbeat or an EOS. The one of a first send, without the
+    /// rate (karyos#1735).
+    pub(crate) fn check_lane(&mut self, lane: usize) -> bool {
+        bump(&mut self.counts.checks, &mut self.counts.overflows);
+        self.open_now(lane)
+    }
+
+    /// The same for a control, which is of the whole publication: every lane has to
+    /// be open. It applies no close: the next check of a lane does.
+    pub(crate) fn check_publication(&mut self) -> bool {
+        bump(&mut self.counts.checks, &mut self.counts.overflows);
+        let mut epochs = self.lanes.iter().map(|state| state.epoch);
+        let Some(epoch) = epochs.next() else {
+            return false;
+        };
+        let same = epochs.all(|other| other == epoch);
+        let open = same && !self.guard_closed;
+        open && self.load() == Some(GuardState { epoch, open: true }) && self.lease_open(epoch)
+    }
+
+    /// Whether the gate holds back what goes past the lanes, a SETUP or an ERR, by
+    /// the word now and the lease as of the last [`GuardGate::set_now`]. It is for
+    /// planning: the exposure is checked again ([`GuardGate::check_publication`]).
+    /// It applies nothing.
+    pub(crate) fn withholds(&self) -> bool {
+        self.guard_closed
+            || self.handoff.breached
+            || self.lanes.iter().any(|state| {
+                let open = GuardState {
+                    epoch: state.epoch,
+                    open: true,
+                };
+                guard::load_in(&*self.word, 0) != Ok(open) || !self.lease_admits(state.epoch)
+            })
     }
 
     /// The part of `lane` that `from` to `to` touches and that has not
@@ -2153,6 +2201,12 @@ impl GuardGate {
         }
     }
 
+    /// A control that had not been let through is reported as sent: a fault, of no
+    /// lane.
+    pub(crate) fn control_defied(&mut self) {
+        let _ = self.fault(None);
+    }
+
     fn uncertain(&mut self, lane: usize, route: usize) {
         let state = self.lanes.get_mut(lane);
         if let Some(count) = state.and_then(|state| state.unknown.get_mut(route)) {
@@ -2238,8 +2292,7 @@ impl GuardGate {
         (length, messages): (u64, u64),
         paid: &mut bool,
     ) -> bool {
-        bump(&mut self.counts.checks, &mut self.counts.overflows);
-        if !self.open_now(lane) {
+        if !self.check_lane(lane) {
             return false;
         }
         if !*paid && let Some(limiter) = self.limiter.as_mut() {

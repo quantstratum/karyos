@@ -1352,11 +1352,10 @@ fn a_mixed_catch_up_takes_tokens_when_it_leaves() {
 }
 
 /// On one path too, an ERR does not leave once a repair of its round found the
-/// guard closed. A repair asks the gate there when what it holds has not
-/// provably left before.
+/// guard closed or its lease at an end. Each of them asks the gate.
 #[test]
 fn an_err_on_one_path_does_not_leave_after_a_close_among_the_repairs() {
-    for end in [None, Some(End::Close)] {
+    for end in ENDS {
         let mut fan = Fan::of(Shape {
             reliable: true,
             ..Shape::default()
@@ -1378,12 +1377,14 @@ fn an_err_on_one_path_does_not_leave_after_a_close_among_the_repairs() {
         fan.end_after(end, Kind::Data, 1);
         let checks = fan.gate().counts().checks;
         fan.duty();
-        assert_eq!(fan.gate().counts().checks, checks + 1, "one asks");
+        // The two repairs and the ERR, or the round ends at the second repair.
+        let asked = if end.is_some() { 2 } else { 3 };
+        assert_eq!(fan.gate().counts().checks, checks + asked, "{end:?}");
         let sent = fan.sent();
         let of = |kind| sent.iter().filter(|(_, sent)| *sent == kind).count();
         assert_eq!(of(Kind::Data), if end.is_some() { 1 } else { 2 }, "{end:?}");
         assert_eq!(of(Kind::Err), usize::from(end.is_none()), "{end:?}");
-        if end.is_some() {
+        if end == Some(End::Close) {
             assert_eq!(fan.applied(), (3, 0));
         }
     }

@@ -1619,7 +1619,9 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                             *first = Some(endpoint);
                         }
                     }
-                    HeaderSent::Full | HeaderSent::Later => missed |= bit(index),
+                    HeaderSent::Full | HeaderSent::Later | HeaderSent::Withheld => {
+                        missed |= bit(index);
+                    }
                     HeaderSent::Faulted => {
                         self.counters.bump(|c| &mut c.send_faults, 1);
                         faulted |= bit(index);

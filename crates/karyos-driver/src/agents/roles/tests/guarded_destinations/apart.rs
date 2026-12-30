@@ -103,6 +103,44 @@ fn a_control_in_doubt_whose_queue_does_not_close_waits_for_the_reset() {
     }
 }
 
+/// karyos#1735: the sender is held between the check of an ANNOUNCE and its send,
+/// which takes a nanosecond. It is a breach, with the lease far from its end, and then nothing of the publication
+/// leaves: no control, no message, no heartbeat.
+#[test]
+fn a_late_control_stops_its_publication() {
+    for list in [false, true] {
+        for late in [false, true] {
+            let what = format!("{list} {late}");
+            let both = [a(), b()];
+            let destinations: &[SocketAddr] = if list { &both } else { &[] };
+            let mut fan = Fan::of(Shape {
+                destinations,
+                ..Shape::default()
+            });
+            fan.join(a());
+            fan.join(b());
+            fan.accept(destinations.len().max(1));
+            fan.duty();
+            let _ = fan.sent();
+            fan.accept(16);
+            // The bound of the handoff is a second here.
+            let t1 = SECOND + u64::from(late);
+            fan.socket.push_monotonic_ns(&[t1 - 1, t1]);
+            let announce = fan.announce();
+            assert!(fan.send_announce(PORT, &announce).submitted(), "{what}");
+            assert_eq!(fan.gate().breached(), late, "{what}");
+            let _ = fan.sent();
+            fan.append(1);
+            let announce = fan.send_announce(PORT, &announce).submitted();
+            assert_eq!(announce, !late, "{what}");
+            fan.duty();
+            fan.now += 100_000_000;
+            fan.duty();
+            assert_eq!(fan.sent().is_empty(), late, "{what}");
+        }
+    }
+}
+
 /// A reset while the queue is still to close ends it too.
 #[test]
 fn a_reset_ends_a_control_in_doubt() {
@@ -387,6 +425,8 @@ fn a_publication_with_the_alias_of_a_removed_one_waits_only_for_its_own() {
 
 /// Every kind of control that a publication sends counts for it, whatever sends it: the
 /// frame of that kind in what `act` sends is in doubt, and its queue does not close.
+/// None leaves once the lease ended, with the word open. One that is handed over late
+/// is a breach, and nothing follows it (karyos#1735).
 #[test]
 fn every_control_of_a_publication_counts() {
     type Act = fn(&mut Fan);
@@ -414,7 +454,7 @@ fn every_control_of_a_publication_counts() {
             ..Shape::default()
         })
     };
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
         (
             "ANNOUNCE",
             || Fan::new(false, None),
@@ -491,6 +531,20 @@ fn every_control_of_a_publication_counts() {
             Kind::Announce,
         ),
         (
+            "ERR REGISTRATION",
+            || {
+                let mut fan = Fan::of(Shape {
+                    registers: true,
+                    ..Shape::default()
+                });
+                assert_eq!(fan.change(a(), true), DestinationChange::Added);
+                fan.duty();
+                fan
+            },
+            |fan| register(fan, b()),
+            Kind::Other,
+        ),
+        (
             "a first SM",
             || {
                 let mut fan = Fan::of(Shape {
@@ -562,6 +616,29 @@ fn every_control_of_a_publication_counts() {
         fan.hold_routes(false);
         fan.duty();
         assert_eq!(fan.applied(), (3, 0), "{what}");
+
+        let mut fan = ready();
+        fan.accept(64);
+        CLOCK.with(|clock| clock.set(CUTOFF));
+        act(&mut fan);
+        assert_eq!(fan.count(kind), 0, "{what}: after the lease");
+        assert_eq!(fan.gate().in_flight(), Some(0), "{what}");
+        assert!(!fan.gate().breached(), "{what}: not handed over");
+
+        for late in [false, true] {
+            let mut fan = ready();
+            fan.accept(64);
+            for _ in 0..at {
+                fan.socket.push_monotonic_ns(&[0, 0]);
+            }
+            // The bound of the handoff is a second here.
+            let t1 = SECOND + u64::from(late);
+            fan.socket.push_monotonic_ns(&[t1 - 1, t1]);
+            act(&mut fan);
+            assert_eq!(fan.gate().breached(), late, "{what}");
+            let left = if late { &sent[..=at] } else { &sent[..] };
+            assert_eq!(fan.sent(), left, "{what} {late}");
+        }
     }
 }
 

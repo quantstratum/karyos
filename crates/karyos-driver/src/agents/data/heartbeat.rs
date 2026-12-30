@@ -26,14 +26,15 @@ use std::num::NonZeroU16;
 
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
-    Commit, FlushRequest, FlushStop, QueueError, SenderToken, TxFrame, TxOptions, TxQueueId,
+    Commit, FlushRequest, FlushStop, PendingCause, QueueError, SenderToken, TxFrame, TxOptions,
+    TxQueueId,
 };
 use karyos_io::lanes::LaneGate;
 use karyos_protocol::frame::{Flags, FrameType, HEADER_LENGTH, Lane, Word0};
 use karyos_sys::term::TermCount;
 
 use super::Outbound;
-use crate::agents::alone::{Fate, Permits, fate, said};
+use crate::agents::alone::{Alone, Check, Fate, fate, said};
 use crate::embedded::StreamTerms;
 
 /// A header-only frame's length in bytes: the DATA header alone.
@@ -63,6 +64,8 @@ pub(super) enum HeaderSent {
     /// A guarded publication's frame may have left, now or before, so its close
     /// waits for a reset of the endpoint (karyos#1734).
     Uncertain,
+    /// The guard kept it back: by its word, or by its lease.
+    Withheld,
     /// Not sent for another reason.
     NotSent,
 }
@@ -132,8 +135,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// Claims, writes and flushes a header-only DATA frame of `lane` at
     /// `position`, with the EOS flag when `eos` (a removal's EOS, §7) or
     /// without it (an idle heartbeat, SPEC §6). Not taken now, it is dropped:
-    /// the caller sends it again at its next cadence. The caller checks the
-    /// lane's guard first.
+    /// the caller sends it again at its next cadence. The lane's guard is asked
+    /// at the flush, and the caller asks it as of this cycle before, so that
+    /// nothing is written for a lane that is closed already.
     pub(super) fn write_heartbeat<X: TxHalf>(
         &mut self,
         tx: &mut X,
@@ -242,7 +246,8 @@ impl<T: StreamTerms> Outbound<T> {
         }) else {
             return HeaderSent::NotSent;
         };
-        let mut gate = Permits::default();
+        let guarded = self.guard.is_some();
+        let mut gate = Alone::new(self.guard.as_deref_mut(), Check::Lane(lane));
         let flushed = tx.flush(
             FlushRequest {
                 queue,
@@ -252,10 +257,13 @@ impl<T: StreamTerms> Outbound<T> {
             &mut gate,
             &mut self.report,
         );
-        let fate = match self.guard {
-            Some(_) => fate(&mut self.report, ticket, gate.permitted),
-            None if said(&mut self.report).submitted => Fate::Submitted,
-            None => Fate::Unreported,
+        let permitted = gate.permitted();
+        let fate = if guarded {
+            fate(&mut self.report, ticket, permitted)
+        } else if said(&mut self.report).submitted {
+            Fate::Submitted
+        } else {
+            Fate::Unreported
         };
         if fate == Fate::Submitted {
             return HeaderSent::Submitted;
@@ -266,6 +274,9 @@ impl<T: StreamTerms> Outbound<T> {
         if let (Fate::Uncertain { defied }, Some(guard)) = (fate, self.guard.as_deref_mut()) {
             guard.header_uncertain(lane, route, defied);
             return HeaderSent::Uncertain;
+        }
+        if fate == Fate::Pending(PendingCause::GateDenied) {
+            return HeaderSent::Withheld;
         }
         match flushed.stop {
             FlushStop::WouldBlock => HeaderSent::Full,

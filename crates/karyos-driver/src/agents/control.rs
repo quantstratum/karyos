@@ -18,8 +18,10 @@
 //!   entry. The cache belongs to one backend epoch of the endpoint: a reset
 //!   reopens the endpoint at its next epoch, whose route and queue ids are
 //!   all new, so the cache starts empty again. Any failed send evicts its
-//!   entry. The backend always permits a control: whether its publication
-//!   may send it is asked before.
+//!   entry. A control of a guarded publication asks its guard when it is
+//!   flushed, by the word and the lease as they are then, and the guard judges
+//!   its handoff, as for DATA (karyos#1735). What a receiver sends and a
+//!   SESSION_ABORT ask none.
 //! - **A control in doubt.** Without a conclusive report, a control of a
 //!   guarded publication may still leave, so the close of its guard is not effective
 //!   yet (karyos#1734). Its entry is evicted at once, a protected one too,
@@ -44,7 +46,8 @@ use karyos_protocol::protection::hmac_sha256::Domain;
 use crate::wire_auth::{Proof, Sealer};
 
 use super::EndpointId;
-use super::alone::{Fate, Permits, Said, fate, said};
+use super::alone::{Alone, Check, Fate, Said, fate, said};
+use crate::guard_gate::GuardGate;
 
 /// The SM slot of one image (network-sessions.md S1: an SM slot per
 /// binding): set while its SM waits in the control ring, cleared when the
@@ -326,28 +329,32 @@ impl SealedBytes {
     }
 }
 
-/// Whether a guard keeps back what a publication sends, asked right before each
-/// submission of one of its controls: it can end between two of them.
-#[derive(Clone, Copy)]
+/// The guards of the publications of an endpoint.
+pub(crate) trait Guards {
+    /// The gate of the publication `alias`; `None` without a guard.
+    fn of(&mut self, alias: Alias) -> Option<&mut GuardGate>;
+}
+
+/// No publication has one.
+struct Unguarded;
+
+impl Guards for Unguarded {
+    fn of(&mut self, _: Alias) -> Option<&mut GuardGate> {
+        None
+    }
+}
+
+/// Whose control is sent, and the guard that is asked when it is flushed.
 pub(crate) struct Asked<'a> {
-    /// Whether the guard of the publication with this alias does so now; `None`
-    /// without a guard, whose close would wait for what may have left.
-    pub(crate) withholds: &'a dyn Fn(Alias) -> Option<bool>,
+    pub(crate) guards: &'a mut dyn Guards,
     /// The publication that sends the control given; `None` for one of a
     /// receiver, and for what leaves after a close too.
     pub(crate) sender: Option<Alias>,
 }
 
 impl Asked<'_> {
-    /// Nothing is kept back.
-    const NEVER: Self = Asked {
-        withholds: &|_| None,
-        sender: None,
-    };
-
-    /// What the guard of the sender says, if it has one.
-    fn withheld(&self) -> Option<bool> {
-        self.sender.and_then(self.withholds)
+    fn guard(&mut self) -> Option<&mut GuardGate> {
+        self.guards.of(self.sender?)
     }
 }
 
@@ -380,16 +387,6 @@ pub enum ControlSendError {
     Withheld,
 }
 
-/// A control that may have left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Doubt {
-    /// The publication that sent it.
-    alias: Alias,
-    /// It is reported as sent, or in a contradicting way, though its gate had not
-    /// let it through.
-    defied: bool,
-}
-
 /// One cached control destination.
 #[derive(Debug, Clone, Copy)]
 struct Destination {
@@ -412,7 +409,7 @@ struct Destination {
     /// The publication whose control may have left through it. Its guard's
     /// close waits until this queue is closed (karyos#1734). At most one: such
     /// a control evicts the entry.
-    doubt: Option<Doubt>,
+    doubt: Option<Alias>,
     /// Its queue did not close with a control in doubt: it stays until the
     /// reset, which alone ends that.
     stuck: bool,
@@ -885,8 +882,7 @@ impl ControlRoutes {
     /// queue is not closed.
     pub(crate) fn in_doubt(&self, alias: Alias) -> u64 {
         let own = self.entries.iter();
-        let count = own.filter(|entry| entry.doubt.is_some_and(|doubt| doubt.alias == alias));
-        let count = count.count();
+        let count = own.filter(|entry| entry.doubt == Some(alias)).count();
         u64::try_from(count).unwrap_or(u64::MAX)
     }
 
@@ -895,7 +891,7 @@ impl ControlRoutes {
     pub(crate) fn publication_removed(&mut self, alias: Alias) {
         self.purge_announces(alias, None);
         for entry in &mut self.entries {
-            entry.doubt = entry.doubt.filter(|held| held.alias != alias);
+            entry.doubt = entry.doubt.filter(|held| *held != alias);
         }
         // Without an owner such an entry only waits for the reset, which the
         // close failure recorded.
@@ -1053,7 +1049,14 @@ impl ControlRoutes {
     /// half of another epoch dropped them all in its reset. `X` is the TX
     /// half.
     pub fn close_lingering<X: TxHalf>(&mut self, tx: &mut X, now: u64) {
-        self.close_lingering_asked(tx, now, Asked::NEVER);
+        self.close_lingering_asked(
+            tx,
+            now,
+            Asked {
+                guards: &mut Unguarded,
+                sender: None,
+            },
+        );
     }
 
     /// [`ControlRoutes::close_lingering`], and each control waiting is `asked`
@@ -1062,7 +1065,7 @@ impl ControlRoutes {
         &mut self,
         tx: &mut X,
         now: u64,
-        asked: Asked<'_>,
+        mut asked: Asked<'_>,
     ) {
         if self.epoch != Some(tx.capabilities().epoch) {
             self.entries.clear();
@@ -1098,7 +1101,7 @@ impl ControlRoutes {
                 }
             }
         }
-        self.send_waiting(tx, asked);
+        self.send_waiting(tx, &mut asked);
     }
 
     /// Closes again the closing entries whose queue has closed since, keeping
@@ -1135,7 +1138,7 @@ impl ControlRoutes {
 
     /// Sends the controls waiting, in order, until one is blocked again. An
     /// ANNOUNCE that its publication's guard keeps back by then is dropped.
-    fn send_waiting<X: TxHalf>(&mut self, tx: &mut X, asked: Asked<'_>) {
+    fn send_waiting<X: TxHalf>(&mut self, tx: &mut X, asked: &mut Asked<'_>) {
         // Waiting since an epoch the endpoint has left: none goes out on
         // the new one; all are dropped, counted.
         if self
@@ -1151,7 +1154,7 @@ impl ControlRoutes {
                     Control::SetupAnnounce(announce) => Some(announce.alias),
                     _ => None,
                 },
-                ..asked
+                guards: &mut *asked.guards,
             };
             match self.send_now(tx, address, &control, false, asked) {
                 Ok(()) | Err(ControlSendError::Withheld) => {}
@@ -1374,7 +1377,16 @@ impl ControlRoutes {
         address: SocketAddr,
         control: &Control,
     ) -> Result<(), ControlSendError> {
-        self.send_asked(tx, address, control, false, Asked::NEVER)
+        self.send_asked(
+            tx,
+            address,
+            control,
+            false,
+            Asked {
+                guards: &mut Unguarded,
+                sender: None,
+            },
+        )
     }
 
     /// [`ControlRoutes::send`], or [`ControlRoutes::send_reply`] for a
@@ -1385,9 +1397,9 @@ impl ControlRoutes {
         address: SocketAddr,
         control: &Control,
         transient: bool,
-        asked: Asked<'_>,
+        mut asked: Asked<'_>,
     ) -> Result<(), ControlSendError> {
-        self.send_waiting(tx, asked);
+        self.send_waiting(tx, &mut asked);
         if self.waiting.iter().any(|(at, _)| *at == address) {
             return Err(ControlSendError::Blocked);
         }
@@ -1409,7 +1421,16 @@ impl ControlRoutes {
         address: SocketAddr,
         control: &Control,
     ) -> Result<(), ControlSendError> {
-        self.send_asked(tx, address, control, true, Asked::NEVER)
+        self.send_asked(
+            tx,
+            address,
+            control,
+            true,
+            Asked {
+                guards: &mut Unguarded,
+                sender: None,
+            },
+        )
     }
 
     /// [`ControlRoutes::send`], except that a control refused because every
@@ -1427,7 +1448,15 @@ impl ControlRoutes {
         address: SocketAddr,
         control: &Control,
     ) -> Result<bool, ControlSendError> {
-        self.send_or_wait_asked(tx, address, control, Asked::NEVER)
+        self.send_or_wait_asked(
+            tx,
+            address,
+            control,
+            Asked {
+                guards: &mut Unguarded,
+                sender: None,
+            },
+        )
     }
 
     /// [`ControlRoutes::send_or_wait`], `asked` for.
@@ -1436,9 +1465,9 @@ impl ControlRoutes {
         tx: &mut X,
         address: SocketAddr,
         control: &Control,
-        asked: Asked<'_>,
+        mut asked: Asked<'_>,
     ) -> Result<bool, ControlSendError> {
-        self.send_waiting(tx, asked);
+        self.send_waiting(tx, &mut asked);
         let result = if self.waiting.is_empty() {
             self.send_now(tx, address, control, false, asked)
         } else {
@@ -1486,7 +1515,16 @@ impl ControlRoutes {
         control: &Control,
         seal: &mut dyn ControlSeal,
     ) -> Result<(), ControlSendError> {
-        self.send_sealed_asked(tx, address, control, seal, Asked::NEVER)
+        self.send_sealed_asked(
+            tx,
+            address,
+            control,
+            seal,
+            Asked {
+                guards: &mut Unguarded,
+                sender: None,
+            },
+        )
     }
 
     /// [`ControlRoutes::send_sealed`], `asked` for.
@@ -1496,9 +1534,9 @@ impl ControlRoutes {
         address: SocketAddr,
         control: &Control,
         seal: &mut dyn ControlSeal,
-        asked: Asked<'_>,
+        mut asked: Asked<'_>,
     ) -> Result<(), ControlSendError> {
-        self.send_waiting(tx, asked);
+        self.send_waiting(tx, &mut asked);
         if self.waiting.iter().any(|(at, _)| *at == address) {
             return Err(ControlSendError::Blocked);
         }
@@ -1555,7 +1593,15 @@ impl ControlRoutes {
         address: SocketAddr,
         bytes: &[u8],
     ) -> Result<(), ControlSendError> {
-        self.send_raw_asked(tx, address, bytes, Asked::NEVER)
+        self.send_raw_asked(
+            tx,
+            address,
+            bytes,
+            Asked {
+                guards: &mut Unguarded,
+                sender: None,
+            },
+        )
     }
 
     /// [`ControlRoutes::send_raw`], `asked` for.
@@ -1564,9 +1610,9 @@ impl ControlRoutes {
         tx: &mut X,
         address: SocketAddr,
         bytes: &[u8],
-        asked: Asked<'_>,
+        mut asked: Asked<'_>,
     ) -> Result<(), ControlSendError> {
-        self.send_waiting(tx, asked);
+        self.send_waiting(tx, &mut asked);
         if self.waiting.iter().any(|(at, _)| *at == address) {
             return Err(ControlSendError::Blocked);
         }
@@ -1578,7 +1624,7 @@ impl ControlRoutes {
         tx: &mut X,
         address: SocketAddr,
         encoded: &[u8],
-        (transient, asked): (bool, Asked<'_>),
+        (transient, mut asked): (bool, Asked<'_>),
     ) -> Result<(), ControlSendError> {
         // A reply that reuses a destination's own route (karyos#977
         // review): failing, it must not take that route with it.
@@ -1588,11 +1634,6 @@ impl ControlRoutes {
                 .iter()
                 .any(|entry| entry.address == address && !entry.closing && !entry.transient);
         let queue = self.queue(tx, address, transient)?;
-        // The last thing before the frame is claimed, written and flushed.
-        let withheld = asked.withheld();
-        if withheld == Some(true) {
-            return Err(ControlSendError::Withheld);
-        }
         // A half that waits for its link, or for the end of its reset, which
         // drops every queue anyway (karyos#1631).
         let mut inactive = false;
@@ -1622,7 +1663,10 @@ impl ControlRoutes {
             }
             return Err(ControlSendError::Claim);
         };
-        let mut gate = Permits::default();
+        let sender = asked.sender;
+        let guard = asked.guard();
+        let guarded = guard.is_some();
+        let mut gate = Alone::new(guard, Check::Publication);
         let flushed = tx.flush(
             FlushRequest {
                 queue,
@@ -1645,22 +1689,31 @@ impl ControlRoutes {
                 flushed.stop,
                 FlushStop::Faulted(_) | FlushStop::Queue(_) | FlushStop::Failed(_)
             );
-        let guarded = asked.sender.filter(|_| withheld.is_some());
-        let said = match guarded {
-            Some(alias) => match fate(&mut self.report, ticket, gate.permitted) {
+        let permitted = gate.permitted();
+        let said = if guarded {
+            match fate(&mut self.report, ticket, permitted) {
                 // The queue is not trusted any more, on a protected route either.
                 Fate::Uncertain { defied } => {
+                    if let (true, Some(guard)) = (defied, asked.guard()) {
+                        guard.control_defied();
+                    }
                     let held = self.entries.iter_mut().find(|entry| entry.queue == queue);
                     if let Some(entry) = held {
-                        entry.doubt = Some(Doubt { alias, defied });
+                        entry.doubt = sender;
                         self.doubt_changed = true;
                     }
                     self.evict(tx, queue);
                     return Err(ControlSendError::Uncertain);
                 }
+                // Nothing is wrong with the queue: the control is taken back.
+                Fate::Pending(PendingCause::GateDenied) => {
+                    self.discard(tx, queue);
+                    return Err(ControlSendError::Withheld);
+                }
                 settled => Said::from(settled),
-            },
-            None => said(&mut self.report),
+            }
+        } else {
+            said(&mut self.report)
         };
         if said.submitted {
             return Ok(());

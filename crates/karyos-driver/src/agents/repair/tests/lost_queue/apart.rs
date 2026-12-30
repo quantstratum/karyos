@@ -13,9 +13,11 @@ use karyos_sys::outcome_ring::Kind;
 use super::rated::Rated;
 use super::*;
 use crate::agents::alone::{Fate, fate, said};
-use crate::agents::control::{Asked, ControlRoutes, ControlSendError};
+use crate::agents::control::{Asked, ControlRoutes, ControlSendError, Guards};
 use crate::agents::ended::EndedBefore;
 use crate::agents::tests::any_backend::{unsent, unsent_of};
+use crate::guard_gate::GuardGate;
+use karyos_protocol::network::Alias;
 
 type Reports<'a> = &'a [(TxTicket, TxItemOutcome)];
 
@@ -26,6 +28,15 @@ const DOUBTS: [RepairFault; 4] = [
     RepairFault::Stray,
     RepairFault::Twice,
 ];
+
+/// The guard of one publication, and whether to say that there is one.
+pub(super) struct Own<'a>(pub(super) &'a mut GuardGate, pub(super) bool);
+
+impl Guards for Own<'_> {
+    fn of(&mut self, of: Alias) -> Option<&mut GuardGate> {
+        (self.1 && of == alias()).then_some(&mut *self.0)
+    }
+}
 
 /// A guarded publication without a rate, open at epoch 2, that sent one message.
 struct Open {
@@ -445,29 +456,37 @@ fn a_first_exposure_in_doubt_on_one_path_is_in_flight() {
 /// and a flush without a report means what it did.
 #[test]
 fn a_control_without_a_conclusive_report_waits_for_the_close_of_its_queue() {
-    let own = alias();
-    let mut other = own;
+    let mut other = alias();
     other.stream_id += 1;
     for fault in DOUBTS {
         for reply in [false, true] {
             for held in [false, true] {
                 let what = format!("{fault:?} {reply} {held}");
-                let mut rig = LostRig::new(Shape::OnePath);
+                let mut rig = Open::new(Shape::OnePath).rig;
                 let known = rig.paths[0].backend.device.lock().unwrap().rooms.len();
                 let mut routes = ControlRoutes::new(4);
                 let to = destination(5);
                 let control = Control::PathHeartbeat(karyos_protocol::network::PathHeartbeat {
-                    alias: own,
+                    alias: alias(),
                     identity: identity(),
                 });
-                let asked = Asked {
-                    withholds: &|_| Some(false),
-                    sender: Some(own),
-                };
+                let gate = rig.outbound.guard_gate_mut().unwrap();
+                let own = &mut Own(gate, true);
                 let Half::Tx(tx) = &mut rig.halves[0].1 else {
                     panic!("a TX half");
                 };
-                routes.send_asked(tx, to, &control, false, asked).unwrap();
+                routes
+                    .send_asked(
+                        tx,
+                        to,
+                        &control,
+                        false,
+                        Asked {
+                            guards: own,
+                            sender: Some(alias()),
+                        },
+                    )
+                    .unwrap();
                 assert_eq!(routes.take_doubt(), None, "{what}: it left");
                 {
                     let mut device = rig.paths[0].backend.device.lock().unwrap();
@@ -475,19 +494,39 @@ fn a_control_without_a_conclusive_report_waits_for_the_close_of_its_queue() {
                     device.repair_fault = Some(fault);
                 }
                 routes.hold_closes = held;
-                let sent = routes.send_asked(tx, to, &control, reply, asked);
+                let sent = routes.send_asked(
+                    tx,
+                    to,
+                    &control,
+                    reply,
+                    Asked {
+                        guards: own,
+                        sender: Some(alias()),
+                    },
+                );
                 assert_eq!(sent, Err(ControlSendError::Uncertain), "{what}");
                 assert!(routes.cached().is_empty(), "{what}: given up");
                 assert_eq!(routes.take_doubt(), Some(tx.capabilities().epoch), "{what}");
                 assert_eq!(routes.take_doubt(), None, "{what}: told");
-                assert_eq!(routes.in_doubt(own), u64::from(held), "{what}");
+                assert_eq!(routes.in_doubt(alias()), u64::from(held), "{what}");
                 assert_eq!(routes.in_doubt(other), 0, "{what}");
                 // Another control to that address has a queue of its own.
-                routes.send_asked(tx, to, &control, false, asked).unwrap();
-                assert_eq!(routes.in_doubt(own), u64::from(held), "{what}");
+                routes
+                    .send_asked(
+                        tx,
+                        to,
+                        &control,
+                        false,
+                        Asked {
+                            guards: own,
+                            sender: Some(alias()),
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(routes.in_doubt(alias()), u64::from(held), "{what}");
                 routes.hold_closes = false;
                 routes.close_lingering(tx, 0);
-                assert_eq!(routes.in_doubt(own), 0, "{what}");
+                assert_eq!(routes.in_doubt(alias()), 0, "{what}");
                 assert_eq!(routes.take_doubt().is_some(), held, "{what}");
                 assert_eq!(routes.take_refusal(), None, "{what}");
             }
@@ -499,16 +538,14 @@ fn a_control_without_a_conclusive_report_waits_for_the_close_of_its_queue() {
 /// reset, however full the cache is: a later close is not tried.
 #[test]
 fn controls_in_doubt_keep_their_places_until_the_reset() {
-    let mut rig = LostRig::new(Shape::OnePath);
+    let mut rig = Open::new(Shape::OnePath).rig;
     let mut routes = ControlRoutes::new(1);
     let control = Control::PathHeartbeat(karyos_protocol::network::PathHeartbeat {
         alias: alias(),
         identity: identity(),
     });
-    let asked = Asked {
-        withholds: &|_| Some(false),
-        sender: Some(alias()),
-    };
+    let gate = rig.outbound.guard_gate_mut().unwrap();
+    let own = &mut Own(gate, true);
     let Half::Tx(tx) = &mut rig.halves[0].1 else {
         panic!("a TX half");
     };
@@ -516,13 +553,33 @@ fn controls_in_doubt_keep_their_places_until_the_reset() {
     for port in [5, 6] {
         let known = rig.paths[0].backend.device.lock().unwrap().rooms.len();
         let to = destination(port);
-        routes.send_asked(tx, to, &control, false, asked).unwrap();
+        routes
+            .send_asked(
+                tx,
+                to,
+                &control,
+                false,
+                Asked {
+                    guards: own,
+                    sender: Some(alias()),
+                },
+            )
+            .unwrap();
         {
             let mut device = rig.paths[0].backend.device.lock().unwrap();
             device.repairs = vec![device.rooms[known].0];
             device.repair_fault = Some(RepairFault::Missing);
         }
-        let sent = routes.send_asked(tx, to, &control, false, asked);
+        let sent = routes.send_asked(
+            tx,
+            to,
+            &control,
+            false,
+            Asked {
+                guards: own,
+                sender: Some(alias()),
+            },
+        );
         assert_eq!(sent, Err(ControlSendError::Uncertain));
     }
     routes.close_lingering(tx, 0);
@@ -530,7 +587,16 @@ fn controls_in_doubt_keep_their_places_until_the_reset() {
     let (_, refusal) = routes.take_refusal().unwrap();
     assert_eq!((refusal.close_failed, refusal.in_doubt), (2, true));
     routes.hold_closes = false;
-    let sent = routes.send_asked(tx, destination(7), &control, false, asked);
+    let sent = routes.send_asked(
+        tx,
+        destination(7),
+        &control,
+        false,
+        Asked {
+            guards: own,
+            sender: Some(alias()),
+        },
+    );
     assert_eq!(sent, Err(ControlSendError::Blocked));
     assert_eq!(routes.in_doubt(alias()), 2);
 }
@@ -543,7 +609,7 @@ fn a_control_without_a_guard_is_in_doubt_for_nobody() {
         for sender in [None, Some(alias())] {
             for reply in [false, true] {
                 let what = format!("{fault:?} {sender:?} {reply}");
-                let mut rig = LostRig::new(Shape::OnePath);
+                let mut rig = Open::new(Shape::OnePath).rig;
                 let known = rig.paths[0].backend.device.lock().unwrap().rooms.len();
                 let mut routes = ControlRoutes::new(4);
                 let to = destination(5);
@@ -551,14 +617,23 @@ fn a_control_without_a_guard_is_in_doubt_for_nobody() {
                     alias: alias(),
                     identity: identity(),
                 });
-                let asked = Asked {
-                    withholds: &|_| None,
-                    sender,
-                };
+                let gate = rig.outbound.guard_gate_mut().unwrap();
+                let own = &mut Own(gate, false);
                 let Half::Tx(tx) = &mut rig.halves[0].1 else {
                     panic!("a TX half");
                 };
-                routes.send_asked(tx, to, &control, false, asked).unwrap();
+                routes
+                    .send_asked(
+                        tx,
+                        to,
+                        &control,
+                        false,
+                        Asked {
+                            guards: own,
+                            sender,
+                        },
+                    )
+                    .unwrap();
                 {
                     let mut device = rig.paths[0].backend.device.lock().unwrap();
                     device.repairs = vec![device.rooms[known].0];
@@ -569,7 +644,16 @@ fn a_control_without_a_guard_is_in_doubt_for_nobody() {
                     RepairFault::Twice => Ok(()),
                     _ => Err(ControlSendError::Unsent),
                 };
-                let sent = routes.send_asked(tx, to, &control, reply, asked);
+                let sent = routes.send_asked(
+                    tx,
+                    to,
+                    &control,
+                    reply,
+                    Asked {
+                        guards: own,
+                        sender,
+                    },
+                );
                 assert_eq!(sent, expected, "{what}");
                 assert_eq!(routes.take_doubt(), None, "{what}");
                 let kept = reply || expected.is_ok();
@@ -584,22 +668,31 @@ fn a_control_without_a_guard_is_in_doubt_for_nobody() {
 #[test]
 fn a_full_cache_takes_a_closed_queue_whose_route_stays() {
     for guarded in [true, false] {
-        let mut rig = LostRig::new(Shape::OnePath);
+        let mut rig = Open::new(Shape::OnePath).rig;
         let known = rig.paths[0].backend.device.lock().unwrap().rooms.len();
         let mut routes = ControlRoutes::new(1);
         let control = Control::PathHeartbeat(karyos_protocol::network::PathHeartbeat {
             alias: alias(),
             identity: identity(),
         });
-        let asked = Asked {
-            withholds: &|_| guarded.then_some(false),
-            sender: Some(alias()),
-        };
+        let gate = rig.outbound.guard_gate_mut().unwrap();
+        let own = &mut Own(gate, guarded);
         let Half::Tx(tx) = &mut rig.halves[0].1 else {
             panic!("a TX half");
         };
         let to = destination(5);
-        routes.send_asked(tx, to, &control, false, asked).unwrap();
+        routes
+            .send_asked(
+                tx,
+                to,
+                &control,
+                false,
+                Asked {
+                    guards: own,
+                    sender: Some(alias()),
+                },
+            )
+            .unwrap();
         let route = routes.route_to(to).unwrap();
         let config = TxQueueConfig::new(Authority::FIRST, route, NonZeroU16::MIN);
         let _keeper = tx.open_queue(config).unwrap();
@@ -609,7 +702,16 @@ fn a_full_cache_takes_a_closed_queue_whose_route_stays() {
             device.repair_fault = Some(RepairFault::Missing);
         }
         routes.close_in_flight = 1;
-        let sent = routes.send_asked(tx, to, &control, false, asked);
+        let sent = routes.send_asked(
+            tx,
+            to,
+            &control,
+            false,
+            Asked {
+                guards: own,
+                sender: Some(alias()),
+            },
+        );
         let expected = if guarded {
             ControlSendError::Uncertain
         } else {
@@ -618,7 +720,18 @@ fn a_full_cache_takes_a_closed_queue_whose_route_stays() {
         assert_eq!(sent, Err(expected));
         assert_eq!(routes.take_doubt().is_some(), guarded);
         let next = destination(6);
-        routes.send_asked(tx, next, &control, false, asked).unwrap();
+        routes
+            .send_asked(
+                tx,
+                next,
+                &control,
+                false,
+                Asked {
+                    guards: own,
+                    sender: Some(alias()),
+                },
+            )
+            .unwrap();
         assert_eq!(
             (routes.in_doubt(alias()), routes.entries().0),
             (u64::from(guarded), 2)
@@ -626,7 +739,18 @@ fn a_full_cache_takes_a_closed_queue_whose_route_stays() {
         // The entry before it stays in flight, so both places are taken.
         routes.close_in_flight = 1;
         let last = destination(7);
-        routes.send_asked(tx, last, &control, false, asked).unwrap();
+        routes
+            .send_asked(
+                tx,
+                last,
+                &control,
+                false,
+                Asked {
+                    guards: own,
+                    sender: Some(alias()),
+                },
+            )
+            .unwrap();
         assert_eq!(routes.in_doubt(alias()), 0);
         assert_eq!(routes.take_doubt().is_some(), guarded);
         let (_, refusal) = routes.take_refusal().unwrap();

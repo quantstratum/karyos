@@ -1891,6 +1891,55 @@ fn a_first_exposure_as_a_repair_passes_the_guard_at_its_exposure() {
     }
 }
 
+/// karyos#1735: what goes past the lanes needs the word and the lease as well. Before
+/// anything is written the word is asked for, and the lease as of the cycle; at the
+/// flush both, on a fresh reading.
+#[test]
+fn a_control_needs_every_lane_open_and_the_lease() {
+    let fixture = || {
+        let mut f = Fixture::new(2, None);
+        let lease = live_lease(&f, 6);
+        f.gate.set_lease(Some(lease), 50);
+        f.gate.set_lease_clock(|| 5);
+        f.gate.set_now(5);
+        f
+    };
+    let mut f = fixture();
+    assert!(!f.gate.withholds() && f.gate.check_publication());
+
+    // The lease ends between the plan and the flush, or before both.
+    f.gate.set_lease_clock(|| 6);
+    assert!(!f.gate.withholds() && !f.gate.check_publication());
+    f.gate.set_now(6);
+    assert!(f.gate.withholds());
+    assert_eq!(f.gate.abort_cause(0), None, "the word is open");
+
+    // A late handoff, of a control too, with the word and the lease as they were.
+    let mut f = fixture();
+    assert!(f.gate.check_publication());
+    f.gate.handed_over(karyos_io::backend::Handoff {
+        t0: Some(5),
+        t1: Some(6),
+        count: 1,
+    });
+    assert!(f.gate.withholds() && !f.gate.check_publication());
+
+    // A lane of another epoch, and a gate that found a word that it cannot read.
+    let mut f = fixture();
+    f.gate.lanes[1].epoch += 2;
+    assert!(f.gate.withholds() && !f.gate.check_publication());
+    let mut f = fixture();
+    f.gate.guard_closed = true;
+    assert!(f.gate.withholds() && !f.gate.check_publication());
+
+    // The word alone, for a guard without a lease. It applies nothing.
+    let mut f = Fixture::new(2, None);
+    assert!(!f.gate.withholds() && f.gate.check_publication());
+    close(&f.word);
+    assert!(f.gate.withholds() && !f.gate.check_publication());
+    assert_eq!(f.gate.abort_cause(0), None);
+}
+
 /// karyos#1635: what the lane read before the first datagram it staged is
 /// named too, and what lies below where the lane starts: this gate did not
 /// send it (karyos#1664).
