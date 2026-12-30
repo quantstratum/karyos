@@ -55,6 +55,9 @@ pub enum NotTaken {
     /// It has no room now, and the client may try again.
     #[error("no room now: {0:?}")]
     Backpressure(Pressure),
+    /// The log has no session bounds yet, and the client may try again.
+    #[error("the log has no session bounds yet")]
+    BoundsPending,
     /// The active version does not run the command.
     #[error("the command needs version {required:?}, the active one is {active:?}")]
     VersionInactive {
@@ -73,13 +76,15 @@ pub enum NotTaken {
 }
 
 impl NotTaken {
-    /// The answer of a server that answers with a message. `None` where it
-    /// says nothing.
-    pub(crate) const fn message<M>(self) -> Option<Delivery<M>> {
+    /// The answer of server `own`, which answers with a message. `None`
+    /// where it says nothing.
+    pub(crate) const fn message<M>(self, own: NodeId) -> Option<Delivery<M>> {
         match self {
             Self::Down | Self::Malformed => None,
             Self::NotLeader { leader } => Some(Delivery::NotLeader { leader }),
             Self::Backpressure(pressure) => Some(Delivery::Backpressure(pressure)),
+            // It leads: the client tries again there.
+            Self::BoundsPending => Some(Delivery::NotLeader { leader: Some(own) }),
             Self::VersionInactive { .. } | Self::Stopping => {
                 Some(Delivery::NotLeader { leader: None })
             }

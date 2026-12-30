@@ -24,7 +24,7 @@ use karyos_cluster::cluster_identity::{ClusterId, IdentityRecord};
 use karyos_cluster::cluster_members;
 use karyos_cluster::consensus::LAN_DEDICATED;
 use karyos_cluster::driver::Limits;
-use karyos_cluster::node::{NodeFault, TimedConfig};
+use karyos_cluster::node::{NodeFault, TimedConfig, TimedMessage};
 use karyos_cluster::output::OutputSizes;
 use karyos_cluster::peer_codec::LARGEST_FRAME;
 use karyos_cluster::persistent::{PersistentConfig, PersistentError, PersistentNode, Record};
@@ -306,9 +306,7 @@ fn a_node_whose_disk_fails_goes_down_and_an_open_goes_on() {
 }
 
 /// The answer that lets a candidate go on.
-fn grant(
-    message: &karyos_cluster::node::TimedMessage,
-) -> Option<karyos_cluster::node::TimedMessage> {
+fn grant(message: &TimedMessage) -> Option<TimedMessage> {
     use karyos_cluster::consensus::Message;
     use karyos_cluster::node::Delivery;
     let Delivery::Core(core) = message else {
@@ -438,6 +436,28 @@ fn a_long_replay_cut_short_anywhere_ends_in_the_same_state() {
     assert_eq!(starts, [0, 1_024, 2_048, LONG]);
 }
 
+/// The answer to an append of a server that has the first entry of the log
+/// alone.
+fn first_entry(message: &TimedMessage) -> Option<TimedMessage> {
+    use karyos_cluster::consensus::{AppendOutcome, Message as CoreMessage};
+    use karyos_cluster::custom::Message;
+    use karyos_cluster::node::Delivery;
+    let Delivery::Core(append) = message else {
+        return None;
+    };
+    let CoreMessage::Append { term, epoch, .. } = append.core else {
+        return None;
+    };
+    Some(Delivery::Core(Message {
+        core: CoreMessage::AppendReply {
+            term,
+            outcome: AppendOutcome::Accepted { index: 1 },
+            epoch,
+        },
+        entries: Vec::new(),
+    }))
+}
+
 /// A leader whose disk fails says once of each request and registration it
 /// had taken that its outcome is unknown, in the call that fails.
 #[test]
@@ -452,6 +472,7 @@ fn a_leader_whose_disk_fails_answers_all_that_it_took() {
         let disk = SimDisk::with_budget(whole.used() + more);
         let mut node = create(&disk, &config()).unwrap();
         let (mut taken, mut unknown) = (0, 0);
+        let mut opened = false;
         for step in 0..200u64 {
             let mut out = Vec::new();
             let ns = step * 1_000_000;
@@ -465,8 +486,11 @@ fn a_leader_whose_disk_fails_answers_all_that_it_took() {
             // The answers to a round of votes can ask for the next one.
             for _ in 0..2 {
                 for (to, message) in std::mem::take(&mut out) {
-                    match grant(&message) {
-                        Some(granted) => node.deliver_values(to, granted, &mut out),
+                    // The first entry commits, and nobody acknowledges more.
+                    let first = first_entry(&message).filter(|_| !opened);
+                    opened |= first.is_some();
+                    match grant(&message).or(first) {
+                        Some(answer) => node.deliver_values(to, answer, &mut out),
                         None if to == CLIENT => out.push((to, message)),
                         None => {}
                     }
@@ -477,12 +501,12 @@ fn a_leader_whose_disk_fails_answers_all_that_it_took() {
                     .core()
                     .is_some_and(karyos_cluster::driver::ConsensusCore::leads)
             };
-            // Nobody acknowledges, so both wait: one for the session
-            // bounds, the other in the log.
+            // The session bounds do not commit, so both wait: one for them,
+            // the other in the log after them.
             if leads(&node) && taken < 6 {
                 node.deliver_values(CLIENT, Delivery::Register, &mut out);
                 taken += 1;
-                if leads(&node) {
+                if leads(&node) && node.log_extent().entries > 1 {
                     let request = Request::new(u64::from(CLIENT), 1, step, step);
                     let command = vec![1];
                     node.deliver_values(CLIENT, Delivery::Request { request, command }, &mut out);
@@ -525,7 +549,6 @@ fn a_leader_whose_disk_fails_answers_all_that_it_took() {
 #[test]
 fn a_leader_that_closes_answers_all_that_it_took() {
     use karyos_cluster::Request;
-    use karyos_cluster::consensus::{AppendOutcome, Message as CoreMessage};
     use karyos_cluster::driver::ConsensusCore;
     use karyos_cluster::node::{Answer, Delivery};
     const CLIENT: u32 = 9;
@@ -545,17 +568,20 @@ fn a_leader_that_closes_answers_all_that_it_took() {
                 event_time_ns: 1_800_000_000_000_000_000 + ns,
             };
             node.tick_values(sample, &mut out);
+            // The first entry commits, so the session bounds are in the log
+            // and the close has something to seal.
+            let ready = |node: &Node| leads(node) && node.log_extent().entries > 1;
             for _ in 0..2 {
-                if leads(&node) {
+                if ready(&node) {
                     break;
                 }
                 for (to, message) in std::mem::take(&mut out) {
-                    if let Some(granted) = grant(&message) {
-                        node.deliver_values(to, granted, &mut out);
+                    if let Some(answer) = grant(&message).or_else(|| first_entry(&message)) {
+                        node.deliver_values(to, answer, &mut out);
                     }
                 }
             }
-            if leads(&node) {
+            if ready(&node) {
                 break;
             }
         }
@@ -564,23 +590,8 @@ fn a_leader_that_closes_answers_all_that_it_took() {
             request: Request::new(u64::from(CLIENT), 1, 0, 0),
             command: vec![1],
         };
-        let mut out = Vec::new();
         node.deliver_values(CLIENT, Delivery::Register, &mut out);
         node.deliver_values(CLIENT, request, &mut out);
-        // The first entry commits, so the close has something to seal.
-        for (from, mut message) in std::mem::take(&mut out) {
-            if let Delivery::Core(append) = &mut message
-                && let CoreMessage::Append { term, epoch, .. } = append.core
-            {
-                append.entries.clear();
-                append.core = CoreMessage::AppendReply {
-                    term,
-                    outcome: AppendOutcome::Accepted { index: 1 },
-                    epoch,
-                };
-                node.deliver_values(from, message, &mut out);
-            }
-        }
         if !leads(&node) {
             continue;
         }

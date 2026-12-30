@@ -747,7 +747,7 @@ fn a_refused_frame_changes_nothing_and_the_next_is_taken() {
         message: Delivery::Core(vote(2)),
     };
     assert_eq!(
-        node.deliver(server(2), value, &mut output),
+        node.deliver(server(2), &value, &mut output),
         Err(DeliverError::Unserved)
     );
     assert_eq!(node.node().core().unwrap().term(), 1);

@@ -289,6 +289,11 @@ fn a_leader_driven_on_another_thread_allocates_nothing() {
                 leader.tick();
                 leader.exchange(0);
             }
+            // The session bounds go first.
+            while !leader.node.node().container().bounds_logged() {
+                leader.tick();
+                leader.exchange(0);
+            }
             // The log's buffers grow to what a round needs, and its index
             // past 1,024 entries: it doubles there, and next at 2,048.
             for _ in 0..5 {

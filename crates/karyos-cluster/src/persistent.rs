@@ -1167,12 +1167,12 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
     ///
     /// # Errors
     ///
-    /// [`DeliverError`]: it was not taken. Only [`DeliverError::Full`] asks for
-    /// it again.
+    /// [`DeliverError`]: it was not taken. The caller still has it, and only
+    /// [`DeliverError::Full`] asks for it again.
     pub fn deliver(
         &mut self,
         from: ServerId,
-        message: ClientMessage,
+        message: &ClientMessage,
         output: &mut NodeOutput,
     ) -> Result<Left, DeliverError> {
         self.peering.check_output(output)?;
@@ -1186,8 +1186,8 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         let ClientMessage {
             client,
             token,
-            message,
-        } = message;
+            ref message,
+        } = *message;
         if !self.peering.is_client(client) {
             return Err(DeliverError::Client(client));
         }
@@ -1197,10 +1197,12 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
             token,
         };
         let through = taker(Route::Through(from.get()));
-        let asked = match &message {
+        let asked = match message {
             Delivery::Register => Envelope::Register { client },
-            // A client speaks for itself only.
-            Delivery::Request { request, .. } if request.client != client => {
+            // A client speaks for itself only, and gets its own answers.
+            Delivery::Request { request, .. } | Delivery::Answer { request, .. }
+                if request.client != client =>
+            {
                 return Err(DeliverError::Client(request.client));
             }
             Delivery::Request { request, command } => Envelope::Request {

@@ -14,16 +14,20 @@
   `tick` and `receive` have no outbox any more: what goes to clients, and
   what is theirs between two servers, is in the `output::NodeOutput`, still
   as values, each counted with the length that its message will have.
-  `OutputSizes` gains `clients`, at least 1,048,659 bytes. `deliver` takes
-  only a client's message or answer from another voter, and
-  `DeliverError::Full` gives an answer back to be delivered again. It refuses
-  a snapshot and a change of membership, and `refused_snapshots`, `buffer`
-  and `recycle` are gone (karyos#1717).
+  `OutputSizes` gains `clients`, at least 1,048,659 bytes, and
+  `OutputTooSmall` gains `part`, which of the two is too small. `deliver`
+  borrows a client's message or answer from another voter: after
+  `DeliverError::Full` the host still has it and delivers it again. An answer
+  to another client than the one that it is for is refused. So is everything
+  else, with `DeliverError::Unserved`, which a message of the core gets too:
+  `DeliverError::Core` is gone, and so are `refused_snapshots`, `buffer` and
+  `recycle` (karyos#1717).
 - `PersistentNode::close` returns a `Closing`: the directory is free at
   once, `Closing::drain` hands out the unknown outcomes as there is room, and
   `Closing::finish` returns the result of closing the log (karyos#1717).
 - A `PersistentNode` refuses session bounds whose longest reply does not fit
   its largest frame: in its configuration, in a snapshot that it opens, and in
-  its log, where they stop it with `NodeFault::Replies`. A leader proposes the
-  session bounds in the call in which the entry that opened its term applies.
-  The crate stays internal (karyos#1717).
+  its log, where they stop it with `NodeFault::Replies`. In a log that has none,
+  the session bounds are the first entry after the one that opened the
+  leader's term. `NotTaken::BoundsPending` asks a client to try again until
+  the log has them. The crate stays internal (karyos#1717).

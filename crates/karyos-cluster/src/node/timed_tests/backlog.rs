@@ -234,6 +234,16 @@ fn the_leaders_own_entries_take_no_place() {
     let leader = cluster.leader().unwrap();
     let own = |cluster: &Cluster| cluster.own(leader).entries;
     assert_eq!(own(&cluster), 1);
+    // The next one has the session bounds, and has reached nobody either.
+    while cluster.read(leader).core().unwrap().received() < Some(2) {
+        if let Some((from, to, message)) = cluster.queue.pop_front() {
+            cluster.deliver(from, to, message);
+        } else {
+            cluster.monotonic[leader as usize] += MS;
+            cluster.sample(leader);
+        }
+    }
+    assert_eq!(own(&cluster), 1);
     assert_eq!(cluster.offer(leader, 1, b"x"), None);
     assert_eq!(cluster.offer(leader, 1, b"x"), refused);
     let (elected, epoch) = cluster.register();

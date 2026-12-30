@@ -291,7 +291,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> Values for PersistentNode<S, 
                     token: token_of(client, &message).unwrap_or(token(client, None)),
                     message: *message,
                 };
-                match self.deliver(server(from), message, output) {
+                match self.deliver(server(from), &message, output) {
                     Ok(_) | Err(DeliverError::Down) => None,
                     Err(error) => panic!("{error}"),
                 }

@@ -709,7 +709,7 @@ fn a_change_of_membership_and_a_snapshot_are_not_taken() {
         let from = frames::server(to % 3 + 1);
         let node = cluster.nodes[to as usize].as_mut().unwrap();
         assert_eq!(
-            node.deliver(from, message, &mut output),
+            node.deliver(from, &message, &mut output),
             Err(DeliverError::Unserved)
         );
     };

@@ -84,6 +84,7 @@
 mod timed_tests;
 
 use std::collections::{BTreeSet, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use karyos_archive::control::HoldState;
@@ -659,6 +660,9 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     /// Whether this server proposed the session bounds in its leadership
     /// (karyos#927); cleared when its leadership changes.
     bounds_proposed: bool,
+    /// Whether the log had session bounds that had not applied when the
+    /// leadership of this server began.
+    bounds_ahead: bool,
     /// Registrations taken while leading before the session bounds
     /// applied (karyos#927): proposed once they apply. At most
     /// `held_capacity`; one more is answered `NotLeader` naming this
@@ -894,6 +898,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             led: None,
             fired: BTreeSet::new(),
             bounds_proposed: false,
+            bounds_ahead: false,
             deferred: Vec::with_capacity(room(held)),
             held_capacity: room(sessions),
             proposes_bounds: true,
@@ -1355,7 +1360,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let Err(refused) = self.ask(taker, envelope, out) else {
             return;
         };
-        let Some(message) = refused.message() else {
+        let Some(message) = refused.message(self.id) else {
             return;
         };
         if taker.destination() == Destination::Servers && !self.kept.spares(length(&message), out) {
@@ -1405,6 +1410,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         {
             return Err(NotTaken::Backpressure(Pressure::OpenRequests));
         }
+        // The session bounds are the first entry after the one that opened
+        // the term. A registration is held for them below.
+        if leads && !self.has_bounds() && !matches!(envelope, Envelope::Register { .. }) {
+            return Err(NotTaken::BoundsPending);
+        }
         match self.offer(envelope) {
             Ok((index, term)) => {
                 if let Some(key) = Pending::of(envelope) {
@@ -1445,6 +1455,62 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             Err(ProposeRefused::Stopping) => Err(NotTaken::Stopping),
             Err(ProposeRefused::Backpressure(_)) => Err(NotTaken::NotLeader { leader: None }),
         }
+    }
+
+    /// Whether the log of a host's leader has session bounds, applied or not.
+    /// `true` where this server proposes none.
+    fn has_bounds(&self) -> bool {
+        self.gate.is_none()
+            || !self.proposes_bounds
+            || self.container.bounds_logged()
+            || self.bounds_proposed
+            || self.bounds_ahead
+    }
+
+    /// Whether session bounds wait to apply in `log`, which a leadership
+    /// found there. Reads no further than the first ones.
+    ///
+    /// # Errors
+    ///
+    /// The log's, for an entry that cannot be read back.
+    fn find_bounds(
+        &mut self,
+        log: &mut RaftLog<D>,
+        run: &mut Vec<Entry>,
+        spare: &mut Vec<Entry>,
+    ) -> Result<bool, LogError> {
+        let end = log.last_index().map_or(0, |last| last.saturating_add(1));
+        let mut first = self.applied().unwrap_or(0).saturating_add(1);
+        while first < end {
+            let next = end.min(first.saturating_add(APPLY_RUN));
+            Self::read_run(log, first..next, run, spare, &mut self.window)?;
+            let found = run
+                .iter()
+                .any(|entry| SessionBounds::decode(&entry.payload).is_ok());
+            spare.append(run);
+            if found {
+                return Ok(true);
+            }
+            first = next;
+        }
+        Ok(false)
+    }
+
+    /// Reads `range` of `log` into `run`, which is empty, with the entries
+    /// of `spare`.
+    fn read_run(
+        log: &mut RaftLog<D>,
+        range: Range<u64>,
+        run: &mut Vec<Entry>,
+        spare: &mut Vec<Entry>,
+        window: &mut Vec<u8>,
+    ) -> Result<(), LogError> {
+        let wanted = usize::try_from(range.end.saturating_sub(range.start)).unwrap_or(0);
+        while run.len() < wanted {
+            let Some(entry) = spare.pop() else { break };
+            run.push(entry);
+        }
+        log.entries_into(range, u64::MAX, run, window)
     }
 
     /// Proposes `envelope`, on a host's node within the room that its tail
@@ -1527,6 +1593,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         gate.lead(first);
         self.fired.clear();
         self.bounds_proposed = false;
+        self.bounds_ahead = false;
         self.guard_bounds_proposed = false;
         for waiter in self.pending.drain(..) {
             self.kept.push(waiter);
@@ -1922,8 +1989,18 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         // from what is durable. What an earlier leadership took is settled
         // first: no entry of the log answers it any more.
         if !failed {
+            let before = self.led;
             self.settle(&core, &log);
             self.kept.hand_out(out);
+            if self.led != before && self.led.is_some() && !self.has_bounds() {
+                match self.find_bounds(&mut log, &mut committed, &mut spare) {
+                    Ok(found) => self.bounds_ahead = found,
+                    Err(error) => {
+                        self.stopped = Some(NodeFault::Storage(error.into()));
+                        failed = true;
+                    }
+                }
+            }
         }
         if self.start.applies_from_log()
             && !failed
@@ -2065,13 +2142,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             if next == first {
                 break;
             }
-            // The entries of earlier runs, for the read to reuse.
-            let wanted = usize::try_from(next - first).unwrap_or(0);
-            while run.len() < wanted {
-                let Some(entry) = spare.pop() else { break };
-                run.push(entry);
-            }
-            log.entries_into(first..next, u64::MAX, run, &mut self.window)?;
+            Self::read_run(log, first..next, run, spare, &mut self.window)?;
             let mut waits = false;
             for entry in run.iter() {
                 waits = !self.may_apply(entry.index, Some(entry.term), out);
@@ -3179,12 +3250,12 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
     pub(crate) fn relay(
         &mut self,
         taker: Taker,
-        message: TimedMessage,
+        message: &TimedMessage,
         out: &mut dyn Sink<Message>,
     ) -> bool {
-        let goes = self.node.kept.relays(length(&message), out);
+        let goes = self.node.kept.relays(length(message), out);
         if goes {
-            out.answer(taker, message);
+            out.answer(taker, message.clone());
         }
         self.node.duty(out);
         goes
