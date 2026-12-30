@@ -35,7 +35,8 @@
 //!   the core read: the pending entries, or C4's log through the duty's
 //!   metered [`LogView`]. An append whose entries the budget refuses is
 //!   not sent, as if the network lost it, and the core's window recovers
-//!   it as it recovers a loss (a heartbeat's rejection rewinds it).
+//!   it as it recovers a loss (a heartbeat's rejection rewinds it). A
+//!   core that encodes sends the append's head in its place.
 //! - Committed entries are handed to apply in order, each once, as many
 //!   per Ready as the duty's read budget covers; the rest follow in the
 //!   next. After a restart they are applied again from the log's start,
@@ -71,7 +72,11 @@
 //! (`Own`): [`MAX_ENTRIES`] of the longest payload for what one call
 //! receives, and short ones for what a leader proposes for itself. A
 //! message's entries are copied into them, and each comes back when the call
-//! ends. What it sends takes its memory from the allocator.
+//! ends. What it sends is encoded in the output that a
+//! [`crate::persistent::PersistentNode`] lends it for the time of a call,
+//! from a row of entries of its own ([`crate::output`]). In a bare
+//! [`crate::node::TimedNode`] it is a value, whose memory comes from the
+//! allocator.
 //!
 //! **Snapshots** (W5, #682): the node's compactions go to
 //! [`Core::compacted`]; a leader's [`Effects::send_snapshot`] asks the
@@ -105,14 +110,15 @@ use std::ops::RangeBounds;
 
 use crate::backlog::reserved;
 use crate::consensus::{
-    AppendLimits, Backpressure, ChangeError, Config, ConfigError, Core, Effects,
-    Limits as CoreLimits, LogTerms, Message as CoreMessage, ProposeError, Role, TermVote,
-    TimeoutProfile,
+    AppendLimits, AppendOutcome, Backpressure, ChangeError, Config, ConfigError, Core, Effects,
+    Exhausted, Limits as CoreLimits, LogTerms, Message as CoreMessage, ProposeError, Role,
+    TermVote, TimeoutProfile,
 };
 use crate::membership::{MEMBERSHIP, Membership, MembershipChange, MembershipEntry};
+use crate::output::Wire;
 use crate::peer_codec::{
-    LARGEST_FRAME, LEAST_LARGEST_FRAME, MAX_ENTRIES, MAX_ENTRY_PAYLOAD, MAX_TAIL,
-    append_frame_length,
+    AppendHead, LARGEST_FRAME, LEAST_LARGEST_FRAME, MAX_ENTRIES, MAX_ENTRY_PAYLOAD, MAX_TAIL,
+    PeerMessage, ServerId, append_frame_length,
 };
 use crate::service::{REGISTER, SESSION_BOUNDS, TIMER_FIRED};
 use crate::timed::TimedCore;
@@ -166,9 +172,10 @@ pub const DEFAULT_LIMITS: Limits = Limits::W2;
 pub const MAX_POOL_BYTES: usize = 256 * 1024 * 1024;
 /// The entries that a host's node applies at once, read from its log.
 pub(crate) const REPLAY: usize = MAX_ENTRIES;
-/// The entries of an append that a host's node is encoding. Counted in the
-/// limit, so that a configuration taken today stays taken, and not reserved:
-/// an append takes its memory from the allocator.
+/// The entries of an append that a host's node is encoding, the row of its
+/// `Wire`. A bare [`crate::node::TimedNode`] has no such row and takes the
+/// memory of an append from the allocator. Counted for both, so one limit
+/// holds for both.
 const OUTBOUND: usize = MAX_ENTRIES;
 /// The payload of a host's short entries: the longest that a leader proposes
 /// for itself, and a change of membership.
@@ -322,16 +329,6 @@ pub struct Message {
     pub core: CoreMessage,
     /// The entries a [`CoreMessage::Append`] carries; empty otherwise.
     pub entries: Vec<Entry>,
-}
-
-impl Message {
-    /// The leader's term, of an append.
-    pub(crate) const fn append_term(&self) -> Option<u64> {
-        match self.core {
-            CoreMessage::Append { term, .. } => Some(term),
-            _ => None,
-        }
-    }
 }
 
 /// The thread's buffers (see the module).
@@ -709,6 +706,15 @@ impl From<ConfigError> for StartError {
     }
 }
 
+/// Why the core gets no message of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameRefused {
+    /// An append's reply accepts `index`, and the leader's last is `last`.
+    Beyond { index: u64, last: u64 },
+    /// No message of the core.
+    Unserved,
+}
+
 /// What a host's node starts its core with, beside the membership.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CoreSettings {
@@ -805,6 +811,9 @@ pub struct Custom {
     bounds: Bounds,
     /// A host's own buffers. `None` under the harness.
     own: Option<Own>,
+    /// How it encodes what it sends, lent by a node with a directory of its
+    /// own for the time of a call ([`crate::persistent`]).
+    wire: Option<Wire>,
     /// Vectors reserved at start, swapped into the node's Ready when its
     /// own are smaller (see [`Bounds`] and [`READY_MESSAGES`]).
     reserved: Ready<Message>,
@@ -1173,6 +1182,7 @@ impl Custom {
             spare,
             bounds,
             own,
+            wire: None,
             reserved,
             returned,
         };
@@ -1281,6 +1291,10 @@ impl Custom {
             let Some(to) = node_id(to) else {
                 continue;
             };
+            if self.wire.is_some() {
+                self.encode(log, to, &message);
+                continue;
+            }
             // Only an append with entries takes a vector: a heartbeat or a
             // reply carries an empty one, which allocates nothing.
             let mut entries = Vec::new();
@@ -1309,6 +1323,15 @@ impl Custom {
         self.sent = sent;
         for (to, message) in self.sent_after.drain(..) {
             if let Some(to) = node_id(to) {
+                // No call sends as many. A host's does not grow.
+                if let Some(wire) = self.wire.as_mut()
+                    && self.after.len() >= READY_MESSAGES
+                {
+                    if let Some(to) = ServerId::new(to) {
+                        wire.lose_message(to);
+                    }
+                    continue;
+                }
                 self.after.push((
                     to,
                     Message {
@@ -1357,6 +1380,191 @@ impl Custom {
             recycle(entries);
         }
         None
+    }
+
+    /// Encodes `message` for `to` into the output that the node lent, from
+    /// the view that the core read. An append whose entries have no room, or
+    /// cannot be read, leaves as its head ([`crate::output`]).
+    fn encode(&mut self, log: &mut LogView<'_>, to: NodeId, message: &CoreMessage) {
+        let (Some(wire), Some(to)) = (self.wire.as_mut(), ServerId::new(to)) else {
+            return;
+        };
+        let CoreMessage::Append {
+            term,
+            prev_index,
+            prev_term,
+            entries: count @ 1..,
+            commit,
+            epoch,
+        } = *message
+        else {
+            wire.send(to, message);
+            return;
+        };
+        let head = AppendHead {
+            term,
+            prev_index,
+            prev_term,
+            commit,
+            epoch,
+        };
+        let first = prev_index.saturating_add(1);
+        let end = first.saturating_add(count);
+        let view = View {
+            log,
+            pending: &self.pending,
+            truncate: self.truncate,
+        };
+        // Its room is asked before anything is read for it.
+        let length = (first..end)
+            .try_fold(0_u64, |sum, index| sum.checked_add(view.size(index)?))
+            .and_then(|payloads| {
+                append_frame_length(usize::try_from(count).ok()?, payloads.try_into().ok()?)
+            });
+        let sent = length.is_some_and(|length| {
+            if !wire.admits(to, &head, length) {
+                return false;
+            }
+            let pending_first = self.pending.first().map_or(u64::MAX, |entry| entry.index);
+            let written_end = end.min(pending_first).max(first);
+            let Ok(written) = usize::try_from(written_end - first) else {
+                return false;
+            };
+            // The read removes no entry of the row, whatever it finds.
+            let read = first == written_end
+                || log
+                    .read_into(
+                        first..written_end,
+                        u64::MAX,
+                        &mut wire.row,
+                        &mut self.window,
+                    )
+                    .is_ok_and(|read| read == written);
+            let from = usize::try_from(written_end - pending_first.min(written_end));
+            let pending = from.ok().and_then(|from| {
+                let to = from.checked_add(usize::try_from(end - written_end).ok()?)?;
+                self.pending.get(from..to)
+            });
+            read && pending
+                .is_some_and(|pending| wire.append(to, &head, (written, pending), length))
+        });
+        if !sent {
+            wire.lose(to, &head, end - 1);
+        }
+    }
+
+    /// Takes the wire for the time of a call.
+    pub(crate) fn lend(&mut self, wire: Wire) {
+        self.wire = Some(wire);
+    }
+
+    /// Gives it back.
+    pub(crate) fn take_wire(&mut self) -> Option<Wire> {
+        self.wire.take()
+    }
+
+    /// What it has no number left for (ADR-0152 section 2).
+    #[must_use]
+    pub fn exhausted(&self) -> Option<Exhausted> {
+        self.core.exhausted_after(self.received.unwrap_or(0))
+    }
+
+    /// The core steps a message that came in a frame. The entries of an
+    /// append are copied once, from the frame into the core's own.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameRefused`], and the core has none of it.
+    pub(crate) fn step_frame(
+        &mut self,
+        from: NodeId,
+        message: &PeerMessage<'_>,
+        log: &mut LogView<'_>,
+    ) -> Result<(), FrameRefused> {
+        let mut entries = Vec::new();
+        let core = match *message {
+            PeerMessage::PreVote(message) => CoreMessage::PreVote {
+                term: message.term,
+                last_index: message.last_index,
+                last_term: message.last_term,
+                round: message.round,
+            },
+            PeerMessage::PreVoteReply(message) => CoreMessage::PreVoteReply {
+                term: message.term,
+                granted: message.granted,
+                round: message.round,
+            },
+            PeerMessage::Vote(message) => CoreMessage::Vote {
+                term: message.term,
+                last_index: message.last_index,
+                last_term: message.last_term,
+            },
+            PeerMessage::VoteReply(message) => CoreMessage::VoteReply {
+                term: message.term,
+                granted: message.granted,
+            },
+            PeerMessage::AppendReply(message) => {
+                self.check_reply(from, message.term, message.outcome)?;
+                CoreMessage::AppendReply {
+                    term: message.term,
+                    outcome: message.outcome,
+                    epoch: message.epoch,
+                }
+            }
+            PeerMessage::Append(message) => {
+                let head = message.head;
+                if let Some(own) = self.own.as_mut() {
+                    entries = std::mem::take(&mut own.received);
+                    for (index, entry) in
+                        (head.prev_index.saturating_add(1)..).zip(message.entries.iter())
+                    {
+                        entries.push(own.entry(index, entry.term, entry.event_time, entry.payload));
+                    }
+                }
+                CoreMessage::Append {
+                    term: head.term,
+                    prev_index: head.prev_index,
+                    prev_term: head.prev_term,
+                    entries: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+                    commit: head.commit,
+                    epoch: head.epoch,
+                }
+            }
+            _ => return Err(FrameRefused::Unserved),
+        };
+        self.step_with(from, core, &mut entries, log);
+        if matches!(message, PeerMessage::Append(_)) {
+            give_back(&mut self.own, &mut entries, ..);
+            if let Some(own) = self.own.as_mut() {
+                own.received = entries;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a reply of the current term that accepts more than this
+    /// leader has: the core would record it as contact and as progress.
+    /// And ends the gap that a true one covers, before the core sends more.
+    fn check_reply(
+        &mut self,
+        from: NodeId,
+        term: u64,
+        outcome: AppendOutcome,
+    ) -> Result<(), FrameRefused> {
+        let AppendOutcome::Accepted { index } = outcome else {
+            return Ok(());
+        };
+        if !self.leading() || term != self.core.term_vote().term {
+            return Ok(());
+        }
+        let last = self.received.unwrap_or(0);
+        if index > last {
+            return Err(FrameRefused::Beyond { index, last });
+        }
+        if let (Some(wire), Some(from)) = (self.wire.as_mut(), ServerId::new(from)) {
+            wire.reached(from, term, index);
+        }
+        Ok(())
     }
 
     /// Adds an entry of this server to the pending ones, stamped with the
@@ -1637,7 +1845,7 @@ impl ConsensusCore for Custom {
             ProposeError::Backpressure(Backpressure::InFlightBytes) => {
                 Refused::Backpressure(Limit::InFlightBytes)
             }
-            // Nor will there be room later: the core has no number left.
+            // Nor will there be room later: `Custom::exhausted` tells why.
             ProposeError::Backpressure(Backpressure::Queue) | ProposeError::Exhausted => {
                 Refused::Backpressure(Limit::Queue)
             }

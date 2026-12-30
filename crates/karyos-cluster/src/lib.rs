@@ -70,6 +70,7 @@ pub mod log;
 pub mod mark;
 pub mod membership;
 pub mod node;
+pub mod output;
 pub mod peer_codec;
 pub mod peer_frame;
 pub mod persistent;

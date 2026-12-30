@@ -45,6 +45,12 @@
 //! tests that see to it themselves. The lock is advisory: it stops another
 //! node and no other program. The file is never removed or replaced.
 //!
+//! **Bytes in and bytes out.** What the core sends to the other servers is in
+//! frames, in an output that the host brings to each call and that never
+//! grows ([`crate::output`]). A frame from another server goes to
+//! [`PersistentNode::receive`]. Clients' messages and their answers are still
+//! values, in an outbox beside it.
+//!
 //! **The log stays whole.** The node purges nothing and neither sends nor
 //! installs a snapshot, so a server that was away catches up by appends.
 //!
@@ -60,12 +66,16 @@ use std::path::{Path, PathBuf};
 
 use karyos_archive::disk::{Disk, EntryKind};
 use karyos_archive::segment::Geometry;
+use karyos_codec::CodecError;
 
+use crate::LogError;
+use crate::backlog::reserved;
 use crate::cluster_identity::{
     CLUSTER_IDENTITY_FILE, ClusterId, IdentityError, IdentityProblem, IdentityRecord,
 };
 use crate::cluster_members::{self, CLUSTER_MEMBERS_FILE, MembersError, MembersProblem};
-use crate::custom::core_id;
+use crate::consensus::Exhausted;
+use crate::custom::{Custom, FrameRefused, Message, READY_MESSAGES, StartError, core_id};
 use crate::driver::NodeId;
 use crate::file;
 use crate::log::{self, FIRST_INDEX_FILE, Found, ORIGIN_FILE};
@@ -75,10 +85,12 @@ use crate::node::{
     ClusterNode, Delivery, NodeError, NodeFault, Outbox, Storage, Tables, TimedConfig,
     TimedMessage, TimedNode,
 };
-use crate::service::{ClusteredService, ServiceSnapshot};
+use crate::output::{Lost, NodeOutput, OutputSizes, Wire};
+use crate::peer_codec::{FrameError, PeerMessage, ServerId, decode_frame};
+use crate::peer_frame::LOGGED_PAIRS;
+use crate::service::{ClusteredService, DEFAULT_TIMERS, ServiceSnapshot};
 use crate::snapshot::SnapshotConfig;
 use crate::timed::ClockSample;
-use crate::{LogError, custom::Custom};
 
 /// The lock's file.
 pub const LOCK_FILE: &str = "cluster-lock";
@@ -104,6 +116,9 @@ pub struct PersistentConfig {
     pub part_bytes: usize,
     /// How many parts the service may write.
     pub parts: usize,
+    /// The bytes of the outputs that its calls get, this server's own:
+    /// [`OutputSizes::least`] or more.
+    pub output: OutputSizes,
 }
 
 /// One of the two records.
@@ -126,6 +141,22 @@ pub enum PersistentError {
     /// This server is not one of the voters.
     #[error("server {0} is not one of the voters")]
     NotAVoter(NodeId),
+    /// A voter has the number 0, which no frame can name.
+    #[error("no server can have the number 0")]
+    VoterZero,
+    /// Another capacity for timers than every other server has: a service
+    /// sees it, so two capacities would make two replicas differ
+    /// (ADR-0152 section 3).
+    #[error("the service has room for {most} timers in every server, not {timers}")]
+    Timers {
+        /// The configured capacity.
+        timers: u32,
+        /// The only one.
+        most: u32,
+    },
+    /// The outputs would be too small ([`OutputSizes::least`]).
+    #[error(transparent)]
+    Output(OutputTooSmall),
     /// The service may write no part, or more than a snapshot holds.
     #[error("a snapshot of the service holds 1 to {most} parts, not {parts}")]
     Parts {
@@ -198,6 +229,94 @@ pub enum PersistentError {
     Node(NodeError),
 }
 
+/// The caller's output is smaller than the node needs. The call changed
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("an output of {bytes} bytes for the other servers, and {least} is the least")]
+pub struct OutputTooSmall {
+    /// Its bytes.
+    pub bytes: usize,
+    /// The least.
+    pub least: usize,
+}
+
+/// Why [`PersistentNode::deliver`] takes no message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum DeliverError {
+    /// The output is too small.
+    #[error(transparent)]
+    Output(#[from] OutputTooSmall),
+    /// A message of the core: it comes in a frame, to
+    /// [`PersistentNode::receive`].
+    #[error("a message of another server's core comes in a frame")]
+    Core,
+}
+
+/// Why [`PersistentNode::receive`] does not take a frame. To the sender it is
+/// a lost message, and its next frame is taken. Each is counted in
+/// [`Refused`] but the first two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ReceiveError {
+    /// The output is too small.
+    #[error(transparent)]
+    Output(#[from] OutputTooSmall),
+    /// The node is down.
+    #[error("the node is down")]
+    Down,
+    /// The transport saw it come from this server itself, or from one that is
+    /// no voter.
+    #[error("server {} is not another voter", _0.get())]
+    Peer(ServerId),
+    /// It is of another cluster (ADR-0123).
+    #[error("a frame of another cluster, {received:?}, from server {}", seen.get())]
+    Foreign {
+        /// The identity in the frame.
+        received: ClusterId,
+        /// The server that the transport saw.
+        seen: ServerId,
+        /// Whether it is to be reported: the first of this server with this
+        /// identity, of the first [`LOGGED_PAIRS`] such pairs.
+        first: bool,
+    },
+    /// It breaks a rule of the frame or of its message, or its header or its
+    /// schema is of a version that this build does not read.
+    #[error(transparent)]
+    Frame(FrameError),
+    /// The reply accepts entries that this leader does not have.
+    #[error("a reply that accepts entry {index}, and the last is {last}")]
+    Beyond {
+        /// The index that it accepts.
+        index: u64,
+        /// The leader's last one.
+        last: u64,
+    },
+    /// A message that this node does not serve: a client's, or a part of a
+    /// snapshot.
+    #[error("a message that this node does not serve")]
+    Unserved,
+}
+
+/// The frames that [`PersistentNode::receive`] refused since the node started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Refused {
+    /// From this server itself or from no voter.
+    pub peers: u64,
+    /// Of another cluster.
+    pub foreign: u64,
+    /// With another magic or version in the header.
+    pub headers: u64,
+    /// With another schema, version or template of the message.
+    pub schemas: u64,
+    /// With any other fault.
+    pub malformed: u64,
+    /// Replies that accept entries that the leader does not have.
+    pub beyond: u64,
+    /// Messages that this node does not serve.
+    pub unserved: u64,
+}
+
 /// For `map_err`: the disk's error while `during`.
 fn io_error(during: &'static str) -> impl Fn(io::Error) -> PersistentError {
     move |error| PersistentError::Io { during, error }
@@ -225,6 +344,7 @@ struct Checked {
     parts: ServiceSnapshot,
     /// The memory of the open requests, reserved.
     tables: Tables,
+    peering: Peering,
 }
 
 impl Checked {
@@ -236,6 +356,17 @@ impl Checked {
         peers.sort_unstable();
         if !peers.contains(&config.id) {
             return Err(PersistentError::NotAVoter(config.id));
+        }
+        let own_id = ServerId::new(config.id);
+        let (Some(own_id), false) = (own_id, peers.contains(&0)) else {
+            return Err(PersistentError::VoterZero);
+        };
+        let timers = config.timed.container.timers;
+        if timers != DEFAULT_TIMERS {
+            return Err(PersistentError::Timers {
+                timers,
+                most: DEFAULT_TIMERS,
+            });
         }
         let tables = TimedNode::<S, D>::validate(config.id, &peers, service.clone(), &config.timed)
             .map_err(PersistentError::Config)?;
@@ -258,13 +389,113 @@ impl Checked {
                 bytes: config.part_bytes,
             }
         })?;
+        let peering = Peering::try_new(own_id, &peers, config).map_err(PersistentError::Config)?;
+        peering
+            .check(config.output.peers)
+            .map_err(PersistentError::Output)?;
         Ok(Self {
             peers,
             own,
             parts,
             tables,
+            peering,
         })
     }
+}
+
+/// The node's side of the frames, its memory reserved.
+struct Peering {
+    cluster: ClusterId,
+    own: ServerId,
+    voters: Vec<NodeId>,
+    /// The least bytes of an output.
+    least: usize,
+    /// `None` once the node is down.
+    wire: Option<Wire>,
+    /// Where messages wait for persistence, until the node starts.
+    released: Vec<(NodeId, Message)>,
+    /// The other clusters that were seen, and from which server: at most
+    /// [`LOGGED_PAIRS`].
+    foreign: Vec<(ServerId, ClusterId)>,
+    refused: Refused,
+    /// What a node that went down had lost.
+    lost: Vec<(ServerId, Lost)>,
+}
+
+impl Peering {
+    fn try_new(
+        own: ServerId,
+        voters: &[NodeId],
+        config: &PersistentConfig,
+    ) -> Result<Self, NodeError> {
+        fn room<T>(more: usize) -> Result<Vec<T>, NodeError> {
+            reserved(more).map_err(|_| StartError::Memory.into())
+        }
+        let servers = voters.iter().filter_map(|&voter| ServerId::new(voter));
+        let wire = Wire::try_new(config.identity, own, servers, config.timed.largest_frame)?;
+        Ok(Self {
+            cluster: config.identity,
+            own,
+            voters: voters.to_vec(),
+            least: wire.least(),
+            wire: Some(wire),
+            released: room(READY_MESSAGES)?,
+            foreign: room(LOGGED_PAIRS)?,
+            refused: Refused::default(),
+            lost: room(voters.len())?,
+        })
+    }
+
+    const fn check(&self, bytes: usize) -> Result<(), OutputTooSmall> {
+        if bytes < self.least {
+            return Err(OutputTooSmall {
+                bytes,
+                least: self.least,
+            });
+        }
+        Ok(())
+    }
+
+    /// The message of `frame`, once the transport's sender, the frame and the
+    /// message are found good. Each frame is judged alone.
+    fn decode<'a>(
+        &mut self,
+        seen: ServerId,
+        frame: &'a [u8],
+    ) -> Result<PeerMessage<'a>, ReceiveError> {
+        if seen == self.own || !self.voters.contains(&seen.get()) {
+            count(&mut self.refused.peers);
+            return Err(ReceiveError::Peer(seen));
+        }
+        decode_frame(self.cluster, seen, frame).map_err(|error| {
+            let counter = match error {
+                FrameError::Identity { received, .. } => {
+                    count(&mut self.refused.foreign);
+                    let pair = (seen, received);
+                    let first = self.foreign.len() < LOGGED_PAIRS && !self.foreign.contains(&pair);
+                    if first {
+                        self.foreign.push(pair);
+                    }
+                    return ReceiveError::Foreign {
+                        received,
+                        seen,
+                        first,
+                    };
+                }
+                FrameError::Header => &mut self.refused.headers,
+                FrameError::Message(CodecError::UnsupportedSchema { .. }) => {
+                    &mut self.refused.schemas
+                }
+                _ => &mut self.refused.malformed,
+            };
+            count(counter);
+            ReceiveError::Frame(error)
+        })
+    }
+}
+
+fn count(counter: &mut u64) {
+    *counter = counter.saturating_add(1);
 }
 
 /// The directory as it is found, read only: both records, valid and equal
@@ -525,6 +756,7 @@ pub struct PersistentNode<S, D: Disk + Clone> {
     node: TimedNode<S, D>,
     extent: LogExtent,
     refused_snapshots: u64,
+    peering: Peering,
     /// Held until everything above is gone.
     _lock: D::File,
 }
@@ -548,6 +780,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
             own,
             parts,
             tables,
+            peering,
         } = Checked::of::<S, D>(config, &service)?;
         let lock = lock(&mut disk, dir)?;
         let found = Directory::read(&mut disk, dir, config, own)?;
@@ -582,7 +815,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         let node = node
             .with_snapshots(&snapshots, config.snapshots, parts)
             .map_err(PersistentError::Node)?;
-        Ok(Self::up(node, lock))
+        Ok(Self::up(node, peering, lock))
     }
 
     /// The node that `dir` holds, from its latest snapshot and the entries
@@ -603,6 +836,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
             own,
             parts,
             tables,
+            peering,
         } = Checked::of::<S, D>(config, &service)?;
         let lock = lock(&mut disk, dir)?;
         Directory::read(&mut disk, dir, config, own)?.admits_open(&mut disk, dir)?;
@@ -619,10 +853,11 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
             },
         )
         .map_err(PersistentError::Node)?;
-        Ok(Self::up(node, lock))
+        Ok(Self::up(node, peering, lock))
     }
 
-    fn up(node: TimedNode<S, D>, lock: D::File) -> Self {
+    fn up(mut node: TimedNode<S, D>, mut peering: Peering, lock: D::File) -> Self {
+        node.wire(std::mem::take(&mut peering.released));
         let mut up = Self {
             node,
             extent: LogExtent {
@@ -631,6 +866,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
                 bytes: 0,
             },
             refused_snapshots: 0,
+            peering,
             _lock: lock,
         };
         up.observe();
@@ -672,30 +908,144 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         self.refused_snapshots
     }
 
-    /// As [`TimedNode::tick`]; nothing once it is down.
-    pub fn tick(&mut self, sample: ClockSample, out: &mut Outbox<TimedMessage>) {
+    /// Runs `call` with the caller's output lent to the core. It comes back
+    /// with what it had, also from a core that goes down in the call.
+    fn lent<R>(
+        &mut self,
+        output: &mut NodeOutput,
+        call: impl FnOnce(&mut TimedNode<S, D>) -> R,
+    ) -> R {
+        let Some(mut wire) = self.peering.wire.take() else {
+            return call(&mut self.node);
+        };
+        std::mem::swap(&mut wire.out, &mut output.peers);
+        let away = self.node.lend(wire);
+        let result = call(&mut self.node);
+        let home = away.or_else(|| self.node.home());
+        debug_assert!(home.is_some(), "a call kept its caller's output");
+        if let Some(mut wire) = home {
+            std::mem::swap(&mut wire.out, &mut output.peers);
+            if self.node().is_up() {
+                self.peering.wire = Some(wire);
+            } else {
+                self.peering.lost.extend(wire.all_lost());
+            }
+        }
+        self.observe();
+        result
+    }
+
+    /// As [`TimedNode::tick`]; nothing once it is down. What goes to other
+    /// servers is in `output`, and what goes to clients in `clients`, with
+    /// the clients' messages that this server forwards.
+    ///
+    /// # Errors
+    ///
+    /// [`OutputTooSmall`], and no time has passed.
+    pub fn tick(
+        &mut self,
+        sample: ClockSample,
+        output: &mut NodeOutput,
+        clients: &mut Outbox<TimedMessage>,
+    ) -> Result<(), OutputTooSmall> {
+        self.peering.check(output.peers.len())?;
         if self.node().is_up() {
-            self.node.tick(sample, out);
-            self.observe();
+            self.lent(output, |node| node.tick(sample, clients));
+        }
+        Ok(())
+    }
+
+    /// Takes `frame`, which the transport received from `seen`. The product
+    /// gives the node a transport that it trusts or authenticates: the
+    /// number that a frame claims proves nothing. An append with another
+    /// membership is taken and stops the node before its core has any of it.
+    ///
+    /// # Errors
+    ///
+    /// [`ReceiveError`]: the frame was not taken, and nothing changed but its
+    /// count.
+    pub fn receive(
+        &mut self,
+        seen: ServerId,
+        frame: &[u8],
+        output: &mut NodeOutput,
+        clients: &mut Outbox<TimedMessage>,
+    ) -> Result<(), ReceiveError> {
+        self.peering.check(output.peers.len())?;
+        if !self.node().is_up() {
+            return Err(ReceiveError::Down);
+        }
+        let message = self.peering.decode(seen, frame)?;
+        self.lent(output, |node| node.receive(seen.get(), &message, clients))
+            .map_err(|refused| match refused {
+                FrameRefused::Beyond { index, last } => {
+                    count(&mut self.peering.refused.beyond);
+                    ReceiveError::Beyond { index, last }
+                }
+                FrameRefused::Unserved => {
+                    count(&mut self.peering.refused.unserved);
+                    ReceiveError::Unserved
+                }
+            })
+    }
+
+    /// As [`TimedNode::deliver`] for the messages of clients, their own or
+    /// forwarded by another server, and for the answers to forwarded ones;
+    /// nothing once it is down. A change of membership is not taken, and
+    /// neither is a snapshot.
+    ///
+    /// # Errors
+    ///
+    /// [`DeliverError`], and nothing changed.
+    pub fn deliver(
+        &mut self,
+        from: NodeId,
+        message: TimedMessage,
+        output: &mut NodeOutput,
+        clients: &mut Outbox<TimedMessage>,
+    ) -> Result<(), DeliverError> {
+        self.peering.check(output.peers.len())?;
+        match message {
+            Delivery::Core(_) => return Err(DeliverError::Core),
+            _ if !self.node().is_up() => {}
+            Delivery::Change(_) => {}
+            Delivery::Snapshot { .. } => count(&mut self.refused_snapshots),
+            message => self.lent(output, |node| node.deliver(from, message, clients)),
+        }
+        Ok(())
+    }
+
+    /// The frames that it refused.
+    #[must_use]
+    pub const fn refused(&self) -> Refused {
+        self.peering.refused
+    }
+
+    /// What it could not send to `server` for want of room; `None` when that
+    /// is no other voter.
+    #[must_use]
+    pub fn lost(&self, server: ServerId) -> Option<Lost> {
+        match &self.peering.wire {
+            Some(wire) => wire.lost(server),
+            None => self
+                .peering
+                .lost
+                .iter()
+                .find_map(|&(lost, count)| (lost == server).then_some(count)),
         }
     }
 
-    /// As [`TimedNode::deliver`]; nothing once it is down. A change of
-    /// membership is not taken, and neither is a snapshot. An append with
-    /// another membership stops the node before its core has any of it.
-    pub fn deliver(&mut self, from: NodeId, message: TimedMessage, out: &mut Outbox<TimedMessage>) {
-        if !self.node().is_up() {
-            return;
-        }
-        match message {
-            Delivery::Change(_) => return,
-            Delivery::Snapshot { .. } => {
-                self.refused_snapshots = self.refused_snapshots.saturating_add(1);
-                return;
-            }
-            message => self.node.deliver_fixed(from, message, out),
-        }
-        self.observe();
+    /// The messages that waited for persistence and had no place to wait. No
+    /// call makes as many as there are places.
+    #[must_use]
+    pub const fn unreleased(&self) -> u64 {
+        self.node.unreleased()
+    }
+
+    /// What it has no number left for, while it is up (ADR-0152 section 2).
+    #[must_use]
+    pub fn exhausted(&self) -> Option<Exhausted> {
+        self.node().core().and_then(Custom::exhausted)
     }
 
     /// As [`TimedNode::buffer`].

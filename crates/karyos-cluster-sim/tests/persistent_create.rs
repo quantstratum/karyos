@@ -4,13 +4,17 @@
 //! with every flush failed (karyos#1717, ADR-0152 section 2): what is left
 //! goes on with `create` or with `open`, never with both and never with
 //! neither, and what is durable of the voters and the identity is fixed.
-//! And the replay of a long log, cut short at every operation.
+//! And the replay of a long log, cut short at every operation. And what a node
+//! says to the other servers before its disk fails: it is durable.
 
 #![allow(
     clippy::unwrap_used,
     clippy::panic,
     reason = "test helpers, as ADR-0007 allows in tests"
 )]
+
+#[path = "../../karyos-cluster/tests/frames/mod.rs"]
+mod frames;
 
 use std::path::Path;
 
@@ -21,12 +25,16 @@ use karyos_cluster::cluster_members;
 use karyos_cluster::consensus::LAN_DEDICATED;
 use karyos_cluster::driver::Limits;
 use karyos_cluster::node::{NodeFault, TimedConfig};
+use karyos_cluster::output::OutputSizes;
+use karyos_cluster::peer_codec::LARGEST_FRAME;
 use karyos_cluster::persistent::{PersistentConfig, PersistentError, PersistentNode, Record};
 use karyos_cluster::service::{ClusteredService, ContainerConfig, Context, Envelope};
 use karyos_cluster::snapshot::{SectionRead, SnapshotConfig};
 use karyos_cluster::timed::ClockSample;
 use karyos_cluster::{DedupConfig, Entry, HardState, RaftLog};
 use karyos_cluster_sim::disk::{SimDisk, Survives};
+
+use frames::Values as _;
 
 #[derive(Debug, Clone)]
 struct Nothing;
@@ -54,26 +62,27 @@ fn config() -> PersistentConfig {
             .with_response_bytes(16),
     );
     PersistentConfig {
-        id: 0,
-        voters: vec![0, 1, 2],
+        id: 1,
+        voters: vec![1, 2, 3],
         identity: ClusterId([7; 32]),
         geometry: Geometry::new(1 << 12, 1 << 14).unwrap(),
         timed: TimedConfig {
             profile: LAN_DEDICATED,
             limits: Limits::W2,
-            largest_frame: karyos_cluster::peer_codec::LARGEST_FRAME,
+            largest_frame: LARGEST_FRAME,
             container,
             backlog: BacklogLimits::of(&container),
         },
         snapshots: SnapshotConfig::default(),
         part_bytes: 64,
         parts: 1,
+        output: OutputSizes::least(3, LARGEST_FRAME).unwrap(),
     }
 }
 
 fn other_voters() -> PersistentConfig {
     PersistentConfig {
-        voters: vec![0, 1, 3],
+        voters: vec![1, 2, 4],
         ..config()
     }
 }
@@ -267,7 +276,7 @@ fn a_node_whose_disk_fails_goes_down_and_an_open_goes_on() {
         let mut out = Vec::new();
         for step in 0..2_000u64 {
             let ns = step * 1_000_000;
-            node.tick(
+            node.tick_values(
                 ClockSample {
                     monotonic_ns: ns,
                     event_time_ns: 1_800_000_000_000_000_000 + ns,
@@ -277,7 +286,7 @@ fn a_node_whose_disk_fails_goes_down_and_an_open_goes_on() {
             // A vote of each peer, so that it reaches its disk.
             for (to, message) in std::mem::take(&mut out) {
                 if let Some(granted) = grant(&message) {
-                    node.deliver(to, granted, &mut out);
+                    node.deliver_values(to, granted, &mut out);
                 }
             }
         }
@@ -379,7 +388,7 @@ fn replay(
     let from = node.node().base().map_or(0, |base| base.index);
     assert_eq!(node.node().behind(), LONG - from);
     while node.node().behind() > 0 {
-        node.tick(
+        node.tick_values(
             ClockSample {
                 monotonic_ns: 1,
                 event_time_ns: 1,
@@ -446,7 +455,7 @@ fn a_leader_whose_disk_fails_answers_all_that_it_took() {
         for step in 0..200u64 {
             let mut out = Vec::new();
             let ns = step * 1_000_000;
-            node.tick(
+            node.tick_values(
                 ClockSample {
                     monotonic_ns: ns,
                     event_time_ns: 1_800_000_000_000_000_000 + ns,
@@ -457,7 +466,7 @@ fn a_leader_whose_disk_fails_answers_all_that_it_took() {
             for _ in 0..2 {
                 for (to, message) in std::mem::take(&mut out) {
                     match grant(&message) {
-                        Some(granted) => node.deliver(to, granted, &mut out),
+                        Some(granted) => node.deliver_values(to, granted, &mut out),
                         None if to == CLIENT => out.push((to, message)),
                         None => {}
                     }
@@ -471,12 +480,12 @@ fn a_leader_whose_disk_fails_answers_all_that_it_took() {
             // Nobody acknowledges, so both wait: one for the session
             // bounds, the other in the log.
             if leads(&node) && taken < 6 {
-                node.deliver(CLIENT, Delivery::Register, &mut out);
+                node.deliver_values(CLIENT, Delivery::Register, &mut out);
                 taken += 1;
                 if leads(&node) {
                     let request = Request::new(u64::from(CLIENT), 1, step, step);
                     let command = vec![1];
-                    node.deliver(CLIENT, Delivery::Request { request, command }, &mut out);
+                    node.deliver_values(CLIENT, Delivery::Request { request, command }, &mut out);
                     taken += 1;
                 }
             }
@@ -535,14 +544,14 @@ fn a_leader_that_closes_answers_all_that_it_took() {
                 monotonic_ns: ns,
                 event_time_ns: 1_800_000_000_000_000_000 + ns,
             };
-            node.tick(sample, &mut out);
+            node.tick_values(sample, &mut out);
             for _ in 0..2 {
                 if leads(&node) {
                     break;
                 }
                 for (to, message) in std::mem::take(&mut out) {
                     if let Some(granted) = grant(&message) {
-                        node.deliver(to, granted, &mut out);
+                        node.deliver_values(to, granted, &mut out);
                     }
                 }
             }
@@ -556,8 +565,8 @@ fn a_leader_that_closes_answers_all_that_it_took() {
             command: vec![1],
         };
         let mut out = Vec::new();
-        node.deliver(CLIENT, Delivery::Register, &mut out);
-        node.deliver(CLIENT, request, &mut out);
+        node.deliver_values(CLIENT, Delivery::Register, &mut out);
+        node.deliver_values(CLIENT, request, &mut out);
         // The first entry commits, so the close has something to seal.
         for (from, mut message) in std::mem::take(&mut out) {
             if let Delivery::Core(append) = &mut message
@@ -569,7 +578,7 @@ fn a_leader_that_closes_answers_all_that_it_took() {
                     outcome: AppendOutcome::Accepted { index: 1 },
                     epoch,
                 };
-                node.deliver(from, message, &mut out);
+                node.deliver_values(from, message, &mut out);
             }
         }
         if !leads(&node) {
@@ -598,4 +607,128 @@ fn a_leader_that_closes_answers_all_that_it_took() {
         );
     }
     assert!(closed > 0 && failed > 0, "{closed} {failed}");
+}
+
+/// What a follower has said: the votes it gave and the entries it has.
+#[derive(Debug, Default)]
+struct Said {
+    votes: Vec<(u64, u32)>,
+    accepted: u64,
+}
+
+/// At every operation at which a follower's disk can fail: the calls leave in
+/// the output what was there, also the one that fails, and whatever the crash
+/// keeps, the votes and the entries that a frame in it speaks of are durable.
+#[test]
+fn a_frame_in_the_output_speaks_of_what_is_durable() {
+    use karyos_cluster::consensus::{AppendOutcome, Message as CoreMessage};
+    use karyos_cluster::custom::Message;
+    use karyos_cluster::output::NodeOutput;
+
+    let config = config();
+    let vote = |term, last_index| Message {
+        core: CoreMessage::Vote {
+            term,
+            last_index,
+            last_term: term - 1,
+        },
+        entries: Vec::new(),
+    };
+    let append = |term, prev_index, count: u64| Message {
+        core: CoreMessage::Append {
+            term,
+            prev_index,
+            prev_term: if prev_index == 0 { 0 } else { term },
+            entries: count,
+            commit: prev_index,
+            epoch: 1,
+        },
+        entries: (prev_index + 1..=prev_index + count)
+            .map(|index| Entry {
+                index,
+                term,
+                event_time: index,
+                payload: Vec::new(),
+            })
+            .collect(),
+    };
+    // A vote, entries of that term, a vote of the next one for another
+    // server, and its entries after those.
+    let mut later = append(2, 5, 2);
+    if let CoreMessage::Append { prev_term, .. } = &mut later.core {
+        *prev_term = 1;
+    }
+    let script = [
+        (2, vote(1, 0)),
+        (2, append(1, 0, 3)),
+        (2, append(1, 3, 2)),
+        (3, vote(2, 5)),
+        (3, later),
+    ];
+
+    let whole = SimDisk::new();
+    drop(create(&whole, &config).unwrap());
+    let (mut failed, mut held) = (0, 0);
+    for more in 0..200 {
+        let disk = SimDisk::with_budget(whole.used() + more);
+        let mut node = create(&disk, &config).unwrap();
+        let mut output = NodeOutput::try_new(config.output).unwrap();
+        let mut before: Vec<(u32, Vec<u8>)> = Vec::new();
+        for (from, message) in &script {
+            let frame = frames::frame(*from, message);
+            let taken = node.receive(frames::server(*from), &frame, &mut output, &mut Vec::new());
+            assert_eq!(taken, Ok(()));
+            let now: Vec<(u32, Vec<u8>)> = output
+                .peers()
+                .map(|(to, frame)| (to.get(), frame.to_vec()))
+                .collect();
+            assert!(now.starts_with(&before), "operation {more}");
+            before = now;
+            if node.stopped().is_some() {
+                break;
+            }
+        }
+        let mut said = Said::default();
+        for (to, frame) in &before {
+            match frames::message(1, frame).core {
+                CoreMessage::VoteReply { term, granted } => {
+                    assert!(granted);
+                    said.votes.push((term, *to));
+                }
+                CoreMessage::AppendReply {
+                    outcome: AppendOutcome::Accepted { index },
+                    ..
+                } => said.accepted = said.accepted.max(index),
+                other => panic!("{other:?}"),
+            }
+        }
+        held += usize::from(said.accepted > 0 || !said.votes.is_empty());
+        // What it lost can be read also once it is down.
+        let lost = node.lost(frames::server(2)).unwrap();
+        assert_eq!((lost.appends, lost.messages, node.unreleased()), (0, 0, 0));
+        let done = node.stopped().is_none();
+        failed += usize::from(!done);
+        if done {
+            assert_eq!((said.votes.len(), said.accepted), (2, 7));
+        }
+        drop(node);
+        for survives in survivals() {
+            let at = format!("operation {more}, {survives:?}: {said:?}");
+            let disk = disk.after_crash(survives).unwrap();
+            let log = RaftLog::open(disk, dir(), config.geometry).unwrap().log;
+            let last = log.last_index().unwrap_or(0);
+            assert!(last >= said.accepted, "{at}, {last}");
+            if let Some(&(term, to)) = said.votes.last() {
+                let state = log.hard_state().unwrap();
+                assert!(state.current_term >= term, "{at}");
+                if state.current_term == term {
+                    assert_eq!(state.voted_for, Some(to.into()), "{at}");
+                }
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    assert!(failed > 5 && held > 5, "{failed} {held}");
 }

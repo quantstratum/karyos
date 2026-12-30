@@ -93,8 +93,8 @@ use karyos_archive::segment::Geometry;
 use crate::backlog::{BacklogError, BacklogLimits, Extent, Gate, Metered, Pressure, reserved};
 use crate::consensus::TimeoutProfile;
 use crate::custom::{
-    Bounds, CoreRoom, CoreSettings, Custom, READ_WINDOW, REPLAY, StartError, free_entries,
-    within_append,
+    Bounds, CoreRoom, CoreSettings, Custom, FrameRefused, Message, READ_WINDOW, REPLAY, StartError,
+    free_entries,
 };
 use crate::dedup::{ConfigError, Outcome, Request};
 use crate::driver::{
@@ -102,12 +102,14 @@ use crate::driver::{
     Refused, Release, SnapshotBase, Step, drive_inner,
 };
 use crate::fixed::{
-    LogRefused, MembershipFault, SectionFault, SectionProblem, WholeLog, check_entries,
+    LogRefused, MembershipFault, SectionFault, SectionProblem, WholeLog, check_payload,
     check_sections,
 };
 use crate::guards::{GuardEffect, GuardEntry, GuardTable};
 use crate::log::{DEFAULT_SEAL_INTERVAL_NS, HoldSource};
 use crate::membership::{Membership, MembershipEntry};
+use crate::output::Wire;
+use crate::peer_codec::{PeerMessage, ServerId};
 use crate::service::{
     Applied, ApplyError, ClusteredService, ComposeError, ContainerConfig, CoreRefusal, CoreRefused,
     Envelope, NotLeader, Propose, ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot,
@@ -722,6 +724,16 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     fixed: Option<Membership>,
     /// Why it went down, if it did.
     stopped: Option<NodeFault>,
+    /// Whether its core encodes what it sends ([`crate::persistent`]). What
+    /// waits for persistence then goes to `released` and not to the outbox,
+    /// and a core that goes down to `downed`, since it has the output that
+    /// the caller lent.
+    wired: bool,
+    released: Vec<(NodeId, C::Message)>,
+    /// The released messages without a place in `released`, which does not
+    /// grow.
+    unreleased: u64,
+    downed: Option<C>,
     /// The last snapshot due and not taken, of a node with a fixed
     /// membership.
     snapshot_refused: Option<SnapshotRefused>,
@@ -921,6 +933,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             halted: None,
             fixed: None,
             stopped: None,
+            wired: false,
+            released: Vec::new(),
+            unreleased: 0,
+            downed: None,
             snapshot_refused: None,
             ready: ReadyBuf::default(),
             fault: DriveFault::None,
@@ -1814,6 +1830,8 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let mut snapshot_to = Vec::new();
         let mut ready = std::mem::take(&mut self.ready);
         let early = &mut self.early;
+        let (wired, released) = (self.wired, &mut self.released);
+        let unreleased = &mut self.unreleased;
         let driven = drive_inner(
             &mut core,
             &mut log,
@@ -1822,8 +1840,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             &mut |to, message, release| {
                 if release.is_some_and(|release| !durable(&release)) {
                     *early = early.saturating_add(1);
-                } else {
+                } else if !wired {
                     out.push((to, Delivery::Core(message)));
+                } else if released.len() < released.capacity() {
+                    released.push((to, message));
+                } else {
+                    *unreleased = unreleased.saturating_add(1);
                 }
             },
             &mut |entry, _| {
@@ -1890,9 +1912,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.spare = spare;
         if !failed {
             self.compact(&mut core, &mut log);
-            if self.stopped.is_none() {
-                self.running = Some((core, log));
-            }
+        }
+        if failed || self.stopped.is_some() {
+            self.put_down(core);
+        } else {
+            self.running = Some((core, log));
         }
         for to in snapshot_to {
             self.send_snapshot(to, out);
@@ -1906,6 +1930,24 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             self.pending.len() <= self.unapplied(),
             "a waiter without an entry left to apply"
         );
+    }
+
+    /// The one way in which a core that a failure stopped goes down during a
+    /// call: with a caller's output in it, it stays until that is out
+    /// ([`TimedNode::home`]).
+    fn put_down(&mut self, core: C) {
+        if self.wired {
+            self.downed = Some(core);
+        }
+    }
+
+    /// Stops the node for `fault`, outside a drive.
+    fn stop(&mut self, fault: NodeFault, out: &mut Outbox<Delivery<C::Message>>) {
+        self.stopped = Some(fault);
+        if let Some((core, _)) = self.running.take() {
+            self.put_down(core);
+        }
+        self.duty(out);
     }
 
     /// Frees what a host's node reads, writes and applies with, once it is
@@ -2551,9 +2593,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             if let Err(error) = log.tick(now)
                 && self.fixed.is_some()
             {
-                self.stopped = Some(NodeFault::Storage(DriveError::Log(error)));
-                self.running = None;
-                self.duty(out);
+                self.stop(NodeFault::Storage(DriveError::Log(error)), out);
                 return;
             }
         }
@@ -2855,30 +2895,74 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         ))
     }
 
-    /// As [`Self::deliver`] for a node with a fixed membership: an append
-    /// with another one stops the node, and the core gets none of it. An
-    /// append of an earlier term is the core's to refuse, and one past the
-    /// limits is as lost, whatever it holds.
-    pub(crate) fn deliver_fixed(
+    /// From now on its core encodes what it sends, with `released` for what
+    /// waits for persistence.
+    pub(crate) fn wire(&mut self, released: Vec<(NodeId, Message)>) {
+        self.node.wired = true;
+        self.node.released = released;
+    }
+
+    /// Lends `wire` to the core for a call. It gives it back when the node is
+    /// down.
+    pub(crate) fn lend(&mut self, wire: Wire) -> Option<Wire> {
+        let Some((core, _)) = self.node.running.as_mut() else {
+            return Some(wire);
+        };
+        core.lend(wire);
+        None
+    }
+
+    /// The wire back from the core at the end of a call, also from one that
+    /// went down in it, with the messages that the call released.
+    pub(crate) fn home(&mut self) -> Option<Wire> {
+        let mut downed = self.node.downed.take();
+        let running = self.node.running.as_mut().map(|(core, _)| core);
+        let mut wire = downed.as_mut().or(running)?.take_wire()?;
+        for (to, message) in self.node.released.drain(..) {
+            if let Some(to) = ServerId::new(to) {
+                wire.send(to, &message.core);
+            }
+        }
+        Some(wire)
+    }
+
+    /// The messages that waited for persistence and had no place then. No
+    /// call makes as many as there are places.
+    pub(crate) const fn unreleased(&self) -> u64 {
+        self.node.unreleased
+    }
+
+    /// `message` came in a frame from `from`, another voter: the core has it,
+    /// and the node does its duty. An append of the core's term or a later
+    /// one is searched for another membership first, before any of it is
+    /// copied, and one stops the node.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameRefused`]: the core has none of it, and nothing changed.
+    pub(crate) fn receive(
         &mut self,
         from: NodeId,
-        message: TimedMessage,
+        message: &PeerMessage<'_>,
         out: &mut Outbox<TimedMessage>,
-    ) {
-        if let (Delivery::Core(core), Some(own), Some((running, _))) =
-            (&message, self.node.fixed, self.node.running.as_ref())
-            && core
-                .append_term()
-                .is_some_and(|term| term >= running.term())
-            && within_append(&core.entries)
-            && let Err(fault) = check_entries(own, &core.entries)
-        {
-            self.node.stopped = Some(NodeFault::Membership(fault));
-            self.node.running = None;
-            self.node.duty(out);
-            return;
+    ) -> Result<(), FrameRefused> {
+        let base = self.node.base;
+        if let Some((core, log)) = self.node.running.as_mut() {
+            if let (PeerMessage::Append(append), Some(own)) = (message, self.node.fixed)
+                && append.head.term >= core.term()
+            {
+                let found = (append.head.prev_index.saturating_add(1)..)
+                    .zip(append.entries.iter())
+                    .try_for_each(|(index, entry)| check_payload(own, index, entry.payload));
+                if let Err(fault) = found {
+                    self.node.stop(NodeFault::Membership(fault), out);
+                    return Ok(());
+                }
+            }
+            core.step_frame(from, message, &mut LogView::new(log).with_base(base))?;
         }
-        self.deliver(from, message, out);
+        self.node.duty(out);
+        Ok(())
     }
 
     /// The clock of `config`, once the core takes its configuration.

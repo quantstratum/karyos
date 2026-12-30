@@ -1947,13 +1947,28 @@ impl<D: Disk + Clone> RaftLog<D> {
         out: &mut Vec<Entry>,
         window: &mut Vec<u8>,
     ) -> Result<(), LogError> {
+        let read = self.read_into(range, max_bytes, out, window);
+        out.truncate(*read.as_ref().unwrap_or(&0));
+        read.map(|_| ())
+    }
+
+    /// As [`Self::entries_into`], and no entry of `out` is removed: the read
+    /// ones are its first, as many as it returns, and the others keep their
+    /// buffers. After an error what the first ones hold is not known.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::entries`].
+    pub(crate) fn read_into(
+        &mut self,
+        range: Range<u64>,
+        max_bytes: u64,
+        out: &mut Vec<Entry>,
+        window: &mut Vec<u8>,
+    ) -> Result<usize, LogError> {
         let mut filled = 0usize;
-        let read = self.fill_entries(range, max_bytes, out, window, &mut filled);
-        if read.is_err() {
-            filled = 0;
-        }
-        out.truncate(filled);
-        read
+        self.fill_entries(range, max_bytes, out, window, &mut filled)?;
+        Ok(filled)
     }
 
     fn fill_entries(

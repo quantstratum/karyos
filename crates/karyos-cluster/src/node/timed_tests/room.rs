@@ -330,14 +330,15 @@ fn a_node_without_memory_writes_nothing() {
     let mut timed = config(SAME_HOST);
     timed.limits.queue = 4;
     let config = PersistentConfig {
-        id: 0,
-        voters: vec![0, 1, 2],
+        id: 1,
+        voters: vec![1, 2, 3],
         identity: ClusterId([7; 32]),
         geometry: geometry(),
         timed,
         snapshots: SnapshotConfig::default(),
         part_bytes: 64,
         parts: 1,
+        output: crate::output::OutputSizes::least(3, timed.largest_frame).unwrap(),
     };
     let (node, failures) = starved(
         || PersistentNode::create((StdDisk, &dir), Journal::default(), &config),
