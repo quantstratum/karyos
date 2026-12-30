@@ -96,7 +96,7 @@ use crate::custom::{
     Bounds, CoreRoom, CoreSettings, Custom, FrameRefused, Message, READ_WINDOW, REPLAY, StartError,
     free_entries,
 };
-use crate::dedup::{ConfigError, Outcome, Request};
+use crate::dedup::{ConfigError, DedupConfig, Outcome, Request};
 use crate::driver::{
     Change, ConsensusCore, Detail, DriveError, DriveFault, Limits, LogView, NodeId, ReadyBuf,
     Refused, Release, SnapshotBase, Step, drive_inner,
@@ -105,15 +105,15 @@ use crate::fixed::{
     LogRefused, MembershipFault, SectionFault, SectionProblem, WholeLog, check_payload,
     check_sections,
 };
-use crate::guards::{GuardEffect, GuardEntry, GuardTable};
+use crate::guards::{GUARD_SCHEMA_ID, GuardEffect, GuardEntry, GuardTable};
 use crate::log::{DEFAULT_SEAL_INTERVAL_NS, HoldSource};
 use crate::membership::{Membership, MembershipEntry};
 use crate::outcomes::{
-    Destination, Kept, NoRoom, NotTaken, Pending, Route, Sink, Taker, Waiter, length, length_of,
-    longest_reply,
+    Became, Destination, Kept, NoRoom, NotTaken, Pending, Route, Sink, Taker, Told, Waiter,
+    length_of, longest_reply,
 };
-use crate::output::Wire;
-use crate::peer_codec::{PeerMessage, ServerId};
+use crate::output::{Answers, Wire};
+use crate::peer_codec::{PeerMessage, RegisterRefusal, ServerId};
 use crate::service::{
     Applied, ApplyError, ClusteredService, ComposeError, ContainerConfig, CoreRefusal, CoreRefused,
     Envelope, NotLeader, Propose, ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot,
@@ -123,6 +123,7 @@ use crate::snapshot::{
     Section, SectionKind, SectionRead, SnapshotConfig, SnapshotError, SnapshotInfo, SnapshotStore,
     section_order,
 };
+use crate::snapshot_stream::largest_stream;
 use crate::timed::{ClockError, ClockSample, TickClock, TimedCore};
 use crate::{Entry, LogError, RaftLog};
 
@@ -210,6 +211,13 @@ pub enum NodeError {
         /// What is wrong with it.
         problem: SectionProblem,
     },
+    /// The snapshot has a section of the replicated guards, which a node with
+    /// a fixed membership does not run.
+    #[error("the snapshot at {index} has guards, which this node does not run")]
+    Guards {
+        /// The snapshot's index.
+        index: u64,
+    },
     /// The log lost its beginning, which a node that keeps the whole log
     /// never removes.
     #[error("the log starts at {first_index} and is not whole")]
@@ -237,6 +245,51 @@ pub enum NodeFault {
     /// The session bounds of the log, of a node with a fixed membership.
     #[error(transparent)]
     Replies(RepliesTooLong),
+    /// The session bounds of the log, of a node with a fixed membership:
+    /// they allow a snapshot above its limit.
+    #[error(transparent)]
+    LargestSnapshot(SnapshotTooLarge),
+    /// The log has an entry of the replicated guards, which a node with a
+    /// fixed membership does not run: its snapshots have no section for them,
+    /// and its largest snapshot does not count one (ADR-0152 section 2). The
+    /// entry has not applied.
+    #[error("entry {index} is one of the guards, which this node does not run")]
+    Guards {
+        /// The entry's index.
+        index: u64,
+    },
+    /// The core did not give back the output that the caller lent it for a
+    /// call: a fault of this crate. What the output had for other servers is
+    /// lost, as messages can be. The caller goes on with another output, for
+    /// what the node still owes its clients.
+    #[error("the core lost the output of a call")]
+    Output,
+}
+
+/// The session bounds and the service's parts allow a snapshot above the
+/// largest that this server is configured for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a snapshot may have {bytes:?} bytes, and the largest of this server has {most}")]
+#[non_exhaustive]
+pub struct SnapshotTooLarge {
+    /// The longest one ([`largest_stream`]), or `None` above `u64::MAX`.
+    pub bytes: Option<u64>,
+    /// The configured largest snapshot.
+    pub most: u64,
+}
+
+impl SnapshotTooLarge {
+    /// Whether `most` holds the longest snapshot under these bounds.
+    pub(crate) fn check(
+        sessions: &DedupConfig,
+        (parts, part_bytes): (usize, usize),
+        most: u64,
+    ) -> Result<(), Self> {
+        match largest_stream(sessions, parts, part_bytes) {
+            Some(bytes) if bytes <= most => Ok(()),
+            bytes => Err(Self { bytes, most }),
+        }
+    }
 }
 
 /// The log's session bounds allow a reply that this server cannot pass on:
@@ -414,8 +467,12 @@ pub enum Answer {
     /// took when it stops leading; a client gives it when it cannot
     /// resolve a request before its deadline. Never a guess.
     Unknown,
-    /// An outcome this harness does not know.
-    Other(String),
+    /// The sequence is past the next one that the session expects, under the
+    /// rules of a log that an earlier build wrote.
+    OutOfOrder {
+        /// The sequence the session expects.
+        expected: u64,
+    },
 }
 
 impl Answer {
@@ -430,12 +487,17 @@ impl Answer {
 
     /// The outcome, its reply copied into a buffer of `replies` when one
     /// is free.
-    fn of(outcome: Outcome<'_>, replies: &mut Vec<Vec<u8>>) -> Self {
+    pub(crate) fn of(became: Became<'_>, replies: &mut Vec<Vec<u8>>) -> Self {
         let mut copied = |reply: &[u8]| {
             let mut buffer = replies.pop().unwrap_or_default();
             buffer.clear();
             buffer.extend_from_slice(reply);
             buffer
+        };
+        let outcome = match became {
+            Became::Applied(outcome) => outcome,
+            Became::Refused(refusal) => return Self::Refused(refusal),
+            Became::Unknown => return Self::Unknown,
         };
         match outcome {
             Outcome::Applied(reply) => Self::Applied(copied(reply)),
@@ -445,7 +507,7 @@ impl Answer {
             Outcome::SessionExpired => Self::SessionExpired,
             Outcome::WindowFull => Self::WindowFull,
             Outcome::PayloadMismatch => Self::PayloadMismatch,
-            other => Self::Other(format!("{other:?}")),
+            Outcome::OutOfOrder { expected } => Self::OutOfOrder { expected },
         }
     }
 }
@@ -648,7 +710,7 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     pending: VecDeque<Waiter>,
     /// The unknown outcomes that have no room yet, and whose turn it is.
     kept: Kept,
-    /// The refusals for clients of other servers that had no room.
+    /// The refusals that had no room: for clients of other servers.
     unanswered: u64,
     /// Whether the core led, and its term, at the end of the last duty.
     led: Option<u64>,
@@ -703,13 +765,16 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     /// the caller lent.
     wired: bool,
     released: Vec<(NodeId, C::Message)>,
-    /// The released messages without a place in `released`, which does not
-    /// grow.
+    /// The core's messages that had no way out: no place in `released`,
+    /// which does not grow, or a caller that takes no values.
     unreleased: u64,
     downed: Option<C>,
     /// The last snapshot due and not taken, of a node with a fixed
     /// membership.
     snapshot_refused: Option<SnapshotRefused>,
+    /// The largest snapshot, with the number and the bytes of the service's
+    /// parts, of a node that has a limit.
+    snapshot_limit: Option<(u64, (usize, usize))>,
     /// Whether it records every applied entry's kind and outcome (a
     /// harness's observation; off by default: it grows without bound).
     records: bool,
@@ -913,6 +978,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             unreleased: 0,
             downed: None,
             snapshot_refused: None,
+            snapshot_limit: None,
             ready: ReadyBuf::default(),
             fault: DriveFault::None,
             early: 0,
@@ -1337,8 +1403,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             if !self.kept.spares(length_of(envelope), out) {
                 return Err(NotTaken::Backpressure(Pressure::Output));
             }
-            out.forward(leader, taker, envelope);
-            return Ok(());
+            // One that does not go in was not taken, whatever the room said.
+            return if out.forward(leader, taker, envelope) {
+                Ok(())
+            } else {
+                Err(NotTaken::Backpressure(Pressure::Output))
+            };
         }
         Err(refused)
     }
@@ -1355,14 +1425,18 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let Err(refused) = self.ask(taker, envelope, out) else {
             return;
         };
-        let Some(message) = refused.message(self.id) else {
-            return;
-        };
-        if taker.destination() == Destination::Servers && !self.kept.spares(length(&message), out) {
-            self.unanswered = self.unanswered.saturating_add(1);
+        if !refused.is_said() {
             return;
         }
-        out.answer(taker, message);
+        let told = Told::NotProposed {
+            why: refused,
+            own: self.id,
+        };
+        let goes =
+            taker.destination() == Destination::Clients || self.kept.spares(told.length(), out);
+        if !(goes && out.answer(taker, &told, &mut self.replies)) {
+            self.unanswered = self.unanswered.saturating_add(1);
+        }
     }
 
     /// Proposes `envelope` for `taker`, as a leader.
@@ -1727,7 +1801,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if (halted || now.is_none()) && !self.deferred.is_empty() {
             for taker in std::mem::take(&mut self.deferred) {
                 if self.running.is_none() {
-                    out.answer(taker, Delivery::NotLeader { leader: None });
+                    let told = Told::NotProposed {
+                        why: NotTaken::NotLeader { leader: None },
+                        own: self.id,
+                    };
+                    if !out.answer(taker, &told, &mut self.replies) {
+                        self.unanswered = self.unanswered.saturating_add(1);
+                    }
                     continue;
                 }
                 let envelope = Envelope::Register {
@@ -1907,7 +1987,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 if release.is_some_and(|release| !durable(&release)) {
                     *early = early.saturating_add(1);
                 } else if !wired {
-                    out.send(to, Delivery::Core(message));
+                    if !out.send(to, Delivery::Core(message)) {
+                        *unreleased = unreleased.saturating_add(1);
+                    }
                 } else if released.len() < released.capacity() {
                     released.push((to, message));
                 } else {
@@ -2128,15 +2210,45 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         waiter.is_none_or(|waiter| self.kept.admits(waiter, reply, out))
     }
 
-    /// Whether the session bounds of the log allow only replies that a node
-    /// with a fixed membership can pass on.
-    fn check_replies(&self) -> Result<(), RepliesTooLong> {
-        match (&self.start, self.fixed) {
-            (Start::Timed { settings, .. }, Some(_)) => {
-                let reply = self.container.sessions().config().response_bytes;
-                RepliesTooLong::check(reply, settings.largest_frame)
+    /// Why a node with a fixed membership cannot apply `entry`, found before
+    /// anything of it is installed: an entry of the guards, also one that does
+    /// not decode, or session bounds that it cannot hold.
+    fn refuses(&self, entry: &Entry) -> Result<(), NodeFault> {
+        if self.fixed.is_none() {
+            return Ok(());
+        }
+        let schema = karyos_codec::Envelope::read(&entry.payload).map(|read| read.schema_id);
+        if schema == Ok(GUARD_SCHEMA_ID) {
+            return Err(NodeFault::Guards { index: entry.index });
+        }
+        match SessionBounds::decode(&entry.payload) {
+            Ok(bounds) if self.container.takes_bounds() => {
+                self.check_replies(&bounds.config)
+                    .map_err(NodeFault::Replies)?;
+                self.check_snapshot(&bounds.config)
+                    .map_err(NodeFault::LargestSnapshot)
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Whether session bounds allow only replies that a node with a fixed
+    /// membership can pass on.
+    fn check_replies(&self, sessions: &DedupConfig) -> Result<(), RepliesTooLong> {
+        match (&self.start, self.fixed) {
+            (Start::Timed { settings, .. }, Some(_)) => {
+                RepliesTooLong::check(sessions.response_bytes, settings.largest_frame)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether session bounds allow only snapshots within the limit of a node
+    /// that has one.
+    fn check_snapshot(&self, sessions: &DedupConfig) -> Result<(), SnapshotTooLarge> {
+        match self.snapshot_limit {
+            Some((most, parts)) => SnapshotTooLarge::check(sessions, parts, most),
+            None => Ok(()),
         }
     }
 
@@ -2296,7 +2408,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if self.fixed.is_none()
             && let Some((base, sections)) = self.latest_snapshot()
         {
-            out.send(to, Delivery::Snapshot { base, sections });
+            // One that does not go is a lost message: the leader sends
+            // another.
+            let _ = out.send(to, Delivery::Snapshot { base, sections });
         }
     }
 
@@ -2429,6 +2543,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if self.halted.is_some() || self.base.is_some_and(|base| entry.index <= base.index) {
             return;
         }
+        if let Err(fault) = self.refuses(entry) {
+            self.stopped = Some(fault);
+            return;
+        }
         if let Some(gate) = self.gate.as_mut() {
             gate.applied(entry.index);
         }
@@ -2477,25 +2595,30 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         // replica that took nothing answers nothing.
         let waiting = self.waiter_of(entry, key, out);
         let answers = waiting.is_some() || self.records;
-        let answer = match self.container.apply(entry) {
+        // A registration changes no bounds.
+        let bounds = self.container.sessions().config();
+        let told = match self.container.apply(entry) {
             Ok(Applied::Registered(registered)) => Some(match registered {
-                Ok(registered) => Delivery::Registered {
+                Ok(registered) => Told::Registered {
                     epoch: registered.epoch,
+                    bounds,
                 },
-                Err(_) => Delivery::RegisterRefused,
+                Err(error) => Told::NotRegistered(error.into()),
             }),
-            Ok(Applied::Answered { request, outcome }) if answers => Some(Delivery::Answer {
+            Ok(Applied::Answered { request, outcome }) if answers => Some(Told::Became {
                 request,
-                answer: Answer::of(outcome, &mut self.replies),
+                outcome: Became::Applied(outcome),
             }),
             // The entry was refused, the same on every replica: its client
             // is told so (ADR-0122, decisions 3 and 6; karyos#1722).
             Ok(Applied::CoreRefused(refusal)) if answers => match (requested, key) {
-                (Some(request), _) => Some(Delivery::Answer {
+                (Some(request), _) => Some(Told::Became {
                     request,
-                    answer: Answer::Refused(refusal),
+                    outcome: Became::Refused(refusal),
                 }),
-                (None, Some(Pending::Register(_))) => Some(Delivery::RegisterRefused),
+                (None, Some(Pending::Register(_))) => {
+                    Some(Told::NotRegistered(RegisterRefusal::PastStop))
+                }
                 _ => None,
             },
             Ok(Applied::Guard { index, effects, .. }) if self.guards => {
@@ -2515,26 +2638,25 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 return;
             }
         };
-        if kind == "bounds"
-            && let Err(error) = self.check_replies()
-        {
-            self.stopped = Some(NodeFault::Replies(error));
-        }
-        let outcome = match &answer {
-            _ if !self.records => None,
-            Some(Delivery::Answer { answer, .. }) => Some(answer.clone()),
-            _ => None,
-        };
         if self.records {
+            let outcome = match told {
+                Some(Told::Became { outcome, .. }) => Some(Answer::of(outcome, &mut Vec::new())),
+                _ => None,
+            };
             self.outcomes.push((entry.index, outcome));
             self.kinds.push((entry.index, kind));
             self.identities
                 .push((entry.index, entry.term, fnv1a(&entry.payload)));
         }
-        match (waiting, answer) {
-            (Some(waiter), Some(answer)) => {
-                self.kept.answered(waiter.taker.destination());
-                out.answer(waiter.taker, answer);
+        match (waiting, told) {
+            (Some(waiter), Some(told)) => {
+                // Its room was asked for before the entry applied. An outcome
+                // that does not go in all the same is still owed.
+                if out.answer(waiter.taker, &told, &mut self.replies) {
+                    self.kept.answered(waiter.taker.destination());
+                } else {
+                    self.unknown(waiter, out);
+                }
             }
             (Some(waiter), None) => self.unknown(waiter, out),
             (None, _) => {}
@@ -2644,6 +2766,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                     },
                     SectionFault::Membership(fault) => fault.into(),
                 })?;
+                if sections
+                    .iter()
+                    .any(|section| section.kind == SectionKind::Guards)
+                {
+                    return Err(NodeError::Guards { index: info.index });
+                }
             }
             container.restore(info.index, &sections)?;
             base = Some(SnapshotBase {
@@ -3053,6 +3181,15 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         Some(wire)
     }
 
+    /// The core did not give back what [`Self::lend`] gave it: the node goes
+    /// down, unless something else stopped it before.
+    pub(crate) fn keeps_output(&mut self, out: &mut dyn Sink<Message>) {
+        if self.node.stopped.is_none() {
+            self.node.stop(NodeFault::Output, out);
+        }
+        self.node.downed = None;
+    }
+
     /// The messages that waited for persistence and had no place then. No
     /// call makes as many as there are places.
     pub(crate) const fn unreleased(&self) -> u64 {
@@ -3196,18 +3333,13 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         taken
     }
 
-    /// Passes `message`, another server's answer, on to the client `taker`,
-    /// and the node does its duty. `false` when it has to come again: it has
-    /// no room, or an outcome of this server goes first.
-    pub(crate) fn relay(
-        &mut self,
-        taker: Taker,
-        message: &TimedMessage,
-        out: &mut dyn Sink<Message>,
-    ) -> bool {
-        let goes = self.node.kept.relays(length(message), out);
+    /// Passes `message`, another server's answer in schema 7, on to its
+    /// client as it is, and the node does its duty. `false` when it has to
+    /// come again: it has no room, or an outcome of this server goes first.
+    pub(crate) fn relay(&mut self, message: &[u8], out: &mut Answers<'_>) -> bool {
+        let goes = self.node.kept.relays::<Message>(message.len(), out) && out.pass(message);
         if goes {
-            out.answer(taker, message.clone());
+            self.node.kept.passed();
         }
         self.node.duty(out);
         goes
@@ -3233,7 +3365,25 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
 
     /// Whether the node passes on every reply that its log allows.
     pub(crate) fn check_replies(&self) -> Result<(), RepliesTooLong> {
-        self.node.check_replies()
+        self.node
+            .check_replies(&self.node.container.sessions().config())
+    }
+
+    /// Limits its snapshots to `most` bytes, with the number and the bytes
+    /// of the service's `parts`: session bounds that allow more stop it as
+    /// they apply.
+    ///
+    /// # Errors
+    ///
+    /// The bounds that it has already allow more.
+    pub(crate) fn limit_snapshots(
+        &mut self,
+        most: u64,
+        parts: (usize, usize),
+    ) -> Result<(), SnapshotTooLarge> {
+        self.node.snapshot_limit = Some((most, parts));
+        self.node
+            .check_snapshot(&self.node.container.sessions().config())
     }
 
     /// Closes the log, and gives back what the node owes.

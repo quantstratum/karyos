@@ -18,30 +18,41 @@ use karyos_cluster::backlog::BacklogLimits;
 use karyos_cluster::consensus::{AppendOutcome, LAN_DEDICATED, Message as CoreMessage};
 use karyos_cluster::custom::Message;
 use karyos_cluster::driver::{ConsensusCore as _, Limits, NodeId};
-use karyos_cluster::node::TimedConfig;
+use karyos_cluster::node::{Answer, Delivery, TimedConfig, TimedMessage};
 use karyos_cluster::output::{NodeOutput, OutputSizes};
-use karyos_cluster::peer_codec::{LARGEST_FRAME, MAX_ENTRIES, Token};
-use karyos_cluster::persistent::{PersistentConfig, PersistentNode};
+use karyos_cluster::peer_codec::{LARGEST_FRAME, MAX_ENTRIES, MAX_TAIL, Token};
+use karyos_cluster::peer_frame::PEER_HEADER_LEN;
+use karyos_cluster::persistent::{PersistentConfig, PersistentNode, ReceiveError};
 use karyos_cluster::service::{ClusteredService, ContainerConfig, Context, Envelope, MAX_COMMAND};
 use karyos_cluster::snapshot::SnapshotConfig;
 use karyos_cluster::timed::ClockSample;
 use karyos_cluster::{DedupConfig, Entry, Request};
 use karyos_sys::alloc_count::{CountingAllocator, count_allocations};
 
-use frames::{CLUSTER, frame, message, server};
+use frames::{CLUSTER, ClientMessage, frame, frame_of, message, server};
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 const MS: u64 = 1_000_000;
 const CLIENT: NodeId = 9;
+/// Where a frame has the number of its template.
+const TEMPLATE: usize = PEER_HEADER_LEN + 2;
 
+/// Each reply is as long as it can be.
 #[derive(Debug, Clone)]
-struct Nothing;
+struct Longest;
 
-impl ClusteredService for Nothing {
-    fn on_command(&mut self, _: &mut Context<'_>, _: u64, _: &[u8], _: &mut [u8]) -> Option<usize> {
-        Some(0)
+impl ClusteredService for Longest {
+    fn on_command(
+        &mut self,
+        _: &mut Context<'_>,
+        _: u64,
+        _: &[u8],
+        reply: &mut [u8],
+    ) -> Option<usize> {
+        reply.fill(9);
+        Some(reply.len())
     }
 
     fn on_timer(&mut self, _: &mut Context<'_>, _: u64) {}
@@ -49,7 +60,7 @@ impl ClusteredService for Nothing {
     fn on_configuration(&mut self, _: &mut Context<'_>, _: &[u8]) {}
 }
 
-type Node = PersistentNode<Nothing, StdDisk>;
+type Node = PersistentNode<Longest, StdDisk>;
 
 /// A directory, removed at the end.
 struct Root(PathBuf);
@@ -98,6 +109,7 @@ fn config(voters: NodeId) -> PersistentConfig {
         snapshots: SnapshotConfig::default().with_every_entries(1 << 40),
         part_bytes: 64,
         parts: 1,
+        largest_snapshot: 1 << 30,
         output: OutputSizes::least(voters as usize, LARGEST_FRAME).unwrap(),
     }
 }
@@ -120,24 +132,34 @@ struct Leader {
     counting: bool,
     seen: u64,
     calls: usize,
+    /// The answers with the longest reply, to its own clients and others'.
+    longest: usize,
 }
 
 impl Leader {
     fn new(root: &Root, voters: NodeId) -> Self {
-        let config = config(voters);
+        Self::of(root, &config(voters))
+    }
+
+    fn of(root: &Root, config: &PersistentConfig) -> Self {
+        let voters = config.voters.len();
         Self {
-            node: Node::create((StdDisk, &root.0), Nothing, &config).unwrap(),
+            node: Node::create((StdDisk, &root.0), Longest, config).unwrap(),
             output: NodeOutput::try_new(config.output).unwrap(),
-            followers: vec![Follower::default(); voters as usize - 1],
+            followers: vec![Follower::default(); voters - 1],
             now: 0,
             counting: false,
             seen: 0,
             calls: 0,
+            longest: 0,
         }
     }
 
     fn call(&mut self, call: impl FnOnce(&mut Node, &mut NodeOutput)) {
         let ((), seen) = count_allocations(|| call(&mut self.node, &mut self.output));
+        let long = |length| usize::from(length > MAX_TAIL);
+        let own = self.output.clients().map(|(_, answer)| long(answer.len()));
+        self.longest += own.sum::<usize>();
         self.output.clear_clients();
         self.calls += 1;
         if self.counting {
@@ -218,8 +240,15 @@ impl Leader {
             let sent: Vec<(NodeId, Message)> = self
                 .output
                 .peers()
+                // The answers to clients are frames of the templates 9 to 12.
+                .filter(|(_, frame)| frame[TEMPLATE] < 9)
                 .map(|(to, frame)| (to.get(), message(1, frame)))
                 .collect();
+            self.longest += self
+                .output
+                .peers()
+                .filter(|(_, frame)| frame[TEMPLATE] == 11 && frame.len() > MAX_TAIL)
+                .count();
             self.output.clear_peers();
             let mut replies = Vec::new();
             for (to, message) in sent {
@@ -352,7 +381,7 @@ fn appends(last: &mut u64, shapes: &[Vec<usize>]) -> Vec<Vec<u8>> {
 fn a_follower_driven_on_another_thread_allocates_nothing() {
     let root = Root::new("follower");
     let config = config(3);
-    let mut node = Node::create((StdDisk, &root.0), Nothing, &config).unwrap();
+    let mut node = Node::create((StdDisk, &root.0), Longest, &config).unwrap();
     let mixed = (0..MAX_ENTRIES)
         .map(|at| if at % 8 == 0 { 9_000 } else { at })
         .collect();
@@ -392,4 +421,118 @@ fn a_follower_driven_on_another_thread_allocates_nothing() {
     .join()
     .unwrap();
     assert_eq!(applied, Some(last));
+}
+
+/// The frame of server 3 with `message` for or of [`CLIENT`].
+fn sent(message: TimedMessage) -> Vec<u8> {
+    let message = ClientMessage {
+        client: u64::from(CLIENT),
+        token: Token([2; 16]),
+        message,
+    };
+    frame_of(&message, CLUSTER, server(3))
+}
+
+/// The longest replies there are, from the session table to both parts of a
+/// leader's output, and refusals.
+#[test]
+fn the_answers_of_a_leader_allocate_nothing() {
+    let root = Root::new("answers");
+    let mut config = config(3);
+    config.timed.container.dedup = DedupConfig::default()
+        .with_sessions(1)
+        .with_window(2)
+        .with_response_bytes(MAX_TAIL.try_into().unwrap());
+    config.timed.backlog = BacklogLimits::of(&config.timed.container);
+    let mut leader = Leader::of(&root, &config);
+    std::thread::spawn(move || {
+        while !leader.node.node().container().bounds_logged() {
+            leader.tick();
+            leader.exchange(0);
+        }
+        let register = sent(Delivery::Register);
+        let forward = |leader: &mut Leader, frame: &[u8]| {
+            leader.call(|node, output| {
+                let _ = node.receive(server(3), frame, output).unwrap();
+            });
+            leader.exchange(0);
+        };
+        forward(&mut leader, &register);
+        let epoch = leader.node.log_extent().entries;
+        // The log's index doubles past 128 entries, and next past 256.
+        for sequence in 0..60 {
+            leader.counting = sequence >= 35;
+            let entries = leader.node.log_extent().entries;
+            assert!(!leader.counting || (130..250).contains(&entries));
+            let request = Request::new(u64::from(CLIENT), epoch, sequence, sequence);
+            let command = vec![1; 4];
+            let forwarded = sent(Delivery::Request {
+                request,
+                command: command.clone(),
+            });
+            let other = sent(Delivery::Request {
+                request,
+                command: vec![2; 4],
+            });
+            // The second and the third find the first's reply, and another
+            // command. No session is left for a registration.
+            leader.call(|node, output| {
+                let _ = node
+                    .request(request, Token([1; 16]), &command, output)
+                    .unwrap();
+            });
+            leader.exchange(0);
+            for frame in [&forwarded, &other, &register] {
+                forward(&mut leader, frame);
+            }
+        }
+        let service = leader.node.node().container();
+        assert_eq!(service.applied(), Some(leader.node.log_extent().entries));
+        assert_eq!(leader.longest, 2 * 60);
+    })
+    .join()
+    .unwrap();
+}
+
+/// A follower passes the longest answers on, one after the other, forwards
+/// what its clients ask and refuses what others forward.
+#[test]
+fn a_follower_that_passes_answers_on_allocates_nothing() {
+    let root = Root::new("relays");
+    let config = config(3);
+    let mut node = Node::create((StdDisk, &root.0), Longest, &config).unwrap();
+    let mut output = NodeOutput::try_new(config.output).unwrap();
+    let opened = appends(&mut 0, &[vec![0]]).remove(0);
+    let request = Request::new(u64::from(CLIENT), 1, 1, 1);
+    let command = vec![1; MAX_COMMAND];
+    let asked = Delivery::Request {
+        request,
+        command: command.clone(),
+    };
+    let answer = Answer::Applied(vec![9; MAX_TAIL]);
+    let (asked, told) = (sent(asked), sent(Delivery::Answer { request, answer }));
+    std::thread::spawn(move || {
+        let _ = node.receive(server(2), &opened, &mut output).unwrap();
+        for _ in 0..8 {
+            output.clear_peers();
+            output.clear_clients();
+            let ((), seen) = count_allocations(|| {
+                let _ = node.receive(server(3), &told, &mut output).unwrap();
+                let full = node.receive(server(3), &told, &mut output);
+                assert_eq!(full, Err(ReceiveError::Full));
+                let _ = node.receive(server(3), &asked, &mut output).unwrap();
+                let _ = node
+                    .request(request, Token([1; 16]), &command, &mut output)
+                    .unwrap();
+            });
+            assert_eq!(seen, 0);
+            let (client, message) = output.clients().next().unwrap();
+            assert_eq!(client, u64::from(CLIENT));
+            assert_eq!(message, &told[PEER_HEADER_LEN..]);
+            let templates = output.peers().map(|(_, frame)| frame[TEMPLATE]);
+            assert_eq!(templates.collect::<Vec<_>>(), [12, 8]);
+        }
+    })
+    .join()
+    .unwrap();
 }

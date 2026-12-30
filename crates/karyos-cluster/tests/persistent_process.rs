@@ -72,6 +72,7 @@ fn config() -> PersistentConfig {
         snapshots: SnapshotConfig::default(),
         part_bytes: 64,
         parts: 1,
+        largest_snapshot: 1 << 30,
         output: OutputSizes::least(3, LARGEST_FRAME).unwrap(),
     }
 }

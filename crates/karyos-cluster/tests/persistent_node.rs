@@ -28,17 +28,17 @@ use karyos_cluster::cluster_identity::{ClusterId, IdentityRecord};
 use karyos_cluster::cluster_members;
 use karyos_cluster::consensus::{LAN_DEDICATED, Message as CoreMessage};
 use karyos_cluster::custom::Message;
-use karyos_cluster::driver::{Change, ConsensusCore as _, Limits, NodeId};
+use karyos_cluster::driver::{ConsensusCore as _, Limits, NodeId};
 use karyos_cluster::fixed::{MembershipFault, SectionProblem};
 use karyos_cluster::membership::{Membership, MembershipEntry};
 use karyos_cluster::node::{
     CONSENSUS_SECTION_VERSION, Delivery, NodeError, NodeFault, Outbox, TimedConfig, TimedMessage,
 };
-use karyos_cluster::output::{ClientMessage, NodeOutput, OutputSizes};
-use karyos_cluster::peer_codec::{LARGEST_FRAME, Token};
+use karyos_cluster::output::{NodeOutput, OutputSizes};
+use karyos_cluster::peer_codec::{LARGEST_FRAME, PeerMessage, SnapshotPart, encode_frame};
 use karyos_cluster::persistent::{
-    DeliverError, LOCK_FILE, PersistentConfig, PersistentError, PersistentNode, ReceiveError,
-    Record, SNAPSHOTS_DIR,
+    LOCK_FILE, PersistentConfig, PersistentError, PersistentNode, ReceiveError, Record,
+    SNAPSHOTS_DIR,
 };
 use karyos_cluster::service::{
     ClusteredService, ContainerConfig, Context, Envelope, MAX_COMMAND, RestoreRefused, ServicePart,
@@ -154,6 +154,7 @@ fn config(id: NodeId) -> PersistentConfig {
             .with_allowance(0),
         part_bytes: PART_BYTES,
         parts: 2,
+        largest_snapshot: 1 << 30,
         output: OutputSizes::least(3, LARGEST_FRAME).unwrap(),
     }
 }
@@ -572,7 +573,7 @@ fn an_append_with_another_membership_stops_the_node_before_its_core() {
             .unwrap();
         // The caller has its output back, and nothing more in it.
         assert_eq!(in_output(&output), there);
-        assert!(output.clients().is_empty());
+        assert!(output.clients().next().is_none());
         match node.stopped() {
             Some(NodeFault::Membership(MembershipFault::Other {
                 index: at,
@@ -651,7 +652,7 @@ fn a_broken_append_does_not_stop_it_whatever_it_holds() {
         assert!(node.stopped().is_none());
         assert_eq!(node.log_extent(), before);
     }
-    assert!(output.peers().next().is_none() && output.clients().is_empty());
+    assert!(output.peers().next().is_none() && output.clients().next().is_none());
     cluster.deliver(leader, follower, append);
     assert!(cluster.node(follower).log_extent().entries > before.entries);
 }
@@ -694,40 +695,34 @@ fn an_append_of_an_earlier_term_and_one_with_its_own_membership_do_not_stop_it()
 }
 
 #[test]
-fn a_change_of_membership_and_a_snapshot_are_not_taken() {
+fn a_part_of_a_snapshot_is_not_taken() {
     let mut cluster = Cluster::new();
     let leader = cluster.elect();
-    cluster.command(1);
-    let before = cluster.node(leader).log_extent().entries;
-    let mut output = NodeOutput::try_new(config(1).output).unwrap();
-    let mut unserved = |cluster: &mut Cluster, to: NodeId, message| {
-        let message = ClientMessage {
-            client: u64::from(CLIENT),
-            token: Token([1; 16]),
-            message,
-        };
-        let from = frames::server(to % 3 + 1);
-        let node = cluster.nodes[to as usize].as_mut().unwrap();
-        assert_eq!(
-            node.deliver(from, &message, &mut output),
-            Err(DeliverError::Unserved)
-        );
-    };
-    for change in [Change::Remove(2), Change::AddLearner(5)] {
-        unserved(&mut cluster, leader, Delivery::Change(change));
-    }
-    assert_eq!(cluster.node(leader).log_extent().entries, before);
-
     let follower = leader % 3 + 1;
     for _ in 0..8 {
         cluster.command(1);
     }
-    let (base, sections) = cluster.node(leader).node().latest_snapshot().unwrap();
+    let base = cluster.base(leader).unwrap();
     let stands = cluster.base(follower);
-    unserved(
-        &mut cluster,
-        follower,
-        Delivery::Snapshot { base, sections },
+    let part = PeerMessage::SnapshotPart(SnapshotPart {
+        transfer: 1,
+        term: 1,
+        base_index: base,
+        base_term: 1,
+        total: 8,
+        offset: 0,
+        digest: 1,
+        part_crc: 1,
+        bytes: &[1; 8],
+    });
+    let mut frame = [0; 256];
+    let from = frames::server(leader);
+    let length = encode_frame(frames::CLUSTER, from, &part, &mut frame).unwrap();
+    let mut output = NodeOutput::try_new(config(1).output).unwrap();
+    let node = cluster.nodes[follower as usize].as_mut().unwrap();
+    assert_eq!(
+        node.receive(from, &frame[..length], &mut output),
+        Err(ReceiveError::Unserved)
     );
     assert_eq!(cluster.base(follower), stands);
     assert!(cluster.node(follower).stopped().is_none());
@@ -902,6 +897,7 @@ fn a_configuration_that_is_refused_touches_nothing() {
                         | PersistentError::NotAVoter(_)
                         | PersistentError::Parts { .. }
                         | PersistentError::PartBytes { .. }
+                        | PersistentError::LargestSnapshot(_)
                         | PersistentError::VoterZero
                         | PersistentError::Timers { .. }
                         | PersistentError::Output(_)
@@ -931,7 +927,17 @@ fn a_configuration_that_is_refused_touches_nothing() {
     refuses(&|config| config.parts = 0);
     refuses(&|config| config.parts = usize::MAX);
     refuses(&|config| config.part_bytes = usize::MAX);
-    refuses(&|config| config.part_bytes = usize::MAX / 2);
+    // A limit that allows them does not give the memory for them.
+    let mut most = config(1);
+    (most.part_bytes, most.largest_snapshot) = (usize::MAX / 2, u64::MAX);
+    refuses(&|config| *config = most.clone());
+    for call in [Node::create, Node::open] {
+        let error = refusal(call((StdDisk, &root.0), Sized::default(), &most));
+        assert!(
+            matches!(error, PersistentError::PartBytes { .. }),
+            "{error:?}"
+        );
+    }
 }
 
 /// A directory that an earlier build made for the voters 0, 1 and 2: with

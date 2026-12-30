@@ -134,7 +134,7 @@ fn delivery_from_wire_reply(reply: WireClientReply) -> NodeMessage {
                 WireAnswer::WindowFull => Answer::WindowFull,
                 WireAnswer::PayloadMismatch => Answer::PayloadMismatch,
                 WireAnswer::Unknown => Answer::Unknown,
-                WireAnswer::Other(s) => Answer::Other(s),
+                WireAnswer::OutOfOrder(expected) => Answer::OutOfOrder { expected },
             };
             Delivery::Answer { request, answer }
         }
