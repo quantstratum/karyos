@@ -13,6 +13,8 @@
     reason = "test helpers, as ADR-0007 allows in tests; no binary uses all of them"
 )]
 
+mod values;
+
 use std::cell::RefCell;
 
 use karyos_archive::disk::Disk;
@@ -21,17 +23,20 @@ use karyos_cluster::consensus::Message as CoreMessage;
 use karyos_cluster::custom::Message;
 use karyos_cluster::driver::NodeId;
 use karyos_cluster::node::{Delivery, Outbox, TimedMessage};
-use karyos_cluster::output::{ClientMessage, NodeOutput, OutputSizes};
+use karyos_cluster::output::{NodeOutput, OutputSizes};
 use karyos_cluster::peer_codec::{
     AppendEntry, AppendHead, AppendReply, LARGEST_FRAME, PeerMessage, PreVote, PreVoteReply,
     ServerId, Token, Vote, VoteReply, decode_frame, encode_append_frame, encode_frame,
 };
 use karyos_cluster::persistent::{
-    ClientError, Closing, DeliverError, Left, NotTaken, PersistentNode,
+    ClientError, Closing, Left, NotTaken, PersistentNode, ReceiveError,
 };
 use karyos_cluster::service::ClusteredService;
 use karyos_cluster::timed::ClockSample;
 use karyos_cluster::{Entry, LogError};
+
+#[allow(unused_imports, reason = "not every binary makes frames of its own")]
+pub use values::{ClientMessage, frame_of};
 
 /// The cluster of every node that is driven here.
 pub const CLUSTER: ClusterId = ClusterId([7; 32]);
@@ -235,8 +240,13 @@ fn decoded(
         output.clear_clients();
         let refused = call(output);
         out.extend(refused.map(|message| (CLIENT, message)));
-        out.extend(output.clients().iter().map(value));
-        for (to, sent) in output.shared() {
+        out.extend(values::clients(output).iter().map(value));
+        let from = output.peers().next().map(|(_, bytes)| {
+            let from = karyos_cluster::peer_frame::decode(bytes).unwrap().node;
+            NodeId::try_from(from).unwrap()
+        });
+        let shared = from.map(|from| values::shared(output, CLUSTER, from));
+        for (to, sent) in shared.iter().flatten() {
             let (client, message) = value(sent);
             let message = Box::new(message);
             let message = match *message {
@@ -248,9 +258,11 @@ fn decoded(
             out.push((to.get(), message));
         }
         for (to, bytes) in output.peers() {
-            let from = karyos_cluster::peer_frame::decode(bytes).unwrap().node;
-            let from = NodeId::try_from(from).unwrap();
-            out.push((to.get(), Delivery::Core(message(from, bytes))));
+            let from = from.unwrap();
+            let sent = decode_frame(CLUSTER, server(from), bytes).unwrap();
+            if values::value_of(&sent).is_none() {
+                out.push((to.get(), Delivery::Core(message(from, bytes))));
+            }
         }
     });
 }
@@ -291,8 +303,9 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> Values for PersistentNode<S, 
                     token: token_of(client, &message).unwrap_or(token(client, None)),
                     message: *message,
                 };
-                match self.deliver(server(from), &message, output) {
-                    Ok(_) | Err(DeliverError::Down) => None,
+                let frame = values::frame_of(&message, CLUSTER, server(from));
+                match self.receive(server(from), &frame, output) {
+                    Ok(_) | Err(ReceiveError::Down) => None,
                     Err(error) => panic!("{error}"),
                 }
             }

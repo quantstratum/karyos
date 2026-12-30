@@ -26,7 +26,8 @@
 //!   node over a directory of its own, with a membership that never
 //!   changes ([`cluster_members`], [`persistent`], ADR-0152).
 //! - **Between peers:** the encoding of the messages in that frame, schema 7
-//!   ([`peer_codec`], ADR-0152). No node sends it yet.
+//!   ([`peer_codec`], ADR-0152), and what a node of [`persistent`] writes
+//!   and reads ([`output`]).
 //! - **Standby and backup:** the standby cluster's follower of the
 //!   primary's Cluster log ([`standby`], ADR-0120), and backups to remote
 //!   storage with a rebuild from one (`backup`, behind the `backup`
@@ -48,6 +49,10 @@
 //! `karyos-trace`, and the C ABI under its own `0.y.z` rule;
 //! `karyos-cluster-sim` is the public simulation surface of the Cluster.
 //! Depend on the `karyos` facade rather than on this crate.
+
+// The helpers that the tests of the crate share with those outside.
+#[cfg(test)]
+extern crate self as karyos_cluster;
 
 pub mod backlog;
 #[cfg(feature = "backup")]

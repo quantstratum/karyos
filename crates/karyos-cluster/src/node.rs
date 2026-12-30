@@ -109,11 +109,11 @@ use crate::guards::{GuardEffect, GuardEntry, GuardTable};
 use crate::log::{DEFAULT_SEAL_INTERVAL_NS, HoldSource};
 use crate::membership::{Membership, MembershipEntry};
 use crate::outcomes::{
-    Destination, Kept, NoRoom, NotTaken, Pending, Route, Sink, Taker, Waiter, length, length_of,
-    longest_reply,
+    Became, Destination, Kept, NoRoom, NotTaken, Pending, Route, Sink, Taker, Told, Waiter,
+    length_of, longest_reply,
 };
-use crate::output::Wire;
-use crate::peer_codec::{PeerMessage, ServerId};
+use crate::output::{Answers, Wire};
+use crate::peer_codec::{PeerMessage, RegisterRefusal, ServerId};
 use crate::service::{
     Applied, ApplyError, ClusteredService, ComposeError, ContainerConfig, CoreRefusal, CoreRefused,
     Envelope, NotLeader, Propose, ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot,
@@ -414,8 +414,12 @@ pub enum Answer {
     /// took when it stops leading; a client gives it when it cannot
     /// resolve a request before its deadline. Never a guess.
     Unknown,
-    /// An outcome this harness does not know.
-    Other(String),
+    /// The sequence is past the next one that the session expects, under the
+    /// rules of a log that an earlier build wrote.
+    OutOfOrder {
+        /// The sequence the session expects.
+        expected: u64,
+    },
 }
 
 impl Answer {
@@ -430,12 +434,17 @@ impl Answer {
 
     /// The outcome, its reply copied into a buffer of `replies` when one
     /// is free.
-    fn of(outcome: Outcome<'_>, replies: &mut Vec<Vec<u8>>) -> Self {
+    pub(crate) fn of(became: Became<'_>, replies: &mut Vec<Vec<u8>>) -> Self {
         let mut copied = |reply: &[u8]| {
             let mut buffer = replies.pop().unwrap_or_default();
             buffer.clear();
             buffer.extend_from_slice(reply);
             buffer
+        };
+        let outcome = match became {
+            Became::Applied(outcome) => outcome,
+            Became::Refused(refusal) => return Self::Refused(refusal),
+            Became::Unknown => return Self::Unknown,
         };
         match outcome {
             Outcome::Applied(reply) => Self::Applied(copied(reply)),
@@ -445,7 +454,7 @@ impl Answer {
             Outcome::SessionExpired => Self::SessionExpired,
             Outcome::WindowFull => Self::WindowFull,
             Outcome::PayloadMismatch => Self::PayloadMismatch,
-            other => Self::Other(format!("{other:?}")),
+            Outcome::OutOfOrder { expected } => Self::OutOfOrder { expected },
         }
     }
 }
@@ -1355,14 +1364,18 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let Err(refused) = self.ask(taker, envelope, out) else {
             return;
         };
-        let Some(message) = refused.message(self.id) else {
+        if !refused.is_said() {
             return;
+        }
+        let told = Told::NotProposed {
+            why: refused,
+            own: self.id,
         };
-        if taker.destination() == Destination::Servers && !self.kept.spares(length(&message), out) {
+        if taker.destination() == Destination::Servers && !self.kept.spares(told.length(), out) {
             self.unanswered = self.unanswered.saturating_add(1);
             return;
         }
-        out.answer(taker, message);
+        out.answer(taker, &told, &mut self.replies);
     }
 
     /// Proposes `envelope` for `taker`, as a leader.
@@ -1727,7 +1740,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if (halted || now.is_none()) && !self.deferred.is_empty() {
             for taker in std::mem::take(&mut self.deferred) {
                 if self.running.is_none() {
-                    out.answer(taker, Delivery::NotLeader { leader: None });
+                    let told = Told::NotProposed {
+                        why: NotTaken::NotLeader { leader: None },
+                        own: self.id,
+                    };
+                    out.answer(taker, &told, &mut self.replies);
                     continue;
                 }
                 let envelope = Envelope::Register {
@@ -2477,25 +2494,30 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         // replica that took nothing answers nothing.
         let waiting = self.waiter_of(entry, key, out);
         let answers = waiting.is_some() || self.records;
-        let answer = match self.container.apply(entry) {
+        // A registration changes no bounds.
+        let bounds = self.container.sessions().config();
+        let told = match self.container.apply(entry) {
             Ok(Applied::Registered(registered)) => Some(match registered {
-                Ok(registered) => Delivery::Registered {
+                Ok(registered) => Told::Registered {
                     epoch: registered.epoch,
+                    bounds,
                 },
-                Err(_) => Delivery::RegisterRefused,
+                Err(error) => Told::NotRegistered(error.into()),
             }),
-            Ok(Applied::Answered { request, outcome }) if answers => Some(Delivery::Answer {
+            Ok(Applied::Answered { request, outcome }) if answers => Some(Told::Became {
                 request,
-                answer: Answer::of(outcome, &mut self.replies),
+                outcome: Became::Applied(outcome),
             }),
             // The entry was refused, the same on every replica: its client
             // is told so (ADR-0122, decisions 3 and 6; karyos#1722).
             Ok(Applied::CoreRefused(refusal)) if answers => match (requested, key) {
-                (Some(request), _) => Some(Delivery::Answer {
+                (Some(request), _) => Some(Told::Became {
                     request,
-                    answer: Answer::Refused(refusal),
+                    outcome: Became::Refused(refusal),
                 }),
-                (None, Some(Pending::Register(_))) => Some(Delivery::RegisterRefused),
+                (None, Some(Pending::Register(_))) => {
+                    Some(Told::NotRegistered(RegisterRefusal::PastStop))
+                }
                 _ => None,
             },
             Ok(Applied::Guard { index, effects, .. }) if self.guards => {
@@ -2515,29 +2537,28 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 return;
             }
         };
-        if kind == "bounds"
-            && let Err(error) = self.check_replies()
-        {
-            self.stopped = Some(NodeFault::Replies(error));
-        }
-        let outcome = match &answer {
-            _ if !self.records => None,
-            Some(Delivery::Answer { answer, .. }) => Some(answer.clone()),
-            _ => None,
-        };
         if self.records {
+            let outcome = match told {
+                Some(Told::Became { outcome, .. }) => Some(Answer::of(outcome, &mut Vec::new())),
+                _ => None,
+            };
             self.outcomes.push((entry.index, outcome));
             self.kinds.push((entry.index, kind));
             self.identities
                 .push((entry.index, entry.term, fnv1a(&entry.payload)));
         }
-        match (waiting, answer) {
-            (Some(waiter), Some(answer)) => {
+        match (waiting, told) {
+            (Some(waiter), Some(told)) => {
                 self.kept.answered(waiter.taker.destination());
-                out.answer(waiter.taker, answer);
+                out.answer(waiter.taker, &told, &mut self.replies);
             }
             (Some(waiter), None) => self.unknown(waiter, out),
             (None, _) => {}
+        }
+        if kind == "bounds"
+            && let Err(error) = self.check_replies()
+        {
+            self.stopped = Some(NodeFault::Replies(error));
         }
     }
 
@@ -3196,18 +3217,13 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         taken
     }
 
-    /// Passes `message`, another server's answer, on to the client `taker`,
-    /// and the node does its duty. `false` when it has to come again: it has
-    /// no room, or an outcome of this server goes first.
-    pub(crate) fn relay(
-        &mut self,
-        taker: Taker,
-        message: &TimedMessage,
-        out: &mut dyn Sink<Message>,
-    ) -> bool {
-        let goes = self.node.kept.relays(length(message), out);
+    /// Passes `message`, another server's answer in schema 7, on to its
+    /// client as it is, and the node does its duty. `false` when it has to
+    /// come again: it has no room, or an outcome of this server goes first.
+    pub(crate) fn relay(&mut self, message: &[u8], out: &mut Answers<'_>) -> bool {
+        let goes = self.node.kept.relays::<Message>(message.len(), out);
         if goes {
-            out.answer(taker, message.clone());
+            out.pass(message);
         }
         self.node.duty(out);
         goes

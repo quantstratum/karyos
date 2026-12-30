@@ -462,7 +462,7 @@ pub(super) enum WireAnswer {
     WindowFull,
     PayloadMismatch,
     Unknown,
-    Other(String),
+    OutOfOrder(u64),
 }
 
 impl From<&Answer> for WireAnswer {
@@ -477,8 +477,8 @@ impl From<&Answer> for WireAnswer {
             Answer::PayloadMismatch => Self::PayloadMismatch,
             Answer::Unknown => Self::Unknown,
             // The probe activates no version and stops no cluster.
-            Answer::Refused(refusal) => Self::Other(refusal.to_string()),
-            Answer::Other(s) => Self::Other(s.clone()),
+            Answer::Refused(refusal) => panic!("{refusal}"),
+            Answer::OutOfOrder { expected } => Self::OutOfOrder(*expected),
         }
     }
 }
@@ -667,9 +667,9 @@ fn write_answer(w: &mut BinWriter, answer: &WireAnswer) -> Option<()> {
         WireAnswer::WindowFull => w.push_u8(5),
         WireAnswer::PayloadMismatch => w.push_u8(6),
         WireAnswer::Unknown => w.push_u8(7),
-        WireAnswer::Other(s) => {
+        WireAnswer::OutOfOrder(expected) => {
             w.push_u8(8);
-            w.push_str(s)?;
+            w.push_u64(*expected);
         }
     }
     Some(())
@@ -685,7 +685,7 @@ fn read_answer(r: &mut BinReader<'_>) -> Option<WireAnswer> {
         5 => WireAnswer::WindowFull,
         6 => WireAnswer::PayloadMismatch,
         7 => WireAnswer::Unknown,
-        8 => WireAnswer::Other(r.string(1024)?),
+        8 => WireAnswer::OutOfOrder(r.u64()?),
         _ => return None,
     })
 }

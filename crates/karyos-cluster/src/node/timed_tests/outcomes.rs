@@ -4,21 +4,32 @@
 //! caller leaves (ADR-0152 section 5, karyos#1717): server 1 of three, whose
 //! others are played by the test.
 
+#[path = "../../../tests/frames/values.rs"]
+mod values;
+
+use std::num::{NonZeroU16, NonZeroU32};
+
+use karyos_codec::ENVELOPE_LENGTH;
+use values::{ClientMessage, clients, frame_of};
+
 use super::*;
 use crate::backlog::Pressure;
 use crate::cluster_identity::ClusterId;
 use crate::consensus::AppendOutcome;
 use crate::node::{NodeFault, fnv1a};
-use crate::output::{ClientMessage, LEAST_CLIENTS, NodeOutput, OutputSizes};
+use crate::output::{LEAST_CLIENTS, NodeOutput, OutputSizes};
 use crate::peer_codec::{
-    AppendEntry, AppendHead, AppendReply, MAX_TAIL, PeerMessage, PreVoteReply, ServerId, Token,
-    VoteReply, decode_frame, encode_append_frame, encode_frame,
+    AnswerCode, AppendEntry, AppendHead, AppendReply, MAX_TAIL, NotProposed, PeerMessage,
+    PreVoteReply, RegisterRefusal, RelayNotProposed, RelayRegistered, ServerId, Token, VoteReply,
+    decode_frame, encode_append_frame, encode_frame,
 };
+use crate::peer_frame::PEER_HEADER_LEN;
 use crate::persistent::{
-    ClientError, DeliverError, Left, NotTaken, PersistentConfig, PersistentError, PersistentNode,
-    ReceiveError,
+    ClientError, Left, NotTaken, PersistentConfig, PersistentError, PersistentNode, ReceiveError,
 };
-use crate::service::{MAX_COMMAND, RestoreRefused, ServicePart, SessionBounds, SnapshotFull};
+use crate::service::{
+    CoordinatedStop, MAX_COMMAND, RestoreRefused, ServicePart, SessionBounds, SnapshotFull,
+};
 
 const CLUSTER: ClusterId = ClusterId([7; 32]);
 /// A client whose number is no server's anywhere.
@@ -51,6 +62,15 @@ impl ClusteredService for Echo {
         let length = usize::try_from(u32::from_le_bytes(command[..4].try_into().unwrap())).unwrap();
         reply[..length].fill(9);
         Some(length)
+    }
+
+    /// A command of 5 bytes needs version 2.
+    fn required_version(&self, command: &[u8]) -> Option<u32> {
+        Some(if command.len() == 5 { 2 } else { 1 })
+    }
+
+    fn supported_version(&self) -> u32 {
+        2
     }
 
     fn on_timer(&mut self, _: &mut Context<'_>, _: u64) {}
@@ -111,10 +131,15 @@ fn settings(largest_frame: usize, reply: usize) -> PersistentConfig {
 
 type Echoes = PersistentNode<Echo, Faulty>;
 
+/// What server 1 has in `output` for clients of other servers.
+fn shared(output: &NodeOutput) -> Vec<(ServerId, ClientMessage)> {
+    values::shared(output, CLUSTER, 1)
+}
+
 struct One {
     node: Echoes,
     output: NodeOutput,
-    /// The frames of the output that the others have seen.
+    /// The core's frames of the output that the others have seen.
     seen: usize,
     now: u64,
     /// What each of the others has of the leader's log, by its number.
@@ -263,11 +288,15 @@ impl One {
         found
     }
 
-    /// The frames that the others have not seen, which they now have.
+    /// The core's frames that the others have not seen, which they now have.
     fn unseen(&mut self) -> Vec<(NodeId, Vec<u8>)> {
         let new: Vec<(NodeId, Vec<u8>)> = self
             .output
             .peers()
+            .filter(|(_, frame)| {
+                let message = decode_frame(CLUSTER, server(1), frame).unwrap();
+                values::value_of(&message).is_none()
+            })
             .skip(self.seen)
             .map(|(to, frame)| (to.get(), frame.to_vec()))
             .collect();
@@ -280,7 +309,7 @@ impl One {
         for _ in 0..ticks {
             let _ = self.tick();
             self.exchange();
-            if self.output.shared().is_empty() {
+            if shared(&self.output).is_empty() {
                 self.clear_peers();
             }
         }
@@ -349,12 +378,12 @@ impl One {
     }
 
     fn clear_clients(&mut self) {
-        self.clients.extend_from_slice(self.output.clients());
+        self.clients.extend(clients(&self.output));
         self.output.clear_clients();
     }
 
     fn clear_peers(&mut self) {
-        self.shared.extend_from_slice(self.output.shared());
+        self.shared.extend(shared(&self.output));
         self.output.clear_peers();
         self.seen = 0;
     }
@@ -375,9 +404,12 @@ impl One {
             token: token(sequence),
             message: Delivery::Request { request, command },
         };
-        self.node
-            .deliver(server(3), &message, &mut self.output)
-            .unwrap()
+        self.deliver(server(3), &message).unwrap()
+    }
+
+    fn deliver(&mut self, from: ServerId, message: &ClientMessage) -> Result<Left, ReceiveError> {
+        let frame = frame_of(message, CLUSTER, from);
+        self.node.receive(from, &frame, &mut self.output)
     }
 
     /// Server 2 leads in the next term. Its log is this one's up to `prev`,
@@ -447,7 +479,7 @@ fn filled(free: usize) -> NodeOutput {
     let (mut one, epoch) = One::leader();
     let _ = one.request(epoch, 0, LONGEST - free).unwrap();
     one.exchange();
-    assert_eq!(told(one.output.clients()), [(0, Some(LONGEST - free))]);
+    assert_eq!(told(&clients(&one.output)), [(0, Some(LONGEST - free))]);
     one.output.clear_peers();
     one.output
 }
@@ -508,7 +540,7 @@ fn an_answer_without_room_waits_in_the_log() {
         assert_eq!(told(&one.clients), expected);
     }
     one.run(20);
-    assert!(one.output.clients().is_empty());
+    assert!(clients(&one.output).is_empty());
 }
 
 /// Two leaderships end before the first unknown outcome is handed out. A
@@ -536,7 +568,7 @@ fn unknown_outcomes_of_two_leaderships_leave_a_later_request_alone() {
     }
     let left = one.node.left();
     assert_eq!((left.outcomes, left.clients_full), (5, true));
-    assert_eq!(told(one.output.clients()), [(0, Some(LONGEST))]);
+    assert_eq!(told(&clients(&one.output)), [(0, Some(LONGEST))]);
     let _ = one.request(epoch, 6, 3).unwrap();
     assert_eq!(one.last_index(), shared + 3);
     one.exchange();
@@ -576,8 +608,8 @@ fn a_full_part_holds_up_nothing_of_the_other() {
     let _ = one.request(epoch, 1, 0).unwrap();
     let _ = one.forwarded(epoch, 2, 0);
     one.deposed(one.cap, &[], one.cap);
-    assert_eq!(through_three(one.output.shared()), [(2, None)]);
-    assert_eq!(told(one.output.clients()), [(0, Some(LONGEST))]);
+    assert_eq!(through_three(&shared(&one.output)), [(2, None)]);
+    assert_eq!(told(&clients(&one.output)), [(0, Some(LONGEST))]);
     let left = Left {
         entries: 0,
         outcomes: 1,
@@ -596,10 +628,10 @@ fn a_full_part_holds_up_nothing_of_the_other() {
     }
     let _ = one.request(epoch, 13, 0).unwrap();
     one.deposed(one.cap, &[], one.cap);
-    assert_eq!(told(one.output.clients()), [(13, None)]);
+    assert_eq!(told(&clients(&one.output)), [(13, None)]);
     let mut expected = vec![(0, Some(LONGEST))];
     expected.extend((1..=11).map(|sequence| (sequence, None)));
-    assert_eq!(through_three(one.output.shared()), expected);
+    assert_eq!(through_three(&shared(&one.output)), expected);
     let left = Left {
         entries: 0,
         outcomes: 1,
@@ -609,7 +641,7 @@ fn a_full_part_holds_up_nothing_of_the_other() {
     assert_eq!(one.node.left(), left);
     one.clear_peers();
     assert_eq!(one.tick(), Left::default());
-    assert_eq!(through_three(one.output.shared()), [(12, None)]);
+    assert_eq!(through_three(&shared(&one.output)), [(12, None)]);
 }
 
 /// Another server forwards requests that are refused, without end. A refusal
@@ -629,20 +661,20 @@ fn refusals_do_not_keep_an_answer_waiting() {
         let _ = one.forwarded(epoch, 2, 0);
         assert_eq!(one.node.unanswered(), refused);
     }
-    assert_eq!(through_three(one.output.shared()), [(0, Some(LONGEST))]);
+    assert_eq!(through_three(&shared(&one.output)), [(0, Some(LONGEST))]);
     one.clear_peers();
     let left = one.forwarded(epoch, 2, 0);
     assert_eq!((left, one.node.unanswered()), (Left::default(), 21));
-    assert_eq!(through_three(one.output.shared()), [(1, Some(LONGEST))]);
+    assert_eq!(through_three(&shared(&one.output)), [(1, Some(LONGEST))]);
     // Nothing waits, so it is taken, and the next one is refused and told.
     one.cap = one.last_index();
     let _ = one.forwarded(epoch, 2, 0);
     let _ = one.forwarded(epoch, 3, 0);
-    let (to, told) = one.output.shared().last().unwrap().clone();
+    let (to, told) = shared(&one.output).last().unwrap().clone();
     let expected = ClientMessage {
         client: OWN,
         token: token(3),
-        message: Delivery::Backpressure(Pressure::UnappliedEntries),
+        message: Delivery::Backpressure(Pressure::Output),
     };
     assert_eq!((to, told), (server(3), expected));
     assert_eq!(one.node.unanswered(), 21);
@@ -666,10 +698,7 @@ fn owing(output: NodeOutput) -> One {
         token: token(4),
         message: Delivery::Register,
     };
-    let left = one
-        .node
-        .deliver(server(3), &register, &mut one.output)
-        .unwrap();
+    let left = one.deliver(server(3), &register).unwrap();
     assert_eq!(left, Left::default());
     assert_eq!(one.node.node().held_registrations(), 2);
     one
@@ -714,11 +743,9 @@ fn a_node_whose_disk_fails_hands_out_what_it_owes_later() {
             clients_full: true,
         }
     );
-    let shared: Vec<ClientMessage> = one
-        .output
-        .shared()
-        .iter()
-        .map(|(_, message)| message.clone())
+    let shared: Vec<ClientMessage> = shared(&one.output)
+        .into_iter()
+        .map(|(_, message)| message)
         .collect();
     owed(&shared, &[2, 4]);
     assert_eq!(one.tick(), left);
@@ -734,11 +761,11 @@ fn a_node_whose_disk_fails_hands_out_what_it_owes_later() {
     );
     assert_eq!(one.node.left(), Left::default());
     assert_eq!(one.tick(), Left::default());
-    owed(one.output.clients(), &[1, 5, 3]);
+    owed(&clients(&one.output), &[1, 5, 3]);
     let mut closing = one.node.close();
     one.output.clear_clients();
     assert_eq!(closing.drain(&mut one.output), Left::default());
-    assert!(one.output.clients().is_empty());
+    assert!(clients(&one.output).is_empty());
     closing.finish().unwrap();
 }
 
@@ -801,21 +828,19 @@ fn a_closed_node_hands_out_what_it_owes_as_there_is_room() {
         };
         assert_eq!(closing.drain(&mut one.output), left(2));
         assert_eq!(closing.drain(&mut one.output), left(2));
-        owed(&one.output.clients()[1..], &[1]);
-        let shared: Vec<ClientMessage> = one
-            .output
-            .shared()
-            .iter()
-            .map(|(_, message)| message.clone())
+        owed(&clients(&one.output)[1..], &[1]);
+        let shared: Vec<ClientMessage> = shared(&one.output)
+            .into_iter()
+            .map(|(_, message)| message)
             .collect();
         owed(&shared, &[2, 4]);
         one.output.clear_clients();
         one.output.clear_peers();
         for _ in 0..2 {
             assert_eq!(closing.drain(&mut one.output), left(0));
-            owed(one.output.clients(), &[5, 3]);
+            owed(&clients(&one.output), &[5, 3]);
         }
-        assert!(one.output.shared().is_empty());
+        assert!(one.output.peers().next().is_none());
         assert_eq!(closing.finish().is_err(), fails);
     }
 }
@@ -837,9 +862,16 @@ fn the_session_bounds_are_the_first_entry_after_the_opening_one() {
         for sequence in 0..3 {
             assert_eq!(one.request(1, sequence, 0), pending);
             let _ = one.forwarded(1, sequence, 0);
-            let (to, told) = one.output.shared().last().unwrap().clone();
+            let (to, told) = shared(&one.output).last().unwrap().clone();
             assert_eq!((to, told.token), (server(3), token(sequence)));
-            assert_eq!(told.message, Delivery::NotLeader { leader: Some(1) });
+            let (_, last) = one.output.peers().last().unwrap();
+            assert!(matches!(
+                decode_frame(CLUSTER, server(1), last),
+                Ok(PeerMessage::RelayNotProposed(RelayNotProposed {
+                    reason: NotProposed::BoundsPending,
+                    ..
+                }))
+            ));
         }
         let _ = one.node.register(OWN, token(9), &mut one.output).unwrap();
         assert_eq!(one.node.node().held_registrations(), 1);
@@ -1087,8 +1119,8 @@ fn servers_that_wait_for_room_at_other_entries_end_the_same() {
     let _ = node.register(OWN, token(0), output).unwrap();
     all.run(50);
     let (_, output) = all.at(first);
-    let Delivery::Registered { epoch } = output.clients()[0].message else {
-        panic!("{:?}", output.clients());
+    let Delivery::Registered { epoch } = clients(output)[0].message else {
+        panic!("{:?}", clients(output));
     };
     output.clear_clients();
     for sequence in 0..4 {
@@ -1152,19 +1184,19 @@ fn relayed_answers_and_a_waiting_outcome_take_turns() {
                 answer: Answer::Applied(vec![1; 5]),
             },
         };
-        one.node.deliver(server(2), &message, &mut one.output)
+        one.deliver(server(2), &message)
     };
-    assert_eq!(relay(&mut one, 10), Err(DeliverError::Full));
+    assert_eq!(relay(&mut one, 10), Err(ReceiveError::Full));
     one.clear_clients();
     assert!(relay(&mut one, 10).unwrap().clients_full);
     for _ in 0..3 {
-        assert_eq!(relay(&mut one, 11), Err(DeliverError::Full));
+        assert_eq!(relay(&mut one, 11), Err(ReceiveError::Full));
     }
-    assert_eq!(told(one.output.clients()), [(10, Some(5))]);
+    assert_eq!(told(&clients(&one.output)), [(10, Some(5))]);
     one.clear_clients();
     // The outcome goes in the call that turns the answer away.
-    assert_eq!(relay(&mut one, 11), Err(DeliverError::Full));
-    assert_eq!(told(one.output.clients()), [(1, Some(LONGEST))]);
+    assert_eq!(relay(&mut one, 11), Err(ReceiveError::Full));
+    assert_eq!(told(&clients(&one.output)), [(1, Some(LONGEST))]);
     one.clear_clients();
     assert_eq!(relay(&mut one, 11), Ok(Left::default()));
     assert_eq!(relay(&mut one, 12), Ok(Left::default()));
@@ -1192,7 +1224,7 @@ fn an_outcome_that_goes_gives_the_turn_back() {
                 answer: Answer::Applied(vec![1; reply]),
             },
         };
-        one.node.deliver(server(2), &message, &mut one.output)
+        one.deliver(server(2), &message)
     };
     let (mut one, epoch) = One::leader();
     for sequence in 0..3 {
@@ -1202,7 +1234,7 @@ fn an_outcome_that_goes_gives_the_turn_back() {
     one.clear_clients();
     assert!(relay(&mut one, 10, 5).is_ok());
     one.clear_clients();
-    assert_eq!(relay(&mut one, 11, 5), Err(DeliverError::Full));
+    assert_eq!(relay(&mut one, 11, 5), Err(ReceiveError::Full));
     one.clear_clients();
     let left = relay(&mut one, 11, 5).unwrap();
     assert_eq!((left.entries, left.clients_full), (1, true));
@@ -1229,7 +1261,7 @@ fn an_outcome_that_goes_gives_the_turn_back() {
     assert_eq!((left.outcomes, left.clients_full), (1, true));
     one.output.clear_clients();
     assert_eq!(relay(&mut one, 11, 5), Ok(Left::default()));
-    assert_eq!(told(one.output.clients()), [(11, Some(5)), (2, None)]);
+    assert_eq!(told(&clients(&one.output)), [(11, Some(5)), (2, None)]);
 }
 
 /// A disk that fails while an entry waits for room: its outcome is unknown,
@@ -1249,7 +1281,7 @@ fn a_node_that_goes_down_has_no_entry_that_waits() {
     assert!(left.clients_full);
     one.output.clear_clients();
     assert_eq!(one.tick(), Left::default());
-    assert_eq!(told(one.output.clients()), [(1, None), (2, None)]);
+    assert_eq!(told(&clients(&one.output)), [(1, None), (2, None)]);
 }
 
 /// The answer to a registration is shorter than the unknown outcome of a
@@ -1273,11 +1305,11 @@ fn a_shorter_answer_does_not_overtake_an_unknown_outcome() {
         clients_full: true,
     };
     assert_eq!(one.node.left(), left);
-    assert_eq!(one.output.clients().len(), 1);
+    assert_eq!(clients(&one.output).len(), 1);
     one.output.clear_clients();
     assert_eq!(one.tick(), Left::default());
-    let [unknown, registered] = one.output.clients() else {
-        panic!("{:?}", one.output.clients());
+    let [unknown, registered] = &clients(&one.output)[..] else {
+        panic!("{:?}", clients(&one.output));
     };
     assert_eq!(told(std::slice::from_ref(unknown)), [(1, None)]);
     assert_eq!(registered.token, token(2));
@@ -1304,7 +1336,7 @@ fn an_unknown_outcome_without_room_keeps_its_place() {
     assert_eq!(one.request(epoch, 3, 0), Err(full));
     one.output.clear_clients();
     assert_eq!(one.request(epoch, 3, 0), Err(full));
-    assert_eq!(told(one.output.clients()), [(1, None), (2, None)]);
+    assert_eq!(told(&clients(&one.output)), [(1, None), (2, None)]);
     let _ = one.request(epoch, 3, 0).unwrap();
 }
 
@@ -1327,7 +1359,7 @@ fn a_follower_forwards_within_its_room() {
     }
     let full = ClientError::NotTaken(NotTaken::Backpressure(Pressure::Output));
     assert_eq!(ask(&mut one), Err(full));
-    assert_eq!(one.output.shared().len(), 15);
+    assert_eq!(shared(&one.output).len(), 15);
     let forwarded = ClientMessage {
         client: OWN,
         token: token(1),
@@ -1336,8 +1368,8 @@ fn a_follower_forwards_within_its_room() {
             command: command.clone(),
         },
     };
-    for (to, message) in one.output.shared() {
-        assert_eq!((*to, message), (server(2), &forwarded));
+    for (to, message) in shared(&one.output) {
+        assert_eq!((to, &message), (server(2), &forwarded));
     }
     one.output.clear_peers();
     // What no server takes is not forwarded either.
@@ -1349,26 +1381,53 @@ fn a_follower_forwards_within_its_room() {
             .request(request, token(1), command, &mut one.output);
         assert_eq!(asked, malformed);
     }
-    assert!(one.output.shared().is_empty());
-    let left = one
-        .node
-        .deliver(server(3), &forwarded, &mut one.output)
-        .unwrap();
+    assert!(shared(&one.output).is_empty());
+    let left = one.deliver(server(3), &forwarded).unwrap();
     assert_eq!(left, Left::default());
     let answer = ClientMessage {
         client: OWN,
         token: token(1),
         message: Delivery::NotLeader { leader: Some(2) },
     };
-    assert_eq!(one.output.shared(), [(server(3), answer)]);
-    assert!(one.output.clients().is_empty());
+    assert_eq!(shared(&one.output), [(server(3), answer)]);
+    assert!(clients(&one.output).is_empty());
 }
 
-/// No client has the number 0 or a voter's, and none speaks for another.
+/// The frame of server 3 with `sent`, for a client whose number is `client`.
+fn of_client(sent: &ClientMessage, client: u64) -> Vec<u8> {
+    let mut frame = frame_of(sent, CLUSTER, server(3));
+    let at = PEER_HEADER_LEN + ENVELOPE_LENGTH;
+    frame[at..at + 8].copy_from_slice(&client.to_le_bytes());
+    frame
+}
+
+/// One message of each template from 7 to 12, for [`OWN`].
+fn of_each_template() -> [ClientMessage; 6] {
+    let request = Request::new(OWN, 1, 1, 0);
+    let command = vec![0; 4];
+    let answer = Answer::Applied(vec![1]);
+    [
+        Delivery::Register,
+        Delivery::Request { request, command },
+        Delivery::Registered { epoch: 1 },
+        Delivery::RegisterUnknown,
+        Delivery::Answer { request, answer },
+        Delivery::NotLeader { leader: Some(2) },
+    ]
+    .map(|message| ClientMessage {
+        client: OWN,
+        token: token(1),
+        message,
+    })
+}
+
+/// No client has the number 0 or a voter's, in any of the templates. Each
+/// is refused with its type and counted.
 #[test]
 fn a_client_is_no_server() {
     let (mut one, _) = One::leader_of(settings(LARGEST_FRAME, 16));
     let before = one.last_index();
+    let mut counted = one.node.refused();
     for client in [0, 1, 2, 3] {
         let refused = Err(ClientError::Client(client));
         assert_eq!(
@@ -1380,62 +1439,279 @@ fn a_client_is_no_server() {
             one.node.request(request, token(1), &[], &mut one.output),
             refused
         );
-        let forwarded = |client, message| ClientMessage {
-            client,
-            token: token(1),
-            message,
-        };
-        let command = Vec::new();
-        for (client, message) in [
-            (client, Delivery::Register),
-            (client, Delivery::RegisterUnknown),
-            (OWN, Delivery::Request { request, command }),
-            (
-                OWN,
-                Delivery::Answer {
-                    request,
-                    answer: Answer::Unknown,
-                },
-            ),
-        ] {
+        for sent in of_each_template() {
+            let frame = of_client(&sent, client);
+            let got = one.node.receive(server(3), &frame, &mut one.output);
+            // The schema knows of 0 already.
+            if client == 0 {
+                assert!(matches!(got, Err(ReceiveError::Frame(_))), "{got:?}");
+                counted.malformed += 1;
+            } else {
+                assert_eq!(got, Err(ReceiveError::Client(client)));
+                counted.clients += 1;
+            }
+            assert_eq!(one.node.refused(), counted);
+        }
+    }
+    for from in [1, 4] {
+        for sent in of_each_template() {
             assert_eq!(
-                one.node
-                    .deliver(server(3), &forwarded(client, message), &mut one.output),
-                Err(DeliverError::Client(request.client))
+                one.deliver(server(from), &sent),
+                Err(ReceiveError::Peer(server(from)))
             );
         }
     }
-    // Nor does it get the answer to another client.
-    let other = ClientMessage {
-        client: OWN,
-        token: token(1),
-        message: Delivery::Answer {
-            request: Request::new(OWN + 1, 1, 1, 0),
-            answer: Answer::Applied(vec![1]),
-        },
-    };
-    assert_eq!(
-        one.node.deliver(server(3), &other, &mut one.output),
-        Err(DeliverError::Client(OWN + 1))
-    );
-    let message = ClientMessage {
-        client: OWN,
-        token: token(1),
-        message: Delivery::Register,
-    };
-    for from in [1, 4] {
-        assert_eq!(
-            one.node.deliver(server(from), &message, &mut one.output),
-            Err(DeliverError::Peer(server(from)))
-        );
-    }
     assert_eq!(one.last_index(), before);
-    assert!(one.output.clients().is_empty() && one.output.shared().is_empty());
+    assert!(clients(&one.output).is_empty() && shared(&one.output).is_empty());
     let _ = one
         .node
         .register(u64::MAX, token(1), &mut one.output)
         .unwrap();
     assert_eq!(one.last_index(), before + 1);
+}
+
+/// A client reads the same bytes whether it asked the leader or another
+/// server, which passes them on as they came.
+#[test]
+fn a_client_reads_the_same_directly_and_through_a_server() {
+    let (mut one, epoch) = One::leader_of(settings(LARGEST_FRAME, 64));
+    let mut through = One::new(settings(LARGEST_FRAME, 16));
+    let ask = |sequence, reply: u8| {
+        let request = Request::new(OWN, epoch, sequence, 0);
+        Delivery::Request {
+            request,
+            command: vec![reply, 0, 0, 0],
+        }
+    };
+    let _ = one.request(epoch, 0, 5).unwrap();
+    one.exchange();
+    let other_epoch = Delivery::Request {
+        request: Request::new(OWN, epoch + 90, 1, 0),
+        command: vec![0; 4],
+    };
+    let mut codes = Vec::new();
+    // Two sessions more are the last ones.
+    for (message, times) in [
+        (ask(0, 5), 1),
+        (ask(0, 6), 1),
+        (other_epoch, 1),
+        (Delivery::Register, 3),
+    ] {
+        let sent = ClientMessage {
+            client: OWN,
+            token: token(7),
+            message,
+        };
+        let mut told = None;
+        for _ in 0..times {
+            one.clear_clients();
+            one.clear_peers();
+            let _ = match &sent.message {
+                Delivery::Request { request, command } => {
+                    one.node
+                        .request(*request, sent.token, command, &mut one.output)
+                }
+                _ => one.node.register(OWN, sent.token, &mut one.output),
+            }
+            .unwrap();
+            let _ = one.deliver(server(3), &sent).unwrap();
+            one.exchange();
+            let (client, direct) = one.output.clients().next().unwrap();
+            assert_eq!(client, OWN);
+            let relayed = one.output.peers().find(|(to, frame)| {
+                let message = decode_frame(CLUSTER, server(1), frame).unwrap();
+                *to == server(3) && values::value_of(&message).is_some()
+            });
+            let (_, frame) = relayed.unwrap();
+            told = Some((direct.to_vec(), frame.to_vec()));
+        }
+        let (direct, frame) = told.unwrap();
+        assert_eq!(direct, frame[PEER_HEADER_LEN..]);
+        let message = PeerMessage::decode(&direct).unwrap();
+        codes.push(match message {
+            PeerMessage::RelayAnswer(answer) => Ok(answer.code),
+            PeerMessage::RelayRegisterRefused(refused) => Err(refused.reason),
+            other => panic!("{other:?}"),
+        });
+        // As if server 2 had sent it to another one.
+        through.output.clear_clients();
+        let mut frame = frame;
+        let from = frame_of(&sent, CLUSTER, server(2));
+        frame[..PEER_HEADER_LEN].copy_from_slice(&from[..PEER_HEADER_LEN]);
+        let _ = through
+            .node
+            .receive(server(2), &frame, &mut through.output)
+            .unwrap();
+        let passed: Vec<_> = through.output.clients().collect();
+        assert_eq!(passed, [(OWN, &direct[..])]);
+    }
+    assert_eq!(
+        codes,
+        [
+            Ok(AnswerCode::AppliedBefore),
+            Ok(AnswerCode::OtherCommand),
+            Ok(AnswerCode::SessionExpired),
+            Err(RegisterRefusal::SessionsFull),
+        ]
+    );
+}
+
+/// The answers of templates 9 to 12 in `output`: to its own clients, and to
+/// those of server 3.
+fn answers(output: &NodeOutput) -> [Vec<PeerMessage<'_>>; 2] {
+    let own = output
+        .clients()
+        .map(|(_, message)| PeerMessage::decode(message).unwrap());
+    let others = output.peers().filter_map(|(to, frame)| {
+        let message = decode_frame(CLUSTER, server(1), frame).unwrap();
+        values::value_of(&message)?;
+        assert_eq!(to, server(3));
+        Some(message)
+    });
+    [own.collect(), others.collect()]
+}
+
+/// A session opens under the bounds that the leader's table has.
+#[test]
+fn a_registration_returns_the_bounds_of_the_table() {
+    let config = settings(LARGEST_FRAME, 64);
+    let bounds = config.timed.container.dedup;
+    let (mut one, epoch) = One::leader_of(config);
+    let [register, ..] = of_each_template();
+    let _ = one.node.register(OWN, token(1), &mut one.output).unwrap();
+    let _ = one.deliver(server(3), &register).unwrap();
+    one.exchange();
+    let expected = |epoch| {
+        PeerMessage::RelayRegistered(RelayRegistered {
+            client: OWN,
+            token: token(1),
+            generation: 0,
+            epoch,
+            ttl: bounds.ttl,
+            sessions: 3,
+            window: 8,
+            response_bytes: 64,
+        })
+    };
+    assert_eq!(
+        answers(&one.output),
+        [vec![expected(epoch + 1)], vec![expected(epoch + 2)]]
+    );
+}
+
+/// What the active version does not run and what comes after a stop: refused
+/// before anything is proposed, or as it applies, and each answer says so.
+#[test]
+fn a_refusal_says_why_through_a_server_too() {
+    let (mut one, epoch) = One::leader_of(settings(LARGEST_FRAME, 16));
+    let ask = |sequence, length| {
+        let request = Request::new(OWN, epoch, sequence, 0);
+        let command = vec![0; length];
+        ClientMessage {
+            client: OWN,
+            token: token(1),
+            message: Delivery::Request { request, command },
+        }
+    };
+    let not_proposed = |reason| {
+        PeerMessage::RelayNotProposed(RelayNotProposed {
+            client: OWN,
+            token: token(1),
+            generation: 0,
+            reason,
+        })
+    };
+    let (last, one_version) = (one.last_index(), NonZeroU32::MIN);
+    let _ = one.deliver(server(3), &ask(0, 5)).unwrap();
+    let inactive = NotProposed::VersionInactive {
+        required_service: 2,
+        active_service: one_version,
+        active_schema: NonZeroU16::MIN,
+    };
+    let [own, others] = answers(&one.output);
+    assert_eq!((own.len(), others), (0, vec![not_proposed(inactive)]));
+    assert_eq!(one.last_index(), last);
+    one.clear_peers();
+
+    // Another leader's stop, which this one has and nobody has committed.
+    let stop = CoordinatedStop::new(0, 2).to_vec().unwrap();
+    one.deposed(last, &[&stop], last);
+    one.cap = last;
+    one.elect();
+    let [register, ..] = of_each_template();
+    let _ = one.node.register(OWN, token(1), &mut one.output).unwrap();
+    let _ = one.request(epoch, 0, 0).unwrap();
+    let _ = one.deliver(server(3), &register).unwrap();
+    let _ = one.deliver(server(3), &ask(0, 4)).unwrap();
+    one.cap = u64::MAX;
+    one.run(30);
+    let [own, others] = answers(&one.output);
+    let what = |messages: &[PeerMessage<'_>]| -> Vec<_> {
+        let told = messages.iter().map(|message| match message {
+            PeerMessage::RelayRegisterRefused(refused) => Err(refused.reason),
+            PeerMessage::RelayAnswer(answer) => Ok(answer.code),
+            other => panic!("{other:?}"),
+        });
+        told.collect()
+    };
+    let past = [Err(RegisterRefusal::PastStop), Ok(AnswerCode::PastStop)];
+    assert_eq!(
+        (&what(&own)[..], &what(&others)[..]),
+        (&past[..], &past[..])
+    );
+    one.clear_peers();
+    let _ = one.deliver(server(3), &ask(1, 4)).unwrap();
+    let [_, others] = answers(&one.output);
+    assert_eq!(others, [not_proposed(NotProposed::Stopping)]);
+}
+
+/// The longest answer there is fits the least part, whatever the bounds of
+/// the server that passes it on. While it finds no room, the other frames of
+/// the same server are taken and time goes on, and then it is given once.
+#[test]
+fn an_answer_that_waits_for_room_holds_up_nothing_else() {
+    let mut one = One::new(settings(LARGEST_FRAME, 16));
+    one.deposed(0, &[&[]], 0);
+    let answer = |sequence, reply| ClientMessage {
+        client: OWN,
+        token: token(sequence),
+        message: Delivery::Answer {
+            request: Request::new(OWN, 1, sequence, sequence),
+            answer: Answer::Applied(vec![1; reply]),
+        },
+    };
+    assert_eq!(
+        one.deliver(server(2), &answer(1, LONGEST)),
+        Ok(Left::default())
+    );
+    let refused = one.node.refused();
+    for at in 1..=3 {
+        assert_eq!(
+            one.deliver(server(2), &answer(2, 0)),
+            Err(ReceiveError::Full)
+        );
+        one.deposed(at, &[&[]], at);
+        assert_eq!(one.last_index(), at + 1);
+        assert_eq!(one.tick(), Left::default());
+        let [register, ..] = of_each_template();
+        let _ = one.deliver(server(2), &register).unwrap();
+        assert_eq!(shared(&one.output).len(), usize::try_from(at).unwrap());
+    }
+    assert_eq!(one.node.refused(), refused);
+    assert_eq!(told(&clients(&one.output)), [(1, Some(LONGEST))]);
+    // Each part has its own clear.
+    one.output.clear_clients();
+    assert_eq!(shared(&one.output).len(), 3);
+    assert_eq!(one.deliver(server(2), &answer(2, 0)), Ok(Left::default()));
+    one.output.clear_peers();
+    assert!(one.output.peers().next().is_none());
+    assert_eq!(told(&clients(&one.output)), [(2, Some(0))]);
+
+    // An answer of another cluster never gets there.
+    let frame = frame_of(&answer(3, 0), ClusterId([8; 32]), server(2));
+    let got = one.node.receive(server(2), &frame, &mut one.output);
+    assert!(matches!(got, Err(ReceiveError::Foreign { .. })), "{got:?}");
+    assert_eq!(clients(&one.output).len(), 1);
 }
 
 /// The longest reply that the least of the largest frames passes on, and one
@@ -1517,7 +1793,7 @@ fn the_clients_part_has_a_least_size_too() {
         message: Delivery::Register,
     };
     assert!(matches!(
-        one.node.deliver(server(2), &message, &mut one.output),
-        Err(DeliverError::Output(_))
+        one.deliver(server(2), &message),
+        Err(ReceiveError::Output(_))
     ));
 }
