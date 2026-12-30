@@ -59,7 +59,7 @@ use crate::concurrent::ClientConcurrentPublication;
 use crate::counter::{ClientCounterHandle, Release};
 use crate::generation::GenerationLink;
 use crate::journal::{ClientJournal, FetchableJournal};
-use crate::link::{Capability, ClientLink, Origin, Owner};
+use crate::link::{Capability, ClientLink, LeaseEnd, LeaseState, Origin, Owner};
 use crate::loss::LossReporter;
 use crate::publication::ClientPublication;
 use crate::subscription::ClientSubscription;
@@ -411,6 +411,26 @@ pub struct ConductorPoll {
     pub drained: bool,
 }
 
+/// The admission state of one publication granted by URI, while it lives.
+#[derive(Debug)]
+struct TrackedAdmission {
+    registration: u64,
+    state: Option<karyos_protocol::cnc::NetworkAdmission>,
+    /// How the lease of the granted handle ended, the same mark by which
+    /// the driver forgets the registration; `None` for a remote client,
+    /// whose handles hold no lease.
+    end: Option<Arc<LeaseEnd>>,
+}
+
+impl TrackedAdmission {
+    /// Whether the publication ended: its handle was removed or dropped.
+    fn ended(&self) -> bool {
+        self.end
+            .as_ref()
+            .is_some_and(|end| end.state() != LeaseState::Alive)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     AddPublication,
@@ -532,15 +552,24 @@ pub struct ClientConductor<T: TermBytes = HeapTerms> {
     /// by registration, from the driver's `PublicationAdmission` events
     /// (karyos#637): `None` until the first, and again after a lap until
     /// the driver sends it again.
-    admissions: Vec<(u64, Option<karyos_protocol::cnc::NetworkAdmission>)>,
-    /// A lap made the admission states unknown: an in-process conductor
-    /// asks for them again (`QueryCutover`, which the driver answers after
-    /// sending the state); a remote client's control path asks about every
-    /// registration already.
-    admission_resync: bool,
+    admissions: Vec<TrackedAdmission>,
+    /// Network subscriptions whose endpoint failed for good (karyos#1571),
+    /// by registration: set when `SubscriptionEndpointFailed` arrives.
+    subscription_endpoint_failures: Vec<u64>,
+    /// This client's own network subscriptions by registration, for
+    /// re-synchronisation after a lap (karyos#1571). Mirrors `admissions`
+    /// for subscriptions: cleared when the subscription is removed.
+    network_subscriptions: Vec<u64>,
+    /// The registrations whose cutover state is still to be asked for after
+    /// the last lap, in order (karyos#1571): network publications and
+    /// subscriptions, and the live links of a remote client. Each lap fills
+    /// it again; a registration leaves it only once its query was sent, so a
+    /// retry goes on with what is left and each one gets its turn.
+    pending_cutover: VecDeque<u64>,
     cutover_events: Vec<Event>,
     /// A remote client fell a lap behind the broadcast buffer since its
-    /// control path last asked: cutover events may be lost.
+    /// control path last asked: cutover events may be lost. Only a lap sets
+    /// it; a query that could not be sent stays in `pending_cutover`.
     lapped: bool,
     /// Laps of the broadcast receiver, for every client: what was
     /// broadcast meanwhile, events included, is lost.
@@ -594,7 +623,9 @@ impl<T: TermBytes> ClientConductor<T> {
             events_undecoded: 0,
             remote: false,
             admissions: Vec::new(),
-            admission_resync: false,
+            subscription_endpoint_failures: Vec::new(),
+            network_subscriptions: Vec::new(),
+            pending_cutover: VecDeque::new(),
             cutover_events: Vec::new(),
             lapped: false,
             laps: 0,
@@ -658,30 +689,74 @@ impl<T: TermBytes> ClientConductor<T> {
         core::mem::take(&mut self.lapped)
     }
 
-    /// Asks again at the next lap check, when a query could not be sent.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "remote clients exist only on Linux")
-    )]
-    pub(crate) fn mark_lapped(&mut self) {
-        self.lapped = true;
+    /// Starts the resynchronization after a lap (karyos#1571): the cutover
+    /// state of each of `registrations` (the network publications of an
+    /// in-process client, the live links of a remote one), then of each
+    /// network subscription of this client, is to be asked for. What an
+    /// earlier lap left to ask is replaced: this lap lost its answers too.
+    pub(crate) fn start_cutover_queries(&mut self, registrations: Vec<u64>) {
+        self.pending_cutover = registrations.into();
+        self.pending_cutover
+            .extend(self.network_subscriptions.iter().copied());
     }
 
-    /// Asks the driver for the cutover state of `registration`
-    /// (`quantstratum-docs: karyos/design/ipc-data-path.md`, "Resync after
-    /// a lap"). The answer is the conductor's own: a fenced or closed
-    /// registration becomes a `Fenced` cutover event for the control path,
-    /// and a reserved successor arrives as the `SuccessorReady` the driver
-    /// emits again before it.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "remote clients exist only on Linux")
-    )]
-    pub(crate) fn query_cutover(&mut self, registration: u64) -> Result<u64, ConductorError> {
-        self.submit(Kind::QueryCutover, None, |sequence| Command::QueryCutover {
-            sequence,
-            registration,
-        })
+    /// Asks the driver for the cutover state of the registrations left to
+    /// ask after a lap (`quantstratum-docs: karyos/design/ipc-data-path.md`,
+    /// "Resync after a lap"), until one query cannot be sent: that one is
+    /// the first of the next call. The answer is the conductor's own: a
+    /// fenced or closed registration becomes a `Fenced` cutover event for the
+    /// control path, and a reserved successor, an admission state or an
+    /// endpoint failure arrives as the event the driver sends again before
+    /// it.
+    pub(crate) fn send_cutover_queries(&mut self) {
+        while let Some(&registration) = self.pending_cutover.front() {
+            if self.still_to_ask(registration)
+                && self
+                    .submit(Kind::QueryCutover, None, |sequence| Command::QueryCutover {
+                        sequence,
+                        registration,
+                    })
+                    .is_err()
+            {
+                return;
+            }
+            self.pending_cutover.pop_front();
+        }
+    }
+
+    /// Whether `registration` still needs its query: not once the driver
+    /// sent again, since the last lap, what the query would bring, nor once
+    /// its publication ended. A remote client asks for a publication all the
+    /// same: its successor may be lost too.
+    fn still_to_ask(&self, registration: u64) -> bool {
+        if self.subscription_endpoint_failures.contains(&registration) {
+            return false;
+        }
+        if self.remote {
+            return true;
+        }
+        self.network_subscriptions.contains(&registration)
+            || self.admissions.iter().any(|tracked| {
+                tracked.registration == registration && tracked.state.is_none() && !tracked.ended()
+            })
+    }
+
+    /// Tracks the admission state of the publication `registration`, just
+    /// granted. The publications that ended leave here and at a lap, so the
+    /// list is bounded by those alive, not by those there ever were.
+    fn track_admission(&mut self, registration: u64, end: Option<Arc<LeaseEnd>>) {
+        self.admissions.retain(|tracked| !tracked.ended());
+        if !self
+            .admissions
+            .iter()
+            .any(|tracked| tracked.registration == registration)
+        {
+            self.admissions.push(TrackedAdmission {
+                registration,
+                state: None,
+                end,
+            });
+        }
     }
 
     /// The admission state of the network publication `registration`, as
@@ -699,32 +774,16 @@ impl<T: TermBytes> ClientConductor<T> {
     ) -> Option<karyos_protocol::cnc::NetworkAdmission> {
         self.admissions
             .iter()
-            .find(|(held, _)| *held == registration)
-            .and_then(|(_, state)| *state)
+            .find(|tracked| tracked.registration == registration)
+            .and_then(|tracked| tracked.state)
     }
 
-    /// After a lap, an in-process conductor asks for each tracked
-    /// admission state again; one that cannot be sent is asked at the next
-    /// poll.
-    fn resync_admissions(&mut self) {
-        if !self.admission_resync {
-            return;
-        }
-        self.admission_resync = false;
-        for index in 0..self.admissions.len() {
-            let Some(&(registration, None)) = self.admissions.get(index) else {
-                continue;
-            };
-            if self
-                .submit(Kind::QueryCutover, None, |sequence| Command::QueryCutover {
-                    sequence,
-                    registration,
-                })
-                .is_err()
-            {
-                self.admission_resync = true;
-            }
-        }
+    /// Whether the driver reported that `registration`'s endpoint failed for
+    /// good (karyos#1571): `true` once `SubscriptionEndpointFailed` arrives,
+    /// `false` before that and after a lap until the driver sends it again.
+    #[must_use]
+    pub fn network_subscription_endpoint_failed(&self, registration: u64) -> bool {
+        self.subscription_endpoint_failures.contains(&registration)
     }
 
     /// Sets the heartbeat interval and the driver timeout, both on this
@@ -1061,10 +1120,19 @@ impl<T: TermBytes> ClientConductor<T> {
         &mut self,
         registration: u64,
     ) -> Result<u64, ConductorError> {
-        self.submit(Kind::Remove, None, |sequence| Command::RemoveSubscription {
+        let result = self.submit(Kind::Remove, None, |sequence| Command::RemoveSubscription {
             sequence,
             registration,
-        })
+        });
+        // Only one of this client's network subscriptions: the driver refuses
+        // the removal of a publication here, whose query must stay queued.
+        if result.is_ok() && self.network_subscriptions.contains(&registration) {
+            self.subscription_endpoint_failures
+                .retain(|&r| r != registration);
+            self.network_subscriptions.retain(|&r| r != registration);
+            self.pending_cutover.retain(|&r| r != registration);
+        }
+        result
     }
 
     /// Requests a concurrent publication handle on the stream; returns the
@@ -1917,7 +1985,10 @@ impl<T: TermBytes> ClientConductor<T> {
     {
         let mut report = ConductorPoll::default();
         self.serve_liveness();
-        self.resync_admissions();
+        // A remote client's control path asks after this poll.
+        if !self.remote {
+            self.send_cutover_queries();
+        }
         // A closed client resolves its pending requests now, however small
         // the budget and however busy the broadcast buffer.
         if self.closed() {
@@ -1936,10 +2007,23 @@ impl<T: TermBytes> ClientConductor<T> {
                     self.lapped |= self.remote;
                     // An admission event may be lost: unknown until sent
                     // again (karyos#637).
-                    for (_, admission) in &mut self.admissions {
-                        *admission = None;
+                    self.admissions.retain(|tracked| !tracked.ended());
+                    for tracked in &mut self.admissions {
+                        tracked.state = None;
                     }
-                    self.admission_resync |= !self.remote && !self.admissions.is_empty();
+                    // A subscription endpoint-failed event may also be lost:
+                    // reset for this client's own subscriptions (karyos#1571).
+                    let owned = &self.network_subscriptions;
+                    self.subscription_endpoint_failures
+                        .retain(|r| !owned.contains(r));
+                    if !self.remote {
+                        let publications = self
+                            .admissions
+                            .iter()
+                            .map(|tracked| tracked.registration)
+                            .collect();
+                        self.start_cutover_queries(publications);
+                    }
                     if let Some(laps) = self.laps.checked_add(1) {
                         self.laps = laps;
                     }
@@ -1956,12 +2040,18 @@ impl<T: TermBytes> ClientConductor<T> {
                             admission,
                             ..
                         } = event
-                            && let Some((_, state)) = self
+                            && let Some(tracked) = self
                                 .admissions
                                 .iter_mut()
-                                .find(|(held, _)| *held == registration)
+                                .find(|tracked| tracked.registration == registration)
                         {
-                            *state = Some(admission);
+                            tracked.state = Some(admission);
+                        }
+                        if let Event::SubscriptionEndpointFailed { registration, .. } = event
+                            && self.network_subscriptions.contains(&registration)
+                            && !self.subscription_endpoint_failures.contains(&registration)
+                        {
+                            self.subscription_endpoint_failures.push(registration);
                         }
                         if self.remote
                             && matches!(
@@ -2022,15 +2112,13 @@ impl<T: TermBytes> ClientConductor<T> {
             };
             let pending = self.pending.swap_remove(index);
             // A publication granted by URI may be a network one: its
-            // admission state is tracked from here (karyos#637).
+            // admission state is tracked from here (karyos#637). An
+            // in-process one is tracked with its lease, in `outcome`.
             if let (true, Kind::AddPublication, Response::PublicationReady { registration, .. }) =
                 (pending.by_uri, pending.kind, response)
-                && !self
-                    .admissions
-                    .iter()
-                    .any(|(held, _)| *held == registration)
+                && self.remote
             {
-                self.admissions.push((registration, None));
+                self.track_admission(registration, None);
             }
             // The conductor's own requests: nothing to report.
             if pending.kind == Kind::DroppedCounter {
@@ -2068,7 +2156,7 @@ impl<T: TermBytes> ClientConductor<T> {
         report
     }
 
-    fn outcome(&self, pending: Pending, response: Response) -> Outcome<T> {
+    fn outcome(&mut self, pending: Pending, response: Response) -> Outcome<T> {
         let kind = pending.kind;
         // A remote client's grant is fetched, never taken from the
         // in-process hand-over table.
@@ -2152,6 +2240,9 @@ impl<T: TermBytes> ClientConductor<T> {
                 },
             ) => match self.link.take(key) {
                 Ok(entry) => {
+                    if pending.by_uri && kind == Kind::AddPublication {
+                        self.track_admission(registration, Some(entry.lease.end()));
+                    }
                     let origin = Origin {
                         owner: self.owner,
                         registration,
@@ -2247,10 +2338,15 @@ impl<T: TermBytes> ClientConductor<T> {
                     bound,
                     ..
                 },
-            ) => Outcome::NetworkSubscription {
-                registration,
-                bound,
-            },
+            ) => {
+                if !self.network_subscriptions.contains(&registration) {
+                    self.network_subscriptions.push(registration);
+                }
+                Outcome::NetworkSubscription {
+                    registration,
+                    bound,
+                }
+            }
             // The writer waits in the hand-over table under its key.
             (Kind::TraceJournal, Response::JournalReady { journal, key, .. }) => {
                 match self.link.take_journal(key) {
@@ -2336,16 +2432,223 @@ impl<T: TermBytes> Drop for ClientConductor<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::link::{HandOverEntry, Lease, LeaseEnd, StreamLeases};
-    use karyos_protocol::cnc::RequestId;
+    use crate::link::{HandOverEntry, Lease, StreamLeases};
+    use karyos_protocol::cnc::{Command, RequestId};
     use karyos_sys::broadcast::broadcast;
     use karyos_sys::command_ring::command_ring;
     use karyos_sys::frame::Lane;
     use karyos_sys::log_buffer::{LogBuffer, LogBufferConfig, PublicationMode};
     use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
     use karyos_sys::term::TermId;
+
+    fn make_conductor(
+        transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
+        max_pending: usize,
+    ) -> ClientConductor<karyos_sys::term_bytes::HeapTerms> {
+        let (producer, _consumer) = command_ring(1024).unwrap();
+        let link = Arc::new(ClientLink::<karyos_sys::term_bytes::HeapTerms>::new());
+        let owner = Owner {
+            driver: 1,
+            client: 1,
+        };
+        ClientConductor::new(owner, producer, transmitter.receiver(), link, max_pending)
+    }
+
+    pub(crate) fn make_conductor_with_consumer(
+        transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
+        max_pending: usize,
+    ) -> (
+        ClientConductor<karyos_sys::term_bytes::HeapTerms>,
+        karyos_sys::command_ring::RingConsumer,
+    ) {
+        let (producer, consumer) = command_ring(1024).unwrap();
+        let link = Arc::new(ClientLink::<karyos_sys::term_bytes::HeapTerms>::new());
+        let owner = Owner {
+            driver: 1,
+            client: 1,
+        };
+        (
+            ClientConductor::new(owner, producer, transmitter.receiver(), link, max_pending),
+            consumer,
+        )
+    }
+
+    pub(crate) fn register_network_subscription(
+        client: &mut ClientConductor<karyos_sys::term_bytes::HeapTerms>,
+        transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
+        stream_id: i32,
+        registration: u64,
+    ) -> u64 {
+        let seq = client
+            .add_network_subscription(
+                "karyos:udp?endpoint=127.0.0.1:20121",
+                stream_id,
+                SubscriberRole::Required,
+            )
+            .unwrap();
+        let response = Response::NetworkSubscriptionReady {
+            request: RequestId {
+                client: 1,
+                sequence: seq,
+            },
+            registration,
+            bound: Some("127.0.0.1:20121".parse().unwrap()),
+        };
+        let mut payload = [0u8; karyos_protocol::cnc::MAX_RESPONSE_LENGTH];
+        let length = response.encode(&mut payload).unwrap();
+        transmitter
+            .transmit(response.type_id(), &payload[..length])
+            .unwrap();
+        client.poll(usize::MAX, |_| {});
+        seq
+    }
+
+    pub(crate) fn inject_subscription_endpoint_failed(
+        transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
+        registration: u64,
+    ) {
+        let event = Event::SubscriptionEndpointFailed {
+            stream: StreamKey {
+                stream_id: 1,
+                session_id: 0,
+            },
+            registration,
+        };
+        let mut payload = [0u8; karyos_protocol::cnc::MAX_EVENT_LENGTH];
+        let length = event.encode(&mut payload).unwrap();
+        transmitter
+            .transmit(event.type_id(), &payload[..length])
+            .unwrap();
+    }
+
+    pub(crate) fn inject_lapped(transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter) {
+        // Fill the 4096-byte ring with enough padding to lap a slow reader.
+        let event = Event::SubscriptionEndpointFailed {
+            stream: StreamKey {
+                stream_id: 99,
+                session_id: 0,
+            },
+            registration: 9999,
+        };
+        let mut payload = [0u8; karyos_protocol::cnc::MAX_EVENT_LENGTH];
+        let length = event.encode(&mut payload).unwrap();
+        for _ in 0..200 {
+            let _ = transmitter.transmit(event.type_id(), &payload[..length]);
+        }
+    }
+
+    /// The sequence and registration of the next `QueryCutover` the client
+    /// sent; `None` when it sent nothing more.
+    pub(crate) fn next_cutover_query(
+        consumer: &mut karyos_sys::command_ring::RingConsumer,
+    ) -> Option<(u64, u64)> {
+        let message = consumer.read().unwrap()?;
+        match Command::decode(message.type_id, message.payload).unwrap() {
+            Command::QueryCutover {
+                sequence,
+                registration,
+            } => Some((sequence, registration)),
+            other => panic!("expected QueryCutover, got {other:?}"),
+        }
+    }
+
+    /// The driver's answer to the query `sequence` for `registration`; with
+    /// `failed`, after the endpoint failure it sends again before it.
+    pub(crate) fn answer_cutover_query(
+        transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
+        (sequence, registration): (u64, u64),
+        failed: bool,
+    ) {
+        if failed {
+            inject_subscription_endpoint_failed(transmitter, registration);
+        }
+        let response = Response::CutoverState {
+            request: RequestId {
+                client: 1,
+                sequence,
+            },
+            registration,
+            state: CutoverState::Current,
+        };
+        let mut payload = [0u8; karyos_protocol::cnc::MAX_RESPONSE_LENGTH];
+        let length = response.encode(&mut payload).unwrap();
+        transmitter
+            .transmit(response.type_id(), &payload[..length])
+            .unwrap();
+    }
+
+    fn exclusive_buffer() -> Arc<LogBuffer> {
+        Arc::new(
+            LogBuffer::new(LogBufferConfig {
+                term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                spare_slots: 3,
+                max_subscribers: 2,
+                mtu: DEFAULT_MTU,
+                max_reserved: MIN_TERM_LENGTH / 8,
+                initial_term_id: TermId::new(7),
+                lane: Lane::ZERO,
+                session_id: 1,
+                stream_id: 2,
+                claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+                publication: PublicationMode::Exclusive,
+                schedule_capacity: 0,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// Sends `response` to the client.
+    fn respond(transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter, response: Response) {
+        let mut payload = [0u8; karyos_protocol::cnc::MAX_RESPONSE_LENGTH];
+        let length = response.encode(&mut payload).unwrap();
+        transmitter
+            .transmit(response.type_id(), &payload[..length])
+            .unwrap();
+    }
+
+    /// A publication the client adds by URI and the driver grants as
+    /// `registration`; no admission state is reported for it.
+    fn grant_network_publication(
+        client: &mut ClientConductor<karyos_sys::term_bytes::HeapTerms>,
+        transmitter: &mut karyos_sys::broadcast::BroadcastTransmitter,
+        registration: u64,
+    ) -> ClientPublication {
+        let sequence = client
+            .add_network_publication("karyos:udp?endpoint=127.0.0.1:20121", 2, true)
+            .unwrap();
+        client.link.hold(HandOverEntry::new(
+            registration,
+            Capability::Publication {
+                inner: exclusive_buffer().publication_owned().unwrap().unwrap(),
+                allow_unconnected: true,
+            },
+            Lease::acquire(
+                &Arc::new(StreamLeases::default()),
+                &Arc::new(LeaseEnd::default()),
+            ),
+        ));
+        let request = RequestId {
+            client: 1,
+            sequence,
+        };
+        respond(
+            transmitter,
+            Response::PublicationReady {
+                request,
+                registration,
+                key: registration,
+            },
+        );
+        let mut granted = None;
+        client.poll(usize::MAX, |completion| {
+            if let Outcome::Publication(publication) = completion.outcome {
+                granted = Some(publication);
+            }
+        });
+        granted.unwrap()
+    }
 
     // A capability of another kind than the request is never converted: a
     // driver defect the real driver cannot produce, injected by hand.
@@ -2373,23 +2676,7 @@ mod tests {
             true,
         );
         let sequence = sequence.unwrap();
-        let buffer = Arc::new(
-            LogBuffer::new(LogBufferConfig {
-                term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
-                spare_slots: 3,
-                max_subscribers: 2,
-                mtu: DEFAULT_MTU,
-                max_reserved: MIN_TERM_LENGTH / 8,
-                initial_term_id: TermId::new(7),
-                lane: Lane::ZERO,
-                session_id: 1,
-                stream_id: 2,
-                claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
-                publication: PublicationMode::Exclusive,
-                schedule_capacity: 0,
-            })
-            .unwrap(),
-        );
+        let buffer = exclusive_buffer();
         let leases = Arc::new(StreamLeases::default());
         link.hold(HandOverEntry {
             key: 9,
@@ -2580,5 +2867,171 @@ mod tests {
         let _ = client.poll(usize::MAX, |_| {});
         assert_eq!(client.events_undecoded(), 1);
         assert_eq!(client.take_events().count(), 0);
+    }
+
+    /// karyos#1571 test a: `remove_network_subscription` failing with pending
+    /// requests full (karyos#1571's R15) does not prevent
+    /// `SubscriptionEndpointFailed` from being recorded for the still-live
+    /// subscription.
+    #[test]
+    fn endpoint_failed_recorded_when_remove_pending_full_failed() {
+        let mut transmitter = broadcast(4096).unwrap();
+        let mut client = make_conductor(&mut transmitter, 1);
+        // Register the subscription that will fail.
+        register_network_subscription(&mut client, &mut transmitter, 1, 10);
+        // Fill the pending slot with an unrelated subscription (not processed).
+        client
+            .add_network_subscription(
+                "karyos:udp?endpoint=127.0.0.1:20122",
+                2,
+                SubscriberRole::Required,
+            )
+            .unwrap();
+        // Now pending is full: remove_network_subscription must fail.
+        assert!(client.remove_network_subscription(10).is_err());
+        // The subscription is still live: inject its endpoint-failed event.
+        inject_subscription_endpoint_failed(&mut transmitter, 10);
+        client.poll(usize::MAX, |_| {});
+        assert!(
+            client.network_subscription_endpoint_failed(10),
+            "endpoint-failed state must be recorded even after remove_network_subscription failed"
+        );
+    }
+
+    /// karyos#1571: with `max_pending` 1, a healthy subscription (11) before
+    /// a failed one (12). After a lap each is asked for once, 11 first and
+    /// then 12, and the failure of 12 is known again from the answer to its
+    /// own query.
+    #[test]
+    fn endpoint_failed_re_established_after_lap_with_max_pending_one() {
+        let mut transmitter = broadcast(4096).unwrap();
+        let (mut client, mut consumer) = make_conductor_with_consumer(&mut transmitter, 1);
+        register_network_subscription(&mut client, &mut transmitter, 1, 11);
+        register_network_subscription(&mut client, &mut transmitter, 2, 12);
+        inject_subscription_endpoint_failed(&mut transmitter, 12);
+        client.poll(usize::MAX, |_| {});
+        assert!(client.network_subscription_endpoint_failed(12));
+        // The commands of the two registrations.
+        while let Ok(Some(_)) = consumer.read() {}
+        inject_lapped(&mut transmitter);
+        client.poll(usize::MAX, |_| {});
+        assert!(!client.network_subscription_endpoint_failed(12));
+        // The poll after the lap sends the first query, which takes the only
+        // pending place.
+        client.poll(usize::MAX, |_| {});
+        let first = next_cutover_query(&mut consumer).unwrap();
+        assert_eq!(first.1, 11, "the first query");
+        assert_eq!(next_cutover_query(&mut consumer), None);
+        answer_cutover_query(&mut transmitter, first, false);
+        // One poll reads the answer, the next sends the second query.
+        client.poll(usize::MAX, |_| {});
+        client.poll(usize::MAX, |_| {});
+        let second = next_cutover_query(&mut consumer).unwrap();
+        assert_eq!(second.1, 12, "the second query");
+        assert!(!client.network_subscription_endpoint_failed(12));
+        answer_cutover_query(&mut transmitter, second, true);
+        client.poll(usize::MAX, |_| {});
+        assert!(client.network_subscription_endpoint_failed(12));
+        assert!(!client.network_subscription_endpoint_failed(11));
+        client.poll(usize::MAX, |_| {});
+        assert_eq!(next_cutover_query(&mut consumer), None, "asked for twice");
+    }
+
+    /// karyos#1571: a publication whose admission state never comes (10, as
+    /// one on a `karyos:ipc` channel) is asked for once after a lap, and does
+    /// not keep the only pending place from the subscription after it.
+    #[test]
+    fn a_publication_without_a_state_does_not_hold_back_a_subscription_after_a_lap() {
+        let mut transmitter = broadcast(4096).unwrap();
+        let (mut client, mut consumer) = make_conductor_with_consumer(&mut transmitter, 1);
+        let _publication = grant_network_publication(&mut client, &mut transmitter, 10);
+        register_network_subscription(&mut client, &mut transmitter, 1, 11);
+        while let Ok(Some(_)) = consumer.read() {}
+        inject_lapped(&mut transmitter);
+        client.poll(usize::MAX, |_| {});
+        for (registration, failed) in [(10, false), (11, true)] {
+            client.poll(usize::MAX, |_| {});
+            let query = next_cutover_query(&mut consumer).unwrap();
+            assert_eq!(query.1, registration);
+            answer_cutover_query(&mut transmitter, query, failed);
+            client.poll(usize::MAX, |_| {});
+        }
+        assert!(client.network_subscription_endpoint_failed(11));
+        client.poll(usize::MAX, |_| {});
+        assert_eq!(next_cutover_query(&mut consumer), None, "asked for twice");
+    }
+
+    /// karyos#1571: the driver refuses the removal of a publication (10) as
+    /// a network subscription, so a client that asks for it after a lap
+    /// still asks for the state of that publication.
+    #[test]
+    fn a_refused_subscription_removal_keeps_the_query_of_a_publication() {
+        let mut transmitter = broadcast(4096).unwrap();
+        let (mut client, mut consumer) = make_conductor_with_consumer(&mut transmitter, 1);
+        let _publication = grant_network_publication(&mut client, &mut transmitter, 10);
+        while let Ok(Some(_)) = consumer.read() {}
+        inject_lapped(&mut transmitter);
+        client.poll(usize::MAX, |_| {});
+        // The queries go out at the next poll: the removal comes first.
+        let sequence = client.remove_network_subscription(10).unwrap();
+        assert!(consumer.read().unwrap().is_some());
+        respond(
+            &mut transmitter,
+            Response::Error {
+                request: RequestId {
+                    client: 1,
+                    sequence,
+                },
+                code: ErrorCode::UnknownRegistration,
+                detail: 10,
+            },
+        );
+        client.poll(usize::MAX, |_| {});
+        client.poll(usize::MAX, |_| {});
+        let query = next_cutover_query(&mut consumer).unwrap();
+        assert_eq!(query.1, 10);
+    }
+
+    /// karyos#1571: publications that ended, by a removal or by the drop of
+    /// their handle, are tracked no longer. After many of them a lap asks for
+    /// the live publication (500) and the subscription (501) alone; one that
+    /// ends after the lap, before its turn (502), is not asked for either.
+    #[test]
+    fn ended_publications_are_not_asked_for_after_a_lap() {
+        let mut transmitter = broadcast(4096).unwrap();
+        let (mut client, mut consumer) = make_conductor_with_consumer(&mut transmitter, 1);
+        for registration in 1..=100 {
+            let publication =
+                grant_network_publication(&mut client, &mut transmitter, registration);
+            if registration % 2 == 0 {
+                drop(publication);
+            } else {
+                let sequence = client.remove_publication(publication).unwrap();
+                let request = RequestId {
+                    client: 1,
+                    sequence,
+                };
+                respond(&mut transmitter, Response::OperationSucceeded { request });
+                client.poll(usize::MAX, |_| {});
+            }
+            while let Ok(Some(_)) = consumer.read() {}
+            assert_eq!(client.admissions.len(), 1, "an ended one is kept");
+        }
+        let _live = grant_network_publication(&mut client, &mut transmitter, 500);
+        let ending = grant_network_publication(&mut client, &mut transmitter, 502);
+        register_network_subscription(&mut client, &mut transmitter, 1, 501);
+        while let Ok(Some(_)) = consumer.read() {}
+        inject_lapped(&mut transmitter);
+        client.poll(usize::MAX, |_| {});
+        drop(ending);
+        for registration in [500, 501] {
+            client.poll(usize::MAX, |_| {});
+            let query = next_cutover_query(&mut consumer).unwrap();
+            assert_eq!(query.1, registration);
+            answer_cutover_query(&mut transmitter, query, false);
+            client.poll(usize::MAX, |_| {});
+        }
+        client.poll(usize::MAX, |_| {});
+        assert_eq!(next_cutover_query(&mut consumer), None);
     }
 }

@@ -161,12 +161,24 @@ fn a_publication_after_a_final_failure_opens_a_new_endpoint_and_is_received() {
         for part in [
             "cannot open the endpoint again",
             "tried for 1",
-            "opened for 127.0.0.1:0",
+            "opened for 127.0.0.1:",
             "users 1",
             "add them again",
         ] {
             assert!(records[0].1.contains(part), "{part}: {records:?}");
         }
+        // The port in the "opened for" address must be the fixed port, not 0.
+        let opened_port: u16 = records[0]
+            .1
+            .split_once("opened for ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|addr| addr.trim_end_matches(',').rsplit_once(':'))
+            .and_then(|(_, p)| p.parse().ok())
+            .unwrap_or(0);
+        assert_ne!(
+            opened_port, 0,
+            "opened-for port must be nonzero: {records:?}"
+        );
 
         let (second, image) = connected(&mut a, &mut b, true, 11);
         assert_ne!(route(&a, &second), failed, "{mode:?}");
@@ -825,4 +837,46 @@ fn a_failed_solicit_endpoint_spaces_its_reopen_tries() {
         (1..=6).contains(&tries) && tries < cycles / 4,
         "expected spaced retries (10ms doubling), got {tries} tries in {cycles} cycles"
     );
+}
+
+/// A publication whose endpoint failed for good reports
+/// `NetworkAdmission::EndpointFailed` from `network_publication_admission`
+/// (karyos#1571): every path's local address is `None` once the endpoint
+/// fails, so the check sees no live path.
+#[test]
+fn a_publication_with_a_failed_endpoint_reports_endpoint_failed_admission() {
+    use karyos_protocol::cnc::NetworkAdmission;
+
+    // One mode: the admission check is a straight data-path read with no
+    // threading-mode-specific behaviour.
+    let (a, _b, publication, _lane) = publisher_with_a_failed_endpoint(ThreadingMode::Shared);
+    assert_eq!(
+        a.network_publication_admission(&publication),
+        Some(NetworkAdmission::EndpointFailed),
+    );
+}
+
+/// A subscription whose endpoint failed for good is flagged by
+/// `network_subscription_endpoint_failed` (karyos#1571): once every path's
+/// local address is `None` the check returns `true`.
+#[test]
+fn a_subscription_with_a_failed_endpoint_is_reported_by_subscription_endpoint_failed() {
+    // One mode: the check is a straight data-path read with no
+    // threading-mode-specific behaviour.
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
+    let address = SocketAddr::new(LOOPBACK, free_port());
+    let subscription = b
+        .add_network_subscription(30, &channel(address, true))
+        .unwrap();
+    let _ = a
+        .add_network_publication(aggregate(30, 3, 1), &channel(address, true))
+        .unwrap();
+    pump(&mut [&mut a, &mut b], |drivers| {
+        drivers[1].network_image(30, 3).is_some()
+    });
+    assert!(!b.network_subscription_endpoint_failed(&subscription));
+    b.net.as_mut().unwrap().occupy_ports_on_reset();
+    reset(&mut b, &subscription);
+    wait_failed(&mut [&mut b, &mut a]);
+    assert!(b.network_subscription_endpoint_failed(&subscription));
 }

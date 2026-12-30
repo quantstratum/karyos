@@ -3495,6 +3495,11 @@ fn a_port_0_publisher_whose_port_is_taken_across_a_reset_moves() {
     assert_eq!(after.ip(), before.ip());
     assert_eq!(net.endpoints_failed(), 0);
     assert!(net.sender_counters().unwrap().endpoints_moved >= 1);
+    assert_eq!(
+        net.send_endpoint_local(endpoint),
+        Some(after),
+        "row.local updated after move"
+    );
     // The socket that took the old port still holds it.
     let occupied = net.take_occupied();
     assert_eq!(occupied.len(), 1);

@@ -588,6 +588,356 @@ fn a_network_publication_reports_its_admission_to_its_client() {
     drop(publication);
 }
 
+/// Creates a driver that pins data ports so a reset cannot rebind them
+/// (the port is taken by the existing socket during the reset window),
+/// causing the endpoint to fail for good.
+fn fixed_port_driver() -> EmbeddedDriver {
+    let mut d = driver();
+    d.net.as_mut().unwrap().pin_data_ports();
+    d
+}
+
+/// Forces the PUBLICATION endpoint of `registration` on `driver` to fail:
+/// occupies the port so a reset cannot rebind, then sends the reset command.
+fn force_publication_endpoint_failure(driver: &mut EmbeddedDriver, registration: u64) {
+    driver.net.as_mut().unwrap().occupy_ports_on_reset();
+    let (endpoint, alias) = driver
+        .net
+        .as_ref()
+        .unwrap()
+        .publication_route(registration)
+        .unwrap();
+    driver
+        .net
+        .as_ref()
+        .unwrap()
+        .links()
+        .sender
+        .post(|_| crate::agents::AgentCommand::ForceReset { endpoint, alias })
+        .unwrap();
+}
+
+/// Forces the SUBSCRIPTION endpoint of `registration` on `driver` to fail:
+/// occupies the port so a reset cannot rebind, then resets the endpoint.
+fn force_subscription_endpoint_failure(driver: &mut EmbeddedDriver, registration: u64) {
+    // Get the endpoint id without holding a borrow into driver.
+    let endpoint_id = driver
+        .net_owned
+        .iter()
+        .find(|owned| owned.registration == registration)
+        .and_then(|owned| {
+            if let crate::net::client::Owned::Subscription { handle, .. } = owned.owned {
+                Some(handle.endpoint())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    driver.net.as_mut().unwrap().occupy_ports_on_reset();
+    let (endpoints, links) = driver.net.as_mut().unwrap().endpoints_mut();
+    endpoints.reset(links, endpoint_id).unwrap();
+}
+
+/// karyos#1571: a client's network publication reports `EndpointFailed`
+/// admission once its sender endpoint fails for good.
+#[test]
+fn a_connected_client_reads_endpoint_failed_for_its_publication() {
+    use karyos_protocol::cnc::NetworkAdmission;
+
+    let mut driver = fixed_port_driver();
+    let mut publisher = driver.connect().unwrap();
+    let unread = silent();
+    let pub_uri = format!(
+        "karyos:udp?endpoint={}|interface=127.0.0.1",
+        unread.local_addr().unwrap()
+    );
+    let mut outcomes = Vec::new();
+
+    let pub_seq = publisher
+        .add_network_publication(&pub_uri, 10, true)
+        .unwrap();
+    run(
+        &mut [&mut driver],
+        &mut [&mut publisher],
+        &mut outcomes,
+        |outcomes, _| outcomes.iter().any(|(_, found, _)| *found == pub_seq),
+    );
+
+    let Outcome::Publication(publication) = take(&mut outcomes, pub_seq) else {
+        panic!("not granted");
+    };
+    let pub_registration = publication.origin().unwrap().registration();
+
+    run(
+        &mut [&mut driver],
+        &mut [&mut publisher],
+        &mut outcomes,
+        |_, clients| clients[0].network_admission(pub_registration) == Some(NetworkAdmission::Open),
+    );
+
+    force_publication_endpoint_failure(&mut driver, pub_registration);
+
+    run(
+        &mut [&mut driver],
+        &mut [&mut publisher],
+        &mut outcomes,
+        |_, clients| {
+            clients[0].network_admission(pub_registration) == Some(NetworkAdmission::EndpointFailed)
+        },
+    );
+    drop(publication);
+}
+
+/// karyos#1571: a client's network subscription reports `true` from
+/// `network_subscription_endpoint_failed` once its receiver endpoint fails.
+/// A second client with a different registration reads `false` even after
+/// the event is broadcast (second-client guard).
+#[test]
+fn a_connected_client_reads_true_for_its_own_subscription_once_endpoint_fails() {
+    use karyos_client::Outcome;
+
+    let mut driver = driver();
+    let p = port();
+    let p2 = port();
+    let sub_uri = format!("karyos:udp?endpoint=127.0.0.1:{p}");
+    let second_sub_uri = format!("karyos:udp?endpoint=127.0.0.1:{p2}");
+
+    let mut subscriber = driver.connect().unwrap();
+    let mut second = driver.connect().unwrap();
+    let mut outcomes = Vec::new();
+
+    let sub_seq = subscriber
+        .add_network_subscription(&sub_uri, 30, karyos_protocol::cnc::SubscriberRole::Optional)
+        .unwrap();
+    let second_sub_seq = second
+        .add_network_subscription(
+            &second_sub_uri,
+            30,
+            karyos_protocol::cnc::SubscriberRole::Optional,
+        )
+        .unwrap();
+
+    run(
+        &mut [&mut driver],
+        &mut [&mut subscriber, &mut second],
+        &mut outcomes,
+        |outcomes, _| {
+            [sub_seq, second_sub_seq]
+                .iter()
+                .all(|seq| outcomes.iter().any(|(_, found, _)| found == seq))
+        },
+    );
+
+    let sub_registration = match take_of(&mut outcomes, 0, sub_seq) {
+        Outcome::NetworkSubscription { registration, .. } => registration,
+        other => panic!("expected NetworkSubscription, got {other:?}"),
+    };
+    let second_registration = match take_of(&mut outcomes, 1, second_sub_seq) {
+        Outcome::NetworkSubscription { registration, .. } => registration,
+        other => panic!("expected NetworkSubscription, got {other:?}"),
+    };
+
+    // Before failure: both read false.
+    assert!(
+        !subscriber.network_subscription_endpoint_failed(sub_registration),
+        "subscriber: false before failure"
+    );
+    assert!(
+        !second.network_subscription_endpoint_failed(second_registration),
+        "second: false before failure"
+    );
+
+    // Force only the first subscription's endpoint to fail.
+    force_subscription_endpoint_failure(&mut driver, sub_registration);
+
+    run(
+        &mut [&mut driver],
+        &mut [&mut subscriber, &mut second],
+        &mut outcomes,
+        |_, clients| clients[0].network_subscription_endpoint_failed(sub_registration),
+    );
+
+    // Second client's own subscription still reads false (different registration).
+    let _ = second.poll(usize::MAX, |_| {});
+    assert!(
+        !second.network_subscription_endpoint_failed(second_registration),
+        "second: still false after first subscription's endpoint fails"
+    );
+    // Unowned registration also reads false for the second client.
+    assert!(
+        !second.network_subscription_endpoint_failed(sub_registration),
+        "second: false for unowned registration"
+    );
+}
+
+/// karyos#1571: after a client laps the broadcast buffer, the endpoint-failed
+/// state for its own subscription is reset and re-synchronised via
+/// `QueryCutover`. After resync the client reads `true` again.
+#[test]
+fn subscription_endpoint_failed_state_is_restored_after_a_lap() {
+    use karyos_client::Outcome;
+
+    let mut driver = driver();
+    let p = port();
+    let sub_uri = format!("karyos:udp?endpoint=127.0.0.1:{p}");
+
+    let mut subscriber = driver.connect().unwrap();
+    let mut outcomes = Vec::new();
+
+    let sub_seq = subscriber
+        .add_network_subscription(&sub_uri, 40, karyos_protocol::cnc::SubscriberRole::Optional)
+        .unwrap();
+    run(
+        &mut [&mut driver],
+        &mut [&mut subscriber],
+        &mut outcomes,
+        |outcomes, _| outcomes.iter().any(|(_, found, _)| *found == sub_seq),
+    );
+
+    let sub_registration = match take(&mut outcomes, sub_seq) {
+        Outcome::NetworkSubscription { registration, .. } => registration,
+        other => panic!("expected NetworkSubscription, got {other:?}"),
+    };
+
+    force_subscription_endpoint_failure(&mut driver, sub_registration);
+
+    run(
+        &mut [&mut driver],
+        &mut [&mut subscriber],
+        &mut outcomes,
+        |_, clients| clients[0].network_subscription_endpoint_failed(sub_registration),
+    );
+
+    // Lap the client by filling the broadcast many times over.
+    let mut filler = driver.connect().unwrap();
+    for _ in 0..200 {
+        for _ in 0..32 {
+            let _ = filler.add_subscription(
+                karyos_protocol::cnc::StreamKey {
+                    stream_id: 99,
+                    session_id: 1,
+                },
+                karyos_protocol::cnc::SubscriberRole::Optional,
+            );
+        }
+        for _ in 0..40 {
+            let _ = driver.do_work().unwrap();
+        }
+        let _ = filler.poll(usize::MAX, |_| {});
+    }
+    let _ = subscriber.poll(usize::MAX, |_| {});
+    assert!(
+        !subscriber.network_subscription_endpoint_failed(sub_registration),
+        "sub: false immediately after lap (reset for resync)"
+    );
+
+    // After resync, reads true again.
+    run(
+        &mut [&mut driver],
+        &mut [&mut subscriber],
+        &mut outcomes,
+        |_, clients| clients[0].network_subscription_endpoint_failed(sub_registration),
+    );
+}
+
+/// karyos#1571: when two clients subscribe to the same endpoint URI, both see
+/// `true` once the endpoint fails: the event carries each client's own
+/// registration, so the second-client guard passes for each.
+#[test]
+fn two_subscriptions_to_the_same_endpoint_both_read_true_when_the_endpoint_fails() {
+    let mut driver = driver();
+    let p = port();
+    let sub_uri = format!("karyos:udp?endpoint=127.0.0.1:{p}");
+
+    let mut first = driver.connect().unwrap();
+    let mut second = driver.connect().unwrap();
+    let mut outcomes = Vec::new();
+
+    let first_seq = first
+        .add_network_subscription(&sub_uri, 50, karyos_protocol::cnc::SubscriberRole::Optional)
+        .unwrap();
+    let second_seq = second
+        .add_network_subscription(&sub_uri, 50, karyos_protocol::cnc::SubscriberRole::Optional)
+        .unwrap();
+    run(
+        &mut [&mut driver],
+        &mut [&mut first, &mut second],
+        &mut outcomes,
+        |outcomes, _| {
+            [first_seq, second_seq]
+                .iter()
+                .all(|seq| outcomes.iter().any(|(_, found, _)| found == seq))
+        },
+    );
+    let first_registration = match take_of(&mut outcomes, 0, first_seq) {
+        Outcome::NetworkSubscription { registration, .. } => registration,
+        other => panic!("expected NetworkSubscription, got {other:?}"),
+    };
+    let second_registration = match take_of(&mut outcomes, 1, second_seq) {
+        Outcome::NetworkSubscription { registration, .. } => registration,
+        other => panic!("expected NetworkSubscription, got {other:?}"),
+    };
+
+    // Force failure via the first subscription's endpoint; both share it.
+    force_subscription_endpoint_failure(&mut driver, first_registration);
+
+    // Both clients eventually read true.
+    run(
+        &mut [&mut driver],
+        &mut [&mut first, &mut second],
+        &mut outcomes,
+        |_, clients| {
+            clients[0].network_subscription_endpoint_failed(first_registration)
+                && clients[1].network_subscription_endpoint_failed(second_registration)
+        },
+    );
+}
+
+/// karyos#1571: a network publication in `Open` admission (endpoint working)
+/// does not read `EndpointFailed`; `EndpointFailed` is set only once the
+/// endpoint actually fails. This guards against the `state == Active &&
+/// all-paths-None` condition falsely firing while the endpoint still has a
+/// local address.
+#[test]
+fn a_publication_with_a_working_endpoint_does_not_read_endpoint_failed() {
+    use karyos_protocol::cnc::NetworkAdmission;
+
+    let mut driver = fixed_port_driver();
+    let mut client = driver.connect().unwrap();
+    let silent = silent();
+    let pub_uri = format!(
+        "karyos:udp?endpoint={}|interface=127.0.0.1",
+        silent.local_addr().unwrap()
+    );
+    let mut outcomes = Vec::new();
+
+    let seq = client.add_network_publication(&pub_uri, 10, true).unwrap();
+    run(
+        &mut [&mut driver],
+        &mut [&mut client],
+        &mut outcomes,
+        |outcomes, _| outcomes.iter().any(|(_, found, _)| *found == seq),
+    );
+    let Outcome::Publication(publication) = take(&mut outcomes, seq) else {
+        panic!("not granted");
+    };
+    let pub_registration = publication.origin().unwrap().registration();
+
+    // With a working endpoint the admission becomes Open, never EndpointFailed.
+    run(
+        &mut [&mut driver],
+        &mut [&mut client],
+        &mut outcomes,
+        |_, clients| clients[0].network_admission(pub_registration) == Some(NetworkAdmission::Open),
+    );
+    assert_ne!(
+        client.network_admission(pub_registration),
+        Some(NetworkAdmission::EndpointFailed),
+        "working publication must not read EndpointFailed"
+    );
+    drop(publication);
+}
+
 /// W5b B3: what a client created goes with it: its network publication
 /// and its network subscription are removed once its conductor is gone.
 #[test]
@@ -639,6 +989,105 @@ fn a_lost_client_takes_its_network_resources_with_it() {
         std::thread::sleep(Duration::from_micros(100));
     }
     panic!("the client's network resources outlived it");
+}
+
+/// karyos#1571: when a single-path subscription and a two-path subscription
+/// share only the first endpoint, failing that endpoint reads true for the
+/// single-path one (every endpoint failed) but false for the two-path one
+/// (the second endpoint is still alive). The order of addition does not matter.
+#[test]
+fn a_subscription_with_a_shared_endpoint_reads_false_while_the_other_endpoint_is_alive() {
+    use std::net::IpAddr;
+    // Paired-path subscriptions need two different interfaces; skip on hosts
+    // that only have the loopback.
+    fn second_address() -> Option<IpAddr> {
+        let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        socket
+            .connect((std::net::Ipv4Addr::new(192, 0, 2, 1), 9))
+            .ok()?;
+        let addr = socket.local_addr().ok()?.ip();
+        (!addr.is_loopback() && !addr.is_unspecified()).then_some(addr)
+    }
+    let Some(second) = second_address() else {
+        crate::test_ports::skipped(
+            "host",
+            "no non-loopback address for the second path of a paired subscription",
+        );
+        return;
+    };
+
+    let mut driver = fixed_port_driver();
+    // The standard UDP backend does not isolate paths; override for this test.
+    driver.net.as_mut().unwrap().assume_isolated_paths();
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+    let p1 = port();
+    let p2 = port();
+    let single_uri = format!("karyos:udp?endpoint=127.0.0.1:{p1}");
+    // Paired-path URI: first path on loopback (shared with single_uri),
+    // second path on the host's non-loopback address.
+    let paired_uri = format!("karyos:udp?paths={loopback}@{loopback}:{p1};{second}@{second}:{p2}");
+
+    // Add single-path first, then two-path.
+    let mut single_client = driver.connect().unwrap();
+    let mut paired_client = driver.connect().unwrap();
+    let mut outcomes = Vec::new();
+
+    let single_seq = single_client
+        .add_network_subscription(
+            &single_uri,
+            10,
+            karyos_protocol::cnc::SubscriberRole::Optional,
+        )
+        .unwrap();
+    let paired_seq = paired_client
+        .add_network_subscription(
+            &paired_uri,
+            11,
+            karyos_protocol::cnc::SubscriberRole::Optional,
+        )
+        .unwrap();
+
+    run(
+        &mut [&mut driver],
+        &mut [&mut single_client, &mut paired_client],
+        &mut outcomes,
+        |outcomes, _| {
+            [single_seq, paired_seq]
+                .iter()
+                .all(|seq| outcomes.iter().any(|(_, found, _)| found == seq))
+        },
+    );
+    let single_reg = match take_of(&mut outcomes, 0, single_seq) {
+        karyos_client::Outcome::NetworkSubscription { registration, .. } => registration,
+        other => panic!("expected NetworkSubscription, got {other:?}"),
+    };
+    let _paired_reg = match take_of(&mut outcomes, 1, paired_seq) {
+        karyos_client::Outcome::NetworkSubscription { registration, .. } => registration,
+        other => panic!("expected NetworkSubscription, got {other:?}"),
+    };
+
+    // Force p1 (the shared endpoint) to fail.
+    force_subscription_endpoint_failure(&mut driver, single_reg);
+
+    // After the failure broadcast, single reads true; paired reads false
+    // (its second endpoint at p2 is still alive).
+    run(
+        &mut [&mut driver],
+        &mut [&mut single_client, &mut paired_client],
+        &mut outcomes,
+        |_, clients| {
+            clients[0].network_subscription_endpoint_failed(single_reg)
+                && !clients[1].network_subscription_endpoint_failed(_paired_reg)
+        },
+    );
+    assert!(
+        single_client.network_subscription_endpoint_failed(single_reg),
+        "single-path sub: true (only endpoint failed)"
+    );
+    assert!(
+        !paired_client.network_subscription_endpoint_failed(_paired_reg),
+        "two-path sub: false (second endpoint still alive)"
+    );
 }
 
 /// W5b B5: a full receiver table refuses a client's network subscription

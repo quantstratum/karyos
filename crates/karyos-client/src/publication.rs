@@ -51,6 +51,12 @@ pub enum OfferOutcome {
     /// nothing, so the publication fills its window and its offers answer
     /// `BackPressured`, never a terminal outcome. The cause is read with
     /// `Client::network_admission`.
+    ///
+    /// When `network_admission` returns
+    /// [`NetworkAdmission::EndpointFailed`](crate::NetworkAdmission::EndpointFailed),
+    /// the endpoint of every path the publication has failed for good and the
+    /// publication will never admit again: remove it and add it again to
+    /// recover (karyos#1571).
     BackPressured,
     /// The offer only padded or rotated, or waits for the driver; retry.
     AdminAction,
