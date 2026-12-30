@@ -506,3 +506,92 @@ fn a_leader_whose_disk_fails_answers_all_that_it_took() {
     }
     assert!(most > 3, "{most}");
 }
+
+/// A leader that closes says of each request and registration it had taken
+/// that its outcome is unknown, once, also when the close fails.
+#[test]
+fn a_leader_that_closes_answers_all_that_it_took() {
+    use karyos_cluster::Request;
+    use karyos_cluster::consensus::{AppendOutcome, Message as CoreMessage};
+    use karyos_cluster::driver::ConsensusCore;
+    use karyos_cluster::node::{Answer, Delivery};
+    const CLIENT: u32 = 9;
+    let whole = SimDisk::new();
+    drop(create(&whole, &config()).unwrap());
+    let (mut closed, mut failed) = (0, 0);
+    for more in 0..60 {
+        let disk = SimDisk::with_budget(whole.used() + more);
+        let mut node = create(&disk, &config()).unwrap();
+        let leads = |node: &Node| node.node().core().is_some_and(ConsensusCore::leads);
+        let mut out = Vec::new();
+        for step in 0..200u64 {
+            out.clear();
+            let ns = step * 1_000_000;
+            let sample = ClockSample {
+                monotonic_ns: ns,
+                event_time_ns: 1_800_000_000_000_000_000 + ns,
+            };
+            node.tick(sample, &mut out);
+            for _ in 0..2 {
+                if leads(&node) {
+                    break;
+                }
+                for (to, message) in std::mem::take(&mut out) {
+                    if let Some(granted) = grant(&message) {
+                        node.deliver(to, granted, &mut out);
+                    }
+                }
+            }
+            if leads(&node) {
+                break;
+            }
+        }
+        // One is held for the session bounds, the other is in the log.
+        let request = Delivery::Request {
+            request: Request::new(u64::from(CLIENT), 1, 0, 0),
+            command: vec![1],
+        };
+        let mut out = Vec::new();
+        node.deliver(CLIENT, Delivery::Register, &mut out);
+        node.deliver(CLIENT, request, &mut out);
+        // The first entry commits, so the close has something to seal.
+        for (from, mut message) in std::mem::take(&mut out) {
+            if let Delivery::Core(append) = &mut message
+                && let CoreMessage::Append { term, epoch, .. } = append.core
+            {
+                append.entries.clear();
+                append.core = CoreMessage::AppendReply {
+                    term,
+                    outcome: AppendOutcome::Accepted { index: 1 },
+                    epoch,
+                };
+                node.deliver(from, message, &mut out);
+            }
+        }
+        if !leads(&node) {
+            continue;
+        }
+        out.clear();
+        match node.close(&mut out) {
+            Ok(()) => closed += 1,
+            Err(_) => failed += 1,
+        }
+        assert!(
+            matches!(
+                out[..],
+                [
+                    (
+                        CLIENT,
+                        Delivery::Answer {
+                            answer: Answer::Unknown,
+                            ..
+                        }
+                    ),
+                    (CLIENT, Delivery::RegisterUnknown)
+                ]
+            ),
+            "operation {more}: {out:?}"
+        );
+    }
+    assert!(closed > 0 && failed > 0, "{closed} {failed}");
+}

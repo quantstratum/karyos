@@ -42,6 +42,14 @@ pub enum Pressure {
 
 /// How much a server takes as a leader before its container has applied it:
 /// its own limits, which the others need not share.
+///
+/// They hold for clients. The leader's own entries take no place here, but
+/// they need one in the core's queue ([`Limits::queue`]) like any entry, and
+/// none is kept for them: clients that keep that queue full can hold up the
+/// firing of a timer for as long as they do. A place of its own for a firing
+/// would leave clients none in a queue of one.
+///
+/// [`Limits::queue`]: crate::driver::Limits::queue
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BacklogLimits {
     /// The entries that wait to apply, at most: 1 or more.
@@ -183,6 +191,11 @@ impl Gate {
             entries: u64::try_from(self.own.len()).unwrap_or(u64::MAX),
             bytes: self.own_bytes,
         }
+    }
+
+    /// Its firings that wait.
+    pub(crate) const fn firings(&self) -> usize {
+        self.firing.len()
     }
 
     /// Another leadership, or none: all that waits counts from now on, but

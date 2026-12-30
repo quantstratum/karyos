@@ -232,7 +232,11 @@ impl Cluster {
     }
 
     fn close(&mut self, id: NodeId) {
-        self.nodes[id as usize].take().unwrap().close().unwrap();
+        self.nodes[id as usize]
+            .take()
+            .unwrap()
+            .close(&mut Vec::new())
+            .unwrap();
     }
 
     fn open(&mut self, id: NodeId) {
@@ -1012,7 +1016,7 @@ fn one_node_has_the_directory_and_a_failed_call_leaves_it() {
     for result in [create(&root.0), open(&root.0)] {
         assert!(matches!(refusal(result), PersistentError::Busy));
     }
-    node.close().unwrap();
+    node.close(&mut Vec::new()).unwrap();
     // A call that fails under the lock gives it back.
     assert!(matches!(refusal(create(&root.0)), PersistentError::Exists));
     let node = open(&root.0).unwrap();
@@ -1458,7 +1462,7 @@ fn a_log_longer_than_64_readies_is_replayed_in_shares() {
             let mut node = open(&dir).unwrap();
             while ticked(&mut node, MS).1 > 0 {}
             assert_eq!(node.node().base().unwrap().index, over);
-            node.close().unwrap();
+            node.close(&mut Vec::new()).unwrap();
         }
         lengthen(&dir, total);
         for round in 0..2 {
@@ -1480,7 +1484,7 @@ fn a_log_longer_than_64_readies_is_replayed_in_shares() {
                 }
             }
             assert_eq!(node.log_extent().first_index, 1);
-            node.close().unwrap();
+            node.close(&mut Vec::new()).unwrap();
         }
     }
 }

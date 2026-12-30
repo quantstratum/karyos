@@ -38,7 +38,8 @@
 //! - **What a leader takes while it is behind** (ADR-0152 section 5). A
 //!   [`TimedNode`] that leads answers [`Delivery::Backpressure`] past its
 //!   [`BacklogLimits`], and when its core has no room, also through a
-//!   follower. Its own entries always enter ([`crate::backlog`]).
+//!   follower. Its own entries take no place in those limits, and still
+//!   need room in the core's queue ([`crate::backlog`]).
 //! - **A stopped container** ([`ClusterNode::halted`]). A leader whose
 //!   container stopped answers every request still pending [`Answer::Unknown`],
 //!   once, and proposes nothing more, a change of membership included: a
@@ -863,6 +864,15 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         config: ContainerConfig,
         start: Start<C>,
     ) -> Self {
+        // A host's node gets its tables from [`Tables`].
+        let sessions = u64::from(config.dedup.sessions);
+        let (waiters, held) = if start.applies_from_log() {
+            (0, 0)
+        } else {
+            let waiters = sessions.saturating_mul(u64::from(config.dedup.window));
+            (waiters.min(1 << 16), sessions.min(4096))
+        };
+        let room = |more: u64| usize::try_from(more).unwrap_or(usize::MAX);
         Self {
             id,
             peers,
@@ -875,22 +885,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             container,
             fresh: service,
             config,
-            pending: VecDeque::with_capacity(
-                usize::try_from(
-                    u64::from(config.dedup.sessions).saturating_mul(u64::from(config.dedup.window)),
-                )
-                .unwrap_or(usize::MAX)
-                .min(1 << 16),
-            ),
+            pending: VecDeque::with_capacity(room(waiters)),
             led: None,
             fired: BTreeSet::new(),
             bounds_proposed: false,
-            deferred: Vec::with_capacity(
-                usize::try_from(config.dedup.sessions)
-                    .unwrap_or(usize::MAX)
-                    .min(4096),
-            ),
-            held_capacity: usize::try_from(config.dedup.sessions).unwrap_or(usize::MAX),
+            deferred: Vec::with_capacity(room(held)),
+            held_capacity: room(sessions),
             proposes_bounds: true,
             gate: None,
             guards: false,
@@ -1224,7 +1224,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// apply.
     #[must_use]
     pub fn proposed_firings(&self) -> usize {
-        self.fired.len()
+        self.gate
+            .as_ref()
+            .map_or_else(|| self.fired.len(), Gate::firings)
     }
 
     /// A clean shutdown (karyos#1050 review): the server stops and its log
@@ -1320,6 +1322,16 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             out.push(taker.wrap(Delivery::NotLeader { leader: None }));
             return;
         }
+        // The registrations that a host's node held were taken before this
+        // message: while one of them finds no room, neither does this.
+        if leads
+            && self.gate.is_some()
+            && self.container.bounds_logged()
+            && let Some(pressure) = self.propose_held(out)
+        {
+            out.push(taker.wrap(Delivery::Backpressure(pressure)));
+            return;
+        }
         // Each one that waits has a place, the held registrations too.
         let open = self.pending.len().saturating_add(self.deferred.len());
         if leads
@@ -1406,8 +1418,14 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
 
     /// Proposes the registrations that a host's node holds, in their order,
     /// once the session bounds have applied. Each keeps its place among the
-    /// open requests. The ones that find no room now stay held.
-    fn propose_held(&mut self, out: &mut Outbox<Delivery<C::Message>>) {
+    /// open requests. The ones that find no room now stay held, and the limit
+    /// that they met is returned.
+    ///
+    /// They go before the firings of a tick and before any newer message, so
+    /// the first room is theirs. None is held after the bounds have applied,
+    /// so they hold up the others only until these few are in.
+    fn propose_held(&mut self, out: &mut Outbox<Delivery<C::Message>>) -> Option<Pressure> {
+        let mut met = None;
         let mut held = std::mem::take(&mut self.deferred);
         let mut done = 0;
         for &taker in &held {
@@ -1416,13 +1434,17 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 Ok((index, term)) => {
                     self.wait(index, term, (Pending::Register(client), taker), out)
                 }
-                Err(ProposeRefused::Backpressure(_)) => break,
+                Err(ProposeRefused::Backpressure(pressure)) => {
+                    met = Some(pressure);
+                    break;
+                }
                 Err(_) => out.push(taker.wrap(Delivery::RegisterUnknown)),
             }
             done += 1;
         }
         drop(held.drain(..done));
         self.deferred = held;
+        met
     }
 
     /// Settles a leadership that ended in this call, or began: before
@@ -1604,6 +1626,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             });
         }
         if self.led != now {
+            // A drive that failed has not settled it.
+            if let Some(gate) = self.gate.as_mut() {
+                gate.lead(None);
+            }
             self.fired.clear();
             self.bounds_proposed = false;
             self.guard_bounds_proposed = false;
@@ -1694,7 +1720,8 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             }
         }
         if let Some(gate) = self.gate.as_mut() {
-            Self::fire(&self.container, gate, (core, log, base), event_time);
+            let node = (core, log, base);
+            Self::fire(&self.container, gate, node, &mut self.encoded, event_time);
             return;
         }
         let due: Vec<_> = self
@@ -1725,6 +1752,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         container: &ServiceContainer<S>,
         gate: &mut Gate,
         (core, log, base): (&mut C, &mut RaftLog<D>, Option<SnapshotBase>),
+        encoded: &mut Vec<u8>,
         event_time: u64,
     ) {
         gate.begin(
@@ -1738,9 +1766,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let mut view = LogView::new(log).with_base(base);
         let mut at = 0;
         while let Some((timer, deadline)) = gate.turn(at) {
-            if let Ok(payload) = (Envelope::TimerFired { timer, deadline }).to_vec() {
+            let firing = Envelope::TimerFired { timer, deadline };
+            if firing.encode_into(encoded).is_ok() {
                 let mut proposer = Metered::new(Proposer::new(core, &mut view), None);
-                if proposer.propose(payload).is_err() {
+                if proposer.propose_slice(encoded).is_err() {
                     break;
                 }
                 let frame = proposer.frame;
@@ -2318,6 +2347,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.pending.clear();
         self.deferred.clear();
         self.led = None;
+        if let Some(gate) = self.gate.as_mut() {
+            gate.lead(None);
+        }
         self.guard_changes.clear();
     }
 
@@ -2477,11 +2509,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 return;
             }
         }
-        self.propose_due(now, event_time);
-        // The registrations held for the bounds go once they apply.
+        // The registrations held for the bounds go once they apply: on a
+        // host's node before the firings.
         if self.container.bounds_logged() && self.gate.is_some() {
-            self.propose_held(out);
-        } else if self.container.bounds_logged() && !self.deferred.is_empty() {
+            let _ = self.propose_held(out);
+        }
+        self.propose_due(now, event_time);
+        if self.container.bounds_logged() && !self.deferred.is_empty() && self.gate.is_none() {
             for taker in std::mem::take(&mut self.deferred) {
                 let envelope = Envelope::Register {
                     client: u64::from(taker.client),
@@ -2855,13 +2889,17 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         self.node.crash();
     }
 
-    /// As [`ClusterNode::shutdown`].
+    /// As [`ClusterNode::shutdown`]. Each request and registration that it
+    /// took and has not answered gets its unknown outcome in `out`, once,
+    /// also when the log's close fails: a later start answers none of them.
     ///
     /// # Errors
     ///
     /// As [`ClusterNode::shutdown`].
-    pub fn shutdown(&mut self) -> Result<(), LogError> {
-        self.node.shutdown()
+    pub fn shutdown(&mut self, out: &mut Outbox<TimedMessage>) -> Result<(), LogError> {
+        let closed = self.node.shutdown();
+        self.node.give_up(out);
+        closed
     }
 
     /// Starts again from what `disk` holds, under the same profile. A node

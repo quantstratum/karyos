@@ -708,13 +708,16 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         self.node.recycle(message);
     }
 
-    /// Closes the log, then leaves the directory. A node that is dropped
-    /// leaves it as a crash does.
+    /// Closes the log, then leaves the directory. Each request and
+    /// registration that it took and has not answered gets its unknown
+    /// outcome in `out`, once. A node that is dropped leaves the directory as
+    /// a crash does, and answers nobody.
     ///
     /// # Errors
     ///
-    /// The log's close error. The directory is free in either case.
-    pub fn close(mut self) -> Result<(), LogError> {
-        self.node.shutdown()
+    /// The log's close error. The directory is free in either case, and
+    /// `out` is complete.
+    pub fn close(mut self, out: &mut Outbox<TimedMessage>) -> Result<(), LogError> {
+        self.node.shutdown(out)
     }
 }

@@ -81,7 +81,10 @@ impl ClusteredService for Journal {
         } else if command.len() == 16 {
             let part = |at: usize| u64::from_le_bytes(command[at..at + 8].try_into().unwrap());
             match (part(0), part(8)) {
-                (timer, 0) => assert!(context.cancel(timer)),
+                // It may have fired.
+                (timer, 0) => {
+                    let _ = context.cancel(timer);
+                }
                 (timer, deadline) => context.schedule(timer, deadline).unwrap(),
             }
         }
@@ -856,7 +859,10 @@ fn a_restart_that_cannot_read_stays_down_and_the_next_one_works() {
     let last = cluster.read(leader).container().applied().unwrap();
     assert!(base.index < last);
     let watermark = *cluster.service(leader).commands.last().unwrap();
-    cluster.nodes[leader as usize].timed().shutdown().unwrap();
+    cluster.nodes[leader as usize]
+        .timed()
+        .shutdown(&mut Vec::new())
+        .unwrap();
 
     let disk = Faulty::new();
     let dir = cluster.root.server(leader);
@@ -988,7 +994,7 @@ fn every_start_keeps_the_profile_and_takes_a_new_baseline() {
     // And far above.
     node.restart(StdDisk).unwrap();
     assert!(range.contains(&ticks_to_campaign(&mut node, 9_000 * SECOND)));
-    node.shutdown().unwrap();
+    node.shutdown(&mut Vec::new()).unwrap();
     let mut node = open(&root, 0, &config);
     assert!(range.contains(&ticks_to_campaign(&mut node, 40 * SECOND)));
 }
@@ -1013,7 +1019,7 @@ fn a_long_pause_starts_no_election_by_itself() {
 fn a_restart_that_fails_says_so_and_can_be_repeated() {
     let root = Root::new();
     let mut node = create(&root, 0, &config(SAME_HOST)).unwrap();
-    node.shutdown().unwrap();
+    node.shutdown(&mut Vec::new()).unwrap();
     let (dir, away) = (root.server(0), root.0.join("away"));
     std::fs::rename(&dir, &away).unwrap();
     assert!(matches!(node.restart(StdDisk), Err(NodeError::Log(_))));
@@ -1224,7 +1230,10 @@ fn a_leader_elected_during_a_long_replay_keeps_its_term() {
     let (_, epoch) = cluster.register();
     cluster.run(100);
     for id in 0..3 {
-        cluster.nodes[id as usize].timed().shutdown().unwrap();
+        cluster.nodes[id as usize]
+            .timed()
+            .shutdown(&mut Vec::new())
+            .unwrap();
         let _ = history(&cluster.root.server(id), epoch, ROUNDS);
         cluster.nodes[id as usize] = Node::Timed(open(&cluster.root, id, &config).with_records());
     }
@@ -1298,7 +1307,10 @@ fn a_snapshot_installed_over_a_backlog_moves_the_cursor_to_its_base() {
         event_time_ns: EPOCH,
     };
     for id in 0..3 {
-        cluster.nodes[id as usize].timed().shutdown().unwrap();
+        cluster.nodes[id as usize]
+            .timed()
+            .shutdown(&mut Vec::new())
+            .unwrap();
     }
     let longest = history(&cluster.root.server(0), epoch, 2_000);
     let mut ahead = over(&cluster, 0);
