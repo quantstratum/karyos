@@ -9,7 +9,7 @@ use super::*;
 const SECOND: u64 = 1_000_000_000;
 
 /// A guarded publication of a message for each second, two at once. Its gate began
-/// after the first message, so nobody paid for that one, and the second and the
+/// after the first datagram, so nobody paid for that one, and the second and the
 /// third emptied the bucket.
 struct Rated {
     rig: LostRig,
@@ -31,7 +31,12 @@ enum Next {
 
 impl Rated {
     fn new(shape: Shape) -> Self {
-        let mut rig = LostRig::new(shape);
+        Self::after(LostRig::new(shape))
+    }
+
+    /// The gate begins after what `rig` sent.
+    fn after(mut rig: LostRig) -> Self {
+        let before = rig.sent()[0];
         let policy = karyos_sys::rate_limit::RatePolicy {
             messages: karyos_sys::rate_limit::Rate {
                 per_second: 1,
@@ -49,7 +54,7 @@ impl Rated {
         };
         rated.publish(2);
         rated.rig.serve();
-        assert_eq!(rated.sent(), 3);
+        assert_eq!(rated.sent(), before + 2);
         assert_eq!(rated.tokens(), 0);
         rated
     }
@@ -77,6 +82,10 @@ impl Rated {
 
     /// A NAK for the message at `start`, and a round of repairs.
     fn repair(&mut self, start: u64) {
+        self.repair_of(start, 1056);
+    }
+
+    fn repair_of(&mut self, start: u64, length: u32) {
         let nak = Nak {
             alias: alias(),
             identity: identity(),
@@ -86,7 +95,7 @@ impl Rated {
             },
             range: NakRange {
                 lane: Lane::ZERO,
-                length: 1056,
+                length,
                 start,
             },
         };
@@ -218,6 +227,47 @@ fn a_repair_that_the_rate_cannot_pay_for_goes_before_first_sends() {
         rated.rig.now += SECOND;
         rated.rig.serve();
         assert_eq!(rated.sent(), 5, "{shape:?}: the first send");
+    }
+}
+
+/// One repair waits for two tokens, and another one, paid for before, finds the
+/// queue full. That ends no wait but its own: first sends do not take the token that
+/// comes, and the first repair leaves once it can pay and the queue has room.
+#[test]
+fn a_full_queue_ends_the_wait_of_no_other_repair() {
+    for shape in [Shape::OnePath, Shape::TwoPaths] {
+        let mut rig = LostRig::new(shape);
+        for _ in 0..2 {
+            let _ = rig.log.publications[0]
+                .append(&[2; 32], AppendOptions::default())
+                .unwrap();
+        }
+        rig.serve();
+        let mut rated = Rated::after(rig);
+        // The repair of a message that was paid for fills the queue.
+        rated.fault(RepairFault::Busy);
+        rated.repair(FRAME + 128);
+        let before = rated.sent();
+        rated.repair_of(FRAME, 128);
+        rated.repair(2 * FRAME + 128);
+        rated.publish(1);
+        rated.rig.now += SECOND;
+        for _ in 0..3 {
+            rated.rig.round();
+            rated.rig.serve();
+            assert_eq!(rated.sent(), before, "{shape:?}: it saves up");
+            assert_eq!(rated.tokens(), 1, "{shape:?}");
+        }
+        for path in &rated.rig.paths {
+            path.backend.device.lock().unwrap().faulted.clear();
+        }
+        rated.rig.now += SECOND;
+        rated.rig.round();
+        assert_eq!(rated.sent(), before + 2, "{shape:?}: both repairs");
+        assert_eq!(rated.tokens(), 0, "{shape:?}");
+        rated.rig.now += SECOND;
+        rated.rig.serve();
+        assert_eq!(rated.sent(), before + 3, "{shape:?}: the first send");
     }
 }
 

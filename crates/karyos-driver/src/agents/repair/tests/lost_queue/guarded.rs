@@ -24,6 +24,11 @@ impl Guarded {
     /// one waited for a token when the endpoint was reset, so it is a catch-up
     /// that nobody paid for.
     fn new(destinations: &[SocketAddr]) -> Self {
+        Self::with(destinations, &[1000])
+    }
+
+    /// The third datagram has messages of these `lengths`.
+    fn with(destinations: &[SocketAddr], lengths: &[usize]) -> Self {
         let word = open_guard();
         // One token for each second, and a cycle takes no time.
         let policy = karyos_sys::rate_limit::RatePolicy {
@@ -43,10 +48,12 @@ impl Guarded {
             cell,
             frontier,
         };
-        for _ in 0..2 {
-            let _ = guarded.rig.log.publications[0]
-                .append(&[2; 1000], AppendOptions::default())
-                .unwrap();
+        for lengths in [&[1000], lengths] {
+            for length in lengths {
+                let _ = guarded.rig.log.publications[0]
+                    .append(&vec![2; *length], AppendOptions::default())
+                    .unwrap();
+            }
             guarded.rig.serve();
         }
         assert_eq!(guarded.rig.sent()[0], 2 * destinations.len());
@@ -315,4 +322,36 @@ fn a_repair_that_the_rate_could_pay_for_keeps_no_turn_at_it() {
         assert_eq!(guarded.rig.sent()[0], before + 3, "{fault:?}: new data");
         assert!(!guarded.rig.outbound.needs_reset(), "{fault:?}");
     }
+}
+
+/// karyos#1732: the same for the catch-up of a destination, of two messages, that
+/// waits for two tokens while a repair that was paid for finds the queue full.
+#[test]
+fn a_full_queue_ends_the_wait_of_no_catch_up() {
+    let mut guarded = Guarded::with(&[destination(0)], &[32, 32]);
+    guarded.rig.fault(RepairFault::Busy);
+    assert_eq!(guarded.rig.repair(0)[0], 1);
+    assert_eq!(guarded.rig.repair(0)[0], 0, "full");
+    let before = guarded.rig.sent()[0];
+    let _ = guarded.rig.log.publications[0]
+        .append(&[3; 1000], AppendOptions::default())
+        .unwrap();
+    guarded.rig.now += SECOND;
+    for _ in 0..3 {
+        guarded.rig.round();
+        guarded.rig.serve();
+        assert_eq!(guarded.rig.sent()[0], before, "it saves up");
+        assert_eq!(guarded.tokens(), 1);
+    }
+    guarded.rig.paths[0]
+        .backend
+        .device
+        .lock()
+        .unwrap()
+        .faulted
+        .clear();
+    guarded.rig.now += SECOND;
+    guarded.rig.round();
+    assert_eq!(guarded.rig.sent()[0], before + 2, "both repairs");
+    assert_eq!(guarded.tokens(), 0);
 }

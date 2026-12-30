@@ -433,9 +433,10 @@ impl<R: RepairRead, S: RepairSubmit> LaneSource for Source<'_, R, S> {
                 Service::Uncertain
             }
             Submit::NoRoom => {
-                // The queue is every lane's, so none of them can leave.
+                // Another job still waits for the rate, and keeps its turn there
+                // while the queue is full for this one.
                 if self.waiting.take() == Some(Waiting::Queue) {
-                    self.jobs.forget_unpaid(None);
+                    self.jobs.not_unpaid(selected.job);
                 }
                 Service::Backpressure
             }
