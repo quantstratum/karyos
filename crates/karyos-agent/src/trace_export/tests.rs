@@ -1041,11 +1041,34 @@ fn a_page_names_the_application_points_its_records_reference() {
 /// karyos#1460 (ADR-0138, decision 10): the export copies a record's words
 /// and reads them only for an application point of layout version 4. Words
 /// of any other layout, which hold a point's code and an id where version 4
-/// has them, go out unchanged, name no point and advance `next`.
+/// has them, go out unchanged, name no point and advance `next`. So do a
+/// version 5 `Publish` and one whose declaration no decoder accepts.
 #[test]
 fn a_page_copies_words_of_any_layout_and_reads_only_an_application_point() {
+    use karyos_trace::{PublishSampling, Sampling, SamplingClass, TraceError, TraceIds};
+
     let mut mirror = mirror(16);
     let point = application_payload(3);
+    // A version 5 `Publish`, and the same one with a declaration that no decoder
+    // accepts: a reserved bit of word 16.
+    let ids = TraceIds {
+        trace_id: [0x51, 0x62],
+        span_id: 0x73,
+        parent_span_id: 0,
+        message_id: 6,
+    };
+    let declared = PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap();
+    let (record, stamp) = sampling_evidence::sample_publish_record(41, 2, 1, 4096, ids, true);
+    let publish =
+        karyos_trace::encode_publish_record_with_sampling(&record, declared, stamp).unwrap();
+    let mut malformed = publish;
+    malformed[16] |= 1 << 16;
+    assert_eq!(publish[0] & 0xFF, 5);
+    assert!(karyos_trace::decode_record_with_sampling(&publish).is_ok());
+    assert_eq!(
+        karyos_trace::decode_record_with_sampling(&malformed),
+        Err(TraceError::SamplingPolicy)
+    );
     let layouts = [5u64, 6, 0xFF, 0];
     let written: Vec<[u64; 25]> = layouts
         .iter()
@@ -1056,7 +1079,7 @@ fn a_page_copies_words_of_any_layout_and_reads_only_an_application_point() {
             words[16] = point[16];
             words
         })
-        .chain([point])
+        .chain([publish, malformed, point])
         .collect();
     for (sequence, words) in (0u64..).zip(&written) {
         let _ = mirror.append(10, sequence, words).unwrap();
@@ -1720,12 +1743,13 @@ mod sampling_evidence {
         assert_eq!(read(Some(entry), &vector), (Some(declared), Some(declared)));
 
         // The record: another driver, by its halves exchanged and by one bit
-        // of either word, the handle or the wire stream id in word 3, and
-        // another lane or incarnation.
+        // of either word, the handle or a wire id in word 3, and another lane
+        // or incarnation.
         let mut refused = vec![
             words([low, high], 41, wire, 2, 1),
             words([high, low], 7, wire, 2, 1),
             words([high, low], 9, wire, 2, 1),
+            words([high, low], u64::from((-5i32).cast_unsigned()), wire, 2, 1),
             words([high, low], 41, wire, 3, 1),
             words([high, low], 41, wire, 2, 2),
         ];
@@ -1738,7 +1762,7 @@ mod sampling_evidence {
         }
 
         // The entry: any other positive handle changes nothing; zero, the
-        // handle and the wire stream id as `stream`, another lane or
+        // handle and a wire id as `stream`, another lane or
         // incarnation, another kind, and no entry bind nothing.
         for registration in [1, 8, 41, u64::MAX] {
             let other = JournalEntry {
@@ -1757,6 +1781,7 @@ mod sampling_evidence {
         for other in [
             of(0, 41, 2, 1),
             of(41, 7, 2, 1),
+            of(7, 7, 2, 1),
             of(7, u64::from((-5i32).cast_unsigned()), 2, 1),
             of(7, 9, 2, 1),
             of(7, 41, 3, 1),
@@ -2109,7 +2134,7 @@ mod sampling_evidence {
         )
     }
 
-    fn sample_publish_record(
+    pub(super) fn sample_publish_record(
         stream: u64,
         incarnation: u64,
         lane: u8,
