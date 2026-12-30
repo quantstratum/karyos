@@ -7,6 +7,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     reason = "test helpers, as ADR-0007 allows in tests"
 )]
 
@@ -15,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 use karyos_archive::disk::StdDisk;
 use karyos_archive::segment::Geometry;
@@ -132,10 +135,13 @@ fn child_that_takes_a_directory() {
     }
 }
 
+/// The longest wait for the other process, on a loaded host.
+const WAIT: Duration = Duration::from_secs(60);
+
 /// Another process, killed when it goes.
 struct Child {
     process: std::process::Child,
-    lines: io::Lines<BufReader<std::process::ChildStdout>>,
+    lines: Receiver<String>,
 }
 
 impl Child {
@@ -150,19 +156,32 @@ impl Child {
             let _ = command.env(CHILD_CREATES, "1");
         }
         let mut process = command.spawn().unwrap();
-        let lines = BufReader::new(process.stdout.take().unwrap()).lines();
+        let stdout = BufReader::new(process.stdout.take().unwrap());
+        let (says, lines) = channel();
+        // Ends with the process, or with the test.
+        let _ = std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if says.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         Self { process, lines }
     }
 
     /// The next word it says, past the test runner's own lines.
-    fn word(&mut self) -> String {
-        self.lines
-            .by_ref()
-            .map(Result::unwrap)
-            .find(|line| {
-                !line.is_empty() && !line.starts_with("running") && !line.starts_with("test")
-            })
-            .unwrap()
+    fn word(&self) -> String {
+        let end = Instant::now() + WAIT;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .expect("the other process says nothing");
+            if !line.is_empty() && !line.starts_with("running") && !line.starts_with("test") {
+                return line;
+            }
+        }
     }
 }
 
@@ -178,7 +197,7 @@ fn another_process_is_excluded_until_it_dies() {
     let _one = ONE.lock().unwrap();
     let root = Root::new();
     drop(create(&root.0).unwrap());
-    let mut child = Child::new(&root.0, false);
+    let child = Child::new(&root.0, false);
     assert_eq!(child.word(), "held");
     let busy = open(&root.0).err();
     drop(child);
@@ -192,7 +211,7 @@ fn of_two_processes_that_create_at_once_one_has_the_directory() {
     for _ in 0..10 {
         let root = Root::new();
         let mut children = [Child::new(&root.0, true), Child::new(&root.0, true)];
-        for child in &mut children {
+        for child in &children {
             assert_eq!(child.word(), "ready");
         }
         for child in &mut children {
@@ -204,10 +223,24 @@ fn of_two_processes_that_create_at_once_one_has_the_directory() {
                 .write_all(b"go\n")
                 .unwrap();
         }
-        let mut words = children.each_mut().map(Child::word);
+        let mut words = children.each_ref().map(Child::word);
         words.sort_unstable();
         assert_eq!(words, ["busy", "held"]);
         drop(children);
         assert!(open(&root.0).is_ok());
+    }
+}
+
+#[test]
+fn a_pipe_in_place_of_the_lock_is_refused() {
+    let _one = ONE.lock().unwrap();
+    let root = Root::new();
+    let made = Command::new("mkfifo")
+        .arg(root.0.join("cluster-lock"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    for result in [create(&root.0), open(&root.0)] {
+        assert!(matches!(result.err(), Some(PersistentError::Foreign(_))));
     }
 }

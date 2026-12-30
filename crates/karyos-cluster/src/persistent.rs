@@ -19,9 +19,19 @@
 //! [`PersistentNode::create`] goes on, with the voters and the identity that
 //! are durable already; after it only [`PersistentNode::open`] does. A name
 //! that this order does not leave makes `create` refuse, so no directory of
-//! another origin gets the record that `open` asks for. Neither call follows
-//! a symbolic link in the directory or in `snapshots`: it refuses one
-//! before it writes or cleans up.
+//! another origin gets the record that `open` asks for.
+//!
+//! **The boundary.** The directory and everything under it is the node's
+//! alone, and nobody else writes there. No file in it shares an inode with
+//! a file outside, a copy included: the node writes `durable-mark` in place
+//! and truncates segments, so a copy made of hard links (`cp -al`, or
+//! `rsync` with the live directory as `--link-dest`) changes with the node
+//! and can no longer be restored. A real copy of a stopped node is good. A
+//! file system of its own at `snapshots` is allowed. Both calls refuse a
+//! symbolic link or another special file that they find in the directory
+//! or in `snapshots`. That helps against a mistake and is no protection:
+//! hard links, mounts and a change made while the node runs are not
+//! detected.
 //!
 //! **Open** reads the records and compares them before it repairs anything.
 //! It then opens the snapshot store and the log, which may repair what a
@@ -32,15 +42,14 @@
 //! other handle, in this process and in another, on Linux and macOS, the
 //! platforms where it is tested, and the system releases it when a process
 //! dies. A disk that keeps the trait's default excludes nobody, and is for
-//! tests that see to it themselves. The lock is
-//! advisory: it stops another node and no other program. The file is never
-//! removed or replaced.
+//! tests that see to it themselves. The lock is advisory: it stops another
+//! node and no other program. The file is never removed or replaced.
 //!
 //! **The log stays whole.** The node purges nothing and neither sends nor
 //! installs a snapshot, so a server that was away catches up by appends.
 //!
-//! **The disk** must have [`Disk::create_dir`] and [`Disk::entries`], which
-//! refuse by default. What this module calls durable is as durable as the
+//! **The disk** must have [`Disk::create_dir`], [`Disk::entries`] and
+//! [`Disk::kind`], which refuse by default. What this module calls durable is as durable as the
 //! disk's syncs: with [`StdDisk`], on Linux and macOS.
 //!
 //! [`StdDisk`]: karyos_archive::disk::StdDisk
@@ -259,8 +268,8 @@ struct Directory {
     names: Vec<OsString>,
 }
 
-/// The names in `dir`, none of them a link or another special file: a record
-/// written through one, or a clean up in one, would reach files outside.
+/// The names in `dir`, none of them a link or another special file as it is
+/// listed: a record written through one would reach files outside.
 fn names<D: Disk>(disk: &mut D, dir: &Path) -> Result<Vec<OsString>, PersistentError> {
     let mut entries = disk
         .entries(dir)
@@ -420,8 +429,16 @@ impl Directory {
                 Err(error) => Err(error),
             };
         }
-        if self.has(SNAPSHOTS_DIR) {
-            let _ = names(disk, &dir.join(SNAPSHOTS_DIR))?;
+        // By the path that the store will use: a file system that ignores
+        // case may list it under another name.
+        let snapshots = dir.join(SNAPSHOTS_DIR);
+        match disk.kind(&snapshots) {
+            Ok(EntryKind::Directory) => {
+                let _ = names(disk, &snapshots)?;
+            }
+            Ok(_) => return Err(PersistentError::Foreign(SNAPSHOTS_DIR.to_owned())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error("looking at the snapshots")(error)),
         }
         log::check_whole(disk, dir)
             .and_then(|()| log::check_records(disk, dir))
@@ -435,19 +452,28 @@ impl Directory {
     }
 }
 
-/// Takes the directory. Its file is opened or created, never truncated.
+/// Takes the directory. Its file is opened or created, never truncated, and
+/// only a regular file is opened: a link may lead to another node's lock.
 fn lock<D: Disk>(disk: &mut D, dir: &Path) -> Result<D::File, PersistentError> {
     let failed = io_error("locking the directory");
     let path = dir.join(LOCK_FILE);
-    let opened = match disk.open(&path) {
+    let created = match disk.kind(&path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => match disk.create_new(&path) {
+            Ok(file) => Some(file),
             // Another node created it in between.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => disk.open(&path),
-            created => created,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+            Err(error) => return Err(failed(error)),
         },
-        opened => opened,
+        Err(error) => return Err(failed(error)),
+        Ok(_) => None,
     };
-    let file = opened.map_err(&failed)?;
+    let file = match created {
+        Some(file) => file,
+        None => match disk.kind(&path).map_err(&failed)? {
+            EntryKind::File => disk.open(&path).map_err(&failed)?,
+            _ => return Err(PersistentError::Foreign(LOCK_FILE.to_owned())),
+        },
+    };
     match disk.lock(&file) {
         Ok(()) => Ok(file),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(PersistentError::Busy),

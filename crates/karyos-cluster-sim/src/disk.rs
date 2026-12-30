@@ -828,6 +828,12 @@ impl Disk for SimDisk {
             .collect())
     }
 
+    /// A file or nothing: a directory is no entry of its own.
+    fn kind(&mut self, path: &Path) -> io::Result<EntryKind> {
+        let state = self.step("kind")?;
+        Self::resolve(&state, path).map(|_| EntryKind::File)
+    }
+
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
         let state = self.step("list")?;
         Ok(state

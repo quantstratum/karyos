@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 
-/// What an entry of a directory is ([`Disk::entries`]).
+/// What a path is ([`Disk::kind`], [`Disk::entries`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     /// A regular file.
@@ -16,6 +16,18 @@ pub enum EntryKind {
     Directory,
     /// Anything else, a symbolic link included.
     Other,
+}
+
+impl EntryKind {
+    fn of(kind: std::fs::FileType) -> Self {
+        if kind.is_file() {
+            Self::File
+        } else if kind.is_dir() {
+            Self::Directory
+        } else {
+            Self::Other
+        }
+    }
 }
 
 /// The file operations of the Archive's stores.
@@ -126,9 +138,11 @@ pub trait Disk {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
-    /// Every entry of `dir` with its kind, read without following a link: for
-    /// an owner that must know all that its directory holds, where
-    /// [`Disk::list`] leaves out a name that is not UTF-8.
+    /// Every entry of `dir` with its kind, for an owner that must know all
+    /// that its directory holds, where [`Disk::list`] leaves out a name that
+    /// is not UTF-8. An entry that is a link is [`EntryKind::Other`]; `dir`
+    /// itself may be one, which [`Disk::kind`] tells. A second hard link to
+    /// a file and a mounted directory look like any other.
     ///
     /// # Errors
     ///
@@ -136,6 +150,17 @@ pub trait Disk {
     /// system's error.
     fn entries(&mut self, dir: &Path) -> io::Result<Vec<(OsString, EntryKind)>> {
         let _ = dir;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    /// What `path` is, without following it when it is a link.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::Unsupported`] by default, else the operating
+    /// system's error, [`io::ErrorKind::NotFound`] when there is nothing.
+    fn kind(&mut self, path: &Path) -> io::Result<EntryKind> {
+        let _ = path;
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
@@ -298,17 +323,14 @@ impl Disk for StdDisk {
         std::fs::read_dir(dir)?
             .map(|entry| {
                 let entry = entry?;
-                let kind = entry.file_type()?;
-                let kind = if kind.is_file() {
-                    EntryKind::File
-                } else if kind.is_dir() {
-                    EntryKind::Directory
-                } else {
-                    EntryKind::Other
-                };
+                let kind = EntryKind::of(entry.file_type()?);
                 Ok((entry.file_name(), kind))
             })
             .collect()
+    }
+
+    fn kind(&mut self, path: &Path) -> io::Result<EntryKind> {
+        Ok(EntryKind::of(std::fs::symlink_metadata(path)?.file_type()))
     }
 
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
@@ -409,6 +431,10 @@ impl<D: Disk> Disk for ReadOnly<D> {
 
     fn entries(&mut self, dir: &Path) -> io::Result<Vec<(OsString, EntryKind)>> {
         self.0.entries(dir)
+    }
+
+    fn kind(&mut self, path: &Path) -> io::Result<EntryKind> {
+        self.0.kind(path)
     }
 
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {

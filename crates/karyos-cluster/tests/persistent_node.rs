@@ -1107,6 +1107,9 @@ impl Disk for Failing {
     fn entries(&mut self, dir: &Path) -> io::Result<Vec<(OsString, EntryKind)>> {
         StdDisk.entries(dir)
     }
+    fn kind(&mut self, path: &Path) -> io::Result<EntryKind> {
+        StdDisk.kind(path)
+    }
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
         StdDisk.list(dir)
     }
@@ -1244,6 +1247,53 @@ fn a_link_is_refused_before_anything_is_written_or_removed() {
         root.0.join(SNAPSHOTS_DIR).join("snapshot-manifest.tmp"),
     )
     .unwrap();
+    assert!(matches!(
+        refusal(open(&root.0)),
+        PersistentError::Foreign(_)
+    ));
+    assert_eq!(std::fs::read(&victim).unwrap(), b"another node's");
+}
+
+#[test]
+fn a_lock_that_is_no_regular_file_is_never_opened() {
+    use std::os::unix::fs::symlink;
+    let held = Root::new();
+    let _node = create(&held.0).unwrap();
+    let nowhere = held.0.join("nowhere");
+    for target in [held.0.join(LOCK_FILE), nowhere.clone()] {
+        let root = Root::new();
+        symlink(&target, root.0.join(LOCK_FILE)).unwrap();
+        for result in [create(&root.0), open(&root.0)] {
+            let error = refusal(result);
+            assert!(
+                matches!(&error, PersistentError::Foreign(name) if name == LOCK_FILE),
+                "{error:?}"
+            );
+        }
+    }
+    assert!(!nowhere.exists());
+    let root = Root::new();
+    std::fs::create_dir(root.0.join(LOCK_FILE)).unwrap();
+    assert!(matches!(
+        refusal(create(&root.0)),
+        PersistentError::Foreign(name) if name == LOCK_FILE
+    ));
+}
+
+/// Where the file system ignores case; elsewhere the store is another one.
+#[test]
+fn the_snapshots_are_looked_at_by_the_path_that_is_used() {
+    use std::os::unix::fs::symlink;
+    let root = Root::new();
+    drop(create(&root.0).unwrap());
+    let listed = root.0.join("Snapshots");
+    std::fs::rename(root.0.join(SNAPSHOTS_DIR), &listed).unwrap();
+    if !root.0.join(SNAPSHOTS_DIR).exists() {
+        return;
+    }
+    let victim = root.dir("elsewhere").join("victim");
+    std::fs::write(&victim, b"another node's").unwrap();
+    symlink(&victim, listed.join("snapshot-manifest.tmp")).unwrap();
     assert!(matches!(
         refusal(open(&root.0)),
         PersistentError::Foreign(_)
