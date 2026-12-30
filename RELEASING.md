@@ -263,6 +263,44 @@ The release notes say what its users do.
 The archives of this release are the first with `THIRD-PARTY-NOTICES.txt`
 (karyos#1558).
 
+### 0.1.0-alpha.11 (prerelease)
+
+0.1.0-alpha.11 publishes the fourteen crates of 0.1.0-alpha.10; no name is
+new. The upload, the tag and the GitHub release need the owner's authorisation
+for this version, which is not given yet. The release is gated by every gate of
+"Release gates" below and by the joint `cargo publish --dry-run` of the
+fourteen published crates, run twice: with the default features and with
+the facade's features `karyos/archive,karyos/cluster`. Its release notes
+record each one as an Evidence row; no gate is excepted. The soak stages of
+24, 48 and 72 hours are not gates of this file (decision D139; karyos#1469
+stays open).
+
+Its versions tuple is not that of 0.1.0-alpha.10: admission is 9, where
+0.1.0-alpha.10 has 8 (ADR-0153, karyos#1726); the C ABI is 0.1.11, where it has
+0.1.10; the capture contract is 2, where it has 1 (karyos#1742); and
+`cluster_peer` is new. The wire compatibility matrix already has the column
+`0.1.0-alpha.9`, which stands for 0.1.0-alpha.10 too, so the two-build gate runs
+as `scripts/compat-test.sh <worktree of v0.1.0-alpha.10> 0.1.0-alpha.9`. The
+outcomes it expects: admission over IPC refuses in both directions with
+`IncompatibleVersion`, so a driver and its clients are upgraded together; the
+network frame interoperates in both directions; a C program built with the 0.1.10
+header runs on the 0.1.11 library, and one built with the 0.1.11 header, which
+checks `karyos_abi_version` first, refuses a 0.1.10 library. The entries of the
+matrix for these are added from what the run observes.
+
+The released ABI manifest `crates/karyos-ffi/abi/released/0.1.11.txt` is
+added, a copy of `crates/karyos-ffi/abi/manifest.txt`.
+
+This release fixes two things that later ones have to keep:
+- **The backend contract 1.0** (`"released":true`, ADR-0147, karyos#1673). The
+  tag is the baseline of `scripts/frozen-backend`, whose `src` then changes only
+  as its documentation says.
+- **Version 1 of the messages between Cluster servers** (schema 7, ADR-0152,
+  karyos#1717). Another form of them needs another version.
+
+`cargo deny check` runs at the release head for `Cargo.lock`, for
+`eval/raft-candidates/Cargo.lock` and for `bpf/karyos-xdp/Cargo.lock`.
+
 ## Changelog
 
 The author of the release pull request assembles the changelog, in that
@@ -725,6 +763,12 @@ Main after `v0.1.0-alpha.9` adds the workspace crate
 `karyos-io-conformance` (`publish = false`, karyos#1566), changes no manifest
 of a published crate and moves no third party package; the 2026-12-27 row
 records that for `v0.1.0-alpha.10`.
+
+Main after `v0.1.0-alpha.10` gives `karyos-io` a normal dependency on
+`rustix` on macOS too, which it had on Linux and which is admitted for macOS by
+a record of its own, and `karyos-cluster` one on `karyos-codec-derive`, which
+is published. The other new edges are dev dependencies. No third party package
+moves and none is new in a lockfile.
 
 ### Crate name check
 
