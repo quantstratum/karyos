@@ -5900,13 +5900,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
             self.note_failed_controls(now);
         }
+        // Before the news of a SOLICIT endpoint, which starts at the first path in
+        // each cycle and can take all the room of a small ring every time.
+        self.finish_removals();
         self.reopen_controls(now);
         // A send endpoint no publication holds any more retires; one not
         // active yet is tried again next cycle.
         let (endpoints, links) = (&mut self.endpoints, &self.links);
         self.send_endpoints
             .retain(|entry| entry.users > 0 || endpoints.retire(links, entry.endpoint).is_err());
-        self.finish_removals();
         // Unsubscriptions the full ring refused earlier.
         // (None in steady state: nothing is taken or freed then.)
         // Retried in place, keeping the preallocated buffer.

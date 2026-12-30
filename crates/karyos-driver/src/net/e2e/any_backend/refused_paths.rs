@@ -532,6 +532,39 @@ fn a_removal_ends_through_a_ring_of_one_or_two_slots() {
     }
 }
 
+/// The removal ends too while another subscription has news of its SOLICIT endpoint for
+/// both of its paths, which never fits in a ring of one slot and is posted again in
+/// each cycle.
+#[test]
+fn a_removal_ends_beside_solicit_news_that_fills_the_ring() {
+    let table = [names(group(95, 4001), Some(2), group(96, 4003))];
+    let (mut driver, _device) = driver_of(&table, 1);
+    let leaves = subscribe_through(&mut driver);
+    let _ = add(&mut driver, STREAM + 1, (path(1), &[path(2)]), false, 1).unwrap();
+    pump(&mut [&mut driver], |drivers| {
+        let stays = &drivers[0].net.as_ref().unwrap().subscriptions[1];
+        stays.later[0].is_some() && !stays.waits()
+    });
+    run_for(&mut driver, Duration::from_millis(5));
+    let waits = |driver: &Scripted| {
+        let net = driver.net.as_ref().unwrap();
+        let stays = net.subscriptions.iter().find(|it| it.stream_id != STREAM);
+        stays.unwrap().solicit_reopen.retry.is_some()
+    };
+
+    assert_eq!(driver.remove_network_subscription(leaves), Ok(true));
+    assert!(entry(&driver).removing);
+    // The SOLICIT endpoint fails while the ring still has the first command.
+    let net = driver.net.as_mut().unwrap();
+    let solicit = net.subscriptions[1].solicit.take().unwrap();
+    net.subscriptions[1].solicit_reopen.failed(0);
+    net.release_send_endpoint(solicit);
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().subscriptions.len() == 1
+    });
+    assert!(waits(&driver), "the news went in: nothing filled the ring");
+}
+
 /// A ring that takes nothing of a removal leaves the subscription as it was: its
 /// caller asks again, and a client's removal is asked again by the driver.
 #[test]
@@ -664,7 +697,8 @@ fn a_first_path_on_an_address_that_is_being_left_is_busy() {
     assert_eq!(taken.unwrap_err(), DriverError::NetworkBusy);
     assert_eq!(driver.network_held_endpoints(), held);
     pump(&mut [&mut driver], |drivers| {
-        drivers[0].net.as_ref().unwrap().subscriptions.is_empty()
+        let net = drivers[0].net.as_ref().unwrap();
+        net.subscriptions.is_empty() && net.endpoints.is_empty()
     });
     let _ = add(&mut driver, STREAM, (path(3), &[]), false, 1).unwrap();
 }
