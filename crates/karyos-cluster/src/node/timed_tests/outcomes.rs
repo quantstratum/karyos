@@ -1906,6 +1906,61 @@ fn a_command_refused_as_it_applies_says_why_through_a_server_too() {
     assert_eq!(one.commands(), 1);
 }
 
+/// An output that refuses what it had room for loses nothing: an outcome is
+/// still owed, a relayed frame stays with the host, a refusal is counted and a
+/// request to the leader was not taken.
+#[test]
+fn what_the_output_refuses_all_the_same_is_owed() {
+    let (mut one, epoch) = One::leader_of(settings(LARGEST_FRAME, 16));
+    one.cap = one.last_index();
+    let _ = one.request(epoch, 0, 4).unwrap();
+    let _ = one.forwarded(epoch, 1, 4);
+    let new = ClientMessage {
+        client: OWN,
+        token: token(2),
+        message: Delivery::Request {
+            request: Request::new(OWN, epoch, 2, 0),
+            command: vec![0; 5],
+        },
+    };
+    let relayed = ClientMessage {
+        client: OWN,
+        token: token(10),
+        message: Delivery::Answer {
+            request: Request::new(OWN, epoch, 10, 10),
+            answer: Answer::Applied(vec![1; 5]),
+        },
+    };
+    one.output.close(true);
+    let _ = one.deliver(server(3), &new).unwrap();
+    assert_eq!(one.node.unanswered(), 1);
+    assert_eq!(one.deliver(server(2), &relayed), Err(ReceiveError::Full));
+    one.cap = u64::MAX;
+    one.run(30);
+    assert_eq!((one.commands(), one.tick().outcomes), (2, 2));
+    assert_eq!(answers(&one.output).map(|part| part.len()), [0, 0]);
+    one.output.close(false);
+    assert_eq!(one.tick().outcomes, 0);
+    let codes = answers(&one.output).map(|part| {
+        let codes = part.iter().map(|message| match message {
+            PeerMessage::RelayAnswer(answer) => (answer.sequence, answer.code),
+            other => panic!("{other:?}"),
+        });
+        codes.collect::<Vec<_>>()
+    });
+    let unknown = AnswerCode::Unknown;
+    assert_eq!(codes, [vec![(0, unknown)], vec![(1, unknown)]]);
+    assert_eq!(one.deliver(server(2), &relayed), Ok(Left::default()));
+
+    let mut one = One::new(settings(LARGEST_FRAME, 16));
+    one.deposed(0, &[&[]], 0);
+    one.output.close(true);
+    let full = ClientError::NotTaken(NotTaken::Backpressure(Pressure::Output));
+    assert_eq!(one.request(1, 1, 4), Err(full));
+    one.output.close(false);
+    assert_eq!(one.request(1, 1, 4), Ok(Left::default()));
+}
+
 /// A core that keeps the output of a call stops the node, with a reason. What
 /// the node owes its clients comes out with another output.
 #[test]

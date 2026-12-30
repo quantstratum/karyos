@@ -150,6 +150,13 @@ impl NodeOutput {
         })
     }
 
+    /// Refuses what is a client's although there is room, or takes it again.
+    #[cfg(test)]
+    pub(crate) const fn close(&mut self, closed: bool) {
+        self.shared.closed = closed;
+        self.clients.closed = closed;
+    }
+
     /// The frames for the other servers, each with its receiver: the core's
     /// in the order in which they were made, then the clients' in theirs. A
     /// call may add to both, so the place of a frame holds until the next
@@ -338,6 +345,9 @@ pub(crate) struct Part {
     bytes: Vec<u8>,
     used: usize,
     shares: [Share; OTHERS],
+    /// Nothing goes in, whatever the room says.
+    #[cfg(test)]
+    closed: bool,
 }
 
 /// What a server's share holds.
@@ -394,6 +404,10 @@ impl Part {
         length: usize,
         encode: impl FnOnce(&mut [u8]) -> Result<usize, CodecError>,
     ) -> bool {
+        #[cfg(test)]
+        if self.closed {
+            return false;
+        }
         let Some(record) = u32::try_from(length).ok() else {
             return false;
         };
