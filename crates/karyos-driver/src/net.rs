@@ -1353,6 +1353,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     failed: Option<AgentKind>,
     /// It is not in the error log yet ([`Self::take_agent_failure`]).
     failure_unlogged: bool,
+    /// The gates stopped and every guard sender was released. No publication is added
+    /// after a failure, so there is nothing more to look for.
+    guards_released: bool,
     /// The backend said that nothing is left to serve, reported once.
     ended: bool,
     /// `max_destinations` (MD-6; karyos#889), from the agents' settings.
@@ -1608,6 +1611,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             agents,
             failed: None,
             failure_unlogged: false,
+            guards_released: false,
             ended: false,
             max_destinations: config.agents.max_destinations,
             receiver_bindings: config.agents.receiver_bindings,
@@ -4974,7 +4978,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     fn cycle(&mut self, now: u64, lanes: &mut LaneSource<'_>) -> Result<u32, DriverError> {
         if let Some(agent) = self.failed {
             // The other agent can run on, on its own thread, and fail later.
-            self.release_guard_senders(self.gates_stopped());
+            if !self.guards_released {
+                self.release_guard_senders(self.gates_stopped());
+            }
             self.read_failed_halves();
             // A channel can still be removed.
             self.refresh_paths();
@@ -5389,7 +5395,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// the sender. A shared thread runs neither agent again, while a dedicated sender
     /// thread runs on after a receiver failure (#381 review P1), and can fail in any
     /// later cycle. A thread's FAILED is read with Acquire, after its gate's last store.
-    fn gates_stopped(&self) -> bool {
+    pub(crate) fn gates_stopped(&self) -> bool {
         match &self.agents {
             Agents::Threads(runner) => runner.has_failed(AgentKind::Sender),
             Agents::Shared(_) | Agents::Closed => true,
@@ -5401,8 +5407,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// again, so the conductor ends them, and each lane a gate did not finish is
     /// superseded. Without it they stay live.
     fn release_guard_senders(&mut self, gates_stopped: bool) {
+        if !gates_stopped {
+            return;
+        }
+        self.guards_released = true;
         for entry in &mut self.publications {
-            if let Some(id) = entry.release_guard(gates_stopped) {
+            if let Some(id) = entry.release_guard() {
                 self.released_guards.push(id, true);
             }
         }
@@ -5911,14 +5921,10 @@ impl NetPublication {
     }
 
     /// Releases its guard sender, once: the sender refused or returned it,
-    /// or the agents stopped or failed. With `gate_stopped` its gate never
-    /// runs again, so each lane it did not finish is superseded, once; a
-    /// gate still running (a receiver failure on a dedicated runner) keeps
-    /// its frontier and its guard sender until the agents stop.
-    fn release_guard(&mut self, gate_stopped: bool) -> Option<crate::guard_ack::GuardSenderId> {
-        if !gate_stopped {
-            return None;
-        }
+    /// or the agents stopped or failed. Its gate never runs again, so each lane
+    /// it did not finish is superseded, once. Not for a gate still running (a
+    /// receiver failure on a dedicated runner).
+    fn release_guard(&mut self) -> Option<crate::guard_ack::GuardSenderId> {
         if let Some(SharedFrontier(frontier)) = self.frontier.take() {
             supersede(&frontier, self.lanes);
         }
@@ -5968,7 +5974,7 @@ fn publication_answer<T: StreamTerms, B: Backend>(
     // The sender refused it (its gate never ran) or returned it (its gate
     // came back with the data path, through the event ring).
     let mut release_guard = |entry: &mut NetPublication, ran| {
-        if let Some(id) = entry.release_guard(true) {
+        if let Some(id) = entry.release_guard() {
             released.push(id, ran);
         }
     };

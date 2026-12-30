@@ -238,11 +238,15 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// here (another driver's included), and for one of a network publication,
     /// which ends with it: nothing changes.
     pub fn deregister_guard_sender(&mut self, sender: GuardSenderId) -> Result<(), DriverError> {
-        self.end_guard_sender(sender, false, true)
+        self.end_guard_sender(sender, false, true)?;
+        self.resolve_outstanding();
+        self.store_managed();
+        Ok(())
     }
 
     /// Ends the live `sender`, of a `network` publication or of the host, whose gate
-    /// `ran` or never did.
+    /// `ran` or never did. The caller then resolves and stores the managed closes, after
+    /// the last of the senders that ended together: until then the others look live.
     pub(crate) fn end_guard_sender(
         &mut self,
         sender: GuardSenderId,
@@ -261,8 +265,6 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             None if network && self.guard_senders.left(sender) => {}
             None => return Err(DriverError::UnknownGuardSender { sender: sender.id }),
         }
-        self.resolve_outstanding();
-        self.store_managed();
         Ok(())
     }
 

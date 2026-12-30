@@ -7267,7 +7267,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// Ends the guard senders the network released (their
     /// publication was refused, returned or stopped with the agents);
-    /// a failure is counted. Returns how many it ended.
+    /// a failure is counted. All of them end before the managed closes are resolved, so
+    /// that no close is resolved by the last count of a gate that stopped. Returns how
+    /// many it ended.
     fn end_released_guards(&mut self) -> usize {
         let mut ended = 0usize;
         while let Some((id, ran)) = self
@@ -7282,6 +7284,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             } else if let Some(net) = &mut self.net {
                 net.count_guard_deregister_failure();
             }
+        }
+        if ended > 0 {
+            self.resolve_outstanding();
+            self.store_managed();
         }
         ended
     }
