@@ -32,10 +32,15 @@ const MS: u64 = 1_000_000;
 
 /// A driver whose removed publications linger for `linger` ns.
 fn lingering(linger: u64) -> EmbeddedDriver {
+    lingering_with(linger, AgentConfig::default())
+}
+
+/// [`lingering`] with these agent settings.
+fn lingering_with(linger: u64, agents: AgentConfig) -> EmbeddedDriver {
     EmbeddedDriver::with_config(DriverConfig {
         network: Some(NetworkConfig {
             threading: ThreadingMode::Shared,
-            agents: AgentConfig::default(),
+            agents,
             stream_defaults: NetworkStreamDefaults {
                 publication_linger: linger,
                 ..NetworkStreamDefaults::default()
@@ -58,7 +63,20 @@ fn pair(
     AggregateHandle,
     AggregateSubscription<HeapTerms>,
 ) {
-    let (mut a, mut b) = (lingering(linger), lingering(linger));
+    pair_of(lingering(linger), lingering(linger), lanes)
+}
+
+/// [`pair`] of these drivers.
+fn pair_of(
+    mut a: EmbeddedDriver,
+    mut b: EmbeddedDriver,
+    lanes: usize,
+) -> (
+    EmbeddedDriver,
+    EmbeddedDriver,
+    AggregateHandle,
+    AggregateSubscription<HeapTerms>,
+) {
     let _ = b
         .add_network_subscription(10, &channel(ANY_PORT, true))
         .unwrap();
@@ -206,7 +224,14 @@ fn the_stream_is_freed_only_after_the_linger() {
 /// once after it.
 #[test]
 fn a_zero_linger_sends_eos_once_then_frees() {
-    let (mut a, mut b, publication, mut reader) = pair(0, 1);
+    // The tail has one path heartbeat interval to drain before the EOS: a
+    // long one, so that a pause of the host does not end it.
+    let agents = AgentConfig {
+        path_heartbeat_interval: 5_000 * MS,
+        ..AgentConfig::default()
+    };
+    let (mut a, mut b, publication, mut reader) =
+        pair_of(lingering_with(0, agents), lingering(0), 1);
     offer_all(&mut a, &publication, 1, 2);
     a.remove_aggregate(&publication).unwrap();
     pump(&mut [&mut a, &mut b], |drivers| {
