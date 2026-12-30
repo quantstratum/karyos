@@ -2198,7 +2198,7 @@ mod tests {
             crate::WindowConfig::default().with_window(60, 6),
             [1, 2],
         );
-        let mirror = karyos_sys::trace_mirror::trace_mirror(4, 4, 4).unwrap();
+        let mirror = karyos_sys::trace_mirror::trace_mirror(4, 4, 4, 4).unwrap();
         window.scan(&mirror.reader(), 1);
         window.scan(&mirror.reader(), 25);
         let cursor = crate::api::BucketCursor::new(0, 0);

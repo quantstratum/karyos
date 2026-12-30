@@ -89,7 +89,7 @@ fn an_equal_frame_version_is_not_enough() {
     assert_eq!(durable.outcome, Outcome::Absent);
 }
 
-/// karyos#1497: main (admission protocol 8) and 0.1.0-alpha.5 through
+/// karyos#1497: main (admission protocol 9, 8 until karyos#1726) and 0.1.0-alpha.5 through
 /// 0.1.0-alpha.8 (column 0.1.0-alpha.5, protocol 7) refuse admission in
 /// both directions while keeping frame interoperability.
 #[test]
@@ -97,7 +97,7 @@ fn main_and_alpha5_through_alpha8_refuse_admission_in_both_directions() {
     let matrix = matrix().unwrap();
     let main = side_of(&matrix, "column:main").unwrap();
     let alpha5 = side_of(&matrix, "column:0.1.0-alpha.5").unwrap();
-    assert_eq!(main.tuple.admission, Some(8));
+    assert_eq!(main.tuple.admission, Some(9));
     assert_eq!(alpha5.tuple.admission, Some(7));
     assert_eq!(main.tuple.frame, alpha5.tuple.frame);
     for (from, to) in [(&main, &alpha5), (&alpha5, &main)] {

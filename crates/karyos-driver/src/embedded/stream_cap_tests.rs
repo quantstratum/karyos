@@ -306,6 +306,9 @@ fn a_refused_lane_takes_no_region_id() {
 /// Changed for karyos#1566: the line about the kernel's socket buffers also
 /// says that the memory of a network backend that is not the default one is
 /// excluded. No number changed.
+///
+/// Changed for karyos#1726: the trace mirror holds the realtime evidence, 4096
+/// records in 688,256 bytes, and names its knob.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_uncapped_report_is_unchanged() {

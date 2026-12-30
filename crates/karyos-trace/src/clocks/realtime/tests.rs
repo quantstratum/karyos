@@ -741,6 +741,72 @@ fn a_collection_that_writes_nothing_has_no_records() {
     }
 }
 
+/// What the driver encodes is what a consumer reads, and nothing else is.
+#[test]
+fn a_drivers_records_are_read_and_unknown_ones_are_left_out() {
+    use karyos_protocol::realtime::DriverRecord;
+
+    let written = DriverRecord::Segment {
+        driver: DRIVER,
+        epoch: 3,
+        first: 100,
+        last: 199,
+        offset: UNIX,
+        offset_uncertainty: 3,
+    };
+    let segment_words = written.encode().unwrap();
+    let RealtimeRecord::Segment(calibration) = RealtimeRecord::decode(&segment_words).unwrap()
+    else {
+        panic!("{segment_words:?}");
+    };
+    assert_eq!(
+        RealtimeRecord::Segment(calibration),
+        segment(0, 100, 199, UNIX, 3).record
+    );
+    assert_eq!(calibration.encode().unwrap(), segment_words[1..]);
+    let mut gap_words = [0; REALTIME_RECORD_WORDS];
+    for reason in [
+        GapReason::ClockSet,
+        GapReason::Discontinuity,
+        GapReason::ReadFailed,
+        GapReason::DetectorFailed,
+    ] {
+        let (first, last) = (5, u64::MAX);
+        gap_words = DriverRecord::Gap {
+            first,
+            last,
+            reason,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            RealtimeRecord::decode(&gap_words),
+            Some(RealtimeRecord::Gap {
+                first,
+                last,
+                reason
+            })
+        );
+    }
+    // Another kind, reason or version, a word that must be zero, times that
+    // go back.
+    for (from, index, value) in [
+        (gap_words, 0, 0),
+        (gap_words, 0, 3),
+        (gap_words, 3, 0),
+        (gap_words, 3, 5),
+        (gap_words, 4, 1),
+        (gap_words, 18, 1),
+        (gap_words, 2, 4),
+        (segment_words, 1, 2),
+        (segment_words, 18, 99),
+    ] {
+        let mut changed = from;
+        changed[index] = value;
+        assert_eq!(RealtimeRecord::decode(&changed), None, "{index} {value}");
+    }
+}
+
 /// Every interval over the history and its edges.
 fn intervals() -> Vec<(i128, i128)> {
     let edges = [

@@ -52,6 +52,7 @@ pub mod net;
 mod network_journals;
 pub mod paths;
 mod positions;
+mod realtime_evidence;
 pub mod recording;
 mod remote_generations;
 pub mod remote_guard;

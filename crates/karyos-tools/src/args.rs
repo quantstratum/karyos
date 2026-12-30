@@ -94,6 +94,8 @@ Driver limits:
   --max-trace-journal-bytes <size>  bytes of every client trace journal [64m]
   --trace-drain-budget <n>          journal records mirrored per duty cycle [1024]
   --trace-mirror-records <n>        records of the trace mirror [4096]
+  --trace-evidence-records <n>      records of the trace mirror's realtime evidence,
+                                    about one a second [4096]
 
 Diagnostics:
   --sample-interval <duration>      positions sampling period [10ms]
@@ -1106,6 +1108,7 @@ const OPTIONS: &[&str] = &[
     "--max-stream-bytes",
     "--trace-drain-budget",
     "--trace-mirror-records",
+    "--trace-evidence-records",
     "--sample-interval",
     "--error-log-records",
     "--loss-report-records",
@@ -1196,6 +1199,7 @@ fn apply(options: &mut Options, option: &str, value: &str) -> Option<()> {
         }
         "--trace-drain-budget" => driver.trace_drain_budget = count(value)?,
         "--trace-mirror-records" => driver.trace_mirror_records = count(value)?,
+        "--trace-evidence-records" => driver.trace_evidence_records = count(value)?,
         "--sample-interval" => driver.position_sample_interval = nanos(value)?,
         "--error-log-records" => driver.error_log_records = count(value)?,
         "--loss-report-records" => driver.loss_report_records = count(value)?,

@@ -587,7 +587,7 @@ extern "C" {
  * The protocol version an embedded client and its driver speak: both come
  * from this library's build.
  */
-#define KARYOS_PROTOCOL_VERSION 8
+#define KARYOS_PROTOCOL_VERSION 9
 
 /**
  * Publication modes of a stream (karyos_stream_options): one exclusive

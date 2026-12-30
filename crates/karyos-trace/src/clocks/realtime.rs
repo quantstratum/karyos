@@ -34,21 +34,28 @@
 //!   notice of a clock set runs before the driver's next check, while the set
 //!   still holds. A set outside of that can escape detection.
 //!
-//! No producer writes these records yet: this module is the consumer's half,
-//! and its API may still change in alpha.
+//! A driver writes the records into its trace mirror, on Linux only
+//! (`karyos_protocol::realtime`), and [`RealtimeRecord::decode`] reads their
+//! words. No request of the management agent delivers them yet. The API may
+//! still change in alpha.
 
-use super::{Calibration, ClockKey, Observation};
+use karyos_protocol::realtime;
+pub use karyos_protocol::realtime::{
+    DRIVER_JOURNAL, DRIVER_MONOTONIC_DOMAIN, DRIVER_REALTIME_DOMAIN, GapReason,
+    RECORD_WORDS as REALTIME_RECORD_WORDS,
+};
+
+use super::{CALIBRATION_VERSION, CALIBRATION_WORDS, Calibration, ClockKey, Observation};
 use crate::journal::ObserverId;
 use crate::trace_clock::{ClockProvenance, HostMonotonicClock};
 
 /// The version of the evidence this build resolves.
 pub const REALTIME_EVIDENCE_VERSION: u64 = 1;
-/// The journal number of the driver's own clocks: no trace journal has it.
-pub const DRIVER_JOURNAL: u64 = 0;
-/// The domain of the driver's `CLOCK_MONOTONIC` under [`DRIVER_JOURNAL`].
-pub const DRIVER_MONOTONIC_DOMAIN: u64 = 1;
-/// The domain of `CLOCK_REALTIME` under [`DRIVER_JOURNAL`].
-pub const DRIVER_REALTIME_DOMAIN: u64 = 2;
+
+// What the driver writes is what this crate reads.
+const _: () = assert!(REALTIME_RECORD_WORDS == 1 + CALIBRATION_WORDS);
+const _: () = assert!(realtime::CALIBRATION_VERSION == CALIBRATION_VERSION);
+const _: () = assert!(realtime::DRIVER_MONOTONIC_EPOCH == HostMonotonicClock::EPOCH);
 
 const fn driver_clock(instance: [u64; 2], domain: u64, epoch: u64) -> ClockKey {
     ClockKey {
@@ -76,20 +83,6 @@ pub const fn driver_realtime(instance: [u64; 2], epoch: u64) -> ClockKey {
     driver_clock(instance, DRIVER_REALTIME_DOMAIN, epoch)
 }
 
-/// Why the driver proved nothing for a time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum GapReason {
-    /// The kernel said that the clock was set, or the host was suspended.
-    ClockSet,
-    /// No single offset fits the readings.
-    Discontinuity,
-    /// A clock could not be read.
-    ReadFailed,
-    /// The notice of clock sets failed.
-    DetectorFailed,
-}
-
 /// What one record states of a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -109,6 +102,33 @@ pub enum RealtimeRecord {
 }
 
 impl RealtimeRecord {
+    /// The record of `words`. `None` for a kind, a version or a reason this
+    /// build does not know and for words that are no record: a consumer
+    /// leaves such a number out, and so has its time as lost.
+    #[must_use]
+    pub fn decode(words: &[u64; REALTIME_RECORD_WORDS]) -> Option<Self> {
+        let (kind, rest) = words.split_first()?;
+        match *kind {
+            realtime::SEGMENT => Calibration::decode(rest.try_into().ok()?)
+                .ok()
+                .map(Self::Segment),
+            realtime::GAP => {
+                let [first, last, reason, zero @ ..] = rest else {
+                    return None;
+                };
+                if last < first || zero.iter().any(|word| *word != 0) {
+                    return None;
+                }
+                Some(Self::Gap {
+                    first: *first,
+                    last: *last,
+                    reason: GapReason::from_code(*reason)?,
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// The first and the last nanosecond it states.
     fn span(&self) -> (u64, u64) {
         match self {

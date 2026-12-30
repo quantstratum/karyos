@@ -95,10 +95,14 @@ capture_contract = 1
 archive_durable = 1
 config = 1
 
+# karyos#1726 makes main's admission protocol 9 (ADR-0153: the realtime
+# evidence in the trace mirror, layout 2). No two-build gate has observed the
+# pair of `main` and 0.1.0-alpha.9 since, so it has no entry and is not
+# covered. The entries with the older columns were observed before.
 [[column]]
 name = "main"
 [column.versions]
-admission = 8
+admission = 9
 frame = 1
 c_abi = "0.1.11"
 archive_control = 1
