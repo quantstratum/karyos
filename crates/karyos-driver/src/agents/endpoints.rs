@@ -2251,19 +2251,24 @@ impl<B: Backend> Endpoints<B> {
                 ..
             } = entry;
             let proof = (ended, capabilities.epoch);
-            // One waiting to reopen has no socket and nothing pending, and the
-            // seats of a reopened one were never opened.
+            // One waiting to reopen has no socket and nothing pending.
             let (tx, rx) = match state {
                 State::Detaching { tx, rx, .. } => (tx, rx),
                 State::Draining { purpose, .. } => {
                     open.push((id, endpoint, purpose, proof));
                     continue;
                 }
+                // Nobody else had its seats, and nobody opened them.
+                State::Reopened { tx, rx, .. } => {
+                    drop((tx, rx, endpoint));
+                    proof.0.gone();
+                    continue;
+                }
+                // A posted seat can have been opened, so its absence proves nothing.
                 State::Attaching { .. }
                 | State::Active
                 | State::Failing { .. }
-                | State::Reopening { .. }
-                | State::Reopened { .. } => (None, None),
+                | State::Reopening { .. } => (None, None),
             };
             let (Some(tx), Some(rx)) = (
                 tx.or_else(|| take_of(&mut txs, id)),

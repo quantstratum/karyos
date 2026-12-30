@@ -182,6 +182,25 @@ fn a_stop_tells_what_it_ended() {
     }
 }
 
+/// Between the reopen and the attachment the table has both seats, so they go with the
+/// endpoint. Once they are posted an agent could have opened one.
+#[test]
+fn a_stop_ends_an_endpoint_whose_seats_it_still_has() {
+    for posted in [false, true] {
+        let (mut rig, id, _device, ended) = opened(Local::new());
+        rig.ask(Call::Reset, id).unwrap();
+        while proven(&ended) == Proven::Nothing {
+            assert_eq!(rig.turn(0), []);
+        }
+        if posted {
+            assert_eq!(rig.poll(0), []);
+        }
+        assert_eq!(rig.stop(), 0, "{posted}");
+        let expected = if posted { Proven::First } else { Proven::All };
+        assert_eq!(proven(&ended), expected, "{posted}");
+    }
+}
+
 /// A half that the stop does not find proves nothing.
 #[test]
 fn a_stop_without_a_half_proves_nothing() {
