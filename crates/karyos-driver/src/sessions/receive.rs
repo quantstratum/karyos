@@ -398,6 +398,10 @@ pub struct SessionCounters {
     /// Solicit entries withdrawn: never sent, or answered with no command
     /// chain; freed with no holdoff.
     pub solicits_withdrawn: u64,
+    /// Exchanges cancelled before their ANSWER, with no holdoff: their control
+    /// endpoint failed for good, or the path has to use its receive endpoint
+    /// (ADR-0154).
+    pub exchanges_cancelled: u64,
     /// Announcements, answers and DATA-driven solicits dropped, all
     /// reasons; DATA for a bound key or a key with an entry counts once
     /// per datagram.
@@ -455,6 +459,8 @@ enum State {
         /// It was a solicit entry (§6.3): a refusal at `ImageReady` ends it
         /// without a binding and starts the holdoff.
         solicited: bool,
+        /// The endpoint its first frame left from (ADR-0154 decision 4).
+        from: Option<EndpointId>,
     },
     /// A pending solicit (§6.3): DATA for an unbound key, no candidate
     /// identity. Its answer supplies identity, term parameters and lanes
@@ -471,6 +477,8 @@ enum State {
         wait: u64,
         /// SOLICITs sent, the first included.
         attempts: u8,
+        /// The endpoint its first frame left from (ADR-0154 decision 4).
+        from: Option<EndpointId>,
     },
     Active {
         key: BindingKey,
@@ -954,6 +962,72 @@ impl ReceiveSessions {
         }
     }
 
+    /// The endpoint that the CHALLENGE or SOLICIT of `key`'s entry leaves
+    /// from: `proposed` for its first frame, which is recorded, and the same
+    /// one for each resend and retry (ADR-0154 decision 4).
+    pub(crate) fn leaves_from(&mut self, key: &BindingKey, proposed: EndpointId) -> EndpointId {
+        let entry = self
+            .slots
+            .iter_mut()
+            .find_map(|slot| match &mut slot.state {
+                State::Challenged {
+                    key: held, from, ..
+                }
+                | State::Solicited {
+                    key: held, from, ..
+                } if held == key => Some(from),
+                _ => None,
+            });
+        entry.map_or(proposed, |from| *from.get_or_insert(proposed))
+    }
+
+    /// The endpoint that sent the frame whose ANSWER the entry at `slot`
+    /// took; `None` for one that recorded none.
+    pub(crate) fn answered_from(&self, slot: SlotRef) -> Option<EndpointId> {
+        match self.get(slot)?.state {
+            State::Challenged {
+                answered: true,
+                from,
+                ..
+            } => from,
+            _ => None,
+        }
+    }
+
+    /// Cancels each exchange without an ANSWER that `which` picks by its key,
+    /// the endpoint it left from and, for a CHALLENGE, the identity it names:
+    /// its nonce is invalid at once, and no holdoff starts (ADR-0154 decisions
+    /// 2 and 4). Returns how many.
+    pub(crate) fn cancel_exchanges(
+        &mut self,
+        mut which: impl FnMut(&BindingKey, EndpointId, Option<&Identity>) -> bool,
+    ) -> u32 {
+        let mut cancelled = 0u32;
+        for slot in &mut self.slots {
+            let picked = match &slot.state {
+                State::Challenged {
+                    key,
+                    identity,
+                    answered: false,
+                    from: Some(from),
+                    ..
+                } => which(key, *from, Some(identity)),
+                State::Solicited {
+                    key,
+                    from: Some(from),
+                    ..
+                } => which(key, *from, None),
+                _ => false,
+            };
+            if picked {
+                slot.state = State::Free;
+                self.counters.bump(|c| &mut c.exchanges_cancelled);
+                cancelled = cancelled.saturating_add(1);
+            }
+        }
+        cancelled
+    }
+
     /// Whether a solicit entry has ended without a binding at `now`: its
     /// attempts spent and the last one's wait over, or its retry window
     /// (2 × `setup_challenge_timeout`) spent since its first SOLICIT.
@@ -1104,6 +1178,7 @@ impl ReceiveSessions {
                 last_sent: now,
                 wait: self.config.solicit_retry_initial,
                 attempts: 1,
+                from: None,
             };
         }
         SolicitOutcome::Solicit(RspSolicit {
@@ -1290,6 +1365,7 @@ impl ReceiveSessions {
                             path_of,
                             joins: None,
                             solicited: false,
+                            from: None,
                         };
                     }
                     self.counters.bump(|c| &mut c.challenges_replaced);
@@ -1318,6 +1394,7 @@ impl ReceiveSessions {
                             path_of,
                             joins: None,
                             solicited: false,
+                            from: None,
                         };
                     }
                     self.counters.bump(|c| &mut c.challenges_replaced);
@@ -1363,6 +1440,7 @@ impl ReceiveSessions {
                 path_of,
                 joins: None,
                 solicited: false,
+                from: None,
             };
         }
         self.counters.bump(|c| &mut c.challenges);
@@ -1430,6 +1508,7 @@ impl ReceiveSessions {
             last_sent,
             wait,
             attempts,
+            from,
             ..
         } = slot.state
         {
@@ -1439,7 +1518,7 @@ impl ReceiveSessions {
                 &slot,
                 key,
                 answer,
-                (nonce, created_at, over),
+                (nonce, created_at, over, from),
                 now,
                 reserve,
                 lost,
@@ -1526,7 +1605,7 @@ impl ReceiveSessions {
         slot: &Slot,
         key: BindingKey,
         answer: &SetupAnswer,
-        (nonce, created_at, over): ([u64; 2], u64, bool),
+        (nonce, created_at, over, from): ([u64; 2], u64, bool, Option<EndpointId>),
         now: u64,
         reserve: impl FnOnce() -> bool,
         lost: impl FnMut(SlotRef, usize, super::paths::PathKey),
@@ -1597,6 +1676,7 @@ impl ReceiveSessions {
                 path_of: None,
                 joins: Some(answer.joins),
                 solicited: true,
+                from,
             };
         }
         self.counters.bump(|c| &mut c.solicits_answered);

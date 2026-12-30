@@ -2508,6 +2508,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 identity,
                 conflated: conflated.map(|(lane, _)| lane),
                 solicit_from: solicit,
+                declared_paths: !later.is_empty(),
                 register_at: register_at.zip(registration.clone()),
                 path_skew,
             };
@@ -2613,6 +2614,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     identity,
                     conflated: conflated.map(|(lane, _)| lane),
                     solicit_from: solicit,
+                    declared_paths: true,
                     register_at: None,
                     path_skew,
                 });

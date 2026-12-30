@@ -10,6 +10,8 @@ use super::*;
 const STREAM: i32 = 10;
 const EXTENT: u32 = 1056;
 const WATCHED: Duration = Duration::from_secs(3);
+/// The liveness of an image in the test that waits for longer.
+const LIVENESS: u64 = 2_000_000_000;
 
 fn to(last: u8, port: u16) -> UdpConfig {
     UdpConfig {
@@ -149,6 +151,96 @@ fn lose_in_each(groups: &[u8]) -> Vec<Seen> {
             rttm_replies_unbound: counters(driver).rttm_replies_unbound,
         })
         .collect()
+}
+
+/// One subscription names its paths and one does not, to one stream of one
+/// publisher: each path has the endpoint of its channel, whichever subscription
+/// came first. When either is removed the publisher still takes the SMs of the
+/// image, for longer than twice its liveness, and a loss is repaired.
+#[test]
+fn a_mixed_image_outlives_either_subscription() {
+    if let Err(why) = multicast_probe() {
+        crate::test_ports::skipped("host", why);
+        return;
+    }
+    // The address of the interface that the default route takes.
+    let host = {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let _ = socket.connect("239.255.45.9:9");
+        socket.local_addr().unwrap().ip()
+    };
+    if host.is_loopback() || host.is_unspecified() {
+        crate::test_ports::skipped("host", "no second interface");
+        return;
+    }
+    let agents = AgentConfig {
+        image_liveness_timeout: LIVENESS,
+        ..AgentConfig::default()
+    };
+    for (declared_first, first_goes) in [(false, true), (false, false), (true, true), (true, false)]
+    {
+        let plain = UdpConfig {
+            interface: None,
+            ..to(9, free_port())
+        };
+        let declared = UdpConfig {
+            paths: vec![
+                Interface::Address(host),
+                Interface::Address(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ],
+            ..plain.clone()
+        };
+        let case = format!("declared first {declared_first}, first goes {first_goes}");
+        let mut a = driver_with(ThreadingMode::Shared, agents);
+        let mut b = driver_with(ThreadingMode::Shared, agents);
+        let channels = if declared_first {
+            [&declared, &plain]
+        } else {
+            [&plain, &declared]
+        };
+        let handles = channels.map(|to| b.add_network_subscription(STREAM, to).unwrap());
+        let publication = a
+            .add_network_publication(aggregate(STREAM, 9, 1), &plain)
+            .unwrap();
+        pump(&mut [&mut a, &mut b], |drivers| {
+            let net = drivers[1].net.as_ref().unwrap();
+            drivers[1].network_image(STREAM, 9).is_some()
+                && net.receiver_counters().unwrap().paths_bound >= 1
+        });
+        let image = b.network_image(STREAM, 9).unwrap();
+        let _reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+        b.remove_network_subscription(handles[usize::from(!first_goes)])
+            .unwrap();
+        let begin = Instant::now();
+        while begin.elapsed() < Duration::from_nanos(LIVENESS * 5 / 2) {
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let held = b.network_image(STREAM, 9).expect(&case);
+        assert_eq!(held.registration(), image.registration(), "{case}");
+        let seen = shared(&mut a).sender.counters();
+        assert_eq!(
+            (seen.bindings_adopted, seen.sm_unbound),
+            (0, 0),
+            "{case}: {seen:?}"
+        );
+        let counters = |b: &EmbeddedDriver| b.net.as_ref().unwrap().receiver_counters().unwrap();
+        let before = counters(&b);
+        shared(&mut b).receiver.drop_data(&[1, 2]);
+        let mut lane = a
+            .publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap();
+        let mut sent = 0;
+        pump(&mut [&mut a, &mut b], |drivers| {
+            if sent < 8 && matches!(lane.offer(&[7; 1000]), Ok(OfferOutcome::Accepted { .. })) {
+                sent += 1;
+            }
+            let now = counters(&*drivers[1]);
+            now.data_committed >= before.data_committed + 8 && now.naks > before.naks
+        });
+        assert_eq!(counters(&b).images_retired, 0, "{case}");
+    }
 }
 
 /// Each of two drivers on one port gets the replies to its own requests.

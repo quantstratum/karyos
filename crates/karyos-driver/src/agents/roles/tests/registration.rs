@@ -553,6 +553,7 @@ fn subscribe_dynamic_stream(
         identity,
         conflated: None,
         solicit_from: None,
+        declared_paths: false,
         register_at: Some((control, status.clone())),
         path_skew: None,
     });

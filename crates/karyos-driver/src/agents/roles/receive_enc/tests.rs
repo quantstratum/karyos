@@ -745,6 +745,7 @@ fn a_vm_generation_change_closes_every_image_and_redraws_the_boot_id() {
         nonce: NONCE,
         enc: Some(enc_answer(2, 0, NONCE)),
         floor: None,
+        from: None,
     });
     let injector = watched(&mut role);
     let old = role.boot_id();

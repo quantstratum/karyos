@@ -535,6 +535,7 @@ fn inject(
         path_of: None,
         joins: answered.then(|| Lanes::new(&[0, 0]).unwrap()),
         solicited: false,
+        from: None,
     };
     SlotRef {
         slot: u32::try_from(index).unwrap(),

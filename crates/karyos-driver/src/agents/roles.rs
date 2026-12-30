@@ -1123,6 +1123,10 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// Per subscription key, the endpoint its SOLICITs leave from (plan
     /// 164), allocated at creation.
     solicit_from: Vec<(EndpointId, i32, EndpointId)>,
+    /// The subscription keys whose channel has two or more entries in
+    /// `paths`: their paths send from their receive endpoints (ADR-0154
+    /// decision 2). Allocated at creation.
+    declared: Vec<(EndpointId, i32)>,
     /// Per subscription key, its channel's `path-skew` in ns (karyos#1056),
     /// allocated at creation: its images' skew window.
     skews: Vec<(EndpointId, i32, u64)>,
@@ -1699,7 +1703,7 @@ fn post_extra_naks<T: StreamTerms>(
         .extra_due(lane, holes.get(..found).unwrap_or(&[]), now, &mut due);
     for nak in due.iter().take(count).flatten().copied() {
         let item = ControlItem::Outgoing {
-            endpoint: image.key.endpoint,
+            endpoint: image.founding_route(),
             destination: image.key.source,
             control: Control::Nak(nak),
             guard: None,
@@ -1754,7 +1758,7 @@ fn post_copies<T: StreamTerms>(
             continue;
         };
         let item = ControlItem::Outgoing {
-            endpoint: key.endpoint,
+            endpoint: route_of(image.control, &image.own_route, &image.key, &key, path),
             destination: key.source,
             control: Control::Nak(nak),
             guard: Some(ItemGuard::Report(ReportGuard::take(&copy.slot))),
@@ -1843,6 +1847,9 @@ struct Chain {
     /// image verifies under that sender's `group` key only, from the floor
     /// (ADR-0129 decision 4).
     floor: Option<crate::wire_auth::SeqFloor>,
+    /// The endpoint that sent the CHALLENGE or SOLICIT it answers (ADR-0154
+    /// decision 3).
+    from: Option<EndpointId>,
 }
 
 /// An installed image: its receive owner, binding, SM cadence and
@@ -1937,6 +1944,13 @@ struct Installed<T: StreamTerms = HeapTerms> {
     /// The founding path's subscription is gone while a later path keeps
     /// the image: control goes on the later paths only (#307 review P2-3).
     founding_gone: bool,
+    /// The control endpoint that its SMs, its NAKs to the publisher and its
+    /// RTTM REQUESTs leave from, until it ends (ADR-0154); `None`: each path
+    /// sends from its receive endpoint.
+    control: Option<EndpointId>,
+    /// By path index, whether a later path sends from its receive endpoint
+    /// although the image has a control endpoint. Allocated with the image.
+    own_route: Vec<bool>,
     /// The lane whose later-hole NAKs go first next round: rotated, so
     /// one lane cannot fill the control ring ahead of the others every
     /// round (karyos#650).
@@ -2706,6 +2720,7 @@ pub(super) fn roles<T: StreamTerms>(
             group_start: 0,
             identities: Vec::with_capacity(config.subscriptions),
             solicit_from: Vec::with_capacity(config.subscriptions),
+            declared: Vec::with_capacity(config.subscriptions),
             skews: Vec::with_capacity(config.subscriptions),
             registering: Vec::with_capacity(config.subscriptions),
             register_seqs: Vec::with_capacity(config.subscriptions),
@@ -2882,6 +2897,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 identity,
                 conflated,
                 solicit_from,
+                declared_paths,
                 register_at,
                 path_skew,
             } => {
@@ -2922,6 +2938,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         // And the endpoint its SOLICITs leave from.
                         if let Some(from) = solicit_from {
                             self.solicit_from.push((endpoint, stream_id, from));
+                        }
+                        if declared_paths {
+                            self.declared.push((endpoint, stream_id));
                         }
                         // And its channel's skew window.
                         if let Some(skew) = path_skew {
@@ -2981,6 +3000,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
                     self.solicit_from
                         .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
+                    self.declared.retain(|held| *held != (endpoint, stream_id));
                     self.skews
                         .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
                     self.registering
@@ -4690,6 +4710,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
             intake.forget(|resend| resend.binds(key));
             let _ = intake.reserve(key.source, now);
         }
+        let control = self.established_control(&key, chain.from);
+        if control.is_some() {
+            self.cancel_declared(&key, &identity);
+        }
         self.images.push(Installed {
             slot: installed,
             owner,
@@ -4733,6 +4757,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
             anchored: [None; 4],
             uncertain_at: [None; 4],
             founding_gone: false,
+            control,
+            own_route: vec![false; paths],
             extra_lane: 0,
             control_group,
             path_groups: vec![None; paths],
@@ -4924,7 +4950,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 if key == image.key || !route.faulted || !due_at(route.reset_requested) {
                     continue;
                 }
-                if post(key.endpoint, None) {
+                let endpoint = route_of(image.control, &image.own_route, &image.key, &key, path);
+                if post(endpoint, None) {
                     route.reset_requested = Some(cycle);
                     tally(counters, |c| &mut c.reset_requests);
                 } else {
@@ -4944,7 +4971,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             if !due {
                 continue;
             }
-            if post(image.key.endpoint, None) {
+            if post(image.founding_route(), None) {
                 image.reset_requested = Some(cycle);
                 tally(counters, |c| &mut c.reset_requests);
             } else {
@@ -4998,14 +5025,16 @@ impl<T: StreamTerms> ReceiverRole<T> {
             None => {}
         }
         for image in &mut self.images {
-            if image.key.endpoint == endpoint {
+            if image.founding_route() == endpoint {
                 image.loss.uncertain_resolved();
                 image.reset_requested = None;
             }
             // The later routes on that endpoint resolve too.
             for (path, route) in image.routes.iter_mut().enumerate() {
                 let key = self.sessions.paths().key(image.slot, path);
-                if key.is_some_and(|key| key.endpoint == endpoint) {
+                if key.is_some_and(|key| {
+                    route_of(image.control, &image.own_route, &image.key, &key, path) == endpoint
+                }) {
                     *route = CopyRoute::default();
                 }
             }
@@ -5093,6 +5122,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             if copies_busy(image, at) {
                 continue;
             }
+            let founding_route = image.founding_route();
             let Some(report) = image.naks.get_mut(at) else {
                 continue;
             };
@@ -5134,7 +5164,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 continue;
             }
             let item = ControlItem::Outgoing {
-                endpoint: image.key.endpoint,
+                endpoint: founding_route,
                 destination: image.key.source,
                 control: Control::Nak(nak),
                 guard: Some(ItemGuard::Report(ReportGuard::take(&report.slot))),
@@ -5331,7 +5361,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             };
             probe.pending = Some(due);
             let item = ControlItem::Outgoing {
-                endpoint: key.endpoint,
+                endpoint: route_of(image.control, &image.own_route, &image.key, &key, path),
                 destination: key.source,
                 control: Control::Rttm(Rttm {
                     alias: image.key.alias,
@@ -5468,7 +5498,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 return;
             };
             let item = ControlItem::Outgoing {
-                endpoint: image.key.endpoint,
+                endpoint: image.founding_route(),
                 destination: image.key.source,
                 control: Control::Status(status),
                 guard: Some(ItemGuard::Sm(SmGuard::take(&image.sm))),
@@ -5506,8 +5536,11 @@ impl<T: StreamTerms> ReceiverRole<T> {
             if key == founding {
                 continue;
             }
+            let Some(endpoint) = self.images.get(index).map(|image| image.route(&key, path)) else {
+                return;
+            };
             let copy = ControlItem::Outgoing {
-                endpoint: key.endpoint,
+                endpoint,
                 destination: key.source,
                 control: Control::Status(status),
                 guard: None,
@@ -5759,6 +5792,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 work: 0,
             };
             let from = intake.solicit_endpoint(&key);
+            let from = intake.role.sessions.leaves_from(&key, from);
             if intake.challenge_from(from, key.source, Control::Solicit(solicit)) {
                 self.sessions.solicit_retried(&key, now);
                 sent = sent.saturating_add(1);
@@ -6570,9 +6604,14 @@ impl<T: StreamTerms> Intake<'_, T> {
         self.challenge_from(endpoint, source, control)
     }
 
-    /// The endpoint `key`'s SOLICITs leave from: its subscription's
-    /// unicast control endpoint (plan 164), or the key's own endpoint.
+    /// The endpoint `key`'s next CHALLENGE or SOLICIT leaves from: its
+    /// subscription's unicast control endpoint (plan 164), or the key's own
+    /// endpoint. Its own too if it is a declared path that would join an image
+    /// with a control endpoint (ADR-0154 decision 2).
     fn solicit_endpoint(&self, key: &BindingKey) -> EndpointId {
+        if self.role.joins_apart(key) {
+            return key.endpoint;
+        }
         self.role
             .solicit_from
             .iter()
@@ -6898,6 +6937,7 @@ impl<T: StreamTerms> Intake<'_, T> {
             role.sessions.solicit(key, self.now, &mut role.nonces)
         {
             let from = self.solicit_endpoint(&key);
+            let from = self.role.sessions.leaves_from(&key, from);
             if self.challenge_from(from, key.source, Control::Solicit(solicit)) {
                 self.role.sessions.solicit_sent();
             } else {
@@ -7076,6 +7116,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                     // they would be one source to the publisher's
                     // `setup_answer_rate` (ADR-0096; karyos#1067).
                     let from = self.solicit_endpoint(&key);
+                    let from = self.role.sessions.leaves_from(&key, from);
                     // Counted only once handed to the sender: a refused
                     // one (§7.3, §7.4, a full ring) sent nothing.
                     if self.challenge_from(from, source, Control::Challenge(challenge))
@@ -7233,6 +7274,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                         nonce,
                         enc,
                         floor: self.role.pending_floor.take(),
+                        from: self.role.sessions.answered_from(slot),
                     });
                     // The conductor gone: the driver is stopping.
                     let _ = sessions.events.post(create, event);
@@ -7265,6 +7307,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                             (*held, *stream) == (endpoint, answer.alias.stream_id)
                         })
                         .map(|(_, _, control, group)| (*control, *group));
+                    let own_route = self.role.sends_from_receive_endpoint(&key);
                     let joins = self.role.sessions.paths().joins(image, path);
                     if let (Some(joins), Some(installed)) = (
                         joins,
@@ -7278,6 +7321,9 @@ impl<T: StreamTerms> Intake<'_, T> {
                         }
                         if let Some(slot) = installed.path_groups.get_mut(path) {
                             *slot = group;
+                        }
+                        if let Some(own) = installed.own_route.get_mut(path) {
+                            *own = own_route;
                         }
                         installed.stats.path_bound(
                             path,
@@ -8524,6 +8570,18 @@ impl<T: StreamTerms> SenderRole<T> {
         {
             auth.abort_guard = guard_id;
         }
+    }
+
+    /// Where the SMs of each binding come from, sorted (tests).
+    #[cfg(test)]
+    pub(super) fn sm_sources(&self) -> Vec<Option<SocketAddr>> {
+        let mut sources: Vec<_> = self
+            .bindings
+            .iter()
+            .map(|binding| binding.sm_source)
+            .collect();
+        sources.sort();
+        sources
     }
 
     /// Drops the bindings of `alias` on `endpoint`, as if no receiver were
@@ -14206,6 +14264,7 @@ fn lost_from_start() -> Vec<u32> {
 }
 
 mod bind_auth;
+mod control_source;
 mod ending;
 mod path_intake;
 pub(crate) mod publish_auth;
@@ -14216,6 +14275,7 @@ mod replies;
 mod short_room;
 mod turns;
 
+use control_source::route_of;
 use replies::Named;
 use short_room::{Kind, Pass, ShortRoom};
 
