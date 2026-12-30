@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 mod control_reopen;
 mod counters;
+mod interfaces;
 mod refused_paths;
 
 type OsLocal = Local<OsSocket>;

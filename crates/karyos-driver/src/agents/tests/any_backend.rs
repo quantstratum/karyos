@@ -413,6 +413,12 @@ pub(crate) struct Local<O: SocketOps = S> {
     /// [`Backend::owns_address`] and [`Backend::interface_index`]. Empty: those of
     /// the host.
     pub(crate) interfaces: Vec<(std::net::Ipv4Addr, u32)>,
+    /// The destinations with a route and the numbers of the interfaces that the
+    /// routes leave through, for [`Backend::route_interface`] of a backend with
+    /// `interfaces`. An address of `interfaces` needs none.
+    pub(crate) routes: Vec<(std::net::Ipv4Addr, u32)>,
+    /// The answer of [`Backend::etf_supported`], if not that of the sockets.
+    pub(crate) etf: Option<bool>,
     /// The answer of [`Backend::backend_counters`].
     pub(crate) counters: Vec<BackendCounter>,
 }
@@ -442,6 +448,8 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             device: Arc::default(),
             detach_bound: None,
             interfaces: Vec::new(),
+            routes: Vec::new(),
+            etf: None,
             counters: Vec::new(),
         }
     }
@@ -685,7 +693,12 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         if self.interfaces.is_empty() {
             return O::route_interface(target);
         }
-        self.listed(target)
+        let route = self.routes.iter().find(|(to, _)| *to == target);
+        route.map(|(_, at)| *at).or_else(|| self.listed(target))
+    }
+
+    fn etf_supported(&self) -> bool {
+        self.etf.unwrap_or_else(O::etf_supported)
     }
 
     fn backend_counters(&self) -> Vec<BackendCounter> {
