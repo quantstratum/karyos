@@ -15,7 +15,7 @@ use crate::guard_ack::{CloseAck, GuardSenderId};
 use crate::guards::{GuardHandle, GuardRate};
 use crate::membership::{PublicationRoles, Strategy};
 use crate::net::{NetworkGuard, NetworkPublicationState};
-use crate::sessions::receive::SessionConfig;
+use crate::sessions::receive::{Ignored, SessionConfig};
 use karyos_sys::guard::Closed;
 use karyos_sys::outcome_ring::Kind;
 
@@ -526,6 +526,13 @@ fn a_quarantine_keeps_its_deadline_over_a_reopen() {
     fan.a.net.as_mut().unwrap().capacity = capacity;
     let mut lane = fan.next(&mut receivers);
     assert_eq!(fan.served(), [a]);
+    let bound_to_another = |receiver: &mut Receiver| {
+        let sessions = shared(&mut receiver.driver).receiver.ignored_controls();
+        let mut seen = sessions.seen();
+        seen.find(|(reason, _)| *reason == Ignored::BoundOtherIdentity)
+            .map_or(0, |(_, count)| count)
+    };
+    let before = bound_to_another(&mut receivers[1]);
 
     let mut refused = 0;
     loop {
@@ -539,6 +546,8 @@ fn a_quarantine_keeps_its_deadline_over_a_reopen() {
     assert!(refused > 0, "added at once");
     assert!(removed.elapsed() >= quarantine);
     fan.deliver(&mut receivers, &mut lane, 8);
+    // By then its receiver had forgotten the incarnation before.
+    assert_eq!(bound_to_another(&mut receivers[1]), before);
 }
 
 /// A change that is asked for just before the close is in the next incarnation.
@@ -630,14 +639,22 @@ fn a_reset_and_another_close_in_a_reopen_keep_the_destinations() {
         run(&mut fan.a, &mut receivers, |a| {
             a.net.as_ref().unwrap().reopened() > resets
         });
+        // An endpoint is reset at most once in its first interval.
+        wait(&mut fan, &mut receivers, Duration::from_millis(1_100));
         fan.leave(&mut receivers, epoch);
-        force_reset(&fan.a, &publication);
+        let net = fan.a.net.as_ref().unwrap();
+        let resets = net.reopened();
+        assert!(net.post_reset_request(publication.registration()));
         let handle = fan.lane();
         // Closed again before there is a next incarnation.
         let (guard, open) = (fan.guard, fan.a.guard_state(fan.guard).unwrap().epoch);
         let Closed::Now { epoch } = fan.a.close_guard(guard, open).unwrap() else {
             panic!("not closed");
         };
+        run(&mut fan.a, &mut receivers, |a| {
+            a.net.as_ref().unwrap().reopened() > resets
+        });
+        assert_eq!(fan.a.net.as_ref().unwrap().ports_moved() > 0, moves);
         wait(&mut fan, &mut receivers, Duration::from_millis(100));
         assert!(matches!(
             fan.a.publication(handle),

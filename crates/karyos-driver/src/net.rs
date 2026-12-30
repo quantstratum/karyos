@@ -4731,6 +4731,18 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         })
     }
 
+    /// Posts, as the sender, a request to reset the endpoint of the publication
+    /// `registration` (tests). Returns whether the ring took it.
+    #[cfg(test)]
+    pub(crate) fn post_reset_request(&self, registration: u64) -> bool {
+        self.key_of(registration).is_some_and(|(endpoint, _)| {
+            self.links.sender.post_event(AgentEvent::ResetRequested {
+                endpoint,
+                standing: None,
+            })
+        })
+    }
+
     /// The endpoint and alias of the publication `registration` (tests).
     #[cfg(test)]
     pub(crate) fn key_of(&self, registration: u64) -> Option<(EndpointId, Alias)> {
