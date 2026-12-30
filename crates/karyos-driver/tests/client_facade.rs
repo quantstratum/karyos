@@ -1480,6 +1480,31 @@ mod remote {
             .unwrap();
     }
 
+    /// A remote client reads the admission state of its network publication by
+    /// the handle, as an in-process one does: the handle keeps its grant's
+    /// registration (karyos#1783).
+    #[test]
+    fn a_remote_publication_has_its_admission_state() {
+        let (_driver, dir) = ipc_network_driver("admission", 500_000_000);
+        let mut client = connect(&dir);
+        let publication = client
+            .add_exclusive_publication(
+                &format!(
+                    "karyos:udp?endpoint=127.0.0.1:{}|interface=127.0.0.1",
+                    port()
+                ),
+                StreamId::new(8),
+            )
+            .unwrap();
+        assert!(publication.registration().is_some());
+        let start = Instant::now();
+        while client.network_admission(&publication).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no state");
+            let _ = client.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// `connect` needs the driver's directory.
     #[test]
     fn connect_needs_a_directory() {
