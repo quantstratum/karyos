@@ -981,9 +981,9 @@ release may break APIs, wire formats and shared-memory layouts.
   under the last one. Before, `reg_full` went on after the rotation
   (karyos#1776).
 - An image of an authenticated channel is of one receiver id. A subscription of
-  the same process with another id no longer becomes a path of it: it gets no
-  image while that one lives, and `setup_other_receiver` counts the setups
-  that are refused for it (karyos#1776).
+  the same process with another id gets no image while that one lives, and
+  `setup_other_receiver` counts the setups that are refused for it
+  (karyos#1776).
 - A subscription that is removed is no longer asked for: its open SOLICIT ends
   with it (karyos#1776).
 

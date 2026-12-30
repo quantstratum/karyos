@@ -511,8 +511,8 @@ See the `0.1.0-alpha.11` section of `CHANGELOG.md`.
 ## Evidence
 
 Functional evidence only. Docker and virtual machines say nothing about latency
-on physical hosts. No row below has been run yet. A row without a result blocks the
-tag (`RELEASING.md`).
+on physical hosts. A row that says "Not run yet" has no result and
+blocks the tag (`RELEASING.md`).
 
 | Check | Command | Platform | Head | Result |
 | --- | --- | --- | --- | --- |
@@ -528,11 +528,13 @@ tag (`RELEASING.md`).
 | The network impairment suite | `scripts/netem-test.sh` | Docker `rust:1.99`, x86_64 Linux | not set | Not run yet |
 | The C library package | `make libkaryos`, `make libkaryos-static-check`, `make libkaryos-copies-check` | macOS arm64 | not set | Not run yet |
 | The binding conformance suite | `scripts/linux-test.sh -p karyos-ffi --all-features --locked --test conformance` | Docker `rust:1.99`, x86_64 Linux | not set | Not run yet |
-| Forward-compatible error codes | `cargo test -p karyos-protocol --lib --locked -- an_undefined_refusal_code_decodes_as_unknown every_defined_code_round_trips_to_its_variant` | macOS arm64 | not set | Not run yet |
-| The served backend contract | `cargo run --locked -p karyos-tools --bin karyosd -- --versions` | macOS arm64 | not set | Not run yet |
-| Advisories, bans, licences and sources, three lockfiles | `cargo deny check` for `Cargo.lock`, `eval/raft-candidates/Cargo.lock` and `bpf/karyos-xdp/Cargo.lock` | macOS arm64 | not set | Not run yet |
-| Admission review of the published graph | `cargo tree --locked -e normal,build` over the fourteen published packages, both feature sets, three targets | macOS arm64 | not set | Not run yet |
+| Forward-compatible error codes | `cargo test -p karyos-protocol --lib --locked --offline -- an_undefined_refusal_code_decodes_as_unknown every_defined_code_round_trips_to_its_variant` | macOS 27.3 arm64, rustc and cargo 1.99.0, clean worktree | `35e17b4e` | Exit 0: 2 passed, 0 failed. Log sha256 `c9b098901136059d44240d184de1719bc3388c64d6a7949573d9444a59366ec9` |
+| The served backend contract | `cargo run --offline --locked -p karyos-tools --bin karyosd -- --versions` | macOS 27.3 arm64, rustc and cargo 1.99.0, clean worktree | `35e17b4e` | Exit 0: release 0.1.0-alpha.11, admission 9, frame 1, C ABI 0.1.11, capture contract 2, peer messages 1, `"backend_contract":{"version":"1.0","released":true,"rule":"exact-major-min-minor"}`. Log sha256 `5c5639862f3f9f22f39bcbc53e7eca3d04f96b47838b96118dd5df334f54ab6c` |
+| Advisories, bans, licences and sources, `Cargo.lock` | `cargo deny check` | macOS 27.3 arm64, cargo-deny 0.20.2, advisory database `3231c623` of 2026-12-30 | `35e17b4e` | Exit 0: `advisories ok, bans ok, licenses ok, sources ok`; 1 s. Log sha256 `43086f4f190f21a6e89d949b7a80019d68f38d9fe0fb6209b6ae9d9beba5b390` |
+| Advisories, bans, licences and sources, `eval/raft-candidates/Cargo.lock` | `cargo deny --manifest-path eval/raft-candidates/Cargo.toml check` | macOS 27.3 arm64, cargo-deny 0.20.2, advisory database `3231c623` of 2026-12-30 | `35e17b4e` | Exit 0: `advisories ok, bans ok, licenses ok, sources ok`; 1 s. Log sha256 `0ec4f2fd100b0041fc37be3705d5136b9d288988b5be60769fc03dcef4aa18d7` |
+| Advisories, bans, licences and sources, `bpf/karyos-xdp/Cargo.lock` | `cargo deny --manifest-path bpf/karyos-xdp/Cargo.toml check` | macOS 27.3 arm64, cargo-deny 0.20.2, advisory database `3231c623` of 2026-12-30 | `35e17b4e` | Exit 0: `advisories ok, bans ok, licenses ok, sources ok`; 1 s. Log sha256 `642168f4b8f660f16e03b5381edddddcd3677a1559fd86943ed8ddef611b412a` |
+| Admission review of the published graph | `cargo tree --locked -e normal,build` over the fourteen published packages, with both feature sets and the three targets | macOS 27.3 arm64, cargo 1.99.0 | `35e17b4e` | Exit 0. 46, 44 and 44 packages outside the workspace on x86_64 Linux, aarch64 Linux and aarch64 macOS, the same with either feature set. On Linux they are the packages and versions of `v0.1.0-alpha.10`; on macOS there are three more, `rustix` 1.1.6, `errno` 0.3.14 and `bitflags` 2.13.2, which the Linux graph already had. No lockfile gains or moves a third party package. Log sha256 `76dcaaab144b1197c512c0a8e8f84d15ecd790921c42e9043b63a275b2ce4be4` |
 | Joint package dry run | `cargo publish --dry-run --locked` over the fourteen crates | x86_64 Linux, clean clone | not set | Not run yet |
 | Joint package dry run with the facade's features | the command above with `--features karyos/archive,karyos/cluster` | x86_64 Linux, clean clone | not set | Not run yet |
 | Packaged requirements and notice | the manifests in the archives of the two dry runs | the same archives | not set | Not run yet |
-| Crate names | the crates.io API for the fourteen, anonymous, read only | crates.io | not set | Not run yet |
+| Crate names | `https://crates.io/api/v1/crates/<crate>` and `/owners` for the fourteen, anonymous, read only | crates.io, 2026-12-30 at 23:19Z | `35e17b4e` | Each of the fourteen is owned only by `joaquinbejar`, and answers 0.1.0-alpha.10 as its newest version; none has 0.1.0-alpha.11. The one version yanked is 0.1.0-alpha.4 of `karyos-driver`. Log sha256 `d8f744141e2e65671d70c6d59515fedc8b812a6b9cf5a48c05d6f0cbe58d4545` |
