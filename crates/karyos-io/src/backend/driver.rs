@@ -124,6 +124,15 @@ use crate::sockets::ops::{Errno, SharedRecv};
 /// on any thread. A backend keeps, and never reuses, what it cannot prove to
 /// be free.
 ///
+/// **What no longer leaves.** An item is submitted only in a
+/// [`flush`](TxBackend::flush), after its gate check, and one that stayed pending
+/// needs another flush. So once the endpoint, both of its halves or their seats, and
+/// what [`Seat::close`] gave back have been dropped, in any order and in any state,
+/// no TX item of the endpoint is submitted any more, also none that a gate permitted
+/// and that stayed pending. No report names these items. What was submitted before can
+/// still leave, and keeps its storage until that is released. A handle of
+/// [`RxHalf::share_recv`] submits nothing, so it may live on.
+///
 /// **What is free again.** An endpoint keeps its address and its share of the
 /// backend from its open to its end, also during a reset. Only a reopen can find
 /// that the address was lost meanwhile: a backend over sockets closes its own.

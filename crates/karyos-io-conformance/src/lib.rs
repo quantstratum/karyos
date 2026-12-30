@@ -50,6 +50,11 @@
 //!   it: that its release is no proof of a send can only be read;
 //! - how a flush reports a burst that the device takes in part, and which cause it
 //!   names for the first item that stays;
+//! - an endpoint that is dropped with an item which its gate permitted and which
+//!   stayed pending: the suite looks at items that were denied or never offered, as
+//!   it cannot make a device refuse one;
+//! - what a dropped endpoint sends after the case has looked, its drop after a real
+//!   error of the backend, and a half that closes on another thread meanwhile;
 //! - a gate that panics, in the check or when it learns of a handoff;
 //! - an observation on another clock than the base clock of the endpoint;
 //! - frames in flight at a close: that a reset names one of them is no failure,

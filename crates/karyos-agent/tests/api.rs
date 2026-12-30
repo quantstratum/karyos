@@ -190,6 +190,7 @@ fn capabilities_tell_unavailable_from_forbidden() {
             r#"{"name":"journal-history","state":"unavailable","reason":"not_configured"},"#,
             r#"{"name":"journal-append","state":"unavailable","reason":"not_configured"},"#,
             r#"{"name":"cluster-view","state":"unavailable","reason":"not_configured"},"#,
+            r#"{"name":"trace-calibrations","state":"served","reason":null},"#,
             r#"{"name":"cluster-state","state":"unavailable","reason":"not_configured"},"#,
             r#"{"name":"archive-state","state":"unavailable","reason":"not_configured"}]}"#,
             "\n"
@@ -972,6 +973,53 @@ fn trace_export_is_served_over_the_socket() {
         "KARYOS-AGENT 1 trace-export /nowhere 0\n",
     );
     assert_eq!(served, [Served::Refused]);
+}
+
+/// karyos#1726: `trace-calibrations` over the socket: a page of the attached
+/// driver's own measurement, with its instance as the epoch, and the
+/// refusals of `trace-export`.
+#[test]
+fn trace_calibrations_are_served_over_the_socket() {
+    let _serial = serial();
+    let (driver, mut agent, dir) = attached("calibrations");
+    let mut server =
+        Server::bind(ApiConfig::new(dir.join("api"), vec![(own(), Role::Viewer)])).unwrap();
+    let mut request = |arguments: &str| {
+        ask(
+            &mut server,
+            &mut agent,
+            &format!("KARYOS-AGENT 1 trace-calibrations {arguments}\n"),
+        )
+    };
+    let driver_dir = dir.join("driver");
+    let driver_dir = driver_dir.display();
+    let epoch = format!("{:032x}", driver.instance().unwrap());
+    let (answer, served) = request(&format!("{driver_dir} 0 16 {epoch}"));
+    assert_eq!(served, [Served::TraceCalibrations]);
+    assert!(
+        answer.starts_with(&format!(
+            r#"{{"epoch":"{epoch}","version":1,"from":0,"lost":[],"records":["#
+        )),
+        "{answer}"
+    );
+    assert!(answer.contains(r#""collection":"running""#), "{answer}");
+    let other = format!("{:032x}", driver.instance().unwrap() ^ 1);
+    let (answer, served) = request(&format!("{driver_dir} 0 16 {other}"));
+    assert_eq!(served, [Served::Refused]);
+    assert_eq!(
+        answer,
+        format!("{{\"error\":\"epoch changed\",\"epoch\":\"{epoch}\"}}\n")
+    );
+    let (answer, served) = request(&format!("{driver_dir} 4000000000"));
+    assert_eq!(served, [Served::Refused]);
+    assert!(answer.starts_with(r#"{"error":"cursor ahead","next":"#));
+    let (answer, _) = request("/nowhere 0");
+    assert_eq!(answer, "{\"error\":\"unknown driver\"}\n");
+    let (answer, _) = request("/nowhere");
+    assert_eq!(
+        answer,
+        "{\"error\":\"bad arguments\",\"request\":\"trace-calibrations\"}\n"
+    );
 }
 
 /// QS-COORDINATOR, ACS 33663 (F2): a client that sends half a request

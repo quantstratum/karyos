@@ -8425,6 +8425,154 @@ fn data_after_an_applied_abort_is_dropped() {
     assert_eq!(after.data_after_abort, before.data_after_abort + 1);
 }
 
+/// A change of the VM generation gives the incarnation another `driver_id` while
+/// its signed abort waits for an ACK: its close stays the one that was handled.
+/// The abort is sent again to the receiver it had, takes no second place, and
+/// ends once, at its expiry or with its session.
+#[test]
+fn a_generation_change_ends_a_pending_abort_once() {
+    use crate::wire_enc::VmGenerationWatch;
+    use crate::wire_enc::vm_generation::InjectedSignal;
+
+    fn one(config: &mut AgentConfig) {
+        config.publications = 1;
+    }
+    fn several(config: &mut AgentConfig) {
+        config.publications = 4;
+    }
+    for (tune, expires) in [
+        (one as fn(&mut AgentConfig), false),
+        (one, true),
+        (several, false),
+    ] {
+        let (mut rig, word, _b) = guarded_abort_rig_tuned(false, true, Some(tune));
+        let (signal, injector) = InjectedSignal::new();
+        let (quiet, _quiet) = InjectedSignal::new();
+        let role = &mut rig.agents.sender.role;
+        role.auth_watch(VmGenerationWatch::new(Box::new(signal)));
+        let receiver = &mut rig.agents.receiver.role;
+        receiver.enc_watch(VmGenerationWatch::new(Box::new(quiet)));
+        let expiry = if expires { 2_000 * MS } else { u64::MAX / 4 };
+        rig.agents.sender.role.set_abort_expiry(expiry);
+        close_guard(&mut rig, &word);
+        rig.until(true, |rig| {
+            rig.agents.sender.role.counters().aborts_sent == 1
+        });
+        let a = rig.publisher;
+        let held = |rig: &Rig| rig.agents.sender.role.session_identity(a, alias());
+        let before = held(&rig).unwrap();
+        injector.change();
+        rig.until(true, |rig| held(rig) != Some(before));
+        let resent = rig.agents.sender.role.counters().aborts_resent;
+        rig.until(true, |rig| {
+            rig.agents.sender.role.counters().aborts_resent > resent
+        });
+        let role = &rig.agents.sender.role;
+        assert_eq!(role.pending_aborts(), 1);
+        assert_eq!(role.counters().aborts_interrupted, 0);
+
+        if expires {
+            rig.until(true, |rig| !abort_reports(rig).is_empty());
+            for _ in 0..20 {
+                rig.round(true);
+            }
+            assert_eq!(abort_reports(&rig), vec![(before, true, None)]);
+        }
+        let registration = before.registration_id;
+        rig.links
+            .sender
+            .post(|reply| AgentCommand::RemoveSenderSession {
+                reply,
+                endpoint: a,
+                alias: alias(),
+                registration,
+            })
+            .unwrap();
+        rig.until(true, |rig| rig.agents.sender.role.outbound(0).is_none());
+        let role = &rig.agents.sender.role;
+        assert_eq!(role.pending_aborts(), 0);
+        let sender = role.counters();
+        assert_eq!(
+            (
+                sender.aborts_sent,
+                sender.aborts_completed,
+                sender.aborts_interrupted,
+                sender.aborts_unrequested
+            ),
+            (1, 0, 1, 0),
+            "{sender:?}"
+        );
+    }
+}
+
+/// The same for a close that nobody could sign: it counted at once, and a new
+/// `driver_id` does not make it a second one.
+#[test]
+fn a_generation_change_counts_an_unsigned_close_once() {
+    use crate::wire_enc::VmGenerationWatch;
+    use crate::wire_enc::vm_generation::InjectedSignal;
+
+    let (mut rig, word, _b) = guarded_abort_rig_tuned(false, false, None);
+    let (signal, injector) = InjectedSignal::new();
+    let (quiet, _quiet) = InjectedSignal::new();
+    let role = &mut rig.agents.sender.role;
+    role.auth_watch(VmGenerationWatch::new(Box::new(signal)));
+    let receiver = &mut rig.agents.receiver.role;
+    receiver.enc_watch(VmGenerationWatch::new(Box::new(quiet)));
+    close_guard(&mut rig, &word);
+    rig.until(true, |rig| !abort_reports(rig).is_empty());
+    let a = rig.publisher;
+    let before = rig.agents.sender.role.session_identity(a, alias()).unwrap();
+    injector.change();
+    rig.until(true, |rig| {
+        rig.agents.sender.role.session_identity(a, alias()) != Some(before)
+    });
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    let sender = rig.agents.sender.role.counters();
+    assert_eq!(
+        (sender.aborts_unrequested, sender.aborts_interrupted),
+        (1, 1),
+        "{sender:?}"
+    );
+    assert_eq!(abort_reports(&rig), vec![(before, true, None)]);
+}
+
+/// An abort whose binding holds another incarnation touches nothing of that
+/// one: it is not sent to its receiver, and its expiry writes no retirement
+/// into its record.
+#[test]
+fn an_abort_of_another_incarnation_leaves_the_binding_alone() {
+    use crate::agents::roles::publish_auth::AbortAuthority;
+    use crate::authority::Ed25519Signer;
+    use karyos_protocol::network::authenticated::GUARD_CLOSED;
+
+    let (mut rig, _b, _channel) = authenticated_rig();
+    let a = rig.publisher;
+    let authority = AbortAuthority::new(Ed25519Signer::from_seed(&[9; 32]), 10, 10);
+    rig.agents
+        .sender
+        .role
+        .set_abort_authority(a, alias(), authority);
+    let _slot = established(&mut rig);
+    let role = &mut rig.agents.sender.role;
+    role.set_abort_expiry(200 * MS);
+    assert!(role.request_abort(a, alias(), GUARD_CLOSED, 11, 3, rig.now));
+    role.misplace_aborts();
+    rig.until(true, |rig| rig.agents.sender.role.pending_aborts() == 0);
+    let role = &rig.agents.sender.role;
+    assert_eq!(role.last_abort_bytes(), None);
+    let sender = role.counters();
+    assert_eq!(
+        (sender.aborts_sent, sender.aborts_interrupted),
+        (0, 1),
+        "{sender:?}"
+    );
+    rig.round(true);
+    assert_eq!(abort_reports(&rig), vec![]);
+}
+
 /// H8 finding 5: an unacknowledged abort is resent identically on the
 /// backoff, an ACK that does not match it is dropped, and at its expiry
 /// the session is reported interrupted and the record retired.
@@ -10902,8 +11050,9 @@ fn open_guard_spec() -> (
 /// H8 GRD-17, ABT-15, RNG-6 with real guarded publications: the sender
 /// holds one publication, so its abort table holds one abort. Publication
 /// A's guard closes; its signed abort is pending (no receiver trusts the
-/// authority, so no ACK comes) and stays so after A is removed: the table
-/// is exhausted by a real abort. Publication B's guard then closes. B is
+/// authority, so no ACK comes) until A's session is removed, which settles
+/// it as interrupted and frees its room. The table is then filled again,
+/// and publication B's guard closes. B is
 /// terminal at once all the same (`auth.aborted`), with no room taken:
 /// its interruption is recorded on its own record and counted, its end is
 /// reported for retirement naming its incarnation, and it cannot
@@ -10920,7 +11069,7 @@ fn an_exhausted_abort_table_still_makes_the_close_terminal() {
     let (mut rig, word_a, b) = guarded_abort_rig_tuned(false, true, Some(one_publication));
     rig.agents.sender.role.set_abort_expiry(u64::MAX / 4);
     assert_eq!(rig.agents.sender.role.abort_capacity(), 1);
-    // A's abort fills the table, and outlives A's removal.
+    // A's abort fills the table, and goes with A's session.
     close_guard(&mut rig, &word_a);
     rig.until(true, |rig| rig.agents.sender.role.pending_aborts() == 1);
     let a = rig.publisher;
@@ -10950,9 +11099,11 @@ fn an_exhausted_abort_table_still_makes_the_close_terminal() {
     rig.until(true, |rig| rig.agents.sender.role.outbound(0).is_none());
     assert_eq!(
         rig.agents.sender.role.pending_aborts(),
-        1,
-        "A's abort stays"
+        0,
+        "A's abort goes with its session"
     );
+    assert_eq!(rig.agents.sender.role.counters().aborts_interrupted, 1);
+    rig.agents.sender.role.fill_aborts();
     // Publication B, guarded and signing, on its own endpoint.
     let other = Identity {
         driver_id: [8, 9],

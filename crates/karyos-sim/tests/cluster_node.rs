@@ -468,18 +468,18 @@ fn test_cluster_node_a_crash_after_publishing_an_install_restarts_on_the_snapsho
 
 /// The Archive's hold one node reads, switched by the test.
 #[derive(Clone)]
-struct Switch(std::rc::Rc<std::cell::Cell<HoldState>>);
+struct Switch(std::sync::Arc<std::sync::Mutex<HoldState>>);
 
 impl karyos_cluster::log::HoldSource for Switch {
     fn hold_state(&self) -> HoldState {
-        self.0.get()
+        *self.0.lock().unwrap()
     }
 }
 
 #[test]
 fn test_cluster_node_an_install_under_the_archive_hold_is_taken_once_the_hold_clears() {
     let switches: Vec<Switch> = (0..3)
-        .map(|_| Switch(std::rc::Rc::new(std::cell::Cell::new(HoldState::None))))
+        .map(|_| Switch(std::sync::Arc::new(std::sync::Mutex::new(HoldState::None))))
         .collect();
     let (mut sim, clients) = cluster(0xC6, 3, vec![values(&[1])], |id, server| {
         compacting(server).with_hold(Box::new(switches[id as usize].clone()))
@@ -487,7 +487,7 @@ fn test_cluster_node_an_install_under_the_archive_hold_is_taken_once_the_hold_cl
     run_until(&mut sim, "the first answer", |sim| all_done(sim, &clients));
     let (_, lagging) = lag_behind_the_purge(&mut sim, 3, 20);
     let before = server(&sim, lagging).snapshots().to_vec();
-    switches[lagging as usize].0.set(HoldState::Held);
+    *switches[lagging as usize].0.lock().unwrap() = HoldState::Held;
     sim.restart(lagging).unwrap();
     sim.run_for(3_000).unwrap();
     // Held: nothing published, nothing installed, still up.
@@ -495,7 +495,7 @@ fn test_cluster_node_an_install_under_the_archive_hold_is_taken_once_the_hold_cl
     assert!(node.is_up());
     assert_eq!(node.snapshots(), &before[..]);
     assert_eq!(held(&sim, lagging), 1);
-    switches[lagging as usize].0.set(HoldState::None);
+    *switches[lagging as usize].0.lock().unwrap() = HoldState::None;
     run_until(&mut sim, "the install once the hold cleared", |sim| {
         held(sim, lagging) == 21
     });

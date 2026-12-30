@@ -452,7 +452,7 @@ fn next_event(
     service: &mut Service,
 ) -> u64 {
     match next_delivery(gateway, client, other, service) {
-        Dispatched::Event { group_seq } => group_seq,
+        Dispatched::Event { group_seq, .. } => group_seq,
         unrecorded => panic!("the event was not recorded: {unrecorded:?}"),
     }
 }
@@ -1044,8 +1044,14 @@ fn a_product_against_karyosd_records_payloads_inline_up_to_max_inline() {
     assert_eq!(
         run.dispatched,
         [
-            Dispatched::Event { group_seq: 1 },
-            Dispatched::Event { group_seq: 2 }
+            Dispatched::Event {
+                group_seq: 1,
+                complete: true
+            },
+            Dispatched::Event {
+                group_seq: 2,
+                complete: true
+            }
         ]
     );
     // The journal: the first payload inline, whole; the second
@@ -1080,7 +1086,13 @@ fn a_product_against_karyosd_with_a_smaller_event_budget_records_a_max_inline_pa
     );
     assert_eq!(
         run.dispatched,
-        [Dispatched::Uncaptured, Dispatched::Event { group_seq: 2 }]
+        [
+            Dispatched::Uncaptured,
+            Dispatched::Event {
+                group_seq: 2,
+                complete: true
+            }
+        ]
     );
     assert_eq!(run.gaps, [(1, 1, GapReason::BudgetExceeded)]);
     assert_eq!(

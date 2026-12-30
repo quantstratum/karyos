@@ -1071,6 +1071,8 @@ impl WireKeys {
                     authority_id,
                 );
                 abort.file_epoch = Some(file.file_epoch);
+                // The guard its aborts name: without it none is sent.
+                auth.abort_guard = channel.authority.map_or(0, |bound| bound.guard_id);
                 Some(abort)
             }
         };

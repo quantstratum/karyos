@@ -113,7 +113,7 @@ struct Driver {
 impl Driver {
     fn new(entries: usize, log: usize, ring: usize) -> Self {
         Self {
-            mirror: trace_mirror(entries, log, ring).unwrap(),
+            mirror: trace_mirror(entries, log, ring, 4).unwrap(),
             entries: vec![None; entries],
             next_sequence: 1,
         }

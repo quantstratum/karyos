@@ -313,6 +313,10 @@ pub struct DriverConfig {
     pub trace_drain_budget: usize,
     /// Records of the trace mirror's ring.
     pub trace_mirror_records: usize,
+    /// Records of the realtime evidence in the trace mirror's region
+    /// (ADR-0153): about one each second, more with clock sets. A reader that
+    /// is slower than the ring is told what it lost.
+    pub trace_evidence_records: usize,
     /// Guards configured at once (`quantstratum-docs:
     /// karyos/design/guards-and-abort.md`).
     pub max_guards: usize,
@@ -333,7 +337,13 @@ pub struct DriverConfig {
     /// the clock reading of the guard's last check to the return of the send:
     /// a handoff that takes longer, or returns at or past its batch's
     /// cutoff, is a late exposure, and the driver latches. The time for which
-    /// the host stops the sender in between counts. Nonzero.
+    /// the host stops the sender in between counts. Every frame of the
+    /// publication is judged: DATA, repairs, heartbeats, and controls such as an
+    /// ANNOUNCE or an ERR (karyos#1735). Its SESSION_ABORT is not,
+    /// nor is what a receiver sends. One late handoff latches **every** managed guard
+    /// of the driver, however long their leases still are. Each has to be
+    /// recovered, and a publication that its guard stopped does not start again.
+    /// Nonzero.
     pub managed_handoff_bound: u64,
     /// Late exposures within [`DriverConfig::managed_breach_window`] at
     /// which a managed guard is disabled: its reopens are refused until the
@@ -420,6 +430,7 @@ impl DriverConfig {
             && self.network_journal_records.is_power_of_two()
             && self.trace_drain_budget > 0
             && self.trace_mirror_records > 0
+            && self.trace_evidence_records > 0
             && self.cutover_deadline > 0
             && self.startup_timeout > 0
             && self.max_stream_bytes != Some(0)
@@ -510,6 +521,7 @@ impl Default for DriverConfig {
             network_journal_records: 4096,
             trace_drain_budget: 1024,
             trace_mirror_records: 4096,
+            trace_evidence_records: 4096,
             max_guards: 16,
             guard_walker_budget: 1024,
             guard_audit_records: 1024,
@@ -1564,6 +1576,10 @@ pub struct EmbeddedDriver<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// fails, as a walker short of a spare slot does.
     #[cfg(test)]
     pub(crate) guard_lane_fault: Option<usize>,
+    /// Tests: takes a guard with a manual list of destinations, which no call
+    /// takes yet (karyos#1702).
+    #[cfg(test)]
+    pub(crate) guarded_destinations: bool,
     /// Test only (karyos#1479): probe invoked right after
     /// `announce_image(..., false)` in `ImageEvent::Retiring`, after the
     /// image's lanes are sealed and before retirement completion.
@@ -1938,6 +1954,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                         config.max_trace_journals,
                         config.trace_recycle_log_entries,
                         config.trace_mirror_records,
+                        config.trace_evidence_records,
                     )
                     .map_err(|_| DriverError::InvalidConfig)?;
                     (
@@ -2117,6 +2134,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             diagnostics,
             trace_journals: crate::trace_journals::TraceJournals::new(
                 mirror,
+                driver_id,
                 config.max_trace_journal_bytes,
                 config.max_network_journal_bytes,
                 config.trace_drain_budget,
@@ -2144,6 +2162,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             guard_senders: crate::guard_ack::GuardSenders::new(config.max_guard_senders),
             #[cfg(test)]
             guard_lane_fault: None,
+            #[cfg(test)]
+            guarded_destinations: false,
             #[cfg(test)]
             after_retire_announce: None,
             binding_exports: Vec::new(),
@@ -2340,6 +2360,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         );
     }
 
+    /// Measures the realtime evidence when it is time to (ADR-0153).
     /// Runs a positions sampling pass when `position_sample_interval` has
     /// elapsed (`quantstratum-docs: karyos/design/observability-and-tools.md`),
     /// with a read of the network backend's own counters before it, outside
@@ -2347,6 +2368,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     fn sample_positions(&mut self) {
         let now = karyos_sys::host_clock::host_monotonic_ns();
         self.counters.set(Event::ConductorDutyAt, now);
+        self.trace_journals.measure_realtime(now);
         if self
             .positions
             .due(now, self.config.position_sample_interval)
@@ -4266,9 +4288,15 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`DriverError::PositionsExhausted`] and, for a lane of a network
     /// publication between incarnations after a guard reopen,
     /// [`DriverError::QuarantinedAlias`]: retryable, at its `until_ns`. The
-    /// first call after the reopen removes the old incarnation's session;
-    /// the call past the alias's quarantine adds the next one, every lane
-    /// at once (see [`EmbeddedDriver::reopen_guard`]). Nothing is taken on
+    /// first call after the reopen removes the old incarnation's session,
+    /// unless the close has ended it already (an authenticated channel); the
+    /// call past the alias's quarantine adds the next one, every lane
+    /// at once (see [`EmbeddedDriver::reopen_guard`]). An add that this call
+    /// refuses, for a full command ring or an endpoint without room, say, is
+    /// tried again by the next call, with the same destinations and
+    /// quarantines. One that the sender refuses later is not: the publication
+    /// is then `Refused`, as after a first add. [`DriverError::DestinationsLost`]
+    /// is final: the publication can only be removed. Nothing is taken on
     /// error.
     pub fn publication(
         &mut self,
@@ -4625,6 +4653,24 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.swap_incarnation(handle, plan, fresh)
     }
 
+    /// Starts the reincarnation of each publication whose session its guard's
+    /// close has ended: the old session is removed, and the rest waits for the
+    /// guard to open, however long, or for the removal of the publication.
+    fn keep_closed_publications(&mut self) {
+        while let Some(registration) = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::pop_closed_session)
+        {
+            let closes = self.publication_journal_closes(registration);
+            if let Some(net) = self.net.as_mut() {
+                // Refused only once the network ended, and nothing changes
+                // then: `publication()` says so.
+                let _ = net.start_reincarnation(registration, registration, closes);
+            }
+        }
+    }
+
     /// The next incarnation of a guarded stream a guard close sealed, once
     /// its guard is open again, with every check of
     /// `reincarnate_if_reopened` done; `None` for a stream left as it is.
@@ -4813,6 +4859,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                     });
                 }
                 return Err(DriverError::QuarantinedAlias { stream, until_ns });
+            }
+            Some(crate::net::ReincarnationPhase::DestinationsLost) => {
+                return Err(DriverError::DestinationsLost { stream });
             }
             Some(crate::net::ReincarnationPhase::Ready { swapped }) => Some(swapped),
             None => None,
@@ -6206,6 +6255,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         );
         let not_apart = net.channels_not_apart();
         self.capabilities.set_not_apart(not_apart);
+        self.keep_closed_publications();
         // Subscriptions created since the last cycle learn of the images
         // already there first; the cycle's image events then go to every
         // announced subscription, so none is told twice.
@@ -7252,6 +7302,7 @@ fn heap_mirror(
         config.max_trace_journals,
         config.trace_recycle_log_entries,
         config.trace_mirror_records,
+        config.trace_evidence_records,
     )
     .map_err(|_| DriverError::InvalidConfig)
 }

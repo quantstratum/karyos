@@ -180,14 +180,15 @@ fn a_step_answers_four_probes_and_refuses_the_fifth() {
         }
     }
     assert_eq!((states, limits), (MAX_PROBES_PER_STEP, 1));
-    for bad_version in [VERSION + 1, 7] {
+    for bad_version in [VERSION + 1, 7, 8] {
         let socket = sent(
             &dir,
             &encode(&Message::ProbeHello {
                 version: bad_version,
             }),
         );
-        // Refused, stating this driver's version (karyos#879, karyos#1497).
+        // Refused, stating this driver's version (karyos#879, karyos#1497,
+        // karyos#1726).
         let refusal = answer(&mut driver, &socket).0;
         assert!(matches!(
             refusal,

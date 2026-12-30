@@ -468,6 +468,7 @@ fn capability_names_are_closed_in_v1_and_extensible() {
             "journal-history",
             "journal-append",
             "cluster-view",
+            "trace-calibrations",
             "cluster-state",
             "archive-state"
         ]
@@ -975,6 +976,66 @@ fn an_export_page_states_the_refused_network_journals() {
     );
     page.network_journals_refused.attach = Some(1);
     assert!(trace_export(&page).contains(r#"{"attach":1,"before":2,"after":3}"#));
+}
+
+/// karyos#1726: a page of the realtime evidence, member by member.
+#[test]
+fn a_calibrations_page_is_written_as_the_api_states_it() {
+    use crate::api::{CalibrationCollection, CalibrationEntry, CalibrationPage};
+    use crate::api::{ExportLoss, LossReason};
+    use karyos_trace::clocks::realtime::GapReason;
+
+    let mut page = CalibrationPage {
+        epoch: 0xff,
+        version: 1,
+        from: 2,
+        lost: vec![ExportLoss {
+            first: 2,
+            last: 3,
+            reason: LossReason::Overwritten,
+        }],
+        records: vec![
+            CalibrationEntry::Segment {
+                seq: 4,
+                words: core::array::from_fn(|index| index as u64),
+            },
+            CalibrationEntry::Gap {
+                seq: 5,
+                first: 10,
+                last: 20,
+                reason: GapReason::ClockSet,
+            },
+        ],
+        next: 6,
+        head: 9,
+        covered_to: Some(20),
+        collection: CalibrationCollection::Running,
+        host_epoch: Some(u64::MAX),
+    };
+    assert_eq!(
+        trace_calibrations(&page),
+        concat!(
+            r#"{"epoch":"000000000000000000000000000000ff","version":1,"from":2,"#,
+            r#""lost":[{"first":2,"last":3,"reason":"overwritten"}],"records":["#,
+            r#"{"seq":4,"kind":"segment","words":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]},"#,
+            r#"{"seq":5,"kind":"gap","first":10,"last":20,"reason":"clock_set"}],"#,
+            r#""next":6,"head":9,"covered_to":20,"collection":"running","#,
+            r#""host_epoch":18446744073709551615}"#
+        )
+    );
+    (page.lost, page.records) = (Vec::new(), Vec::new());
+    (page.covered_to, page.host_epoch) = (None, None);
+    for (collection, name) in [
+        (CalibrationCollection::Ended, "ended"),
+        (CalibrationCollection::Unsupported, "unsupported"),
+        (CalibrationCollection::NoDetector, "no_detector"),
+    ] {
+        page.collection = collection;
+        let end = format!(
+            r#""lost":[],"records":[],"next":6,"head":9,"covered_to":null,"collection":"{name}","host_epoch":null}}"#
+        );
+        assert!(trace_calibrations(&page).ends_with(&end));
+    }
 }
 
 /// R-CORE-40 (karyos#741): a clocks read, each clock with its epoch and

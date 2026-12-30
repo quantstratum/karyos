@@ -34,6 +34,7 @@ use super::*;
 use crate::agents::test_backend::{OnDrop, scripted};
 
 mod completions;
+mod ended;
 
 /// A call that the backend, a seat or a half got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -168,6 +169,8 @@ pub(crate) struct KeptSlots {
 pub(crate) struct Device {
     /// What happens to the next repair.
     pub(crate) repair_fault: Option<RepairFault>,
+    /// So does each one after it.
+    pub(crate) again: bool,
     /// The word of the guard that a [`RepairFault::Denied`] closes.
     pub(crate) closes: Option<Arc<karyos_client::HeapWords>>,
     /// The cell of its gate, and what it says once the gate has denied and before the
@@ -367,13 +370,18 @@ impl Device {
 }
 
 /// An item that a reset or a retirement returns.
-fn unsent(token: u64) -> TxEntry {
+pub(crate) fn unsent(token: u64) -> TxEntry {
+    unsent_of(NonZeroU64::MIN, token)
+}
+
+/// The same of the submission `sequence`.
+pub(crate) fn unsent_of(sequence: NonZeroU64, token: u64) -> TxEntry {
     TxEntry {
         ticket: TxTicket::new(SubmissionId::new(
             InstanceId::FIRST,
             BackendEpoch::FIRST,
             0,
-            NonZeroU64::MIN,
+            sequence,
         )),
         token: SenderToken::new(token),
         len: 1,
@@ -754,7 +762,10 @@ impl<O: SocketOps + Send + 'static> LocalHalf<SocketsTx<O>> {
         if !device.repairs.contains(&(instance, queue)) {
             return None;
         }
-        let fault = device.repair_fault.take()?;
+        let fault = device.repair_fault?;
+        if !device.again {
+            device.repair_fault = None;
+        }
         device.faulted.push((instance, queue, fault));
         Some(fault)
     }
@@ -804,22 +815,27 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
             return self.blocked(request, gate, report);
         }
         if fault == Some(RepairFault::Unknown) {
+            let _ = self.used().flush(request, &mut Asks(gate), report);
+            let entry = TxEntry {
+                outcome: TxItemOutcome::Unknown,
+                ..report.pop_front().unwrap()
+            };
             let mut taken = TxReport::new();
             let _ = self
                 .used()
                 .cancel_pending(request.queue, &mut taken)
                 .unwrap();
-            let entry = TxEntry {
-                outcome: TxItemOutcome::Unknown,
-                ..taken.pop_front().unwrap()
-            };
             report.writer().unwrap().push(entry).unwrap();
             outcome.stop = FlushStop::Exposed;
             return outcome;
         }
         if fault.is_some_and(RepairFault::closes) {
-            let word = self.device.lock().unwrap().closes.take().unwrap();
-            let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
+            let mut device = self.device.lock().unwrap();
+            let word = device.closes.take();
+            assert!(word.is_some() || device.again, "{fault:?}: no guard");
+            if let Some(word) = word {
+                let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
+            }
         }
         let queue = (self.half.capabilities().instance, request.queue);
         if self.device.lock().unwrap().refuses(queue) {

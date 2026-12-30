@@ -99,14 +99,21 @@ fn every_region_kind_is_created_at_its_extracted_size() {
             karyos_sys::diag::guard_audit_structure_length(capacity),
         );
     }
-    for (entries, log, capacity) in [(1, 1, 1), (16, 64, 4096)] {
-        let mirror =
-            karyos_sys::trace_mirror::trace_mirror_in(INSTANCE, id(), entries, log, capacity)
-                .unwrap();
+    for (entries, log, capacity, evidence) in [(1, 1, 1, 1), (4, 4, 8, 4095), (16, 64, 4096, 4096)]
+    {
+        let mirror = karyos_sys::trace_mirror::trace_mirror_in(
+            INSTANCE,
+            id(),
+            entries,
+            log,
+            capacity,
+            evidence,
+        )
+        .unwrap();
         check(
             mirror.region().unwrap(),
             RegionKind::TraceMirror,
-            karyos_sys::trace_mirror::structure_length(entries, log, capacity),
+            karyos_sys::trace_mirror::structure_length(entries, log, capacity, evidence),
         );
     }
     for config in [
