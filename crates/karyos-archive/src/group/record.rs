@@ -835,6 +835,13 @@ pub enum Outcome {
     /// `ClientError` code, 1 to [`MAX_ERROR_CODE`]; `sub`, its inner
     /// error's variant (or the driver's refusal code), else 0; and its
     /// first two numeric fields, else 0.
+    ///
+    /// A field is a `u64`: an unsigned one zero-extended, a signed one
+    /// sign-extended in two's complement. Two are signed: the `errno` (an
+    /// `i32`) of `Sys`'s `Os` and the `key` (an `i64`, which can be
+    /// negative) of `Conflation`'s `KeyOutOfRange`, so a `key` of -1 is
+    /// `u64::MAX`. The codec cannot tell another encoding from another
+    /// value: the caller that fills the fields keeps this rule.
     Failed {
         /// The error's code.
         error: u16,

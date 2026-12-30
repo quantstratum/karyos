@@ -631,7 +631,8 @@ fn goldens() -> Vec<(Vec<u8>, GroupRecord<'static>)> {
 
 /// #382 review: a failure's encoding against the note's §5.1 table: the
 /// `Option<u64>` of `ViewClosed::ImageRetired` (sub 4) present and absent,
-/// and `Sys::Os`'s errno sign-extended (sub 13).
+/// and the two signed fields sign-extended: `Sys::Os`'s errno (sub 13) and
+/// `Conflation::KeyOutOfRange`'s key (sub 2, karyos#1741).
 #[test]
 fn failures_follow_the_table() {
     let failure = |error, sub, detail, detail2| {
@@ -673,6 +674,19 @@ fn failures_follow_the_table() {
     failure(20, 4, 0, 0);
     // Sys(Os { errno: -1 }): the i32, sign-extended.
     failure(11, 13, (-1i64).cast_unsigned(), 0);
+    // Conflation(KeyOutOfRange { key }): the i64's own 64 bits, written out.
+    // A key cut to 32 bits, or zero-extended from them, is another key: the
+    // last one is what -1 would become.
+    for (key, detail) in [
+        (-1i64, 0xFFFF_FFFF_FFFF_FFFF_u64),
+        (-7, 0xFFFF_FFFF_FFFF_FFF9),
+        (i64::MIN, 0x8000_0000_0000_0000),
+        (i64::MAX, 0x7FFF_FFFF_FFFF_FFFF),
+        (4_294_967_295, 0x0000_0000_FFFF_FFFF),
+    ] {
+        assert_eq!(key.cast_unsigned(), detail, "{key}");
+        failure(5, 2, detail, 0);
+    }
 }
 
 #[test]

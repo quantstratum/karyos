@@ -526,6 +526,50 @@ fn an_abort_is_checked_as_an_aborted_commit() {
     ));
 }
 
+/// A key outside the table that a conflated offer or claim was refused for
+/// comes back from the journal as the key it was, a negative one included
+/// (karyos#1741): the recording sign-extends it, and replay answers its
+/// 64 bits.
+#[test]
+fn a_refused_conflation_key_keeps_its_sign() {
+    // Conflation(KeyOutOfRange { key }), by the note's table.
+    let refused = |key: i64| Outcome::Failed {
+        error: 5,
+        sub: 2,
+        detail: key.cast_unsigned(),
+        detail2: 0,
+    };
+    for key in [-1, -7, i64::MIN, i64::MAX, 4_294_967_295] {
+        let records = [
+            outcome(0, Operation::Offer, refused(key), PAYLOAD),
+            outcome(1, Operation::Claim, refused(key), &[]),
+        ];
+        let mut answers = Vec::new();
+        assert_eq!(
+            replay(&records, |effects| {
+                answers.push(effects.offer(PublicationId(0), PAYLOAD));
+                let claimed = effects.claim(PublicationId(0), 8, &mut |_| panic!("refused"));
+                assert_eq!(claimed.commit, None);
+                answers.push(claimed.claim);
+            }),
+            Ok(())
+        );
+        let keys: Vec<i64> = answers
+            .iter()
+            .map(|answer| match answer {
+                Outcome::Failed {
+                    error: 5,
+                    sub: 2,
+                    detail,
+                    detail2: 0,
+                } => detail.cast_signed(),
+                other => panic!("not the refusal recorded: {other:?}"),
+            })
+            .collect();
+        assert_eq!(keys, [key, key]);
+    }
+}
+
 /// A claim's scratch is zeroed: bytes an earlier claim left are not
 /// digested as a later one's when its handler writes only part of it.
 #[test]
