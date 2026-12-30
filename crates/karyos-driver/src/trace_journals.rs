@@ -322,7 +322,10 @@ impl TraceJournals {
 
     /// Ends the realtime evidence, with the driver.
     pub(crate) fn end_realtime(&mut self) {
-        self.realtime.end(&mut self.mirror);
+        self.realtime.end(
+            karyos_sys::host_clock::host_monotonic_ns(),
+            &mut self.mirror,
+        );
     }
 
     /// The mirror's region, to grant it to tools; `None` on the heap.

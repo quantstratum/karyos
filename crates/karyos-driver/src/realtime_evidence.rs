@@ -12,11 +12,13 @@
 //!   as well: the notice stays until it is read.
 //! - **Segments** of about [`LENGTH`] follow each other. The offsets that fit
 //!   all counted readings of a segment are its uncertainty.
-//! - **Gaps.** A notice, a reading that no offset fits, a failed reading or a
-//!   failed detector ends the segment at its last counted reading. The gap goes
-//!   on until a reading of a newly started detector counts; one that lasts is
-//!   written about each [`LENGTH`], so that a consumer sees it. The realtime
-//!   epoch after it is a new one.
+//! - **Gaps.** A notice, a reading that no offset fits, one whose times go
+//!   back or do not fit their words, or a failed detector ends the segment at
+//!   its last counted reading. The gap goes on until a reading of a newly
+//!   started detector counts; one that lasts is written about each
+//!   [`LENGTH`], by the time of the driver's cycles, so that a consumer sees
+//!   it also when no reading succeeds. The realtime epoch after it is a new
+//!   one.
 //! - **Starting the detector.** Read the clocks, create and arm a new timer,
 //!   read the clocks again, check the timer. If it is clean and one offset fits
 //!   both, the second reading is the first that can count.
@@ -234,7 +236,7 @@ pub(crate) struct RealtimeEvidence<H: Host = SystemHost> {
     /// Why nothing is proved from `next` on, while no detector's reading
     /// counts.
     gap: Option<GapReason>,
-    /// The latest monotonic time read.
+    /// The latest monotonic time known: of a reading or of a cycle.
     seen: u64,
     /// The realtime epoch of the readings that count.
     epoch: u64,
@@ -284,16 +286,16 @@ impl<H: Host> RealtimeEvidence<H> {
             return;
         }
         self.measured = Some(now);
-        self.step(mirror);
+        self.step(now, mirror);
     }
 
-    /// Ends the collection: one more reading, then what is proved by then,
-    /// then the state. Nothing follows.
-    pub(crate) fn end(&mut self, mirror: &mut TraceMirror) {
+    /// Ends the collection at `now`, the host's monotonic time: one more
+    /// reading, then what is proved by then, then the state. Nothing follows.
+    pub(crate) fn end(&mut self, now: u64, mirror: &mut TraceMirror) {
         if !self.running {
             return;
         }
-        self.step(mirror);
+        self.step(now, mirror);
         self.running = false;
         if let Some(counted) = self.watch.take().and_then(|watch| watch.counted) {
             self.write_segment(counted, mirror);
@@ -302,7 +304,10 @@ impl<H: Host> RealtimeEvidence<H> {
         mirror.set_evidence_state(EvidenceState::Ended);
     }
 
-    fn step(&mut self, mirror: &mut TraceMirror) {
+    /// One reading at `now`. A gap goes on with that time also when no reading
+    /// succeeds.
+    fn step(&mut self, now: u64, mirror: &mut TraceMirror) {
+        self.seen = self.seen.max(now);
         if let Some(watch) = self.watch.take() {
             let fresh = watch.fresh;
             let Err(reason) = self.observe(watch, mirror) else {

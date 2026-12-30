@@ -119,6 +119,31 @@ fn main_and_alpha5_through_alpha8_refuse_admission_in_both_directions() {
     }
 }
 
+/// karyos#1726: the reason of a refusal is printed as it was observed, and
+/// main's protocol goes on. So each says which protocol main spoke then.
+#[test]
+fn an_observed_refusal_of_main_says_which_protocol_main_spoke() {
+    let matrix = matrix().unwrap();
+    let main = side_of(&matrix, "column:main").unwrap();
+    for column in ["0.1.0-alpha.2", "0.1.0-alpha.4", "0.1.0-alpha.5"] {
+        let other = side_of(&matrix, &format!("column:{column}")).unwrap();
+        for (from, to) in [(&main, &other), (&other, &main)] {
+            let decision = decide(&matrix, from, to);
+            let admission = decision
+                .surfaces
+                .iter()
+                .find(|surface| surface.surface == "admission")
+                .unwrap();
+            assert_eq!(admission.outcome, Outcome::Refuse);
+            assert!(
+                admission.reason.contains("while main spoke protocol "),
+                "{column}: {}",
+                admission.reason
+            );
+        }
+    }
+}
+
 /// A tuple without a column, or a field the matrix does not know, is not
 /// covered, never decided by a guess.
 #[test]

@@ -164,6 +164,11 @@ impl Bench {
         }
     }
 
+    fn end(&mut self) {
+        let now = self.world.borrow().now;
+        self.evidence.end(now, &mut self.mirror);
+    }
+
     fn records(&self) -> Vec<NumberedRecord> {
         let mut records = Vec::new();
         let scan = self.reader.scan_evidence(&mut 0, u64::MAX, |record| {
@@ -515,7 +520,7 @@ fn a_driver_that_gets_no_timer_at_its_start_writes_nothing() {
     assert_eq!(bench.state(), Some(EvidenceState::NoDetector));
     bench.change(|world| world.arms_fail = false);
     bench.run(30);
-    bench.evidence.end(&mut bench.mirror);
+    bench.end();
     assert_eq!(bench.records(), []);
     assert_eq!(bench.state(), Some(EvidenceState::NoDetector));
     assert_eq!(bench.world.borrow().armed, 0);
@@ -531,12 +536,54 @@ fn a_start_that_proves_nothing_is_tried_again() {
         short(&bench.records()),
         [Err(GapReason::Discontinuity), Ok(1)]
     );
-    // Without a reading there is no time to begin the gap at.
+    // The start alone has no time for a gap: the first cycle has.
     let mut bench = Bench::with(|world| world.reads_fail = true);
     assert_eq!(bench.state(), Some(EvidenceState::Running));
     bench.change(|world| world.reads_fail = false);
     bench.run(15);
     assert_eq!(short(&bench.records()), [Ok(1)]);
+}
+
+/// Readings that fail for long: the gap is stated about each second by the
+/// time of the driver's cycles, and what follows is a new epoch.
+#[test]
+fn readings_that_keep_failing_are_a_gap_each_second() {
+    let failed = Err(GapReason::ReadFailed);
+    let mut bench = Bench::new();
+    bench.run(15);
+    bench.change(|world| world.reads_fail = true);
+    for cycle in 1..=50 {
+        bench.run(1);
+        let covered = span(&bench.records().last().unwrap().record).1;
+        let now = bench.world.borrow().now;
+        assert!(now - covered <= LENGTH + INTERVAL, "{cycle}");
+    }
+    let records = bench.records();
+    assert_eq!(short(&records)[..2], [Ok(1); 2]);
+    assert_eq!(short(&records)[2..], [failed; 5]);
+    bench.change(|world| world.reads_fail = false);
+    bench.run(15);
+    assert_eq!(short(&bench.records())[7..], [failed, Ok(2)]);
+
+    // Up to the close.
+    let mut bench = Bench::new();
+    bench.run(5);
+    bench.change(|world| world.reads_fail = true);
+    bench.run(50);
+    let now = bench.world.borrow().now + 7;
+    bench.evidence.end(now, &mut bench.mirror);
+    let records = bench.records();
+    assert_eq!(short(&records)[0], Ok(1));
+    assert_eq!(short(&records)[1..], [failed; 6]);
+    assert_eq!(span(&records[6].record).1, now);
+    assert_eq!(bench.state(), Some(EvidenceState::Ended));
+
+    // From the start on, and never a reading.
+    let mut bench = Bench::with(|world| world.reads_fail = true);
+    bench.run(50);
+    let records = bench.records();
+    assert_eq!(short(&records), [failed; 4]);
+    assert_eq!(span(&records[0].record).0, BEGIN + 95 + INTERVAL);
 }
 
 /// The end writes what is proved by then, before it states the end.
@@ -545,7 +592,7 @@ fn the_end_writes_what_is_proved_and_then_says_so() {
     let mut bench = Bench::new();
     bench.run(15);
     let before = bench.world.borrow().now;
-    bench.evidence.end(&mut bench.mirror);
+    bench.end();
     let records = bench.records();
     assert_eq!(short(&records), [Ok(1), Ok(1)]);
     assert!(before - span(&records[1].record).1 < 200);
@@ -561,7 +608,7 @@ fn the_end_writes_what_is_proved_and_then_says_so() {
         world.arms_fail = true;
     });
     bench.run(3);
-    bench.evidence.end(&mut bench.mirror);
+    bench.end();
     assert_eq!(short(&bench.records()), [Ok(1), Err(GapReason::ClockSet)]);
 }
 
@@ -610,6 +657,14 @@ fn a_monotonic_clock_that_goes_back_is_a_failed_reading() {
         short(&bench.records())[..2],
         [Ok(1), Err(GapReason::ReadFailed)]
     );
+
+    // An end before the clock is back where it was: the time that was read
+    // already is still stated.
+    let mut bench = Bench::new();
+    bench.run(5);
+    bench.change(|world| world.now -= 3 * INTERVAL);
+    bench.end();
+    assert_eq!(short(&bench.records()), [Ok(1), Err(GapReason::ReadFailed)]);
 }
 
 #[test]
@@ -646,9 +701,9 @@ fn this_hosts_clocks_give_a_segment() {
     assert_eq!(reader.evidence_state(), Some(EvidenceState::Running));
     for _ in 0..3 {
         std::thread::sleep(std::time::Duration::from_millis(5));
-        evidence.step(&mut mirror);
+        evidence.step(karyos_sys::host_clock::host_monotonic_ns(), &mut mirror);
     }
-    evidence.end(&mut mirror);
+    evidence.end(karyos_sys::host_clock::host_monotonic_ns(), &mut mirror);
     let mut records = Vec::new();
     reader.scan_evidence(&mut 0, u64::MAX, |record| {
         records.push(RealtimeRecord::decode(record.words).unwrap());
@@ -666,7 +721,7 @@ fn another_platform_is_unsupported_and_writes_nothing() {
     let mut mirror = trace_mirror(1, 1, 1, 8).unwrap();
     let mut evidence = RealtimeEvidence::start(SystemHost, DRIVER, &mut mirror);
     evidence.measure(u64::MAX, &mut mirror);
-    evidence.end(&mut mirror);
+    evidence.end(karyos_sys::host_clock::host_monotonic_ns(), &mut mirror);
     let reader = mirror.reader();
     assert_eq!(reader.evidence_state(), Some(EvidenceState::Unsupported));
     assert_eq!(reader.evidence_bounds().unwrap().next, 0);
@@ -728,9 +783,12 @@ proptest! {
                 Event::Pace(pace) => bench.change(|world| world.pace = pace),
             }
         }
-        let _ = bench.records();
         prop_assert_eq!(bench.state(), Some(EvidenceState::Running));
-        bench.evidence.end(&mut bench.mirror);
+        // Whatever still fails, the records follow the time.
+        bench.run(20);
+        let covered = span(&bench.records().last().unwrap().record).1;
+        prop_assert!(bench.world.borrow().now - covered <= LENGTH + 3 * INTERVAL);
+        bench.end();
         let _ = bench.records();
     }
 }

@@ -32,7 +32,8 @@ pub enum GapReason {
     ClockSet,
     /// No single offset fits the readings.
     Discontinuity,
-    /// A clock could not be read.
+    /// A reading has a time that goes back, or one that does not fit its word,
+    /// such as a `CLOCK_REALTIME` before 1970.
     ReadFailed,
     /// The notice of clock sets failed.
     DetectorFailed,
