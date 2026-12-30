@@ -94,6 +94,14 @@
 //!   positions are the highest position submitted on any route, and the
 //!   work in flight counts every route's.
 //!
+//! - **Destinations.** A publication over several destinations (ADR-0151) has
+//!   one gate over all of them, in the submodule `seats`: each destination has
+//!   a seat, a ring of heads for each lane as a route has, and everything that
+//!   leaves for it asks this gate. The copies of a datagram share one charge
+//!   and are not atomic: a close between two of them denies the later one. A
+//!   position that any copy may have reached is `Unknown` in the frontier, never
+//!   submitted, because copies at different destinations prove no message.
+//!
 //! The gate and its sender stay in step through [`GuardGate::stage`] and
 //! [`GuardGate::reopen`] (or [`GuardGate::stage_copy`] and
 //! [`GuardGate::reopen_route`] over routes), which act on both; the sender
@@ -524,15 +532,19 @@ impl LaneFrontier {
         }
     }
 
-    /// A copy of `head` was staged.
-    fn staged(&mut self, head: &GateHead) {
+    /// A copy of `head` was staged. `note_unsent`: the lane keeps a note of
+    /// what has not provably left. Over several destinations it keeps none, and
+    /// every repair is checked ([`GuardGate::unsent`]).
+    fn staged(&mut self, head: &GateHead, note_unsent: bool) {
         // Positions read and never staged (a commit that failed): no first
         // send covers them, only a repair.
         if head.start > self.next {
             self.unknown_hi = self.unknown_hi.max(head.start);
         }
         self.next = head.end;
-        self.unsent.read(head.end);
+        if note_unsent {
+            self.unsent.read(head.end);
+        }
         self.unpaid.read(head.end);
         self.staged_hi = self.staged_hi.max(head.end);
         // A rewind stages the returned datagrams again: each one covered
@@ -550,31 +562,34 @@ impl LaneFrontier {
 struct State {
     lane: Lane,
     epoch: u64,
-    /// One ring per route, in that route's order.
+    /// One ring per route, or per seat, in its order.
     heads: Vec<VecDeque<Head>>,
     /// The positions the rings hold, in position order.
     charges: VecDeque<Charge>,
     bound: usize,
     aborting: Option<AbortCause>,
-    /// Per route, heads that left with an unproven exposure (`Unknown`), in
-    /// flight until the control path resolves them with a reopen.
+    /// Per route or seat, heads that left with an unproven exposure
+    /// (`Unknown`), in flight until the control path resolves them with a
+    /// reopen.
     unknown: Vec<u64>,
+    /// The last charge is of a datagram that its destinations still get: the
+    /// read holds it as a copy does ([`GuardGate::read`]).
+    reading: bool,
     /// Its submission frontier.
     frontier: LaneFrontier,
 }
 
 impl State {
-    /// The position of the next head with `ticket` on some route. Not always
-    /// the lowest position held: a route that lags may still hold one that
-    /// another route sent.
-    fn charge_of(&self, ticket: TxTicket) -> Option<&Charge> {
-        let end = self
-            .heads
-            .iter()
-            .filter_map(VecDeque::front)
-            .find(|entry| entry.ticket == ticket)?
-            .head
-            .end;
+    /// The position of the next head with `ticket`, at `seat` or on some
+    /// route. Not always the lowest position held: a route that lags may still
+    /// hold one that another route sent.
+    fn charge_of(&self, ticket: TxTicket, seat: Option<usize>) -> Option<&Charge> {
+        let own = |entry: &&Head| entry.ticket == ticket;
+        let next = match seat {
+            Some(seat) => self.heads.get(seat)?.front().filter(own),
+            None => self.heads.iter().filter_map(VecDeque::front).find(own),
+        };
+        let end = next?.head.end;
         // In position order, and most often the first.
         match self.charges.front() {
             Some(charge) if charge.head.end == end => Some(charge),
@@ -590,6 +605,20 @@ impl State {
 }
 
 impl Charge {
+    /// `head` with one holder; `paid`: it was paid for before.
+    const fn new(head: GateHead, paid: bool) -> Self {
+        Self {
+            head,
+            holders: 1,
+            charged: false,
+            advance: 0,
+            exempt: paid,
+            sent: false,
+            submitted: false,
+            maybe_sent: false,
+        }
+    }
+
     /// What the bucket pays next for it, in bytes and messages, and whether
     /// that is all it still owes. No more messages than the burst at once.
     fn payment(&self, limiter: &RateLimiter) -> (u64, u64, bool) {
@@ -791,6 +820,9 @@ pub struct GuardGate {
     word: Arc<dyn SharedWords>,
     cell: Arc<AppliedEpoch>,
     lanes: Vec<State>,
+    /// The seats of a publication over several destinations; `None` on one
+    /// path and over redundant ones.
+    seats: Option<seats::Seats>,
     /// The publication's bucket, shared by its lanes.
     limiter: Option<RateLimiter>,
     /// A repair waits for the rate: first sends wait behind it, on every
@@ -960,6 +992,7 @@ impl GuardGate {
                     bound: lane.bound,
                     aborting: None,
                     unknown: vec![0; routes],
+                    reading: false,
                     frontier: LaneFrontier::default(),
                 })
             })
@@ -968,6 +1001,7 @@ impl GuardGate {
             word,
             cell,
             lanes,
+            seats: None,
             limiter: rate.map(|policy| RateLimiter::new(policy, now)),
             repair_waits: false,
             control: None,
@@ -1043,16 +1077,17 @@ impl GuardGate {
                 cell.publish(state.lane, current);
                 frontier.published = Some(current);
             }
-            let settled = state.heads.iter().flatten().all(|entry| !entry.exposed);
+            if frontier.finished {
+                continue;
+            }
+            let settled = || state.heads.iter().flatten().all(|entry| !entry.exposed);
             let reason = match (forced, state.aborting) {
                 (Some(reason), _) => Some(reason),
-                (None, Some(AbortCause::Guard)) if settled => Some(REASON_GUARD_CLOSED),
-                (None, Some(AbortCause::Fault)) if settled => Some(REASON_PUBLICATION_FAULT),
+                (None, Some(AbortCause::Guard)) if settled() => Some(REASON_GUARD_CLOSED),
+                (None, Some(AbortCause::Fault)) if settled() => Some(REASON_PUBLICATION_FAULT),
                 (None, _) => None,
             };
-            if let Some(reason) = reason
-                && !frontier.finished
-            {
+            if let Some(reason) = reason {
                 // The reasons are nonzero constants below the superseded
                 // bit, and the lane is the gate's own: never refused.
                 let _ = cell.finish(state.lane, reason);
@@ -1432,6 +1467,9 @@ impl GuardGate {
                 let GateHead { start, end, .. } = entry.head;
                 let fate = if entry.exposed {
                     frontier.unpaid.take(start, end);
+                    if self.seats.is_some() {
+                        frontier.unknown_hi = frontier.unknown_hi.max(end);
+                    }
                     frontier.left_hi = frontier.left_hi.max(end);
                     Fate::MaybeSent
                 } else {
@@ -1454,13 +1492,24 @@ impl GuardGate {
     /// later exposure, and a submission the backend still reports keeps
     /// its position counted (`left`) but not its refunded charge, so the
     /// bucket errs generous by at most the heads in flight at the close.
+    ///
+    /// Over several destinations such a head keeps its charge (ADR-0151,
+    /// section 6): its report, or what takes it back, decides.
     fn abort(&mut self, index: usize, cause: AbortCause) {
+        let seated = self.seats.is_some();
         if let Some(state) = self.lanes.get_mut(index)
             && state.aborting.is_none()
         {
             state.aborting = Some(cause);
             for charge in &mut state.charges {
-                if !charge.sent {
+                let end = charge.head.end;
+                let exposed = seated
+                    && state
+                        .heads
+                        .iter()
+                        .flatten()
+                        .any(|entry| entry.exposed && entry.head.end == end);
+                if !charge.sent && !exposed {
                     refund(&mut self.limiter, charge);
                 }
             }
@@ -1495,7 +1544,11 @@ impl GuardGate {
     /// close effective.
     #[must_use]
     pub fn in_flight(&self) -> Option<u64> {
-        self.lanes.iter().try_fold(0u64, |total, state| {
+        let departed = self
+            .seats
+            .as_ref()
+            .map_or(Some(0), seats::Seats::departed)?;
+        self.lanes.iter().try_fold(departed, |total, state| {
             state
                 .heads
                 .iter()
@@ -1601,6 +1654,15 @@ impl GuardGate {
         self.handoff.bound = handoff_bound;
     }
 
+    /// Tests: `from` to `to` of `lane` has not provably left, as when the
+    /// backend dropped it.
+    #[cfg(test)]
+    pub(crate) fn note_unsent(&mut self, lane: usize, (from, to): (u64, u64)) {
+        if let Some(state) = self.lanes.get_mut(lane) {
+            state.frontier.unsent.ranges = vec![(from, to)];
+        }
+    }
+
     /// Tests: the clock a managed gate's check reads.
     #[cfg(test)]
     pub(crate) fn set_lease_clock(&mut self, clock: fn() -> u64) {
@@ -1667,18 +1729,9 @@ impl State {
                     charge.holders = holders;
                 }
             }
-            _ => self.charges.push_back(Charge {
-                head,
-                holders: 1,
-                charged: false,
-                advance: 0,
-                exempt: paid,
-                sent: false,
-                submitted: false,
-                maybe_sent: false,
-            }),
+            _ => self.charges.push_back(Charge::new(head, paid)),
         }
-        self.frontier.staged(&head);
+        self.frontier.staged(&head, true);
     }
 }
 
@@ -1707,10 +1760,15 @@ impl SenderGate for GuardGate {
             return self.fault(None);
         };
         let State { heads, charges, .. } = state;
+        let seats = &mut self.seats;
         let ring = candidate.tokens.first().and_then(|first| {
-            heads
-                .iter_mut()
-                .find(|ring| ring.front().is_some_and(|entry| entry.head.token == *first))
+            let next = |ring: &&mut VecDeque<Head>| {
+                ring.front().is_some_and(|entry| entry.head.token == *first)
+            };
+            match seats {
+                Some(seats) => heads.get_mut(seats.at()).filter(next),
+                None => heads.iter_mut().find(next),
+            }
         });
         let Some(ring) = ring else {
             return self.fault(Some(index));
@@ -1741,10 +1799,18 @@ impl SenderGate for GuardGate {
                 match limiter.as_mut() {
                     None => charge.exempt = true,
                     Some(limiter) => {
-                        let waits = self.repair_waits && !charge.is_paid(limiter);
+                        let end = charge.head.end;
+                        let behind = seats.as_ref().is_some_and(|seats| seats.behind(index, end));
+                        let waits = (self.repair_waits || behind) && !charge.is_paid(limiter);
                         if waits || !charge.pay(limiter) {
+                            if let Some(seats) = seats {
+                                seats.wait(index, end);
+                            }
                             held = true;
                             break;
+                        }
+                        if let Some(seats) = seats {
+                            seats.paid(index, end);
                         }
                     }
                 }
@@ -1807,7 +1873,14 @@ impl GuardGate {
     /// The part of `lane` that `from` to `to` touches and that has not
     /// provably left (karyos#1635): a repair there may be a first exposure.
     /// `None`: everything in it was sent, and its repair is a repeat.
+    ///
+    /// Over several destinations nothing is noted yet of what provably left to
+    /// each, so all of it is taken for a first exposure: what left to another
+    /// destination proves nothing for this one (ADR-0151, 1.3 and 3.8).
     pub(crate) fn unsent(&self, lane: usize, from: u64, to: u64) -> Option<(u64, u64)> {
+        if self.seats.is_some() {
+            return Some((from, to));
+        }
         self.lanes.get(lane)?.frontier.unsent.find(from, to)
     }
 
@@ -1845,8 +1918,18 @@ impl GuardGate {
 
     /// A round of repairs ended, or they were cancelled: whether one still
     /// waits for the rate, also one that the round did not come to.
+    ///
+    /// Over several destinations this ends the repairs of the one served, and
+    /// [`GuardGate::end_repair_round`] ends the round.
     pub(crate) fn end_repairs(&mut self, waits: bool) {
-        self.repair_waits = waits;
+        match &mut self.seats {
+            Some(seats) if waits => {
+                seats.wait_to_repair();
+                self.repair_waits = true;
+            }
+            Some(_) => {}
+            None => self.repair_waits = waits,
+        }
     }
 
     /// Whether the gate can note a repair of `from` to `to` as sent. If not,
@@ -1867,6 +1950,7 @@ impl GuardGate {
     /// never leaves. A copy that the repair covers and that has not paid yet
     /// takes none, and gets back what it took in advance.
     pub(crate) fn repaired(&mut self, lane: usize, (from, to): (u64, u64), left: bool) {
+        self.repaired_at_seat(lane, (from, to), left);
         if let Some(state) = self.lanes.get_mut(lane) {
             state.frontier.unpaid.take(from, to);
             for charge in &mut state.charges {
@@ -1928,11 +2012,18 @@ impl GuardGate {
     /// sends that take tokens wait until a round of repairs ends and none waits
     /// ([`GuardGate::end_repairs`]).
     pub(crate) fn affords_repair(&mut self, length: u64, messages: u64) -> bool {
+        // Another destination's repair waits already: it keeps its turn.
+        if self.seats.as_ref().is_some_and(seats::Seats::behind_repair) {
+            return false;
+        }
         let affordable = self
             .limiter
             .as_ref()
             .is_none_or(|limiter| limiter.admits_datagram(length, messages));
         if !affordable {
+            if let Some(seats) = &mut self.seats {
+                seats.wait_to_repair();
+            }
             self.repair_waits = true;
             bump(&mut self.counts.rate_held, &mut self.counts.overflows);
         }
@@ -2029,19 +2120,33 @@ impl LaneGate for GuardGate {
         let Some(limiter) = self.limiter.as_ref() else {
             return HeadRate::Paid;
         };
+        let seat = self.seats.as_ref().map(seats::Seats::at);
         let Some(charge) = self
             .lanes
             .get(lane)
-            .and_then(|state| state.charge_of(head.ticket))
+            .and_then(|state| state.charge_of(head.ticket, seat))
         else {
             return HeadRate::Paid;
         };
         if charge.is_paid(limiter) {
             return HeadRate::Paid;
         }
+        // Another destination's head waits for the rate: it keeps its turn, as a
+        // lane does within one sender (karyos#1644).
+        let end = charge.head.end;
+        if self
+            .seats
+            .as_ref()
+            .is_some_and(|seats| seats.behind(lane, end))
+        {
+            return HeadRate::Held;
+        }
         // A repair that waits for the rate goes before every first send.
         if !self.repair_waits && charge.payable(limiter) {
             return HeadRate::Payable;
+        }
+        if let Some(seats) = &mut self.seats {
+            seats.wait(lane, end);
         }
         bump(&mut self.counts.rate_held, &mut self.counts.overflows);
         HeadRate::Held
@@ -2071,14 +2176,18 @@ impl LaneGate for GuardGate {
             frontier,
             ..
         } = state;
-        // The route whose next head left; with one route, its ring.
-        let route = heads
-            .iter()
-            .position(|ring| {
-                ring.front()
-                    .is_some_and(|entry| entry.ticket == staged.ticket)
-            })
-            .or_else(|| (heads.len() == 1).then_some(0));
+        // The route whose next head left; with one route, its ring; over several
+        // destinations, the ring of the one served.
+        let seat = self.seats.as_ref().map(seats::Seats::at);
+        let route = seat.or_else(|| {
+            heads
+                .iter()
+                .position(|ring| {
+                    ring.front()
+                        .is_some_and(|entry| entry.ticket == staged.ticket)
+                })
+                .or_else(|| (heads.len() == 1).then_some(0))
+        });
         let Some((route, entry)) = route.and_then(|route| {
             heads
                 .get_mut(route)
@@ -2087,15 +2196,16 @@ impl LaneGate for GuardGate {
         }) else {
             // One route with an empty ring: a report of nothing staged,
             // counted, as before routes.
-            if heads.len() == 1 {
+            if seat.is_none() && heads.len() == 1 {
                 bump(&mut self.counts.faults, &mut self.counts.overflows);
                 return;
             }
             // Several routes and no route's next head: the records diverged,
             // as a ticket mismatch on one route. Its fate is unknown, so it
             // counts in flight until a reopen, and the lane cannot be trusted
-            // any more (#333 review).
-            if let Some(count) = unknown.first_mut() {
+            // any more (#333 review). The same at a destination that has
+            // nothing staged.
+            if let Some(count) = unknown.get_mut(seat.unwrap_or(0)) {
                 bump(count, &mut self.counts.overflows);
             }
             frontier.unknown_hi = frontier.unknown_hi.max(frontier.staged_hi);
@@ -2106,12 +2216,13 @@ impl LaneGate for GuardGate {
             // The records diverged: the lane cannot be trusted any more, and
             // the item's fate is unknown, so it stays in flight until a
             // reopen, as an `Unknown` one does. Nothing the lane staged can
-            // be trusted as unsent any more.
+            // be trusted as unsent any more. Over several destinations its
+            // charge stays with it.
             if let Some(charge) = settle(
                 &mut self.limiter,
                 charges,
                 entry.head.end,
-                false,
+                seat.is_some(),
                 Fate::MaybeSent,
             ) {
                 frontier.decided(&charge, aborting.is_some(), false);
@@ -2128,13 +2239,13 @@ impl LaneGate for GuardGate {
                 if let Some(slot) = self.submitted.get_mut(usize::from(publication_lane.get())) {
                     *slot = (*slot).max(entry.head.end);
                 }
-                settle(
-                    &mut self.limiter,
-                    charges,
-                    entry.head.end,
-                    true,
-                    Fate::Submitted,
-                )
+                // At one of several destinations it proves no whole message.
+                let fate = if seat.is_some() {
+                    Fate::MaybeSent
+                } else {
+                    Fate::Submitted
+                };
+                settle(&mut self.limiter, charges, entry.head.end, true, fate)
             }
             // It may have been sent: its charge stays, its position is not
             // counted as submitted, and it stays in flight until a reopen.
@@ -2163,6 +2274,11 @@ impl LaneGate for GuardGate {
         let GateHead { start, end, .. } = entry.head;
         if matches!(how, Left::Submitted | Left::Unknown) {
             frontier.unpaid.take(start, end);
+            // At once, not with the last copy: the lane can be final before
+            // the other destinations' copies were taken back.
+            if seat.is_some() {
+                frontier.unknown_hi = frontier.unknown_hi.max(end);
+            }
         }
         if how == Left::Unknown {
             frontier.left_hi = frontier.left_hi.max(end);
@@ -2177,8 +2293,13 @@ impl LaneGate for GuardGate {
     }
 }
 
+mod seats;
+
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod routed_tests;
+
+#[cfg(test)]
+mod seats_tests;

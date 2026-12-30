@@ -732,6 +732,11 @@ impl RepairPath {
         report
     }
 
+    /// Whether one of its jobs waits for its guard's rate.
+    pub(crate) fn waits_for_rate(&self) -> bool {
+        self.jobs.any_unpaid()
+    }
+
     /// Cancels its pending repair jobs and the step 8 ERRs not sent yet,
     /// with no outcome: the incarnation is aborting (guards-and-abort.md,
     /// Session abort, sender step 2). Datagrams already handed to the
@@ -921,6 +926,8 @@ struct FirstExposure<'a> {
     charge: bool,
     /// It was paid for before, or a copy on an earlier route paid.
     paid: bool,
+    /// The gate let a copy through whose report was not read yet.
+    permitted: bool,
 }
 
 /// The gate of repair traffic: every candidate is permitted, unless it may
@@ -949,7 +956,12 @@ impl SenderGate for RepairGate<'_, '_> {
             .ok()
             .and_then(NonZeroU16::new)
         {
-            Some(count) => GateDecision::Permit { count },
+            Some(count) => {
+                if let Some(first) = self.0.as_deref_mut() {
+                    first.permitted = true;
+                }
+                GateDecision::Permit { count }
+            }
             None => GateDecision::Deny,
         }
     }
@@ -1021,29 +1033,40 @@ fn submit_on<X: TxHalf>(
         },
         None => frames,
     };
-    if frame
-        .commit(Commit {
-            len,
-            token: SenderToken::new(0),
-            options: TxOptions::none(),
-        })
-        .is_err()
-    {
+    let Ok(ticket) = frame.commit(Commit {
+        len,
+        token: SenderToken::new(0),
+        options: TxOptions::none(),
+    }) else {
         *refused = true;
         return Submit::NotSubmitted;
-    }
+    };
+    let mut gate = RepairGate(first);
     let _ = tx.flush(
         FlushRequest {
             queue,
             max_datagrams: NonZeroU16::MIN,
             max_bytes: u32::MAX,
         },
-        &mut RepairGate(first),
+        &mut gate,
         report,
     );
     let mut outcome = None;
+    let mut conclusive = true;
     while let Some(entry) = report.pop_front() {
+        conclusive &= outcome.is_none() && entry.ticket == ticket;
         outcome = Some(entry.outcome);
+    }
+    // Over several destinations, a copy that the gate let through may have left
+    // unless its own report, and no other, says what became of it (ADR-0151,
+    // 4.6). A missing one leaves the queue untrusted until a reset, as an
+    // unknown exposure does.
+    let permitted = gate
+        .0
+        .is_some_and(|first| std::mem::take(&mut first.permitted) && first.guard.seated());
+    if permitted && !(conclusive && outcome.is_some()) {
+        let _ = cancel(tx, queue, report, counts);
+        return Submit::Uncertain;
     }
     match outcome {
         Some(TxItemOutcome::Submitted { .. }) => Submit::Submitted,
@@ -1132,6 +1155,13 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
         let Ok(mut guard) = self.guard.try_borrow_mut() else {
             return Submit::Broken;
         };
+        let seated = guard.as_deref().is_some_and(GuardGate::seated);
+        // Over several destinations nothing more goes into a repair queue that
+        // only a reset brings back, also when the backend would still take it,
+        // and none of its repairs keeps a turn at the rate (ADR-0151, 4.6).
+        if seated && self.lost.first() == Some(&true) {
+            return Submit::Broken;
+        }
         let mut first = None;
         let index = usize::from(lane);
         if let Some(guard) = guard.as_deref_mut()
@@ -1162,6 +1192,7 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
                 cost,
                 charge: unpaid.is_some(),
                 paid: unpaid.is_none(),
+                permitted: false,
             });
         }
         let mut best: Option<Submit> = None;
@@ -1220,6 +1251,11 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
         match outcome {
             Submit::Submitted => self.counts.bump(|c| &mut c.submitted),
             Submit::NotSubmitted if refused => self.waiting.set(Some(Waiting::Refused)),
+            // The rate could pay for it, so it keeps no turn there: the other
+            // destinations go on (ADR-0151, section 6).
+            Submit::NotSubmitted | Submit::NoRoom if seated => {
+                self.waiting.set(Some(Waiting::Queue));
+            }
             _ => {}
         }
         outcome

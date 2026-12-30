@@ -14,6 +14,7 @@ use crate::agents::data::testing::outbound_routed;
 use crate::agents::tests::any_backend::{Local, RepairFault};
 use crate::membership::{Membership, MembershipConfig, Roles, SmKey};
 
+mod guarded;
 mod lanes;
 
 const TERM: TermParams = TermParams {
@@ -113,6 +114,16 @@ impl LostRig {
 
     /// Of the destinations of a [`Shape::Destinations`], `required` are.
     fn with(shape: Shape, required: &[SocketAddr]) -> Self {
+        Self::build(shape, &[destination(0), destination(1)], required, None)
+    }
+
+    /// Over `destinations` if it is a [`Shape::Destinations`], guarded or not.
+    fn build(
+        shape: Shape,
+        destinations: &[SocketAddr],
+        required: &[SocketAddr],
+        guard: Option<crate::agents::data::GuardSpec>,
+    ) -> Self {
         let count: u8 = if shape == Shape::TwoPaths { 2 } else { 1 };
         let (mut outbound, log) = if shape == Shape::TwoPaths {
             let routes = [
@@ -124,15 +135,17 @@ impl LostRig {
             outbound(EndpointId(1), alias(), destination(0), TERM, 1, true)
         };
         if shape == Shape::Destinations {
-            let destinations = [destination(0), destination(1)];
             outbound
-                .set_destinations(2, &destinations, required, Some(true))
+                .set_destinations(2, destinations, required, Some(true))
                 .unwrap();
             outbound.attach_membership(members());
         }
         outbound
             .enable_repair(&RepairConfig::default(), TERM.term_length, identity())
             .unwrap();
+        if let Some(guard) = guard {
+            outbound.guard(guard, 0).unwrap();
+        }
         let (mut halves, mut paths) = (Vec::new(), Vec::new());
         let mut instance = InstanceId::FIRST;
         for index in 0..count {
