@@ -394,7 +394,9 @@ pub enum NetworkPublicationState {
     /// Between incarnations after a guard reopen
     /// ([`EmbeddedDriver::publication`](crate::EmbeddedDriver::publication)):
     /// the old incarnation's session is being removed, or its alias waits
-    /// out the quarantine before the next one is added.
+    /// out the quarantine before the next one is added. On an authenticated
+    /// channel it reads so from the end of the old session, soon after the
+    /// close of its guard, for as long as the guard stays closed.
     Reincarnating,
     /// The endpoint of every path it has failed for good (karyos#1567): it
     /// sends nothing more, and its offers answer `BackPressured` once its
@@ -1347,6 +1349,10 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// Publications between incarnations, at most one per tracked
     /// publication (allocated at start).
     reincarnations: Vec<Reincarnation>,
+    /// The publications whose incarnation ended by the close of a guard of this
+    /// driver since the last cycle: the conductor starts their reincarnation
+    /// (`EmbeddedDriver::keep_closed_publications`).
+    closed_sessions: Vec<u64>,
     /// Stale aliases that found the queue full: never, by construction;
     /// counted if it happens.
     stale_overflows: u64,
@@ -1556,6 +1562,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             alias_quarantine: config.agents.sessions.alias_quarantine,
             auth_challenge_ceilings: config.agents.sessions.within_auth_ceilings(),
             reincarnations: Vec::with_capacity(config.agents.publications),
+            closed_sessions: Vec::with_capacity(config.agents.publications),
             stale_overflows: 0,
             clock: karyos_sys::host_clock::host_monotonic_ns,
             released_guards: ReleasedGuards {
@@ -4352,8 +4359,14 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.clock = clock;
     }
 
+    /// A publication whose incarnation ended by a guard close, each once.
+    pub(crate) fn pop_closed_session(&mut self) -> Option<u64> {
+        self.closed_sessions.pop()
+    }
+
     /// Starts the reincarnation of the network publication `registration`
-    /// after a guard reopen (control path): one extra hold on each of its
+    /// after a guard reopen, or once its guard's close ended its session
+    /// (control path): one extra hold on each of its
     /// send endpoints, then its old session's removal, with no linger.
     /// Returns the estimated end of its alias's quarantine.
     ///
@@ -4813,6 +4826,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let overdue_halves = &mut self.overdue_halves;
         let moved_endpoints = &mut self.moved_endpoints;
         let compare_paths = &mut self.compare_paths;
+        let closed_sessions = &mut self.closed_sessions;
         let (publications, send_endpoints, released, trace_events, reincarnations, cells) = (
             &mut self.publications,
             &mut self.send_endpoints,
@@ -4912,7 +4926,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     send_endpoints,
                     &mut stale,
                     (released, cells, &mut *violations),
-                    (reincarnations, clock),
+                    (reincarnations, closed_sessions, clock),
                     event,
                 );
                 if let Some(registration) = added
@@ -5518,7 +5532,8 @@ fn release(table: &mut [SendEndpoint], endpoint: EndpointId) {
     }
 }
 
-/// Retires an active publication whose incarnation's SESSION_ABORT ended:
+/// Retires an active publication whose incarnation's SESSION_ABORT ended and
+/// that no guard of this driver can open again:
 /// it is removed with no linger (its gate sends nothing more, no EOS is
 /// due), and its alias goes to quarantine with the removal. Returns
 /// whether it was active.
@@ -5707,7 +5722,7 @@ fn publication_answer<T: StreamTerms, B: Backend>(
         &mut Vec<Counter>,
         &mut ScheduleViolations,
     ),
-    (reincarnations, clock): (&mut [Reincarnation], fn() -> u64),
+    (reincarnations, closed_sessions, clock): (&mut [Reincarnation], &mut Vec<u64>, fn() -> u64),
     event: AgentEvent<B, T>,
 ) {
     // Each tracked publication releases its guard sender once, and the
@@ -5798,8 +5813,10 @@ fn publication_answer<T: StreamTerms, B: Backend>(
         // or interrupted): the incarnation is retired through its removal,
         // with no linger since its gate sends nothing more, and its alias
         // goes to quarantine as for any retired session (guards-and-abort.md,
-        // Session abort, sender step 5). A publication already being removed
-        // or reincarnated keeps that course.
+        // Session abort, sender step 5). The publication goes with it only
+        // under a remote guard: a guard of this driver can open again, and
+        // its publication then has a next incarnation. A publication already
+        // being removed or reincarnated keeps that course.
         // Only its exact incarnation: a report delayed across a
         // replacement retires nothing else (H8).
         AgentEvent::SenderAbortEnded {
@@ -5812,7 +5829,17 @@ fn publication_answer<T: StreamTerms, B: Backend>(
                 .and_then(|index| publications.get_mut(index))
                 && entry.traced.incarnation == identity.incarnation
             {
-                retire_aborted(entry);
+                let reopens = entry
+                    .channel
+                    .as_ref()
+                    .is_some_and(|channel| channel.guard.is_some());
+                if !reopens {
+                    retire_aborted(entry);
+                } else if entry.state == NetworkPublicationState::Active
+                    && !closed_sessions.contains(&entry.registration)
+                {
+                    closed_sessions.push(entry.registration);
+                }
             }
         }
         // A late etf drop report: counted for the publication it names,

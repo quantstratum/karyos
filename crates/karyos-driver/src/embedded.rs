@@ -4266,8 +4266,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`DriverError::PositionsExhausted`] and, for a lane of a network
     /// publication between incarnations after a guard reopen,
     /// [`DriverError::QuarantinedAlias`]: retryable, at its `until_ns`. The
-    /// first call after the reopen removes the old incarnation's session;
-    /// the call past the alias's quarantine adds the next one, every lane
+    /// first call after the reopen removes the old incarnation's session,
+    /// unless the close has ended it already (an authenticated channel); the
+    /// call past the alias's quarantine adds the next one, every lane
     /// at once (see [`EmbeddedDriver::reopen_guard`]). Nothing is taken on
     /// error.
     pub fn publication(
@@ -4623,6 +4624,24 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         };
         let fresh = self.prepare_incarnation(&plan)?;
         self.swap_incarnation(handle, plan, fresh)
+    }
+
+    /// Starts the reincarnation of each publication whose session its guard's
+    /// close has ended: the old session is removed, and the rest waits for the
+    /// guard to open, however long, or for the removal of the publication.
+    fn keep_closed_publications(&mut self) {
+        while let Some(registration) = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::pop_closed_session)
+        {
+            let closes = self.publication_journal_closes(registration);
+            if let Some(net) = self.net.as_mut() {
+                // Refused only once the network ended, and nothing changes
+                // then: `publication()` says so.
+                let _ = net.start_reincarnation(registration, registration, closes);
+            }
+        }
     }
 
     /// The next incarnation of a guarded stream a guard close sealed, once
@@ -6205,6 +6224,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         );
         let not_apart = net.channels_not_apart();
         self.capabilities.set_not_apart(not_apart);
+        self.keep_closed_publications();
         // Subscriptions created since the last cycle learn of the images
         // already there first; the cycle's image events then go to every
         // announced subscription, so none is told twice.
