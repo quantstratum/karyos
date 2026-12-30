@@ -250,8 +250,8 @@ fn handler(effects: &mut ReplayEffects<'_, '_>) {
     assert_eq!(seen, [0, 64]);
     effects.schedule(TimerId(3), 1000);
     effects.cancel(TimerId(3));
-    let value = effects.external(9, &mut |_| panic!("read runs under replay"));
-    assert_eq!(value, b"quote");
+    let value = effects.external(9, 5, &mut |_| panic!("read runs under replay"));
+    assert_eq!(value, External::Admitted(b"quote"));
 }
 
 #[test]
@@ -327,7 +327,10 @@ fn the_first_divergence_stays() {
     let divergence = replay(&recorded, |effects| {
         let _ = effects.offer(PublicationId(1), PAYLOAD);
         assert_eq!(effects.offer(PublicationId(0), PAYLOAD), Outcome::Gated);
-        assert!(effects.external(9, &mut |_| panic!("never run")).is_empty());
+        assert_eq!(
+            effects.external(9, 5, &mut |_| panic!("never run")),
+            External::Unknown
+        );
     })
     .unwrap_err();
     assert_eq!(divergence.index, 0);
@@ -416,19 +419,34 @@ fn a_call_of_another_kind_or_other_arguments_diverges() {
         kind: 9,
         value: b"quote",
     })];
+    // A value longer than the call's bound: the divergence names both.
+    let longer = replay(&values, |effects| {
+        assert_eq!(
+            effects.external(9, 4, &mut |_| panic!("read runs under replay")),
+            External::Unknown
+        );
+    })
+    .unwrap_err();
+    assert_eq!((longer.group_seq, longer.index), (SEQ, 0));
+    assert_eq!(
+        longer.kind,
+        DivergenceKind::Call {
+            expected: Recorded::External { kind: 9, length: 5 },
+            found: Call::External { kind: 9, max: 4 },
+        }
+    );
     let external = replay(&values, |effects| {
-        assert!(
-            effects
-                .external(10, &mut |_| panic!("read runs under replay"))
-                .is_empty()
+        assert_eq!(
+            effects.external(10, 5, &mut |_| panic!("read runs under replay")),
+            External::Unknown
         );
     })
     .unwrap_err();
     assert!(matches!(
         external.kind,
         DivergenceKind::Call {
-            found: Call::External { kind: 10 },
-            expected: Recorded::External { kind: 9 },
+            found: Call::External { kind: 10, max: 5 },
+            expected: Recorded::External { kind: 9, length: 5 },
         }
     ));
 }
@@ -524,6 +542,50 @@ fn an_abort_is_checked_as_an_aborted_commit() {
             ..
         }
     ));
+}
+
+/// A key outside the table that a conflated offer or claim was refused for
+/// comes back from the journal as the key it was, a negative one included
+/// (karyos#1741): the recording sign-extends it, and replay answers its
+/// 64 bits.
+#[test]
+fn a_refused_conflation_key_keeps_its_sign() {
+    // Conflation(KeyOutOfRange { key }), by the note's table.
+    let refused = |key: i64| Outcome::Failed {
+        error: 5,
+        sub: 2,
+        detail: key.cast_unsigned(),
+        detail2: 0,
+    };
+    for key in [-1, -7, i64::MIN, i64::MAX, 4_294_967_295] {
+        let records = [
+            outcome(0, Operation::Offer, refused(key), PAYLOAD),
+            outcome(1, Operation::Claim, refused(key), &[]),
+        ];
+        let mut answers = Vec::new();
+        assert_eq!(
+            replay(&records, |effects| {
+                answers.push(effects.offer(PublicationId(0), PAYLOAD));
+                let claimed = effects.claim(PublicationId(0), 8, &mut |_| panic!("refused"));
+                assert_eq!(claimed.commit, None);
+                answers.push(claimed.claim);
+            }),
+            Ok(())
+        );
+        let keys: Vec<i64> = answers
+            .iter()
+            .map(|answer| match answer {
+                Outcome::Failed {
+                    error: 5,
+                    sub: 2,
+                    detail,
+                    detail2: 0,
+                } => detail.cast_signed(),
+                other => panic!("not the refusal recorded: {other:?}"),
+            })
+            .collect();
+        assert_eq!(keys, [key, key]);
+    }
 }
 
 /// A claim's scratch is zeroed: bytes an earlier claim left are not

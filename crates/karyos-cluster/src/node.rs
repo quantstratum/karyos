@@ -31,7 +31,15 @@
 //!   [`Delivery::NotLeader`] and tries again later.
 //! - **Unknown outcomes** (decision D5). A server whose core stops
 //!   leading, or moves to another term, answers every request it took
-//!   [`Answer::Unknown`]: the entry may still commit.
+//!   [`Answer::Unknown`]: the entry may still commit. A [`TimedNode`] does
+//!   so before anything more applies, and says it of a registration too
+//!   ([`Delivery::RegisterUnknown`]), one held for the session bounds
+//!   included.
+//! - **What a leader takes while it is behind** (ADR-0152 section 5). A
+//!   [`TimedNode`] that leads answers [`Delivery::Backpressure`] past its
+//!   [`BacklogLimits`], and when its core has no room, also through a
+//!   follower. Its own entries take no place in those limits, and still
+//!   need room in the core's queue ([`crate::backlog`]).
 //! - **A stopped container** ([`ClusterNode::halted`]). A leader whose
 //!   container stopped answers every request still pending [`Answer::Unknown`],
 //!   once, and proposes nothing more, a change of membership included: a
@@ -53,6 +61,11 @@
 //! - **Restart.** [`ClusterNode::restart`] reopens the log, recovers the
 //!   core, and rebuilds the container from the committed entries the core
 //!   hands out again.
+//! - **Applying from the log** (ADR-0152 section 5). The core of a
+//!   [`TimedNode`] hands out no committed entry. The node reads them from
+//!   its log, after the last one its container applied, a bounded number in
+//!   each call. Votes, appends and heartbeats go on during a long replay,
+//!   and [`ClusterNode::behind`] says how much is left.
 //! - **Clocks** (karyos#1723). A host runs a [`TimedNode`]: a monotonic
 //!   clock for the elections and the local duties, and an event time for
 //!   the entries ([`crate::timed`]). [`ClusterNode::tick`] takes one
@@ -77,23 +90,33 @@ use karyos_archive::control::HoldState;
 use karyos_archive::disk::Disk;
 use karyos_archive::segment::Geometry;
 
-use crate::consensus::TimeoutProfile;
-use crate::custom::{Custom, StartError};
+use crate::backlog::{BacklogError, BacklogLimits, Extent, Gate, Metered, Pressure, reserved};
+use crate::consensus::{TimeoutProfile, following};
+use crate::custom::{
+    Bounds, CoreRoom, CoreSettings, Custom, FrameRefused, Message, READ_WINDOW, REPLAY, StartError,
+    free_entries,
+};
 use crate::dedup::{ConfigError, Outcome, Request};
 use crate::driver::{
     Change, ConsensusCore, Detail, DriveError, DriveFault, Limits, LogView, NodeId, ReadyBuf,
     Refused, Release, SnapshotBase, Step, drive_inner,
 };
 use crate::fixed::{
-    LogRefused, MembershipFault, SectionFault, SectionProblem, WholeLog, check_entries,
+    LogRefused, MembershipFault, SectionFault, SectionProblem, WholeLog, check_payload,
     check_sections,
 };
 use crate::guards::{GuardEffect, GuardEntry, GuardTable};
 use crate::log::{DEFAULT_SEAL_INTERVAL_NS, HoldSource};
 use crate::membership::{Membership, MembershipEntry};
+use crate::outcomes::{
+    Destination, Kept, NoRoom, NotTaken, Pending, Route, Sink, Taker, Waiter, length, length_of,
+    longest_reply,
+};
+use crate::output::Wire;
+use crate::peer_codec::{PeerMessage, ServerId};
 use crate::service::{
-    Applied, ApplyError, ClusteredService, ComposeError, ContainerConfig, CoreRefusal, Envelope,
-    NotLeader, Propose, ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot,
+    Applied, ApplyError, ClusteredService, ComposeError, ContainerConfig, CoreRefusal, CoreRefused,
+    Envelope, NotLeader, Propose, ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot,
     SessionBounds,
 };
 use crate::snapshot::{
@@ -143,6 +166,9 @@ pub enum GuardProposal {
     /// The entry does not encode.
     #[error("the guard entry does not encode: {0:?}")]
     Encode(karyos_codec::CodecError),
+    /// The entry is larger than any server can send to another.
+    #[error("the guard entry is too large")]
+    TooLarge,
 }
 
 /// The longest a committed tail waits unsealed by default, in ticks.
@@ -169,6 +195,9 @@ pub enum NodeError {
     /// The timeout profile's tick, of a node with two clocks.
     #[error("the node's clock: {0}")]
     Clock(#[from] ClockError),
+    /// The limits of what waits to apply, of a node with two clocks.
+    #[error("the node's backlog: {0}")]
+    Backlog(#[from] BacklogError),
     /// Another membership than the one a node with a fixed one has.
     #[error("the node's membership: {0}")]
     Membership(#[from] MembershipFault),
@@ -194,7 +223,8 @@ pub enum NodeError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum NodeFault {
-    /// The log or the hard state could not be made durable.
+    /// The log or the hard state could not be made durable, or a committed
+    /// entry could not be read back.
     #[error("the node's storage failed: {0:?}")]
     Storage(DriveError),
     /// A snapshot could not be written, of a node with a fixed
@@ -204,6 +234,33 @@ pub enum NodeFault {
     /// An append carried another membership.
     #[error("the node's membership: {0}")]
     Membership(MembershipFault),
+    /// The session bounds of the log, of a node with a fixed membership.
+    #[error(transparent)]
+    Replies(RepliesTooLong),
+}
+
+/// The log's session bounds allow a reply that this server cannot pass on:
+/// its largest frame would not hold it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a reply may have {bytes} bytes, and this server passes on at most {most}")]
+pub struct RepliesTooLong {
+    /// The longest reply under the bounds.
+    pub bytes: usize,
+    /// The longest one that fits.
+    pub most: usize,
+}
+
+impl RepliesTooLong {
+    /// Whether a server whose largest frame has `largest_frame` bytes passes
+    /// on replies of `bytes` bytes.
+    pub(crate) fn check(bytes: u32, largest_frame: usize) -> Result<(), Self> {
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        let most = longest_reply(largest_frame);
+        if bytes > most {
+            return Err(Self { bytes, most });
+        }
+        Ok(())
+    }
 }
 
 /// A snapshot that was not taken: the service's parts do not fit their
@@ -243,7 +300,7 @@ pub struct Storage<'a> {
     /// The snapshot store, for a node that compacts.
     pub snapshots: Option<(&'a Path, SnapshotConfig, ServiceSnapshot)>,
     /// The Archive's hold on the log.
-    pub hold: Option<Box<dyn HoldSource>>,
+    pub hold: Option<Box<dyn HoldSource + Send>>,
 }
 
 /// The version of the node's consensus section: the core's last applied
@@ -273,6 +330,14 @@ pub enum Delivery<M> {
     /// No session opened: every slot is live, the registration came out
     /// of log order, or its entry is past a coordinated stop.
     RegisterRefused,
+    /// What becomes of a registration that a host's node took cannot be
+    /// determined, as [`Answer::Unknown`] says of a request. The client may
+    /// register again. A harness's node gives no answer then.
+    RegisterUnknown,
+    /// A host's leader has no room for this registration or request now.
+    /// Nothing was proposed, and the client may try again. A harness's node
+    /// answers [`Delivery::NotLeader`] instead.
+    Backpressure(Pressure),
     /// A client's command.
     Request {
         /// Its client, epoch, sequence and lowest unanswered sequence.
@@ -403,82 +468,18 @@ impl<C: ConsensusCore> Propose for Proposer<'_, '_, C> {
         self.core.leads()
     }
 
-    fn propose(&mut self, payload: Vec<u8>) -> Result<(), NotLeader> {
+    fn propose(&mut self, payload: Vec<u8>) -> Result<(), CoreRefused> {
         self.propose_slice(&payload)
     }
 
-    fn propose_slice(&mut self, payload: &[u8]) -> Result<(), NotLeader> {
+    fn propose_slice(&mut self, payload: &[u8]) -> Result<(), CoreRefused> {
         self.core
             .propose_slice(payload, self.log)
             .map_err(|refused| match refused {
-                Refused::NotLeader(refused) => NotLeader::new(refused.leader.map(u64::from)),
-                // The delivery cases declare no limits, so a core never
-                // pushes back here; were it to, the container retries as
-                // it does for a leader it does not know.
-                Refused::Backpressure(_) => NotLeader::new(None),
+                Refused::NotLeader(refused) => NotLeader::new(refused.leader.map(u64::from)).into(),
+                Refused::TooLarge => CoreRefused::TooLarge,
+                Refused::Backpressure(limit) => CoreRefused::Backpressure(Pressure::Core(limit)),
             })
-    }
-}
-
-/// What a server answers when its entry applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Pending {
-    /// A registration of this client.
-    Register(u64),
-    /// A request: client, epoch and sequence.
-    Request(u64, u64, u64),
-}
-
-/// The key an applied envelope answers.
-fn pending_of(envelope: &Envelope<'_>) -> Option<Pending> {
-    match *envelope {
-        Envelope::Register { client } => Some(Pending::Register(client)),
-        Envelope::Request { request, .. } => Some(Pending::Request(
-            request.client,
-            request.epoch,
-            request.sequence,
-        )),
-        _ => None,
-    }
-}
-
-/// A registration or request this server proposed and has not answered.
-///
-/// It waits for one log entry, by its index
-/// ([`ConsensusCore::received`] after the proposal). An entry of another
-/// term there replaced the one it waits for, and an entry of its term with
-/// another key means a broken core: either way its outcome is unknown.
-#[derive(Debug, Clone, Copy)]
-struct Waiter {
-    index: u64,
-    /// The term it was proposed in.
-    term: u64,
-    key: Pending,
-    taker: Taker,
-}
-
-/// Who a server answers for a pending request: the node it sends the
-/// answer to, and the client, who differ for a forwarded request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Taker {
-    reply_to: NodeId,
-    client: NodeId,
-}
-
-impl Taker {
-    /// `message` for the client, wrapped for its follower if forwarded.
-    fn wrap<M>(self, message: Delivery<M>) -> (NodeId, Delivery<M>) {
-        if self.reply_to == self.client {
-            (self.client, message)
-        } else {
-            (
-                self.reply_to,
-                Delivery::Relay {
-                    client: self.client,
-                    message: Box::new(message),
-                },
-            )
-        }
     }
 }
 
@@ -510,7 +511,7 @@ fn open_store<D: Disk + Clone>(
 }
 
 /// The Archive's hold as the log reads it: none without a source.
-struct Hold<'a>(Option<&'a dyn HoldSource>);
+struct Hold<'a>(Option<&'a (dyn HoldSource + Send)>);
 
 impl HoldSource for Hold<'_> {
     fn hold_state(&self) -> HoldState {
@@ -521,22 +522,32 @@ impl HoldSource for Hold<'_> {
 /// How a node starts its core: the harness's one clock
 /// ([`ConsensusCore::recover`]), or a host's two ([`TimedCore`]). It lasts
 /// as long as the node, so a restart keeps it.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a node has one, and a box would be memory that no error reports"
+)]
 enum Start<C> {
     Harness,
     Timed {
-        profile: TimeoutProfile,
-        limits: Limits,
+        settings: CoreSettings,
         recover: RecoverTimed<C>,
+        /// The memory of the next start, if it is reserved.
+        room: Option<CoreRoom>,
     },
 }
 
 /// [`TimedCore::recover_timed`].
-type RecoverTimed<C> =
-    fn(NodeId, &[NodeId], (&TimeoutProfile, &Limits), &mut LogView<'_>) -> Result<C, StartError>;
+type RecoverTimed<C> = fn(
+    NodeId,
+    &[NodeId],
+    &CoreSettings,
+    Option<CoreRoom>,
+    &mut LogView<'_>,
+) -> Result<C, StartError>;
 
 impl<C: ConsensusCore> Start<C> {
     fn recover(
-        &self,
+        &mut self,
         id: NodeId,
         peers: &[NodeId],
         log: &mut LogView<'_>,
@@ -544,11 +555,18 @@ impl<C: ConsensusCore> Start<C> {
         match self {
             Self::Harness => Ok(C::recover(id, peers, log)),
             Self::Timed {
-                profile,
-                limits,
+                settings,
                 recover,
-            } => recover(id, peers, (profile, limits), log),
+                room,
+            } => recover(id, peers, settings, room.take(), log),
         }
+    }
+
+    /// Whether the node reads what it applies from its log, a bounded part
+    /// in each call (ADR-0152 section 5). A harness's node applies what its
+    /// core hands out, all of it.
+    const fn applies_from_log(&self) -> bool {
+        matches!(self, Self::Timed { .. })
     }
 
     /// The seal interval of the node's clock.
@@ -560,8 +578,46 @@ impl<C: ConsensusCore> Start<C> {
     }
 }
 
+/// The most entries that one call of a host's node applies. The rest wait
+/// in the log for the next call, so a long replay holds up no heartbeat.
+const APPLY_ENTRIES: u64 = 1_024;
+
+/// The most bytes of frames that one call of a host's node reads to apply.
+/// The first entry is read whatever its length, so an apply always goes on.
+const APPLY_BYTES: u64 = 1 << 20;
+
+/// The most entries read at once.
+const APPLY_RUN: u64 = REPLAY as u64;
+
+/// What one call has read to apply.
+#[derive(Debug, Default)]
+struct ApplyBudget {
+    entries: u64,
+    bytes: u64,
+}
+
+impl ApplyBudget {
+    /// Takes the entry whose frame has `span` bytes, if it is the call's
+    /// first or fits what is left.
+    fn take(&mut self, span: u64) -> bool {
+        let bytes = self.bytes.saturating_add(span);
+        let fits = self.entries == 0 || (self.entries < APPLY_ENTRIES && bytes <= APPLY_BYTES);
+        if fits {
+            self.entries += 1;
+            self.bytes = bytes;
+        }
+        fits
+    }
+}
+
 /// A Cluster node: a core over C4's log in its own directory on its own
 /// disk, and a service container.
+///
+/// Under a harness it applies in a call all that its core hands out, so a
+/// call that finds more committed entries than 64 Readys hold (4,096 under
+/// [`Limits::W2`]) stops it with [`DriveError::WorkBudget`]. A
+/// [`TimedNode`] has no such limit: it applies from its log, a bounded part
+/// in each call.
 pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     id: NodeId,
     peers: Vec<NodeId>,
@@ -590,6 +646,10 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     /// answers, in the order of their entries: one for each entry not yet
     /// applied, so a request sent twice waits twice.
     pending: VecDeque<Waiter>,
+    /// The unknown outcomes that have no room yet, and whose turn it is.
+    kept: Kept,
+    /// The refusals for clients of other servers that had no room.
+    unanswered: u64,
     /// Whether the core led, and its term, at the end of the last duty.
     led: Option<u64>,
     /// The timer firings this server proposed while leading, by timer
@@ -610,6 +670,10 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     /// Whether this server proposes the session bounds as a leader (a
     /// test turns it off to hold registrations deterministically).
     proposes_bounds: bool,
+    /// What a host's leader takes while its container is behind, and which
+    /// of its own entries wait. `None` under a harness, which has no such
+    /// limits.
+    gate: Option<Gate>,
     /// Whether it runs the replicated guards ([`ClusterNode::with_guards`]).
     guards: bool,
     /// Whether this server proposed the guard bounds in its leadership;
@@ -633,6 +697,16 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     fixed: Option<Membership>,
     /// Why it went down, if it did.
     stopped: Option<NodeFault>,
+    /// Whether its core encodes what it sends ([`crate::persistent`]). What
+    /// waits for persistence then goes to `released` and not to the outbox,
+    /// and a core that goes down to `downed`, since it has the output that
+    /// the caller lent.
+    wired: bool,
+    released: Vec<(NodeId, C::Message)>,
+    /// The released messages without a place in `released`, which does not
+    /// grow.
+    unreleased: u64,
+    downed: Option<C>,
     /// The last snapshot due and not taken, of a node with a fixed
     /// membership.
     snapshot_refused: Option<SnapshotRefused>,
@@ -643,6 +717,8 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     /// back to.
     committed: Vec<Entry>,
     spare: Vec<Entry>,
+    /// The bytes of the frames that a host's node reads to apply.
+    window: Vec<u8>,
     /// Byte buffers for replies and commands: what the host gave back
     /// ([`ClusterNode::recycle`]) and the commands proposed.
     replies: Vec<Vec<u8>>,
@@ -657,7 +733,7 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     since: (u64, u64),
     /// The Archive's hold on the log (A2): a prefix purge never crosses
     /// it.
-    hold: Option<Box<dyn HoldSource>>,
+    hold: Option<Box<dyn HoldSource + Send>>,
     /// Purges the hold refused.
     held_purges: u64,
     /// The core's last applied configuration entry (karyos#711).
@@ -707,7 +783,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         geometry: Geometry,
         service: S,
         config: ContainerConfig,
-        start: Start<C>,
+        mut start: Start<C>,
     ) -> Result<Self, NodeError> {
         let container = ServiceContainer::new(service.clone(), config)?;
         let mut log = RaftLog::create(disk.clone(), dir, geometry, 1)?;
@@ -791,6 +867,15 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         config: ContainerConfig,
         start: Start<C>,
     ) -> Self {
+        // A host's node gets its tables from [`Tables`].
+        let sessions = u64::from(config.dedup.sessions);
+        let (waiters, held) = if start.applies_from_log() {
+            (0, 0)
+        } else {
+            let waiters = sessions.saturating_mul(u64::from(config.dedup.window));
+            (waiters.min(1 << 16), sessions.min(4096))
+        };
+        let room = |more: u64| usize::try_from(more).unwrap_or(usize::MAX);
         Self {
             id,
             peers,
@@ -803,23 +888,16 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             container,
             fresh: service,
             config,
-            pending: VecDeque::with_capacity(
-                usize::try_from(
-                    u64::from(config.dedup.sessions).saturating_mul(u64::from(config.dedup.window)),
-                )
-                .unwrap_or(usize::MAX)
-                .min(1 << 16),
-            ),
+            pending: VecDeque::with_capacity(room(waiters)),
+            kept: Kept::default(),
+            unanswered: 0,
             led: None,
             fired: BTreeSet::new(),
             bounds_proposed: false,
-            deferred: Vec::with_capacity(
-                usize::try_from(config.dedup.sessions)
-                    .unwrap_or(usize::MAX)
-                    .min(4096),
-            ),
-            held_capacity: usize::try_from(config.dedup.sessions).unwrap_or(usize::MAX),
+            deferred: Vec::with_capacity(room(held)),
+            held_capacity: room(sessions),
             proposes_bounds: true,
+            gate: None,
             guards: false,
             guard_bounds_proposed: false,
             guard_changes: Vec::new(),
@@ -830,6 +908,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             halted: None,
             fixed: None,
             stopped: None,
+            wired: false,
+            released: Vec::new(),
+            unreleased: 0,
+            downed: None,
             snapshot_refused: None,
             ready: ReadyBuf::default(),
             fault: DriveFault::None,
@@ -837,6 +919,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             records: false,
             committed: Vec::new(),
             spare: Vec::new(),
+            window: Vec::new(),
             replies: Vec::new(),
             encoded: Vec::new(),
             snapshots: None,
@@ -934,7 +1017,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// Reads the Archive's hold on the log from `hold` (A2's purge floor):
     /// while it holds, or cannot be read, nothing is purged.
     #[must_use]
-    pub fn with_hold(mut self, hold: Box<dyn HoldSource>) -> Self {
+    pub fn with_hold(mut self, hold: Box<dyn HoldSource + Send>) -> Self {
         self.hold = Some(hold);
         self
     }
@@ -1093,7 +1176,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         }
         Proposer::new(core, &mut LogView::new(log).with_base(base))
             .propose(payload)
-            .map_err(GuardProposal::NotLeader)
+            .map_err(|refused| match refused {
+                CoreRefused::NotLeader(refused) => GuardProposal::NotLeader(refused),
+                CoreRefused::Backpressure(_) => GuardProposal::NotLeader(NotLeader::new(None)),
+                CoreRefused::TooLarge => GuardProposal::TooLarge,
+            })
     }
 
     /// Holds the application of committed entries from index `from` on
@@ -1146,7 +1233,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// apply.
     #[must_use]
     pub fn proposed_firings(&self) -> usize {
-        self.fired.len()
+        self.gate
+            .as_ref()
+            .map_or_else(|| self.fired.len(), Gate::firings)
     }
 
     /// A clean shutdown (karyos#1050 review): the server stops and its log
@@ -1156,7 +1245,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     ///
     /// The log's close error.
     pub fn shutdown(&mut self) -> Result<(), LogError> {
-        match self.running.take() {
+        let running = self.running.take();
+        self.free_buffers();
+        match running {
             Some((_, log)) => log.close(),
             None => Ok(()),
         }
@@ -1186,6 +1277,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     pub fn pending_requests(&self) -> usize {
         self.pending
             .iter()
+            .chain(self.kept.iter())
             .filter(|waiter| matches!(waiter.key, Pending::Request(..)))
             .count()
     }
@@ -1222,38 +1314,111 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.running.as_ref().map(|(core, _)| core)
     }
 
-    /// Proposes `envelope` for `taker`. A refusal is answered at once:
-    /// a follower forwards a client's own message to the leader it knows
-    /// of, one hop; otherwise the taker gets [`Delivery::NotLeader`].
+    /// Proposes `envelope` for `taker`, or forwards it once to the leader
+    /// that this server knows of when `taker` is its own client. The outcome
+    /// follows when the entry applies.
+    fn ask(
+        &mut self,
+        taker: Taker,
+        envelope: &Envelope<'_>,
+        out: &mut dyn Sink<C::Message>,
+    ) -> Result<(), NotTaken> {
+        let refused = match self.propose(taker, envelope, out) {
+            Err(refused) => refused,
+            Ok(()) => return Ok(()),
+        };
+        // Forwarded once: a message that came forwarded is answered.
+        if let NotTaken::NotLeader {
+            leader: Some(leader),
+        } = refused
+            && leader != self.id
+            && taker.route == Route::Direct
+        {
+            if !self.kept.spares(length_of(envelope), out) {
+                return Err(NotTaken::Backpressure(Pressure::Output));
+            }
+            out.forward(leader, taker, envelope);
+            return Ok(());
+        }
+        Err(refused)
+    }
+
+    /// As [`Self::ask`], with the refusal as an answer. For the client of
+    /// another server it needs room there: without it nothing is said, as if
+    /// the message had been lost, and it is counted.
+    fn ask_or_answer(
+        &mut self,
+        taker: Taker,
+        envelope: &Envelope<'_>,
+        out: &mut dyn Sink<C::Message>,
+    ) {
+        let Err(refused) = self.ask(taker, envelope, out) else {
+            return;
+        };
+        let Some(message) = refused.message(self.id) else {
+            return;
+        };
+        if taker.destination() == Destination::Servers && !self.kept.spares(length(&message), out) {
+            self.unanswered = self.unanswered.saturating_add(1);
+            return;
+        }
+        out.answer(taker, message);
+    }
+
+    /// Proposes `envelope` for `taker`, as a leader.
     fn propose(
         &mut self,
         taker: Taker,
-        envelope: Envelope<'_>,
-        message: &Delivery<C::Message>,
-        out: &mut Outbox<Delivery<C::Message>>,
-    ) {
-        let base = self.base;
-        let Some((core, log)) = self.running.as_mut() else {
-            return;
+        envelope: &Envelope<'_>,
+        out: &mut dyn Sink<C::Message>,
+    ) -> Result<(), NotTaken> {
+        let Some((core, _)) = self.running.as_ref() else {
+            return Err(NotTaken::Down);
         };
+        let leads = core.leads();
         // Its container stopped, so nothing it proposed would apply here:
         // no server it could name takes the message (karyos#1722).
-        if self.halted.is_some() && core.leads() {
-            out.push(taker.wrap(Delivery::NotLeader { leader: None }));
-            return;
+        if self.halted.is_some() && leads {
+            return Err(NotTaken::NotLeader { leader: None });
         }
-        let mut view = LogView::new(log).with_base(base);
-        let refused = match self.container.propose_with(
-            &envelope,
-            &mut Proposer::new(core, &mut view),
-            &mut self.encoded,
-        ) {
-            Ok(()) => {
-                let (index, term) = (core.received(), core.term());
-                if let Some(key) = pending_of(&envelope) {
+        // The registrations that a host's node held were taken before this
+        // message: while one of them finds no room, neither does this.
+        if leads
+            && self.gate.is_some()
+            && self.container.bounds_logged()
+            && let Some(pressure) = self.propose_held(out)
+        {
+            return Err(NotTaken::Backpressure(pressure));
+        }
+        // Each one that waits has a place, the held registrations too, and
+        // the unknown outcomes without room.
+        let open = self
+            .pending
+            .len()
+            .saturating_add(self.deferred.len())
+            .saturating_add(self.kept.len());
+        if leads
+            && self
+                .gate
+                .as_ref()
+                .is_some_and(|gate| open >= gate.open_requests())
+        {
+            return Err(NotTaken::Backpressure(Pressure::OpenRequests));
+        }
+        // The session bounds are the first entry after the one that opened
+        // the term. A registration is held for them below.
+        if leads && !self.has_bounds() && !matches!(envelope, Envelope::Register { .. }) {
+            return Err(NotTaken::BoundsPending);
+        }
+        match self.offer(envelope) {
+            Ok((index, term)) => {
+                if let Some(key) = Pending::of(envelope) {
                     self.wait(index, term, (key, taker), out);
                 }
-                return;
+                Ok(())
+            }
+            Err(ProposeRefused::Backpressure(pressure)) if self.gate.is_some() => {
+                Err(NotTaken::Backpressure(pressure))
             }
             // No registration before the cluster's session bounds have
             // applied (ADR-0087; the container's gate since karyos#1053):
@@ -1263,34 +1428,131 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             // past the bound it answers NotLeader naming itself, so the
             // client retries.
             Err(ProposeRefused::BoundsPending) => {
-                if self.deferred.len() < self.held_capacity {
+                // A host's node has given it a place above.
+                if self.gate.is_some() || self.deferred.len() < self.held_capacity {
                     self.deferred.push(taker);
-                } else {
-                    out.push(taker.wrap(Delivery::NotLeader {
-                        leader: Some(self.id),
-                    }));
+                    return Ok(());
                 }
-                return;
+                Err(NotTaken::NotLeader {
+                    leader: Some(self.id),
+                })
             }
             // A message schema 2 refuses (a zero client or epoch, a command
-            // too long) is never proposed, and is not answered.
-            Err(ProposeRefused::Codec(_)) => return,
-            Err(ProposeRefused::NotLeader(refused)) => {
-                refused.leader.and_then(|leader| u32::try_from(leader).ok())
+            // too long) is never proposed, and neither is one that no server
+            // can send to another.
+            Err(ProposeRefused::Codec(_) | ProposeRefused::TooLarge) => Err(NotTaken::Malformed),
+            Err(ProposeRefused::NotLeader(refused)) => Err(NotTaken::NotLeader {
+                leader: refused.leader.and_then(|leader| u32::try_from(leader).ok()),
+            }),
+            Err(ProposeRefused::VersionInactive { required, active }) => {
+                Err(NotTaken::VersionInactive { required, active })
             }
-            Err(_) => None,
-        };
-        match refused {
-            // Forwarded once: a message that came forwarded is answered.
-            Some(leader) if leader != self.id && taker.reply_to == taker.client => out.push((
-                leader,
-                Delivery::Forward {
-                    client: taker.client,
-                    message: Box::new(message.clone()),
-                },
-            )),
-            leader => out.push(taker.wrap(Delivery::NotLeader { leader })),
+            Err(ProposeRefused::Stopping) => Err(NotTaken::Stopping),
+            Err(ProposeRefused::Backpressure(_)) => Err(NotTaken::NotLeader { leader: None }),
         }
+    }
+
+    /// Whether the log of a host's leader has session bounds, applied or not.
+    /// `true` where this server proposes none.
+    fn has_bounds(&self) -> bool {
+        self.gate.is_none()
+            || !self.proposes_bounds
+            || self.container.bounds_logged()
+            || self.bounds_proposed
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|(_, log)| log.first_bounds().is_some())
+    }
+
+    /// Proposes `envelope`, on a host's node within the room that its tail
+    /// leaves: the entry's index and term.
+    fn offer(&mut self, envelope: &Envelope<'_>) -> Result<(Option<u64>, u64), ProposeRefused> {
+        let (base, applied) = (self.base, self.applied());
+        let Some((core, log)) = self.running.as_mut() else {
+            return Err(NotLeader::new(None).into());
+        };
+        let room = self
+            .gate
+            .as_ref()
+            .map(|gate| gate.room(tail_of(core, log, applied)));
+        let mut view = LogView::new(log).with_base(base);
+        let mut proposer = Metered::new(Proposer::new(core, &mut view), room);
+        self.container
+            .propose_with(envelope, &mut proposer, &mut self.encoded)?;
+        let frame = proposer.frame;
+        if let Some(gate) = self.gate.as_mut() {
+            gate.proposed(frame);
+        }
+        Ok((core.received(), core.term()))
+    }
+
+    /// Proposes the registrations that a host's node holds, in their order,
+    /// once the session bounds have applied. Each keeps its place among the
+    /// open requests. The ones that find no room now stay held, and the limit
+    /// that they met is returned.
+    ///
+    /// They go before the firings of a tick and before any newer message, so
+    /// the first room is theirs. None is held after the bounds have applied,
+    /// so they hold up the others only until these few are in.
+    fn propose_held(&mut self, out: &mut dyn Sink<C::Message>) -> Option<Pressure> {
+        let mut met = None;
+        let mut held = std::mem::take(&mut self.deferred);
+        let mut done = 0;
+        for &taker in &held {
+            let client = taker.client;
+            match self.offer(&Envelope::Register { client }) {
+                Ok((index, term)) => {
+                    self.wait(index, term, (Pending::Register(client), taker), out)
+                }
+                Err(ProposeRefused::Backpressure(pressure)) => {
+                    met = Some(pressure);
+                    break;
+                }
+                Err(_) => self.unknown(held_waiter(taker), out),
+            }
+            done += 1;
+        }
+        drop(held.drain(..done));
+        self.deferred = held;
+        met
+    }
+
+    /// Settles a leadership that ended in this call, or began: before
+    /// anything applies, the outcome of each request that the earlier one took
+    /// is unknown, the held registrations too, and the whole tail counts
+    /// but the entry that opened the new term. Only on a host's node.
+    fn settle(&mut self, core: &C, log: &RaftLog<D>) {
+        let Some(gate) = self.gate.as_mut() else {
+            return;
+        };
+        gate.written();
+        let now = core.leads().then(|| core.term());
+        if self.led == now {
+            return;
+        }
+        // The entry that opened the term, the first of it in the log.
+        let first = log
+            .last_index()
+            .filter(|_| now.is_some())
+            .filter(|&last| log.term(last) == now)
+            .map(|mut index| {
+                while index > 1 && log.term(index - 1) == now {
+                    index -= 1;
+                }
+                index
+            });
+        gate.lead(first);
+        self.fired.clear();
+        self.bounds_proposed = false;
+        self.guard_bounds_proposed = false;
+        for waiter in self.pending.drain(..) {
+            self.kept.push(waiter);
+        }
+        for taker in self.deferred.drain(..) {
+            self.kept.push(held_waiter(taker));
+        }
+        self.led = now;
     }
 
     /// Has `taker` wait for the entry at `index`. The waiters' indexes rise
@@ -1303,7 +1565,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         index: Option<u64>,
         term: u64,
         (key, taker): (Pending, Taker),
-        out: &mut Outbox<Delivery<C::Message>>,
+        out: &mut dyn Sink<C::Message>,
     ) {
         let last = self.pending.back();
         let falls = last.is_some_and(|last| term < last.term);
@@ -1317,18 +1579,21 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if !falls && Some(waiter.index) > above.or(Some(0)) {
             self.pending.push_back(waiter);
         } else {
-            Self::unknown(waiter, out);
+            self.unknown(waiter, out);
         }
     }
 
-    /// Answers `waiter` [`Answer::Unknown`]. A registration is dropped: the
-    /// client registers again.
-    fn unknown(waiter: Waiter, out: &mut Outbox<Delivery<C::Message>>) {
-        if let Pending::Request(client, epoch, sequence) = waiter.key {
-            out.push(waiter.taker.wrap(Delivery::Answer {
-                request: Request::new(client, epoch, sequence, sequence),
-                answer: Answer::Unknown,
-            }));
+    /// The outcome of `waiter` is unknown. A harness, which has room for
+    /// everything, sends it at once, but for a registration: that it drops,
+    /// and the client registers again. A host's node keeps both until the
+    /// end of its duty ([`Self::give_up`]), so none takes the room that an
+    /// entry has asked for.
+    fn unknown(&mut self, waiter: Waiter, out: &mut dyn Sink<C::Message>) {
+        if self.gate.is_some() {
+            self.kept.push(waiter);
+        } else if matches!(waiter.key, Pending::Request(..)) {
+            self.kept.push(waiter);
+            self.kept.hand_out(out);
         }
     }
 
@@ -1339,7 +1604,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         &mut self,
         entry: &Entry,
         key: Option<Pending>,
-        out: &mut Outbox<Delivery<C::Message>>,
+        out: &mut dyn Sink<C::Message>,
     ) -> Option<Waiter> {
         while let Some(waiter) = self
             .pending
@@ -1348,26 +1613,26 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             if waiter.index == entry.index && waiter.term == entry.term && Some(waiter.key) == key {
                 return Some(waiter);
             }
-            Self::unknown(waiter, out);
+            self.unknown(waiter, out);
         }
         None
     }
 
-    /// Takes `message` from client `client`, answering `reply_to`.
+    /// Takes `message` from client `client`, whose answer goes by `route`.
     fn take(
         &mut self,
-        reply_to: NodeId,
+        route: Route,
         client: NodeId,
         message: Delivery<C::Message>,
-        out: &mut Outbox<Delivery<C::Message>>,
+        out: &mut dyn Sink<C::Message>,
     ) {
-        let taker = Taker { reply_to, client };
+        let taker = Taker::harness(route, client);
         match &message {
             Delivery::Register => {
                 let envelope = Envelope::Register {
                     client: u64::from(client),
                 };
-                self.propose(taker, envelope, &message, out);
+                self.ask_or_answer(taker, &envelope, out);
             }
             // A client speaks for itself only.
             Delivery::Request { request, command } if request.client == u64::from(client) => {
@@ -1375,7 +1640,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                     request: *request,
                     command,
                 };
-                self.propose(taker, envelope, &message, out);
+                self.ask_or_answer(taker, &envelope, out);
             }
             _ => {}
         }
@@ -1408,7 +1673,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// client registers again, and a session opened meanwhile expires
     /// unused. A server whose container stopped applies none of them
     /// either and gives them up the same way, once: it takes no more.
-    fn give_up(&mut self, out: &mut Outbox<Delivery<C::Message>>) {
+    fn give_up(&mut self, out: &mut dyn Sink<C::Message>) {
         let now = self
             .running
             .as_ref()
@@ -1417,20 +1682,43 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let waits = |waiter: &Waiter| !halted && now == Some(waiter.term);
         // The waiters' terms never fall, so if the first and the last wait
         // on, all do: a duty of a steady leader reads two of them.
+        let hosted = self.gate.is_some();
         if !(self.pending.front().is_none_or(waits) && self.pending.back().is_none_or(waits)) {
+            let kept = &mut self.kept;
             self.pending.retain(|waiter| {
                 let waits = waits(waiter);
-                if !waits {
-                    Self::unknown(*waiter, out);
+                if !waits && (hosted || matches!(waiter.key, Pending::Request(..))) {
+                    kept.push(*waiter);
                 }
                 waits
             });
         }
         if self.led != now {
+            // A drive that failed has not settled it.
+            if let Some(gate) = self.gate.as_mut() {
+                gate.lead(None);
+            }
             self.fired.clear();
             self.bounds_proposed = false;
             self.guard_bounds_proposed = false;
         }
+        // A host's node took the held ones too, and says that their outcome is
+        // unknown. A log without an index left has none for them either.
+        let full = self
+            .running
+            .as_ref()
+            .and_then(|(core, _)| core.received())
+            .is_some_and(|last| following(last).is_none());
+        if (halted || now.is_none() || full) && hosted {
+            for taker in self.deferred.drain(..) {
+                self.kept.push(held_waiter(taker));
+            }
+        }
+        // No entry applies any more, so none waits for room.
+        if halted || self.running.is_none() {
+            self.kept.retry();
+        }
+        self.kept.hand_out(out);
         // A held registration is answered, never dropped silently:
         // proposing it now forwards it to the leader this core knows,
         // or answers NotLeader with that hint. A server that leads
@@ -1439,13 +1727,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if (halted || now.is_none()) && !self.deferred.is_empty() {
             for taker in std::mem::take(&mut self.deferred) {
                 if self.running.is_none() {
-                    out.push(taker.wrap(Delivery::NotLeader { leader: None }));
+                    out.answer(taker, Delivery::NotLeader { leader: None });
                     continue;
                 }
                 let envelope = Envelope::Register {
-                    client: u64::from(taker.client),
+                    client: taker.client,
                 };
-                self.propose(taker, envelope, &Delivery::Register, out);
+                self.ask_or_answer(taker, &envelope, out);
             }
         }
         self.led = now;
@@ -1455,8 +1743,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// `event_time` that it has not proposed in its leadership. A firing
     /// its predecessor proposed too applies once (decision D6). The lease
     /// is renewed on `now`.
+    ///
+    /// A host's leader proposes none of these before an entry of its own
+    /// term has applied: until then its container is behind the entries it
+    /// inherited, and would propose again what they already did.
     fn propose_due(&mut self, now: u64, event_time: u64) {
         let base = self.base;
+        let applied = self.applied();
         let Some((core, log)) = self.running.as_mut() else {
             return;
         };
@@ -1468,6 +1761,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         }
         // A stopped container applies no firing, bounds or lease.
         if self.halted.is_some() {
+            return;
+        }
+        if self.start.applies_from_log()
+            && applied.and_then(|index| log.term(index)) != Some(core.term())
+        {
             return;
         }
         // The guard bounds once per leadership while the log carries none,
@@ -1486,16 +1784,14 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                     .propose_renew_at(&mut proposer, now, event_time);
             }
         }
-        // The session bounds, once per leadership while the log carries
-        // none (karyos#927).
-        if self.proposes_bounds
-            && !self.bounds_proposed
-            && self.container.propose_bounds(&mut Proposer::new(
-                core,
-                &mut LogView::new(log).with_base(base),
-            )) == Ok(true)
-        {
-            self.bounds_proposed = true;
+        self.propose_bounds();
+        let Some((core, log)) = self.running.as_mut() else {
+            return;
+        };
+        if let Some(gate) = self.gate.as_mut() {
+            let node = (core, log, base);
+            Self::fire(&self.container, gate, node, &mut self.encoded, event_time);
+            return;
         }
         let due: Vec<_> = self
             .container
@@ -1518,10 +1814,80 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         }
     }
 
+    /// A leader proposes the session bounds, once per leadership while the log
+    /// carries none (karyos#927). A host's leader waits for the first entry
+    /// of its term to apply, as with all that it proposes itself.
+    fn propose_bounds(&mut self) {
+        if !self.proposes_bounds
+            || self.bounds_proposed
+            || self.halted.is_some()
+            || self.container.bounds_logged()
+        {
+            return;
+        }
+        let (base, applied) = (self.base, self.applied());
+        let Some((core, log)) = self.running.as_mut() else {
+            return;
+        };
+        if !core.leads()
+            || (self.start.applies_from_log()
+                && applied.and_then(|index| log.term(index)) != Some(core.term()))
+        {
+            return;
+        }
+        let mut view = LogView::new(log).with_base(base);
+        let mut proposer = Metered::new(Proposer::new(core, &mut view), None);
+        if self.container.propose_bounds(&mut proposer) == Ok(true) {
+            self.bounds_proposed = true;
+            let frame = proposer.frame;
+            if let Some(gate) = self.gate.as_mut() {
+                gate.proposed(frame);
+                gate.push(core.received().unwrap_or(0), frame, None);
+            }
+        }
+    }
+
+    /// Proposes the firings that are due on a host's leader, in their turn
+    /// ([`crate::backlog`]), until the core has no room or every place for a
+    /// firing is taken.
+    fn fire(
+        container: &ServiceContainer<S>,
+        gate: &mut Gate,
+        (core, log, base): (&mut C, &mut RaftLog<D>, Option<SnapshotBase>),
+        encoded: &mut Vec<u8>,
+        event_time: u64,
+    ) {
+        gate.begin(
+            container
+                .due(event_time)
+                .filter_map(|envelope| match envelope {
+                    Envelope::TimerFired { timer, deadline } => Some((timer, deadline)),
+                    _ => None,
+                }),
+        );
+        let mut view = LogView::new(log).with_base(base);
+        let mut at = 0;
+        while let Some((timer, deadline)) = gate.turn(at) {
+            let firing = Envelope::TimerFired { timer, deadline };
+            if firing.encode_into(encoded).is_ok() {
+                let mut proposer = Metered::new(Proposer::new(core, &mut view), None);
+                if proposer.propose_slice(encoded).is_err() {
+                    break;
+                }
+                let frame = proposer.frame;
+                gate.proposed(frame);
+                gate.push(core.received().unwrap_or(0), frame, Some(timer));
+            }
+            at += 1;
+        }
+        gate.end(at);
+    }
+
     /// Drives the core, applies what it committed, and answers what this
     /// server took.
-    fn duty(&mut self, out: &mut Outbox<Delivery<C::Message>>) {
+    fn duty(&mut self, out: &mut dyn Sink<C::Message>) {
         let Some((mut core, mut log)) = self.running.take() else {
+            self.free_buffers();
             self.give_up(out);
             return;
         };
@@ -1530,6 +1896,8 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let mut snapshot_to = Vec::new();
         let mut ready = std::mem::take(&mut self.ready);
         let early = &mut self.early;
+        let (wired, released) = (self.wired, &mut self.released);
+        let unreleased = &mut self.unreleased;
         let driven = drive_inner(
             &mut core,
             &mut log,
@@ -1538,8 +1906,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             &mut |to, message, release| {
                 if release.is_some_and(|release| !durable(&release)) {
                     *early = early.saturating_add(1);
+                } else if !wired {
+                    out.send(to, Delivery::Core(message));
+                } else if released.len() < released.capacity() {
+                    released.push((to, message));
                 } else {
-                    out.push((to, Delivery::Core(message)));
+                    *unreleased = unreleased.saturating_add(1);
                 }
             },
             &mut |entry, _| {
@@ -1565,9 +1937,24 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.ready = ready;
         // A failed persistence stops the node until a restart, as for
         // `ServerNode`; what it committed before still applies.
-        let failed = driven.is_err();
+        let mut failed = driven.is_err();
         if let Err(error) = driven {
             self.stopped = Some(NodeFault::Storage(error));
+        }
+        // A host's node applies nothing more after a failure: `open` goes on
+        // from what is durable. What an earlier leadership took is settled
+        // first: no entry of the log answers it any more.
+        if !failed {
+            self.settle(&core, &log);
+            self.kept.hand_out(out);
+        }
+        if self.start.applies_from_log()
+            && !failed
+            && let Err(error) =
+                self.apply_from_log(&core, &mut log, &mut committed, &mut spare, out)
+        {
+            self.stopped = Some(NodeFault::Storage(error.into()));
+            failed = true;
         }
         // A released hold (R-CORE-4 hook 2): what waited applies first, in
         // order, before what this duty committed.
@@ -1590,20 +1977,181 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         spare.append(&mut committed);
         self.committed = committed;
         self.spare = spare;
-        if !failed {
+        if !failed && self.stopped.is_none() {
             self.compact(&mut core, &mut log);
-            if self.stopped.is_none() {
-                self.running = Some((core, log));
-            }
+        }
+        if failed || self.stopped.is_some() {
+            self.put_down(core);
+        } else {
+            self.running = Some((core, log));
         }
         for to in snapshot_to {
             self.send_snapshot(to, out);
         }
+        // The core took its own along.
+        if self.running.is_none() {
+            self.free_buffers();
+        }
         self.give_up(out);
+        // As soon as the entry that opened the term has applied, and before
+        // anything that a later call brings.
+        if self.gate.is_some() {
+            self.propose_bounds();
+        }
         debug_assert!(
             self.pending.len() <= self.unapplied(),
             "a waiter without an entry left to apply"
         );
+    }
+
+    /// The one way in which a core that a failure stopped goes down during a
+    /// call: with a caller's output in it, it stays until that is out
+    /// ([`TimedNode::home`]).
+    fn put_down(&mut self, core: C) {
+        if self.wired {
+            self.downed = Some(core);
+        }
+    }
+
+    /// Stops the node for `fault`, outside a drive.
+    fn stop(&mut self, fault: NodeFault, out: &mut dyn Sink<C::Message>) {
+        self.stopped = Some(fault);
+        if let Some((core, _)) = self.running.take() {
+            self.put_down(core);
+        }
+        self.duty(out);
+    }
+
+    /// Frees what a host's node reads, writes and applies with, once it is
+    /// down, whatever entries a failure left there. [`TimedNode::restart`]
+    /// reserves it again.
+    fn free_buffers(&mut self) {
+        if self.gate.is_some() {
+            self.ready = ReadyBuf::default();
+            self.committed = Vec::new();
+            self.spare = Vec::new();
+            self.window = Vec::new();
+            self.encoded = Vec::new();
+        }
+    }
+
+    /// Takes the memory of a host's node.
+    fn hold(&mut self, buffers: Buffers<C::Message>) {
+        self.ready = buffers.ready;
+        self.committed = buffers.run;
+        self.spare = buffers.spare;
+        self.window = buffers.window;
+        self.encoded = buffers.encoded;
+    }
+
+    /// Applies the committed entries after [`Self::applied`] that are
+    /// durable here, read from the log in order, until the call's budget is
+    /// spent, the container stops or an answer has no room. The cursor is the
+    /// container's own, so what is left waits in the log and nothing is
+    /// applied twice.
+    ///
+    /// # Errors
+    ///
+    /// The log's, for an entry that cannot be read back. Nothing at or after
+    /// it has applied.
+    fn apply_from_log(
+        &mut self,
+        core: &C,
+        log: &mut RaftLog<D>,
+        run: &mut Vec<Entry>,
+        spare: &mut Vec<Entry>,
+        out: &mut dyn Sink<C::Message>,
+    ) -> Result<(), LogError> {
+        let end = core.committed().min(log.durable_index()).unwrap_or(0);
+        let mut budget = ApplyBudget::default();
+        self.kept.retry();
+        while self.halted.is_none() {
+            let first = self.applied().unwrap_or(0).saturating_add(1);
+            // Before the read: an entry that waits costs none.
+            if first <= end && !self.may_apply(first, log.term(first), out) {
+                break;
+            }
+            // Decided before anything is read: a read of its own would let a
+            // long first entry in at every run.
+            let mut next = first;
+            while next <= end && next - first < APPLY_RUN {
+                let span = log.frame_span(next).ok_or(LogError::OutOfRange {
+                    index: next,
+                    first: log.first_index(),
+                    last: log.last_index(),
+                })?;
+                if !budget.take(span) {
+                    break;
+                }
+                next += 1;
+            }
+            if next == first {
+                break;
+            }
+            // The entries of earlier runs, for the read to reuse.
+            let wanted = usize::try_from(next - first).unwrap_or(0);
+            while run.len() < wanted {
+                let Some(entry) = spare.pop() else { break };
+                run.push(entry);
+            }
+            log.entries_into(first..next, u64::MAX, run, &mut self.window)?;
+            let mut waits = false;
+            for entry in run.iter() {
+                waits = !self.may_apply(entry.index, Some(entry.term), out);
+                if waits {
+                    break;
+                }
+                self.apply(entry, out);
+                if self.halted.is_some() || self.stopped.is_some() {
+                    break;
+                }
+            }
+            spare.append(run);
+            if waits || self.stopped.is_some() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the entry at `index` of `term` may apply: nobody waits for its
+    /// answer here, or the largest one that it can have has room where it
+    /// goes. Nothing of the entry has changed anything before.
+    fn may_apply(&mut self, index: u64, term: Option<u64>, out: &mut dyn Sink<C::Message>) -> bool {
+        let waiter = self
+            .pending
+            .iter()
+            .find(|waiter| waiter.index >= index)
+            .filter(|waiter| waiter.index == index && Some(waiter.term) == term);
+        let reply = self.container.sessions().config().response_bytes;
+        let reply = usize::try_from(reply).unwrap_or(usize::MAX);
+        waiter.is_none_or(|waiter| self.kept.admits(waiter, reply, out))
+    }
+
+    /// Whether the session bounds of the log allow only replies that a node
+    /// with a fixed membership can pass on.
+    fn check_replies(&self) -> Result<(), RepliesTooLong> {
+        match (&self.start, self.fixed) {
+            (Start::Timed { settings, .. }, Some(_)) => {
+                let reply = self.container.sessions().config().response_bytes;
+                RepliesTooLong::check(reply, settings.largest_frame)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The committed entries that its container has still to apply: a host's
+    /// node applies a bounded number in each call, and the host may call
+    /// again at once. 0 while it is down, and once its container stopped.
+    #[must_use]
+    pub fn behind(&self) -> u64 {
+        if self.halted.is_some() {
+            return 0;
+        }
+        self.running
+            .as_ref()
+            .and_then(|(core, log)| core.committed().min(log.durable_index()))
+            .map_or(0, |end| end.saturating_sub(self.applied().unwrap_or(0)))
     }
 
     /// The last index its container applied, or its snapshot covers.
@@ -1744,11 +2292,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// Sends `to` its latest snapshot, which its core asked for.
     /// None from a node with a fixed membership, whose log holds every
     /// entry that a follower can ask for.
-    fn send_snapshot(&self, to: NodeId, out: &mut Outbox<Delivery<C::Message>>) {
+    fn send_snapshot(&self, to: NodeId, out: &mut dyn Sink<C::Message>) {
         if self.fixed.is_none()
             && let Some((base, sections)) = self.latest_snapshot()
         {
-            out.push((to, Delivery::Snapshot { base, sections }));
+            out.send(to, Delivery::Snapshot { base, sections });
         }
     }
 
@@ -1874,12 +2422,15 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         .is_ok()
     }
 
-    fn apply(&mut self, entry: &Entry, out: &mut Outbox<Delivery<C::Message>>) {
+    fn apply(&mut self, entry: &Entry, out: &mut dyn Sink<C::Message>) {
         // An entry the snapshot it stands on holds: a recovered core hands
         // out the log from its first index, which a purge keeps below the
         // latest snapshot by the allowance.
         if self.halted.is_some() || self.base.is_some_and(|base| entry.index <= base.index) {
             return;
+        }
+        if let Some(gate) = self.gate.as_mut() {
+            gate.applied(entry.index);
         }
         // The core's configuration, which a snapshot carries (karyos#711).
         if C::is_configuration_entry(&entry.payload) {
@@ -1915,7 +2466,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             _ => "unknown",
         };
         let envelope = Envelope::decode(&entry.payload).ok();
-        let key = envelope.as_ref().and_then(pending_of);
+        let key = envelope.as_ref().and_then(Pending::of);
         // The request, for the refusal of its entry: the container gives a
         // refusal alone.
         let requested = match envelope {
@@ -1964,6 +2515,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 return;
             }
         };
+        if kind == "bounds"
+            && let Err(error) = self.check_replies()
+        {
+            self.stopped = Some(NodeFault::Replies(error));
+        }
         let outcome = match &answer {
             _ if !self.records => None,
             Some(Delivery::Answer { answer, .. }) => Some(answer.clone()),
@@ -1976,8 +2532,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 .push((entry.index, entry.term, fnv1a(&entry.payload)));
         }
         match (waiting, answer) {
-            (Some(waiter), Some(answer)) => out.push(waiter.taker.wrap(answer)),
-            (Some(waiter), None) => Self::unknown(waiter, out),
+            (Some(waiter), Some(answer)) => {
+                self.kept.answered(waiter.taker.destination());
+                out.answer(waiter.taker, answer);
+            }
+            (Some(waiter), None) => self.unknown(waiter, out),
             (None, _) => {}
         }
     }
@@ -1994,9 +2553,14 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             self.apply_held_from = None;
         }
         self.running = None;
+        self.free_buffers();
         self.pending.clear();
         self.deferred.clear();
+        self.kept.clear();
         self.led = None;
+        if let Some(gate) = self.gate.as_mut() {
+            gate.lead(None);
+        }
         self.guard_changes.clear();
     }
 
@@ -2107,6 +2671,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.bounds_proposed = false;
         self.guard_bounds_proposed = false;
         self.deferred.clear();
+        if let Some(gate) = self.gate.as_mut() {
+            gate.written();
+            gate.lead(None);
+        }
         self.halted = None;
         self.stopped = None;
         self.snapshot_refused = None;
@@ -2135,7 +2703,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
 
     /// What follows the core's ticks: the local duties at `now`, the
     /// proposals at `event_time`, and the node's duty.
-    fn after_ticks(&mut self, now: u64, event_time: u64, out: &mut Outbox<Delivery<C::Message>>) {
+    fn after_ticks(&mut self, now: u64, event_time: u64, out: &mut dyn Sink<C::Message>) {
         if let Some((_, log)) = self.running.as_mut() {
             // The log's seal duty (karyos#1050 review): a committed tail
             // waits at most its seal interval unsealed. A failed seal
@@ -2146,20 +2714,22 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             if let Err(error) = log.tick(now)
                 && self.fixed.is_some()
             {
-                self.stopped = Some(NodeFault::Storage(DriveError::Log(error)));
-                self.running = None;
-                self.duty(out);
+                self.stop(NodeFault::Storage(DriveError::Log(error)), out);
                 return;
             }
         }
+        // The registrations held for the bounds go once they apply: on a
+        // host's node before the firings.
+        if self.container.bounds_logged() && self.gate.is_some() {
+            let _ = self.propose_held(out);
+        }
         self.propose_due(now, event_time);
-        // The registrations held for the bounds go once they apply.
-        if self.container.bounds_logged() && !self.deferred.is_empty() {
+        if self.container.bounds_logged() && !self.deferred.is_empty() && self.gate.is_none() {
             for taker in std::mem::take(&mut self.deferred) {
                 let envelope = Envelope::Register {
-                    client: u64::from(taker.client),
+                    client: taker.client,
                 };
-                self.propose(taker, envelope, &Delivery::Register, out);
+                self.ask_or_answer(taker, &envelope, out);
             }
         }
         self.duty(out);
@@ -2180,7 +2750,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 }
             }
             Delivery::Snapshot { base, sections } => self.install(base, &sections),
-            Delivery::Forward { client, message } => self.take(from, client, *message, out),
+            Delivery::Forward { client, message } => {
+                self.take(route(from, client), client, *message, out);
+            }
             Delivery::Relay { client, message } => out.push((client, *message)),
             // A leader whose container stopped proposes no change either.
             Delivery::Change(change) if self.halted.is_none() => {
@@ -2189,7 +2761,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 }
             }
             message @ (Delivery::Register | Delivery::Request { .. }) => {
-                self.take(from, from, message, out);
+                self.take(Route::Direct, from, message, out);
             }
             _ => {}
         }
@@ -2202,10 +2774,86 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
 pub struct TimedConfig {
     /// The tick, the election timeouts and the heartbeat.
     pub profile: TimeoutProfile,
-    /// The core's limits.
+    /// The core's limits, this server's own. A start refuses the ones under
+    /// which an entry of the longest payload could never be sent.
     pub limits: Limits,
+    /// The largest frame it sends to another server, this server's own:
+    /// from [`LEAST_LARGEST_FRAME`](crate::peer_codec::LEAST_LARGEST_FRAME)
+    /// to [`LARGEST_FRAME`](crate::peer_codec::LARGEST_FRAME) bytes. An
+    /// append takes as many entries as fit it. It receives any legal frame.
+    pub largest_frame: usize,
     /// The service container's.
     pub container: ContainerConfig,
+    /// What it takes as a leader while its container is behind, this
+    /// server's own ([`BacklogLimits::of`] by default).
+    pub backlog: BacklogLimits,
+}
+
+/// The memory for what a host's node takes and has not answered, reserved
+/// before the node touches its directory. It lasts as long as the node. And
+/// the memory of its first start.
+pub(crate) struct Tables {
+    room: Option<CoreRoom>,
+    buffers: Buffers<<Custom as ConsensusCore>::Message>,
+    gate: Gate,
+    pending: VecDeque<Waiter>,
+    /// Every open request can have an unknown outcome without room.
+    kept: Kept,
+    /// Every open request can be a held registration.
+    held: Vec<Taker>,
+}
+
+/// What a host's node reads, writes and applies with, beside its core: from
+/// a start until it goes down.
+struct Buffers<M> {
+    ready: ReadyBuf<M>,
+    /// The entries that it applies at once, and their buffers.
+    run: Vec<Entry>,
+    spare: Vec<Entry>,
+    window: Vec<u8>,
+    encoded: Vec<u8>,
+}
+
+/// The memory of one start.
+fn start_memory<M>(limits: &Limits, voters: usize) -> Result<(CoreRoom, Buffers<M>), StartError> {
+    fn room<T>(more: usize) -> Result<Vec<T>, StartError> {
+        reserved(more).map_err(|_| StartError::Memory)
+    }
+    let bounds = Bounds::host(limits, voters).ok_or(StartError::Limits)?;
+    let buffers = Buffers {
+        ready: ReadyBuf::with_spare(room(bounds.ready_entries)?),
+        run: room(REPLAY)?,
+        spare: free_entries(REPLAY, bounds.payload)?,
+        window: room(READ_WINDOW)?,
+        encoded: room(bounds.payload)?,
+    };
+    Ok((CoreRoom::host(limits, voters)?, buffers))
+}
+
+impl Tables {
+    fn of(config: &TimedConfig, voters: usize) -> Result<Self, NodeError> {
+        let (room, buffers) = start_memory(&config.limits, voters)?;
+        let gate = Gate::try_new(config.backlog, config.container.timers)?;
+        let open = gate.open_requests();
+        Ok(Self {
+            room: Some(room),
+            buffers,
+            gate,
+            pending: reserved(open)?.into(),
+            kept: Kept::new(reserved(open)?.into()),
+            held: reserved(open)?,
+        })
+    }
+}
+
+impl TimedConfig {
+    const fn core(&self) -> CoreSettings {
+        CoreSettings {
+            profile: self.profile,
+            limits: self.limits,
+            largest_frame: self.largest_frame,
+        }
+    }
 }
 
 /// A node that a host runs on its two clocks (karyos#1723; section 4 of
@@ -2247,6 +2895,19 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         service: S,
         config: &TimedConfig,
     ) -> Result<Self, NodeError> {
+        let _ = Self::check(id, &peers, config)?;
+        let tables = Tables::of(config, peers.len())?;
+        Self::create_in(id, peers, (disk, dir), geometry, service, (config, tables))
+    }
+
+    fn create_in(
+        id: NodeId,
+        peers: Vec<NodeId>,
+        (disk, dir): (D, &Path),
+        geometry: Geometry,
+        service: S,
+        (config, mut tables): (&TimedConfig, Tables),
+    ) -> Result<Self, NodeError> {
         let clock = Self::check(id, &peers, config)?;
         let node = ClusterNode::create_with(
             (id, peers),
@@ -2254,9 +2915,19 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
             geometry,
             service,
             config.container,
-            Self::start(config),
+            Self::start(config, &mut tables),
         )?;
-        Ok(Self { node, clock })
+        Ok(Self::with_tables(node, clock, tables))
+    }
+
+    /// The node, which has proposed nothing yet, with its tables.
+    fn with_tables(mut node: ClusterNode<Custom, S, D>, clock: TickClock, tables: Tables) -> Self {
+        node.gate = Some(tables.gate);
+        node.pending = tables.pending;
+        node.kept = tables.kept;
+        node.deferred = tables.held;
+        node.hold(tables.buffers);
+        Self { node, clock }
     }
 
     /// Server `id` of `peers` over the log in `dir` on `disk` that an
@@ -2275,6 +2946,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         storage: Storage<'_>,
     ) -> Result<Self, NodeError> {
         let clock = Self::check(id, &peers, config)?;
+        let mut tables = Tables::of(config, peers.len())?;
         let node = ClusterNode::open_with(
             (id, peers),
             (disk, dir),
@@ -2282,9 +2954,9 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
             service,
             config.container,
             storage,
-            (Self::start(config), None),
+            (Self::start(config, &mut tables), None),
         )?;
-        Ok(Self { node, clock })
+        Ok(Self::with_tables(node, clock, tables))
     }
 
     /// As [`TimedNode::create`], with `own` as its fixed membership.
@@ -2293,10 +2965,10 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         (disk, dir): (D, &Path),
         geometry: Geometry,
         service: S,
-        config: &TimedConfig,
+        settings: (&TimedConfig, Tables),
     ) -> Result<Self, NodeError> {
         let (peers, own) = own;
-        let mut created = Self::create(id, peers, (disk, dir), geometry, service, config)?;
+        let mut created = Self::create_in(id, peers, (disk, dir), geometry, service, settings)?;
         created.node.fixed = Some(own);
         Ok(created)
     }
@@ -2307,7 +2979,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         (disk, dir): (D, &Path),
         geometry: Geometry,
         service: S,
-        config: &TimedConfig,
+        (config, mut tables): (&TimedConfig, Tables),
         storage: Storage<'_>,
     ) -> Result<Self, NodeError> {
         let (peers, own) = own;
@@ -2319,21 +2991,22 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
             service,
             config.container,
             storage,
-            (Self::start(config), Some(own)),
+            (Self::start(config, &mut tables), Some(own)),
         )?;
-        Ok(Self { node, clock })
+        Ok(Self::with_tables(node, clock, tables))
     }
 
-    /// All that a start can refuse of `config` alone.
+    /// All that a start can refuse of `config` alone, and the memory of the
+    /// node's tables.
     pub(crate) fn validate(
         id: NodeId,
         peers: &[NodeId],
         service: S,
         config: &TimedConfig,
-    ) -> Result<(), NodeError> {
+    ) -> Result<Tables, NodeError> {
         let _ = Self::check(id, peers, config)?;
         let _ = ServiceContainer::new(service, config.container)?;
-        Ok(())
+        Tables::of(config, peers.len())
     }
 
     /// The first index, the number of entries and the bytes of its log,
@@ -2349,42 +3022,88 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         ))
     }
 
-    /// As [`Self::deliver`] for a node with a fixed membership: an append
-    /// with another one stops the node, and the core gets none of it. An
-    /// append of an earlier term is the core's to refuse.
-    pub(crate) fn deliver_fixed(
+    /// From now on its core encodes what it sends, with `released` for what
+    /// waits for persistence.
+    pub(crate) fn wire(&mut self, released: Vec<(NodeId, Message)>) {
+        self.node.wired = true;
+        self.node.released = released;
+    }
+
+    /// Lends `wire` to the core for a call. It gives it back when the node is
+    /// down.
+    pub(crate) fn lend(&mut self, wire: Wire) -> Option<Wire> {
+        let Some((core, _)) = self.node.running.as_mut() else {
+            return Some(wire);
+        };
+        core.lend(wire);
+        None
+    }
+
+    /// The wire back from the core at the end of a call, also from one that
+    /// went down in it, with the messages that the call released.
+    pub(crate) fn home(&mut self) -> Option<Wire> {
+        let mut downed = self.node.downed.take();
+        let running = self.node.running.as_mut().map(|(core, _)| core);
+        let mut wire = downed.as_mut().or(running)?.take_wire()?;
+        for (to, message) in self.node.released.drain(..) {
+            if let Some(to) = ServerId::new(to) {
+                wire.send(to, &message.core);
+            }
+        }
+        Some(wire)
+    }
+
+    /// The messages that waited for persistence and had no place then. No
+    /// call makes as many as there are places.
+    pub(crate) const fn unreleased(&self) -> u64 {
+        self.node.unreleased
+    }
+
+    /// `message` came in a frame from `from`, another voter: the core has it,
+    /// and the node does its duty. An append of the core's term or a later
+    /// one is searched for another membership first, before any of it is
+    /// copied, and one stops the node.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameRefused`]: the core has none of it, and nothing changed.
+    pub(crate) fn receive(
         &mut self,
         from: NodeId,
-        message: TimedMessage,
-        out: &mut Outbox<TimedMessage>,
-    ) {
-        if let (Delivery::Core(core), Some(own), Some((running, _))) =
-            (&message, self.node.fixed, self.node.running.as_ref())
-            && core
-                .append_term()
-                .is_some_and(|term| term >= running.term())
-            && let Err(fault) = check_entries(own, &core.entries)
-        {
-            self.node.stopped = Some(NodeFault::Membership(fault));
-            self.node.running = None;
-            self.node.duty(out);
-            return;
+        message: &PeerMessage<'_>,
+        out: &mut dyn Sink<Message>,
+    ) -> Result<(), FrameRefused> {
+        let base = self.node.base;
+        if let Some((core, log)) = self.node.running.as_mut() {
+            if let (PeerMessage::Append(append), Some(own)) = (message, self.node.fixed)
+                && append.head.term >= core.term()
+            {
+                let found = (append.head.prev_index.saturating_add(1)..)
+                    .zip(append.entries.iter())
+                    .try_for_each(|(index, entry)| check_payload(own, index, entry.payload));
+                if let Err(fault) = found {
+                    self.node.stop(NodeFault::Membership(fault), out);
+                    return Ok(());
+                }
+            }
+            core.step_frame(from, message, &mut LogView::new(log).with_base(base))?;
         }
-        self.deliver(from, message, out);
+        self.node.duty(out);
+        Ok(())
     }
 
     /// The clock of `config`, once the core takes its configuration.
     fn check(id: NodeId, peers: &[NodeId], config: &TimedConfig) -> Result<TickClock, NodeError> {
         let clock = TickClock::new(&config.profile)?;
-        let _ = Custom::configure(id, peers, &config.limits, &config.profile)?;
+        let _ = Custom::configure(id, peers, &config.core())?;
         Ok(clock)
     }
 
-    fn start(config: &TimedConfig) -> Start<Custom> {
+    fn start(config: &TimedConfig, tables: &mut Tables) -> Start<Custom> {
         Start::Timed {
-            profile: config.profile,
-            limits: config.limits,
+            settings: config.core(),
             recover: Custom::recover_timed,
+            room: tables.room.take(),
         }
     }
 
@@ -2436,6 +3155,11 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
     /// entry is stamped with the event time of the last one, or with the
     /// log's watermark when that is higher.
     pub fn tick(&mut self, sample: ClockSample, out: &mut Outbox<TimedMessage>) {
+        self.tick_into(sample, out);
+    }
+
+    /// As [`TimedNode::tick`], into any sink.
+    pub(crate) fn tick_into(&mut self, sample: ClockSample, out: &mut dyn Sink<Message>) {
         let ticks = self.clock.read(sample.monotonic_ns);
         let base = self.node.base;
         let mut event_time = sample.event_time_ns;
@@ -2450,6 +3174,73 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
     /// As [`ClusterNode::deliver`].
     pub fn deliver(&mut self, from: NodeId, message: TimedMessage, out: &mut Outbox<TimedMessage>) {
         self.node.deliver(from, message, out);
+    }
+
+    /// Takes `envelope` for `taker`, and the node does its duty. A host's
+    /// client is refused in the result, and one of another server with an
+    /// answer.
+    pub(crate) fn ask(
+        &mut self,
+        taker: Taker,
+        envelope: &Envelope<'_>,
+        out: &mut dyn Sink<Message>,
+    ) -> Result<(), NotTaken> {
+        let taken = match taker.route {
+            Route::Direct => self.node.ask(taker, envelope, out),
+            Route::Through(_) => {
+                self.node.ask_or_answer(taker, envelope, out);
+                Ok(())
+            }
+        };
+        self.node.duty(out);
+        taken
+    }
+
+    /// Passes `message`, another server's answer, on to the client `taker`,
+    /// and the node does its duty. `false` when it has to come again: it has
+    /// no room, or an outcome of this server goes first.
+    pub(crate) fn relay(
+        &mut self,
+        taker: Taker,
+        message: &TimedMessage,
+        out: &mut dyn Sink<Message>,
+    ) -> bool {
+        let goes = self.node.kept.relays(length(message), out);
+        if goes {
+            out.answer(taker, message.clone());
+        }
+        self.node.duty(out);
+        goes
+    }
+
+    /// Hands out what a node that is down still owes.
+    pub(crate) fn hand_out(&mut self, out: &mut dyn Sink<Message>) {
+        self.node.kept.hand_out(out);
+    }
+
+    /// The outcomes that wait for room, and whether each destination is full
+    /// for what waits: this server's clients, and the other servers.
+    pub(crate) fn kept(&self) -> (usize, [bool; 2]) {
+        let kept = &self.node.kept;
+        let full = [Destination::Clients, Destination::Servers].map(|at| kept.waits(at));
+        (kept.len(), full)
+    }
+
+    /// The refusals for clients of other servers that had no room.
+    pub(crate) const fn unanswered(&self) -> u64 {
+        self.node.unanswered
+    }
+
+    /// Whether the node passes on every reply that its log allows.
+    pub(crate) fn check_replies(&self) -> Result<(), RepliesTooLong> {
+        self.node.check_replies()
+    }
+
+    /// Closes the log, and gives back what the node owes.
+    pub(crate) fn close(mut self) -> (Result<(), LogError>, Kept) {
+        let closed = self.node.shutdown();
+        self.node.give_up(&mut NoRoom);
+        (closed, self.node.kept)
     }
 
     /// As [`ClusterNode::buffer`].
@@ -2467,13 +3258,17 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         self.node.crash();
     }
 
-    /// As [`ClusterNode::shutdown`].
+    /// As [`ClusterNode::shutdown`]. Each request and registration that it
+    /// took and has not answered gets its unknown outcome in `out`, once,
+    /// also when the log's close fails: a later start answers none of them.
     ///
     /// # Errors
     ///
     /// As [`ClusterNode::shutdown`].
-    pub fn shutdown(&mut self) -> Result<(), LogError> {
-        self.node.shutdown()
+    pub fn shutdown(&mut self, out: &mut Outbox<TimedMessage>) -> Result<(), LogError> {
+        let closed = self.node.shutdown();
+        self.node.give_up(out);
+        closed
     }
 
     /// Starts again from what `disk` holds, under the same profile. A node
@@ -2488,7 +3283,52 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         self.node.crash();
         self.node.disk = disk;
         self.clock.reset();
-        self.node.start()
+        if let Start::Timed { settings, room, .. } = &mut self.node.start {
+            let (core, buffers) = start_memory(&settings.limits, self.node.peers.len())?;
+            *room = Some(core);
+            self.node.hold(buffers);
+        }
+        let started = self.node.start();
+        if started.is_err() {
+            if let Start::Timed { room, .. } = &mut self.node.start {
+                *room = None;
+            }
+            self.node.free_buffers();
+        }
+        started
+    }
+}
+
+/// How the answer to `client` goes back to `from`, which sent its message.
+const fn route(from: NodeId, client: NodeId) -> Route {
+    if from == client {
+        Route::Direct
+    } else {
+        Route::Through(from)
+    }
+}
+
+/// A registration that was held: it has no entry.
+const fn held_waiter(taker: Taker) -> Waiter {
+    Waiter {
+        index: 0,
+        term: 0,
+        key: Pending::Register(taker.client),
+        taker,
+    }
+}
+
+/// What waits to apply after `applied`: the entries that `core` has, written
+/// or not, and the bytes of those in `log`.
+fn tail_of<C: ConsensusCore, D: Disk + Clone>(
+    core: &C,
+    log: &RaftLog<D>,
+    applied: Option<u64>,
+) -> Extent {
+    let applied = applied.unwrap_or(0);
+    Extent {
+        entries: core.received().unwrap_or(0).saturating_sub(applied),
+        bytes: log.bytes_after(applied),
     }
 }
 

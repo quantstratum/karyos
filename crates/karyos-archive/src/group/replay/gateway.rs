@@ -384,10 +384,21 @@ impl<D: Disk> ReplayGateway<D> {
     /// Writes what the handler does to `capture` (section 9): a journal
     /// created with the recorded header and the replaying caller's
     /// manifest.
-    #[must_use]
-    pub fn with_capture(mut self, capture: CaptureJournal<D>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayError::CaptureMode`] for a journal of another capture mode
+    /// than the one replayed.
+    pub fn with_capture(mut self, capture: CaptureJournal<D>) -> Result<Self, ReplayError> {
+        let (journal, given) = (self.cursor.capture(), capture.journal().order().capture());
+        if journal != given {
+            return Err(ReplayError::CaptureMode {
+                journal,
+                capture: given,
+            });
+        }
         self.capture = Some(capture);
-        self
+        Ok(self)
     }
 
     /// The cursor and the capture, given back.
@@ -678,7 +689,10 @@ impl<D: Disk + Clone> GroupGateway for ReplayGateway<D> {
                 Err(_) => return self.stop(Err(GatewayError::Ended)),
             }
         }
-        Ok(Dispatched::Event { group_seq })
+        Ok(Dispatched::Event {
+            group_seq,
+            complete: true,
+        })
     }
 
     fn deliver_external(

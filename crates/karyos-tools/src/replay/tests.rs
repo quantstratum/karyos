@@ -20,9 +20,9 @@ use karyos_archive::disk::StdDisk;
 use karyos_archive::group::checkpoint::recorded_end;
 use karyos_archive::group::journal::{GroupJournal, JournalConfig, MIN_SEGMENT_LENGTH};
 use karyos_archive::group::record::{
-    CONTRACT_VERSION, Capture, CheckpointRecord, Clock, EndOutcome, EventEnd, GapMarker, GapReason,
-    GroupRecord, JournalHeader, MAX_RECORD, MessageEvent, Operation, Outcome, OutcomeObservation,
-    Payload, TimerAction, TimerEvent, TimerObservation,
+    CONTRACT_VERSION, CONTRACT_VERSION_1, Capture, CheckpointRecord, Clock, EndOutcome, EventEnd,
+    GapMarker, GapReason, GroupRecord, JournalHeader, MAX_RECORD, MessageEvent, Operation, Outcome,
+    OutcomeObservation, Payload, TimerAction, TimerEvent, TimerObservation,
 };
 use karyos_archive::segment::SyncPolicy;
 use karyos_sys::frame::Lane;
@@ -639,13 +639,13 @@ fn another_contract_is_not_comparable() {
     let scratch = Scratch::new();
     let (left, right) = (scratch.side("left"), scratch.side("right"));
     write(&left, &header(Capture::Strict, b"m"), &timers(1, 1));
-    // The right journal's header, under contract 2, appended raw.
+    // The right journal's header, under a later contract, appended raw.
     let mut bytes = vec![0u8; MAX_RECORD];
     let length = GroupRecord::Header(header(Capture::Strict, b"m"))
         .encode(&mut bytes)
         .unwrap();
     bytes.truncate(length);
-    bytes[12 + 20..12 + 22].copy_from_slice(&2u16.to_le_bytes());
+    bytes[12 + 20..12 + 22].copy_from_slice(&(CONTRACT_VERSION + 1).to_le_bytes());
     let length = u64::from(MIN_SEGMENT_LENGTH);
     let mut store = SegmentStore::create(
         StdDisk,
@@ -674,7 +674,59 @@ fn another_contract_is_not_comparable() {
         from_checkpoint: None,
     });
     assert_eq!(report.exit_code(), 2, "{report:?}");
-    assert!(report.text().contains("contract 2"), "{}", report.text());
+    let named = format!("contract {}", CONTRACT_VERSION + 1);
+    assert!(report.text().contains(&named), "{}", report.text());
+}
+
+/// karyos#1742: a journal of contract 1 is compared with one of contract 2,
+/// event by event, and the diff changes neither. An aborted offer is a
+/// difference like any other outcome.
+#[test]
+fn journals_of_both_contracts_are_compared() {
+    let aborted = || {
+        let mut records = recorded();
+        if let GroupRecord::Outcome(offer) = &mut records[1] {
+            offer.outcome = Outcome::Aborted {
+                lane: Lane::ZERO,
+                position: 0,
+            };
+        }
+        records
+    };
+    let old = JournalHeader {
+        contract_version: CONTRACT_VERSION_1,
+        ..header(Capture::Strict, b"m")
+    };
+    let new = header(Capture::Strict, b"m");
+    let files = |dir: &Path| {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let compare = |records: &[GroupRecord<'_>]| {
+        run_with((&old, &recorded()), (&new, records), |args| {
+            let state = |args: &DiffArgs| [files(&args.left.dir), files(&args.right.dir)];
+            let before = state(args);
+            let _ = diff(args);
+            assert_eq!(state(args), before);
+        })
+    };
+    assert!(matches!(
+        compare(&recorded()),
+        Report::Identical { events: 3, .. }
+    ));
+    assert!(matches!(
+        compare(&aborted()),
+        Report::Diverged {
+            group_seq: 1,
+            index: Some(0),
+            ..
+        }
+    ));
 }
 
 /// JSON strings escape quotes, backslashes and control characters.

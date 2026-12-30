@@ -122,8 +122,11 @@
 //! keyed by its stream's registration (key0; lane, kind and participant
 //! 0) and written the same way by its agent. Publication: `network frames
 //! sent`, `network bytes sent`, `network retransmits`, `network naks
-//! received`, `network admission` (a gauge), `network rate policies
-//! refused` and `network duplicate receiver`. The bytes include the envelope of
+//! received`, `network admission`, `network rate policies
+//! refused` and `network duplicate receiver`. The admission is a gauge: 0
+//! before the sender's first cycle, then 1 open, 2 not joined, 3 lost required
+//! (karyos#637), and 4 once the endpoint of every path failed for good, until
+//! the publication is removed (karyos#1761). The bytes include the envelope of
 //! a protected channel (karyos#1724). With a list of destinations the
 //! retransmits and the NAKs are sums over them, those that left included
 //! (karyos#1720), and a frame and its bytes count once. With redundant paths

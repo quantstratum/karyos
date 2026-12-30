@@ -6,7 +6,6 @@
 
 use karyos_codec::{CodecError, Envelope};
 
-use crate::Entry;
 use crate::log::Admission;
 use crate::membership::{MEMBERSHIP, Membership, MembershipEntry};
 use crate::node::CONSENSUS_SECTION_VERSION;
@@ -104,16 +103,6 @@ pub(crate) fn check_payload(
             problem,
         }),
     }
-}
-
-/// Checks every entry of an append, before the core has any of them.
-pub(crate) fn check_entries(
-    expected: Membership,
-    entries: &[Entry],
-) -> Result<(), MembershipFault> {
-    entries
-        .iter()
-        .try_for_each(|entry| check_payload(expected, entry.index, &entry.payload))
 }
 
 /// Checks the consensus section of the snapshot at `index`: exactly one, of

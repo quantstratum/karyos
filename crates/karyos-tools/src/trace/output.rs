@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn an_empty_mirror_reports_no_messages_and_no_loss() {
-        let mirror = trace_mirror(2, 1, 8).unwrap();
+        let mirror = trace_mirror(2, 1, 8, 4).unwrap();
         let mut tool = MirrorTool::new(7);
         let _ = tool.scan(&mirror.reader());
         let report = tool.report().unwrap();

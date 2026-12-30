@@ -1028,8 +1028,10 @@ version = "0.1.0-alpha.10"
 dependencies = [
  "karyos-archive",
  "karyos-codec",
+ "karyos-codec-derive",
  "karyos-sys",
  "karyos-trace",
+ "proptest",
  "sha2",
  "thiserror",
 ]
@@ -1083,6 +1085,7 @@ dependencies = [
  "karyos-io",
  "karyos-protocol",
  "karyos-sys",
+ "karyos-trace",
  "proptest",
  "rustix",
  "sha2",

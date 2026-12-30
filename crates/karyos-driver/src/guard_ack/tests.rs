@@ -306,6 +306,99 @@ fn the_registry_is_bounded_and_senders_retire() {
     assert!(third.get() > second.get(), "ids are never reused");
 }
 
+/// A sender that retires takes its acknowledgement with it, also when work of it
+/// was still in flight: alone it leaves `None`, and beside a sender that is
+/// effective it leaves `Some(true)`. That is about the senders registered now,
+/// not about all those that the close concerned: a reader who needs these keeps
+/// their ids and acknowledgements before any of them retires.
+#[test]
+fn a_retired_sender_takes_its_unresolved_work_out_of_the_acknowledgement() {
+    for beside in [false, true] {
+        let (mut driver, guard, _) = driver(DriverConfig::default());
+        let table = Memberships::new(2);
+        let cell = Arc::clone(table.cell());
+        let unresolved = driver
+            .register_guard_cell(guard, Arc::clone(&cell))
+            .unwrap();
+        let other = beside.then(|| driver.register_guard_sender(guard).unwrap());
+        assert_eq!(driver.close_guard(guard, 1), Ok(Closed::Now { epoch: 3 }));
+        cell.publish(applied(3, 1));
+        if let Some((_, cell)) = &other {
+            cell.publish(applied(3, 0));
+        }
+        let before = driver.close_guard_ack(guard, 3).unwrap();
+        assert_eq!(before.effective(), Some(false));
+        assert_eq!(before.destinations[0].sender, unresolved);
+
+        driver.deregister_guard_sender(unresolved).unwrap();
+        // The sender of the next incarnation is not concerned by that close.
+        assert_eq!(driver.reopen_guard(guard, 3, 3), Ok(4));
+        let (next, _) = driver.register_guard_sender(guard).unwrap();
+        assert_ne!(next, unresolved);
+        let after = driver.close_guard_ack(guard, 3).unwrap();
+        assert_eq!(after.effective(), beside.then_some(true));
+        let left: Vec<_> = after.senders.iter().map(|(id, _)| *id).collect();
+        let expected: Vec<_> = other.iter().map(|(id, _)| *id).collect();
+        assert_eq!(left, expected);
+        assert_eq!(after.destinations, []);
+    }
+}
+
+/// A managed guard does not lose it: the sender that retires with work in flight
+/// stays pending on its outstanding close, marked, while one that was effective
+/// does not.
+#[test]
+fn a_managed_close_keeps_a_sender_that_retires_unresolved() {
+    use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedOutcome, ManagedRequest};
+
+    let mut driver = EmbeddedDriver::new().unwrap();
+    let guard = driver.add_managed_guard("managed").unwrap();
+    let id = |sequence| ManagedId {
+        session: 1,
+        sequence,
+    };
+    let (_, view) = driver
+        .managed_guard(guard, id(1), ManagedRequest::Read)
+        .unwrap();
+    let token = 1 << 63;
+    let commands = [
+        ManagedCommand::RecoveryCutoff {
+            generation: view.generation,
+            token,
+            until: u64::MAX,
+            grant: 1,
+        },
+        ManagedCommand::RecoveryReopen {
+            word: view.word,
+            generation: view.generation,
+            token,
+        },
+    ];
+    for (sequence, command) in (2..).zip(commands) {
+        let request = ManagedRequest::Command(command);
+        let (outcome, _) = driver.managed_guard(guard, id(sequence), request).unwrap();
+        assert_eq!(outcome, ManagedOutcome::Applied);
+    }
+    let (unresolved, cell) = driver.register_guard_sender(guard).unwrap();
+    let (settled, other) = driver.register_guard_sender(guard).unwrap();
+    let open = driver.guard_state(guard).unwrap().epoch;
+    let request = ManagedRequest::Command(ManagedCommand::Close { word: open });
+    let (outcome, _) = driver.managed_guard(guard, id(4), request).unwrap();
+    assert_eq!(outcome, ManagedOutcome::Applied);
+    let epoch = open + 1;
+    cell.publish(applied(epoch, 1));
+    other.publish(applied(epoch, 0));
+    driver.deregister_guard_sender(unresolved).unwrap();
+    driver.deregister_guard_sender(settled).unwrap();
+    let report = driver.managed_loss_report(guard).unwrap();
+    let pending: Vec<_> = report
+        .pending
+        .iter()
+        .map(|pending| (pending.pending.sender, pending.pending.deregistered))
+        .collect();
+    assert_eq!(pending, [(unresolved.get(), true)]);
+}
+
 #[test]
 fn a_zero_ack_timeout_is_refused() {
     let config = DriverConfig {

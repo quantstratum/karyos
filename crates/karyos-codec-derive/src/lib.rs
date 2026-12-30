@@ -52,7 +52,10 @@
 //! on encode. A block several templates share takes `#[message(templates =
 //! [PATH, ...])]` in place of `template`: its fields are checked against
 //! every one, and its `encode(&self, out, template)` (crate visible) takes
-//! the template the caller encodes.
+//! the template the caller encodes. Also (karyos#1717, ADR-0152): a tail
+//! `#[field(tail, min = EXPR, max = EXPR)]` of type `&[u8]`, the rest of
+//! the message. It is the last field, at most one, never beside a
+//! variable field and never in a block that templates share.
 
 use proc_macro::TokenStream;
 use proc_macro2::Span;
@@ -113,6 +116,9 @@ enum Kind {
         max: Box<Expr>,
         text: bool,
     },
+    /// The rest of the message, `min` to `max` bytes, the last field
+    /// (karyos#1717).
+    Tail { min: Box<Expr>, max: Box<Expr> },
 }
 
 /// One field.
@@ -133,7 +139,7 @@ impl Field {
                 .iter()
                 .map(|(offset, width)| (*offset, offset.saturating_add(*width)))
                 .collect(),
-            Kind::Var { .. } => Vec::new(),
+            Kind::Var { .. } | Kind::Tail { .. } => Vec::new(),
         }
     }
 
@@ -207,6 +213,15 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         ));
     }
     overlaps(&fields, &zero)?;
+    let tail = tail(&fields)?;
+    // The guard of a shared block refuses a template before the encoder
+    // clears the message's length, so an earlier message would stay valid.
+    if shared && let Some((name, _, _)) = tail {
+        return Err(syn::Error::new_spanned(
+            name,
+            "a message with a tail has one `template`",
+        ));
+    }
     let ident = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let input_lifetime = lifetime.map_or_else(|| quote! { '_ }, |lifetime| quote! { #lifetime });
@@ -226,6 +241,9 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
     });
     let v2_read = Ident::new("__karyos_v2", Span::mixed_site());
+    // Hygienic too: it is read before the block's fields, and a tail named
+    // `block` would shadow the block (karyos#1717).
+    let tail_read = Ident::new("__karyos_tail", Span::mixed_site());
     let reads = fields.iter().map(|field| {
         let name = &field.name;
         let label = name.to_string();
@@ -251,6 +269,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             Kind::With { with, offset, .. } => quote! { #name: #with::read(&block, #offset)? },
             Kind::Tied { with, .. } => quote! { #name: #with::read(&block)? },
             Kind::Var { .. } | Kind::TiedVar { .. } => quote! { #name },
+            Kind::Tail { .. } => quote! { #name: #tail_read },
         }
     });
     let writes = fields.iter().map(|field| {
@@ -273,7 +292,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 quote! { #with::write(&mut encoder, #offset, &self.#name)?; }
             }
             Kind::Tied { with, .. } => quote! { #with::write(&mut encoder, self)?; },
-            Kind::Var { .. } | Kind::TiedVar { .. } => quote! {},
+            Kind::Var { .. } | Kind::TiedVar { .. } | Kind::Tail { .. } => quote! {},
         }
     });
     let var_writes = fields.iter().filter_map(|field| match &field.kind {
@@ -413,6 +432,17 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         Some(check) => (quote! { #check(&message)?; }, quote! { #check(self)?; }),
         None => (quote! {}, quote! {}),
     };
+    // The operation that ends the message: a tail takes the rest of it.
+    let (decode_end, encode_end) = match tail {
+        Some((name, min, max)) => {
+            let label = name.to_string();
+            (
+                quote! { let #tail_read = decoder.tail(#label, #min, #max)?; },
+                quote! { encoder.tail(#label, #min, #max, &[self.#name]) },
+            )
+        }
+        None => (quote! { decoder.finish()?; }, quote! { encoder.finish() }),
+    };
     Ok(quote! {
         // Every field within the block, checked when the crate compiles
         // (karyos#1066).
@@ -426,7 +456,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             ) -> ::core::result::Result<Self, ::karyos_codec::CodecError> {
                 #version_used
                 #(#vars)*
-                decoder.finish()?;
+                #decode_end
                 #(#zero_checks)*
                 let message = Self { #(#reads,)* };
                 #decode_check
@@ -439,10 +469,35 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 #encode_check
                 #(#writes)*
                 #(#var_writes)*
-                encoder.finish()
+                #encode_end
             }
         }
     })
+}
+
+/// The tail's name and bounds, if `fields` has one: the last field, and no
+/// variable field beside it (karyos#1717).
+fn tail(fields: &[Field]) -> syn::Result<Option<(&Ident, &Expr, &Expr)>> {
+    let mut found = None;
+    for (index, field) in fields.iter().enumerate() {
+        let Kind::Tail { min, max } = &field.kind else {
+            continue;
+        };
+        if index.saturating_add(1) != fields.len() {
+            return Err(syn::Error::new_spanned(
+                &field.name,
+                "a tail is the last field",
+            ));
+        }
+        if let Some(var) = fields.iter().find(|field| field.reads_var()) {
+            return Err(syn::Error::new_spanned(
+                &var.name,
+                "a message has a tail or variable fields, not both",
+            ));
+        }
+        found = Some((&field.name, &**min, &**max));
+    }
+    Ok(found)
 }
 
 /// The `#[message(template = PATH, check = PATH)]` of `input`.
@@ -546,6 +601,7 @@ fn field(field: &syn::Field) -> syn::Result<Field> {
     let (mut offset, mut check, mut with, mut width) = (None, None, None, None);
     let mut spans: Option<Vec<(usize, usize)>> = None;
     let (mut var, mut min, mut max) = (false, None, None);
+    let mut tail = false;
     let mut since = None;
     for attr in field
         .attrs
@@ -580,6 +636,9 @@ fn field(field: &syn::Field) -> syn::Result<Field> {
             } else if meta.path.is_ident("var") {
                 once(var)?;
                 var = true;
+            } else if meta.path.is_ident("tail") {
+                once(tail)?;
+                tail = true;
             } else if meta.path.is_ident("min") {
                 once(min.is_some())?;
                 min = Some(meta.value()?.parse::<Expr>()?);
@@ -595,7 +654,7 @@ fn field(field: &syn::Field) -> syn::Result<Field> {
                 since = Some(());
             } else {
                 return Err(meta.error(
-                    "expected `offset = N`, `check = PATH`, `with = PATH`, `width = N`, `spans = [(N, N), ...]`, `var`, `min = EXPR`, `max = EXPR` or `since = 2`",
+                    "expected `offset = N`, `check = PATH`, `with = PATH`, `width = N`, `spans = [(N, N), ...]`, `var`, `tail`, `min = EXPR`, `max = EXPR` or `since = 2`",
                 ));
             }
             Ok(())
@@ -603,6 +662,38 @@ fn field(field: &syn::Field) -> syn::Result<Field> {
     }
     // Every option belongs to one kind: one that kind does not read is
     // refused, never dropped (karyos#1104).
+    if tail {
+        if var
+            || offset.is_some()
+            || check.is_some()
+            || with.is_some()
+            || width.is_some()
+            || spans.is_some()
+            || since.is_some()
+        {
+            return Err(syn::Error::new_spanned(
+                &name,
+                "a tail takes `tail`, `min` and `max` only",
+            ));
+        }
+        let shared = matches!(&field.ty, Type::Reference(ty) if ty.mutability.is_none());
+        if !shared || borrowed(&field.ty) != Some(false) {
+            return Err(syn::Error::new_spanned(&field.ty, "a tail is &[u8]"));
+        }
+        let (Some(min), Some(max)) = (min, max) else {
+            return Err(syn::Error::new_spanned(
+                &name,
+                "a tail needs `min` and `max`",
+            ));
+        };
+        return Ok(Field {
+            name,
+            kind: Kind::Tail {
+                min: Box::new(min),
+                max: Box::new(max),
+            },
+        });
+    }
     if since.is_some() && (var || with.is_some() || spans.is_some()) {
         return Err(syn::Error::new_spanned(
             &name,
@@ -1184,6 +1275,145 @@ mod tests {
         );
     }
 
+    /// karyos#1717: a tail ends the message in place of `finish`, on both
+    /// sides.
+    #[test]
+    fn a_tail_ends_the_message() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[message(template = T, check = Self::check)]
+            struct M<'a> {
+                #[field(offset = 0)]
+                a: u64,
+                #[field(tail, min = 1, max = MOST)]
+                rest: &'a [u8],
+            }
+        };
+        let tokens = expand(&input).unwrap().to_string();
+        for part in [
+            "let __karyos_tail = decoder . tail (\"rest\" , 1 , MOST) ? ; let message = Self",
+            "rest : __karyos_tail",
+            "encoder . u64 (0usize , self . a) ? ; encoder . tail (\"rest\" , 1 , MOST , & [self . rest])",
+        ] {
+            assert!(tokens.contains(part), "{part}: {tokens}");
+        }
+        assert!(!tokens.contains("finish"), "{tokens}");
+        assert!(!tokens.contains("mut decoder"), "{tokens}");
+    }
+
+    /// karyos#1717: every other shape of a tail is a compile error.
+    #[test]
+    fn a_tail_of_another_shape_is_a_compile_error() {
+        let last = "a tail is the last field";
+        let only = "a tail takes `tail`, `min` and `max` only";
+        let bounds = "a tail needs `min` and `max`";
+        let both = "a message has a tail or variable fields, not both";
+        let cases: [(DeriveInput, &str); 18] = [
+            (
+                syn::parse_quote! { #[message(templates = [A, B])] struct M<'a> {
+                    #[field(offset = 0)] a: u8,
+                    #[field(tail, min = 0, max = 4)] b: &'a [u8],
+                } },
+                "a message with a tail has one `template`",
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                    #[field(tail, min = 0, max = 4)] a: &'a [u8],
+                    #[field(offset = 0)] b: u8,
+                } },
+                last,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                    #[field(tail, min = 0, max = 4)] a: &'a [u8],
+                    #[field(tail, min = 0, max = 4)] b: &'a [u8],
+                } },
+                last,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                    #[field(var, min = 0, max = 4)] a: &'a [u8],
+                    #[field(tail, min = 0, max = 4)] b: &'a [u8],
+                } },
+                both,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                    #[field(with = p, var)] a: P<'a>,
+                    #[field(tail, min = 0, max = 4)] b: &'a [u8],
+                } },
+                both,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                #[field(tail, min = 0, max = 4)] a: &'a str } },
+                "a tail is &[u8]",
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                #[field(tail, min = 0, max = 4)] a: &'a mut [u8] } },
+                "a tail is &[u8]",
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M {
+                #[field(tail, min = 0, max = 4)] a: u64 } },
+                "a tail is &[u8]",
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                #[field(tail, max = 4)] a: &'a [u8] } },
+                bounds,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                #[field(tail, min = 0)] a: &'a [u8] } },
+                bounds,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                #[field(tail, var, min = 0, max = 4)] a: &'a [u8] } },
+                only,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                #[field(tail, offset = 0, min = 0, max = 4)] a: &'a [u8] } },
+                only,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                #[field(tail, check = c, min = 0, max = 4)] a: &'a [u8] } },
+                only,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                #[field(tail, with = w, min = 0, max = 4)] a: &'a [u8] } },
+                only,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                #[field(tail, width = 4, min = 0, max = 4)] a: &'a [u8] } },
+                only,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                #[field(tail, spans = [(0, 1)], min = 0, max = 4)] a: &'a [u8] } },
+                only,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T, versioned)] struct M<'a> {
+                #[field(tail, since = 2, min = 0, max = 4)] a: &'a [u8] } },
+                only,
+            ),
+            (
+                syn::parse_quote! { #[message(template = T)] struct M<'a> {
+                #[field(tail, tail, min = 0, max = 4)] a: &'a [u8] } },
+                "an option given twice",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(error(input), expected);
+        }
+    }
+
     #[test]
     fn a_wrong_shape_is_a_compile_error() {
         let cases: [(DeriveInput, &str); 5] = [
@@ -1209,7 +1439,7 @@ mod tests {
                 syn::parse_quote! {
                     #[message(template = T)] struct M { #[field(offset = 0, size = 1)] a: u8 }
                 },
-                "expected `offset = N`, `check = PATH`, `with = PATH`, `width = N`, `spans = [(N, N), ...]`, `var`, `min = EXPR`, `max = EXPR` or `since = 2`",
+                "expected `offset = N`, `check = PATH`, `with = PATH`, `width = N`, `spans = [(N, N), ...]`, `var`, `tail`, `min = EXPR`, `max = EXPR` or `since = 2`",
             ),
         ];
         let overlap: DeriveInput = syn::parse_quote! {

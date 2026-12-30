@@ -91,6 +91,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone> DeliveryServer<C, S> {
                 | NodeError::Restore(_)
                 | NodeError::Core(_)
                 | NodeError::Clock(_)
+                | NodeError::Backlog(_)
                 | NodeError::Membership(_)
                 | NodeError::Section { .. }
                 | NodeError::NotWhole { .. }),
@@ -162,7 +163,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone> DeliveryServer<C, S> {
 
     /// As [`ClusterNode::with_hold`].
     #[must_use]
-    pub fn with_hold(mut self, hold: Box<dyn HoldSource>) -> Self {
+    pub fn with_hold(mut self, hold: Box<dyn HoldSource + Send>) -> Self {
         self.node = self.node.with_hold(hold);
         self
     }

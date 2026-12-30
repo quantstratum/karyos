@@ -848,7 +848,10 @@ fn replay_from_a_checkpoint_restores_then_dispatches_the_next_event() {
     assert_eq!(accepting.restored, [b"state at 2".to_vec()]);
     assert_eq!(
         gateway.dispatch(&mut accepting),
-        Ok(Dispatched::Event { group_seq: 3 })
+        Ok(Dispatched::Event {
+            group_seq: 3,
+            complete: true
+        })
     );
     assert_eq!(accepting.events, 1);
     let (mut gateway, record, snapshot) = recorded.gateway_at(1);
@@ -947,7 +950,10 @@ fn a_replay_opened_at_a_checkpoint_dispatches_only_after_its_restore() {
     assert_eq!(gateway.restore(&record, &snapshot, &mut seen), Ok(()));
     assert_eq!(
         gateway.dispatch(&mut seen),
-        Ok(Dispatched::Event { group_seq: 2 })
+        Ok(Dispatched::Event {
+            group_seq: 2,
+            complete: true
+        })
     );
     let end = gateway.dispatch(&mut seen);
     assert!(matches!(end, Ok(Dispatched::End)), "{end:?}");

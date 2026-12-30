@@ -969,7 +969,7 @@ fn replay_from_a_checkpoint_reaches_the_live_state() {
     let mut events = Vec::new();
     loop {
         match gateway.dispatch(&mut replayed).unwrap() {
-            Dispatched::Event { group_seq } => events.push(group_seq),
+            Dispatched::Event { group_seq, .. } => events.push(group_seq),
             Dispatched::End => break,
             other => panic!("{other:?}"),
         }

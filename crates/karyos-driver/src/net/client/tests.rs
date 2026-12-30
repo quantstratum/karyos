@@ -3272,8 +3272,7 @@ fn concurrent_ipc_lane_mismatch_consumes_no_registration() {
 
 /// karyos#1578: a subscription refused while its endpoint address is still
 /// closing after a remove carries `4 << 56 | stream_id` in the detail word so
-/// the caller can distinguish a transient busy from a port held by another
-/// program.  The subscriber binds to the fixed port in the URI, so a second add
+/// the caller can tell that a retry can succeed a little later.  The subscriber binds to the fixed port in the URI, so a second add
 /// on the same URI during linger is refused with `NetworkBusy`.
 #[test]
 fn network_busy_detail_marks_the_top_byte() {
@@ -3283,17 +3282,25 @@ fn network_busy_detail_marks_the_top_byte() {
         .add_stream(crate::net::e2e_config(stream_id))
         .unwrap();
     let mut client = driver.connect().unwrap();
-    let p = port();
-    let uri = format!("karyos:udp?endpoint=127.0.0.1:{p}");
 
-    // Grant the subscription so its endpoint is live.
-    let seq = client
-        .add_network_subscription(&uri, stream_id, SubscriberRole::Optional)
-        .unwrap();
-    let Outcome::NetworkSubscription { registration, .. } = complete(&mut driver, &mut client, seq)
-    else {
-        panic!("not granted");
-    };
+    // Grant the subscription so its endpoint is live. A port that another program
+    // took first is refused, and another one is tried.
+    let (uri, registration) = (0..20)
+        .find_map(|_| {
+            let uri = format!("karyos:udp?endpoint=127.0.0.1:{}", port());
+            let seq = client
+                .add_network_subscription(&uri, stream_id, SubscriberRole::Optional)
+                .unwrap();
+            match complete(&mut driver, &mut client, seq) {
+                Outcome::NetworkSubscription { registration, .. } => Some((uri, registration)),
+                Outcome::Refused {
+                    code: ErrorCode::ResourcesUnavailable,
+                    ..
+                } => None,
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        })
+        .expect("a free port");
 
     // Remove it; the endpoint's socket lingers at the bind address until the
     // retirement finishes.  During that window a new add on the same URI is
@@ -3310,6 +3317,11 @@ fn network_busy_detail_marks_the_top_byte() {
             .add_network_subscription(&uri, stream_id, SubscriberRole::Optional)
             .unwrap();
         match complete(&mut driver, &mut client, next_seq) {
+            // The endpoint has gone, and another program took its port.
+            Outcome::Refused {
+                code: ErrorCode::ResourcesUnavailable,
+                detail,
+            } if saw_busy && detail >> 56 == 0 => break,
             Outcome::Refused {
                 code: ErrorCode::ResourcesUnavailable,
                 detail,

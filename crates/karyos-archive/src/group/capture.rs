@@ -280,6 +280,7 @@ pub fn capture<D: Disk>(
     });
     let (capture, first_group_seq) =
         journal_capture(&mut journal).map_err(CaptureSetup::Journal)?;
+    let contract = journal.contract_version();
     // A recovered strict journal that ended at an incomplete event takes
     // nothing more.
     if capture == Capture::Strict && tracker_stopped {
@@ -308,6 +309,8 @@ pub fn capture<D: Disk>(
         in_flight,
         checkpoints: None,
         first_group_seq,
+        contract,
+        capture,
     };
     let bound = config
         .in_flight
@@ -437,6 +440,10 @@ pub struct CaptureSender {
     checkpoints: Option<super::checkpoint::CheckpointHandle>,
     /// The journal header's first event.
     first_group_seq: u64,
+    /// The journal header's capture contract.
+    contract: u16,
+    /// The journal header's capture mode.
+    capture: Capture,
 }
 
 impl CaptureSender {
@@ -450,6 +457,21 @@ impl CaptureSender {
     #[must_use]
     pub(crate) const fn first_group_seq(&self) -> u64 {
         self.first_group_seq
+    }
+
+    /// The journal's capture contract, as its header names it: a record it
+    /// does not hold must not be sent, since the job's append would refuse
+    /// the whole event and fail the group.
+    #[must_use]
+    pub(crate) const fn contract_version(&self) -> u16 {
+        self.contract
+    }
+
+    /// The journal's capture mode, as its header names it: the Gateway's must
+    /// be the same.
+    #[must_use]
+    pub(crate) const fn capture(&self) -> Capture {
+        self.capture
     }
 
     /// Gives the sender the group's checkpoint handle.
@@ -523,6 +545,12 @@ impl CaptureSender {
     /// Sends one event's records, or one gap marker, back to back, as one
     /// message; `last_seq` is the event's `group_seq`, or the gap's last.
     /// Call it only after [`CaptureSender::admit`] took the event.
+    ///
+    /// The records are not checked here. One that the journal refuses fails
+    /// the whole group when the job appends it, and nothing of its message is
+    /// written: among them an aborted offer sent to a journal of capture
+    /// contract 1 ([`JournalError::Contract`]). The live Gateway never sends
+    /// one; a caller that uses the sender directly must not.
     ///
     /// # Errors
     ///

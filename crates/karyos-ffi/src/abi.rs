@@ -553,12 +553,19 @@ pub extern "C" fn karyos_client_close(client: u64) -> i32 {
 /// needed: limit 1 for TX slots, 2 for queues, 3 for routes; capacity the
 /// endpoint's (24 bits, saturated); needed what it would take with this
 /// publication. A retry can succeed once a removal on that endpoint has
-/// ended, which frees its room. A network agent that is busy because the
-/// endpoint's address is still closing, or its command ring is full
-/// (karyos#1578), is also KARYOS_E_REFUSED, detail code 4, with
+/// ended, which frees its room. A refusal that the driver takes for one that
+/// can pass (karyos#1578) is also KARYOS_E_REFUSED, detail code 4, with
 /// detail.value >> 56 == 4 and the low 32 bits holding stream_id as
 /// uint32_t: the top byte 4 distinguishes it from an endpoint limit (top
-/// bytes 1-3); a retry can succeed a little later. A channel
+/// bytes 1-3); a retry can succeed a little later. The driver's network is
+/// busy then: for example, the endpoint at the address closes after a removal
+/// or a failure, or opens again after a reset, or a command ring is full, or
+/// an earlier publication with the same stream and session id has a path in
+/// common with this one. The mark does not say that no other program holds
+/// the port: one that took it while the endpoint closed or was reset can have
+/// the mark too for a short time, after a removal for up to one second. Once
+/// the driver has forgotten that closing, the address collision alone no
+/// longer earns the mark. A channel
 /// the driver does not serve (CnC code 13) is
 /// KARYOS_E_UNSUPPORTED_CHANNEL, with 0 in detail.code and the driver's
 /// detail in detail.value, the stream id.
@@ -1474,10 +1481,11 @@ fn message_info(info: &karyos_client::MessageInfo) -> MessageInfo {
 /// control call: it
 /// waits for the driver up to the client's timeout and holds the client
 /// handle meanwhile. A failure opens nothing and fills detail (may be
-/// null). A network agent that is busy (karyos#1578) is KARYOS_E_REFUSED,
-/// detail code 4, with detail.value >> 56 == 4 and the low 32 bits holding
-/// stream_id as uint32_t; see karyos_client_add_publication for the full
-/// encoding.
+/// null). A refusal that the driver takes for one that can pass
+/// (karyos#1578) is KARYOS_E_REFUSED, detail code 4, with
+/// detail.value >> 56 == 4 and the low 32 bits holding stream_id as
+/// uint32_t; see karyos_client_add_publication for when that is and what it
+/// does not say.
 ///
 /// # Safety
 ///

@@ -22,10 +22,13 @@ use std::time::{Duration, Instant};
 use karyos_archive::disk::StdDisk;
 use karyos_archive::segment::Geometry;
 use karyos_cluster::DedupConfig;
+use karyos_cluster::backlog::BacklogLimits;
 use karyos_cluster::cluster_identity::ClusterId;
 use karyos_cluster::consensus::LAN_DEDICATED;
 use karyos_cluster::driver::Limits;
 use karyos_cluster::node::TimedConfig;
+use karyos_cluster::output::OutputSizes;
+use karyos_cluster::peer_codec::LARGEST_FRAME;
 use karyos_cluster::persistent::{PersistentConfig, PersistentError, PersistentNode};
 use karyos_cluster::service::{ClusteredService, ContainerConfig, Context};
 use karyos_cluster::snapshot::SnapshotConfig;
@@ -49,23 +52,27 @@ impl ClusteredService for Nothing {
 type Node = PersistentNode<Nothing, StdDisk>;
 
 fn config() -> PersistentConfig {
+    let container = ContainerConfig::default().with_dedup(
+        DedupConfig::default()
+            .with_sessions(4)
+            .with_response_bytes(16),
+    );
     PersistentConfig {
-        id: 0,
-        voters: vec![0, 1, 2],
+        id: 1,
+        voters: vec![1, 2, 3],
         identity: ClusterId([7; 32]),
         geometry: Geometry::new(1 << 16, 1 << 20).unwrap(),
         timed: TimedConfig {
             profile: LAN_DEDICATED,
             limits: Limits::W2,
-            container: ContainerConfig::default().with_dedup(
-                DedupConfig::default()
-                    .with_sessions(4)
-                    .with_response_bytes(16),
-            ),
+            largest_frame: LARGEST_FRAME,
+            container,
+            backlog: BacklogLimits::of(&container),
         },
         snapshots: SnapshotConfig::default(),
         part_bytes: 64,
         parts: 1,
+        output: OutputSizes::least(3, LARGEST_FRAME).unwrap(),
     }
 }
 

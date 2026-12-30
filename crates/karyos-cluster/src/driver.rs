@@ -94,13 +94,13 @@ pub struct LogView<'a> {
 /// over the simulator's disk and over real files (an adapter's real
 /// processes; karyos#956 review).
 trait LogSource {
-    fn entries_into(
+    fn read_into(
         &mut self,
         range: Range<u64>,
         max_bytes: u64,
         out: &mut Vec<Entry>,
         window: &mut Vec<u8>,
-    ) -> Result<(), LogError>;
+    ) -> Result<usize, LogError>;
     fn frame_span(&self, index: u64) -> Option<u64>;
     fn term(&self, index: u64) -> Option<u64>;
     fn first_index(&self) -> u64;
@@ -110,14 +110,14 @@ trait LogSource {
 }
 
 impl<D: Disk + Clone> LogSource for RaftLog<D> {
-    fn entries_into(
+    fn read_into(
         &mut self,
         range: Range<u64>,
         max_bytes: u64,
         out: &mut Vec<Entry>,
         window: &mut Vec<u8>,
-    ) -> Result<(), LogError> {
-        RaftLog::entries_into(self, range, max_bytes, out, window)
+    ) -> Result<usize, LogError> {
+        RaftLog::read_into(self, range, max_bytes, out, window)
     }
 
     fn frame_span(&self, index: u64) -> Option<u64> {
@@ -288,13 +288,26 @@ impl<'a> LogView<'a> {
         out: &mut Vec<Entry>,
         window: &mut Vec<u8>,
     ) -> Result<(), ReadError> {
+        let read = self.read_into(range, max_bytes, out, window);
+        out.truncate(*read.as_ref().unwrap_or(&0));
+        read.map(|_| ())
+    }
+
+    /// As [`Self::entries_into`], and no entry of `out` is removed
+    /// ([`RaftLog::read_into`]).
+    pub(crate) fn read_into(
+        &mut self,
+        range: Range<u64>,
+        max_bytes: u64,
+        out: &mut Vec<Entry>,
+        window: &mut Vec<u8>,
+    ) -> Result<usize, ReadError> {
         let Some(budget) = self.budget else {
-            return Ok(self.log.entries_into(range, max_bytes, out, window)?);
+            return Ok(self.log.read_into(range, max_bytes, out, window)?);
         };
         // An empty range asks for nothing: no read, no charge.
         if range.is_empty() {
-            out.clear();
-            return Ok(());
+            return Ok(0);
         }
         let left = budget.left();
         let (mut end, mut spent) = (range.start, 0u64);
@@ -313,11 +326,10 @@ impl<'a> LogView<'a> {
         if end == range.start {
             // Nothing fits, or the log holds nothing there: a log that
             // holds the entry refuses it for the budget, unread.
-            out.clear();
             if self.log.frame_span(range.start).is_some() {
                 return Err(ReadError::Budget);
             }
-            return Ok(());
+            return Ok(0);
         }
         // Charged before the read: a read that fails part-way still
         // examined those bytes, and its retries stay within the budget
@@ -327,7 +339,7 @@ impl<'a> LogView<'a> {
             .set(left.checked_sub(spent).ok_or(ReadError::Budget)?);
         Ok(self
             .log
-            .entries_into(range.start..end, u64::MAX, out, window)?)
+            .read_into(range.start..end, u64::MAX, out, window)?)
     }
 
     /// The frame bytes of entry `index` as the log lays it out, if it
@@ -497,6 +509,9 @@ pub enum Refused {
     /// Taking it would pass a declared limit: typed, so the client knows
     /// to retry, and nothing is dropped silently.
     Backpressure(Limit),
+    /// The entry is larger than the core can ever send: no retry and no
+    /// other server takes it.
+    TooLarge,
 }
 
 impl From<NotLeader> for Refused {
@@ -592,6 +607,20 @@ impl<M> ReadyBuf<M> {
         entry.payload.clear();
         entry.payload.extend_from_slice(payload);
         entry
+    }
+
+    /// One whose pool is `spare`, empty, with the room it was reserved with.
+    pub(crate) fn with_spare(spare: Vec<Entry>) -> Self {
+        Self {
+            spare,
+            ..Self::default()
+        }
+    }
+
+    /// The entries that its pool holds without growing.
+    #[cfg(test)]
+    pub(crate) const fn spare_room(&self) -> usize {
+        self.spare.capacity()
     }
 
     /// Moves the pool's entries to `into`, for a core that converts its

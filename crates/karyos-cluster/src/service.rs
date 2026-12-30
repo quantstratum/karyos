@@ -105,6 +105,7 @@ pub use upgrade::{
 
 use karyos_codec::{CodecError, Decoder, ENVELOPE_LENGTH, Encoder, Template, VAR_HEADER_LENGTH};
 
+use crate::backlog::Pressure;
 use crate::dedup::{
     ConfigError, DedupConfig, Outcome, RegisterError, Registered, Request, SessionTable,
 };
@@ -507,6 +508,22 @@ impl NotLeader {
     }
 }
 
+/// Why a core did not take an entry ([`Propose::propose`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CoreRefused {
+    /// It does not lead.
+    #[error(transparent)]
+    NotLeader(#[from] NotLeader),
+    /// It leads and has no room now: the same server may take it later.
+    #[error("no room now: {0:?}")]
+    Backpressure(Pressure),
+    /// The entry is larger than a server can ever send to another: no retry
+    /// and no other server takes it.
+    #[error("the entry is larger than a server can send")]
+    TooLarge,
+}
+
 /// The consensus core as the container sees it: a core's adapter
 /// implements it (design decisions D1 and E2 of karyos#686). A proposal
 /// is not told its index: its answer is found when the entry applies, by
@@ -528,8 +545,10 @@ pub trait Propose {
     ///
     /// # Errors
     ///
-    /// [`NotLeader`] when it does not, with the leader it knows of.
-    fn propose(&mut self, payload: Vec<u8>) -> Result<(), NotLeader>;
+    /// [`CoreRefused::NotLeader`] when it does not, with the leader it knows
+    /// of; [`CoreRefused::Backpressure`] without room;
+    /// [`CoreRefused::TooLarge`] for an entry that no server takes.
+    fn propose(&mut self, payload: Vec<u8>) -> Result<(), CoreRefused>;
 
     /// [`Propose::propose`], borrowing `payload`, for a host that keeps
     /// its buffer (C6, karyos#681). The default copies it.
@@ -537,7 +556,7 @@ pub trait Propose {
     /// # Errors
     ///
     /// As [`Propose::propose`].
-    fn propose_slice(&mut self, payload: &[u8]) -> Result<(), NotLeader> {
+    fn propose_slice(&mut self, payload: &[u8]) -> Result<(), CoreRefused> {
         self.propose(payload.to_vec())
     }
 
@@ -559,6 +578,10 @@ pub enum ProposeRefused {
     /// This node does not lead.
     #[error(transparent)]
     NotLeader(#[from] NotLeader),
+    /// This node leads and has no room now: nothing was proposed, and the
+    /// client may try again.
+    #[error("no room now: {0:?}")]
+    Backpressure(Pressure),
     /// A registration on a leader whose log has not applied the session
     /// bounds yet (ADR-0087, karyos#1053): nothing was proposed. The host
     /// holds it until [`ServiceContainer::bounds_logged`], or answers its
@@ -585,6 +608,20 @@ pub enum ProposeRefused {
     /// `Activation` applies.
     #[error("the cluster is stopping for a coordinated restart")]
     Stopping,
+    /// The entry is larger than a server can ever send to another: never
+    /// proposed, and no other server takes it.
+    #[error("the entry is larger than a server can send")]
+    TooLarge,
+}
+
+impl From<CoreRefused> for ProposeRefused {
+    fn from(refused: CoreRefused) -> Self {
+        match refused {
+            CoreRefused::NotLeader(refused) => Self::NotLeader(refused),
+            CoreRefused::Backpressure(pressure) => Self::Backpressure(pressure),
+            CoreRefused::TooLarge => Self::TooLarge,
+        }
+    }
 }
 
 /// The user's state machine (SPEC.md §9). Every method sees only its
@@ -1141,8 +1178,8 @@ impl<S: ClusteredService> ServiceContainer<S> {
     ///
     /// # Errors
     ///
-    /// [`NotLeader`] when the core does not lead.
-    pub fn propose_guard_bounds<P: Propose>(&self, core: &mut P) -> Result<bool, NotLeader> {
+    /// [`CoreRefused::NotLeader`] when the core does not lead.
+    pub fn propose_guard_bounds<P: Propose>(&self, core: &mut P) -> Result<bool, CoreRefused> {
         if self.guards.bounds_logged() || self.stop_appended {
             return Ok(false);
         }
@@ -1163,9 +1200,13 @@ impl<S: ClusteredService> ServiceContainer<S> {
     ///
     /// # Errors
     ///
-    /// [`NotLeader`] when the core does not lead. A `now` of 0 proposes
+    /// [`CoreRefused::NotLeader`] when the core does not lead. A `now` of 0 proposes
     /// nothing.
-    pub fn propose_renew<P: Propose>(&mut self, core: &mut P, now: u64) -> Result<bool, NotLeader> {
+    pub fn propose_renew<P: Propose>(
+        &mut self,
+        core: &mut P,
+        now: u64,
+    ) -> Result<bool, CoreRefused> {
         self.propose_renew_at(core, now, now)
     }
 
@@ -1188,10 +1229,10 @@ impl<S: ClusteredService> ServiceContainer<S> {
         core: &mut P,
         now: u64,
         issued: u64,
-    ) -> Result<bool, NotLeader> {
+    ) -> Result<bool, CoreRefused> {
         if !core.leads() {
             self.renewed_at = None;
-            return Err(NotLeader::new(None));
+            return Err(NotLeader::new(None).into());
         }
         let bounds = self.guards.bounds();
         let every = bounds.renew_every;
@@ -1245,8 +1286,8 @@ impl<S: ClusteredService> ServiceContainer<S> {
     ///
     /// # Errors
     ///
-    /// [`NotLeader`] when `core` does not lead.
-    pub fn propose_bounds<P: Propose>(&self, core: &mut P) -> Result<bool, NotLeader> {
+    /// [`CoreRefused::NotLeader`] when `core` does not lead.
+    pub fn propose_bounds<P: Propose>(&self, core: &mut P) -> Result<bool, CoreRefused> {
         if self.bounds_logged || self.stop_appended {
             return Ok(false);
         }

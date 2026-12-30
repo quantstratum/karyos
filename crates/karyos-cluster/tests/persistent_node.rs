@@ -12,6 +12,8 @@
     reason = "test helpers, as ADR-0007 allows in tests"
 )]
 
+mod frames;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::io;
@@ -21,25 +23,32 @@ use std::sync::{Arc, Barrier};
 
 use karyos_archive::disk::{Disk, EntryKind, StdDisk};
 use karyos_archive::segment::Geometry;
+use karyos_cluster::backlog::BacklogLimits;
 use karyos_cluster::cluster_identity::{ClusterId, IdentityRecord};
 use karyos_cluster::cluster_members;
 use karyos_cluster::consensus::{LAN_DEDICATED, Message as CoreMessage};
+use karyos_cluster::custom::Message;
 use karyos_cluster::driver::{Change, ConsensusCore as _, Limits, NodeId};
 use karyos_cluster::fixed::{MembershipFault, SectionProblem};
 use karyos_cluster::membership::{Membership, MembershipEntry};
 use karyos_cluster::node::{
     CONSENSUS_SECTION_VERSION, Delivery, NodeError, NodeFault, Outbox, TimedConfig, TimedMessage,
 };
+use karyos_cluster::output::{ClientMessage, NodeOutput, OutputSizes};
+use karyos_cluster::peer_codec::{LARGEST_FRAME, Token};
 use karyos_cluster::persistent::{
-    LOCK_FILE, PersistentConfig, PersistentError, PersistentNode, Record, SNAPSHOTS_DIR,
+    DeliverError, LOCK_FILE, PersistentConfig, PersistentError, PersistentNode, ReceiveError,
+    Record, SNAPSHOTS_DIR,
 };
 use karyos_cluster::service::{
-    ClusteredService, ContainerConfig, Context, RestoreRefused, ServicePart, ServiceSnapshot,
-    SnapshotFull,
+    ClusteredService, ContainerConfig, Context, Envelope, MAX_COMMAND, RestoreRefused, ServicePart,
+    ServiceSnapshot, SnapshotFull,
 };
 use karyos_cluster::snapshot::{Section, SectionKind, SectionRead, SnapshotConfig, SnapshotStore};
 use karyos_cluster::timed::ClockSample;
 use karyos_cluster::{DedupConfig, Entry, HardState, RaftLog, Request};
+
+use frames::Values as _;
 
 const MS: u64 = 1_000_000;
 const EPOCH: u64 = 1_800_000_000_000 * MS;
@@ -121,19 +130,22 @@ fn geometry() -> Geometry {
 }
 
 fn config(id: NodeId) -> PersistentConfig {
+    let container = ContainerConfig::default().with_dedup(
+        DedupConfig::default()
+            .with_sessions(4)
+            .with_response_bytes(16),
+    );
     PersistentConfig {
         id,
-        voters: vec![2, 0, 1],
+        voters: vec![3, 1, 2],
         identity: ClusterId([7; 32]),
         geometry: geometry(),
         timed: TimedConfig {
             profile: LAN_DEDICATED,
             limits: Limits::W2,
-            container: ContainerConfig::default().with_dedup(
-                DedupConfig::default()
-                    .with_sessions(4)
-                    .with_response_bytes(16),
-            ),
+            largest_frame: LARGEST_FRAME,
+            container,
+            backlog: BacklogLimits::of(&container),
         },
         // As little log as the policy can ask for.
         snapshots: SnapshotConfig::default()
@@ -142,24 +154,25 @@ fn config(id: NodeId) -> PersistentConfig {
             .with_allowance(0),
         part_bytes: PART_BYTES,
         parts: 2,
+        output: OutputSizes::least(3, LARGEST_FRAME).unwrap(),
     }
 }
 
-/// The voters 0, 1 and 2 as the core has them.
+/// The voters 1, 2 and 3 as the core has them.
 fn own() -> Membership {
-    Membership::new(&[1, 2, 3], &[]).unwrap()
+    Membership::new(&[2, 3, 4], &[]).unwrap()
 }
 
 fn other() -> Membership {
-    Membership::new(&[1, 2, 4], &[]).unwrap()
+    Membership::new(&[2, 3, 5], &[]).unwrap()
 }
 
 fn create(dir: &Path) -> Result<Node, PersistentError> {
-    Node::create((StdDisk, dir), Sized::default(), &config(0))
+    Node::create((StdDisk, dir), Sized::default(), &config(1))
 }
 
 fn open(dir: &Path) -> Result<Node, PersistentError> {
-    Node::open((StdDisk, dir), Sized::default(), &config(0))
+    Node::open((StdDisk, dir), Sized::default(), &config(1))
 }
 
 /// The error of a call that gives no node.
@@ -187,6 +200,7 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 struct Cluster {
     root: Root,
+    /// By number, so the first is never one.
     nodes: Vec<Option<Node>>,
     now: u64,
     queue: VecDeque<(NodeId, NodeId, TimedMessage)>,
@@ -200,8 +214,11 @@ struct Cluster {
 impl Cluster {
     fn new() -> Self {
         let root = Root::new();
-        let nodes = (0..3)
+        let nodes = (0..4)
             .map(|id| {
+                if id == 0 {
+                    return None;
+                }
                 let dir = root.dir(&id.to_string());
                 Some(Node::create((StdDisk, &dir), Sized::default(), &config(id)).unwrap())
             })
@@ -227,7 +244,12 @@ impl Cluster {
     }
 
     fn close(&mut self, id: NodeId) {
-        self.nodes[id as usize].take().unwrap().close().unwrap();
+        self.nodes[id as usize]
+            .take()
+            .unwrap()
+            .close()
+            .finish()
+            .unwrap();
     }
 
     fn open(&mut self, id: NodeId) {
@@ -256,7 +278,7 @@ impl Cluster {
     fn deliver(&mut self, from: NodeId, to: NodeId, message: TimedMessage) {
         let mut out = Vec::new();
         if let Some(node) = self.nodes[to as usize].as_mut() {
-            node.deliver(from, message, &mut out);
+            node.deliver_values(from, message, &mut out);
         }
         self.queue
             .extend(out.into_iter().map(|(next, message)| (to, next, message)));
@@ -265,10 +287,10 @@ impl Cluster {
     fn run(&mut self, steps: u64) {
         for _ in 0..steps {
             self.now += MS;
-            for id in 0..3 {
+            for id in 1..=3 {
                 let mut out = Vec::new();
                 if let Some(node) = self.nodes[id as usize].as_mut() {
-                    node.tick(sample(self.now), &mut out);
+                    node.tick_values(sample(self.now), &mut out);
                 }
                 self.queue
                     .extend(out.into_iter().map(|(to, message)| (id, to, message)));
@@ -278,7 +300,7 @@ impl Cluster {
     }
 
     fn leader(&self) -> Option<NodeId> {
-        (0..3).find(|&id| {
+        (1..=3).find(|&id| {
             self.nodes[id as usize]
                 .as_ref()
                 .and_then(|node| node.node().core())
@@ -354,10 +376,10 @@ fn recorded() -> (Cluster, PathBuf, (u64, u64), Vec<SectionRead>) {
     for _ in 0..8 {
         cluster.command(3);
     }
-    let base = cluster.node(0).node().base().unwrap();
-    let sections = sections_of(cluster.node(0));
-    cluster.close(0);
-    let dir = cluster.dir(0);
+    let base = cluster.node(1).node().base().unwrap();
+    let sections = sections_of(cluster.node(1));
+    cluster.close(1);
+    let dir = cluster.dir(1);
     (cluster, dir, (base.index, base.term), sections)
 }
 
@@ -394,7 +416,7 @@ fn replace_snapshot(dir: &Path, base: (u64, u64), sections: &[SectionRead]) {
         .iter()
         .map(|section| Section::new(section.kind, section.version, &section.bytes))
         .collect();
-    let _ = SnapshotStore::open(StdDisk, &snapshots, geometry(), config(0).snapshots)
+    let _ = SnapshotStore::open(StdDisk, &snapshots, geometry(), config(1).snapshots)
         .unwrap()
         .store
         .write(base.0, base.1, &written)
@@ -405,7 +427,7 @@ fn replace_snapshot(dir: &Path, base: (u64, u64), sections: &[SectionRead]) {
 fn refused_unseen(dir: &Path) -> NodeError {
     let service = Sized::default();
     let restores = Arc::clone(&service.restores);
-    let error = refusal(Node::open((StdDisk, dir), service, &config(0)));
+    let error = refusal(Node::open((StdDisk, dir), service, &config(1)));
     assert_eq!(restores.load(Ordering::Relaxed), 0, "the service saw it");
     match error {
         PersistentError::Node(error) => error,
@@ -419,8 +441,8 @@ fn a_server_that_was_away_over_several_snapshots_catches_up_by_appends() {
     let _ = cluster.elect();
     cluster.command(1);
     let leader = cluster.leader().unwrap();
-    let away = (leader + 1) % 3;
-    let stays = 3 - leader - away;
+    let away = leader % 3 + 1;
+    let stays = 6 - leader - away;
     cluster.close(away);
     let mut bases = Vec::new();
     for _ in 0..20 {
@@ -441,11 +463,10 @@ fn a_server_that_was_away_over_several_snapshots_catches_up_by_appends() {
     cluster.run(200);
 
     assert_eq!(cluster.snapshots_sent, 0);
-    let entries = cluster.node(0).log_extent().entries;
-    for id in 0..3 {
+    let entries = cluster.node(1).log_extent().entries;
+    for id in 1..=3 {
         let node = cluster.node(id);
         assert_eq!(cluster.commands(id), 22);
-        assert_eq!(node.refused_snapshots(), 0);
         let extent = node.log_extent();
         assert_eq!((extent.first_index, extent.entries), (1, entries));
         assert!(extent.bytes > 0);
@@ -476,6 +497,40 @@ fn with_entry(message: &TimedMessage, payload: Vec<u8>) -> (TimedMessage, u64) {
     (Delivery::Core(core), index)
 }
 
+/// Puts the answer to a pre-vote of server `from` in `output`, which writes
+/// nothing: the frames that are there then.
+fn answered<D: Disk + Clone>(
+    node: &mut PersistentNode<Sized, D>,
+    from: NodeId,
+    output: &mut NodeOutput,
+) -> Vec<Vec<u8>> {
+    let vote = Message {
+        core: CoreMessage::PreVote {
+            term: 1_000,
+            last_index: 0,
+            last_term: 0,
+            round: 1,
+        },
+        entries: Vec::new(),
+    };
+    let frame = frames::frame(from, &vote);
+    let _ = node.receive(frames::server(from), &frame, output).unwrap();
+    let there = in_output(output);
+    assert_eq!(there.len(), 1);
+    there
+}
+
+fn in_output(output: &NodeOutput) -> Vec<Vec<u8>> {
+    output.peers().map(|(_, frame)| frame.to_vec()).collect()
+}
+
+fn core_term(message: &Message) -> u64 {
+    match message.core {
+        CoreMessage::Append { term, .. } => term,
+        _ => panic!("no append"),
+    }
+}
+
 fn malformed() -> Vec<u8> {
     let mut payload = MembershipEntry(own()).to_vec();
     // The count of voters.
@@ -488,7 +543,7 @@ fn malformed() -> Vec<u8> {
 fn behind() -> (Cluster, NodeId, NodeId, TimedMessage) {
     let mut cluster = Cluster::new();
     let leader = cluster.elect();
-    let follower = (leader + 1) % 3;
+    let follower = leader % 3 + 1;
     cluster.command(1);
     cluster.close(follower);
     cluster.command(2);
@@ -505,10 +560,19 @@ fn an_append_with_another_membership_stops_the_node_before_its_core() {
         let (bad, index) = with_entry(&append, payload.clone());
         let before = cluster.node(follower).log_extent();
         let on_disk = files(&cluster.dir(follower));
-        cluster.deliver(leader, follower, bad);
-        cluster.queue.clear();
-
+        let Delivery::Core(bad) = &bad else {
+            panic!("not the core's");
+        };
         let node = cluster.nodes[follower as usize].as_mut().unwrap();
+        let mut output = NodeOutput::try_new(config(1).output).unwrap();
+        let there = answered(node, leader, &mut output);
+        let frame = frames::frame(leader, bad);
+        let _ = node
+            .receive(frames::server(leader), &frame, &mut output)
+            .unwrap();
+        // The caller has its output back, and nothing more in it.
+        assert_eq!(in_output(&output), there);
+        assert!(output.clients().is_empty());
         match node.stopped() {
             Some(NodeFault::Membership(MembershipFault::Other {
                 index: at,
@@ -530,8 +594,8 @@ fn an_append_with_another_membership_stops_the_node_before_its_core() {
         assert_eq!(files(&cluster.root.dir(&follower.to_string())), on_disk);
         // Down for good, and readable.
         let mut out: Outbox<TimedMessage> = Vec::new();
-        node.deliver(leader, append, &mut out);
-        node.tick(sample(cluster.now + 60_000 * MS), &mut out);
+        node.deliver_values(leader, append, &mut out);
+        node.tick_values(sample(cluster.now + 60_000 * MS), &mut out);
         assert!(out.is_empty(), "{out:?}");
         assert!(!node.node().is_up());
         assert!(node.stopped().is_some());
@@ -546,21 +610,83 @@ fn an_append_with_another_membership_stops_the_node_before_its_core() {
     }
 }
 
+/// A frame is checked before what it holds: a broken one is as lost, also with
+/// another membership in it, and the next good one is taken.
+#[test]
+fn a_broken_append_does_not_stop_it_whatever_it_holds() {
+    let (mut cluster, leader, follower, append) = behind();
+    let before = cluster.node(follower).log_extent();
+    let (bad, _) = with_entry(&append, MembershipEntry(other()).to_vec());
+    let Delivery::Core(bad) = &bad else {
+        panic!("not the core's");
+    };
+    let good = frames::frame(leader, bad);
+    let mut longer = good.clone();
+    longer.push(0);
+    // One entry more than there are, and 65: the count is after the fixed
+    // fields, the length of an entry before it.
+    let count = 48 + 12 + 40 + 2;
+    let counted = |more: u16| {
+        let mut frame = good.clone();
+        let (at, end) = (count, count + 2);
+        let held = u16::from_le_bytes(frame[at..end].try_into().unwrap());
+        assert_eq!(usize::from(held), bad.entries.len());
+        frame[at..end].copy_from_slice(&more.to_le_bytes());
+        frame
+    };
+    let held = u16::try_from(bad.entries.len()).unwrap();
+    let mut output = NodeOutput::try_new(config(1).output).unwrap();
+    let mut refused = 0;
+    for frame in [
+        good[..good.len() - 1].to_vec(),
+        longer,
+        counted(held + 1),
+        counted(65),
+    ] {
+        let node = cluster.nodes[follower as usize].as_mut().unwrap();
+        let taken = node.receive(frames::server(leader), &frame, &mut output);
+        assert!(matches!(taken, Err(ReceiveError::Frame(_))), "{taken:?}");
+        refused += 1;
+        assert_eq!(node.refused().malformed, refused);
+        assert!(node.stopped().is_none());
+        assert_eq!(node.log_extent(), before);
+    }
+    assert!(output.peers().next().is_none() && output.clients().is_empty());
+    cluster.deliver(leader, follower, append);
+    assert!(cluster.node(follower).log_extent().entries > before.entries);
+}
+
 #[test]
 fn an_append_of_an_earlier_term_and_one_with_its_own_membership_do_not_stop_it() {
     let (mut cluster, leader, follower, append) = behind();
-    let (mut stale, _) = with_entry(&append, MembershipEntry(other()).to_vec());
-    if let Delivery::Core(core) = &mut stale
-        && let CoreMessage::Append { term, .. } = &mut core.core
-    {
-        *term -= 1;
-    }
+    let (stale, _) = with_entry(&append, MembershipEntry(other()).to_vec());
+    let Delivery::Core(core) = &stale else {
+        panic!("not the core's");
+    };
+    let later = core_term(core) + 1;
+    // It learns a later term first.
+    let vote = Message {
+        core: CoreMessage::Vote {
+            term: later,
+            last_index: 0,
+            last_term: 0,
+        },
+        entries: Vec::new(),
+    };
+    let node = cluster.nodes[follower as usize].as_mut().unwrap();
+    node.deliver_values(leader, Delivery::Core(vote), &mut Vec::new());
+    assert_eq!(node.node().core().unwrap().term(), later);
     let before = cluster.node(follower).log_extent();
     cluster.deliver(leader, follower, stale);
     assert!(cluster.node(follower).stopped().is_none());
     assert_eq!(cluster.node(follower).log_extent(), before);
 
-    let (same, index) = with_entry(&append, MembershipEntry(own()).to_vec());
+    let (mut same, index) = with_entry(&append, MembershipEntry(own()).to_vec());
+    if let Delivery::Core(core) = &mut same
+        && let CoreMessage::Append { term, .. } = &mut core.core
+    {
+        *term = later;
+    }
     cluster.deliver(leader, follower, same);
     assert!(cluster.node(follower).stopped().is_none());
     let extent = cluster.node(follower).log_extent();
@@ -573,18 +699,36 @@ fn a_change_of_membership_and_a_snapshot_are_not_taken() {
     let leader = cluster.elect();
     cluster.command(1);
     let before = cluster.node(leader).log_extent().entries;
-    cluster.deliver(CLIENT, leader, Delivery::Change(Change::Remove(2)));
-    cluster.deliver(CLIENT, leader, Delivery::Change(Change::AddLearner(5)));
+    let mut output = NodeOutput::try_new(config(1).output).unwrap();
+    let mut unserved = |cluster: &mut Cluster, to: NodeId, message| {
+        let message = ClientMessage {
+            client: u64::from(CLIENT),
+            token: Token([1; 16]),
+            message,
+        };
+        let from = frames::server(to % 3 + 1);
+        let node = cluster.nodes[to as usize].as_mut().unwrap();
+        assert_eq!(
+            node.deliver(from, &message, &mut output),
+            Err(DeliverError::Unserved)
+        );
+    };
+    for change in [Change::Remove(2), Change::AddLearner(5)] {
+        unserved(&mut cluster, leader, Delivery::Change(change));
+    }
     assert_eq!(cluster.node(leader).log_extent().entries, before);
 
-    let follower = (leader + 1) % 3;
+    let follower = leader % 3 + 1;
     for _ in 0..8 {
         cluster.command(1);
     }
     let (base, sections) = cluster.node(leader).node().latest_snapshot().unwrap();
     let stands = cluster.base(follower);
-    cluster.deliver(leader, follower, Delivery::Snapshot { base, sections });
-    assert_eq!(cluster.node(follower).refused_snapshots(), 1);
+    unserved(
+        &mut cluster,
+        follower,
+        Delivery::Snapshot { base, sections },
+    );
     assert_eq!(cluster.base(follower), stands);
     assert!(cluster.node(follower).stopped().is_none());
 }
@@ -696,35 +840,35 @@ fn a_service_that_outgrows_its_snapshot_is_reported_and_does_not_stop_the_node()
     for _ in 0..8 {
         cluster.command(1);
     }
-    let base = cluster.base(0).unwrap();
+    let base = cluster.base(1).unwrap();
     // 8 bytes of the first part, and more than what is left.
     for _ in 0..12 {
         cluster.command(200);
     }
-    let node = cluster.node(0);
+    let node = cluster.node(1);
     let refused = node.node().snapshot_refused().unwrap();
     assert_eq!(refused.asked, 208);
     assert!(refused.index > base);
     assert!(node.stopped().is_none());
-    let kept = cluster.base(0).unwrap();
+    let kept = cluster.base(1).unwrap();
     assert!(kept < refused.index);
-    assert_eq!(cluster.commands(0), 20);
+    assert_eq!(cluster.commands(1), 20);
     // It fits again: the next one due is taken.
     for _ in 0..12 {
         cluster.command(1);
     }
-    assert!(cluster.node(0).node().snapshot_refused().is_none());
-    assert!(cluster.base(0).unwrap() > kept);
-    cluster.close(0);
-    cluster.open(0);
-    assert_eq!(cluster.node(0).log_extent().first_index, 1);
+    assert!(cluster.node(1).node().snapshot_refused().is_none());
+    assert!(cluster.base(1).unwrap() > kept);
+    cluster.close(1);
+    cluster.open(1);
+    assert_eq!(cluster.node(1).log_extent().first_index, 1);
 }
 
 #[test]
 fn a_snapshot_that_cannot_be_written_stops_the_node() {
     let mut cluster = Cluster::new();
     let leader = cluster.elect();
-    let follower = (leader + 1) % 3;
+    let follower = leader % 3 + 1;
     cluster.command(1);
     std::fs::remove_dir_all(cluster.dir(follower).join(SNAPSHOTS_DIR)).unwrap();
     for _ in 0..8 {
@@ -747,7 +891,7 @@ fn a_snapshot_that_cannot_be_written_stops_the_node() {
 fn a_configuration_that_is_refused_touches_nothing() {
     let root = Root::new();
     let refuses = |change: &dyn Fn(&mut PersistentConfig)| {
-        let mut config = config(0);
+        let mut config = config(1);
         change(&mut config);
         for call in [Node::create, Node::open] {
             let error = refusal(call((StdDisk, &root.0), Sized::default(), &config));
@@ -758,19 +902,28 @@ fn a_configuration_that_is_refused_touches_nothing() {
                         | PersistentError::NotAVoter(_)
                         | PersistentError::Parts { .. }
                         | PersistentError::PartBytes { .. }
+                        | PersistentError::VoterZero
+                        | PersistentError::Timers { .. }
+                        | PersistentError::Output(_)
                 ),
                 "{error:?}"
             );
         }
         assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 0);
     };
-    refuses(&|config| config.id = 3);
-    refuses(&|config| config.voters = vec![0, 1]);
-    refuses(&|config| config.voters = vec![0, 1, 2, 3]);
-    refuses(&|config| config.voters = vec![0, 1, 1]);
+    refuses(&|config| config.id = 4);
+    refuses(&|config| config.voters = vec![1, 2]);
+    refuses(&|config| config.voters = vec![1, 2, 3, 4]);
+    refuses(&|config| config.voters = vec![1, 2, 2]);
+    refuses(&|config| config.voters = vec![0, 1, 2]);
+    refuses(&|config| config.timed.container = config.timed.container.with_timers(1_023));
+    refuses(&|config| config.output.peers -= 1);
     refuses(&|config| config.timed.profile.tick_us = 0);
     refuses(&|config| config.snapshots = config.snapshots.with_keep(0));
     refuses(&|config| config.timed.limits.in_flight_entries = 0);
+    refuses(&|config| config.timed.limits.log_read_bytes = 65_616);
+    refuses(&|config| config.timed.largest_frame -= 65_536 * 16);
+    refuses(&|config| config.timed.largest_frame += 1);
     refuses(&|config| {
         config.timed.container =
             ContainerConfig::default().with_dedup(DedupConfig::default().with_sessions(0));
@@ -781,14 +934,43 @@ fn a_configuration_that_is_refused_touches_nothing() {
     refuses(&|config| config.part_bytes = usize::MAX / 2);
 }
 
+/// A directory that an earlier build made for the voters 0, 1 and 2: with
+/// them, and with numbers that a node takes, both calls refuse it, and it
+/// stays as it is.
+#[test]
+fn a_directory_with_a_voter_0_never_opens_again() {
+    let root = Root::new();
+    drop(create(&root.0).unwrap());
+    let voters = Membership::new(&[1, 2, 3], &[]).unwrap();
+    std::fs::write(
+        root.0.join(cluster_members::CLUSTER_MEMBERS_FILE),
+        cluster_members::encode(voters),
+    )
+    .unwrap();
+    let before = files(&root.0);
+    let mut old = config(1);
+    old.voters = vec![0, 1, 2];
+    for call in [Node::create, Node::open] {
+        assert!(matches!(
+            refusal(call((StdDisk, &root.0), Sized::default(), &old)),
+            PersistentError::VoterZero
+        ));
+        assert!(matches!(
+            refusal(call((StdDisk, &root.0), Sized::default(), &config(1))),
+            PersistentError::OtherVoters { found, .. } if *found == voters
+        ));
+        assert_eq!(files(&root.0), before);
+    }
+}
+
 #[test]
 fn a_node_of_another_cluster_or_other_voters_is_refused() {
     let root = Root::new();
     drop(create(&root.0).unwrap());
     let before = files(&root.0);
-    let mut voters = config(0);
-    voters.voters = vec![0, 1, 3];
-    let mut identity = config(0);
+    let mut voters = config(1);
+    voters.voters = vec![1, 2, 4];
+    let mut identity = config(1);
     identity.identity = ClusterId([8; 32]);
     for call in [Node::create, Node::open] {
         assert!(matches!(
@@ -960,7 +1142,7 @@ fn a_log_that_lost_its_beginning_is_refused() {
         StdDisk,
         &dir.join(SNAPSHOTS_DIR),
         geometry(),
-        config(0).snapshots,
+        config(1).snapshots,
     )
     .unwrap()
     .store;
@@ -1004,7 +1186,7 @@ fn one_node_has_the_directory_and_a_failed_call_leaves_it() {
     for result in [create(&root.0), open(&root.0)] {
         assert!(matches!(refusal(result), PersistentError::Busy));
     }
-    node.close().unwrap();
+    node.close().finish().unwrap();
     // A call that fails under the lock gives it back.
     assert!(matches!(refusal(create(&root.0)), PersistentError::Exists));
     let node = open(&root.0).unwrap();
@@ -1130,7 +1312,7 @@ impl Disk for Failing {
 fn a_failed_periodic_seal_stops_the_node_with_no_later_write() {
     let mut cluster = Cluster::new();
     let leader = cluster.elect();
-    let follower = (leader + 1) % 3;
+    let follower = leader % 3 + 1;
     cluster.command(1);
     // As a crash does: a committed tail that no seal covers.
     drop(cluster.nodes[follower as usize].take());
@@ -1139,13 +1321,17 @@ fn a_failed_periodic_seal_stops_the_node_with_no_later_write() {
     let mut node =
         PersistentNode::open((disk.clone(), &dir), Sized::default(), &config(follower)).unwrap();
     let mut out: Outbox<TimedMessage> = Vec::new();
-    node.tick(sample(cluster.now), &mut out);
-    node.tick(sample(cluster.now + MS), &mut out);
+    node.tick_values(sample(cluster.now), &mut out);
+    node.tick_values(sample(cluster.now + MS), &mut out);
     let extent = node.log_extent();
+    let mut output = NodeOutput::try_new(config(follower).output).unwrap();
+    let there = answered(&mut node, leader, &mut output);
     disk.failing.store(true, Ordering::Relaxed);
     // One call never runs a whole election timeout: the seal is all there
     // is to write.
-    node.tick(sample(cluster.now + 2_000 * MS), &mut out);
+    let late = sample(cluster.now + 2_000 * MS);
+    let _ = node.tick(late, &mut output).unwrap();
+    assert_eq!(in_output(&output), there);
     let fault = format!("{:?}", node.stopped());
     assert!(
         matches!(node.stopped(), Some(NodeFault::Storage(_))),
@@ -1157,7 +1343,7 @@ fn a_failed_periodic_seal_stops_the_node_with_no_later_write() {
     assert_eq!(node.log_extent(), extent);
     // The disk works again, and still only an open goes on.
     disk.failing.store(false, Ordering::Relaxed);
-    node.tick(sample(cluster.now + 9_000 * MS), &mut out);
+    node.tick_values(sample(cluster.now + 9_000 * MS), &mut out);
     assert!(!node.node().is_up());
     assert!(out.is_empty(), "{out:?}");
     drop(node);
@@ -1367,4 +1553,347 @@ fn a_refused_open_may_clean_its_snapshots_and_leaves_its_log() {
     ));
     assert_eq!(root_files(&dir), log);
     assert_eq!(files(&snapshots), published);
+}
+
+/// Appends `payloads` to the log in `dir`, one entry each, and
+/// commits all but the last `left`: the log's last index.
+fn extend(dir: &Path, payloads: impl IntoIterator<Item = Vec<u8>>, left: u64) -> u64 {
+    let mut log = RaftLog::open(StdDisk, dir, geometry()).unwrap().log;
+    let state = log.hard_state().unwrap();
+    let entries: Vec<Entry> = (log.next_index().unwrap()..)
+        .zip(payloads)
+        .map(|(index, payload)| Entry {
+            index,
+            term: state.current_term,
+            event_time: EPOCH,
+            payload,
+        })
+        .collect();
+    let _ = log.append(&entries).unwrap();
+    let _ = log.sync().unwrap();
+    let last = log.last_index().unwrap();
+    log.save_hard_state(HardState {
+        commit: Some(last - left),
+        ..state
+    })
+    .unwrap();
+    log.close().unwrap();
+    last
+}
+
+/// Appends empty entries, a leader's own, until the log in `dir` holds
+/// `total`, all committed.
+fn lengthen(dir: &Path, total: u64) {
+    let held = RaftLog::open(StdDisk, dir, geometry()).unwrap().log;
+    let next = held.next_index().unwrap();
+    held.close().unwrap();
+    assert_eq!(extend(dir, (next..=total).map(|_| Vec::new()), 0), total);
+}
+
+/// The commands of `cluster`'s session after the ones it sent.
+fn requests(
+    cluster: &Cluster,
+    commands: impl IntoIterator<Item = Vec<u8>>,
+) -> impl Iterator<Item = Vec<u8>> {
+    let (epoch, next) = cluster.session.unwrap();
+    (next..).zip(commands).map(move |(sequence, command)| {
+        let request = Request::new(u64::from(CLIENT), epoch, sequence, sequence);
+        let command = &command;
+        Envelope::Request { request, command }.to_vec().unwrap()
+    })
+}
+
+/// One tick of `node` alone: what it applied, and what it has left.
+fn ticked(node: &mut Node, now: u64) -> (u64, u64) {
+    node.tick_values(sample(now), &mut Vec::new());
+    assert!(node.node().is_up(), "{:?}", node.stopped());
+    let applied = node.node().container().applied().unwrap();
+    (applied, node.node().behind())
+}
+
+/// The entries and the bytes of frames that one call applies at most.
+const CALL_ENTRIES: u64 = 1_024;
+const CALL_BYTES: u64 = 1 << 20;
+
+/// A log of any length opens again: each call applies its share, in order,
+/// and leaves the rest. More entries than 64 Readys can hold are no fault.
+#[test]
+fn a_log_longer_than_64_readies_is_replayed_in_shares() {
+    for (window, total, over) in [
+        (64, 4_097, None),
+        (64, 9_000, None),
+        (64, 4_097, Some(4_000)),
+        (1, 200, None),
+    ] {
+        let (_cluster, dir, _, _) = recorded();
+        let mut config = config(1);
+        config.timed.limits.in_flight_entries = window;
+        if window == 1 {
+            config.timed.limits.in_flight_bytes = 65_581;
+        }
+        if let Some(over) = over {
+            lengthen(&dir, over);
+            let mut node = open(&dir).unwrap();
+            while ticked(&mut node, MS).1 > 0 {}
+            assert_eq!(node.node().base().unwrap().index, over);
+            node.close().finish().unwrap();
+        }
+        lengthen(&dir, total);
+        for round in 0..2 {
+            let mut node = Node::open((StdDisk, &dir), Sized::default(), &config).unwrap();
+            let mut applied = node.node().base().unwrap().index;
+            assert_eq!(node.node().container().applied(), Some(applied));
+            assert_eq!(node.node().behind(), total - applied);
+            assert!(over.is_none() || round > 0 || applied == over.unwrap());
+            loop {
+                let share = CALL_ENTRIES.min(total - applied);
+                applied += share;
+                assert_eq!(
+                    ticked(&mut node, MS),
+                    (applied, total - applied),
+                    "{window} {total} {over:?} {round}"
+                );
+                if applied == total {
+                    break;
+                }
+            }
+            assert_eq!(node.log_extent().first_index, 1);
+            node.close().finish().unwrap();
+        }
+    }
+}
+
+/// The bytes of a call bound it too: as many of the longest commands as
+/// 1 MiB of frames holds, and the session's answers stay whole.
+#[test]
+fn the_bytes_of_a_call_bound_the_longest_commands() {
+    let (cluster, dir, _, _) = recorded();
+    let before = RaftLog::open(StdDisk, &dir, geometry()).unwrap().log;
+    let (short, first) = (before.written(), before.last_index().unwrap());
+    before.close().unwrap();
+    let total = extend(&dir, requests(&cluster, vec![vec![9; MAX_COMMAND]; 40]), 0);
+    let log = RaftLog::open(StdDisk, &dir, geometry()).unwrap().log;
+    let span = log.frame_span(first + 2).unwrap();
+    assert!(log.written() - short > 2 * CALL_BYTES);
+    log.close().unwrap();
+    let mut node = open(&dir).unwrap();
+    // The short entries before them, with the first long ones.
+    let (mut applied, _) = ticked(&mut node, MS);
+    assert!(applied < first + 40);
+    while applied < total {
+        let next = ticked(&mut node, MS).0;
+        assert_eq!(next - applied, (CALL_BYTES / span).min(total - applied));
+        applied = next;
+    }
+    assert_eq!(node.node().container().service().commands, 48);
+    assert_eq!(node.node().container().service().bytes, 9);
+}
+
+/// Snapshots between two shares, with a crash and a restart from each: the
+/// whole state is the one of a node that replayed from the first entry with
+/// neither. The snapshot has the service, the sessions with their answers,
+/// the timers and the versions.
+#[test]
+fn a_replay_over_its_own_snapshots_ends_in_the_state_of_one_from_the_start() {
+    let (cluster, dir, (base, _), _) = recorded();
+    let commands = (0..3_000u32).map(|at| vec![u8::try_from(at % 50).unwrap()]);
+    let total = extend(&dir, requests(&cluster, commands), 0);
+
+    let whole = cluster.root.0.join("whole");
+    copy(&dir, &whole);
+    let snapshots = whole.join(SNAPSHOTS_DIR);
+    std::fs::remove_dir_all(&snapshots).unwrap();
+    std::fs::create_dir(&snapshots).unwrap();
+    let mut once = config(1);
+    once.snapshots = once.snapshots.with_every_entries(total);
+    let mut reference = Node::open((StdDisk, &whole), Sized::default(), &once).unwrap();
+    assert_eq!(reference.node().container().applied(), None);
+    while ticked(&mut reference, MS).1 > 0 {
+        assert_eq!(reference.node().base(), None);
+    }
+
+    let mut applied = base;
+    let mut restores = 0;
+    while applied < total {
+        let service = Sized::default();
+        let seen = Arc::clone(&service.restores);
+        let mut node = Node::open((StdDisk, &dir), service, &config(1)).unwrap();
+        assert_eq!(node.node().container().applied(), Some(applied));
+        restores += seen.load(Ordering::Relaxed);
+        applied = ticked(&mut node, MS).0;
+        assert_eq!(node.node().base().unwrap().index, applied);
+        if applied == total {
+            assert_eq!(node.node().container().service().commands, 3_008);
+            assert_eq!(node.node().container().service().bytes, 2_999 % 50);
+            assert_eq!(sections_of(&node), sections_of(&reference));
+        }
+        // As a crash does.
+        drop(node);
+    }
+    assert_eq!(restores, 3);
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let copied = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy(&path, &copied);
+        } else {
+            let _ = std::fs::copy(&path, &copied).unwrap();
+        }
+    }
+}
+
+/// Entries past the commit are read by nobody and change nothing.
+#[test]
+fn an_entry_that_is_not_committed_waits() {
+    let (_cluster, dir, _, _) = recorded();
+    let last = extend(&dir, vec![Vec::new(); 1_500], 200);
+    let mut node = open(&dir).unwrap();
+    while ticked(&mut node, MS).1 > 0 {}
+    for _ in 0..3 {
+        assert_eq!(ticked(&mut node, MS), (last - 200, 0));
+    }
+    assert_eq!(node.log_extent().entries, last);
+}
+
+/// The bytes of an entry that no service can take, easy to find in a file.
+const MARKED: &[u8] = b"an entry that is no envelope of schema 2";
+
+/// A log with `MARKED` in the middle of a long backlog, and its index.
+fn marked() -> (Cluster, PathBuf, u64) {
+    let (cluster, dir, _, _) = recorded();
+    let mut payloads = vec![Vec::new(); 4_000];
+    payloads[2_000] = MARKED.to_vec();
+    let last = extend(&dir, payloads, 0);
+    (cluster, dir, last - 1_999)
+}
+
+/// A container that stops ends the share there, and nothing after it
+/// applies, in that call or in a later one. The node stays up.
+#[test]
+fn a_container_that_stops_ends_the_replay_at_its_entry() {
+    let (_cluster, dir, at) = marked();
+    let mut node = open(&dir).unwrap();
+    for _ in 0..4 {
+        let _ = ticked(&mut node, MS);
+    }
+    assert!(node.node().halted().is_some());
+    for _ in 0..3 {
+        assert_eq!(ticked(&mut node, MS), (at - 1, 0));
+    }
+}
+
+/// A committed entry that can no longer be read back stops the node with
+/// the cause. Nothing at or after it applies.
+#[test]
+fn an_entry_that_cannot_be_read_back_stops_the_node() {
+    let (_cluster, dir, at) = marked();
+    let mut node = open(&dir).unwrap();
+    let first = ticked(&mut node, MS).0;
+    assert!(first < at);
+    let mut damaged = 0;
+    for (path, mut bytes) in files(&dir) {
+        if let Some(found) = bytes.windows(MARKED.len()).position(|part| part == MARKED) {
+            bytes[found] ^= 1;
+            // In place: the node has the file open.
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            std::os::unix::fs::FileExt::write_all_at(&file, &bytes, 0).unwrap();
+            damaged += 1;
+        }
+    }
+    assert_eq!(damaged, 1);
+    for _ in 0..4 {
+        node.tick_values(sample(MS), &mut Vec::new());
+    }
+    assert!(!node.node().is_up());
+    let fault = format!("{:?}", node.stopped());
+    assert!(
+        matches!(node.stopped(), Some(NodeFault::Storage(_))) && fault.contains("Chain"),
+        "{fault}"
+    );
+    let applied = node.node().container().applied().unwrap();
+    assert!((first..at).contains(&applied), "{applied} {at}");
+    assert_eq!(node.node().halted(), None);
+    assert_eq!(node.node().behind(), 0);
+}
+
+/// After a write that fails, nothing more of the backlog applies. An open
+/// goes on from what is durable.
+#[test]
+fn a_failed_write_ends_a_replay() {
+    let (_cluster, dir, _, _) = recorded();
+    let total = extend(&dir, vec![Vec::new(); 5_000], 0);
+    let disk = Failing::default();
+    let mut config = config(1);
+    // No snapshot: the vote is all there is to write.
+    config.snapshots = config.snapshots.with_every_entries(1 << 40);
+    let mut node = PersistentNode::open((disk.clone(), &dir), Sized::default(), &config).unwrap();
+    node.tick_values(sample(MS), &mut Vec::new());
+    let applied = node.node().container().applied();
+    assert!(node.node().behind() > 0);
+    disk.failing.store(true, Ordering::Relaxed);
+    let term = node.node().core().unwrap().term();
+    let vote = Message {
+        core: CoreMessage::Vote {
+            term: term + 1,
+            last_index: total,
+            last_term: term,
+        },
+        entries: Vec::new(),
+    };
+    let mut out = Vec::new();
+    node.deliver_values(2, Delivery::Core(vote), &mut out);
+    assert!(matches!(node.stopped(), Some(NodeFault::Storage(_))));
+    assert_eq!(node.node().container().applied(), applied);
+    assert!(out.is_empty(), "{out:?}");
+    drop(node);
+    let mut node = open(&dir).unwrap();
+    while ticked(&mut node, MS).1 > 0 {}
+    assert_eq!(node.node().container().applied(), Some(total));
+}
+
+/// A tail that was never committed is replaced while the committed entries
+/// before it still wait: the new entries apply in its place, once each.
+#[test]
+fn a_tail_that_is_replaced_during_a_replay_applies_as_replaced() {
+    let (cluster, dir, _, _) = recorded();
+    let mut payloads = vec![Vec::new(); 3_000];
+    payloads.extend(requests(&cluster, vec![vec![1]; 200]));
+    let old = extend(&dir, payloads, 200);
+    let committed = old - 200;
+    let mut node = open(&dir).unwrap();
+    assert!(ticked(&mut node, MS).1 > 1_024);
+    let term = node.node().core().unwrap().term();
+    let entries: Vec<Entry> = (committed + 1..)
+        .zip(requests(&cluster, vec![vec![2]; 3]))
+        .map(|(index, payload)| Entry {
+            index,
+            term: term + 1,
+            event_time: EPOCH,
+            payload,
+        })
+        .collect();
+    let last = committed + 3;
+    let append = Message {
+        core: CoreMessage::Append {
+            term: term + 1,
+            prev_index: committed,
+            prev_term: term,
+            entries: 3,
+            commit: last,
+            epoch: 1,
+        },
+        entries,
+    };
+    node.deliver_values(2, Delivery::Core(append), &mut Vec::new());
+    assert_eq!(node.log_extent().entries, last);
+    assert!(node.node().behind() > 0);
+    while ticked(&mut node, MS).1 > 0 {}
+    let container = node.node().container();
+    assert_eq!(container.applied(), Some(last));
+    assert_eq!(container.service().commands, 8 + 3);
+    assert_eq!(container.service().bytes, 2);
 }

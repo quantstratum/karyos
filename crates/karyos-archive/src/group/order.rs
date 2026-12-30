@@ -120,6 +120,12 @@ impl OrderCheck {
         }
     }
 
+    /// The header's capture mode; strict before a header.
+    #[must_use]
+    pub(crate) const fn capture(&self) -> Capture {
+        self.capture
+    }
+
     /// Takes the next record; the checker stays as it was when the record
     /// breaks a rule.
     ///
