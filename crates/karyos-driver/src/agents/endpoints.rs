@@ -670,10 +670,38 @@ impl<B: Backend> Endpoints<B> {
     /// them ([`CapabilitySnapshot::interface`]); by the rules of [`paths`]. It asks
     /// the endpoints and not the system, since one that is shared can be on an
     /// interface which its address has left. One that failed for good, or is about
-    /// to, is not compared: it takes no other path's place. It allocates nothing: a
-    /// retry in the duty cycle asks it (karyos#1606). At most [`paths::MAX_PATHS`].
+    /// to, is not compared: it takes no other path's place. It allocates nothing. At
+    /// most [`paths::MAX_PATHS`].
     #[must_use]
     pub(crate) fn paths_apart(&self, paths: impl IntoIterator<Item = (EndpointId, bool)>) -> bool {
+        let at = self.places(paths);
+        paths::findings(&at, self.isolates_paths).next().is_none()
+    }
+
+    /// Whether the path `new` is on another interface than each path of `held`, the
+    /// ones that its channel has, by the rules of [`Self::paths_apart`]. Two held
+    /// paths that share an interface by now do not refuse it: that is found and
+    /// reported for them ([`paths::PathWatch`]), and they say where they are. One
+    /// that cannot say it does refuse it. It allocates nothing: a retry in the duty
+    /// cycle asks it (karyos#1606).
+    #[must_use]
+    pub(crate) fn path_apart(
+        &self,
+        new: (EndpointId, bool),
+        held: impl IntoIterator<Item = (EndpointId, bool)>,
+    ) -> bool {
+        let at = self.places(std::iter::once(new).chain(held));
+        paths::findings(&at, self.isolates_paths).all(|finding| match finding.places() {
+            (one, Some(_)) => one != 0,
+            (_, None) => false,
+        })
+    }
+
+    /// The `paths`, at most [`paths::MAX_PATHS`], as the comparison takes them.
+    fn places(
+        &self,
+        paths: impl IntoIterator<Item = (EndpointId, bool)>,
+    ) -> [Option<PathAt>; paths::MAX_PATHS] {
         let mut at = [None; paths::MAX_PATHS];
         for (at, (endpoint, addressed)) in at.iter_mut().zip(paths) {
             let entry = self.entries.iter().find(|entry| entry.id == endpoint);
@@ -685,7 +713,7 @@ impl<B: Backend> Endpoints<B> {
                     interface: entry.capabilities.interface,
                 });
         }
-        paths::findings(&at, self.isolates_paths).next().is_none()
+        at
     }
 
     /// `endpoint` as a path to a group, if it is one and is active: only then does

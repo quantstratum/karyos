@@ -1889,12 +1889,88 @@ fn nak_copies_reach_the_control_group(name: &str, by_uri: bool) {
 #[test]
 #[cfg(target_os = "linux")]
 fn nak_copies_reach_control_group_when_image_exists_before_join() {
-    if let Err(why) = multicast_probe() {
-        crate::test_ports::skipped(
-            "host",
-            format_args!("nak_copies_reach_control_group_when_image_exists_before_join: {why}"),
-        );
+    let name = "nak_copies_reach_control_group_when_image_exists_before_join";
+    let Some(([mut a, mut b, mut c], publication, image)) = joined_after_the_image(name) else {
         return;
+    };
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    shared(&mut b).receiver.drop_data(&[1]);
+    shared(&mut a).sender.ignore_naks();
+    let mut sent = 0u32;
+    let counters =
+        |driver: &EmbeddedDriver| driver.net.as_ref().unwrap().receiver_counters().unwrap();
+    pump(&mut [&mut a, &mut b, &mut c], |drivers| {
+        while sent < 8
+            && matches!(
+                lane.offer(&[7u8; 1000]).unwrap(),
+                OfferOutcome::Accepted { .. }
+            )
+        {
+            sent += 1;
+        }
+        let _ = reader.poll(|_, _, _| {}, BUDGET);
+        let (b, c) = (counters(&*drivers[1]), counters(&*drivers[2]));
+        b.nak_cycles >= 2 && b.naks >= 2 && c.group_naks >= 1
+    });
+    let b = counters(&b);
+    assert!(b.group_nak_copies >= 2, "{b:?}");
+}
+
+/// The same with the sender repairing (karyos#1606): the message that `b` lost after
+/// a retry joined its control group arrives, once and in its place, and the copy of
+/// its NAK reached the group.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_loss_is_repaired_after_a_retry_joined_the_control_group() {
+    let name = "a_loss_is_repaired_after_a_retry_joined_the_control_group";
+    let Some(([mut a, mut b, mut c], publication, image)) = joined_after_the_image(name) else {
+        return;
+    };
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    shared(&mut b).receiver.drop_data(&[1]);
+    let (mut sent, mut seen) = (0u32, 0u32);
+    let counters =
+        |driver: &EmbeddedDriver| driver.net.as_ref().unwrap().receiver_counters().unwrap();
+    pump(&mut [&mut a, &mut b, &mut c], |drivers| {
+        while sent < 8 {
+            let mut payload = [0u8; 1000];
+            payload[..4].copy_from_slice(&sent.to_le_bytes());
+            match lane.offer(&payload).unwrap() {
+                OfferOutcome::Accepted { .. } => sent += 1,
+                _ => break,
+            }
+        }
+        let _ = reader.poll(
+            |bytes, _, _| {
+                let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                assert_eq!(index, seen, "in order, exactly once");
+                seen += 1;
+            },
+            BUDGET,
+        );
+        seen == 8 && counters(&*drivers[2]).group_naks >= 1
+    });
+    let b = counters(&b);
+    assert!(b.naks >= 1 && b.group_nak_copies >= 1, "{b:?}");
+    let a = a.net.as_ref().unwrap().sender_counters().unwrap();
+    assert!(a.repairs >= 1, "{a:?}");
+}
+
+/// A publisher and two subscribers with a NAK control group, which the second driver
+/// joined by a retry once it had the image. `None` without multicast on this host.
+#[cfg(target_os = "linux")]
+fn joined_after_the_image(
+    name: &str,
+) -> Option<([EmbeddedDriver; 3], AggregateHandle, AggregateHandle)> {
+    if let Err(why) = multicast_probe() {
+        crate::test_ports::skipped("host", format_args!("{name}: {why}"));
+        return None;
     }
 
     let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 5)), free_port());
@@ -1985,33 +2061,7 @@ fn nak_copies_reach_control_group_when_image_exists_before_join() {
         drivers[1].net.as_ref().unwrap().subscriptions[0].pending_controls[0].is_none()
     });
     assert_eq!(b.network_control_join_failures(), 0);
-
-    let mut reader = b
-        .subscribe_aggregate(&image.unwrap(), Role::Required)
-        .unwrap();
-    let mut lane = a
-        .publication(publication.lane(Lane::ZERO).unwrap())
-        .unwrap();
-    shared(&mut b).receiver.drop_data(&[1]);
-    shared(&mut a).sender.ignore_naks();
-    let mut sent = 0u32;
-    let counters =
-        |driver: &EmbeddedDriver| driver.net.as_ref().unwrap().receiver_counters().unwrap();
-    pump(&mut [&mut a, &mut b, &mut c], |drivers| {
-        while sent < 8
-            && matches!(
-                lane.offer(&[7u8; 1000]).unwrap(),
-                OfferOutcome::Accepted { .. }
-            )
-        {
-            sent += 1;
-        }
-        let _ = reader.poll(|_, _, _| {}, BUDGET);
-        let (b, c) = (counters(&*drivers[1]), counters(&*drivers[2]));
-        b.nak_cycles >= 2 && b.naks >= 2 && c.group_naks >= 1
-    });
-    let b = counters(&b);
-    assert!(b.group_nak_copies >= 2, "{b:?}");
+    Some(([a, b, c], publication, image.unwrap()))
 }
 
 mod linger;
