@@ -5126,6 +5126,9 @@ mod destinations;
 mod etf;
 
 #[cfg(target_os = "linux")]
+mod group_replies;
+
+#[cfg(target_os = "linux")]
 mod group_tx;
 
 mod registration;

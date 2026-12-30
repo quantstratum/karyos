@@ -39,6 +39,34 @@ fn probes(paths: usize) -> RttProbes<Ids> {
     RttProbes::with_ids(RttConfig::default(), paths, Ids::default()).unwrap()
 }
 
+/// A source that draws one id again and again.
+struct Same;
+
+impl ProbeIds for Same {
+    fn probe_id(&mut self) -> Option<u64> {
+        Some(7)
+    }
+}
+
+/// An open probe is found by its id on whichever path it is, until it is
+/// answered; an id that two paths have is told apart from one that none has.
+#[test]
+fn an_open_probe_is_found_by_its_id() {
+    let mut rtt = probes(3);
+    let (first, second) = (rtt.due(0, 0).unwrap(), rtt.due(2, 0).unwrap());
+    assert_eq!(rtt.probing(first.probe_id), Ok(Some(0)));
+    assert_eq!(rtt.probing(second.probe_id), Ok(Some(2)));
+    assert_eq!(rtt.probing(99), Ok(None));
+    rtt.submitted(second, 0);
+    let _ = rtt.reply(2, second.generation, second.probe_id, 5);
+    assert_eq!(rtt.probing(second.probe_id), Ok(None));
+    let mut rtt = RttProbes::with_ids(RttConfig::default(), 2, Same).unwrap();
+    let _ = rtt.due(0, 0).unwrap();
+    assert_eq!(rtt.probing(7), Ok(Some(0)));
+    let _ = rtt.due(1, 0).unwrap();
+    assert_eq!(rtt.probing(7), Err(TwoProbes));
+}
+
 fn source(host: u8) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, host)), 40_000)
 }
