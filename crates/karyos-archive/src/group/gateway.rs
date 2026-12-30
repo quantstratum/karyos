@@ -19,7 +19,11 @@ use super::capture::Refusal;
 use karyos_client::{OutcomeKind, OutcomeRecord};
 use karyos_sys::frame::Lane;
 
-use super::record::{EXTENSION, Freshness, LifecycleKind, Loss, Outcome};
+use super::record::{EXTENSION, Freshness, LifecycleKind, Loss, MAX_INLINE, Outcome};
+
+// `Effects::external` takes its bound as a `u16`: exactly what one record
+// holds, so a caller cannot ask for a value that no record could.
+const _: () = assert!(MAX_INLINE == u16::MAX as usize);
 
 /// A publication added to a Gateway at configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -157,8 +161,39 @@ impl ClaimCommit {
     }
 }
 
+/// What [`Effects::external`] did with a value (karyos#1744). Exhaustive on
+/// purpose: a later variant must be a compile error for a caller that acts
+/// on the answer.
+///
+/// No answer gives the right to perform an effect outside Karyos: a replay
+/// gives the same answers as the live run. See [`Effects`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a value that was not admitted is not in the recording"]
+pub enum External<'a> {
+    /// The value: exactly these bytes are in the event's recording. Whether
+    /// the recording reaches the journal is a later question
+    /// ([`Dispatched::Event`]).
+    Admitted(&'a [u8]),
+    /// Best effort capture, live only: the value was read and is not
+    /// recorded, for lack of room or because the event is not recorded.
+    Unrecorded(&'a [u8]),
+    /// No value was returned or recorded. `read` may already have run if it
+    /// reported more than `max`. This answer does not establish that
+    /// retrying is safe.
+    Refused,
+    /// Replay only: the recording cannot tell. It establishes no refusal
+    /// and permits no effect.
+    Unknown,
+}
+
 /// The handler's only way to act during an event. Each call but
 /// [`clock`](Effects::clock) is one observation.
+///
+/// **No answer of these calls, and no result of a dispatch, gives the right
+/// to perform an effect outside Karyos.** A replay answers a handler as the
+/// live run did, also with a shadow capture. That right lies outside the
+/// handler: only the code that made the live Gateway holds the destination,
+/// and a replay is built without one.
 pub trait Effects {
     /// The event's `logical_time`, however often it is called.
     fn clock(&self) -> u64;
@@ -202,10 +237,34 @@ pub trait Effects {
     /// 12 records the call, not whether the timer was pending.
     fn cancel(&mut self, timer: TimerId);
 
-    /// A value read from outside Karyos: `read` runs under capture and
-    /// writes into the buffer, returning its length; under replay the
-    /// recorded value is returned without running it.
-    fn external(&mut self, kind: u32, read: &mut dyn FnMut(&mut [u8]) -> usize) -> &[u8];
+    /// A value read from outside Karyos, of at most `max` bytes; for a value
+    /// whose length is known, that length. 0 is valid, and records an empty
+    /// value. Under capture `read` gets a buffer of `max` bytes, whose
+    /// content is unspecified, writes the value at its start and returns its
+    /// length. `read` only supplies the bytes: it must not perform the effect
+    /// that they describe.
+    ///
+    /// - **Strict capture** checks that a value of `max` bytes fits the event
+    ///   before it runs `read`: [`External::Admitted`], or
+    ///   [`External::Refused`] without running it, which ends the event
+    ///   incomplete, also when the value would have been shorter.
+    /// - **Best effort** always runs `read`, and records the value if it fits:
+    ///   [`External::Admitted`], else [`External::Unrecorded`].
+    /// - A length above `max` is a fault of the caller, in either mode:
+    ///   [`External::Refused`], nothing recorded, the event incomplete. The
+    ///   bytes are never cut and then admitted.
+    /// - **Replay** never runs `read` and answers from the recording alone,
+    ///   whatever its own budgets: the recorded value of this `kind`, if it is
+    ///   not longer than `max`; past the recorded part of an incomplete event,
+    ///   [`External::Refused`] under strict capture and [`External::Unknown`]
+    ///   under best effort; after a divergence, [`External::Unknown`]. It
+    ///   cannot verify which calls were refused, their kinds or their number.
+    fn external(
+        &mut self,
+        kind: u32,
+        max: u16,
+        read: &mut dyn FnMut(&mut [u8]) -> usize,
+    ) -> External<'_>;
 }
 
 /// A delivery outcome as the outcome ring presented it. A
@@ -369,10 +428,17 @@ impl<F: FnMut(&Event<'_>, &mut dyn Effects)> Handler for F {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Dispatched {
-    /// An event ran, as `group_seq`.
+    /// An event ran, as `group_seq`. Live, its records were submitted whole
+    /// to the capture ring; a crash or a journal error after that can still
+    /// lose them, so ask the group for the event's durability.
     Event {
         /// Its sequence in the group.
         group_seq: u64,
+        /// Its end reports that all its observations were captured. It says
+        /// nothing of the append, a payload by reference, the prefixes or
+        /// durability. An incomplete event is in no complete prefix, so its
+        /// admitted values never count as durable.
+        complete: bool,
     },
     /// No event was ready.
     Idle,
@@ -564,8 +630,13 @@ mod tests {
         }
         fn schedule(&mut self, _: TimerId, _: u64) {}
         fn cancel(&mut self, _: TimerId) {}
-        fn external(&mut self, _: u32, _: &mut dyn FnMut(&mut [u8]) -> usize) -> &[u8] {
-            &[]
+        fn external(
+            &mut self,
+            _: u32,
+            _: u16,
+            _: &mut dyn FnMut(&mut [u8]) -> usize,
+        ) -> External<'_> {
+            External::Unknown
         }
     }
 

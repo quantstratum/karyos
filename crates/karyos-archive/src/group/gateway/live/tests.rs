@@ -21,7 +21,7 @@ use std::rc::Rc;
 use karyos_sys::frame::Lane;
 
 use super::*;
-use crate::fault::FaultDisk;
+use crate::fault::{FaultDisk, Survives};
 use crate::group::capture::{CaptureConfig, CaptureJob, capture};
 use crate::group::journal::{GroupJournal, JournalConfig, MIN_SEGMENT_LENGTH};
 use crate::group::prefix::{Coverage, recover};
@@ -29,7 +29,7 @@ use crate::group::record::{
     CONTRACT_VERSION, CONTRACT_VERSION_1, Clock, JournalHeader, MAX_RECORD,
 };
 use crate::group::replay::gateway::{GatewayConfig, ReplayGateway};
-use crate::group::replay::{CursorConfig, ReplayConfig, ReplayCursor};
+use crate::group::replay::{CaptureJournal, CursorConfig, ReplayConfig, ReplayCursor};
 use crate::segment::SyncPolicy;
 
 struct NoRecordings;
@@ -252,7 +252,10 @@ fn every_offer_outcome_is_recorded_as_the_handler_got_it() {
     };
     assert_eq!(
         gateway.deliver_external(9, b"in", &mut handler),
-        Ok(Dispatched::Event { group_seq: 1 })
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: true
+        })
     );
     assert_eq!(got, scripted, "the handler got each scripted outcome");
     let bytes = records(job, &disk);
@@ -301,16 +304,19 @@ fn every_observation_is_recorded_as_the_handler_saw_it() {
         assert_eq!(effects.poll_outcomes(PublicationId(3), 0, &mut |_| {}), 0);
         effects.schedule(TimerId(4), 77);
         effects.cancel(TimerId(4));
-        let value = effects.external(5, &mut |out| {
+        let value = effects.external(5, 3, &mut |out| {
             out[..3].copy_from_slice(b"ext");
             3
         });
-        assert_eq!(value, b"ext");
+        assert_eq!(value, External::Admitted(b"ext"));
         seen_clock.push(effects.clock());
     };
     assert_eq!(
         gateway.deliver_external(9, b"in", &mut handler),
-        Ok(Dispatched::Event { group_seq: 1 })
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: true
+        })
     );
     // The clock was read once, and `clock()` returned that read.
     assert_eq!(reads.get(), 1);
@@ -458,7 +464,8 @@ fn strict_refuses_an_event_it_cannot_record() {
     assert_eq!(
         gateway.deliver_external(1, b"x", &mut |_: &Event<'_>, _: &mut dyn Effects| {}),
         Ok(Dispatched::Event {
-            group_seq: taken + 1
+            group_seq: taken + 1,
+            complete: true
         })
     );
     // A value over `MAX_INLINE` cannot be recorded: refused.
@@ -506,7 +513,10 @@ fn best_effort_coalesces_refused_events_into_one_gap() {
         let next = gateway.next_seq();
         assert_eq!(
             gateway.deliver_external(1, b"y", &mut count),
-            Ok(Dispatched::Event { group_seq: next })
+            Ok(Dispatched::Event {
+                group_seq: next,
+                complete: true
+            })
         );
         let stats = *gateway.stats();
         assert_eq!(stats.gaps, if first_large { 2 } else { 1 });
@@ -624,13 +634,25 @@ fn an_event_over_its_budget_is_a_budget_miss() {
         if mode == Capture::Strict {
             assert_eq!(refused, Err(GatewayError::TooLarge(1000)));
             assert_eq!(delivered, 0);
-            assert_eq!(next, Ok(Dispatched::Event { group_seq: 1 }));
+            assert_eq!(
+                next,
+                Ok(Dispatched::Event {
+                    group_seq: 1,
+                    complete: true
+                })
+            );
             assert_eq!(stats.gaps, 0);
             continue;
         }
         assert_eq!(refused, Ok(Dispatched::Uncaptured));
         assert_eq!(delivered, 1);
-        assert_eq!(next, Ok(Dispatched::Event { group_seq: 2 }));
+        assert_eq!(
+            next,
+            Ok(Dispatched::Event {
+                group_seq: 2,
+                complete: true
+            })
+        );
         assert_eq!((stats.uncaptured, stats.gaps), (1, 1));
         let bytes = records(job, &disk);
         let gaps: Vec<GapMarker> = decoded(&bytes)
@@ -666,7 +688,10 @@ fn an_event_past_its_buffer_ends_incomplete() {
         };
         assert_eq!(
             gateway.deliver_external(1, b"", &mut handler),
-            Ok(Dispatched::Event { group_seq: 1 })
+            Ok(Dispatched::Event {
+                group_seq: 1,
+                complete: false
+            })
         );
         // The offers that fit beside the external event and its end.
         let fit = (512 - (12 + 20 + 2) - END) / OUTCOME;
@@ -687,7 +712,13 @@ fn an_event_past_its_buffer_ends_incomplete() {
         let next = gateway.deliver_external(1, b"", &mut |_: &Event<'_>, _: &mut dyn Effects| {});
         match mode {
             Capture::Strict => assert_eq!(next, Err(GatewayError::Ended)),
-            Capture::BestEffort => assert_eq!(next, Ok(Dispatched::Event { group_seq: 2 })),
+            Capture::BestEffort => assert_eq!(
+                next,
+                Ok(Dispatched::Event {
+                    group_seq: 2,
+                    complete: true
+                })
+            ),
         }
     }
 }
@@ -719,7 +750,10 @@ fn strict_performs_no_call_it_cannot_record() {
     };
     assert_eq!(
         gateway.deliver_external(1, &PAD, &mut handler),
-        Ok(Dispatched::Event { group_seq: 1 })
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: false
+        })
     );
     assert_eq!(gateway.port().calls, 0);
     let bytes = records(job, &disk);
@@ -1172,7 +1206,8 @@ fn a_checkpoint_after_an_uncaptured_event_names_it() {
     assert_eq!(
         gateway.deliver_external(1, b"y", &mut noop()),
         Ok(Dispatched::Event {
-            group_seq: taken + 2
+            group_seq: taken + 2,
+            complete: true
         })
     );
     while job.duty(0, 1024, &NoRecordings).unwrap() {}
@@ -1359,14 +1394,16 @@ fn reopened(
 
 /// Replay of the journal on `disk`, publication 1 as the live port has it.
 fn replayed(disk: &FaultDisk) -> ReplayGateway<FaultDisk> {
+    replayed_in(disk, 4096)
+}
+
+/// [`replayed`], through an event buffer of `bytes`.
+fn replayed_in(disk: &FaultDisk, bytes: usize) -> ReplayGateway<FaultDisk> {
     let mut journal = GroupJournal::recover(disk.clone(), Path::new("/g"), 1, config())
         .unwrap()
         .journal;
     let recovery = recover(&mut journal, &NoRecordings, 8).unwrap();
-    let room = CursorConfig {
-        bytes: 4096,
-        records: 8,
-    };
+    let room = CursorConfig { bytes, records: 8 };
     let cursor = ReplayCursor::open(journal, &recovery, &ReplayConfig::new(b"m"), room).unwrap();
     let publications = [(100, 7), (101, 7)];
     let config = GatewayConfig::new().with_publications(&publications);
@@ -1397,7 +1434,10 @@ fn an_aborted_offer_is_recorded_and_replayed() {
         for group_seq in 1..=3 {
             assert_eq!(
                 gateway.deliver_external(1, b"", &mut handler),
-                Ok(Dispatched::Event { group_seq })
+                Ok(Dispatched::Event {
+                    group_seq,
+                    complete: true
+                })
             );
         }
         assert_eq!(live, [Outcome::BackPressured, ABORTED, ABORTED]);
@@ -1412,7 +1452,10 @@ fn an_aborted_offer_is_recorded_and_replayed() {
         for group_seq in 1..=3 {
             assert_eq!(
                 replay.dispatch(&mut handler),
-                Ok(Dispatched::Event { group_seq })
+                Ok(Dispatched::Event {
+                    group_seq,
+                    complete: true
+                })
             );
         }
         assert_eq!(replay.dispatch(&mut handler), Ok(Dispatched::End));
@@ -1448,7 +1491,10 @@ fn a_contract_1_journal_never_takes_an_aborted_offer() {
         };
         assert_eq!(
             gateway.deliver_external(1, b"", &mut handler),
-            Ok(Dispatched::Event { group_seq: 1 })
+            Ok(Dispatched::Event {
+                group_seq: 1,
+                complete: false
+            })
         );
         let next = gateway.deliver_external(1, b"", &mut handler);
         assert_eq!(live.first(), Some(&ABORTED));
@@ -1458,7 +1504,13 @@ fn a_contract_1_journal_never_takes_an_aborted_offer() {
                 assert_eq!(live.len(), 1, "no later event");
             }
             Capture::BestEffort => {
-                assert_eq!(next, Ok(Dispatched::Event { group_seq: 2 }));
+                assert_eq!(
+                    next,
+                    Ok(Dispatched::Event {
+                        group_seq: 2,
+                        complete: true
+                    })
+                );
             }
         }
         while job.duty(0, 1024, &NoRecordings).unwrap() {}
@@ -1493,5 +1545,476 @@ fn a_contract_1_journal_never_takes_an_aborted_offer() {
             Err(GatewayError::NotReproducible { group_seq: 1 })
         );
         assert_eq!(answers, [Outcome::Gated]);
+    }
+}
+
+/// An [`External`] as a test keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Got {
+    Admitted(Vec<u8>),
+    Unrecorded(Vec<u8>),
+    Refused,
+    Unknown,
+}
+
+/// Calls `external` once per `(kind, max, reported)`, with a `read` that
+/// fills its buffer with the kind and reports `reported` bytes, and keeps
+/// the answers and how often `read` ran. The same handler runs live and in
+/// replay.
+#[derive(Clone)]
+struct Reads {
+    calls: Vec<(u32, u16, usize)>,
+    got: Vec<Got>,
+    runs: u32,
+}
+
+impl Reads {
+    fn new(calls: &[(u32, u16, usize)]) -> Self {
+        Self {
+            calls: calls.to_vec(),
+            got: Vec::new(),
+            runs: 0,
+        }
+    }
+}
+
+impl Handler for Reads {
+    fn on_event(&mut self, _: &Event<'_>, effects: &mut dyn Effects) {
+        for (kind, max, reported) in self.calls.clone() {
+            let runs = &mut self.runs;
+            let answer = effects.external(kind, max, &mut |out| {
+                assert_eq!(out.len(), usize::from(max));
+                *runs += 1;
+                out.fill(u8::try_from(kind).unwrap());
+                reported
+            });
+            self.got.push(match answer {
+                External::Admitted(value) => Got::Admitted(value.to_vec()),
+                External::Unrecorded(value) => Got::Unrecorded(value.to_vec()),
+                External::Refused => Got::Refused,
+                External::Unknown => Got::Unknown,
+            });
+        }
+    }
+}
+
+/// The input of the events below, long enough that any of them passes the
+/// least event buffer.
+const INPUT: [u8; 200] = [1; 200];
+
+/// The event buffer that holds an event of [`INPUT`] and values of these
+/// lengths, exactly.
+fn exactly(values: &[usize]) -> usize {
+    let mut out = [0; 512];
+    let head = GroupRecord::External(ExternalEvent {
+        group_seq: 1,
+        logical_time: 1,
+        kind: 1,
+        value: &INPUT,
+    })
+    .encode(&mut out)
+    .unwrap();
+    head + values.iter().map(|value| EXTERNAL + value).sum::<usize>() + END
+}
+
+/// What replay of `disk` answers to `calls`, and what its dispatch gives;
+/// `read` never runs.
+fn replay_reads(
+    disk: &FaultDisk,
+    bytes: usize,
+    calls: &[(u32, u16, usize)],
+) -> (Vec<Got>, Result<Dispatched, GatewayError>) {
+    let mut reads = Reads::new(calls);
+    let result = replayed_in(disk, bytes).dispatch(&mut reads);
+    assert_eq!(reads.runs, 0, "read runs under replay");
+    (reads.got, result)
+}
+
+const fn event(group_seq: u64, complete: bool) -> Result<Dispatched, GatewayError> {
+    Ok(Dispatched::Event {
+        group_seq,
+        complete,
+    })
+}
+
+/// The values in `records`, by kind.
+fn values(records: &[Vec<u8>]) -> Vec<(u32, Vec<u8>)> {
+    decoded(records)
+        .into_iter()
+        .filter_map(|record| match record {
+            GroupRecord::ExternalObservation(value) => Some((value.kind, value.value.to_vec())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// karyos#1744: strict capture admits a value when the event holds its
+/// longest length, and otherwise refuses it before `read` runs, also when
+/// the value would have been shorter: the event ends incomplete, and the
+/// group with it. Replay gives the same answers whatever its own buffer.
+#[test]
+fn strict_refuses_an_external_value_before_it_is_read() {
+    for max in [100u16, 0, u16::MAX] {
+        let length = usize::from(max);
+        for (short, reported) in [(0, length), (1, length), (1, 0)] {
+            let room = exactly(&[length]) - short;
+            let (mut gateway, job, disk, _) = gateway(Capture::Strict, 1 << 20, room);
+            let calls = [(7, max, reported)];
+            let mut reads = Reads::new(&calls);
+            let admitted = short == 0;
+            assert_eq!(
+                gateway.deliver_external(1, &INPUT, &mut reads),
+                event(1, admitted)
+            );
+            let expected = if admitted {
+                Got::Admitted(vec![7; length])
+            } else {
+                Got::Refused
+            };
+            assert_eq!(
+                (&reads.got[..], reads.runs),
+                (&[expected.clone()][..], u32::from(admitted))
+            );
+            if !admitted {
+                assert_eq!(
+                    gateway.deliver_external(1, &INPUT, &mut reads),
+                    Err(GatewayError::Ended)
+                );
+                assert_eq!(reads.runs, 0);
+            }
+            assert_eq!(values(&records(job, &disk)).len(), usize::from(admitted));
+            let result = if admitted {
+                event(1, true)
+            } else {
+                Err(GatewayError::NotReproducible { group_seq: 1 })
+            };
+            // A buffer that just holds the event, and one that would have
+            // held the refused value.
+            for bytes in [room, 1 << 18] {
+                assert_eq!(
+                    replay_reads(&disk, bytes, &calls),
+                    (vec![expected.clone()], result)
+                );
+            }
+        }
+    }
+}
+
+/// The observation budget refuses as the bytes do.
+#[test]
+fn strict_refuses_an_external_value_past_the_observation_budget() {
+    for budget in [1, 2] {
+        let (mut gateway, job, disk, _) = gateway(Capture::Strict, 1 << 16, 4096);
+        gateway.set_observation_budget(budget);
+        let calls = [(7, 2, 2), (8, 2, 2)];
+        let mut reads = Reads::new(&calls);
+        let whole = budget == 2;
+        assert_eq!(
+            gateway.deliver_external(1, &INPUT, &mut reads),
+            event(1, whole)
+        );
+        let second = if whole {
+            Got::Admitted(vec![8; 2])
+        } else {
+            Got::Refused
+        };
+        assert_eq!(reads.got, [Got::Admitted(vec![7; 2]), second]);
+        assert_eq!(reads.runs, budget);
+        let _ = records(job, &disk);
+        assert_eq!(replay_reads(&disk, 4096, &calls).0, reads.got);
+    }
+}
+
+/// A `read` that reports more than `max` is refused in either mode, though
+/// it ran and the event has room: nothing is cut, nothing is recorded, and
+/// the event is incomplete. Replay repeats a strict refusal; for best
+/// effort it cannot tell.
+#[test]
+fn a_value_longer_than_its_bound_is_refused() {
+    for (mode, replays) in [
+        (Capture::Strict, Got::Refused),
+        (Capture::BestEffort, Got::Unknown),
+    ] {
+        for reported in [5, usize::MAX] {
+            let (mut gateway, job, disk, _) = gateway(mode, 1 << 16, 4096);
+            let calls = [(7, 4, reported)];
+            let mut reads = Reads::new(&calls);
+            assert_eq!(
+                gateway.deliver_external(1, &INPUT, &mut reads),
+                event(1, false)
+            );
+            assert_eq!((&reads.got[..], reads.runs), (&[Got::Refused][..], 1));
+            assert_eq!(values(&records(job, &disk)), []);
+            assert_eq!(
+                replay_reads(&disk, 4096, &calls),
+                (
+                    vec![replays.clone()],
+                    Err(GatewayError::NotReproducible { group_seq: 1 })
+                )
+            );
+        }
+    }
+}
+
+/// Best effort never refuses for lack of room. It records a value that
+/// fits, also when `max` would not have; else it returns the value as not
+/// recorded, and so for every later one of the event. Replay cannot tell
+/// what those were.
+#[test]
+fn best_effort_returns_a_value_it_does_not_record() {
+    let room = exactly(&[10]);
+    let (mut gateway, job, disk, _) = gateway(Capture::BestEffort, 1 << 16, room);
+    let calls = [(7, 1000, 10), (8, 1, 1), (9, 0, 0)];
+    let mut reads = Reads::new(&calls);
+    assert_eq!(
+        gateway.deliver_external(1, &INPUT, &mut reads),
+        event(1, false)
+    );
+    assert_eq!(
+        reads.got,
+        [
+            Got::Admitted(vec![7; 10]),
+            Got::Unrecorded(vec![8]),
+            Got::Unrecorded(Vec::new())
+        ]
+    );
+    assert_eq!(reads.runs, 3);
+    assert_eq!(values(&records(job, &disk)), [(7, vec![7; 10])]);
+    for bytes in [room, 4096] {
+        assert_eq!(
+            replay_reads(&disk, bytes, &calls),
+            (
+                vec![Got::Admitted(vec![7; 10]), Got::Unknown, Got::Unknown],
+                Err(GatewayError::NotReproducible { group_seq: 1 })
+            )
+        );
+    }
+}
+
+/// In an event that best effort does not capture at all, a value is
+/// returned as not recorded, one longer than its bound still refused. The
+/// event is a gap: replay presents nothing for it.
+#[test]
+fn an_uncaptured_event_reads_its_values_unrecorded() {
+    let (mut gateway, job, disk, _) = gateway(Capture::BestEffort, 1 << 16, 1000);
+    let calls = [(7, 2, 2), (8, 2, 3), (9, 2, 1)];
+    let mut reads = Reads::new(&calls);
+    let large = vec![0u8; MAX_INLINE + 1];
+    assert_eq!(
+        gateway.deliver_external(1, &large, &mut reads),
+        Ok(Dispatched::Uncaptured)
+    );
+    assert_eq!(
+        reads.got,
+        [
+            Got::Unrecorded(vec![7; 2]),
+            Got::Refused,
+            Got::Unrecorded(vec![9])
+        ]
+    );
+    assert_eq!(reads.runs, 3);
+    let records = records(job, &disk);
+    assert!(matches!(decoded(&records)[..], [GroupRecord::Gap(_)]));
+    let (got, result) = replay_reads(&disk, 4096, &calls);
+    assert_eq!(got, []);
+    assert_eq!(result, Err(GatewayError::NotReproducible { group_seq: 1 }));
+}
+
+/// What replay checks of a call: its kind, that the recorded value is not
+/// longer than the call's bound, and that there is one. An admitted empty
+/// value is a value. Past a strict refusal it checks nothing: calls of
+/// other kinds, and more of them, are refused and are no divergence.
+#[test]
+fn replay_answers_external_calls_from_the_recording() {
+    let (mut gateway, job, disk, _) = gateway(Capture::Strict, 1 << 16, 4096);
+    let mut reads = Reads::new(&[(7, 9, 0), (8, 9, 4)]);
+    assert_eq!(
+        gateway.deliver_external(1, &INPUT, &mut reads),
+        event(1, true)
+    );
+    let _ = records(job, &disk);
+    let recorded = vec![Got::Admitted(Vec::new()), Got::Admitted(vec![8; 4])];
+    assert_eq!(reads.got, recorded);
+    // A bound of exactly the recorded length is enough.
+    assert_eq!(
+        replay_reads(&disk, 4096, &[(7, 0, 0), (8, 4, 4)]),
+        (recorded.clone(), event(1, true))
+    );
+    for (calls, index) in [
+        (vec![(7, 0, 0), (8, 3, 3)], 1),
+        (vec![(7, 0, 0), (9, 4, 4)], 1),
+        (vec![(7, 0, 0), (8, 4, 4), (8, 4, 4)], 2),
+    ] {
+        let (got, result) = replay_reads(&disk, 4096, &calls);
+        assert_eq!(got[..index], recorded[..index]);
+        assert_eq!(got[index..], [Got::Unknown]);
+        assert!(
+            matches!(result, Err(GatewayError::Diverged(at))
+                if at.index == u32::try_from(index).unwrap()),
+            "{calls:?}: {result:?}"
+        );
+    }
+
+    let (mut gateway, job, disk, _) = self::gateway(Capture::Strict, 1 << 16, exactly(&[4]));
+    let mut reads = Reads::new(&[(7, 4, 4), (8, 1, 1)]);
+    assert_eq!(
+        gateway.deliver_external(1, &INPUT, &mut reads),
+        event(1, false)
+    );
+    let _ = records(job, &disk);
+    assert_eq!(
+        replay_reads(&disk, 4096, &[(7, 4, 4), (99, 0, 0), (98, 1, 1)]),
+        (
+            vec![Got::Admitted(vec![7; 4]), Got::Refused, Got::Refused],
+            Err(GatewayError::NotReproducible { group_seq: 1 })
+        )
+    );
+}
+
+/// An admitted value of an event that ends incomplete reaches the journal,
+/// and never counts as durable: no prefix covers its event.
+#[test]
+fn an_admitted_value_of_an_incomplete_event_is_never_durable() {
+    let (mut gateway, mut job, disk, _) = gateway(Capture::Strict, 1 << 16, exactly(&[4]));
+    let mut reads = Reads::new(&[(7, 4, 4), (8, 1, 1)]);
+    assert_eq!(
+        gateway.deliver_external(1, &INPUT, &mut reads),
+        event(1, false)
+    );
+    assert_eq!(reads.got, [Got::Admitted(vec![7; 4]), Got::Refused]);
+    while job.duty(0, 1024, &NoRecordings).unwrap() {}
+    job.sync(&NoRecordings).unwrap();
+    assert_eq!(job.tracker().complete_recording_seq(), 0);
+    assert_eq!(job.tracker().durable_group_seq(), 0);
+    assert_eq!(values(&records(job, &disk)), [(7, vec![7; 4])]);
+}
+
+/// Admitted says that the value is in the event's buffer, and a complete
+/// event that it went to the ring: neither that it was sent, when the group
+/// closes during the event, nor that it was appended, when the journal
+/// fails after it.
+#[test]
+fn an_admitted_value_can_still_be_lost() {
+    let (mut gateway, job, disk, _) = gateway(Capture::Strict, 1 << 16, 4096);
+    let job = std::cell::RefCell::new(job);
+    let mut reads = Reads::new(&[(7, 4, 4)]);
+    let mut handler = |event: &Event<'_>, effects: &mut dyn Effects| {
+        reads.on_event(event, effects);
+        job.borrow_mut().drain_to_close(0, &NoRecordings).unwrap();
+    };
+    assert_eq!(
+        gateway.deliver_external(1, &INPUT, &mut handler),
+        Err(GatewayError::Ended)
+    );
+    assert_eq!(reads.got, [Got::Admitted(vec![7; 4])]);
+    assert_eq!(records(job.into_inner(), &disk), Vec::<Vec<u8>>::new());
+
+    let (mut gateway, mut job, disk, _) = self::gateway(Capture::Strict, 1 << 16, 4096);
+    let mut reads = Reads::new(&[(7, 4, 4)]);
+    assert_eq!(
+        gateway.deliver_external(1, &INPUT, &mut reads),
+        event(1, true)
+    );
+    assert_eq!(reads.got, [Got::Admitted(vec![7; 4])]);
+    disk.crash_after(0);
+    assert!(job.duty(0, 1024, &NoRecordings).is_err());
+    assert_eq!(gateway.sender().state(), GroupState::Failed);
+    assert_eq!(job.tracker().complete_recording_seq(), 0);
+    assert_eq!(job.tracker().durable_group_seq(), 0);
+    let mut journal = GroupJournal::recover(
+        disk.after_crash(Survives::Synced),
+        Path::new("/g"),
+        1,
+        config(),
+    )
+    .unwrap()
+    .journal;
+    let recovery = recover(&mut journal, &NoRecordings, 8).unwrap();
+    assert_eq!(recovery.last_seen, 0);
+}
+
+/// One request to a destination outside Karyos, by the rules of
+/// [`Effects::external`] for strict capture: staged when its exact bytes
+/// were admitted, and performed after the dispatch, only when the event is
+/// complete, and only by a runtime that holds a destination. Returns
+/// whether it was staged.
+fn relay(
+    gateway: &mut impl GroupGateway,
+    live: bool,
+    destination: Option<&mut Vec<Vec<u8>>>,
+) -> bool {
+    const REQUEST: &[u8] = b"buy";
+    let mut staged = None;
+    let mut handler = |_: &Event<'_>, effects: &mut dyn Effects| {
+        let answer = effects.external(7, 3, &mut |out| {
+            out.copy_from_slice(REQUEST);
+            REQUEST.len()
+        });
+        if let External::Admitted(REQUEST) = answer {
+            staged = Some(REQUEST.to_vec());
+        }
+    };
+    let dispatched = if live {
+        gateway.deliver_external(1, &INPUT, &mut handler)
+    } else {
+        gateway.dispatch(&mut handler)
+    };
+    let was_staged = staged.is_some();
+    if let (Ok(Dispatched::Event { complete: true, .. }), Some(request), Some(destination)) =
+        (dispatched, staged, destination)
+    {
+        destination.push(request);
+    }
+    was_staged
+}
+
+/// A request is performed once, by the complete live event. One that does
+/// not fit is not performed; and a replay, with a shadow capture or
+/// without, answers the handler as the live run did and performs nothing,
+/// since it has no destination.
+#[test]
+fn only_a_complete_live_event_performs_a_request() {
+    for (room, performed) in [(exactly(&[3]), 1), (exactly(&[3]) - 1, 0)] {
+        let (mut gateway, job, disk, _) = gateway(Capture::Strict, 1 << 16, room);
+        let mut destination = Vec::new();
+        let staged = relay(&mut gateway, true, Some(&mut destination));
+        assert_eq!((staged, destination.len()), (performed == 1, performed));
+        let _ = records(job, &disk);
+        assert_eq!(relay(&mut replayed(&disk), false, None), staged);
+        let shadow = CaptureJournal::create(
+            FaultDisk::default(),
+            Path::new("/s"),
+            &header(Capture::Strict),
+            b"shadow",
+            config(),
+        )
+        .unwrap();
+        let mut replay = replayed(&disk).with_capture(shadow);
+        assert_eq!(relay(&mut replay, false, None), staged);
+    }
+}
+
+/// The capture mode is the journal's: a Gateway of another is refused,
+/// either way.
+#[test]
+fn a_gateway_takes_its_journals_capture_mode() {
+    let modes = [Capture::Strict, Capture::BestEffort];
+    for (journal, given) in [(modes[0], modes[1]), (modes[1], modes[0])] {
+        let created = GroupJournal::create(
+            FaultDisk::default(),
+            Path::new("/g"),
+            &header(journal),
+            config(),
+        )
+        .unwrap();
+        let limits = CaptureConfig {
+            ring_capacity: 1 << 16,
+            max_event: 4096,
+            in_flight: 8,
+        };
+        let (sender, _job) = capture(limits, created, &NoRecordings).unwrap();
+        let clock: Clocked = Box::new(|| 1);
+        let refused = Gateway::new(Accepting::default(), clock, sender, given, 1, 4096, 8);
+        assert_eq!(refused.err(), Some(ConfigError::Capture { journal, given }));
     }
 }

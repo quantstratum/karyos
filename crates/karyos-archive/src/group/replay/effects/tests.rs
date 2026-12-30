@@ -250,8 +250,8 @@ fn handler(effects: &mut ReplayEffects<'_, '_>) {
     assert_eq!(seen, [0, 64]);
     effects.schedule(TimerId(3), 1000);
     effects.cancel(TimerId(3));
-    let value = effects.external(9, &mut |_| panic!("read runs under replay"));
-    assert_eq!(value, b"quote");
+    let value = effects.external(9, 5, &mut |_| panic!("read runs under replay"));
+    assert_eq!(value, External::Admitted(b"quote"));
 }
 
 #[test]
@@ -327,7 +327,10 @@ fn the_first_divergence_stays() {
     let divergence = replay(&recorded, |effects| {
         let _ = effects.offer(PublicationId(1), PAYLOAD);
         assert_eq!(effects.offer(PublicationId(0), PAYLOAD), Outcome::Gated);
-        assert!(effects.external(9, &mut |_| panic!("never run")).is_empty());
+        assert_eq!(
+            effects.external(9, 5, &mut |_| panic!("never run")),
+            External::Unknown
+        );
     })
     .unwrap_err();
     assert_eq!(divergence.index, 0);
@@ -417,18 +420,17 @@ fn a_call_of_another_kind_or_other_arguments_diverges() {
         value: b"quote",
     })];
     let external = replay(&values, |effects| {
-        assert!(
-            effects
-                .external(10, &mut |_| panic!("read runs under replay"))
-                .is_empty()
+        assert_eq!(
+            effects.external(10, 5, &mut |_| panic!("read runs under replay")),
+            External::Unknown
         );
     })
     .unwrap_err();
     assert!(matches!(
         external.kind,
         DivergenceKind::Call {
-            found: Call::External { kind: 10 },
-            expected: Recorded::External { kind: 9 },
+            found: Call::External { kind: 10, max: 5 },
+            expected: Recorded::External { kind: 9, length: 5 },
         }
     ));
 }

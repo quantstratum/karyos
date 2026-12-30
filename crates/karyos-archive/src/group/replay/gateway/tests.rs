@@ -239,7 +239,10 @@ fn each_event_is_presented_as_recorded_then_the_end() {
     for seq in 1..=5 {
         assert_eq!(
             gateway.dispatch(&mut echo),
-            Ok(Dispatched::Event { group_seq: seq })
+            Ok(Dispatched::Event {
+                group_seq: seq,
+                complete: true
+            })
         );
     }
     assert_eq!(gateway.dispatch(&mut echo), Ok(Dispatched::End));
@@ -348,7 +351,10 @@ fn what_replay_cannot_give_is_not_reproducible() {
     let mut echo = Echo::default();
     assert_eq!(
         presented.dispatch(&mut echo),
-        Ok(Dispatched::Event { group_seq: 1 })
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: true
+        })
     );
     assert!(
         echo.seen[0].contains("length: 70000") && echo.seen[0].contains("payload: Unavailable"),
@@ -380,7 +386,10 @@ fn a_gap_or_an_incomplete_event_is_not_reproducible() {
     let mut echo = Echo::default();
     assert_eq!(
         gateway.dispatch(&mut echo),
-        Ok(Dispatched::Event { group_seq: 1 })
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: true
+        })
     );
     assert_eq!(
         gateway.dispatch(&mut echo),
@@ -407,7 +416,10 @@ fn an_external_delivery_is_refused_in_replay() {
     // Nothing was consumed: the recorded event is still next.
     assert_eq!(
         gateway.dispatch(&mut Echo::default()),
-        Ok(Dispatched::Event { group_seq: 1 })
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: true
+        })
     );
 }
 
@@ -482,7 +494,10 @@ fn a_payload_by_reference_is_read_from_its_recording() {
     };
     assert_eq!(
         gateway.dispatch(&mut handler),
-        Ok(Dispatched::Event { group_seq: 1 })
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: true
+        })
     );
     assert_eq!(payloads, [b"by reference!".to_vec()]);
     for archive in [
@@ -663,7 +678,10 @@ fn a_reference_named_unavailable_is_not_read() {
     };
     assert_eq!(
         gateway.dispatch(&mut handler),
-        Ok(Dispatched::Event { group_seq: 1 })
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: true
+        })
     );
     assert_eq!(payloads, [Vec::<u8>::new()]);
 }
@@ -803,7 +821,13 @@ fn a_checkpoint_compares_the_handlers_state_in_its_events_dispatch() {
         (first, rest, checkpoints)
     };
     let (first, rest, checkpoints) = run(b"state", Some(64));
-    assert_eq!(first, Ok(Dispatched::Event { group_seq: 1 }));
+    assert_eq!(
+        first,
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: true
+        })
+    );
     assert_eq!(rest, Ok(Dispatched::End));
     assert_eq!(
         checkpoints,

@@ -678,7 +678,10 @@ impl<D: Disk + Clone> GroupGateway for ReplayGateway<D> {
                 Err(_) => return self.stop(Err(GatewayError::Ended)),
             }
         }
-        Ok(Dispatched::Event { group_seq })
+        Ok(Dispatched::Event {
+            group_seq,
+            complete: true,
+        })
     }
 
     fn deliver_external(

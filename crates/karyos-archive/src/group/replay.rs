@@ -39,7 +39,7 @@ use karyos_codec::CodecError;
 use super::checkpoint::CheckpointStore;
 use super::prefix::CheckpointHeld;
 use super::record::{
-    CAPTURE_POSITION, CONTRACT_VERSION, CheckpointRecord, Clock, EndOutcome, GapMarker,
+    CAPTURE_POSITION, CONTRACT_VERSION, Capture, CheckpointRecord, Clock, EndOutcome, GapMarker,
     GroupRecord, JournalHeader, MAX_RECORD, Role, known_contract,
 };
 use crate::crc32c::crc32c;
@@ -369,6 +369,7 @@ pub struct ReplayEvent<'c> {
     group_seq: u64,
     reference_unavailable: bool,
     incomplete: bool,
+    capture: Capture,
     bytes: &'c [u8],
     spans: &'c [(usize, usize)],
 }
@@ -396,6 +397,12 @@ impl<'c> ReplayEvent<'c> {
     #[must_use]
     pub const fn incomplete(&self) -> bool {
         self.incomplete
+    }
+
+    /// The capture mode of the journal, as its header names it.
+    #[must_use]
+    pub const fn capture(&self) -> Capture {
+        self.capture
     }
 
     /// The number of records, its first and its end included.
@@ -789,6 +796,7 @@ impl<D: Disk> ReplayCursor<D> {
                 group_seq,
                 incomplete,
                 reference_unavailable: self.unavailable.binary_search(&group_seq).is_ok(),
+                capture: self.journal.order().capture(),
                 bytes: &self.buffer,
                 spans: &self.spans,
             }),

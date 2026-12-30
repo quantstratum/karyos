@@ -310,6 +310,7 @@ pub fn capture<D: Disk>(
         checkpoints: None,
         first_group_seq,
         contract,
+        capture,
     };
     let bound = config
         .in_flight
@@ -441,6 +442,8 @@ pub struct CaptureSender {
     first_group_seq: u64,
     /// The journal header's capture contract.
     contract: u16,
+    /// The journal header's capture mode.
+    capture: Capture,
 }
 
 impl CaptureSender {
@@ -462,6 +465,13 @@ impl CaptureSender {
     #[must_use]
     pub(crate) const fn contract_version(&self) -> u16 {
         self.contract
+    }
+
+    /// The journal's capture mode, as its header names it: the Gateway's must
+    /// be the same.
+    #[must_use]
+    pub(crate) const fn capture(&self) -> Capture {
+        self.capture
     }
 
     /// Gives the sender the group's checkpoint handle.
