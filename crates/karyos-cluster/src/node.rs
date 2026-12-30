@@ -1637,6 +1637,14 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if hold.hold_state() != HoldState::None {
             return true;
         }
+        // Two would leave the choice to their order, which publishing
+        // changes: this node and its restart could take different ones.
+        let mut consensus = sections
+            .iter()
+            .filter(|section| section.kind == SectionKind::Consensus);
+        if consensus.nth(1).is_some() {
+            return true;
+        }
         let Some(container) = ServiceContainer::new(self.fresh.clone(), self.config)
             .ok()
             .and_then(|mut container| {
@@ -2211,8 +2219,6 @@ fn durable(release: &Release) -> bool {
         && (release.needs_state.is_none() || release.needs_state == release.stored_state)
 }
 
-/// The core's configuration entry a snapshot's consensus section holds:
-/// none when it is empty or missing (the bootstrap configuration).
 /// Publishes a leader's snapshot at `base` from its `sections`, keeping
 /// the kept snapshot `pin` from the purge (the one the node stands on
 /// until the new one is installed). An unfinished one is abandoned. The
@@ -2239,6 +2245,8 @@ fn publish<D: Disk + Clone>(
     store.publish_sealed(sealed, pin)
 }
 
+/// The core's configuration entry a snapshot's consensus section holds:
+/// none when it is empty or missing (the bootstrap configuration).
 fn consensus_section(sections: &[SectionRead]) -> Option<Vec<u8>> {
     sections
         .iter()

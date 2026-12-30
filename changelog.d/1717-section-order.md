@@ -10,3 +10,6 @@
   that relies on their position must write them by ascending id, or read
   them by id. Snapshots of earlier builds stay readable, and their parts
   come by id too. An earlier build reads the new ones (karyos#1717).
+
+  A leader's snapshot with more than one consensus section is refused before
+  it is stored: the order would decide which membership counts.

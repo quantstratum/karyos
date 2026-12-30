@@ -18,6 +18,7 @@ use karyos_archive::segment::Geometry;
 use karyos_cluster::DedupConfig;
 use karyos_cluster::custom::Custom;
 use karyos_cluster::driver::{ConsensusCore, NodeId, SnapshotBase};
+use karyos_cluster::membership::{Membership, MembershipEntry};
 use karyos_cluster::node::{ClusterNode, Delivery, Storage};
 use karyos_cluster::service::{
     ClusteredService, ContainerConfig, Context, RestoreRefused, ServicePart, ServiceSnapshot,
@@ -283,4 +284,44 @@ fn a_snapshot_in_the_earlier_order_restores_the_same_state() {
     assert_eq!(order(&remote.latest_snapshot().unwrap().1), ORDER);
     assert_eq!(remote.container().service().restored, by_id());
     assert_eq!(state(&remote), expected);
+}
+
+#[test]
+fn a_snapshot_with_two_consensus_sections_is_not_installed() {
+    let root = Root::new("two");
+    let (base, sections) = record(&root);
+    let membership = |voters: &[u64]| {
+        let membership = Membership::new(voters, &[]).unwrap();
+        MembershipEntry(membership).to_vec()
+    };
+    // The order they come in and the order of a store name another one
+    // first.
+    let mut two = sections.clone();
+    two[0].version = 2;
+    two[0].bytes = membership(&[1, 2, 3, 4]);
+    let mut second = sections[0].clone();
+    second.bytes = membership(&[1, 2, 3]);
+    two.push(second);
+
+    let (log, snapshots) = (root.dir("new/log"), root.dir("new/snapshots"));
+    let mut node = new_node(2, &log, &snapshots);
+    let mut out = Vec::new();
+    let refused = Delivery::Snapshot {
+        base,
+        sections: two,
+    };
+    node.deliver(0, refused, &mut out);
+    assert!(node.is_up());
+    assert_eq!(node.base(), None);
+    assert!(node.snapshots().is_empty(), "published");
+    drop(node);
+
+    // The restart finds nothing of it, and the leader's next one installs.
+    let mut node = reopen(2, &log, &snapshots);
+    assert_eq!(node.base(), None);
+    assert!(node.snapshots().is_empty());
+    node.deliver(0, Delivery::Snapshot { base, sections }, &mut out);
+    assert_eq!(node.base(), Some(base));
+    drop(node);
+    assert_eq!(reopen(2, &log, &snapshots).base(), Some(base));
 }
