@@ -1128,6 +1128,12 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`EmbeddedDriver::network_removed_destinations`] finds the slot
     /// free.
     ///
+    /// An authenticated or encrypted publication takes no addition: its sender
+    /// knows a receiver's key by the receiver id, and the address does not name
+    /// one. The call is refused at once, whatever the address, and no answer
+    /// follows. The receivers of a dynamic publication still join by their
+    /// registration.
+    ///
     /// Each destination must be a distinct receiver driver (karyos#1607):
     /// an optional destination pointing to an already-joined receiver
     /// driver adds no second receiver (only a duplicate copy of each
@@ -1138,6 +1144,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`DriverError::NetworkUnavailable`], [`DriverError::InvalidConfig`]
     /// for no such active network publication,
     /// [`DriverError::UnsupportedChannel`] for a multicast group,
+    /// [`DriverError::DestinationReceiverRequired`] for an authenticated or
+    /// encrypted publication (nothing changes),
     /// [`DriverError::EndpointCapacity`] when its endpoint cannot hold one
     /// more route with its queues, counting the additions not answered yet
     /// (karyos#859; retryable once room is freed),
@@ -1163,9 +1171,14 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// never removed (ADR-0082). Answered as
     /// [`EmbeddedDriver::add_network_destination`].
     ///
+    /// On an authenticated or encrypted list this is final: the destination
+    /// comes back only with a new publication, as does one that the sender
+    /// removed because it was slow or its sends kept failing.
+    ///
     /// # Errors
     ///
-    /// As [`EmbeddedDriver::add_network_destination`].
+    /// As [`EmbeddedDriver::add_network_destination`], without
+    /// [`DriverError::DestinationReceiverRequired`].
     pub fn remove_network_destination(
         &mut self,
         aggregate: &AggregateHandle,

@@ -11,6 +11,8 @@ use karyos_client::OfferOutcome;
 use karyos_protocol::lanes::drr::Budget;
 use karyos_sys::log_buffer::Role;
 
+use crate::agents::data::DestinationChange;
+
 /// The second receiver of the list.
 const SECOND: u64 = 78;
 
@@ -252,6 +254,98 @@ fn an_authenticated_manual_list_seals_toward_each_destination_under_its_own_key(
 #[test]
 fn an_encrypted_manual_list_seals_toward_each_destination_under_its_own_key() {
     every_receiver_gets_every_message(&encrypted(), Shape::List(2), 48, 48);
+}
+
+/// Asks the sender itself to add `destination` to `handle`, past the check of
+/// the driver, and returns its answer.
+pub(super) fn posted_addition(
+    publisher: &mut EmbeddedDriver,
+    handle: &crate::embedded::AggregateHandle,
+    destination: SocketAddr,
+) -> DestinationChange {
+    let registration = handle.registration();
+    let net = publisher.net.as_ref().unwrap();
+    let (endpoint, alias) = net.publication_route(registration).unwrap();
+    net.links()
+        .sender
+        .post(|reply| crate::agents::AgentCommand::ChangeDestination {
+            reply,
+            endpoint,
+            alias,
+            registration,
+            destination,
+            add: true,
+        })
+        .unwrap();
+    let mut answers = Vec::new();
+    assert!(pump(&mut [publisher], |drivers| {
+        answers = drivers[0].take_network_destination_changes(handle);
+        !answers.is_empty()
+    }));
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].0, destination);
+    answers[0].1
+}
+
+/// karyos#1752: a protected list takes no address without its receiver, be it a
+/// new one, one it serves, a required one or one that was removed. The call is
+/// refused and leaves nothing behind, and the sender refuses it too.
+#[test]
+fn a_protected_list_takes_no_address_without_its_receiver() {
+    for layout in [authenticated(), encrypted()] {
+        let class = layout.class;
+        let [served, required, new] =
+            [1, 2, 3].map(|port| SocketAddr::new(LOOPBACK, 40_000 + port));
+        let (mut publisher, _keys) = keyed(&layout.files(&layout.receivers));
+        let handle = publisher
+            .add_network_publication_with_destinations(
+                aggregate(STREAM),
+                &layout.channel(
+                    &format!("destinations={served};{required}"),
+                    &layout.receivers,
+                ),
+                None,
+                &[required],
+            )
+            .unwrap();
+        assert!(pump(&mut [&mut publisher], |drivers| {
+            drivers[0].network_publication_state(&handle)
+                == Some(crate::net::NetworkPublicationState::Active)
+        }));
+        let refused = Err(DriverError::DestinationReceiverRequired);
+        // More than may wait for an answer: none does.
+        for _ in 0..crate::agents::data::DEFAULT_MAX_DESTINATIONS + 1 {
+            for address in [new, served, required] {
+                assert_eq!(
+                    publisher.add_network_destination(&handle, address),
+                    refused,
+                    "{class}"
+                );
+            }
+        }
+        for address in [new, served, required] {
+            assert_eq!(
+                posted_addition(&mut publisher, &handle, address),
+                DestinationChange::ReceiverRequired,
+                "{class}"
+            );
+        }
+
+        publisher
+            .remove_network_destination(&handle, served)
+            .unwrap();
+        let mut answers = Vec::new();
+        assert!(pump(&mut [&mut publisher], |drivers| {
+            answers = drivers[0].take_network_destination_changes(&handle);
+            !answers.is_empty()
+        }));
+        assert_eq!(answers, [(served, DestinationChange::Removed)], "{class}");
+        assert_eq!(
+            publisher.add_network_destination(&handle, served),
+            refused,
+            "{class}"
+        );
+    }
 }
 
 /// karyos#1724: `network bytes sent` counts the datagrams as they are sent,

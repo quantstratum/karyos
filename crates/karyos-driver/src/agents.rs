@@ -1062,7 +1062,9 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
     /// Sender only: add (`add`) or remove the optional destination
     /// `destination` of the multi-destination publication `alias` on
     /// `endpoint` (MD-3; karyos#630). Answer
-    /// [`AgentEvent::DestinationChanged`].
+    /// [`AgentEvent::DestinationChanged`]. An authenticated or encrypted
+    /// publication refuses an addition
+    /// ([`DestinationChange::ReceiverRequired`](data::DestinationChange::ReceiverRequired)).
     ChangeDestination {
         /// The reply's slot.
         reply: Reservation,
