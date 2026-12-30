@@ -286,6 +286,33 @@ fn a_removal_after_the_close_is_final() {
     }
 }
 
+/// A publisher that has the authority's signing key sends the abort of a guard
+/// close, in the name of the guard of its channel, and its receiver acknowledges
+/// it.
+#[test]
+fn a_guard_close_sends_the_abort_of_the_channels_authority() {
+    let mut pair = Pair::new(true);
+    let lane = pair.lane();
+    let mut publication = pair.publisher.publication(lane).unwrap();
+    pair.deliver(&mut publication);
+    drop(publication);
+    let _ = pair.close();
+    let sender = pair.publisher.net.as_ref().unwrap().sender_counters();
+    let sender = sender.unwrap();
+    assert!(sender.aborts_sent >= 1, "{sender:?}");
+    assert_eq!(
+        (
+            sender.aborts_completed,
+            sender.aborts_interrupted,
+            sender.aborts_unrequested
+        ),
+        (1, 0, 0),
+        "{sender:?}"
+    );
+    let receiver = pair.subscriber.net.as_ref().unwrap().receiver_counters();
+    assert_eq!(receiver.unwrap().images_closed_aborted, 1);
+}
+
 /// A publication that follows a remote guard has no lanes that a guard of this
 /// driver can open: its close removes it, as before.
 #[test]
