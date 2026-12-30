@@ -250,11 +250,23 @@ pub(super) mod stepped_clock {
 
     thread_local! {
         static AHEAD: Cell<u64> = const { Cell::new(0) };
+        static HELD: Cell<Option<u64>> = const { Cell::new(None) };
     }
 
     /// The clock, for `Network::set_clock`.
     pub(in crate::net) fn now() -> u64 {
-        karyos_sys::host_clock::host_monotonic_ns() + AHEAD.get()
+        HELD.get()
+            .unwrap_or_else(|| karyos_sys::host_clock::host_monotonic_ns() + AHEAD.get())
+    }
+
+    /// Stops it, the host's time included, until [`release`].
+    pub(in crate::net) fn hold() {
+        HELD.set(Some(now()));
+    }
+
+    /// Lets it run again.
+    pub(in crate::net) fn release() {
+        HELD.set(None);
     }
 
     /// Steps it by `ns`.

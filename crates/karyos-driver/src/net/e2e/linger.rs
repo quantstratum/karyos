@@ -208,10 +208,16 @@ fn the_stream_is_freed_only_after_the_linger() {
 fn a_zero_linger_sends_eos_once_then_frees() {
     let (mut a, mut b, publication, mut reader) = pair(0, 1);
     offer_all(&mut a, &publication, 1, 2);
+    // The sender's clock stands still from the removal on: a pause of the host
+    // does not end the drain, and a stream that waited for any time after its
+    // EOS would never be freed.
+    a.net.as_mut().unwrap().set_clock(stepped_clock::now);
+    stepped_clock::hold();
     a.remove_aggregate(&publication).unwrap();
     pump(&mut [&mut a, &mut b], |drivers| {
         stream_state(drivers[0], &publication, 0) == StreamState::Freed
     });
+    stepped_clock::release();
     assert_eq!(eos_sent(&a), 1);
     let (terminal, ends, _) = read_to_end(&mut a, &mut b, &mut reader);
     assert!(terminal.clean && closed_at_eos(ends[0]), "{ends:?}");
