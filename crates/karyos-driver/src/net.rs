@@ -1073,8 +1073,9 @@ struct NetSubscription {
     pending_later: [Option<PendingLaterPath>; LATER_PATHS],
     /// NAK control groups refused with `NetworkBusy`, retried in duty.
     pending_controls: [Option<PendingControl>; LATER_PATHS + 1],
-    /// Its removal has begun: a later path has left the receiver, and the rest
-    /// waits for room in the ring. It takes no further handle.
+    /// Its removal has begun: a later path has left the receiver, and
+    /// `Network::duty` removes the rest as the ring has room. Nobody has a
+    /// handle of it any more, and it takes no new one.
     removing: bool,
 }
 
@@ -3185,6 +3186,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 .iter()
                 .any(|entry| entry.serves(path, spec.stream_id))
         {
+            // One that is being removed leaves the endpoint by itself.
+            let leaves = |entry: &NetSubscription| {
+                entry.removing && entry.endpoint == path && entry.stream_id == spec.stream_id
+            };
+            if path != spec.endpoint && self.subscriptions.iter().any(leaves) {
+                return Err(LaterPathError::Busy);
+            }
             return Err(LaterPathError::Failed);
         }
         // On the interface of a path that is held already, as when the
@@ -3643,7 +3651,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             if self
                 .subscriptions
                 .get(index)
-                .is_none_or(|entry| !entry.reopens())
+                .is_none_or(|entry| entry.removing || !entry.reopens())
             {
                 continue;
             }
@@ -3918,110 +3926,152 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     }
 
     /// Stops `subscription`: its images retire and its endpoints, every
-    /// path's, are released (control path). `false` when it is unknown.
+    /// path's, are released (control path). `false` when it is unknown, or
+    /// its removal has begun.
+    ///
+    /// A ring with less room than the subscription has paths takes a part of
+    /// the removal. That is a removal too: `true`, and [`Self::duty`] posts the
+    /// rest as the ring has room. Until then an add of the same key is refused
+    /// with [`DriverError::NetworkBusy`].
     ///
     /// # Errors
     ///
-    /// [`DriverError::NetworkBusy`] when the receiver's ring is full. The
-    /// table and the endpoints are then unchanged, but when the ring filled
-    /// part way through a subscription with later paths, those whose removal
-    /// is posted are gone and the subscription takes no further handle. A
-    /// retry goes on from there, so it ends with any capacity of the ring.
+    /// [`DriverError::NetworkBusy`] when the receiver's ring takes nothing of
+    /// it; nothing changes then.
     pub(crate) fn remove_subscription(
         &mut self,
         subscription: NetworkSubscription,
     ) -> Result<bool, DriverError> {
-        let Some(index) = self.subscriptions.iter().position(|entry| {
-            (entry.endpoint, entry.stream_id) == (subscription.endpoint, subscription.stream_id)
-        }) else {
-            return Ok(false);
-        };
         let NetworkSubscription {
             endpoint,
             stream_id,
         } = subscription;
-        // Each handle of an authenticated key reserved its authority's
-        // control peer at admission (karyos#648).
-        let peer = self
+        let found = self
             .subscriptions
-            .get(index)
-            .and_then(|entry| entry.auth)
-            .and_then(wire::Protected::authority)
-            .map(|authority| authority.control);
-        match self.subscriptions.get_mut(index) {
-            // Another handle still holds the receiver's entry.
-            Some(entry) if entry.users > 1 => {
-                if let Some(users) = entry.users.checked_sub(1) {
-                    entry.users = users;
-                }
+            .iter()
+            .position(|entry| (entry.endpoint, entry.stream_id) == (endpoint, stream_id));
+        let Some(index) = found else {
+            return Ok(false);
+        };
+        let Some(entry) = self.subscriptions.get_mut(index) else {
+            return Ok(false);
+        };
+        if entry.removing {
+            return Ok(false);
+        }
+        // Another handle still holds the receiver's entry.
+        if entry.users > 1 {
+            if let Some(users) = entry.users.checked_sub(1) {
+                entry.users = users;
             }
-            _ => {
-                // The later paths first, each forgotten once its removal is
-                // posted: a ring with less room than paths takes them over
-                // several calls (karyos#1606).
-                for slot in 0..LATER_PATHS {
-                    let later = self.subscriptions.get(index).map(|entry| entry.later);
-                    let path = later.and_then(|later| later.get(slot).copied().flatten());
-                    let Some(path) = path else {
-                        continue;
-                    };
-                    self.links
-                        .receiver
-                        .post(|reply| AgentCommand::RemoveSubscription {
-                            reply,
-                            endpoint: path,
-                            stream_id,
-                        })
-                        .map_err(|_| DriverError::NetworkBusy)?;
-                    self.forget_later_path(index, slot);
-                }
-                // An authenticated key's cleanup goes in the same command,
-                // naming its installation (H8 R3-5).
-                let cleanup = self
-                    .subscriptions
-                    .get(index)
-                    .filter(|entry| entry.auth.is_some())
-                    .map(|entry| entry.auth_installation);
-                self.links
-                    .receiver
-                    .post(|reply| {
-                        let remove = AgentCommand::RemoveSubscription {
-                            reply,
-                            endpoint,
-                            stream_id,
-                        };
-                        match cleanup {
-                            Some(installation) => AgentCommand::RemoveAuthenticated {
-                                binding: Box::new(crate::agents::roles::AuthBinding(
-                                    crate::agents::roles::Binding::Unbind {
-                                        endpoint,
-                                        stream_id,
-                                        installation,
-                                    },
-                                )),
-                                remove: Box::new(remove),
-                            },
-                            None => remove,
-                        }
-                    })
-                    .map_err(|_| DriverError::NetworkBusy)?;
-                self.end_tries(index);
-                let entry = self.subscriptions.swap_remove(index);
-                self.compare_paths = true;
-                self.release_control_groups(&entry.control_held);
-                if let Some(control) = entry.control {
-                    release(&mut self.send_endpoints, control);
-                }
-                if let Some(solicit) = entry.solicit {
-                    release(&mut self.send_endpoints, solicit);
+            let auth = entry.auth;
+            self.release_handle(endpoint, auth);
+            return Ok(true);
+        }
+        match self.post_removal(index) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let begun = self.subscriptions.get(index);
+                if begun.is_some_and(|entry| entry.removing) {
+                    Ok(true)
+                } else {
+                    Err(error)
                 }
             }
         }
-        if let (Some(peer), Some(wire)) = (peer, self.wire.as_mut()) {
-            wire.release(peer);
+    }
+
+    /// Posts what the receiver has not been told yet of the removal of the
+    /// subscription at `index`, and takes it out of the table with the last
+    /// command.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::NetworkBusy`] when the ring is full first. The paths
+    /// whose removal is posted are gone, and the entry is marked if there is one.
+    fn post_removal(&mut self, index: usize) -> Result<(), DriverError> {
+        let Some(entry) = self.subscriptions.get(index) else {
+            return Ok(());
+        };
+        let (endpoint, stream_id, later) = (entry.endpoint, entry.stream_id, entry.later);
+        // An authenticated key's cleanup goes in the same command, naming its
+        // installation (H8 R3-5).
+        let cleanup = entry.auth.map(|_| entry.auth_installation);
+        // The later paths first, each forgotten once its removal is posted
+        // (karyos#1606).
+        for (slot, path) in later.into_iter().enumerate() {
+            let Some(path) = path else {
+                continue;
+            };
+            self.links
+                .receiver
+                .post(|reply| AgentCommand::RemoveSubscription {
+                    reply,
+                    endpoint: path,
+                    stream_id,
+                })
+                .map_err(|_| DriverError::NetworkBusy)?;
+            self.forget_later_path(index, slot);
+        }
+        self.links
+            .receiver
+            .post(|reply| {
+                let remove = AgentCommand::RemoveSubscription {
+                    reply,
+                    endpoint,
+                    stream_id,
+                };
+                match cleanup {
+                    Some(installation) => AgentCommand::RemoveAuthenticated {
+                        binding: Box::new(crate::agents::roles::AuthBinding(
+                            crate::agents::roles::Binding::Unbind {
+                                endpoint,
+                                stream_id,
+                                installation,
+                            },
+                        )),
+                        remove: Box::new(remove),
+                    },
+                    None => remove,
+                }
+            })
+            .map_err(|_| DriverError::NetworkBusy)?;
+        self.end_tries(index);
+        let entry = self.subscriptions.swap_remove(index);
+        self.compare_paths = true;
+        self.release_control_groups(&entry.control_held);
+        for held in [entry.control, entry.solicit].into_iter().flatten() {
+            release(&mut self.send_endpoints, held);
+        }
+        self.release_handle(endpoint, entry.auth);
+        Ok(())
+    }
+
+    /// Releases what each handle of a key holds: its endpoint and, for an
+    /// authenticated key, the control peer of its authority, reserved at
+    /// admission (karyos#648).
+    fn release_handle(&mut self, endpoint: EndpointId, auth: Option<wire::Protected>) {
+        let authority = auth.and_then(wire::Protected::authority);
+        if let (Some(authority), Some(wire)) = (authority, self.wire.as_mut()) {
+            wire.release(authority.control);
         }
         release(&mut self.send_endpoints, endpoint);
-        Ok(true)
+    }
+
+    /// Goes on with every removal that has begun, as the ring has room. In
+    /// steady state there is none.
+    fn finish_removals(&mut self) {
+        let mut index = 0;
+        while let Some(entry) = self.subscriptions.get(index) {
+            // One that ends leaves its place to the last entry.
+            if entry.removing && self.post_removal(index).is_ok() {
+                continue;
+            }
+            let Some(next) = index.checked_add(1) else {
+                break;
+            };
+            index = next;
+        }
     }
 
     /// The removal of the later path in `slot` is posted: the subscription at
@@ -4450,7 +4500,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let entry = self.subscriptions.iter().find(|entry| {
             entry.endpoint == subscription.endpoint && entry.stream_id == subscription.stream_id
         });
-        let Some(entry) = entry else { return false };
+        let Some(entry) = entry.filter(|entry| !entry.removing) else {
+            return false;
+        };
         entry.pending_later.iter().all(Option::is_none)
             && core::iter::once(entry.endpoint)
                 .chain(entry.later.into_iter().flatten())
@@ -5841,6 +5893,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let (endpoints, links) = (&mut self.endpoints, &self.links);
         self.send_endpoints
             .retain(|entry| entry.users > 0 || endpoints.retire(links, entry.endpoint).is_err());
+        self.finish_removals();
         // Unsubscriptions the full ring refused earlier.
         // (None in steady state: nothing is taken or freed then.)
         // Retried in place, keeping the preallocated buffer.

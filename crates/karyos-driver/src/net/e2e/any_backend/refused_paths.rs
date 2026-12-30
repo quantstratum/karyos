@@ -474,54 +474,87 @@ fn a_path_opens_through_a_ring_of_one_or_two_slots() {
     }
 }
 
-/// The removal of such a subscription ends too, a command at a time, asked again by
-/// its caller or by the driver, and nothing stays held. Once a path has left, the
-/// subscription takes no other handle and misses no path.
+/// Subscribes to both paths over a small ring, and waits for the second one: what the
+/// first path takes is open before, so that only its own command goes in.
+fn subscribe_through(driver: &mut Scripted) -> NetworkSubscription {
+    let (bind, config) = path(1);
+    let net = driver.net.as_mut().unwrap();
+    let first = net.hold_endpoint(bind, config).unwrap();
+    run_for(driver, Duration::from_millis(5));
+    let net = driver.net.as_mut().unwrap();
+    let solicit = net.hold_solicit_endpoint(bind).unwrap();
+    run_for(driver, Duration::from_millis(5));
+    let handle = add(driver, STREAM, (path(1), &[path(2)]), false, 1).unwrap();
+    let _ = wait_later(driver);
+    pump(&mut [driver], |drivers| !entry(&*drivers[0]).waits());
+    let net = driver.net.as_mut().unwrap();
+    net.release_send_endpoint(first);
+    net.release_send_endpoint(solicit);
+    run_for(driver, Duration::from_millis(5));
+    handle
+}
+
+/// The removal of such a subscription ends too, a command at a time. Its caller asks
+/// once and never again: the driver goes on with it. Meanwhile the handle is spent, the
+/// key is busy and no path is missing; in the end nothing is held, and the key is free.
 #[test]
 fn a_removal_ends_through_a_ring_of_one_or_two_slots() {
-    for (capacity, deferred) in [(1, false), (1, true), (2, false), (2, true)] {
+    for (capacity, by_client) in [(1, false), (1, true), (2, false), (2, true)] {
         let table = [names(group(95, 4001), Some(2), group(96, 4003))];
         let (mut driver, _device) = driver_of(&table, capacity);
-        let (bind, config) = path(1);
-        let net = driver.net.as_mut().unwrap();
-        let first = net.hold_endpoint(bind, config).unwrap();
-        run_for(&mut driver, Duration::from_millis(5));
-        let net = driver.net.as_mut().unwrap();
-        let solicit = net.hold_solicit_endpoint(bind).unwrap();
-        run_for(&mut driver, Duration::from_millis(5));
-        let handle = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1).unwrap();
-        let _ = wait_later(&mut driver);
-        pump(&mut [&mut driver], |drivers| !entry(&*drivers[0]).waits());
-        let net = driver.net.as_mut().unwrap();
-        net.release_send_endpoint(first);
-        net.release_send_endpoint(solicit);
-        run_for(&mut driver, Duration::from_millis(5));
         let in_use = driver.network_control_groups_in_use();
-
+        let handle = subscribe_through(&mut driver);
+        if by_client {
+            let net = driver.net.as_mut().unwrap();
+            net.remove_subscription_later(handle);
+            assert_eq!(net.pending_unsubscribes(), 0);
+        } else {
+            assert_eq!(driver.remove_network_subscription(handle), Ok(true));
+        }
+        assert_eq!(driver.remove_network_subscription(handle), Ok(false));
         if capacity == 1 {
-            let refused = driver.remove_network_subscription(handle);
-            assert_eq!(refused, Err(DriverError::NetworkBusy));
+            assert!(entry(&driver).removing);
             assert_eq!(later(&driver), None);
             let second = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1);
             assert_eq!(second.err(), Some(DriverError::NetworkBusy));
-            let _ = driver.do_work().unwrap();
-            assert_eq!(missing(&driver), 0);
-        }
-        if deferred {
-            let net = driver.net.as_mut().unwrap();
-            net.remove_subscription_later(handle);
+            assert_eq!(driver.net.as_ref().unwrap().missing_paths(), 0);
         }
         pump(&mut [&mut driver], |drivers| {
-            if !deferred {
-                let _ = drivers[0].remove_network_subscription(handle);
-            }
             let net = drivers[0].net.as_ref().unwrap();
             net.endpoints.is_empty() && net.subscriptions.is_empty()
         });
-        assert_eq!(driver.net.as_ref().unwrap().pending_unsubscribes(), 0);
         assert_eq!(driver.network_held_endpoints(), 0);
         assert_eq!(driver.network_control_groups_in_use(), in_use);
+
+        let _ = subscribe_through(&mut driver);
+        assert!(later(&driver).is_some());
+        assert_eq!(driver.network_path_counters(), (0, 0));
     }
+}
+
+/// A ring that takes nothing of a removal leaves the subscription as it was: its
+/// caller asks again, and a client's removal is asked again by the driver.
+#[test]
+fn a_removal_that_a_full_ring_refuses_changes_nothing() {
+    let (mut driver, _device) = driver();
+    let handle = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1).unwrap();
+    let second = wait_later(&mut driver);
+    let held = driver.network_held_endpoints();
+    let net = driver.net.as_mut().unwrap();
+    assert!(net.fill_receiver_ring() > 0);
+    let refused = driver.remove_network_subscription(handle);
+    assert_eq!(refused, Err(DriverError::NetworkBusy));
+    assert!(!entry(&driver).removing);
+    assert_eq!(later(&driver), Some(second));
+    assert_eq!(driver.network_held_endpoints(), held);
+    let net = driver.net.as_mut().unwrap();
+    net.remove_subscription_later(handle);
+    assert_eq!(net.pending_unsubscribes(), 1);
+    pump(&mut [&mut driver], |drivers| {
+        let net = drivers[0].net.as_ref().unwrap();
+        net.endpoints.is_empty() && net.pending_unsubscribes() == 0
+    });
+    assert_eq!(driver.network_held_endpoints(), 0);
 }
 
 /// A removal that got as far as one of the paths ends the tries of another one, and
@@ -538,20 +571,57 @@ fn a_removal_that_has_begun_ends_the_tries() {
     let net = driver.net.as_mut().unwrap();
     net.set_pending_next_try(0, u64::MAX);
     let waits = net.subscriptions[0].pending_later[1].unwrap();
-    let opened = waits.opened.data.unwrap();
+    assert!(waits.opened.data.is_some());
     run_for(&mut driver, Duration::from_millis(1));
     let held = driver.network_held_endpoints();
     leave_room(&driver, 1);
-    let refused = driver.remove_network_subscription(handle);
-    assert_eq!(refused, Err(DriverError::NetworkBusy));
+    assert_eq!(driver.remove_network_subscription(handle), Ok(true));
     assert!(!entry(&driver).waits());
     // The second path, its control group and the third path.
     assert_eq!(driver.network_held_endpoints(), held - 3);
-    run_for(&mut driver, Duration::from_millis(5));
-    let net = driver.net.as_ref().unwrap();
-    assert_eq!(net.endpoints.local_address(opened), None);
-    assert!(driver.remove_network_subscription(handle).unwrap());
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints.is_empty()
+    });
     assert_eq!(driver.network_held_endpoints(), 0);
+}
+
+/// The rest of a removal allocates nothing, with room in the ring or without.
+#[test]
+fn the_rest_of_a_removal_allocates_nothing() {
+    let (mut driver, _device) = driver();
+    let handle = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1).unwrap();
+    let _ = wait_later(&mut driver);
+    let net = driver.net.as_mut().unwrap();
+    assert!(net.fill_receiver_ring() > 0);
+    net.remove_subscription(handle).unwrap_err();
+    net.subscriptions[0].removing = true;
+    let ((), allocations) = count_allocations(|| net.finish_removals());
+    assert_eq!((allocations, net.subscriptions.len()), (0, 1));
+    // The mark stands for a removal that has begun: what is left has room now.
+    net.subscriptions[0].removing = false;
+    run_for(&mut driver, Duration::from_millis(1));
+    let net = driver.net.as_mut().unwrap();
+    net.subscriptions[0].removing = true;
+    let ((), allocations) = count_allocations(|| net.finish_removals());
+    assert_eq!((allocations, net.subscriptions.len()), (0, 0));
+}
+
+/// A later path on the address of a subscription that is being removed waits until
+/// that one has left, and then opens.
+#[test]
+fn a_later_path_waits_for_a_subscription_that_leaves() {
+    let (mut driver, _device) = driver();
+    let _ = add(&mut driver, STREAM, (path(1), &[]), false, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    driver.net.as_mut().unwrap().subscriptions[0].removing = true;
+    let handle = add(&mut driver, STREAM, (path(3), &[path(1)]), false, 1).unwrap();
+    let net = driver.net.as_ref().unwrap();
+    assert!(net.subscriptions[1].waits());
+    let _ = wait_later(&mut driver);
+    let net = driver.net.as_ref().unwrap();
+    assert_eq!(net.subscriptions.len(), 1);
+    assert_eq!(net.subscriptions[0].endpoint, handle.endpoint);
+    assert_eq!(driver.network_path_counters(), (0, 0));
 }
 
 /// The tries of a control group count on when its path is there: as many in all as
