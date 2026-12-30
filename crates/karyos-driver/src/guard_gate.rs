@@ -2149,7 +2149,8 @@ impl GuardGate {
         if self.seats.is_none()
             && let Some(state) = self.lanes.get_mut(lane)
         {
-            state.frontier.may_have_left(to);
+            // No hole: what it repeats may be proven by a first send.
+            state.frontier.left_hi = state.frontier.left_hi.max(to);
             if let Some(count) = state.unknown.get_mut(route) {
                 bump(count, &mut self.counts.overflows);
             }
@@ -2424,20 +2425,34 @@ impl LaneGate for GuardGate {
         if self.permitted {
             return;
         }
+        let seat = self.seats.as_ref().map(seats::Seats::at);
         let Some(state) = self.lanes.get_mut(lane) else {
             return;
         };
-        let route = self.seats.as_ref().map_or_else(
-            || {
-                let holds = |ring: &VecDeque<Head>| {
-                    ring.front()
-                        .is_some_and(|entry| entry.ticket == staged.ticket)
-                };
-                state.heads.iter().position(holds).unwrap_or(0)
-            },
-            seats::Seats::at,
-        );
-        state.frontier.may_have_left(state.frontier.staged_hi);
+        let State {
+            heads,
+            charges,
+            frontier,
+            ..
+        } = state;
+        let found = heads.iter().enumerate().find_map(|(route, ring)| {
+            let head = ring.front()?;
+            let own = head.ticket == staged.ticket && seat.is_none_or(|seat| seat == route);
+            own.then_some((route, head.head.end))
+        });
+        if let Some((_, end)) = found {
+            // This copy alone, not what is staged behind it. No hole by itself:
+            // another path can have submitted the datagram.
+            frontier.left_hi = frontier.left_hi.max(end);
+            if let Some(charge) = charges.iter_mut().find(|charge| charge.head.end == end) {
+                charge.sent = true;
+                charge.maybe_sent = true;
+            }
+        } else {
+            // The records diverged, as in [`LaneGate::left`].
+            frontier.may_have_left(frontier.staged_hi);
+        }
+        let route = found.map_or(seat.unwrap_or(0), |(route, _)| route);
         if let Some(count) = state.unknown.get_mut(route) {
             bump(count, &mut self.counts.overflows);
         }

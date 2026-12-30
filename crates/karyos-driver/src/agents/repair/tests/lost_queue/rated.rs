@@ -4,6 +4,8 @@
 //! first sends waiting (karyos#1732), and what a datagram that may have left cost
 //! (karyos#1736).
 
+use karyos_sys::outcome_ring::Kind;
+
 use super::*;
 
 const SECOND: u64 = 1_000_000_000;
@@ -362,12 +364,27 @@ fn a_close_waits_for_the_report_of_a_denied_copy() {
     }
 }
 
+impl Rated {
+    /// The outcome of the first `count` messages.
+    fn outcomes(&self, count: u32) -> Vec<Option<Kind>> {
+        let outcome = |message| {
+            let start = u64::from(message) * 1_056;
+            let range = (start, start + 1_056);
+            crate::guard_streams::decide_message(&self.frontier, Lane::ZERO, range)
+                .map(|(kind, _)| kind)
+        };
+        (0..count).map(outcome).collect()
+    }
+}
+
 fn denied(shape: Shape, path: usize, fault: RepairFault, repair: bool) {
     let what = format!("{shape:?}, path {path}, {fault:?}, repair: {repair}");
     let defied = u64::from(fault != RepairFault::Denied);
     let mut rated = Rated::new(shape);
     rated.refill();
     let (cell, before) = (Arc::clone(&rated.cell), rated.count);
+    let submitted = vec![Some(Kind::Submitted); before as usize];
+    assert_eq!(rated.outcomes(before), submitted, "{what}");
     {
         let mut device = rated.rig.paths[path].backend.device.lock().unwrap();
         if !repair {
@@ -375,15 +392,16 @@ fn denied(shape: Shape, path: usize, fault: RepairFault, repair: bool) {
             device.repairs = device.rooms.iter().map(|(queue, _)| *queue).collect();
         }
         device.repair_fault = Some(fault);
+        // Whenever it is asked for that queue.
+        device.again = true;
         device.closes = Some(Arc::clone(&rated.word));
         device.cell = Some(Arc::clone(&cell));
     }
     if repair {
         rated.repair(0);
         assert_eq!(cell.try_read().unwrap().epoch, 0, "{what}");
-    } else {
-        rated.publish(1);
     }
+    rated.publish(3);
     rated.rig.cycle();
     // Before the flush returned its report.
     let read = rated.rig.paths[path]
@@ -393,25 +411,29 @@ fn denied(shape: Shape, path: usize, fault: RepairFault, repair: bool) {
         .unwrap()
         .applied
         .clone();
-    let [at_the_denial] = read[..] else {
-        panic!("{what}: one flush: {read:?}");
-    };
-    assert_eq!(at_the_denial.epoch, 0, "{what}");
+    assert!(!read.is_empty(), "{what}");
+    assert!(read.iter().all(|at| at.epoch == 0), "{what}: {read:?}");
     let applied = cell.try_read().unwrap();
     assert_eq!((applied.epoch, applied.in_flight), (3, defied), "{what}");
     // The first path had sent its copy before the second one was denied.
     let sent = u32::from(path == 1);
-    let proven = u64::from(before + if repair { 0 } else { sent }) * 1_056;
     assert_eq!(rated.tokens(), 2 - u64::from(sent), "{what}");
     let counts = rated.rig.outbound.guard_gate().unwrap().counts();
     assert_eq!(counts.faults, defied, "{what}");
-    // What has no proof is `Aborted` only if it cannot have left.
-    let (_, at) = rated.frontier.read(Lane::ZERO);
     let position = applied.positions[0];
-    assert!(position == proven || at.unknown_hi >= position, "{what}");
-    if !repair {
-        let left = proven.max(u64::from(before + 1) * 1_056 * defied);
-        assert_eq!(at.sent_hi, left, "{what}");
+    // Of the three new messages the first alone was offered, unless a repair was
+    // denied before. Another path had sent it, or it may have left.
+    let first = match (repair, sent > 0) {
+        (false, true) => Kind::Submitted,
+        (false, false) if defied > 0 => Kind::Unknown,
+        _ => Kind::Aborted,
+    };
+    let outcomes = rated.outcomes(before + 3);
+    let expected = [first, Kind::Aborted, Kind::Aborted].map(Some);
+    assert_eq!(outcomes[before as usize..], expected, "{what}");
+    // One of unknown outcome leaves those before it in doubt that nobody read yet.
+    if first != Kind::Unknown {
+        assert_eq!(outcomes[..before as usize], submitted, "{what}");
     }
     let asked = rated.rig.asked(0);
     let own = [EndpointId(u32::try_from(path).unwrap() + 1)];
@@ -423,4 +445,5 @@ fn denied(shape: Shape, path: usize, fault: RepairFault, repair: bool) {
     let applied = cell.try_read().unwrap();
     assert_eq!((applied.epoch, applied.in_flight), (3, 0), "{what}");
     assert_eq!(applied.positions[0], position, "{what}");
+    assert_eq!(rated.outcomes(before + 3), outcomes, "{what}");
 }

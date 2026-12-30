@@ -681,7 +681,8 @@ impl RoutedLaneSender {
     /// each lane. On one route it makes at most `budget.work` attempts, and
     /// none that takes its submitted charges past `budget.bytes`. It debits
     /// nothing and asks `gate` at each exposure. A route that would block or is
-    /// inactive takes no more flushes in the call; a failure stops it. A lane
+    /// inactive takes no more flushes in the call; a failure stops it, also one of
+    /// [`Self::serve`] that [`Self::take_failures`] did not take yet. A lane
     /// whose copy was denied or interrupted there waits for the next call.
     ///
     /// Nothing is staged during the call, so a route sends at most what its
@@ -706,8 +707,8 @@ impl RoutedLaneSender {
         let several = *count > 1;
         let mut done = CatchUp::default();
         let mut out = detached(routes, *count);
-        for (out, live) in out.iter_mut().zip(&*live) {
-            *out |= !*live;
+        for ((out, live), failure) in out.iter_mut().zip(&*live).zip(&*failures) {
+            *out |= !*live || failure.is_some();
         }
         for queue in lanes.iter_mut().flat_map(|lane| &mut lane.routes) {
             queue.waits = false;

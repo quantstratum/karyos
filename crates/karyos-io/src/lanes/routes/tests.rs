@@ -1085,7 +1085,8 @@ fn the_gate_hears_of_a_copy_with_a_contradicting_report() {
             };
             routed.staged(0, route, copy).unwrap();
         }
-        let mut second = vec![submitted(9)];
+        // It contradicts itself whenever it is asked.
+        let mut second = vec![submitted(9), submitted(9)];
         if late {
             second.insert(0, blocked);
         }
@@ -1103,6 +1104,10 @@ fn the_gate_hears_of_a_copy_with_a_contradicting_report() {
         }
         assert_eq!(gate.contradicted, Some((0, fake::ticket(1))), "{late}");
         assert_eq!(gate.left, [1, 0, 0, 0], "{late}");
+        // Nothing flushes it again until the failure is taken.
+        let flushes = routes.0[1].flushes;
+        let _ = routed.catch_up(&mut routes, &mut gate, CATCH_UP);
+        assert_eq!(routes.0[1].flushes, flushes, "{late}");
         let failed = routed.take_failures().map(|failure| failure.is_some());
         assert_eq!(failed[..2], [false, true], "{late}");
         assert_eq!(routed.pending(0, 1), Some(1), "{late}: it stays");
@@ -1235,11 +1240,11 @@ fn a_failed_route_is_flushed_once_per_call_and_keeps_its_first_failure() {
     assert_eq!(report.failure, None);
     assert_eq!(served(&report, 2), [64, 64]);
     assert_eq!(routes.0[0].flushes, 1, "out after its failure in serve");
-    // Route 0 lags at the debited position on both lanes; it fails again on
-    // lane 0 and takes no flush for lane 1.
+    // Route 0 lags at the debited position on both lanes. It takes no flush
+    // until its failure is taken.
     let done = routed.catch_up(&mut routes, &mut Gate::default(), CATCH_UP);
     assert_eq!(done, CatchUp::default());
-    assert_eq!(routes.0[0].flushes, 2, "out after its failure in catch_up");
+    assert_eq!(routes.0[0].flushes, 1, "out until its failure is taken");
     let failures = routed.take_failures();
     assert!(
         matches!(
@@ -1252,6 +1257,11 @@ fn a_failed_route_is_flushed_once_per_call_and_keeps_its_first_failure() {
         "the first failure is kept: {failures:?}"
     );
     assert_eq!(failures[1], None);
+    // Then it fails again on lane 0 and takes no flush for lane 1.
+    let done = routed.catch_up(&mut routes, &mut Gate::default(), CATCH_UP);
+    assert_eq!(done, CatchUp::default());
+    assert_eq!(routes.0[0].flushes, 2, "out after its failure in catch_up");
+    assert!(routed.take_failures()[0].is_some());
 }
 
 /// rp-w5a, RP-8: a route out of the live set takes no flush and holds no

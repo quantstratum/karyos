@@ -201,9 +201,11 @@ fn a_denied_first_send_proves_nothing_whatever_its_report_says() {
         guarded.rig.now += SECOND;
         guarded.rig.round();
         guarded.rig.now += SECOND;
-        let _ = guarded.rig.log.publications[0]
-            .append(&[3; 1000], AppendOptions::default())
-            .unwrap();
+        for _ in 0..3 {
+            let _ = guarded.rig.log.publications[0]
+                .append(&[3; 1000], AppendOptions::default())
+                .unwrap();
+        }
         {
             // The queues of more than one frame are those of the lanes.
             let mut device = guarded.rig.paths[0].backend.device.lock().unwrap();

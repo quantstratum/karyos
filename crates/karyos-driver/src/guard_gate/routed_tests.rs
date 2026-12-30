@@ -303,6 +303,34 @@ fn a_close_between_routes_denies_the_later_route() {
     assert_eq!(f.sender.pending(0, 1), Some(0));
 }
 
+/// karyos#1746: both sockets had no room for a datagram that is paid for. Then the
+/// guard closes, and the report of route 1 contradicts its denial. That copy may
+/// have left, so the token stays when both come back, and it is in flight.
+#[test]
+fn a_contradicted_copy_keeps_the_token_of_its_datagram() {
+    for contradicted in [false, true] {
+        let mut f = Fixture::new(Some(rate(2)));
+        let _ = f.stage(&[0, 1]);
+        let _ = f.serve();
+        assert_eq!(f.gate.message_tokens(), Some(1));
+        f.close();
+        f.gate.flushing(0);
+        f.gate.between_gates();
+        if contradicted {
+            let staged = Staged {
+                ticket: f.gate.lanes[0].heads[1].front().unwrap().ticket,
+                charge: u64::from(FRAME),
+                len: FRAME,
+            };
+            f.gate.contradicted(0, staged);
+        }
+        f.cancel();
+        let left = u64::from(contradicted);
+        assert_eq!(f.gate.message_tokens(), Some(2 - left));
+        assert_eq!(f.gate.in_flight(), Some(left));
+    }
+}
+
 /// A close before any exposure stops both routes: nothing is sent.
 #[test]
 fn a_close_before_the_exposures_stops_both_routes() {

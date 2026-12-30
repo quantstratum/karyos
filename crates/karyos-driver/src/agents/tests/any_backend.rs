@@ -168,6 +168,8 @@ pub(crate) struct KeptSlots {
 pub(crate) struct Device {
     /// What happens to the next repair.
     pub(crate) repair_fault: Option<RepairFault>,
+    /// So does each one after it.
+    pub(crate) again: bool,
     /// The word of the guard that a [`RepairFault::Denied`] closes.
     pub(crate) closes: Option<Arc<karyos_client::HeapWords>>,
     /// The cell of its gate, and what it says once the gate has denied and before the
@@ -754,7 +756,10 @@ impl<O: SocketOps + Send + 'static> LocalHalf<SocketsTx<O>> {
         if !device.repairs.contains(&(instance, queue)) {
             return None;
         }
-        let fault = device.repair_fault.take()?;
+        let fault = device.repair_fault?;
+        if !device.again {
+            device.repair_fault = None;
+        }
         device.faulted.push((instance, queue, fault));
         Some(fault)
     }
@@ -818,8 +823,12 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
             return outcome;
         }
         if fault.is_some_and(RepairFault::closes) {
-            let word = self.device.lock().unwrap().closes.take().unwrap();
-            let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
+            let mut device = self.device.lock().unwrap();
+            let word = device.closes.take();
+            assert!(word.is_some() || device.again, "{fault:?}: no guard");
+            if let Some(word) = word {
+                let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
+            }
         }
         let queue = (self.half.capabilities().instance, request.queue);
         if self.device.lock().unwrap().refuses(queue) {
