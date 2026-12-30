@@ -11322,6 +11322,7 @@ impl<T: StreamTerms> SenderRole<T> {
                     // What serving it would bring up to date (karyos#1594).
                     outbound.lapse_destinations(now);
                     outbound.resets_seen(halves, now);
+                    outbound.take_back_aborted(halves);
                 }
                 let _ = self.serve_removal(halves, place, now);
                 continue;

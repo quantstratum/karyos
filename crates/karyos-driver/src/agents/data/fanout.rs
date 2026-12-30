@@ -2146,7 +2146,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// [`Outbound::cancel_aborted`] for each target: what the guard's close
     /// keeps back is returned, and the datagram read for the lane goes to
     /// nobody else.
-    fn cancel_aborted_targets<X: TxHalf>(&mut self, tx: &mut X) {
+    pub(super) fn cancel_aborted_targets<X: TxHalf>(&mut self, tx: &mut X) {
         let epoch = tx.capabilities().epoch;
         let Self {
             guard: Some(guard),

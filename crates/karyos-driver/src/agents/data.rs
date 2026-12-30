@@ -2757,6 +2757,32 @@ impl<T: StreamTerms> Outbound<T> {
         }
     }
 
+    /// For a publication not served: gives back what the queues of the lanes that
+    /// its guard aborted still hold, as serving it does. A socket had no room for
+    /// it, so nothing else ends it, and the close waits for it (karyos#1755).
+    /// What a reset ended is not here any more ([`Outbound::resets_seen`], which
+    /// comes first).
+    pub(crate) fn take_back_aborted<B: Backend>(&mut self, halves: &mut [(EndpointId, Half<B>)]) {
+        if self.routed.is_some() {
+            self.cancel_aborted_routes(halves);
+            return;
+        }
+        let own = self.endpoint;
+        let tx = halves.iter_mut().find_map(|(held, half)| match half {
+            Half::Tx(tx) if *held == own => Some(tx),
+            _ => None,
+        });
+        let Some(tx) = tx else {
+            return;
+        };
+        if self.fanout.is_some() {
+            self.cancel_aborted_targets(tx);
+        } else {
+            self.cancel_aborted(tx);
+            self.release_ended();
+        }
+    }
+
     /// On one path, whose endpoint is held in `epoch`: drops what the lanes
     /// that the guard aborted hold in queues of an earlier epoch. The reset
     /// returned it, and such a lane sends nothing again. Returns whether any

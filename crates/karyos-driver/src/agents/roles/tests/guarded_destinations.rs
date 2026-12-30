@@ -1074,6 +1074,44 @@ fn a_reset_ends_what_was_in_flight_also_for_a_session_that_ended() {
     }
 }
 
+/// karyos#1755: the sockets had no room, and then both receivers expired. The close
+/// takes back what the queues of the destinations still hold in the cycle that
+/// applies it, without a reset. Nothing leaves once there is room.
+#[test]
+fn a_close_without_a_session_takes_back_what_found_no_room() {
+    for reliable in [false, true] {
+        for taken in [0, 1] {
+            let what = format!("{reliable} {taken}");
+            let mut fan = Fan::live(reliable, None);
+            fan.append(1);
+            fan.accept(taken);
+            fan.duty();
+            fan.now += AgentConfig::default().image_liveness_timeout + 1;
+            fan.duty();
+            let outbound = &fan.sender.publications[0];
+            assert!(
+                !super::super::established(&fan.sender.sessions, outbound),
+                "{what}"
+            );
+            let kept = u64::try_from(2 - taken).unwrap();
+            assert_eq!(fan.gate().in_flight(), Some(kept), "{what}: open, so kept");
+            fan.close();
+            fan.duty();
+            assert_eq!(fan.applied(), (3, 0), "{what}");
+            let _ = fan.sent();
+            fan.accept(64);
+            for _ in 0..5 {
+                fan.duty();
+            }
+            assert_eq!(fan.count(Kind::Data), 0, "{what}");
+            assert_eq!(fan.applied(), (3, 0), "{what}");
+            // The memberships that it was for had ended before the close.
+            let record = [Record::Unknown, Record::Submitted];
+            assert_eq!(fan.record(0), record[taken], "{what}");
+        }
+    }
+}
+
 /// After such a reset the publication goes on once its receivers answer again:
 /// what the reset took back is not lost and not paid for twice.
 #[test]

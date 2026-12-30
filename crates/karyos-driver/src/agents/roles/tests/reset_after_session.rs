@@ -3,7 +3,8 @@
 //! Regression tests for karyos#1731: the endpoint of a guarded publication is
 //! reset once its session has ended, so it is not served. What was in flight in
 //! the old queues is settled all the same if its guard closed. If the guard is
-//! open, it is sent again once a receiver answers.
+//! open, it is sent again once a receiver answers. A datagram that waits for room
+//! in its socket needs no reset for either (karyos#1755).
 
 #![allow(
     clippy::unwrap_used,
@@ -54,6 +55,8 @@ enum Doubt {
     Unknown,
     /// The socket had no room, so the queue still holds it. No reset is needed.
     Blocked,
+    /// The same on every path: it left nowhere.
+    AllBlocked,
 }
 
 /// A reliable guarded publication over one path or two, whose first datagram
@@ -154,7 +157,7 @@ impl Rig {
         rig.commit(2);
         let (last, others) = rig.observers.split_last().unwrap();
         for other in others {
-            accept(other, 8);
+            accept(other, if doubt == Doubt::AllBlocked { 0 } else { 8 });
         }
         if doubt == Doubt::Unknown {
             last.push_send(SendResult::Sent {
@@ -163,7 +166,9 @@ impl Rig {
             });
         }
         rig.cycles(1);
-        assert_eq!(rig.in_flight(), 1);
+        // A copy on each path without room.
+        let copies = if doubt == Doubt::AllBlocked { paths } else { 1 };
+        assert_eq!(rig.in_flight(), u64::from(copies));
         assert_eq!(
             rig.sender.publications[0].needs_reset(),
             doubt == Doubt::Unknown
@@ -340,29 +345,98 @@ fn a_close_is_effective_after_a_reset_without_a_session() {
 }
 
 /// The same when no reset was needed: the socket had no room, the receiver
-/// expired, and the guard closed before or after the reset.
+/// expired, and the guard closed after the reset.
 #[test]
 fn a_close_is_effective_after_a_reset_that_the_publication_did_not_need() {
     for paths in [1, 2] {
-        for closed_first in [true, false] {
-            let case = format!("{paths} paths, closed first {closed_first}");
-            let mut rig = Rig::new(paths, Doubt::Blocked);
-            rig.expire();
-            if closed_first {
-                rig.close();
-                rig.cycles(1);
-                assert_eq!(rig.applied(), (3, 1), "{case}");
-            }
-            assert!(!rig.sender.publications[0].needs_reset(), "{case}");
-            rig.reset(End::Expired);
-            if !closed_first {
-                rig.cycles(1);
-                assert_eq!(rig.in_flight(), 1, "{case}: an open lane keeps it");
-                rig.close();
-            }
-            rig.cycles(1);
-            assert_eq!(rig.applied(), (3, 0), "{case}");
+        let mut rig = Rig::new(paths, Doubt::Blocked);
+        rig.expire();
+        assert!(!rig.sender.publications[0].needs_reset(), "{paths} paths");
+        rig.reset(End::Expired);
+        rig.cycles(1);
+        assert_eq!(rig.in_flight(), 1, "{paths} paths: an open lane keeps it");
+        rig.close();
+        rig.cycles(1);
+        assert_eq!(rig.applied(), (3, 0), "{paths} paths");
+    }
+}
+
+/// karyos#1755: without any reset, the close takes back what the queues still hold
+/// in the cycle that applies it, on each path that is here. It does not leave once
+/// there is room, and its message is `Submitted` only if a path had sent it.
+#[test]
+fn a_close_without_a_session_takes_back_what_found_no_room() {
+    for (paths, doubt, away) in [
+        (1, Doubt::Blocked, None),
+        (2, Doubt::Blocked, None),
+        (2, Doubt::Blocked, Some(0)),
+        (2, Doubt::Blocked, Some(1)),
+        (2, Doubt::AllBlocked, None),
+        (2, Doubt::AllBlocked, Some(0)),
+        (2, Doubt::AllBlocked, Some(1)),
+    ] {
+        let case = format!("{paths} paths, {doubt:?}, away {away:?}");
+        let mut rig = Rig::new(paths, doubt);
+        rig.expire();
+        let (away_at, away) = (away, away.map(|path| (path, rig.halves.remove(path))));
+        let before = rig.sent();
+        rig.close();
+        rig.cycles(1);
+        assert!(!rig.established(), "{case}");
+        assert_eq!(rig.applied(), (3, 0), "{case}");
+        assert!(!rig.sender.publications[0].needs_reset(), "{case}");
+        if let Some((path, half)) = away {
+            rig.halves.insert(path, half);
         }
+        rig.accept(64);
+        rig.answer();
+        rig.cycles(5);
+        assert_eq!(rig.applied(), (3, 0), "{case}");
+        assert_eq!(rig.sent(), before, "{case}: nothing more leaves");
+        let (_, at) = rig.outcomes.read(Lane::ZERO);
+        // `Submitted`, `Unknown` as nobody can ask a path that is away, or
+        // `Aborted`.
+        let (high, unknown) = match (paths, doubt, away_at) {
+            (2, Doubt::Blocked, _) => (2 * FRAME, 0),
+            (_, _, Some(_)) => (2 * FRAME, 2 * FRAME),
+            _ => (FRAME, 0),
+        };
+        assert_eq!((at.sent_hi, at.resolved), (high, high), "{case}: {at:?}");
+        assert_eq!(at.unknown_hi, unknown, "{case}: {at:?}");
+    }
+}
+
+/// While the guard is open the queue keeps it, without a session too. It leaves
+/// once a receiver answers, and it is paid for once.
+#[test]
+fn an_open_publication_without_a_session_keeps_what_found_no_room() {
+    for (paths, doubt) in [
+        (1, Doubt::Blocked),
+        (2, Doubt::Blocked),
+        (2, Doubt::AllBlocked),
+    ] {
+        let case = format!("{paths} paths, {doubt:?}");
+        let mut rig = Rig::new(paths, doubt);
+        assert_eq!(rig.tokens(), Some(18), "{case}: two messages");
+        rig.expire();
+        let (refilled, before) = (rig.tokens(), rig.sent());
+        let copies = rig.in_flight();
+        rig.accept(64);
+        rig.cycles(3);
+        assert_eq!(rig.in_flight(), copies, "{case}");
+        assert_eq!(rig.sent(), before, "{case}: nobody answers");
+        rig.answer();
+        rig.cycles(3);
+        assert_eq!(rig.in_flight(), 0, "{case}");
+        assert_eq!(rig.tokens(), refilled, "{case}: paid once");
+        let mut sent = rig.sent();
+        let last = sent
+            .pop()
+            .unwrap()
+            .split_off(before[before.len() - 1].len());
+        assert_eq!(last, [2], "{case}");
+        let (_, at) = rig.outcomes.read(Lane::ZERO);
+        assert_eq!(at.resolved, 2 * FRAME, "{case}: {at:?}");
     }
 }
 

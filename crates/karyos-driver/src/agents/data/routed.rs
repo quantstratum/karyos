@@ -227,6 +227,31 @@ fn leave<R: Routes>(
     sender.cancel_route(lent, index, gate).is_err()
 }
 
+/// Returns, through the gate, the copies of every lane that its guard aborted, on
+/// each route lent (as [`Outbound::cancel_aborted`] on one path). Returns whether
+/// any lane held some, and how many lanes a queue refused.
+fn cancel_aborted<R: Routes>(
+    sender: &mut RoutedLaneSender,
+    lanes: usize,
+    lent: &mut R,
+    gate: &mut RoutedGate<'_>,
+) -> (bool, u64) {
+    let (mut cancelled, mut failures) = (false, 0u64);
+    for lane in 0..lanes {
+        let pending = (0..MAX_ROUTES)
+            .filter_map(|route| sender.pending(lane, route))
+            .any(|held| held > 0);
+        if !gate.aborting(lane) || !pending {
+            continue;
+        }
+        cancelled = true;
+        if sender.cancel(lent, lane, gate).is_err() {
+            failures = failures.saturating_add(1);
+        }
+    }
+    (cancelled, failures)
+}
+
 /// Settles what the routes in `away` hold: their TX half is not at the epoch
 /// they opened in, so they send none of it any more. It comes back only in a
 /// new epoch, without the old copies, or never. Their endpoints may have failed
@@ -1320,6 +1345,36 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         settled || self.guard.as_deref().and_then(GuardGate::in_flight) != before
     }
 
+    /// Over redundant paths, [`Outbound::take_back_aborted`]: the copies on each
+    /// path that is here. [`Outbound::settle_away_aborted`] dropped the others.
+    pub(super) fn cancel_aborted_routes<B: Backend>(
+        &mut self,
+        halves: &mut [(EndpointId, Half<B>)],
+    ) {
+        let Some(routed) = self.routed.as_deref_mut() else {
+            return;
+        };
+        let mut endpoints = [None; MAX_ROUTES];
+        for (slot, route) in endpoints.iter_mut().zip(&routed.routes) {
+            *slot = Some(route.endpoint);
+        }
+        let mut gate = RoutedGate {
+            tracks: &mut routed.tracks,
+            held: false,
+            guard: self.guard.as_deref_mut(),
+        };
+        let (cancelled, failures) = cancel_aborted(
+            &mut routed.sender,
+            self.readers.len(),
+            &mut HalfRoutes { halves, endpoints },
+            &mut gate,
+        );
+        self.counters.bump(|c| &mut c.queue_failures, failures);
+        if cancelled && let Some(guard) = gate.guard {
+            guard.between_gates();
+        }
+    }
+
     /// The routes that can send now, by route: those whose endpoint's TX
     /// half is held, live in its epoch.
     fn sending_routes<B: Backend>(&self, halves: &[(EndpointId, Half<B>)]) -> [bool; MAX_ROUTES] {
@@ -2204,21 +2259,10 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             self.readers.len(),
             &mut gate,
         );
-        for lane in 0..self.readers.len() {
-            let pending = (0..MAX_ROUTES)
-                .filter_map(|route| routed.sender.pending(lane, route))
-                .any(|held| held > 0);
-            if !gate.aborting(lane) || !pending {
-                continue;
-            }
-            match routed.sender.cancel(&mut lent, lane, &mut gate) {
-                Ok(()) => cancelled = true,
-                Err(_) => {
-                    cancelled = true;
-                    self.counters.bump(|c| &mut c.queue_failures, 1);
-                }
-            }
-        }
+        let (returned, failures) =
+            cancel_aborted(&mut routed.sender, self.readers.len(), &mut lent, &mut gate);
+        cancelled |= returned;
+        self.counters.bump(|c| &mut c.queue_failures, failures);
         if cancelled && let Some(guard) = gate.guard.as_deref_mut() {
             guard.between_gates();
         }
