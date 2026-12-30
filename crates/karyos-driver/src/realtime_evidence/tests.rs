@@ -667,6 +667,21 @@ fn a_monotonic_clock_that_goes_back_is_a_failed_reading() {
     assert_eq!(short(&bench.records()), [Ok(1), Err(GapReason::ReadFailed)]);
 }
 
+/// A reading below the time of its own cycle is none, although it is above the
+/// reading before: the time that the cycle gave is still stated.
+#[test]
+fn a_reading_before_the_time_of_its_cycle_is_a_failed_reading() {
+    let mut bench = Bench::new();
+    bench.run(5);
+    bench.change(|world| world.now += INTERVAL / 2);
+    let now = bench.world.borrow().now + INTERVAL / 2;
+    bench.evidence.measure(now, &mut bench.mirror);
+    bench.evidence.end(now, &mut bench.mirror);
+    let records = bench.records();
+    assert_eq!(short(&records), [Ok(1), Err(GapReason::ReadFailed)]);
+    assert_eq!(span(&records[1].record).1, now);
+}
+
 #[test]
 fn a_measure_allocates_nothing() {
     let mut bench = Bench::new();

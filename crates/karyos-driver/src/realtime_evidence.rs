@@ -447,9 +447,7 @@ impl<H: Host> RealtimeEvidence<H> {
     /// The next reading, and the offsets that fit the counted readings and
     /// the pending one, which this one confirms.
     fn confirm(&mut self, watch: &Watch<H::Timer>) -> Result<(Reading, Offsets), GapReason> {
-        let reading = self
-            .read_after(watch.pending.after)
-            .ok_or(GapReason::ReadFailed)?;
+        let reading = self.read().ok_or(GapReason::ReadFailed)?;
         self.no_notice(&watch.timer)?;
         let pending = watch.pending.offsets;
         let offsets = watch
@@ -465,11 +463,9 @@ impl<H: Host> RealtimeEvidence<H> {
     /// Starts a new detector. The reading after its arming is the first that
     /// can count.
     fn begin(&mut self) -> Result<(), Failure> {
-        let earlier = self.read_after(self.seen).ok_or(GapReason::ReadFailed)?;
+        let earlier = self.read().ok_or(GapReason::ReadFailed)?;
         let timer = self.host.arm().ok_or(Failure::NoTimer)?;
-        let pending = self
-            .read_after(earlier.after)
-            .ok_or(GapReason::ReadFailed)?;
+        let pending = self.read().ok_or(GapReason::ReadFailed)?;
         self.no_notice(&timer)?;
         earlier
             .offsets
@@ -496,10 +492,11 @@ impl<H: Host> RealtimeEvidence<H> {
         }
     }
 
-    /// A reading that is not before `earlier`.
-    fn read_after(&mut self, earlier: u64) -> Option<Reading> {
+    /// A reading that is not before the latest time known, of a reading or of
+    /// the cycle: `seen` never goes down.
+    fn read(&mut self) -> Option<Reading> {
         let reading = Reading::new(self.host.read()?)?;
-        if reading.before < earlier {
+        if reading.before < self.seen {
             return None;
         }
         self.seen = reading.after;
