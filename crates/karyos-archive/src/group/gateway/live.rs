@@ -65,7 +65,11 @@ pub trait Port {
     /// The publication's stream and session.
     fn publication(&self, publication: PublicationId) -> (i32, i32);
 
-    /// Offers `payload`.
+    /// Offers `payload`. An offer of a concurrent publication whose
+    /// reservation an abort won is [`Outcome::Aborted`], with the lane and
+    /// position the client gives. The handler gets it as it is; a journal
+    /// of capture contract 1 cannot hold it, so there its event ends
+    /// incomplete.
     fn offer(&mut self, publication: PublicationId, payload: &[u8]) -> Outcome;
 
     /// Claims `length` bytes; on a reservation runs `write` on them, then
@@ -510,6 +514,7 @@ impl<P: Port, C: FnMut() -> u64> Gateway<P, C> {
             strict: self.capture == Capture::Strict,
             deadlines: &mut self.deadlines,
             budget: self.observation_budget,
+            contract: self.sender.contract_version(),
         };
         self.delivered = true;
         handler.on_event(event, &mut effects);
@@ -611,6 +616,7 @@ impl<P: Port, C: FnMut() -> u64> Gateway<P, C> {
             strict: self.capture == Capture::Strict,
             deadlines: &mut self.deadlines,
             budget: self.observation_budget,
+            contract: self.sender.contract_version(),
         };
         self.delivered = true;
         handler.on_event(event, &mut effects);
@@ -703,6 +709,8 @@ struct Recording<'a, P: Port> {
     deadlines: &'a mut [Option<u64>],
     /// Observations recorded per event at most.
     budget: u32,
+    /// The journal's capture contract.
+    contract: u16,
 }
 
 impl<P: Port> Recording<'_, P> {
@@ -730,13 +738,14 @@ impl<P: Port> Recording<'_, P> {
         (self.recording && !self.incomplete).then_some(self.index)
     }
 
-    /// Appends `record` as the next observation; one that does not fit
-    /// ends the event incomplete.
+    /// Appends `record` as the next observation; one that does not fit, or
+    /// that the journal's capture contract does not hold (an aborted offer
+    /// under contract 1), ends the event incomplete.
     fn push(&mut self, record: &GroupRecord<'_>) {
         if !self.recording || self.incomplete {
             return;
         }
-        if self.index >= self.budget {
+        if self.index >= self.budget || !record.in_contract(self.contract) {
             self.incomplete = true;
             return;
         }

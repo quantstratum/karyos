@@ -280,6 +280,7 @@ pub fn capture<D: Disk>(
     });
     let (capture, first_group_seq) =
         journal_capture(&mut journal).map_err(CaptureSetup::Journal)?;
+    let contract = journal.contract_version();
     // A recovered strict journal that ended at an incomplete event takes
     // nothing more.
     if capture == Capture::Strict && tracker_stopped {
@@ -308,6 +309,7 @@ pub fn capture<D: Disk>(
         in_flight,
         checkpoints: None,
         first_group_seq,
+        contract,
     };
     let bound = config
         .in_flight
@@ -437,6 +439,8 @@ pub struct CaptureSender {
     checkpoints: Option<super::checkpoint::CheckpointHandle>,
     /// The journal header's first event.
     first_group_seq: u64,
+    /// The journal header's capture contract.
+    contract: u16,
 }
 
 impl CaptureSender {
@@ -450,6 +454,14 @@ impl CaptureSender {
     #[must_use]
     pub(crate) const fn first_group_seq(&self) -> u64 {
         self.first_group_seq
+    }
+
+    /// The journal's capture contract, as its header names it: a record it
+    /// does not hold must not be sent, since the job's append would refuse
+    /// the whole event and fail the group.
+    #[must_use]
+    pub(crate) const fn contract_version(&self) -> u16 {
+        self.contract
     }
 
     /// Gives the sender the group's checkpoint handle.

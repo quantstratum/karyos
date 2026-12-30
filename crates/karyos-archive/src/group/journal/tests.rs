@@ -20,7 +20,8 @@ use karyos_sys::frame::Lane;
 use super::*;
 use crate::fault::{FaultDisk, Survives};
 use crate::group::record::{
-    Capture, Clock, EndOutcome, EventEnd, MessageEvent, Payload, TimerEvent,
+    CONTRACT_VERSION, CONTRACT_VERSION_1, Capture, Clock, EndOutcome, EventEnd, MessageEvent,
+    Operation, Outcome, OutcomeObservation, Payload, TimerEvent,
 };
 
 const DIR: &str = "/groups";
@@ -600,4 +601,144 @@ fn the_longest_header_is_written_and_an_empty_journal_takes_one() {
     .unwrap();
     assert_eq!(journal.reopen_hold().unwrap(), Some(9));
     assert!(journal.write_header(&header).is_err(), "a second header");
+}
+
+/// Event `seq` whose handler made one offer that an abort won.
+fn aborted_offer(seq: u64) -> Vec<Vec<u8>> {
+    vec![
+        timer(seq),
+        encode(&GroupRecord::Outcome(OutcomeObservation {
+            group_seq: seq,
+            index: 0,
+            stream_id: 20,
+            session_id: 5,
+            operation: Operation::Offer,
+            outcome: Outcome::Aborted {
+                lane: Lane::ZERO,
+                position: 64,
+            },
+            length: 1,
+            crc32c: 7,
+        })),
+        encode(&GroupRecord::End(EventEnd {
+            group_seq: seq,
+            observations: 1,
+            outcome: EndOutcome::Complete,
+        })),
+    ]
+}
+
+fn under(contract_version: u16) -> JournalHeader<'static> {
+    JournalHeader {
+        contract_version,
+        ..header()
+    }
+}
+
+/// karyos#1742: the journal checks each record against the contract of its
+/// own header, also one it recovered: under contract 2 an aborted offer is
+/// appended and read back, under contract 1 the batch that has one is
+/// refused whole and the journal goes on.
+#[test]
+fn an_aborted_offer_needs_the_journals_contract() {
+    for contract in [CONTRACT_VERSION, CONTRACT_VERSION_1] {
+        let disk = FaultDisk::default();
+        let policy = config(SyncPolicy::PerSegment);
+        let mut journal =
+            GroupJournal::create(disk.clone(), Path::new(DIR), &under(contract), policy).unwrap();
+        journal.append(&events(&[None]).concat()).unwrap();
+        journal.close().unwrap();
+        let disk = disk.after_crash(Survives::Synced);
+        let mut journal = GroupJournal::recover(disk, Path::new(DIR), GROUP, policy)
+            .unwrap()
+            .journal;
+        assert_eq!(journal.contract_version(), contract);
+        let before = (journal.written(), read_back(&mut journal));
+        let appended = journal.append(&aborted_offer(2).concat());
+        if contract == CONTRACT_VERSION {
+            appended.unwrap();
+            assert_eq!(read_back(&mut journal)[3..], aborted_offer(2));
+        } else {
+            assert!(matches!(
+                appended,
+                Err(JournalError::Contract { contract: 1 })
+            ));
+            assert_eq!((journal.written(), read_back(&mut journal)), before);
+            journal.append(&[timer(2), end(2)].concat()).unwrap();
+        }
+        assert_eq!(journal.order().next_seq(), 3);
+    }
+}
+
+/// An aborted offer that lies in a contract 1 journal all the same is not
+/// valid there: `verify`, which reads no record, passes it, recovery
+/// refuses the journal, and a walk gives the event before it first.
+#[test]
+fn an_aborted_offer_in_a_contract_1_journal_is_corrupt() {
+    let policy = config(SyncPolicy::PerSegment);
+    let disk = FaultDisk::default();
+    let mut journal = GroupJournal::create(
+        disk.clone(),
+        Path::new(DIR),
+        &under(CONTRACT_VERSION_1),
+        policy,
+    )
+    .unwrap();
+    journal.append(&events(&[None]).concat()).unwrap();
+    let [first, offer, last] = <[Vec<u8>; 3]>::try_from(aborted_offer(2)).unwrap();
+    let mut forced = journal.append(&first).unwrap();
+    let bad = forced;
+    for record in [&offer, &last] {
+        journal.store.append(forced, record).unwrap();
+        forced = journal.store.written();
+    }
+    let mut walked = Vec::new();
+    let stopped = journal.walk(0, |_, _, record| {
+        walked.push(encode(record));
+        true
+    });
+    assert!(matches!(stopped, Err(JournalError::Corrupt { position }) if position == bad));
+    let mut kept = vec![encode(&GroupRecord::Header(under(CONTRACT_VERSION_1)))];
+    kept.extend(events(&[None]));
+    kept.push(first);
+    assert_eq!(walked, kept);
+    journal.close().unwrap();
+    let disk = disk.after_crash(Survives::Synced);
+    let plan = GroupJournal::verify(disk.clone(), Path::new(DIR), GROUP, policy).unwrap();
+    assert!(plan.cut.is_none());
+    assert!(matches!(
+        GroupJournal::recover(disk, Path::new(DIR), GROUP, policy),
+        Err(JournalError::Corrupt { position }) if position == bad
+    ));
+}
+
+/// A journal recovered without a header takes the contract of the header
+/// it is then given.
+#[test]
+fn a_header_written_after_recovery_sets_the_contract() {
+    for contract in [CONTRACT_VERSION, CONTRACT_VERSION_1] {
+        let policy = config(SyncPolicy::None);
+        let disk = FaultDisk::default();
+        SegmentStore::create(
+            disk.clone(),
+            Path::new(DIR),
+            GROUP,
+            policy.geometry().unwrap(),
+            SyncPolicy::None,
+            0,
+        )
+        .unwrap()
+        .close_synced()
+        .unwrap();
+        let disk = disk.after_crash(Survives::Synced);
+        let mut journal = GroupJournal::recover(disk, Path::new(DIR), GROUP, policy)
+            .unwrap()
+            .journal;
+        journal.write_header(&under(contract)).unwrap();
+        assert_eq!(journal.contract_version(), contract);
+        assert_eq!(
+            journal.append(&aborted_offer(1).concat()).is_ok(),
+            contract == CONTRACT_VERSION
+        );
+    }
 }

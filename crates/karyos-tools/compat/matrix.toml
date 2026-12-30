@@ -104,7 +104,7 @@ c_abi = "0.1.11"
 archive_control = 1
 cluster_log = 1
 group_record = 2
-capture_contract = 1
+capture_contract = 2
 archive_durable = 1
 config = 1
 
@@ -440,3 +440,22 @@ from = "main"
 to = "0.1.0-alpha.5"
 outcome = "refuse"
 reason = "observed by scripts/compat-test.sh: a 0.1.10 header's client on the 0.1.9 library refuses it at karyos_abi_version (patch 9 below the header's); since karyos#1455 the probe references karyos_subscription_poll_with weakly to link at all, the 0.1.9 library having no such symbol"
+
+# karyos#1742 makes main's capture contract 2 (an aborted offer is an
+# outcome a journal records); the records stay version 2. Observed by hand
+# with one program built on the karyos-archive of each side, that of
+# v0.1.0-alpha.10 standing for the column: each wrote a group journal and
+# read the other's (the pull request of karyos#1742).
+[[entry]]
+surface = "capture_contract"
+from = "main"
+to = "0.1.0-alpha.9"
+outcome = "refuse"
+reason = "observed: GroupJournal::recover of 0.1.0-alpha.10 refuses a journal of contract 2 at its header, with an aborted offer in it or without: Unsupported(Contract { found: 2 }), no event given and the files unchanged"
+
+[[entry]]
+surface = "capture_contract"
+from = "0.1.0-alpha.9"
+to = "main"
+outcome = "interoperate"
+reason = "observed: main recovers a journal of contract 1 that 0.1.0-alpha.10 wrote and replays its events and outcomes; it keeps contract 1, under which no aborted offer is recorded"

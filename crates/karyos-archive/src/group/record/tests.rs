@@ -1040,7 +1040,7 @@ fn every_invalid_field_is_refused() {
         );
     }
     assert_eq!(
-        refused(&mutated(HEADER, 20, 2, 2)),
+        refused(&mutated(HEADER, 20, 3, 2)),
         out_of_range("contract_version")
     );
     assert_eq!(refused(&mutated(HEADER, 22, 0, 1)), invalid("clock", 0));
@@ -1158,11 +1158,7 @@ fn every_invalid_field_is_refused() {
         refused(&mutated(ACCEPTED, 49, 10, 1)),
         invalid("outcome", 10)
     );
-    // An aborted offer; a commit that is neither accepted nor aborted.
-    assert_eq!(
-        refused(&mutated(ACCEPTED, 49, 8, 1)),
-        out_of_range("outcome")
-    );
+    // A commit that is neither accepted nor aborted.
     let mut commit = mutated(ACCEPTED, 48, 3, 1);
     commit[12 + 49] = 2;
     commit[12 + 8..12 + 16].fill(0);
@@ -1277,13 +1273,6 @@ fn invalid_values_are_not_encoded() {
             Payload::Reference {
                 recording_id: 0,
                 length: 1,
-            },
-        ),
-        outcome(
-            Operation::Offer,
-            Outcome::Aborted {
-                lane: lane(0),
-                position: 0,
             },
         ),
         outcome(Operation::Commit, Outcome::BackPressured),
@@ -1807,6 +1796,78 @@ fn loss_codes_follow_the_tables() {
     assert_eq!(codes(loss(Loss::Aborted)), (3, 0, 0));
 }
 
+/// karyos#1742: an aborted offer, as the note's section 5.1 lays it out:
+/// outcome 8 with the lane and position of the reservation, the digest of
+/// the payload offered, and no error. It needs contract 2, and no version 1
+/// record holds it; nor is a version 1 header of contract 2.
+#[test]
+fn an_aborted_offer_is_a_contract_2_record() {
+    let record = GroupRecord::Outcome(OutcomeObservation {
+        group_seq: 9,
+        index: 4,
+        stream_id: 40,
+        session_id: 2,
+        operation: Operation::Offer,
+        length: 5,
+        crc32c: 0xDEAD_BEEF,
+        outcome: Outcome::Aborted {
+            lane: lane(3),
+            position: 4096,
+        },
+    });
+    let block = Fields::new(59)
+        .u64(0, 9)
+        .u64(8, 4096)
+        .u32(32, 4)
+        .i32(36, 40)
+        .i32(40, 2)
+        .u8(48, 1)
+        .u8(49, 8)
+        .u8(50, 3)
+        .u32(51, 5)
+        .u32(55, 0xDEAD_BEEF)
+        .0;
+    let bytes = vector(11, &block, &[]);
+    assert_eq!(encoded(&record), bytes);
+    assert_eq!(GroupRecord::decode(&bytes).unwrap(), record);
+    assert!(record.in_contract(CONTRACT_VERSION));
+    assert!(!record.in_contract(CONTRACT_VERSION_1));
+    assert_eq!(
+        refused(&versioned(1, 11, &block, &[])),
+        out_of_range("outcome")
+    );
+    // An error beside it, and a commit that failed, stay refused.
+    let mut failed = bytes.clone();
+    failed[12 + 44] = 1;
+    assert_eq!(refused(&failed), out_of_range("error"));
+    let mut commit = bytes;
+    commit[12 + 48] = 3;
+    assert!(GroupRecord::decode(&commit).is_ok());
+    commit[12 + 49] = 9;
+    commit[12 + 44] = 2;
+    commit[12 + 50] = 0;
+    commit[12 + 8..12 + 16].fill(0);
+    assert_eq!(refused(&commit), out_of_range("outcome"));
+    // Every other sample is a record of both contracts.
+    for sample in samples() {
+        assert!(sample.in_contract(CONTRACT_VERSION_1), "{sample:?}");
+    }
+    let header = encoded(&GroupRecord::Header(JournalHeader {
+        group_id: 1,
+        first_group_seq: 1,
+        inline_threshold: 4096,
+        contract_version: CONTRACT_VERSION,
+        clock: Clock::HostMonotonic,
+        capture: Capture::Strict,
+        reopen_hold: 0,
+        manifest: b"m",
+    }));
+    assert_eq!(
+        refused(&versioned(1, 1, &header[12..44], &[b"m"])),
+        out_of_range("contract_version")
+    );
+}
+
 /// A header of another contract or clock is named as such, not taken as
 /// a corrupt record.
 #[test]
@@ -1826,12 +1887,16 @@ fn an_unsupported_header_is_named() {
     bytes.truncate(length);
     assert_eq!(unsupported_header(&bytes), None);
     let mut contract = bytes.clone();
-    contract[12 + 20..12 + 22].copy_from_slice(&2u16.to_le_bytes());
+    contract[12 + 20..12 + 22].copy_from_slice(&3u16.to_le_bytes());
     assert!(GroupRecord::decode(&contract).is_err());
     assert_eq!(
         unsupported_header(&contract),
-        Some(UnsupportedHeader::Contract { found: 2 })
+        Some(UnsupportedHeader::Contract { found: 3 })
     );
+    // The contract before this one is still taken.
+    contract[12 + 20..12 + 22].copy_from_slice(&1u16.to_le_bytes());
+    assert!(GroupRecord::decode(&contract).is_ok());
+    assert_eq!(unsupported_header(&contract), None);
     let mut clock = bytes.clone();
     clock[12 + 22] = 7;
     assert_eq!(

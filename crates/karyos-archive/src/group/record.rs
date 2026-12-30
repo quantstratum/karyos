@@ -42,8 +42,14 @@ pub const VERSION: u16 = 2;
 /// The version before image identity, still read: its records decode with
 /// `image` 0.
 pub const VERSION_1: u16 = 1;
-/// The only capture contract version.
-pub const CONTRACT_VERSION: u16 = 1;
+/// The capture contract this build writes: which outcomes an operation may
+/// record. Contract 2 lets an offer record [`Outcome::Aborted`]
+/// (karyos#1742); the record layouts are contract 1's.
+pub const CONTRACT_VERSION: u16 = 2;
+/// The capture contract before it, still read: a journal keeps the contract
+/// of its header, also when it is reopened, and none of its records may be
+/// one that only a later contract holds.
+pub const CONTRACT_VERSION_1: u16 = 1;
 /// The largest inline value: the largest variable field.
 ///
 /// A message's payload is recorded by reference only to a `required`
@@ -199,7 +205,8 @@ pub struct JournalHeader<'a> {
     /// by reference: 1 to [`MAX_INLINE`].
     #[field(offset = 16, check = inline_threshold)]
     pub inline_threshold: u32,
-    /// The capture contract: [`CONTRACT_VERSION`].
+    /// The capture contract: [`CONTRACT_VERSION`], or
+    /// [`CONTRACT_VERSION_1`] for a journal made under it.
     #[field(offset = 20, check = contract_version)]
     pub contract_version: u16,
     /// The clock of the logical times.
@@ -249,7 +256,7 @@ pub fn unsupported_header(buf: &[u8]) -> Option<UnsupportedHeader> {
     }
     let block = |at: usize| buf.get(at.checked_add(12)?).copied();
     let contract = u16::from_le_bytes([block(20)?, block(21)?]);
-    if contract != CONTRACT_VERSION {
+    if !known_contract(contract) {
         return Some(UnsupportedHeader::Contract { found: contract });
     }
     match block(22)? {
@@ -823,8 +830,9 @@ pub enum Outcome {
     Gated,
     /// The rate limit held no token.
     RateLimited,
-    /// A claim consumed and aborted, or a commit that lost to an abort, at
-    /// `position` in `lane`.
+    /// A claim consumed and aborted, a commit that lost to an abort, or an
+    /// offer whose reservation an abort won before its commit (a concurrent
+    /// publication's; from capture contract 2), at `position` in `lane`.
     Aborted {
         /// The lane.
         lane: Lane,
@@ -885,11 +893,12 @@ pub struct OutcomeObservation {
     pub crc32c: u32,
 }
 
-/// Whether `operation` can return `outcome`'s code.
+/// Whether `operation` can return `outcome`'s code under
+/// [`CONTRACT_VERSION`]; [`GroupRecord::in_contract`] has what an earlier
+/// contract refuses.
 const fn returns(operation: Operation, outcome: u8) -> bool {
     match operation {
-        Operation::Offer => matches!(outcome, 1..=7 | 9),
-        Operation::Claim => matches!(outcome, 1..=9),
+        Operation::Offer | Operation::Claim => matches!(outcome, 1..=9),
         Operation::Commit => matches!(outcome, 1 | 8),
     }
 }
@@ -1202,9 +1211,14 @@ fn inline_threshold(field: &'static str, value: u32) -> Result<u32, CodecError> 
     }
 }
 
-/// The header's capture contract: [`CONTRACT_VERSION`].
+/// Whether this build reads journals of capture contract `contract`.
+pub(crate) const fn known_contract(contract: u16) -> bool {
+    matches!(contract, CONTRACT_VERSION_1 | CONTRACT_VERSION)
+}
+
+/// The header's capture contract: one this build reads.
 fn contract_version(field: &'static str, value: u16) -> Result<u16, CodecError> {
-    if value == CONTRACT_VERSION {
+    if known_contract(value) {
         Ok(value)
     } else {
         Err(out_of_range(field))
@@ -1983,7 +1997,7 @@ impl<'a> GroupRecord<'a> {
         let earlier = version_1(template);
         let template = if v2 { template } else { &earlier };
         let (block, decoder) = Decoder::new(buf, template)?;
-        Ok(match envelope.template_id {
+        let record = match envelope.template_id {
             1 => Self::Header(JournalHeader::decode(block, decoder)?),
             2 => Self::Message(MessageEvent::decode(block, decoder, v2)?),
             3 => Self::Conflated(ConflatedEvent::decode(block, decoder)?),
@@ -2000,7 +2014,34 @@ impl<'a> GroupRecord<'a> {
             21 => Self::Gap(GapMarker::decode(block, decoder)?),
             22 => Self::Unavailable(ReferenceUnavailable::decode(block, decoder)?),
             _ => Self::Checkpoint(CheckpointRecord::decode(block, decoder)?),
-        })
+        };
+        // Version 1 records are contract 1's: no later one was written so.
+        if !v2 {
+            if let Self::Header(header) = &record
+                && header.contract_version != CONTRACT_VERSION_1
+            {
+                return Err(out_of_range("contract_version"));
+            }
+            if !record.in_contract(CONTRACT_VERSION_1) {
+                return Err(out_of_range("outcome"));
+            }
+        }
+        Ok(record)
+    }
+
+    /// Whether a journal of capture contract `contract` may hold the
+    /// record: an aborted offer needs contract 2. The record alone does not
+    /// say which contract it is under, so the journal, which knows its
+    /// header, asks this.
+    pub(crate) const fn in_contract(&self, contract: u16) -> bool {
+        !matches!(
+            self,
+            Self::Outcome(OutcomeObservation {
+                operation: Operation::Offer,
+                outcome: Outcome::Aborted { .. },
+                ..
+            })
+        ) || contract != CONTRACT_VERSION_1
     }
 
     /// Encodes into `out`; returns the record's length.

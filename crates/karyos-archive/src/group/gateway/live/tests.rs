@@ -24,8 +24,12 @@ use super::*;
 use crate::fault::FaultDisk;
 use crate::group::capture::{CaptureConfig, CaptureJob, capture};
 use crate::group::journal::{GroupJournal, JournalConfig, MIN_SEGMENT_LENGTH};
-use crate::group::prefix::Coverage;
-use crate::group::record::{Clock, JournalHeader, MAX_RECORD};
+use crate::group::prefix::{Coverage, recover};
+use crate::group::record::{
+    CONTRACT_VERSION, CONTRACT_VERSION_1, Clock, JournalHeader, MAX_RECORD,
+};
+use crate::group::replay::gateway::{GatewayConfig, ReplayGateway};
+use crate::group::replay::{CursorConfig, ReplayConfig, ReplayCursor};
 use crate::segment::SyncPolicy;
 
 struct NoRecordings;
@@ -134,7 +138,7 @@ fn header(capture: Capture) -> JournalHeader<'static> {
         group_id: 1,
         first_group_seq: 1,
         inline_threshold: 4096,
-        contract_version: 1,
+        contract_version: CONTRACT_VERSION,
         clock: Clock::HostMonotonic,
         capture,
         reopen_hold: 0,
@@ -1319,4 +1323,175 @@ fn a_closing_group_takes_no_checkpoint() {
         Err(CheckpointError::Stopped)
     ));
     assert!(!written);
+}
+
+/// A Gateway over a journal of `contract` that was closed and reopened.
+fn reopened(
+    mode: Capture,
+    contract: u16,
+) -> (
+    Gateway<Accepting, Clocked>,
+    CaptureJob<FaultDisk>,
+    FaultDisk,
+) {
+    let disk = FaultDisk::default();
+    let header = JournalHeader {
+        contract_version: contract,
+        ..header(mode)
+    };
+    GroupJournal::create(disk.clone(), Path::new("/g"), &header, config())
+        .unwrap()
+        .close()
+        .unwrap();
+    let journal = GroupJournal::recover(disk.clone(), Path::new("/g"), 1, config())
+        .unwrap()
+        .journal;
+    let limits = CaptureConfig {
+        ring_capacity: 1 << 16,
+        max_event: 4096,
+        in_flight: 64,
+    };
+    let (sender, job) = capture(limits, journal, &NoRecordings).unwrap();
+    let clock: Clocked = Box::new(|| 1000);
+    let gateway = Gateway::new(Accepting::default(), clock, sender, mode, 1, 4096, 8).unwrap();
+    (gateway, job, disk)
+}
+
+/// Replay of the journal on `disk`, publication 1 as the live port has it.
+fn replayed(disk: &FaultDisk) -> ReplayGateway<FaultDisk> {
+    let mut journal = GroupJournal::recover(disk.clone(), Path::new("/g"), 1, config())
+        .unwrap()
+        .journal;
+    let recovery = recover(&mut journal, &NoRecordings, 8).unwrap();
+    let room = CursorConfig {
+        bytes: 4096,
+        records: 8,
+    };
+    let cursor = ReplayCursor::open(journal, &recovery, &ReplayConfig::new(b"m"), room).unwrap();
+    let publications = [(100, 7), (101, 7)];
+    let config = GatewayConfig::new().with_publications(&publications);
+    ReplayGateway::new(cursor, &config, None).unwrap()
+}
+
+const ABORTED: Outcome = Outcome::Aborted {
+    lane: Lane::ZERO,
+    position: 192,
+};
+
+/// karyos#1742: an offer whose reservation an abort won is recorded under
+/// contract 2, in either mode, also in a reopened journal: its event is
+/// complete, the next one is taken, and replay gives the handler the same
+/// lane and position. Another payload diverges at that offer.
+#[test]
+fn an_aborted_offer_is_recorded_and_replayed() {
+    for mode in [Capture::Strict, Capture::BestEffort] {
+        let (mut gateway, mut job, disk) = reopened(mode, CONTRACT_VERSION);
+        gateway
+            .port()
+            .scripted
+            .extend([Outcome::BackPressured, ABORTED, ABORTED]);
+        let mut live = Vec::new();
+        let mut handler = |_: &Event<'_>, effects: &mut dyn Effects| {
+            live.push(effects.offer(PublicationId(1), b"p"))
+        };
+        for group_seq in 1..=3 {
+            assert_eq!(
+                gateway.deliver_external(1, b"", &mut handler),
+                Ok(Dispatched::Event { group_seq })
+            );
+        }
+        assert_eq!(live, [Outcome::BackPressured, ABORTED, ABORTED]);
+        assert_eq!(gateway.stats().incomplete, 0);
+        while job.duty(0, 1024, &NoRecordings).unwrap() {}
+        job.close().unwrap();
+        let mut answers = Vec::new();
+        let mut handler = |_: &Event<'_>, effects: &mut dyn Effects| {
+            answers.push(effects.offer(PublicationId(1), b"p"));
+        };
+        let mut replay = replayed(&disk);
+        for group_seq in 1..=3 {
+            assert_eq!(
+                replay.dispatch(&mut handler),
+                Ok(Dispatched::Event { group_seq })
+            );
+        }
+        assert_eq!(replay.dispatch(&mut handler), Ok(Dispatched::End));
+        assert_eq!(answers, live);
+        // The second event's offer of other bytes.
+        let mut replay = replayed(&disk);
+        let mut event = 0;
+        let mut changed = |_: &Event<'_>, effects: &mut dyn Effects| {
+            event += 1;
+            let _ = effects.offer(PublicationId(1), if event == 2 { b"q" } else { b"p" });
+        };
+        replay.dispatch(&mut changed).unwrap();
+        assert!(matches!(
+            replay.dispatch(&mut changed),
+            Err(GatewayError::Diverged(at)) if (at.group_seq, at.index) == (2, 0)
+        ));
+    }
+}
+
+/// A reopened journal of contract 1 keeps its rules. The offer ran, so the
+/// live handler gets `Aborted`; nothing of it is recorded and the event ends
+/// incomplete, which the Gateway decides, so the job does not fail. Strict
+/// capture ends there; best effort records the next event. Replay answers
+/// `Gated` past what was recorded, and claims nothing.
+#[test]
+fn a_contract_1_journal_never_takes_an_aborted_offer() {
+    for mode in [Capture::Strict, Capture::BestEffort] {
+        let (mut gateway, mut job, disk) = reopened(mode, CONTRACT_VERSION_1);
+        gateway.port().scripted.push_back(ABORTED);
+        let mut live = Vec::new();
+        let mut handler = |_: &Event<'_>, effects: &mut dyn Effects| {
+            live.push(effects.offer(PublicationId(1), b"p"))
+        };
+        assert_eq!(
+            gateway.deliver_external(1, b"", &mut handler),
+            Ok(Dispatched::Event { group_seq: 1 })
+        );
+        let next = gateway.deliver_external(1, b"", &mut handler);
+        assert_eq!(live.first(), Some(&ABORTED));
+        match mode {
+            Capture::Strict => {
+                assert_eq!(next, Err(GatewayError::Ended));
+                assert_eq!(live.len(), 1, "no later event");
+            }
+            Capture::BestEffort => {
+                assert_eq!(next, Ok(Dispatched::Event { group_seq: 2 }));
+            }
+        }
+        while job.duty(0, 1024, &NoRecordings).unwrap() {}
+        let ends = {
+            job.close().unwrap();
+            let mut journal = GroupJournal::recover(disk.clone(), Path::new("/g"), 1, config())
+                .unwrap()
+                .journal;
+            assert_eq!(journal.contract_version(), CONTRACT_VERSION_1);
+            let mut ends = Vec::new();
+            journal
+                .walk(0, |_, _, record| {
+                    if let GroupRecord::End(end) = record {
+                        ends.push((end.group_seq, end.observations, end.outcome));
+                    }
+                    true
+                })
+                .unwrap();
+            ends
+        };
+        let mut wanted = vec![(1, 0, EndOutcome::Incomplete)];
+        if mode == Capture::BestEffort {
+            wanted.push((2, 1, EndOutcome::Complete));
+        }
+        assert_eq!(ends, wanted);
+        let mut answers = Vec::new();
+        let mut handler = |_: &Event<'_>, effects: &mut dyn Effects| {
+            answers.push(effects.offer(PublicationId(1), b"p"));
+        };
+        assert_eq!(
+            replayed(&disk).dispatch(&mut handler),
+            Err(GatewayError::NotReproducible { group_seq: 1 })
+        );
+        assert_eq!(answers, [Outcome::Gated]);
+    }
 }

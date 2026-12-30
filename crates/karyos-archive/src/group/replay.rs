@@ -6,8 +6,8 @@
 //!
 //! The journal side, here:
 //!
-//! - [`check_header`]: a journal replays only under this build's capture
-//!   contract and a clock replay knows, and only for the replaying
+//! - [`check_header`]: a journal replays only under a capture
+//!   contract this build reads and a clock replay knows, and only for the replaying
 //!   caller's manifest, compared byte for byte unless it accepts another
 //!   (`recording-group-replay.md` section 8).
 //! - [`ReplayCursor`]: the events of a recovered journal's complete
@@ -40,7 +40,7 @@ use super::checkpoint::CheckpointStore;
 use super::prefix::CheckpointHeld;
 use super::record::{
     CAPTURE_POSITION, CONTRACT_VERSION, CheckpointRecord, Clock, EndOutcome, GapMarker,
-    GroupRecord, JournalHeader, MAX_RECORD, Role,
+    GroupRecord, JournalHeader, MAX_RECORD, Role, known_contract,
 };
 use crate::crc32c::crc32c;
 use crate::disk::Disk;
@@ -58,8 +58,8 @@ pub mod reference;
 const CLOCK: Clock = Clock::HostMonotonic;
 
 /// The replaying caller's side of the header check. The contract and the
-/// clock are this build's, never the caller's: another contract is not
-/// comparable, with no override.
+/// clock are this build's, never the caller's: a contract it does not read
+/// is not comparable, with no override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReplayConfig<'a> {
@@ -99,7 +99,7 @@ pub enum HeaderMismatch {
     Contract {
         /// The journal's.
         found: u16,
-        /// The replay's.
+        /// The latest this build replays.
         expected: u16,
     },
     /// Another clock.
@@ -115,7 +115,7 @@ pub enum HeaderMismatch {
     Manifest,
 }
 
-/// Checks a journal's `header`: this build's contract, a clock replay
+/// Checks a journal's `header`: a contract this build reads, a clock replay
 /// knows, then `config`'s manifest, byte for byte unless it accepts
 /// another.
 ///
@@ -126,7 +126,7 @@ pub fn check_header(
     header: &JournalHeader<'_>,
     config: &ReplayConfig<'_>,
 ) -> Result<(), HeaderMismatch> {
-    if header.contract_version != CONTRACT_VERSION {
+    if !known_contract(header.contract_version) {
         return Err(HeaderMismatch::Contract {
             found: header.contract_version,
             expected: CONTRACT_VERSION,
