@@ -656,6 +656,10 @@ pub(crate) enum ReincarnationPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SendEndpoint {
     bind: SocketAddr,
+    /// The address the OS actually bound (may differ from `bind` when `bind`
+    /// uses port 0): stored at open so the error log can show it after the
+    /// endpoint fails and leaves the table (karyos#1571).
+    local: SocketAddr,
     groups: Groups,
     /// What it is for: a data endpoint and the SOLICIT endpoint of one
     /// address are never shared (plan 169), so a publication with no
@@ -1078,12 +1082,13 @@ pub(crate) struct FailedEndpoint {
     pub(crate) endpoint: EndpointId,
     /// Why it failed.
     pub(crate) error: crate::agents::endpoints::EndpointError,
-    /// The address it was opened for and how many holds publications and
-    /// subscriptions had on it; `None` when it failed while it retired,
-    /// with none left, or at the close.
+    /// The address the OS bound it to, and how many holds publications and
+    /// subscriptions had on it; `None` when it failed while retiring with
+    /// none left, or at the close.
     pub(crate) held: Option<(SocketAddr, usize)>,
-    /// The group it had joined.
-    joined: Option<MulticastConfig>,
+    /// The group it had joined, with the address it was asked for, which on
+    /// Linux is not the one the OS bound it to.
+    joined: Option<(SocketAddr, MulticastConfig)>,
     /// Every hold was one as a control endpoint, which the driver replaces by
     /// itself (karyos#1569, karyos#1695).
     pub(crate) replaced: bool,
@@ -2232,8 +2237,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
             (DriverError::NetworkEndpoint, errno)
         })?;
+        // `local_address` is available immediately after a successful open.
+        let local = self.endpoints.local_address(endpoint).unwrap_or(bind);
         self.send_endpoints.push(SendEndpoint {
             bind,
+            local,
             groups,
             purpose,
             endpoint,
@@ -3006,7 +3014,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// [`Self::reopen_controls`] replaces it.
     fn note_failed_controls(&mut self, now: u64) {
         for failure in &mut self.failed_endpoints {
-            let Some((bind, users)) = failure.held else {
+            let Some((_, users)) = failure.held else {
                 continue;
             };
             let failed = Some(failure.endpoint);
@@ -3024,10 +3032,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 let controls = std::iter::once(&mut entry.control).chain(&mut entry.later_controls);
                 for (control, state) in controls.zip(&mut entry.control_reopens) {
                     if *control == failed
-                        && let Some(group) = failure.joined
+                        && let Some(route) = failure.joined
                     {
                         *control = None;
-                        state.route = Some((bind, group));
+                        state.route = Some(route);
                         state.reopen.failed(now);
                         noted(&mut others);
                     }
@@ -3649,6 +3657,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.endpoints.local_address(endpoint)
     }
 
+    /// The `local` address stored in the send-endpoint row for `endpoint`
+    /// (the OS-assigned address at open or the last reset); `None` when the
+    /// endpoint has no row (failed, retiring, or not yet held).
+    #[cfg(test)]
+    pub(crate) fn send_endpoint_local(&self, endpoint: EndpointId) -> Option<SocketAddr> {
+        self.send_endpoints
+            .iter()
+            .find(|r| r.endpoint == endpoint)
+            .map(|r| r.local)
+    }
+
     /// The bound local address of the endpoint `stream_id`'s first
     /// subscription path is on, in its current epoch (a port 0 bind
     /// resolved by the kernel); `None` without such a subscription. One
@@ -3803,6 +3822,19 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Whether the endpoint of every path of `subscription` has failed for
+    /// good (karyos#1571): if so the subscription receives nothing more and
+    /// must be removed and added again to recover.
+    pub(crate) fn subscription_endpoint_failed(&self, subscription: &NetworkSubscription) -> bool {
+        let entry = self.subscriptions.iter().find(|entry| {
+            entry.endpoint == subscription.endpoint && entry.stream_id == subscription.stream_id
+        });
+        let Some(entry) = entry else { return false };
+        core::iter::once(entry.endpoint)
+            .chain(entry.later.into_iter().flatten())
+            .all(|ep| self.endpoints.local_address(ep).is_none())
     }
 
     /// The configured identity the receiver holds for each path endpoint
@@ -4643,6 +4675,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .publications
             .iter()
             .find(|entry| entry.registration == registration)?;
+        // When every path's endpoint failed for good the publication is
+        // permanently stalled; report that directly so a client over IPC can
+        // tell "slow" from "failed" (karyos#1571). Guard on Active so a
+        // Refused publication (whose paths never opened) is not misreported.
+        if entry.state == NetworkPublicationState::Active
+            && entry
+                .paths()
+                .all(|path| self.endpoints.local_address(path).is_none())
+        {
+            return Some(karyos_protocol::cnc::NetworkAdmission::EndpointFailed);
+        }
         karyos_protocol::cnc::NetworkAdmission::from_code(u64::from(
             entry.admission.load(std::sync::atomic::Ordering::Relaxed),
         ))
@@ -5019,12 +5062,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             &self.links,
             now,
             |event| {
-                #[cfg(test)]
-                if matches!(
-                    event,
-                    crate::agents::endpoints::EndpointEvent::Reopened { .. }
-                ) {
-                    reopened = reopened.and_then(|count| count.checked_add(1));
+                if let crate::agents::endpoints::EndpointEvent::Reopened { .. } = event {
+                    #[cfg(test)]
+                    {
+                        reopened = reopened.and_then(|count| count.checked_add(1));
+                    }
                 }
                 failed_halves.extend(FailedHalf::of(&event, true));
                 if let crate::agents::endpoints::EndpointEvent::HalfOverdue {
@@ -5117,6 +5159,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             self.reopened = count;
         }
         self.subscription_refusals = refusals;
+        // Sync the local address for endpoints that moved to a new port on
+        // reset (karyos#1571): self.moved_endpoints is populated by poll.
+        for moved in &self.moved_endpoints {
+            if let Some(row) = self
+                .send_endpoints
+                .iter_mut()
+                .find(|r| r.endpoint == moved.endpoint)
+            {
+                row.local = moved.to;
+            }
+        }
         // An endpoint that failed for good is gone from the table: nothing
         // shares it any more, and the next hold of its address opens a new
         // one (karyos#1567). Its users' releases then find no row.
@@ -5126,8 +5179,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 let failure = failed.iter_mut().find(|held| held.endpoint == row.endpoint);
                 let gone = failure.is_some();
                 if let Some(failure) = failure {
-                    failure.held = Some((row.bind, row.users));
-                    failure.joined = row.groups.joined();
+                    failure.held = Some((row.local, row.users));
+                    failure.joined = row.groups.joined().map(|group| (row.bind, group));
                 }
                 !gone
             });

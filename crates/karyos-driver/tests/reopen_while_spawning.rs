@@ -90,6 +90,7 @@ fn no_endpoint_is_lost_while_the_process_starts_others() {
         }
         // Before the assertions: a failed one would leave the threads.
         stop.store(true, Ordering::Relaxed);
+        // `local` is ignored by PartialEq; endpoint and returned are what matter.
         let reopened = EndpointEvent::Reopened {
             endpoint: id,
             returned: 0,

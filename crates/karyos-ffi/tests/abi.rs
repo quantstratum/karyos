@@ -13,7 +13,9 @@ mod support {
 
 use support::abi;
 
-/// 0.1.10: a subscription's lanes (karyos#1433,
+/// 0.1.11: `KARYOS_ADMISSION_ENDPOINT_FAILED` (= 4) and
+/// `karyos_subscription_network_endpoint_failed` (karyos#1571) on 0.1.10's
+/// a subscription's lanes (karyos#1433,
 /// `karyos_subscription_options.lanes`) and `KARYOS_PROTOCOL_VERSION` 8
 /// (karyos#1497, shared guarded outcome slot synchronization) on 0.1.9's
 /// Cluster client (karyos#698) on 0.1.8's `KARYOS_PROTOCOL_VERSION` 6
@@ -24,8 +26,8 @@ use support::abi;
 /// network (karyos#735), 0.1.3's readiness calls (karyos#794) and 0.1.2's
 /// roles calls (karyos#637).
 #[test]
-fn the_abi_version_is_0_1_10() {
-    assert_eq!(abi::abi_version(), (0, [0, 1, 10]));
+fn the_abi_version_is_0_1_11() {
+    assert_eq!(abi::abi_version(), (0, [0, 1, 11]));
 }
 
 #[test]
@@ -156,4 +158,44 @@ fn the_cluster_wrappers_pass_their_pointers() {
     assert_eq!(abi::cluster_client_generation(cluster), (OK, 1));
     assert_eq!(abi::cluster_client_close(cluster), OK);
     assert_eq!(abi::cluster_client_close(cluster), 200, "KARYOS_E_CLOSED");
+}
+
+/// karyos#1571: `karyos_subscription_network_endpoint_failed` refuses a null
+/// `failed` pointer with `KARYOS_E_INVALID_ARGUMENT` and an unknown handle
+/// with `KARYOS_E_INVALID_HANDLE`, writing nothing in either case.
+#[test]
+fn subscription_network_endpoint_failed_refuses_null_and_unknown_handles() {
+    const INVALID_ARGUMENT: i32 = 100;
+    const INVALID_HANDLE: i32 = 101;
+    // Null output pointer.
+    let (status, written) = abi::subscription_network_endpoint_failed(0, true);
+    assert_eq!((status, written), (INVALID_ARGUMENT, u8::MAX));
+    // Unknown handle (0 is never a valid handle).
+    let (status, written) = abi::subscription_network_endpoint_failed(0, false);
+    assert_eq!((status, written), (INVALID_HANDLE, u8::MAX));
+}
+
+/// karyos#1571: `karyos_subscription_network_endpoint_failed` on a connected
+/// client's healthy network subscription writes `failed = 0`.
+#[test]
+#[cfg_attr(miri, ignore = "driver integration; covered by net::client tests")]
+fn subscription_network_endpoint_failed_reads_false_for_a_healthy_subscription() {
+    let (status, driver) = abi::driver_create_networked();
+    assert_eq!(status, 0);
+    // Give the driver its own thread so karyos_client_add_subscription_with
+    // (which blocks synchronously) can be satisfied without a manual pump.
+    let status = abi::driver_start(driver, 2, 100_000);
+    assert_eq!(status, 0);
+    let (status, client) = abi::driver_connect(driver);
+    assert_eq!(status, 0);
+    // Port 0: the driver binds any available port.
+    let uri = std::ffi::CString::new("karyos:udp?endpoint=127.0.0.1:0").unwrap();
+    let (_, options) = abi::subscription_options();
+    let (status, subscription) =
+        abi::client_add_subscription_with(client, &uri, 10, &options, options.size);
+    assert_eq!(status, 0);
+    let (status, failed) = abi::subscription_network_endpoint_failed(subscription, false);
+    assert_eq!((status, failed), (0, 0));
+    abi::client_close(client);
+    abi::driver_close(driver);
 }

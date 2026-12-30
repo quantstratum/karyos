@@ -44,7 +44,7 @@ test-only unsafe of the integration tests.
 | Unsafe site class | Functions | Miri test |
 | --- | --- | --- |
 | Out-parameter writes, after the null and alignment check | every export with a pointer result | `abi::tests::connect_refuses_bad_arguments_and_writes_nothing`, `tests/abi.rs` `a_null_or_misaligned_out_parameter_is_refused_with_nothing_written`, and each test below |
-| Version writes | `karyos_abi_version` | `tests/abi.rs` `the_abi_version_is_0_1_10` |
+| Version writes | `karyos_abi_version` | `tests/abi.rs` `the_abi_version_is_0_1_11` |
 | Static status text | `karyos_status_message` | `tests/abi.rs` `every_status_has_static_text` |
 | Sized struct reads by prefix (`size` read first) | `karyos_client_connect` | `abi::tests::connect_reads_the_options_to_their_last_field`, `a_struct_from_a_newer_header_is_read_and_written_by_its_prefix` |
 | Sized struct writes by prefix (`write_sized`) | `write_detail`, `write_accepted`, the image change | `abi::tests::a_struct_from_a_newer_header_is_read_and_written_by_its_prefix`, `a_publication_offers_and_commits_staged_claims` |

@@ -196,7 +196,16 @@ use thiserror::Error;
 /// `ImageJoinLoss`) was published by alpha.4. Version 4
 /// (karyos#740's `RateChange` and `RateState`) was never released; alpha.3
 /// published version 3 (karyos#637's `AddNetworkPublicationWithRoles` and
-/// `AddNetworkSubscriptionAs`).
+/// `AddNetworkSubscriptionAs`). Version 8 covers the karyos#1571 additions
+/// (`NetworkAdmission::EndpointFailed` and `SubscriptionEndpointFailed`
+/// 0xCA): an older client's decoder refuses code 4, so it counts the
+/// `EndpointFailed` event as undecoded and keeps its last known state
+/// (e.g. `Open`); it also counts 0xCA from a new driver as undecoded.
+/// A new client against a v0.1.0-alpha.9 driver (which predates these
+/// additions) always reads `false` for a subscription's endpoint failure
+/// because the older driver never sends 0xCA; callers must treat `false`
+/// as "not yet reported" in that case too. No version bump is needed
+/// because neither side refuses `Hello` over these additions.
 pub const VERSION: u64 = 8;
 /// Most records in one manifest.
 pub const MAX_RECORDS: usize = 16;
