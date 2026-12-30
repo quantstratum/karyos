@@ -679,34 +679,73 @@ fn first_image(rig: &mut Rig, b: EndpointId, source: SocketAddr) {
 }
 
 /// A request that was open before another receiver id of the process had its
-/// image of the publication ends with that installation (karyos#1776): it is
-/// not sent again, its answer binds nothing, and later data, which is counted,
-/// asks for no other.
+/// image of the publication ends with its answer (karyos#1776): the answer is
+/// refused and binds nothing, the request is not sent again, and later data,
+/// which is counted, asks for no other. An answer to another challenge ends
+/// nothing.
 #[test]
-fn an_open_request_ends_once_another_receiver_id_has_the_image() {
+fn an_open_request_ends_with_its_answer_once_another_receiver_id_has_the_image() {
     let (mut rig, b, second) = two_receiver_ids();
     let source = rig.endpoints.local_address(rig.publisher).unwrap();
     let data = data_of(&group(21, 5), identity());
     inject(&mut rig, second, source, &data);
     let asked = solicits(&rig, second);
     assert_eq!(asked.len(), 1);
-    let refused = |rig: &Rig| rig.agents.receiver.counters().setup_other_receiver;
-    assert_eq!(refused(&rig), 0);
 
     first_image(&mut rig, b, source);
-    let sessions = rig.agents.receiver.role.session_counters();
-    assert_eq!(sessions.solicits_withdrawn, 1, "{sessions:?}");
-    let answer = setup_sealed(&group(21, 5), &auth_mc_answer(asked[0], 0));
-    inject(&mut rig, second, source, &answer);
+    let withdrawn = |rig: &Rig| {
+        let sessions = rig.agents.receiver.role.session_counters();
+        sessions.solicits_withdrawn
+    };
+    let refused = |rig: &Rig| rig.agents.receiver.counters().setup_other_receiver;
+    assert_eq!((refused(&rig), withdrawn(&rig)), (0, 0), "it goes on");
+    let answer = |challenge| setup_sealed(&group(21, 5), &auth_mc_answer(challenge, 0));
+    let other = ChallengeBlock {
+        nonce: [3, 4],
+        ..asked[0]
+    };
+    inject(&mut rig, second, source, &answer(other));
+    assert_eq!((refused(&rig), withdrawn(&rig)), (1, 0), "not its answer");
+    inject(&mut rig, second, source, &answer(asked[0]));
+    assert_eq!((refused(&rig), withdrawn(&rig)), (2, 1));
+    let sent = solicits(&rig, second);
     for _ in 0..3_000 {
         rig.round(true);
     }
     inject(&mut rig, second, source, &data);
-    assert!(refused(&rig) >= 1);
-    assert_eq!(solicits(&rig, second), asked, "sent once");
-    let sessions = rig.agents.receiver.role.session_counters();
-    assert_eq!(sessions.solicit_retries, 0, "{sessions:?}");
+    assert_eq!(refused(&rig), 3);
+    assert_eq!(solicits(&rig, second), sent);
     assert_eq!(rig.agents.receiver.role.image_receiver_ids(), [77]);
+}
+
+/// A request for a new incarnation of a publisher goes on while another
+/// receiver id has its image of the old one, on the same alias and under the
+/// same key (karyos#1776): the answer names the new one, and is accepted.
+#[test]
+fn an_open_request_goes_on_beside_an_image_of_the_old_incarnation() {
+    let (mut rig, b, second) = two_receiver_ids();
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let next = Identity {
+        incarnation: identity().incarnation + 1,
+        ..identity()
+    };
+    inject(&mut rig, second, source, &data_of(&group(21, 5), next));
+    assert_eq!(solicits(&rig, second).len(), 1);
+    first_image(&mut rig, b, source);
+    // Longer than the wait of a retry.
+    let sent = |rig: &Rig| {
+        let sessions = rig.agents.receiver.role.session_counters();
+        sessions.solicit_retries
+    };
+    rig.until(true, |rig| sent(rig) > 0);
+    let asked = solicits(&rig, second);
+    let answer = mc_answer_of(next, *asked.last().unwrap(), 0);
+    let answer = setup_sealed(&group(21, 5), &answer);
+    inject(&mut rig, second, source, &answer);
+    rig.until(true, |rig| {
+        rig.agents.receiver.role.image_receiver_ids() == [77, 78]
+    });
+    assert_eq!(rig.agents.receiver.counters().setup_other_receiver, 0);
 }
 
 /// Another publisher with the same stream and session id is another

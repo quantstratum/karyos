@@ -4561,10 +4561,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                     let event = match outcome {
                         ImageOutcome::Installed(installed) => {
                             let freshness = match self.install(installed, owner, chain, now) {
-                                Ok(freshness) => {
-                                    self.withdraw_solicits_of_others();
-                                    freshness
-                                }
+                                Ok(freshness) => freshness,
                                 Err(retire) => {
                                     refused = Some((installed, retire));
                                     None
@@ -5967,6 +5964,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// an authenticated one is of one receiver id: `key` is no path of it,
     /// and gets no image while it lives. On a trusted channel `key` is a
     /// path, and the publisher counts the duplicate receiver (karyos#1607).
+    ///
+    /// A publisher that starts again keeps its alias and key: DATA of its new
+    /// incarnation asks for a setup only once the image of the old one ended.
     fn another_receiver_has(&self, key: &BindingKey, identity: Option<&Identity>) -> bool {
         let stream_id = key.alias.stream_id;
         let authenticated = self
@@ -5990,19 +5990,6 @@ impl<T: StreamTerms> ReceiverRole<T> {
         })
     }
 
-    /// Ends the open SOLICITs of a publication that another receiver id has
-    /// an image of now: their ANSWER would be refused.
-    fn withdraw_solicits_of_others(&mut self) {
-        loop {
-            let mut asked = self.sessions.solicited();
-            let Some(key) = asked.find(|key| self.another_receiver_has(key, None)) else {
-                return;
-            };
-            drop(asked);
-            self.sessions.withdraw_solicit(&key);
-        }
-    }
-
     /// Retries the solicit entries whose ANSWER has not come
     /// (network-control-schemas.md §6.3, plan 164): each with its entry's
     /// nonce, through the RSP_SETUP limits of §7.4 like a first SOLICIT. A
@@ -6014,10 +6001,6 @@ impl<T: StreamTerms> ReceiverRole<T> {
         self.sessions.due_solicits(now, &mut due);
         let mut sent = 0u32;
         for key in due.drain(..) {
-            if self.another_receiver_has(&key, None) {
-                self.sessions.withdraw_solicit(&key);
-                continue;
-            }
             let Some(solicit) = self.sessions.retry_solicit(&key) else {
                 continue;
             };
@@ -7599,6 +7582,10 @@ impl<T: StreamTerms> Intake<'_, T> {
                     alias: answer.alias,
                 };
                 if self.of_another_receiver(&key, Some(&answer.identity)) {
+                    // The request it answers has its end: no retry of it.
+                    if self.role.sessions.asked(&key, &answer.challenge) {
+                        self.role.sessions.withdraw_solicit(&key);
+                    }
                     return;
                 }
                 // A SOLICIT names no publication. If the boot id it asked
