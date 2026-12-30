@@ -88,7 +88,8 @@ use crate::log::{self, FIRST_INDEX_FILE, Found, ORIGIN_FILE};
 use crate::mark::MARK_FILE;
 use crate::membership::Membership;
 use crate::node::{
-    ClusterNode, NodeError, NodeFault, RepliesTooLong, Storage, Tables, TimedConfig, TimedNode,
+    ClusterNode, NodeError, NodeFault, RepliesTooLong, SnapshotTooLarge, Storage, Tables,
+    TimedConfig, TimedNode,
 };
 use crate::outcomes::{Destination, Kept, Route, Taker};
 use crate::output::{Answers, Lost, NodeOutput, OutputSizes, Sender, Wire};
@@ -128,6 +129,11 @@ pub struct PersistentConfig {
     pub part_bytes: usize,
     /// How many parts the service may write.
     pub parts: usize,
+    /// The bytes of the largest snapshot that this server takes from
+    /// another one: [`largest_stream`](crate::snapshot_stream::largest_stream)
+    /// of the session bounds, `parts` and `part_bytes`, or more. The same in
+    /// every server, or one with less may not catch up.
+    pub largest_snapshot: u64,
     /// The bytes of the outputs that its calls get, this server's own:
     /// [`OutputSizes::least`] or more.
     pub output: OutputSizes,
@@ -173,6 +179,10 @@ pub enum PersistentError {
     /// the configuration or under the session bounds that the directory has.
     #[error(transparent)]
     Replies(RepliesTooLong),
+    /// A snapshot may be above `largest_snapshot`, under the configuration
+    /// or under the session bounds that the directory has.
+    #[error(transparent)]
+    LargestSnapshot(SnapshotTooLarge),
     /// The service may write no part, or more than a snapshot holds.
     #[error("a snapshot of the service holds 1 to {most} parts, not {parts}")]
     Parts {
@@ -440,6 +450,12 @@ impl Checked {
                 most,
             });
         }
+        SnapshotTooLarge::check(
+            &config.timed.container.dedup,
+            (config.parts, config.part_bytes),
+            config.largest_snapshot,
+        )
+        .map_err(PersistentError::LargestSnapshot)?;
         let ids: Vec<u64> = peers.iter().map(|&peer| core_id(peer)).collect();
         // The core took these voters just above.
         let own = Membership::new(&ids, &[]).map_err(|_| PersistentError::NotAVoter(config.id))?;
@@ -911,7 +927,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         let node = node
             .with_snapshots(&snapshots, config.snapshots, parts)
             .map_err(PersistentError::Node)?;
-        Ok(Self::up(node, peering, lock))
+        Self::up(node, peering, lock, config)
     }
 
     /// The node that `dir` holds, from its latest snapshot and the entries
@@ -952,10 +968,17 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         // The bounds of its snapshot, which may be other than the
         // configuration's. Those in its log are checked as they apply.
         node.check_replies().map_err(PersistentError::Replies)?;
-        Ok(Self::up(node, peering, lock))
+        Self::up(node, peering, lock, config)
     }
 
-    fn up(mut node: TimedNode<S, D>, mut peering: Peering, lock: D::File) -> Self {
+    fn up(
+        mut node: TimedNode<S, D>,
+        mut peering: Peering,
+        lock: D::File,
+        config: &PersistentConfig,
+    ) -> Result<Self, PersistentError> {
+        node.limit_snapshots(config.largest_snapshot, (config.parts, config.part_bytes))
+            .map_err(PersistentError::LargestSnapshot)?;
         node.wire(std::mem::take(&mut peering.released));
         let mut up = Self {
             node,
@@ -968,7 +991,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
             _lock: lock,
         };
         up.observe();
-        up
+        Ok(up)
     }
 
     fn observe(&mut self) {
@@ -1252,6 +1275,13 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
     }
 
     /// What it has no number left for, while it is up (ADR-0152 section 2).
+    ///
+    /// With [`Exhausted::Index`] on the leader, every request of a client is
+    /// refused as backpressure ([`Pressure::Core`] with the queue's limit),
+    /// the answer that a full queue gets too. This backpressure does not end
+    /// by waiting, so a host that sees it last asks here, on the leader.
+    ///
+    /// [`Pressure::Core`]: crate::backlog::Pressure::Core
     #[must_use]
     pub fn exhausted(&self) -> Option<Exhausted> {
         self.node().core().and_then(Custom::exhausted)

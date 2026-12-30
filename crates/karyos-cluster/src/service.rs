@@ -94,11 +94,13 @@ mod golden;
 mod tests;
 mod upgrade;
 
+pub(crate) use compose::LARGEST_TIMERS;
 pub use compose::{
     ComposeError, ComposedSnapshot, MAX_SERVICE_PARTS, PART_METADATA, RestoreError, RestoreRefused,
     SESSIONS_SECTION_VERSION, SESSIONS_SECTION_VERSION_1, ServicePart, ServiceSnapshot,
     SnapshotFull, TIMERS_VERSION,
 };
+pub(crate) use upgrade::LARGEST_VERSION_STATE;
 pub use upgrade::{
     ACTIVATION, Activation, ActiveVersion, COORDINATED_STOP, CoordinatedStop, CoreRefusal,
 };

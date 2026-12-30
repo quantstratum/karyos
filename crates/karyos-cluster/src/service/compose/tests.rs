@@ -626,3 +626,13 @@ fn different_bounds_after_a_restore_with_a_live_session_stop() {
         assert_eq!(restored.sessions().config(), table);
     }
 }
+
+/// The default capacity full of timers is the largest section, to the byte.
+#[test]
+fn the_largest_timers_section_is_a_full_one() {
+    let bound = super::super::DEFAULT_TIMERS as usize;
+    let scheduled = (0..bound as u64).map(|id| (id, 9)).collect();
+    let timers = Timers { scheduled, bound };
+    // Behind the byte of the flags.
+    assert_eq!(timers.encode().len() as u64 + 1, LARGEST_TIMERS);
+}

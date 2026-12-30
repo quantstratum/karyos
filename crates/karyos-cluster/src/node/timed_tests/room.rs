@@ -339,6 +339,7 @@ fn a_node_without_memory_writes_nothing() {
         snapshots: SnapshotConfig::default(),
         part_bytes: 64,
         parts: 1,
+        largest_snapshot: 1 << 30,
         output: crate::output::OutputSizes::least(3, timed.largest_frame).unwrap(),
     };
     let (node, failures) = starved(

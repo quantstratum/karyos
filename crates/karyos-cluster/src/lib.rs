@@ -82,6 +82,7 @@ pub mod peer_frame;
 pub mod persistent;
 pub mod service;
 pub mod snapshot;
+pub mod snapshot_stream;
 pub mod standby;
 pub mod timed;
 

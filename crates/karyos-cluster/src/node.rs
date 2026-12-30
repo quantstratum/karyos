@@ -96,7 +96,7 @@ use crate::custom::{
     Bounds, CoreRoom, CoreSettings, Custom, FrameRefused, Message, READ_WINDOW, REPLAY, StartError,
     free_entries,
 };
-use crate::dedup::{ConfigError, Outcome, Request};
+use crate::dedup::{ConfigError, DedupConfig, Outcome, Request};
 use crate::driver::{
     Change, ConsensusCore, Detail, DriveError, DriveFault, Limits, LogView, NodeId, ReadyBuf,
     Refused, Release, SnapshotBase, Step, drive_inner,
@@ -123,6 +123,7 @@ use crate::snapshot::{
     Section, SectionKind, SectionRead, SnapshotConfig, SnapshotError, SnapshotInfo, SnapshotStore,
     section_order,
 };
+use crate::snapshot_stream::largest_stream;
 use crate::timed::{ClockError, ClockSample, TickClock, TimedCore};
 use crate::{Entry, LogError, RaftLog};
 
@@ -237,6 +238,35 @@ pub enum NodeFault {
     /// The session bounds of the log, of a node with a fixed membership.
     #[error(transparent)]
     Replies(RepliesTooLong),
+    /// The session bounds of the log, of a node with a fixed membership:
+    /// they allow a snapshot above its limit.
+    #[error(transparent)]
+    LargestSnapshot(SnapshotTooLarge),
+}
+
+/// The session bounds and the service's parts allow a snapshot above the
+/// largest that this server is configured for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a snapshot may have {bytes:?} bytes, and the largest of this server has {most}")]
+pub struct SnapshotTooLarge {
+    /// The longest one ([`largest_stream`]), or `None` above `u64::MAX`.
+    pub bytes: Option<u64>,
+    /// The configured largest snapshot.
+    pub most: u64,
+}
+
+impl SnapshotTooLarge {
+    /// Whether `most` holds the longest snapshot under these bounds.
+    pub(crate) fn check(
+        sessions: &DedupConfig,
+        (parts, part_bytes): (usize, usize),
+        most: u64,
+    ) -> Result<(), Self> {
+        match largest_stream(sessions, parts, part_bytes) {
+            Some(bytes) if bytes <= most => Ok(()),
+            bytes => Err(Self { bytes, most }),
+        }
+    }
 }
 
 /// The log's session bounds allow a reply that this server cannot pass on:
@@ -719,6 +749,9 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     /// The last snapshot due and not taken, of a node with a fixed
     /// membership.
     snapshot_refused: Option<SnapshotRefused>,
+    /// The largest snapshot, with the number and the bytes of the service's
+    /// parts, of a node that has a limit.
+    snapshot_limit: Option<(u64, (usize, usize))>,
     /// Whether it records every applied entry's kind and outcome (a
     /// harness's observation; off by default: it grows without bound).
     records: bool,
@@ -922,6 +955,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             unreleased: 0,
             downed: None,
             snapshot_refused: None,
+            snapshot_limit: None,
             ready: ReadyBuf::default(),
             fault: DriveFault::None,
             early: 0,
@@ -2157,6 +2191,17 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         }
     }
 
+    /// Whether the session bounds of the log allow only snapshots within the
+    /// limit of a node that has one.
+    fn check_snapshot(&self) -> Result<(), SnapshotTooLarge> {
+        match self.snapshot_limit {
+            Some((most, parts)) => {
+                SnapshotTooLarge::check(&self.container.sessions().config(), parts, most)
+            }
+            None => Ok(()),
+        }
+    }
+
     /// The committed entries that its container has still to apply: a host's
     /// node applies a bounded number in each call, and the host may call
     /// again at once. 0 while it is down, and once its container stopped.
@@ -2555,10 +2600,14 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             (Some(waiter), None) => self.unknown(waiter, out),
             (None, _) => {}
         }
-        if kind == "bounds"
-            && let Err(error) = self.check_replies()
-        {
-            self.stopped = Some(NodeFault::Replies(error));
+        if kind == "bounds" {
+            let checked = self
+                .check_replies()
+                .map_err(NodeFault::Replies)
+                .and_then(|()| self.check_snapshot().map_err(NodeFault::LargestSnapshot));
+            if let Err(fault) = checked {
+                self.stopped = Some(fault);
+            }
         }
     }
 
@@ -3250,6 +3299,22 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
     /// Whether the node passes on every reply that its log allows.
     pub(crate) fn check_replies(&self) -> Result<(), RepliesTooLong> {
         self.node.check_replies()
+    }
+
+    /// Limits its snapshots to `most` bytes, with the number and the bytes
+    /// of the service's `parts`: session bounds that allow more stop it as
+    /// they apply.
+    ///
+    /// # Errors
+    ///
+    /// The bounds that it has already allow more.
+    pub(crate) fn limit_snapshots(
+        &mut self,
+        most: u64,
+        parts: (usize, usize),
+    ) -> Result<(), SnapshotTooLarge> {
+        self.node.snapshot_limit = Some((most, parts));
+        self.node.check_snapshot()
     }
 
     /// Closes the log, and gives back what the node owes.

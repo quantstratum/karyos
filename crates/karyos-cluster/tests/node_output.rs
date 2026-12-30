@@ -123,6 +123,7 @@ fn config(id: NodeId, largest_frame: usize) -> PersistentConfig {
         snapshots: SnapshotConfig::default().with_every_entries(1 << 40),
         part_bytes: 64,
         parts: 1,
+        largest_snapshot: 1 << 30,
         output: OutputSizes::least(3, largest_frame).unwrap(),
     }
 }

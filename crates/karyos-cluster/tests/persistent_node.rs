@@ -154,6 +154,7 @@ fn config(id: NodeId) -> PersistentConfig {
             .with_allowance(0),
         part_bytes: PART_BYTES,
         parts: 2,
+        largest_snapshot: 1 << 30,
         output: OutputSizes::least(3, LARGEST_FRAME).unwrap(),
     }
 }

@@ -17,7 +17,7 @@ use crate::backlog::Pressure;
 use crate::cluster_identity::ClusterId;
 use crate::consensus::AppendOutcome;
 use crate::membership::{Membership, MembershipEntry};
-use crate::node::{NodeFault, fnv1a};
+use crate::node::{NodeFault, SnapshotTooLarge, fnv1a};
 use crate::output::{LEAST_CLIENTS, NodeOutput, OutputSizes};
 use crate::peer_codec::{
     AnswerCode, AppendEntry, AppendHead, AppendReply, MAX_TAIL, NotProposed, PeerMessage,
@@ -31,6 +31,8 @@ use crate::persistent::{
 use crate::service::{
     CoordinatedStop, MAX_COMMAND, RestoreRefused, ServicePart, SessionBounds, SnapshotFull,
 };
+use crate::snapshot::Section;
+use crate::snapshot_stream::write_stream;
 
 const CLUSTER: ClusterId = ClusterId([7; 32]);
 /// A client whose number is no server's anywhere.
@@ -126,6 +128,7 @@ fn settings(largest_frame: usize, reply: usize) -> PersistentConfig {
         snapshots: SnapshotConfig::default().with_every_entries(1 << 40),
         part_bytes: 64,
         parts: 1,
+        largest_snapshot: 1 << 30,
         output: OutputSizes::least(3, largest_frame).unwrap(),
     }
 }
@@ -1956,6 +1959,72 @@ fn bounds_with_a_reply_that_no_frame_holds_are_refused() {
     one.node.close().finish().unwrap();
     let opened = PersistentNode::open((one.disk.clone(), &dir), Echo::default(), &small);
     assert!(opened.err().is_some_and(|error| refused(&error)));
+}
+
+/// The largest snapshot that the bounds allow is the least limit, and one byte
+/// less is refused: in a configuration before the directory is touched, in a
+/// snapshot when it opens, and in a log as the bounds apply, each time.
+#[test]
+fn bounds_with_a_snapshot_above_the_limit_are_refused() {
+    let with = |reply, limit| {
+        let mut config = settings(LARGEST_FRAME, reply);
+        config.largest_snapshot = limit;
+        config
+    };
+    // 3 sessions, a window of 8, and one part of 64 bytes.
+    let least = |reply: u64| 20_712 + 3 * (44 + 8 * (13 + reply)) + 24 + 64;
+    let refused = |found: &SnapshotTooLarge, reply: u64| {
+        (found.bytes, found.most) == (Some(least(reply)), least(reply) - 1)
+    };
+    let (root, disk) = (Root::new(), Faulty::new());
+    let dir = root.server(1);
+    let made = PersistentNode::create((disk, &dir), Echo::default(), &with(16, least(16) - 1));
+    assert!(matches!(made, Err(PersistentError::LargestSnapshot(found)) if refused(&found, 16)));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    let dedup = settings(LARGEST_FRAME, 40).timed.container.dedup;
+    let bounds = SessionBounds::new(dedup).to_vec().unwrap();
+    let _ = One::new(with(16, least(16)));
+    let mut good = One::new(with(16, least(40)));
+    good.deposed(0, &[&bounds, &[]], 2);
+    assert!(good.node.stopped().is_none());
+    assert_eq!(good.applied(), 2);
+
+    let small = with(16, least(40) - 1);
+    let mut one = One::new(small.clone());
+    one.deposed(0, &[&bounds, &[]], 2);
+    for _ in 0..2 {
+        assert!(matches!(one.node.stopped(),
+            Some(NodeFault::LargestSnapshot(found)) if refused(found, 40)));
+        assert_eq!(one.applied(), 1);
+        one.node.close().finish().unwrap();
+        let at = (one.disk.clone(), &*one.root.server(1));
+        one.node = PersistentNode::open(at, Echo::default(), &small).unwrap();
+        let _ = one.tick();
+    }
+    // A server with room takes them, and its snapshot has them.
+    one.node.close().finish().unwrap();
+    let mut large = with(16, least(40));
+    large.snapshots = large.snapshots.with_every_entries(1);
+    let dir = one.root.server(1);
+    let at = (one.disk.clone(), &*dir);
+    one.node = PersistentNode::open(at, Echo::default(), &large).unwrap();
+    let _ = one.tick();
+    // What its store has is the stream, within the limit.
+    let store = &one.node.node().snapshots.as_ref().unwrap().store;
+    let info = store.latest().unwrap();
+    let read = store.read(&info).unwrap();
+    let sections: Vec<_> = read
+        .iter()
+        .map(|section| Section::new(section.kind, section.version, &section.bytes))
+        .collect();
+    let end = write_stream(&sections, &mut Vec::new()).unwrap();
+    assert_eq!((end.total, end.digest), (info.length, info.digest));
+    assert_eq!(end.membership, Membership::new(&[2, 3, 4], &[]).unwrap());
+    assert!(end.total <= large.largest_snapshot);
+    one.node.close().finish().unwrap();
+    let opened = PersistentNode::open((one.disk.clone(), &dir), Echo::default(), &small);
+    assert!(matches!(opened, Err(PersistentError::LargestSnapshot(found)) if refused(&found, 40)));
 }
 
 /// The least room for the clients is enough for the longest reply, and one
