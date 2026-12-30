@@ -324,6 +324,8 @@ fn a_contradicted_copy_keeps_the_token_of_its_datagram() {
             };
             f.gate.contradicted(0, staged);
         }
+        // One for each copy, before they are taken back and after it.
+        assert_eq!(f.gate.in_flight(), Some(2), "{contradicted}");
         f.cancel();
         let left = u64::from(contradicted);
         assert_eq!(f.gate.message_tokens(), Some(2 - left));

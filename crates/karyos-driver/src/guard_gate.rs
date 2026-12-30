@@ -2435,10 +2435,15 @@ impl LaneGate for GuardGate {
             frontier,
             ..
         } = state;
-        let found = heads.iter().enumerate().find_map(|(route, ring)| {
-            let head = ring.front()?;
+        let found = heads.iter_mut().enumerate().find_map(|(route, ring)| {
+            let head = ring.front_mut()?;
             let own = head.ticket == staged.ticket && seat.is_none_or(|seat| seat == route);
-            own.then_some((route, head.head.end))
+            own.then(|| {
+                // It was let through before if the socket had no room then. From here
+                // on it is in flight as one of unknown exposure, and only as that.
+                head.exposed = false;
+                (route, head.head.end)
+            })
         });
         if let Some((_, end)) = found {
             // This copy alone, not what is staged behind it. No hole by itself:

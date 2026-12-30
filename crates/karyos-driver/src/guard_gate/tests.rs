@@ -819,6 +819,36 @@ fn a_contradicted_report_stays_in_flight_until_a_reopen() {
     assert_eq!(f.gate.in_flight(), Some(0));
 }
 
+/// karyos#1746: on one path too, a copy that was let through before counts once when a
+/// later denial of it is contradicted: in the acknowledgement that comes before it is
+/// taken back, and until the reset. Its token stays. What is staged behind it is not
+/// in flight.
+#[test]
+fn a_blocked_copy_that_is_contradicted_later_counts_once() {
+    for contradicted in [false, true] {
+        let mut f = Fixture::new(1, Some(rate(1, 2)));
+        let (token, _, staged) = f.stage(0);
+        let _ = f.stage(0);
+        assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
+        close(&f.word);
+        assert_eq!(check(&mut f.gate, 0, &[token]), GateDecision::Deny);
+        f.gate.flushing(0);
+        if contradicted {
+            f.gate.contradicted(0, staged);
+        }
+        f.gate.between_gates();
+        let applied = f.cell.try_read().unwrap();
+        assert_eq!((applied.epoch, applied.in_flight), (3, 1));
+        f.gate.left(0, staged, Left::Returned);
+        f.gate.between_gates();
+        let left = u64::from(contradicted);
+        assert_eq!(f.cell.try_read().unwrap().in_flight, left);
+        assert_eq!(f.gate.message_tokens(), Some(2 - left));
+        f.reset(0, false);
+        assert_eq!(f.gate.in_flight(), Some(0));
+    }
+}
+
 impl Fixture {
     /// The walker's submission frontier, published by the gate from now on.
     fn frontier(&mut self) -> Arc<SubmissionFrontier> {
