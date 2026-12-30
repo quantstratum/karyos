@@ -25,8 +25,9 @@
 //!   start of the lowest position no copy of which was submitted yet, or
 //!   that a rewind or an abort holds back); `unknown_hi`, the highest end
 //!   that may have left unproven or that no first send will take;
-//!   `sent_hi`, the highest end that may have left at all (submitted, or
-//!   in `unknown_hi`), which a later route's submission can put above
+//!   `sent_hi`, the highest end that may have left at all (submitted, in
+//!   `unknown_hi`, or a copy that may have left while another route holds
+//!   one), which one route's copy can put above
 //!   `resolved`; and `staged_hi`. A position whose last copy left with none submitted is a
 //!   hole: `Unknown` if a copy may have left, held back if a rewind stages
 //!   it again or an abort means it never leaves, `Unknown` otherwise (a
@@ -378,7 +379,11 @@ struct LaneFrontier {
     published: Option<Frontier>,
     /// The final word was set.
     finished: bool,
-    /// Over several destinations, the highest end that may have left to any.
+    /// The highest end of a copy that may have left. It counts at once, while
+    /// another route still holds a copy: the lane can be final before that one is
+    /// taken back (karyos#1730). No hole by itself: the other copy can still be
+    /// submitted. Over several destinations a proven copy counts too, and the
+    /// final word needs it.
     left_hi: u64,
     /// Over several destinations, what decides instead of the charges.
     proof: Option<Box<LaneProof>>,
@@ -1515,9 +1520,8 @@ impl GuardGate {
                 let GateHead { start, end, .. } = entry.head;
                 let fate = if entry.exposed {
                     frontier.unpaid.take(start, end);
-                    if self.seats.is_some() {
-                        frontier.may_have_left(end);
-                    }
+                    // Not `may_have_left`: another path can still submit it.
+                    frontier.left_hi = frontier.left_hi.max(end);
                     Fate::MaybeSent
                 } else {
                     Fate::Unsent
@@ -2058,6 +2062,7 @@ impl GuardGate {
             }
             let GateHead { start, end, .. } = entry.head;
             state.frontier.unpaid.take(start, end);
+            state.frontier.left_hi = state.frontier.left_hi.max(end);
             if let Some(charge) = state
                 .charges
                 .iter_mut()
@@ -2370,6 +2375,9 @@ impl LaneGate for GuardGate {
             if seat.is_some() {
                 frontier.may_have_left(end);
             }
+        }
+        if how == Left::Unknown {
+            frontier.left_hi = frontier.left_hi.max(end);
         }
         // Of unknown exposure, it may as well not have left.
         if how == Left::Submitted {

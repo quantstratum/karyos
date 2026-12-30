@@ -22,7 +22,7 @@ use karyos_protocol::network::{Alias, Datagram, TermParams, classify};
 use karyos_sys::log_buffer::AppendOptions;
 
 use super::super::super::{EndpointId, Half};
-use super::super::testing::{TestLog, outbound_routed, outbound_routed_joined};
+use super::super::testing::{TestLog, outbound, outbound_routed, outbound_routed_joined};
 use super::super::{GuardSpec, Outbound};
 use crate::agents::test_backend::Scripted;
 
@@ -217,6 +217,69 @@ fn every_datagram_goes_on_both_paths_once() {
     assert_eq!(sender.counters(1).unwrap().skipped, 0);
     let frontier = outbound.readers()[0].sent_position();
     assert_eq!(frontier, 3 * FRAME);
+}
+
+/// karyos#1738: the bytes of a datagram count once, as the datagram does, with
+/// one path or two, and also when only one of the two took a copy. A datagram
+/// that no path took adds nothing.
+#[test]
+fn the_bytes_of_a_datagram_count_once_over_both_paths() {
+    let messages = |log: &mut TestLog| {
+        for size in [1000_usize, 40, 200] {
+            let _ = log.publications[0]
+                .append(&vec![1; size], AppendOptions::default())
+                .unwrap();
+            // Each its own datagram.
+            let _ = log.publications[0]
+                .append(&[2; 1300], AppendOptions::default())
+                .unwrap();
+        }
+    };
+    let ((_, mut half), observer, one_seen) = path(1, 0);
+    sent(&observer, 16);
+    let to = SocketAddr::from(([127, 0, 0, 1], 41_000));
+    let (mut one, mut log) = outbound(EndpointId(1), ALIAS, to, TERM, 1, false);
+    messages(&mut log);
+    let Half::Tx(tx) = &mut half else {
+        panic!("not a TX half");
+    };
+    for now in 0..8 {
+        let _ = one.serve(tx, BUDGET, None, now).unwrap();
+    }
+    let on_the_wire = |seen: &Seen| {
+        let seen = seen.lock().unwrap();
+        let bytes: usize = seen.iter().map(Vec::len).sum();
+        (seen.len(), u64::try_from(bytes).unwrap())
+    };
+    let (datagrams, bytes) = on_the_wire(&one_seen);
+    assert_eq!(datagrams, 6);
+    let expected = (one.counters().staged, one.counters().bytes);
+    assert_eq!(expected, (6, bytes));
+
+    for withheld in [0, 2] {
+        let (a, observer_a, seen_a) = path(1, 0);
+        let (b, observer_b, seen_b) = path(2, 0);
+        sent(&observer_a, 16);
+        sent(&observer_b, 16);
+        let mut halves = vec![a, b];
+        let (mut two, mut log) = routed(0);
+        messages(&mut log);
+        for route in 0..2 {
+            two.withhold_route(route, u32::MAX);
+        }
+        let _ = two.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
+        assert_eq!((two.counters().staged, two.counters().bytes), (0, 0));
+        two.withhold_route(0, 0);
+        two.withhold_route(1, withheld);
+        for now in 1..9 {
+            let _ = two.serve_routes(&mut halves, BUDGET, None, now).unwrap();
+        }
+        assert_eq!(on_the_wire(&seen_a), (6, bytes));
+        let skipped = usize::try_from(withheld).unwrap();
+        assert_eq!(on_the_wire(&seen_b).0, 6 - skipped);
+        let counted = (two.counters().staged, two.counters().bytes);
+        assert_eq!(counted, expected, "withheld {withheld}");
+    }
 }
 
 /// karyos#1619: the first sends name the endpoints that took DATA, once:

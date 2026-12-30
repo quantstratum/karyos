@@ -11321,13 +11321,7 @@ impl<T: StreamTerms> SenderRole<T> {
                     promote_sessions(&mut self.sessions, &mut self.deferred_sessions, outbound);
                     // What serving it would bring up to date (karyos#1594).
                     outbound.lapse_destinations(now);
-                    if outbound.needs_reset() {
-                        for (held, half) in halves.iter() {
-                            if let Half::Tx(tx) = half {
-                                outbound.reset_done(*held, tx.capabilities().epoch);
-                            }
-                        }
-                    }
+                    outbound.resets_seen(halves, now);
                 }
                 let _ = self.serve_removal(halves, place, now);
                 continue;

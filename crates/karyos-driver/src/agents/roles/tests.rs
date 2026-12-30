@@ -8238,6 +8238,9 @@ mod trusted_guard_close;
 /// destinations (karyos#1702).
 mod guarded_destinations;
 
+/// A reset that comes once a publication lost its session (karyos#1731).
+mod reset_after_session;
+
 /// The completions come before everything that closes or sends (karyos#1588).
 mod completion_order;
 
