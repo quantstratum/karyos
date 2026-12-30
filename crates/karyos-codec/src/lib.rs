@@ -6,6 +6,10 @@
 //! top-level groups of fixed entries, bounded variable fields and validated
 //! UTF-8, with typed errors.
 //!
+//! - **Tail.** A template may end with one bytes field that takes the rest
+//!   of the message and has no length of its own (ADR-0152):
+//!   [`Decoder::tail`] and [`Encoder::tail`] take the coder by value, in
+//!   place of `finish`, so nothing can follow it.
 //! - **Decoding.** [`Decoder::new`] checks the envelope against one
 //!   supported [`Template`] and the input's length, then hands out the
 //!   fixed block, the groups and the variable fields in schema order;
@@ -490,6 +494,32 @@ impl<'a> Decoder<'a> {
         core::str::from_utf8(bytes).map_err(|_| CodecError::InvalidUtf8 { field })
     }
 
+    /// The tail, `min` to `max` bytes: every byte left of the message. It
+    /// is the last field, so it takes the decoder in place of
+    /// [`Decoder::finish`]. A schema with a tail has no variable field
+    /// before it.
+    ///
+    /// # Errors
+    ///
+    /// [`CodecError::LengthOutOfRange`].
+    pub fn tail(self, field: &'static str, min: usize, max: usize) -> Result<&'a [u8], CodecError> {
+        let available = self.buf.len();
+        let value = self
+            .buf
+            .get(self.cursor..)
+            .ok_or_else(|| truncated(self.cursor, available))?;
+        let length = value.len();
+        if length < min || length > max {
+            return Err(CodecError::LengthOutOfRange {
+                field,
+                length,
+                min,
+                max,
+            });
+        }
+        Ok(value)
+    }
+
     /// Checks the message ends where its last field does.
     ///
     /// # Errors
@@ -691,6 +721,47 @@ impl<'a> Encoder<'a> {
         self.put(start, value)?;
         self.cursor = end(start, length, available)?;
         Ok(())
+    }
+
+    /// Writes the tail, `min` to `max` bytes, as `parts` one after the
+    /// other, then `message_length`, and returns that length. The tail is
+    /// the last field, so it takes the encoder in place of
+    /// [`Encoder::finish`]. The whole length and the capacity are checked
+    /// before the first byte is copied.
+    ///
+    /// # Errors
+    ///
+    /// [`CodecError::LengthOutOfRange`], [`CodecError::Truncated`] and
+    /// [`CodecError::MessageLength`] above the template's maximum.
+    pub fn tail(
+        mut self,
+        field: &'static str,
+        min: usize,
+        max: usize,
+        parts: &[&[u8]],
+    ) -> Result<usize, CodecError> {
+        let length = parts
+            .iter()
+            .try_fold(0usize, |sum, part| sum.checked_add(part.len()))
+            .unwrap_or(usize::MAX);
+        if length < min || length > max {
+            return Err(CodecError::LengthOutOfRange {
+                field,
+                length,
+                min,
+                max,
+            });
+        }
+        let available = self.buf.len();
+        let last = end(self.cursor, length, available)?;
+        if last > available {
+            return Err(truncated(last, available));
+        }
+        for part in parts {
+            self.put(self.cursor, part)?;
+            self.cursor = end(self.cursor, part.len(), available)?;
+        }
+        self.finish()
     }
 
     /// Writes `message_length`, last, and returns it.
