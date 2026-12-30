@@ -436,6 +436,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// which seals their streams with `ImageRetired`. `false` when this driver
     /// has no such subscription, also once its last handle was given back.
     ///
+    /// What [`EmbeddedDriver::await_network_images`] asked for ends with the last
+    /// handle that this API gave, and not before.
+    ///
     /// With `true` for the last handle the driver ends the removal. The command
     /// ring of the receiver may have taken only a part of it, for a
     /// channel with `paths`: [`EmbeddedDriver::do_work`] then posts the rest as
@@ -451,9 +454,12 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         subscription: NetworkSubscription,
     ) -> Result<bool, DriverError> {
         let removed = self.unsubscribe_network(subscription)?;
-        // Its awaiting entry goes with it (ADR-0100 decision 5): a cell
-        // registered for it and not placed yet ends at `Installed`, and one
-        // placed is withdrawn now.
+        // The awaiting entry is the key's, and goes with its last handle here
+        // (ADR-0100 decision 5, karyos#1788): a cell registered for it and not
+        // placed yet ends at `Installed`, and one placed is withdrawn now.
+        if self.holds_in_process(subscription) {
+            return Ok(removed);
+        }
         if let Some(index) = self
             .embedded_awaiting
             .iter()
@@ -466,19 +472,42 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         Ok(removed)
     }
 
+    /// Whether a handle of `subscription` that this API gave is still held. A
+    /// client of the driver can hold the same key: its handles have awaiting
+    /// entries of their own.
+    fn holds_in_process(&self, subscription: NetworkSubscription) -> bool {
+        let clients = self
+            .net_owned
+            .iter()
+            .filter(|owned| {
+                matches!(owned.owned, super::client::Owned::Subscription { handle, .. }
+                    if handle == subscription)
+            })
+            .count();
+        self.net
+            .as_ref()
+            .is_some_and(|net| net.subscription_handles(subscription) > clients)
+    }
+
     /// Makes `subscription` await its images as `role` (ADR-0100 decisions
     /// 1 to 3, for an in-process subscription of the embedded API): each
     /// image of its key built from now on gets a reader cell of `role` at
     /// its join on every lane, which [`EmbeddedDriver::subscribe_image_of`]
     /// adopts, so the reader starts at the image's first position whatever
     /// the image received before. A required cell bounds the image's
-    /// consumption at the join until it is adopted, the subscription is
-    /// removed, or `image_join_deadline` passes. Calling it again for the
-    /// same subscription changes nothing.
+    /// consumption at the join until it is adopted, the last handle is
+    /// removed, or `image_join_deadline` passes.
+    ///
+    /// One call covers every handle of the same stream on the same address that
+    /// this API gave, as they are equal, and holds until
+    /// [`EmbeddedDriver::remove_network_subscription`] took the last of them.
+    /// Calling it again for one of them changes nothing, the role included.
     ///
     /// # Errors
     ///
-    /// [`DriverError::NetworkUnavailable`] for a driver without a network.
+    /// [`DriverError::NetworkUnavailable`] for a driver without a network, and
+    /// [`DriverError::UnknownNetworkSubscription`] for a subscription whose last
+    /// handle that this API gave was removed: nothing is kept for it.
     pub fn await_network_images(
         &mut self,
         subscription: NetworkSubscription,
@@ -486,6 +515,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ) -> Result<(), DriverError> {
         if self.net.is_none() {
             return Err(DriverError::NetworkUnavailable);
+        }
+        if !self.holds_in_process(subscription) {
+            return Err(DriverError::UnknownNetworkSubscription);
         }
         if self
             .embedded_awaiting

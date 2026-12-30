@@ -560,6 +560,11 @@ impl<T: StreamTerms> SenderRole<T> {
 
 #[cfg(test)]
 impl<T: StreamTerms> ReceiverRole<T> {
+    /// What the receiver was told of SOLICIT endpoints, in order (tests).
+    pub(crate) fn solicit_heard(&self) -> &[(EndpointId, i32, Option<EndpointId>)] {
+        &self.solicit_heard
+    }
+
     /// The local authenticated publication aliases bound (tests).
     pub(crate) fn published_bound(&self) -> usize {
         self.published_auth.len()

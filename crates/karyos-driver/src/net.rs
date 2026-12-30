@@ -762,6 +762,11 @@ struct ReopenRetry {
     last_try_at: u64,
     /// Pause (ns) before the next attempt, doubling from 10 ms to 1 s.
     pause_ns: u64,
+    /// The paths that have the news of a SOLICIT endpoint, first path first: the
+    /// next cycle goes on with the rest, and news that changes starts again
+    /// (karyos#1787). A control group is the endpoint of one path, and needs none
+    /// of it.
+    told: [bool; MAX_PATHS],
 }
 
 const REOPEN_RETRY_INITIAL_NS: u64 = 10_000_000;
@@ -786,6 +791,7 @@ impl Reopen {
             clear_pending: true,
             last_try_at: now,
             pause_ns: before.map_or(REOPEN_RETRY_INITIAL_NS, next_reopen_pause),
+            told: [false; MAX_PATHS],
         });
     }
 
@@ -806,6 +812,13 @@ impl Reopen {
         }
     }
 
+    /// A new endpoint is open: it is news for every path.
+    fn opened(&mut self) {
+        if let Some(retry) = &mut self.retry {
+            retry.told = [false; MAX_PATHS];
+        }
+    }
+
     /// What the receiver has to be told, if anything: the new endpoint `held`,
     /// or once that there is none.
     fn news(&self, held: Option<EndpointId>) -> Option<Option<EndpointId>> {
@@ -822,7 +835,10 @@ impl Reopen {
                 self.backoff = Some((retry.pause_ns, now));
                 self.retry = None;
             }
-            Some(retry) => retry.clear_pending = false,
+            Some(retry) => {
+                retry.clear_pending = false;
+                retry.told = [false; MAX_PATHS];
+            }
             None => {}
         }
     }
@@ -1968,6 +1984,33 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             posted += 1;
         }
         posted
+    }
+
+    /// What the Shared receiver was told of the SOLICIT endpoint of
+    /// `stream_id`: each command's path and endpoint, in order (tests;
+    /// karyos#1787).
+    #[cfg(test)]
+    pub(crate) fn solicit_heard(&self, stream_id: i32) -> Vec<(EndpointId, Option<EndpointId>)> {
+        let Agents::Shared(agents) = &self.agents else {
+            return Vec::new();
+        };
+        let heard = agents.solicit_heard().iter();
+        heard
+            .filter(|(_, stream, _)| *stream == stream_id)
+            .map(|(path, _, from)| (*path, *from))
+            .collect()
+    }
+
+    /// A cycle of the Shared receiver alone at `now`, as one on its own thread
+    /// has between two steps of the conductor (tests; karyos#1787).
+    #[cfg(test)]
+    pub(crate) fn receiver_cycle(&mut self, now: u64) {
+        if let Agents::Shared(agents) = &mut self.agents {
+            let _ = agents
+                .receiver
+                .do_work(&mut self.shared_halves.receiver, now)
+                .unwrap();
+        }
     }
 
     /// The local authenticated publication aliases the Shared receiver
@@ -3412,6 +3455,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             let Some(path_index) = item.slot.checked_add(1) else {
                 continue;
             };
+            // Its `AddSubscription` had the present SOLICIT endpoint, or that
+            // there is none: no news for it (karyos#1787).
+            if let Some(retry) = &mut entry.solicit_reopen.retry
+                && let Some(told) = retry.told.get_mut(path_index)
+            {
+                *told = true;
+            }
             if let Some(admitted) = entry.control_admitted.get_mut(path_index) {
                 *admitted = Some(opened.control.map(|(_, group)| group));
             }
@@ -3686,7 +3736,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             return;
         }
         let (stream_id, v6) = (entry.stream_id, entry.solicit_v6);
-        let paths = path_endpoints(entry.endpoint, &entry.later);
+        // By place, which a path keeps while others are still to open.
+        let mut paths = [Some(entry.endpoint); MAX_PATHS];
+        for (path, later) in paths.iter_mut().skip(1).zip(entry.later) {
+            *path = later;
+        }
         if reopen.due(now, solicit) {
             let any = if v6 {
                 IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
@@ -3696,22 +3750,34 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             solicit = self.hold_solicit_endpoint(SocketAddr::new(any, 0));
             if solicit.is_none() {
                 reopen.refused(now);
+            } else {
+                reopen.opened();
             }
         }
-        if let Some(solicit_from) = reopen.news(solicit) {
-            // Every path, also after one that found no room.
-            let posted = paths.fold(true, |posted, endpoint| {
-                let post = self
-                    .links
-                    .receiver
-                    .post(|reply| AgentCommand::SetSolicitEndpoint {
-                        reply,
-                        endpoint,
-                        stream_id,
-                        solicit_from,
-                    });
-                posted && post.is_ok()
-            });
+        if let Some(solicit_from) = reopen.news(solicit)
+            && let Some(retry) = &mut reopen.retry
+        {
+            // Every path once, also after one that found no room: a ring with
+            // less room than there are paths takes them over some cycles.
+            let mut posted = true;
+            for (endpoint, told) in paths.iter().zip(&mut retry.told) {
+                let Some(endpoint) = *endpoint else {
+                    continue;
+                };
+                if !*told {
+                    let post = self
+                        .links
+                        .receiver
+                        .post(|reply| AgentCommand::SetSolicitEndpoint {
+                            reply,
+                            endpoint,
+                            stream_id,
+                            solicit_from,
+                        });
+                    *told = post.is_ok();
+                }
+                posted &= *told;
+            }
             if posted {
                 reopen.told(now, solicit_from);
             }
@@ -4130,6 +4196,26 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         if self.remove_subscription(subscription).is_err() {
             self.pending_unsubscribe.push(subscription);
         }
+    }
+
+    /// The handles of `subscription` that are held: none once its removal has
+    /// begun, and not those whose removal waits for room in the ring.
+    pub(crate) fn subscription_handles(&self, subscription: NetworkSubscription) -> usize {
+        let users = self
+            .subscriptions
+            .iter()
+            .find(|entry| {
+                !entry.removing
+                    && (entry.endpoint, entry.stream_id)
+                        == (subscription.endpoint, subscription.stream_id)
+            })
+            .map_or(0, |entry| entry.users);
+        let leaving = self
+            .pending_unsubscribe
+            .iter()
+            .filter(|leaving| **leaving == subscription)
+            .count();
+        users.saturating_sub(leaving)
     }
 
     /// Unsubscriptions waiting for room in the receiver's ring.
@@ -5906,8 +5992,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
             self.note_failed_controls(now);
         }
-        // Before the news of a SOLICIT endpoint, which starts at the first path in
-        // each cycle and can take all the room of a small ring every time.
+        // Before the news of a SOLICIT endpoint, which can take all the room of a
+        // small ring in more than one cycle.
         self.finish_removals();
         self.reopen_controls(now);
         // A send endpoint no publication holds any more retires; one not
