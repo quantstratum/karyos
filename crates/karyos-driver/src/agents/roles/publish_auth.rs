@@ -571,9 +571,9 @@ impl PublicationAuth {
             return false;
         };
         match entry.slot {
-            Some((recorded, _)) if recorded != verified.register.receiver.receiver_boot_id => {
-                self.boots.can_retire(entry.receiver_id, recorded)
-            }
+            Some((recorded, _)) if recorded != verified.register.receiver.receiver_boot_id => self
+                .boots
+                .can_retire(entry.receiver_id, recorded, verified.file_epoch),
             _ => true,
         }
     }
@@ -826,6 +826,12 @@ impl PublicationAuth {
             bind,
             receiver_id,
         };
+        // A REGISTER under a new boot id retired this one (ADR-0130 decision
+        // 4): no setup of it is answered. Its controls count until the new
+        // one binds, since a REGISTER ends no membership.
+        if self.boots.is_retired(receiver_id, boot) {
+            return Err(AuthReason::Retired);
+        }
         // A boot id already bound to another nonce would need a new
         // domain 1 key, which only a new binding derives: dropped, so a
         // replayed RSP_SETUP of the bound boot id cannot move the session
@@ -1123,6 +1129,26 @@ mod tests {
             open(&mut auth, &challenge(&file, [2, 2], [7, 7])).unwrap_err(),
             AuthReason::Rebind
         );
+    }
+
+    /// The three moments of a new boot id (ADR-0118): a REGISTER retires
+    /// the last one, whose setups are refused from then on; its controls
+    /// count until the new one binds, and not after.
+    #[test]
+    fn the_controls_of_a_retired_boot_id_count_until_the_next_binding() {
+        let file = pairwise(1, '2');
+        let mut auth = publication(&[&file]);
+        let old = challenge(&file, [1, 1], [9, 9]);
+        assert!(open(&mut auth, &old).is_ok());
+        let mut old_sealer = receiver_sealer(&file, [1, 1]);
+        assert!(auth.boots.retire(66, [1, 1], 1));
+        assert_eq!(open(&mut auth, &old).unwrap_err(), AuthReason::Retired);
+        let before = sm(&mut old_sealer, &status([1, 1]));
+        assert!(open(&mut auth, &before).is_ok());
+        assert!(open(&mut auth, &before).is_err(), "once");
+        assert!(open(&mut auth, &challenge(&file, [2, 2], [8, 8])).is_ok());
+        let after = sm(&mut old_sealer, &status([1, 1]));
+        assert_eq!(open(&mut auth, &after).unwrap_err(), AuthReason::Tag);
     }
 
     /// The pairwise key of another receiver, 67.
