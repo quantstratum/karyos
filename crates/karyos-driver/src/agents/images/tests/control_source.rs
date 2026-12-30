@@ -463,6 +463,38 @@ fn an_unsubscribed_declared_path_keeps_no_image_of_a_lost_control_endpoint() {
     }
 }
 
+/// The same if that declared path expires: no PATH_HB comes for
+/// `path_liveness_timeout`, which is far less than the image's own here.
+#[test]
+fn an_expired_declared_path_keeps_no_image_of_a_lost_control_endpoint() {
+    let (mut rig, _b) = Rig::new(Setup {
+        alias_quarantine: Some(50 * MS),
+        tune: Some(|config| {
+            config.image_liveness_timeout = 100_000_000_000;
+            config.idle_image_timeout = 100_000_000_000;
+            config.path_heartbeat_interval = 50_000_000_000;
+        }),
+        ..plain()
+    });
+    let slot = established(&mut rig);
+    let _ = rig.second_path(&declared(), announce(65_536), None);
+    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+    let _ = sources(&mut rig);
+    let _ = fail_control(&mut rig);
+    let failed = rig.solicit.unwrap();
+    tell(&mut rig, failed, ControlNews::Lost);
+    let closed = |rig: &Rig| rig.agents.receiver.counters().images_closed_control_lost;
+    for second in 1..=11 {
+        assert_eq!(closed(&rig), u64::from(second > 10), "after {second} s");
+        rig.now += 1_000_000_000;
+        rig.round(true);
+    }
+    assert_eq!(closed(&rig), 1);
+    let before = installed(&rig);
+    let _ = replace_control(&mut rig, SocketAddr::from(([127, 0, 0, 1], 0)));
+    rig.until(true, |rig| installed(rig) > before);
+}
+
 /// DATA names no publication, so the SOLICIT it causes goes out, and the ANSWER
 /// decides: that of the image whose control endpoint is lost is refused, once per
 /// holdoff, and that of another publisher on the alias gets its image.

@@ -5050,7 +5050,11 @@ impl<T: StreamTerms> ReceiverRole<T> {
             Refill::Failed => self.count(|c| &mut c.nak_delay_refill_failures),
         }
         let mut index = 0usize;
-        while let Some(image) = self.images.get(index) {
+        while index < self.images.len() {
+            let _ = self.end_without_path(index);
+            let Some(image) = self.images.get(index) else {
+                break;
+            };
             // An image stays while any of its bound paths' endpoints still
             // subscribes its stream (RP-2: removing one path's subscription
             // does not retire an image another path keeps).
