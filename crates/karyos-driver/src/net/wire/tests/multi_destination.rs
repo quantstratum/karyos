@@ -356,6 +356,48 @@ fn a_reopened_list_keeps_each_key(layout: &Layout) {
         seen == 4
     });
     assert!(delivered, "{class}: {seen} of {sent}");
+
+    // Without its last destination, and opened again with none, it is still a
+    // protected list: it takes no address without its receiver (karyos#1752).
+    publisher.remove_network_destination(&handle, kept).unwrap();
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        drivers[0]
+            .network_removed_destinations(&handle)
+            .iter()
+            .any(|removal| removal.destination == kept)
+    }));
+    drop(next);
+    let Closed::Now { epoch } = publisher.close_guard(guard, 3).unwrap() else {
+        panic!("not closed");
+    };
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        drivers[0].seal_reason(lane) == Ok(Some(karyos_sys::log_buffer::SealReason::GuardClosed))
+    }));
+    let _ = publisher.reopen_guard(guard, epoch, epoch).unwrap();
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        match drivers[0].publication(lane) {
+            Err(DriverError::GuardSealed { .. } | DriverError::QuarantinedAlias { .. }) => false,
+            other => other.map(|_| true).unwrap(),
+        }
+    }));
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        drivers[0].network_publication_state(&handle)
+            == Some(crate::net::NetworkPublicationState::Active)
+    }));
+    // The answers of the two removals, which the reopen kept.
+    assert_eq!(publisher.take_network_destination_changes(&handle).len(), 2);
+    for address in [gone, kept] {
+        assert_eq!(
+            publisher.add_network_destination(&handle, address),
+            Err(DriverError::DestinationReceiverRequired),
+            "{class}"
+        );
+        assert_eq!(
+            posted_addition(&mut publisher, &handle, address),
+            DestinationChange::ReceiverRequired,
+            "{class}"
+        );
+    }
 }
 
 #[test]

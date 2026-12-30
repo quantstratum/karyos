@@ -4736,7 +4736,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .and_then(|entry| entry.channel.as_ref())
             .is_some_and(|channel| {
                 channel.auth.is_some()
-                    && (!channel.destinations.is_empty() || channel.registration.is_some())
+                    && (channel.destinations.is_some() || channel.registration.is_some())
             });
         if add && unkeyed {
             return Err(DriverError::DestinationReceiverRequired);
