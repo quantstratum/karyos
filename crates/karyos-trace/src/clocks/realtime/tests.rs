@@ -597,50 +597,24 @@ fn a_loss_without_a_neighbour_reaches_as_far_as_the_evidence() {
     assert_eq!(ask(snapshot(&[], 4, Some(449)), 1, 1), lost);
 }
 
-/// What a consumer reads of an export, one after the other.
-#[derive(Clone, Copy)]
-enum Reply<'a> {
-    Page {
-        records: &'a [NumberedRecord],
-        next: u64,
-        head: u64,
-        covered_to: Option<u64>,
-    },
-    /// The agent reports the end of this driver.
-    Gone,
-    /// The agent serves another driver now.
-    Replaced,
-}
-
-/// The snapshot of a consumer that read `replies` about [`DRIVER`], by the rule
-/// of the module: with a rest unread it closes at the highest head it saw.
-fn collected(replies: &[Reply<'_>], low: i128, high: i128) -> Answer {
-    let mut held = Vec::new();
-    let mut seen = 0;
-    let (mut cursor, mut covered, mut collection) = (0, None, Collection::Running);
-    for reply in replies {
-        match *reply {
-            Reply::Page {
-                records,
-                next,
-                head,
-                covered_to,
-            } => {
-                held.extend_from_slice(records);
-                (cursor, covered) = (next, covered_to);
-                seen = head.max(seen);
-            }
-            Reply::Gone | Reply::Replaced => collection = Collection::Ended,
-        }
+/// A page of [`DRIVER`] with `records`, from `from` up to `next` of `head`.
+fn page(
+    records: &[NumberedRecord],
+    from: u64,
+    next: u64,
+    head: u64,
+    covered_to: u64,
+) -> EvidencePage<'_> {
+    EvidencePage {
+        version: REALTIME_EVIDENCE_VERSION,
+        instance: DRIVER,
+        from,
+        next,
+        head,
+        covered_to: Some(covered_to),
+        collection: Collection::Running,
+        records,
     }
-    if collection == Collection::Ended && cursor < seen {
-        (cursor, covered) = (seen, None);
-    }
-    let snapshot = RealtimeSnapshot {
-        collection,
-        ..snapshot(&held, cursor, covered)
-    };
-    ask(snapshot, low, high)
 }
 
 /// The driver disappears or is replaced between two pages: the consumer knows
@@ -648,30 +622,101 @@ fn collected(replies: &[Reply<'_>], low: i128, high: i128) -> Answer {
 #[test]
 fn a_rest_that_was_never_read_is_lost_and_not_missing() {
     let records = history();
-    let ended = Err(RealtimeUnavailable::Missing(Missing::CollectionEnded));
+    let missing = |why| Err(RealtimeUnavailable::Missing(why));
     let lost = Err(RealtimeUnavailable::ExportLost);
-    let page = |from: usize, to: usize, covered_to| Reply::Page {
-        records: &records[from..to],
-        next: to as u64,
-        head: 4,
-        covered_to: Some(covered_to),
-    };
-    let (first, second, rest) = (page(0, 1, 199), page(1, 2, 299), page(2, 4, 449));
-    // While the driver runs, the rest can still come.
+    let mut pages = RealtimePages::new(DRIVER);
     let pending = Err(RealtimeUnavailable::Pending);
-    assert_eq!(collected(&[first, second], 350, 350), pending);
-    for end in [Reply::Gone, Reply::Replaced] {
-        let unread = [first, second, end];
-        assert!(collected(&unread, 210, 220).is_ok());
-        assert_eq!(collected(&unread, 300, 300), lost);
-        assert_eq!(collected(&unread, 350, 350), lost);
+    assert_eq!(ask(pages.snapshot(), 210, 220), pending);
+    pages.add(&page(&records[..1], 0, 1, 4, 199)).unwrap();
+    // The highest head counts, whatever the last page says.
+    pages.add(&page(&records[1..2], 1, 2, 3, 299)).unwrap();
+    // While the driver runs, the rest can still come.
+    assert_eq!(pages.cursor(), 2);
+    assert_eq!(ask(pages.snapshot(), 350, 350), pending);
+    let mut whole = pages.clone();
+    whole.add(&page(&records[2..], 2, 4, 4, 449)).unwrap();
+
+    let gone: fn(&mut RealtimePages) = RealtimePages::driver_ended;
+    // Another driver answers: its page is refused, and says that this one has
+    // ended.
+    let replaced: fn(&mut RealtimePages) = |pages| {
+        let other = EvidencePage {
+            instance: [1, 2],
+            ..page(&[], 0, 0, 0, 0)
+        };
+        let before = pages.clone();
+        assert_eq!(pages.add(&other), Err(PageError::Instance));
+        assert_eq!(*pages, before);
+        pages.driver_ended();
+    };
+    for (end, why) in [
+        (gone, Missing::CollectionEnded),
+        (replaced, Missing::CollectionEnded),
+        (RealtimePages::close, Missing::CollectionClosed),
+    ] {
+        let mut unread = pages.clone();
+        end(&mut unread);
+        let snapshot = unread.snapshot();
+        assert_eq!((snapshot.cursor, snapshot.covered_to), (4, None));
+        assert!(ask(snapshot, 210, 220).is_ok());
+        assert_eq!(ask(snapshot, 300, 300), lost);
+        assert_eq!(ask(snapshot, 350, 350), lost);
         // How far the unread records reach is not known.
-        assert_eq!(collected(&unread, 9_000, 9_000), lost);
+        assert_eq!(ask(snapshot, 9_000, 9_000), lost);
         // Read whole, the cursor and its coverage stay as they are.
-        let whole = [first, second, rest, end];
-        assert!(collected(&whole, 400, 400).is_ok());
-        assert_eq!(collected(&whole, 450, 450), ended);
+        let mut whole = whole.clone();
+        end(&mut whole);
+        let snapshot = whole.snapshot();
+        assert_eq!((snapshot.cursor, snapshot.covered_to), (4, Some(449)));
+        assert!(ask(snapshot, 400, 400).is_ok());
+        assert_eq!(ask(snapshot, 450, 450), missing(why));
     }
+}
+
+/// A page that does not go on from the ones before it changes nothing.
+#[test]
+fn a_page_that_does_not_go_on_is_refused() {
+    let records = history();
+    let mut pages = RealtimePages::new(DRIVER);
+    pages.add(&page(&records[..2], 0, 2, 4, 299)).unwrap();
+    let good = page(&records[2..], 2, 4, 4, 449);
+    for (bad, why) in [
+        (
+            EvidencePage { version: 2, ..good },
+            PageError::Version { version: 2 },
+        ),
+        (
+            EvidencePage { from: 3, ..good },
+            PageError::From { from: 3, cursor: 2 },
+        ),
+        // A record past the page, one before it, and numbers that go back.
+        (EvidencePage { next: 3, ..good }, PageError::Order),
+        (page(&records[1..], 2, 4, 4, 449), PageError::Order),
+        (page(&[], 2, 1, 4, 199), PageError::Order),
+        (EvidencePage { head: 3, ..good }, PageError::Order),
+        (
+            page(&[records[3], records[2]], 2, 4, 4, 449),
+            PageError::Order,
+        ),
+    ] {
+        let before = pages.clone();
+        assert_eq!(pages.add(&bad), Err(why));
+        assert_eq!(pages, before);
+    }
+    // The page that reaches the end says so, and no page follows it.
+    let last = EvidencePage {
+        collection: Collection::Ended,
+        ..good
+    };
+    pages.add(&last).unwrap();
+    pages.close();
+    assert_eq!(pages.snapshot().collection, Collection::Ended);
+    assert_eq!(
+        pages.add(&page(&[], 4, 4, 4, 449)),
+        Err(PageError::Over {
+            collection: Collection::Ended
+        })
+    );
 }
 
 #[test]

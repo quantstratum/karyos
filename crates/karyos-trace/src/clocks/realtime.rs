@@ -32,7 +32,8 @@
 //!   the export named as the next one of this driver. When the collection ends,
 //!   or the consumer closes it, before the consumer has read up to there, the
 //!   cursor is that number and `covered_to` is `None`: the records in between
-//!   existed, so their time is lost and not missing.
+//!   existed, so their time is lost and not missing. [`RealtimePages`] takes the
+//!   pages of an export and gives the snapshot by this rule.
 //! - **What it does not say.** `CLOCK_REALTIME` is what that kernel said. It
 //!   is no statement about UTC. The evidence assumes that no clock is set
 //!   while the driver's detector starts, and that afterwards the kernel's
@@ -43,6 +44,10 @@
 //! (`karyos_protocol::realtime`), and [`RealtimeRecord::decode`] reads their
 //! words. The management agent's request `trace-calibrations` delivers them. The API may
 //! still change in alpha.
+
+mod pages;
+
+pub use pages::{EvidencePage, PageError, RealtimePages};
 
 use karyos_protocol::realtime;
 pub use karyos_protocol::realtime::{

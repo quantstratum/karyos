@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The snapshot of a consumer that reads the evidence in pages.
+
+use super::{Collection, NumberedRecord, REALTIME_EVIDENCE_VERSION, RealtimeSnapshot};
+
+/// One page of an export of a driver's evidence, as the management agent's
+/// request `trace-calibrations` gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvidencePage<'a> {
+    /// The version of the evidence.
+    pub version: u64,
+    /// The driver instance of the page, as words 1 and 2 of its trace records.
+    pub instance: [u64; 2],
+    /// The number the page was asked from.
+    pub from: u64,
+    /// The number to ask for next.
+    pub next: u64,
+    /// The number of the driver's next record.
+    pub head: u64,
+    /// The coverage that the page gives for `next`.
+    pub covered_to: Option<u64>,
+    /// The collection that the page states for `next`.
+    pub collection: Collection,
+    /// The records that could be read, by number. One that
+    /// [`RealtimeRecord::decode`](super::RealtimeRecord::decode) does not know
+    /// is left out, and its time is then lost.
+    pub records: &'a [NumberedRecord],
+}
+
+/// Why a page does not go on from the ones before it. Nothing of it is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PageError {
+    /// Another version of the evidence.
+    #[error("unsupported realtime evidence version {version}")]
+    Version {
+        /// The version found.
+        version: u64,
+    },
+    /// The page is of another driver instance: the one before it has ended.
+    /// Its evidence is a collection of its own.
+    #[error("the page is of another driver instance")]
+    Instance,
+    /// The page does not start at the cursor.
+    #[error("the page starts at {from} and the cursor is {cursor}")]
+    From {
+        /// The page's start.
+        from: u64,
+        /// The cursor.
+        cursor: u64,
+    },
+    /// The page's numbers do not grow from `from` over its records to `next`,
+    /// or `next` is above `head`.
+    #[error("the numbers of the page are out of order")]
+    Order,
+    /// The collection has ended or was closed.
+    #[error("the collection takes no more pages: {collection:?}")]
+    Over {
+        /// The collection.
+        collection: Collection,
+    },
+}
+
+/// The evidence of one driver instance, collected page by page.
+///
+/// It keeps what a consumer must not mix up: `covered_to` with its own cursor,
+/// one driver instance, and the highest number that a page named as the
+/// driver's next one. When the collection is over before the consumer has read
+/// up to there, [`Self::snapshot`] says that the rest is lost. It keeps every
+/// record: about one a second for as long as the consumer collects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealtimePages {
+    instance: [u64; 2],
+    cursor: u64,
+    covered_to: Option<u64>,
+    head: u64,
+    collection: Collection,
+    records: Vec<NumberedRecord>,
+}
+
+impl RealtimePages {
+    /// No page yet, of driver `instance`.
+    #[must_use]
+    pub const fn new(instance: [u64; 2]) -> Self {
+        Self {
+            instance,
+            cursor: 0,
+            covered_to: None,
+            head: 0,
+            collection: Collection::Running,
+            records: Vec::new(),
+        }
+    }
+
+    /// The number to ask the next page from.
+    #[must_use]
+    pub const fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    /// Takes the next page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PageError`], with nothing taken.
+    pub fn add(&mut self, page: &EvidencePage<'_>) -> Result<(), PageError> {
+        if page.version != REALTIME_EVIDENCE_VERSION {
+            return Err(PageError::Version {
+                version: page.version,
+            });
+        }
+        if page.instance != self.instance {
+            return Err(PageError::Instance);
+        }
+        if self.collection != Collection::Running {
+            return Err(PageError::Over {
+                collection: self.collection,
+            });
+        }
+        if page.from != self.cursor {
+            return Err(PageError::From {
+                from: page.from,
+                cursor: self.cursor,
+            });
+        }
+        let mut above = page.from;
+        for held in page.records {
+            if held.sequence < above || held.sequence >= page.next {
+                return Err(PageError::Order);
+            }
+            above = held.sequence.saturating_add(1);
+        }
+        if page.next < page.from || page.head < page.next {
+            return Err(PageError::Order);
+        }
+        self.records.extend_from_slice(page.records);
+        self.cursor = page.next;
+        self.covered_to = page.covered_to;
+        self.head = self.head.max(page.head);
+        self.collection = page.collection;
+        Ok(())
+    }
+
+    /// The driver has ended: its agent reports the end of this instance, or
+    /// serves another one. An agent that only detached reports no such thing.
+    pub fn driver_ended(&mut self) {
+        self.over(Collection::Ended);
+    }
+
+    /// The consumer waits no longer, without proof that the driver ended.
+    pub fn close(&mut self) {
+        self.over(Collection::Closed);
+    }
+
+    fn over(&mut self, collection: Collection) {
+        if self.collection == Collection::Running {
+            self.collection = collection;
+        }
+    }
+
+    /// The evidence as collected so far. When the collection is over with a
+    /// rest unread, the cursor is the highest head seen and the coverage is not
+    /// known, so a time after the last record held is lost and not missing.
+    #[must_use]
+    pub fn snapshot(&self) -> RealtimeSnapshot<'_> {
+        let unread = self.collection != Collection::Running && self.cursor < self.head;
+        let (cursor, covered_to) = if unread {
+            (self.head, None)
+        } else {
+            (self.cursor, self.covered_to)
+        };
+        RealtimeSnapshot {
+            version: REALTIME_EVIDENCE_VERSION,
+            instance: self.instance,
+            cursor,
+            covered_to,
+            collection: self.collection,
+            records: &self.records,
+        }
+    }
+}
