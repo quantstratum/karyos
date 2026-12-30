@@ -16,7 +16,7 @@ use karyos_sys::counters::CellRead;
 use karyos_sys::trace_mirror::{EntryRead, JournalEntry, JournalState};
 
 use super::{
-    ANY_PORT, aggregate, bound, channel, connected, driver, driver_with, fast_driver, pump,
+    ANY_PORT, aggregate, bound, channel, connected, driver, driver_with, pump, wait_established,
 };
 use crate::EmbeddedDriver;
 use crate::agents::ThreadingMode;
@@ -244,10 +244,7 @@ fn a_late_hook_gets_journals_and_its_removal_loses_them() {
 /// facts: the start, and a commit boundary past the traced message.
 #[test]
 fn a_retired_image_closes_its_receiver_journal_with_its_facts() {
-    let (mut a, mut b) = (
-        fast_driver(ThreadingMode::Shared),
-        fast_driver(ThreadingMode::Shared),
-    );
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
     let receiver = hook(&mut b, NetSide::Receiver);
     let (publication, _image) = connected(&mut a, &mut b, false, 10);
     pump(&mut [&mut a, &mut b], |drivers| {
@@ -263,6 +260,8 @@ fn a_retired_image_closes_its_receiver_journal_with_its_facts() {
     drop(lane);
     pump(&mut [&mut a, &mut b], |_| !receiver.commits().is_empty());
     let position = receiver.commits()[0].1.position;
+    // The image retires with the EOS.
+    wait_established(&mut a, &mut b, &publication);
     a.remove_aggregate(&publication).unwrap();
     pump(&mut [&mut a, &mut b], |drivers| {
         entry(drivers[1], number).is_some_and(|entry| entry.state == JournalState::Closed)
@@ -277,10 +276,7 @@ fn a_retired_image_closes_its_receiver_journal_with_its_facts() {
 /// control path returns it with the journal's close.
 #[test]
 fn a_closed_receiver_journal_returns_its_gaps() {
-    let (mut a, mut b) = (
-        fast_driver(ThreadingMode::Shared),
-        fast_driver(ThreadingMode::Shared),
-    );
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
     let receiver = hook(&mut b, NetSide::Receiver);
     let (publication, _image) = connected(&mut a, &mut b, false, 10);
     pump(&mut [&mut a, &mut b], |drivers| {
@@ -305,6 +301,8 @@ fn a_closed_receiver_journal_returns_its_gaps() {
             .is_some_and(|counters| counters.gaps_sealed >= 1)
     });
     assert_eq!(b.network_journal_gaps(number), None, "still open");
+    // The image retires with the EOS.
+    wait_established(&mut a, &mut b, &publication);
     a.remove_aggregate(&publication).unwrap();
     pump(&mut [&mut a, &mut b], |drivers| {
         drivers[1].network_journal_gaps(number).is_some()

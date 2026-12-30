@@ -6,6 +6,9 @@
 //! is about one entry, so each entry a server proposed has its own waiter:
 //! an earlier leader's entry of the same request answers nobody, and a
 //! request sent twice is answered twice.
+//!
+//! A server whose container stopped leaves the cluster to those that can apply
+//! (karyos#1748).
 
 #![allow(
     clippy::unwrap_used,
@@ -21,16 +24,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use karyos_archive::disk::StdDisk;
 use karyos_archive::segment::Geometry;
 use karyos_cluster::custom::Custom;
-use karyos_cluster::driver::{Change, ConsensusCore, NodeId};
+use karyos_cluster::driver::{
+    Change, ConsensusCore, LogView, NodeId, Persisted, Ready, Refused, RunSeed, Unsupported,
+};
 use karyos_cluster::node::{Answer, ClusterNode, Delivery, Storage};
 use karyos_cluster::service::{
-    Activation, ActiveVersion, ClusteredService, ContainerConfig, Context, CoordinatedStop,
-    CoreRefusal, Envelope, SessionBounds,
+    Activation, ActiveVersion, ApplyError, ClusteredService, ContainerConfig, Context,
+    CoordinatedStop, CoreRefusal, Envelope, SessionBounds,
 };
 use karyos_cluster::{Entry, HardState, RaftLog, Request};
 
 type Message = Delivery<<Custom as ConsensusCore>::Message>;
-type Node = ClusterNode<Custom, Locking, StdDisk>;
+type Node<C> = ClusterNode<C, Locking, StdDisk>;
 
 const CLIENT: NodeId = 9;
 /// Raises the version [`WORK`] needs above the active one.
@@ -51,6 +56,8 @@ const PAST_STOP: Answer = Answer::Refused(CoreRefusal::PastStop);
 struct Locking {
     locked: bool,
     worked: u32,
+    /// It runs version 3 too.
+    newer: bool,
 }
 
 impl ClusteredService for Locking {
@@ -78,14 +85,14 @@ impl ClusteredService for Locking {
     }
 
     fn supported_version(&self) -> u32 {
-        2
+        if self.newer { 3 } else { 2 }
     }
 }
 
 /// Three nodes and the messages between them, delivered in order.
-struct Cluster {
+struct Cluster<C: ConsensusCore = Custom> {
     root: PathBuf,
-    nodes: Vec<Node>,
+    nodes: Vec<Node<C>>,
     now: u64,
     queue: VecDeque<(NodeId, NodeId, Message)>,
     /// What reached the client, in order.
@@ -93,7 +100,7 @@ struct Cluster {
     cut: Option<NodeId>,
 }
 
-impl Drop for Cluster {
+impl<C: ConsensusCore> Drop for Cluster<C> {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -103,6 +110,13 @@ impl Cluster {
     /// Three nodes whose logs hold `payloads`, all of term 1, the first
     /// `committed` of them known to be committed.
     fn over(payloads: &[Vec<u8>], committed: u64) -> Self {
+        Self::of([false; 3], payloads, committed)
+    }
+}
+
+impl<C: ConsensusCore<Message = <Custom as ConsensusCore>::Message>> Cluster<C> {
+    /// As [`Cluster::over`], with the servers that are `newer`.
+    fn of(newer: [bool; 3], payloads: &[Vec<u8>], committed: u64) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "karyos-applied-refusal-{}-{}",
@@ -120,7 +134,8 @@ impl Cluster {
             })
             .collect();
         let nodes = (0..3)
-            .map(|id| {
+            .zip(newer)
+            .map(|(id, newer)| {
                 let dir = root.join(id.to_string());
                 std::fs::create_dir_all(&dir).unwrap();
                 let mut log = RaftLog::create(StdDisk, &dir, geometry, 1).unwrap();
@@ -135,12 +150,15 @@ impl Cluster {
                     .unwrap();
                 }
                 log.close().unwrap();
-                Node::open(
+                Node::<C>::open(
                     id,
                     vec![0, 1, 2],
                     (StdDisk, &dir),
                     geometry,
-                    Locking::default(),
+                    Locking {
+                        newer,
+                        ..Locking::default()
+                    },
                     ContainerConfig::default(),
                     Storage::default(),
                 )
@@ -157,7 +175,7 @@ impl Cluster {
         }
     }
 
-    fn node(&self, id: NodeId) -> &Node {
+    fn node(&self, id: NodeId) -> &Node<C> {
         &self.nodes[id as usize]
     }
 
@@ -446,12 +464,14 @@ fn a_leader_whose_container_stopped_takes_no_more() {
     assert_eq!(cluster.node(leader).pending_requests(), 2);
     cluster.run(50);
     assert!(cluster.node(leader).halted().is_some());
-    assert!(cluster.node(leader).core().unwrap().leads());
     assert_eq!(
         cluster.answers(),
         vec![(0, Answer::Unknown), (0, Answer::Unknown)]
     );
     cluster.received.clear();
+    // The others stop at the same entry, so in the end nobody leads
+    // (karyos#1748).
+    cluster.run(1000);
     let last = cluster.node(leader).core().unwrap().received();
     let follower = (leader + 1) % 3;
     for _ in 0..1000 {
@@ -462,6 +482,7 @@ fn a_leader_whose_container_stopped_takes_no_more() {
         }
         cluster.deliver(CLIENT, leader, Delivery::Change(Change::AddLearner(3)));
         cluster.run(1);
+        assert_eq!(cluster.leader(), None);
     }
     assert_eq!(
         cluster.received,
@@ -481,4 +502,163 @@ fn a_leader_whose_container_stopped_answers_the_registrations_it_held() {
     assert!(cluster.node(leader).halted().is_some());
     assert_eq!(cluster.node(leader).held_registrations(), 0);
     assert_eq!(cluster.received, vec![Delivery::NotLeader { leader: None }]);
+}
+
+/// The log of a session, epoch 2, and an activation of version 3 at the first
+/// entry of the next leader.
+fn activated() -> Vec<Vec<u8>> {
+    let register = Envelope::Register {
+        client: u64::from(CLIENT),
+    };
+    vec![bounds(), register.to_vec().unwrap(), unsupported()]
+}
+
+/// The longest election timeout of the harness's cores, in ticks, with room.
+const ELECTION: u32 = 40;
+
+impl<C: ConsensusCore<Message = <Custom as ConsensusCore>::Message>> Cluster<C> {
+    /// A cluster over [`activated`] in which server 0 leads first, and nobody
+    /// has applied the activation. The seed of the timeouts decides who leads.
+    fn led_by_the_first(newer: [bool; 3]) -> Self {
+        for seed in 1..100 {
+            let _seed = RunSeed::set(seed);
+            let mut cluster = Self::of(newer, &activated(), 0);
+            if cluster.elect() == 0 {
+                assert_eq!(cluster.node(0).halted(), None);
+                return cluster;
+            }
+        }
+        panic!("server 0 never leads first");
+    }
+
+    /// Runs `ticks` in which server 0 never leads.
+    fn run_without_the_first(&mut self, ticks: u32) {
+        for _ in 0..ticks {
+            self.run(1);
+            assert!(!self.node(0).core().unwrap().leads());
+        }
+    }
+}
+
+/// One of three servers does not support the version, and leads as the
+/// activation applies. Another leads soon and a client is served, also through
+/// the stopped one, which never leads again: not when the new leader is cut off
+/// either, though its vote is then needed.
+#[test]
+fn another_server_leads_when_the_leaders_container_stops() {
+    let mut cluster = Cluster::<Custom>::led_by_the_first([false, true, true]);
+    cluster.until(|cluster| cluster.node(0).halted().is_some());
+    cluster.run(3 * ELECTION);
+    let second = cluster.leader().unwrap();
+    assert_ne!(second, 0);
+    cluster.deliver(CLIENT, second, request(2, 0, WORK));
+    cluster.deliver(CLIENT, 0, request(2, 1, WORK));
+    cluster.run_without_the_first(20);
+    let mut answers = cluster.answers();
+    answers.sort_by_key(|(sequence, _)| *sequence);
+    let applied = Answer::Applied(Vec::new());
+    assert_eq!(answers, [(0, applied.clone()), (1, applied.clone())]);
+
+    cluster.received.clear();
+    cluster.cut = Some(second);
+    cluster.run_without_the_first(4 * ELECTION);
+    let third = cluster.leader().unwrap();
+    assert_eq!(third, 3 - second);
+    cluster.deliver(CLIENT, third, request(2, 2, WORK));
+    cluster.run_without_the_first(20);
+    assert_eq!(cluster.answers(), [(2, applied)]);
+    // It stores what it does not apply.
+    let last = cluster.node(third).core().unwrap().committed();
+    assert_eq!(cluster.node(0).core().unwrap().committed(), last);
+    assert!(cluster.node(0).container().applied() < last);
+
+    cluster.cut = None;
+    cluster.run_without_the_first(4 * ELECTION);
+    for id in [1, 2] {
+        assert_eq!(cluster.node(id).container().service().worked, 3);
+    }
+}
+
+/// With all three stopped nobody leads, and each says why and where.
+#[test]
+fn nobody_leads_when_every_container_stopped() {
+    let mut cluster = Cluster::<Custom>::led_by_the_first([false; 3]);
+    cluster.run(30 * ELECTION);
+    for _ in 0..500 {
+        cluster.run(1);
+        assert_eq!(cluster.leader(), None);
+    }
+    for node in &cluster.nodes {
+        assert!(matches!(
+            node.halted(),
+            Some(ApplyError::VersionUnsupported { .. })
+        ));
+        assert_eq!(node.container().applied(), Some(3));
+    }
+}
+
+/// The custom core without [`ConsensusCore::withdraw`].
+struct Keeps(Custom);
+
+impl ConsensusCore for Keeps {
+    type Message = <Custom as ConsensusCore>::Message;
+
+    fn recover(id: NodeId, peers: &[NodeId], log: &mut LogView<'_>) -> Self {
+        Self(Custom::recover(id, peers, log))
+    }
+    fn propose(&mut self, command: Vec<u8>, log: &mut LogView<'_>) -> Result<(), Refused> {
+        self.0.propose(command, log)
+    }
+    fn step(&mut self, from: NodeId, message: Self::Message, log: &mut LogView<'_>) {
+        self.0.step(from, message, log);
+    }
+    fn tick(&mut self, now: u64, log: &mut LogView<'_>) {
+        self.0.tick(now, log);
+    }
+    fn ready(&mut self, log: &mut LogView<'_>) -> Option<Ready<Self::Message>> {
+        self.0.ready(log)
+    }
+    fn advance(&mut self, persisted: Persisted, log: &mut LogView<'_>) {
+        self.0.advance(persisted, log);
+    }
+    fn term(&self) -> u64 {
+        self.0.term()
+    }
+    fn leads(&self) -> bool {
+        self.0.leads()
+    }
+    fn received(&self) -> Option<u64> {
+        self.0.received()
+    }
+    fn committed(&self) -> Option<u64> {
+        self.0.committed()
+    }
+}
+
+/// A core that cannot give its leadership up keeps it, as before: it takes
+/// nothing, and its status shows the stop.
+#[test]
+fn a_core_that_cannot_withdraw_goes_on_leading() {
+    let mut cluster = Cluster::<Keeps>::led_by_the_first([false, true, true]);
+    cluster.until(|cluster| cluster.node(0).halted().is_some());
+    for _ in 0..500 {
+        cluster.run(1);
+        assert_eq!(cluster.leader(), Some(0));
+    }
+    let log = &mut RaftLog::create(
+        StdDisk,
+        &cluster.root,
+        Geometry::new(1 << 20, 1 << 24).unwrap(),
+        1,
+    )
+    .unwrap();
+    let mut core = Keeps::recover(0, &[0, 1, 2], &mut LogView::new(log));
+    assert_eq!(core.withdraw(), Err(Unsupported));
+    cluster.deliver(CLIENT, 0, request(2, 0, WORK));
+    cluster.deliver(CLIENT, 1, request(2, 0, WORK));
+    cluster.run(50);
+    assert_eq!(
+        cluster.received,
+        vec![Delivery::NotLeader { leader: None }; 2]
+    );
 }
