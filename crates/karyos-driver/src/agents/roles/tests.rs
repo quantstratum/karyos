@@ -8234,6 +8234,9 @@ mod invariants;
 /// close (karyos#1483).
 mod trusted_guard_close;
 
+/// A reset that comes once a publication lost its session (karyos#1731).
+mod reset_after_session;
+
 /// The completions come before everything that closes or sends (karyos#1588).
 mod completion_order;
 

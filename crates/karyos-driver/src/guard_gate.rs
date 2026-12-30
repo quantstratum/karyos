@@ -25,8 +25,9 @@
 //!   start of the lowest position no copy of which was submitted yet, or
 //!   that a rewind or an abort holds back); `unknown_hi`, the highest end
 //!   that may have left unproven or that no first send will take;
-//!   `sent_hi`, the highest end that may have left at all (submitted, or
-//!   in `unknown_hi`), which a later route's submission can put above
+//!   `sent_hi`, the highest end that may have left at all (submitted, in
+//!   `unknown_hi`, or a copy that may have left while another route holds
+//!   one), which one route's copy can put above
 //!   `resolved`; and `staged_hi`. A position whose last copy left with none submitted is a
 //!   hole: `Unknown` if a copy may have left, held back if a rewind stages
 //!   it again or an abort means it never leaves, `Unknown` otherwise (a
@@ -349,6 +350,11 @@ struct LaneFrontier {
     published: Option<Frontier>,
     /// The final word was set.
     finished: bool,
+    /// The highest end of a copy that may have left unproven. It counts at once,
+    /// while another route still holds a copy: the lane can be final before that
+    /// one is taken back (karyos#1730). No hole yet: the other copy can still be
+    /// submitted.
+    left_hi: u64,
     /// What has not provably left: a repair there may be its first exposure,
     /// so it passes the gate ([`GuardGate::check_repair`]). Only these take
     /// a range out:
@@ -1027,7 +1033,7 @@ impl GuardGate {
             let current = Frontier {
                 resolved,
                 unknown_hi: frontier.unknown_hi,
-                sent_hi: submitted.max(frontier.unknown_hi),
+                sent_hi: submitted.max(frontier.unknown_hi).max(frontier.left_hi),
                 staged_hi: frontier.staged_hi,
             };
             let Some(cell) = self.frontier.as_deref() else {
@@ -1426,6 +1432,7 @@ impl GuardGate {
                 let GateHead { start, end, .. } = entry.head;
                 let fate = if entry.exposed {
                     frontier.unpaid.take(start, end);
+                    frontier.left_hi = frontier.left_hi.max(end);
                     Fate::MaybeSent
                 } else {
                     Fate::Unsent
@@ -1894,6 +1901,7 @@ impl GuardGate {
             }
             let GateHead { start, end, .. } = entry.head;
             state.frontier.unpaid.take(start, end);
+            state.frontier.left_hi = state.frontier.left_hi.max(end);
             if let Some(charge) = state
                 .charges
                 .iter_mut()
@@ -2155,6 +2163,9 @@ impl LaneGate for GuardGate {
         let GateHead { start, end, .. } = entry.head;
         if matches!(how, Left::Submitted | Left::Unknown) {
             frontier.unpaid.take(start, end);
+        }
+        if how == Left::Unknown {
+            frontier.left_hi = frontier.left_hi.max(end);
         }
         // Of unknown exposure, it may as well not have left.
         if how == Left::Submitted {

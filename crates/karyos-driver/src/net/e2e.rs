@@ -4395,6 +4395,15 @@ fn a_paired_paths_publication_reaches_one_logical_receiver() {
         .map(|(value, _)| value)
         .collect();
     assert_eq!(duplicate_cells, [0]);
+    // karyos#1738: a datagram and its bytes count once, not for each path. Each
+    // message is one, and what else counts is a header alone.
+    let [frames, bytes] = ["network frames sent", "network bytes sent"].map(|label| {
+        let cells = cells(&a, label);
+        assert_eq!(cells.len(), 1, "{label}");
+        cells[0].0
+    });
+    assert!(frames >= 128, "{frames}");
+    assert_eq!(bytes, 128 * (32 + 1000) + (frames - 128) * 32);
 }
 
 /// karyos#1043 (owner item 11): one path failing loses nothing. The tail
