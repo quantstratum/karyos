@@ -122,17 +122,38 @@ fn the_releases_since_alpha9_and_those_before_refuse_admission_both_ways() {
         assert_eq!(outcome("c_abi"), c_abi);
         assert_eq!(outcome("cluster_peer"), Outcome::Absent);
     }
-    // No two-build gate observed main's tuple yet: against 0.1.0-alpha.9 only
-    // the capture contract was (karyos#1742), and its refusal decides one way.
-    for (from, to, exit) in [
-        (&main, &alpha9, EXIT_REFUSE),
-        (&alpha9, &main, EXIT_NOT_COVERED),
-        (&main, &alpha5, EXIT_NOT_COVERED),
-        (&alpha5, &main, EXIT_NOT_COVERED),
+    // No two-build gate observed main's tuple with the column 0.1.0-alpha.5.
+    for (from, to) in [(&main, &alpha5), (&alpha5, &main)] {
+        let decision = decide(&matrix, from, to);
+        assert_eq!(decision.exit(), EXIT_NOT_COVERED);
+        assert_eq!(decision.surfaces[0].outcome, Outcome::NotCovered);
+    }
+}
+
+/// karyos#1726: main, 0.1.0-alpha.11 at its release head, speaks protocol 9 and
+/// refuses admission both ways with 0.1.0-alpha.9 and 0.1.0-alpha.10, keeps the
+/// frame, and has an additive C ABI: the older header runs on its library.
+#[test]
+fn main_and_alpha10_refuse_admission_both_ways_and_keep_the_frame() {
+    let matrix = matrix().unwrap();
+    let main = side_of(&matrix, "column:main").unwrap();
+    let alpha9 = side_of(&matrix, "column:0.1.0-alpha.9").unwrap();
+    for (from, to, c_abi) in [
+        (&main, &alpha9, Outcome::Refuse),
+        (&alpha9, &main, Outcome::Interoperate),
     ] {
         let decision = decide(&matrix, from, to);
-        assert_eq!(decision.exit(), exit);
-        assert_eq!(decision.surfaces[0].outcome, Outcome::NotCovered);
+        assert_eq!(decision.exit(), EXIT_REFUSE);
+        let outcome = |name: &str| {
+            let mut surfaces = decision.surfaces.iter();
+            surfaces
+                .find(|surface| surface.surface == name)
+                .unwrap()
+                .outcome
+        };
+        assert_eq!(outcome("admission"), Outcome::Refuse);
+        assert_eq!(outcome("frame"), Outcome::Interoperate);
+        assert_eq!(outcome("c_abi"), c_abi);
     }
 }
 
@@ -142,7 +163,7 @@ fn the_releases_since_alpha9_and_those_before_refuse_admission_both_ways() {
 fn an_observed_refusal_of_main_says_which_protocol_main_spoke() {
     let matrix = matrix().unwrap();
     let main = side_of(&matrix, "column:main").unwrap();
-    for column in ["0.1.0-alpha.2", "0.1.0-alpha.4"] {
+    for column in ["0.1.0-alpha.2", "0.1.0-alpha.4", "0.1.0-alpha.9"] {
         let other = side_of(&matrix, &format!("column:{column}")).unwrap();
         for (from, to) in [(&main, &other), (&other, &main)] {
             let decision = decide(&matrix, from, to);
@@ -340,7 +361,7 @@ fn the_versions_of_the_peers_messages_are_read_whole() {
         (peers.surface, peers.outcome),
         ("cluster_peer", Outcome::Absent)
     );
-    assert_eq!(decision.outcome, Outcome::NotCovered);
+    assert_eq!(decision.outcome, Outcome::Refuse);
 
     let own = crate::versions::current().json();
     let field = "\"written\":1,\"read\":[1]";
