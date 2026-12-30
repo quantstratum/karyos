@@ -16,5 +16,5 @@
   the same process with another id no longer becomes a path of it: it gets no
   image while that one lives, and `setup_other_receiver` counts the setups
   that are refused for it (karyos#1776).
-- A subscription that is removed is no longer asked for: its open request for a
-  setup ends with it (karyos#1776).
+- A subscription that is removed is no longer asked for: its open SOLICIT ends
+  with it (karyos#1776).
