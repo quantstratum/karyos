@@ -1038,6 +1038,44 @@ fn a_page_names_the_application_points_its_records_reference() {
     assert!(page.points.is_empty());
 }
 
+/// karyos#1460 (ADR-0138, decision 10): the export copies a record's words
+/// and reads them only for an application point of layout version 4. Words
+/// of any other layout, which hold a point's code and an id where version 4
+/// has them, go out unchanged, name no point and advance `next`.
+#[test]
+fn a_page_copies_words_of_any_layout_and_reads_only_an_application_point() {
+    let mut mirror = mirror(16);
+    let point = application_payload(3);
+    let layouts = [5u64, 6, 0xFF, 0];
+    let written: Vec<[u64; 25]> = layouts
+        .iter()
+        .map(|layout| {
+            let mut words: [u64; 25] =
+                std::array::from_fn(|index| !(index as u64).wrapping_mul(0x0123_4567_89ab_cdef));
+            words[0] = layout | (point[0] & !0xFF);
+            words[16] = point[16];
+            words
+        })
+        .chain([point])
+        .collect();
+    for (sequence, words) in (0u64..).zip(&written) {
+        let _ = mirror.append(10, sequence, words).unwrap();
+    }
+    let mut from = 0;
+    for (sequence, words) in (0u64..).zip(&written) {
+        let page = read_page(&mirror.reader(), EPOCH, from, 1, None).unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].sequence, sequence);
+        assert_eq!(page.records[0].payload, words);
+        assert!(page.lost.is_empty(), "{:?}", page.lost);
+        let named: Vec<u16> = page.points.iter().map(|point| point.id).collect();
+        let expected: &[u16] = if words == &point { &[3] } else { &[] };
+        assert_eq!(named, expected, "record {sequence}");
+        assert_eq!(page.next, from + 1);
+        from = page.next;
+    }
+}
+
 /// R-CORE-1: a point counts in the byte bound the first time a record
 /// references it, at `MAX_POINT_REPLY`, so a reply stays within the bound
 /// plus one record, one journal and one point.
@@ -1619,6 +1657,138 @@ mod sampling_evidence {
             };
             assert_eq!(attested_publish_sampling(&page, &page.records[0]), None);
         }
+    }
+
+    /// ADR-0138, Validation: the negative cases of the page binding with the
+    /// values the ADR names, each with one thing changed from a page that
+    /// binds and attests. `epoch` is `0123456789abcdef0011223344556677`, the
+    /// handle 7, the aggregate registration 41, the wire ids -5 and 9, the
+    /// incarnation 2 and the lane 1: no two are equal, so a comparison of
+    /// the wrong field or half fails.
+    #[test]
+    fn each_changed_fact_of_the_adrs_vector_ends_the_binding() {
+        use karyos_sys::trace_mirror::WireIds;
+
+        let declared = PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap();
+        let ids = TraceIds {
+            trace_id: [0x51, 0x62],
+            span_id: 0x73,
+            parent_span_id: 0,
+            message_id: 6,
+        };
+        let high = 0x0123_4567_89ab_cdef;
+        let low = 0x0011_2233_4455_6677;
+        let words = |driver, registration, (stream_id, session_id), incarnation, lane| {
+            let (record, stamp) = sample_publish_record_for_driver_and_wire_ids(
+                driver,
+                registration,
+                stream_id,
+                session_id,
+                incarnation,
+                lane,
+                4096,
+                ids,
+                true,
+            );
+            encode_publish_record_with_sampling(&record, declared, stamp).unwrap()
+        };
+        let wire = (-5, 9);
+        let vector = words([high, low], 41, wire, 2, 1);
+        assert_eq!((vector[1], vector[2], vector[3]), (high, low, 41));
+        let mut entry = publisher_entry(10, 1, 7, 41, 2, 1);
+        entry.wire = Some(WireIds {
+            stream_id: wire.0,
+            session_id: wire.1,
+        });
+        // The binding and the attestation of `payload` beside `entry`.
+        let read = |entry: Option<JournalEntry>, payload: &[u64; RECORD_WORDS]| {
+            let mut mirror = trace_mirror(2, 1, 4, 4).unwrap();
+            assert!(mirror.write_entry(0, entry.as_ref()));
+            let _ = mirror.append(10, 0, payload).unwrap();
+            let page = read_page(&mirror.reader(), EPOCH, 0, 4, None).unwrap();
+            assert_eq!(
+                parse_export_epoch_hex(&crate::json::trace_export(&page)),
+                "0123456789abcdef0011223344556677"
+            );
+            assert_eq!(page.records[0].payload, payload);
+            let record = &page.records[0];
+            (
+                page_bound_publish_sampling(&page, record),
+                attested_publish_sampling(&page, record),
+            )
+        };
+        assert_eq!(read(Some(entry), &vector), (Some(declared), Some(declared)));
+
+        // The record: another driver, by its halves exchanged and by one bit
+        // of either word, the handle or the wire stream id in word 3, and
+        // another lane or incarnation.
+        let mut refused = vec![
+            words([low, high], 41, wire, 2, 1),
+            words([high, low], 7, wire, 2, 1),
+            words([high, low], 9, wire, 2, 1),
+            words([high, low], 41, wire, 3, 1),
+            words([high, low], 41, wire, 2, 2),
+        ];
+        for bit in 0..u64::BITS {
+            refused.push(words([high ^ (1 << bit), low], 41, wire, 2, 1));
+            refused.push(words([high, low ^ (1 << bit)], 41, wire, 2, 1));
+        }
+        for payload in &refused {
+            assert_eq!(read(Some(entry), payload), (None, None), "{payload:x?}");
+        }
+
+        // The entry: any other positive handle changes nothing; zero, the
+        // handle and the wire stream id as `stream`, another lane or
+        // incarnation, another kind, and no entry bind nothing.
+        for registration in [1, 8, 41, u64::MAX] {
+            let other = JournalEntry {
+                registration,
+                ..entry
+            };
+            assert_eq!(read(Some(other), &vector), (Some(declared), Some(declared)));
+        }
+        let of = |registration, stream, incarnation, lane| JournalEntry {
+            registration,
+            stream,
+            incarnation,
+            lane: Lane::try_new(lane).unwrap(),
+            ..entry
+        };
+        for other in [
+            of(0, 41, 2, 1),
+            of(41, 7, 2, 1),
+            of(7, u64::from((-5i32).cast_unsigned()), 2, 1),
+            of(7, 9, 2, 1),
+            of(7, 41, 3, 1),
+            of(7, 41, 2, 2),
+        ] {
+            assert_eq!(read(Some(other), &vector), (None, None), "{other:?}");
+            let unmapped = JournalEntry {
+                wire: None,
+                ..other
+            };
+            assert_eq!(read(Some(unmapped), &vector), (None, None), "{unmapped:?}");
+        }
+        // Only a publisher entry may state wire ids.
+        let subscriber = JournalEntry {
+            kind: JournalKind::Subscriber,
+            wire: None,
+            ..entry
+        };
+        assert_eq!(read(Some(subscriber), &vector), (None, None));
+        assert_eq!(read(None, &vector), (None, None));
+
+        // Word 4 changes no result of the binding, and both of its ids must
+        // equal the entry's for the attestation.
+        for claimed in [(-5, 10), (-6, 9), (5, 9), (-5, -9), (9, -5)] {
+            let payload = words([high, low], 41, claimed, 2, 1);
+            assert_eq!(read(Some(entry), &payload), (Some(declared), None));
+        }
+        let unmapped = JournalEntry {
+            wire: None,
+            ..entry
+        };
+        assert_eq!(read(Some(unmapped), &vector), (Some(declared), None));
     }
 
     /// Test-only hypothetical full-attestation predicate combining
