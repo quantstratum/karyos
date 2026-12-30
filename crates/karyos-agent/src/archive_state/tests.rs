@@ -72,10 +72,10 @@ fn a_normal_state_names_every_field_losslessly() {
         anchor_interval_ns: Some(1000),
         anchor_beyond_policy: Some(false),
     });
-    state.policy = Report::Reported(Rows::new(vec![PolicyRule::of(
+    state.policy = Report::Reported(PolicyState::new(Rows::new(vec![PolicyRule::of(
         Some("orders".to_owned()),
         &policy(PurgeMode::AfterExpiry),
-    )]));
+    )])));
     state.purge = Report::Reported(Rows::new(vec![
         PurgeEligibility::new(1, Some(true), None),
         PurgeEligibility::new(2, Some(false), Some("not_expired".to_owned())),
@@ -83,7 +83,7 @@ fn a_normal_state_names_every_field_losslessly() {
     assert_eq!(
         answer(&state),
         concat!(
-            r#"{"dir":"/run/a","read_ns":7,"source":"gateway","#,
+            r#"{"dir":"/run/a","read_ns":7,"source":"gateway","last_error":null,"#,
             r#""recordings":{"state":"reported","recordings":["#,
             r#"{"recording_id":1,"mode":"required","written":18446744073709551615,"durable":9007199254740993},"#,
             r#"{"recording_id":2,"mode":"async","written":64,"durable":0}],"left_out":0},"#,
@@ -97,7 +97,7 @@ fn a_normal_state_names_every_field_losslessly() {
             r#""seals":{"state":"reported","last_anchor_ns":90,"anchor_interval_ns":1000,"anchor_beyond_policy":false,"#,
             r#""recordings":[{"recording_id":1,"sealed_end":4096}],"left_out":0},"#,
             r#""policy":{"state":"reported","rules":[{"class":"orders","policy":5,"version":2,"#,
-            r#""retain_for_ns":18446744073709551615,"min_copies":1,"storage_tier":0,"purge":"after_expiry"}],"left_out":0},"#,
+            r#""retain_for_ns":18446744073709551615,"min_copies":1,"storage_tier":0,"purge":"after_expiry"}],"left_out":0,"partial":false},"#,
             r#""purge":{"state":"reported","recordings":["#,
             r#"{"recording_id":1,"eligible":true,"reason":null},"#,
             r#"{"recording_id":2,"eligible":false,"reason":"not_expired"}],"left_out":0}}"#
@@ -154,9 +154,9 @@ fn a_degraded_state_shows_the_replica_the_mismatch_and_the_late_anchor() {
     let text = answer(&state);
     for part in [
         r#"{"recording_id":1,"replica":null,"state":"interrupted","verified":false,"sealed_end":4096,"verified_end":null,"lag_bytes":4096}"#,
-        r#""last_ns":100,"next_ns":null,"mismatches":[{"kind":"range","recording_id":1,"start":0,"end":4096,"first_inconsistent":3,"reasons":["corruption"]},"#,
-        r#"{"kind":"evidence","recording_id":null,"start":null,"end":null,"first_inconsistent":null,"reasons":["unknown_key"]},"#,
-        r#"{"kind":"journal","recording_id":null,"start":null,"end":null,"first_inconsistent":12,"reasons":[]}]"#,
+        r#""last_ns":100,"next_ns":null,"mismatches":[{"kind":"range","recording_id":1,"start":0,"end":4096,"first_inconsistent":3,"reasons":["corruption"],"reasons_left_out":0},"#,
+        r#"{"kind":"evidence","recording_id":null,"start":null,"end":null,"first_inconsistent":null,"reasons":["unknown_key"],"reasons_left_out":0},"#,
+        r#"{"kind":"journal","recording_id":null,"start":null,"end":null,"first_inconsistent":12,"reasons":[],"reasons_left_out":0}]"#,
         r#""last_anchor_ns":90,"anchor_interval_ns":10,"anchor_beyond_policy":true"#,
     ] {
         assert!(text.contains(part), "{part} in {text}");
@@ -242,18 +242,18 @@ fn retained(recording_id: u64, policy: Option<(u64, u64)>) -> RecordingRetention
 #[test]
 fn the_control_streams_state_says_what_they_do_not_carry() {
     let mut catalog = Catalog::default();
-    let durable = BTreeMap::from([(2, 40), (3, 90)]);
-    assert_eq!(ArchiveState::from_catalog(&catalog, &durable), None);
+    let durable = BTreeMap::from([(1, (7, 7)), (2, (64, 40)), (3, (120, 90))]);
+    assert_eq!(ArchiveState::from_catalog(&catalog, &durable, false), None);
     catalog.listed_at = Some(5);
     catalog.left_out = 1;
     catalog.recordings = vec![
         listed(1, false, 100),
         listed(2, true, 64),
-        // Its durable position was read after the listing.
+        // It was answered after the listing, when more was written.
         listed(3, true, 64),
         listed(4, true, 64),
     ];
-    let state = ArchiveState::from_catalog(&catalog, &durable).unwrap();
+    let state = ArchiveState::from_catalog(&catalog, &durable, false).unwrap();
     let positions: Vec<_> = state
         .recordings
         .reported()
@@ -267,7 +267,7 @@ fn the_control_streams_state_says_what_they_do_not_carry() {
         [
             (1, None, 100, Some(100)),
             (2, None, 64, Some(40)),
-            (3, None, 90, Some(90)),
+            (3, None, 120, Some(90)),
             (4, None, 64, None),
         ]
     );
@@ -289,7 +289,7 @@ fn the_control_streams_state_says_what_they_do_not_carry() {
     );
     let mut view = RetentionView::default();
     catalog.retention = Some(view.clone());
-    let state = ArchiveState::from_catalog(&catalog, &durable).unwrap();
+    let state = ArchiveState::from_catalog(&catalog, &durable, false).unwrap();
     assert_eq!(state.policy, Report::Unavailable(Unreported::Unreadable));
     view.read_at = Some(6);
     view.recordings = vec![
@@ -298,11 +298,15 @@ fn the_control_streams_state_says_what_they_do_not_carry() {
         retained(3, None),
     ];
     catalog.retention = Some(view);
-    let state = ArchiveState::from_catalog(&catalog, &durable).unwrap();
+    let state = ArchiveState::from_catalog(&catalog, &durable, false).unwrap();
     assert_eq!(
-        state.policy.reported().unwrap().rows(),
+        state.policy.reported().unwrap().rules.rows(),
         [PolicyRule::named(5, 2)]
     );
+    assert!(answer(&state).contains(r#""left_out":0,"partial":false}"#));
+    // The agent stopped before the last recording: a rule may be missing.
+    let state = ArchiveState::from_catalog(&catalog, &durable, true).unwrap();
+    assert!(answer(&state).contains(r#""left_out":0,"partial":true}"#));
     assert!(
         answer(&state).contains(
             r#"{"class":null,"policy":5,"version":2,"retain_for_ns":null,"min_copies":null,"storage_tier":null,"purge":null}"#
@@ -314,4 +318,133 @@ fn the_control_streams_state_says_what_they_do_not_carry() {
 fn a_manual_policy_and_its_class_are_named() {
     let rule = PolicyRule::of(None, &policy(PurgeMode::Manual));
     assert_eq!((rule.class, rule.purge), (None, Some("manual")));
+}
+
+/// A gateway's group with a text or a list past its bound is not shown, and its
+/// other groups are.
+#[test]
+fn a_group_past_its_bounds_is_taken_in_as_out_of_bounds() {
+    let long = "a".repeat(MAX_NAME + 1);
+    for name in [long.as_str(), "a\nb"] {
+        let mut state = ArchiveState::new();
+        let mut replica = RecordingReplication::new(1, None);
+        replica.replica = Some(name.to_owned());
+        state.replication = Report::Reported(Rows::new(vec![replica]));
+        state.policy = Report::Reported(PolicyState::new(Rows::new(vec![PolicyRule::of(
+            Some(name.to_owned()),
+            &policy(PurgeMode::Manual),
+        )])));
+        state.purge = Report::Reported(Rows::new(vec![PurgeEligibility::new(
+            1,
+            None,
+            Some(name.to_owned()),
+        )]));
+        state.seals = Report::Reported(SealState::default());
+        let state = state.bounded();
+        assert_eq!(
+            state.replication,
+            Report::Unavailable(Unreported::OutOfBounds)
+        );
+        assert_eq!(
+            state.policy,
+            Report::Unavailable(Unreported::OutOfBounds),
+            "{name:?}"
+        );
+        assert_eq!(state.purge, Report::Unavailable(Unreported::OutOfBounds));
+        assert!(state.seals.reported().is_some());
+    }
+}
+
+#[test]
+fn the_reasons_of_a_mismatch_are_bounded() {
+    let event = ScrubEvent {
+        at_ns: 100,
+        finding: ScrubFinding::Evidence {
+            reasons: vec![Reason::UnknownKey; MAX_REASONS + 3],
+        },
+    };
+    let mut mismatch = ScrubMismatch::of(&event).unwrap();
+    assert_eq!(
+        (mismatch.reasons.len(), mismatch.reasons_left_out),
+        (MAX_REASONS, 3)
+    );
+    let taken = |mismatch: &ScrubMismatch| {
+        let mut state = ArchiveState::new();
+        let all = Rows::new(vec![mismatch.clone()]);
+        state.scrub = Report::Reported(ScrubState::new(Some(1), None, all));
+        state.bounded().scrub.reported().is_some()
+    };
+    assert!(taken(&mismatch));
+    mismatch.reasons.push("no_anchor");
+    assert!(!taken(&mismatch));
+}
+
+/// Every group full, with the longest texts: the groups share the rows of an
+/// answer, what is left out is counted, and the answer keeps its bound.
+#[test]
+fn the_rows_and_bytes_of_an_answer_are_bounded() {
+    let full = u64::MAX;
+    // A quote takes two bytes in JSON.
+    let long = Some("\"".repeat(MAX_NAME));
+    let mut replica = RecordingReplication::new(full, Some(State::Interrupted));
+    replica.replica.clone_from(&long);
+    replica.verified = Some(false);
+    replica.sealed_end = Some(full);
+    replica.verified_end = Some(full);
+    replica.lag_bytes = Some(full);
+    let mut rule = PolicyRule::of(long.clone(), &policy(PurgeMode::AfterExpiry));
+    (rule.policy, rule.version) = (full, full);
+    let mismatch = ScrubMismatch {
+        kind: "evidence",
+        range: Some((full, full, full)),
+        first_inconsistent: Some(full),
+        reasons: vec!["abcdefghijklmnopqrstuvwxyzabcdef"; MAX_REASONS],
+        reasons_left_out: full,
+    };
+    let mut state = ArchiveState::new();
+    let position = RecordingPositions::new(full, Some(Mode::Required), full, Some(full));
+    state.recordings = Report::Reported(Rows::new(vec![position; MAX_ROWS]));
+    state.replication = Report::Reported(Rows::new(vec![replica; MAX_ROWS]));
+    let tier = TieredRange::new(full, full, full, Tier::Offloaded);
+    state.tiering = Report::Reported(Rows::new(vec![tier; MAX_ROWS]));
+    state.scrub = Report::Reported(ScrubState::new(
+        Some(full),
+        Some(full),
+        Rows::new(vec![mismatch.clone(); MAX_ROWS]),
+    ));
+    let sealed = SealedRecording {
+        recording_id: full,
+        sealed_end: Some(full),
+    };
+    state.seals = Report::Reported(SealState {
+        recordings: Rows::new(vec![sealed; MAX_ROWS]),
+        ..SealState::default()
+    });
+    state.policy = Report::Reported(PolicyState::new(Rows::new(vec![rule; MAX_ROWS])));
+    let purge = PurgeEligibility::new(full, Some(false), long);
+    state.purge = Report::Reported(Rows::new(vec![purge; MAX_ROWS]));
+    let state = state.bounded();
+    let positions = state.recordings.reported().unwrap();
+    assert_eq!(positions.rows().len(), 2000);
+    assert_eq!(positions.left_out(), 14_000);
+    assert_eq!(
+        state.purge.reported().unwrap().rows().len(),
+        2000,
+        "each group has its share"
+    );
+    assert!(answer(&state).len() <= MAX_GROUP_BYTES);
+
+    // One group alone has all the rows, here of the longest kind.
+    let mut state = ArchiveState::new();
+    state.last_error = Some("é".repeat(MAX_ERROR));
+    state.scrub = Report::Reported(ScrubState::new(
+        None,
+        None,
+        Rows::new(vec![mismatch; MAX_ROWS + 1]),
+    ));
+    let state = state.bounded();
+    let all = &state.scrub.reported().unwrap().mismatches;
+    assert_eq!((all.rows().len(), all.left_out()), (MAX_ROWS, 1));
+    assert_eq!(state.last_error.as_deref().map(str::len), Some(MAX_ERROR));
+    assert!(answer(&state).len() <= MAX_GROUP_BYTES);
 }

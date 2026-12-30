@@ -28,7 +28,28 @@ use karyos_archive::recorder::Mode;
 use karyos_archive::replication::State;
 
 use crate::api::Catalog;
-use crate::report::{Report, Rows, Unreported};
+use crate::report::{MAX_ROWS, Report, Rows, Unreported};
+
+/// The longest name an Archive gives, of a replica, a class or a reason, in
+/// bytes. It has no control character.
+pub const MAX_NAME: usize = 128;
+/// The longest of its fixed words, such as a mode or a scrub's reason.
+pub const MAX_WORD: usize = 32;
+/// The most reasons one mismatch holds.
+pub const MAX_REASONS: usize = 16;
+/// The longest `last_error`, in bytes: a longer one is cut.
+pub const MAX_ERROR: usize = 256;
+/// The most bytes the groups take in an answer: [`MAX_ROWS`] rows of at most
+/// 1024, and the fields beside them.
+pub const MAX_GROUP_BYTES: usize = MAX_ROWS * 1024 + 4096;
+
+fn name(text: Option<&str>) -> bool {
+    text.is_none_or(|text| text.len() <= MAX_NAME && !text.contains(char::is_control))
+}
+
+fn word(text: Option<&str>) -> bool {
+    text.is_none_or(|text| text.len() <= MAX_WORD && !text.contains(char::is_control))
+}
 
 /// Which way the agent learned an Archive's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,8 +215,10 @@ pub struct ScrubMismatch {
     /// The first record or position that does not verify; `None` when not
     /// known.
     pub first_inconsistent: Option<u64>,
-    /// The verifier's reasons, by its own names.
+    /// The verifier's reasons, by its own names, at most [`MAX_REASONS`].
     pub reasons: Vec<&'static str>,
+    /// The reasons left out.
+    pub reasons_left_out: u64,
 }
 
 impl ScrubMismatch {
@@ -203,7 +226,14 @@ impl ScrubMismatch {
     #[must_use]
     pub fn of(event: &ScrubEvent) -> Option<Self> {
         let names = |reasons: &[karyos_archive::integrity::verify::Reason]| {
-            reasons.iter().map(|reason| reason.name()).collect()
+            reasons
+                .iter()
+                .take(MAX_REASONS)
+                .map(|reason| reason.name())
+                .collect()
+        };
+        let more = |reasons: &[karyos_archive::integrity::verify::Reason]| {
+            u64::try_from(reasons.len().saturating_sub(MAX_REASONS)).unwrap_or(u64::MAX)
         };
         match &event.finding {
             ScrubFinding::Range(range) => Some(Self {
@@ -211,18 +241,21 @@ impl ScrubMismatch {
                 range: Some((range.recording, range.start, range.end)),
                 first_inconsistent: range.first_inconsistent,
                 reasons: names(&range.reasons),
+                reasons_left_out: more(&range.reasons),
             }),
             ScrubFinding::Evidence { reasons } => Some(Self {
                 kind: "evidence",
                 range: None,
                 first_inconsistent: None,
                 reasons: names(reasons),
+                reasons_left_out: more(reasons),
             }),
             ScrubFinding::Journal { first_inconsistent } => Some(Self {
                 kind: "journal",
                 range: None,
                 first_inconsistent: Some(*first_inconsistent),
                 reasons: Vec::new(),
+                reasons_left_out: 0,
             }),
             _ => None,
         }
@@ -340,6 +373,29 @@ impl PolicyRule {
     }
 }
 
+/// The retention policy's rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PolicyState {
+    /// The rules.
+    pub rules: Rows<PolicyRule>,
+    /// Whether there may be rules that nobody counted: over the control streams
+    /// the rules are those of the recordings that the agent read, and it stopped
+    /// before the last one.
+    pub partial: bool,
+}
+
+impl PolicyState {
+    /// All the `rules` there are.
+    #[must_use]
+    pub const fn new(rules: Rows<PolicyRule>) -> Self {
+        Self {
+            rules,
+            partial: false,
+        }
+    }
+}
+
 /// Whether the Archive would purge a recording now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -371,6 +427,9 @@ impl PurgeEligibility {
 pub struct ArchiveState {
     /// Which way the agent learned it.
     pub source: Source,
+    /// Why the last try to read it failed; `None` when it did not. The groups
+    /// are then those of the last read that ended, at its time.
+    pub last_error: Option<String>,
     /// Each recording's mode and positions.
     pub recordings: Report<Rows<RecordingPositions>>,
     /// The replications.
@@ -382,7 +441,7 @@ pub struct ArchiveState {
     /// The seals and the external anchor.
     pub seals: Report<SealState>,
     /// The retention policy's rules.
-    pub policy: Report<Rows<PolicyRule>>,
+    pub policy: Report<PolicyState>,
     /// Which recordings the Archive would purge.
     pub purge: Report<Rows<PurgeEligibility>>,
 }
@@ -400,6 +459,7 @@ impl ArchiveState {
     pub fn new() -> Self {
         Self {
             source: Source::Gateway,
+            last_error: None,
             recordings: Report::default(),
             replication: Report::default(),
             tiering: Report::default(),
@@ -410,27 +470,36 @@ impl ArchiveState {
         }
     }
 
-    /// What the control streams told of an Archive: `catalog`, its last
-    /// listing, and `durable`, the durable position each recording was last
-    /// answered with. `None` before the first listing.
+    /// What the control streams told of an Archive in one collection:
+    /// `catalog`, its listing with the retention state read after it, and
+    /// `answered`, the written and the durable position that the Archive then
+    /// answered for each recording it was asked for. With `partial` the
+    /// retention state is not of every recording. `None` before the first
+    /// listing.
     ///
     /// A stopped recording is durable to its stop: the close syncs first
     /// (`karyos_archive::durable::DurableState::Stopped`). One that still
-    /// records is written at least as far as its durable position, which may
-    /// be read after the listing.
+    /// records has the pair of its answer; without an answer it has the position
+    /// of the listing and no durable one.
     #[must_use]
-    pub fn from_catalog(catalog: &Catalog, durable: &BTreeMap<u64, u64>) -> Option<Self> {
+    pub fn from_catalog(
+        catalog: &Catalog,
+        answered: &BTreeMap<u64, (u64, u64)>,
+        partial: bool,
+    ) -> Option<Self> {
         let _ = catalog.listed_at?;
         let recordings = catalog
             .recordings
             .iter()
             .map(|recording| {
-                let durable = if recording.recording {
-                    durable.get(&recording.recording_id).copied()
+                let (written, durable) = if recording.recording {
+                    match answered.get(&recording.recording_id) {
+                        Some((written, durable)) => (*written, Some(*durable)),
+                        None => (recording.position, None),
+                    }
                 } else {
-                    Some(recording.position)
+                    (recording.position, Some(recording.position))
                 };
-                let written = recording.position.max(durable.unwrap_or(0));
                 RecordingPositions::new(recording.recording_id, None, written, durable)
             })
             .collect();
@@ -447,16 +516,19 @@ impl ArchiveState {
                     .collect();
                 named.sort_unstable();
                 named.dedup();
-                Report::Reported(Rows::new(
-                    named
-                        .into_iter()
-                        .map(|(policy, version)| PolicyRule::named(policy, version))
-                        .collect(),
-                ))
+                let rules = named
+                    .into_iter()
+                    .map(|(policy, version)| PolicyRule::named(policy, version))
+                    .collect();
+                Report::Reported(PolicyState {
+                    rules: Rows::new(rules),
+                    partial,
+                })
             }
         };
-        Some(Self {
+        let state = Self {
             source: Source::Control,
+            last_error: catalog.last_error.clone(),
             recordings: Report::Reported(Rows::new(recordings).with_left_out(catalog.left_out)),
             replication: Report::Unavailable(Unreported::NotCarried),
             tiering: Report::Unavailable(Unreported::NotCarried),
@@ -464,7 +536,89 @@ impl ArchiveState {
             seals: Report::Unavailable(Unreported::NotCarried),
             policy,
             purge: Report::Unavailable(Unreported::NotCarried),
-        })
+        };
+        Some(state.bounded())
+    }
+
+    /// As the agent takes it in. A group with a name, a word or a list of
+    /// reasons past its bound is [`Unreported::OutOfBounds`]. The groups have at
+    /// most [`MAX_ROWS`] rows together: past it each keeps the same number of its
+    /// first rows at most and counts the others.
+    pub(crate) fn bounded(mut self) -> Self {
+        if let Some(error) = &mut self.last_error {
+            error.truncate(error.floor_char_boundary(MAX_ERROR));
+        }
+        self.recordings
+            .keep_if(|all| all.rows().iter().all(|row| word(row.mode)));
+        self.replication.keep_if(|all| {
+            let mut rows = all.rows().iter();
+            rows.all(|row| name(row.replica.as_deref()) && word(row.state))
+        });
+        self.scrub.keep_if(|scrub| {
+            scrub.mismatches.rows().iter().all(|row| {
+                word(Some(row.kind))
+                    && row.reasons.len() <= MAX_REASONS
+                    && row.reasons.iter().all(|reason| word(Some(reason)))
+            })
+        });
+        self.policy.keep_if(|policy| {
+            let mut rules = policy.rules.rows().iter();
+            rules.all(|rule| name(rule.class.as_deref()) && word(rule.purge))
+        });
+        self.purge.keep_if(|all| {
+            let mut rows = all.rows().iter();
+            rows.all(|row| name(row.reason.as_deref()))
+        });
+
+        let lengths = [
+            self.recordings.reported().map(|all| all.rows().len()),
+            self.replication.reported().map(|all| all.rows().len()),
+            self.tiering.reported().map(|all| all.rows().len()),
+            self.scrub
+                .reported()
+                .map(|scrub| scrub.mismatches.rows().len()),
+            self.seals
+                .reported()
+                .map(|seals| seals.recordings.rows().len()),
+            self.policy
+                .reported()
+                .map(|policy| policy.rules.rows().len()),
+            self.purge.reported().map(|all| all.rows().len()),
+        ];
+        let mut share = MAX_ROWS;
+        // Each length is at most MAX_ROWS, so the sum of seven is far from the
+        // end of usize, and a small enough share always fits.
+        while lengths
+            .iter()
+            .flatten()
+            .map(|length| (*length).min(share))
+            .sum::<usize>()
+            > MAX_ROWS
+        {
+            share /= 2;
+        }
+        if let Report::Reported(all) = &mut self.recordings {
+            all.keep(share);
+        }
+        if let Report::Reported(all) = &mut self.replication {
+            all.keep(share);
+        }
+        if let Report::Reported(all) = &mut self.tiering {
+            all.keep(share);
+        }
+        if let Report::Reported(scrub) = &mut self.scrub {
+            scrub.mismatches.keep(share);
+        }
+        if let Report::Reported(seals) = &mut self.seals {
+            seals.recordings.keep(share);
+        }
+        if let Report::Reported(policy) = &mut self.policy {
+            policy.rules.keep(share);
+        }
+        if let Report::Reported(all) = &mut self.purge {
+            all.keep(share);
+        }
+        self
     }
 }
 
@@ -472,7 +626,8 @@ impl ArchiveState {
 pub trait ArchiveGateway: Send + core::fmt::Debug {
     /// The Archive's state now, read at every refresh of the agent; `None`
     /// when there is none to report. It must not block: it runs on the
-    /// agent's polling thread.
+    /// agent's polling thread. The agent checks the bounds of this module when
+    /// it takes the state in: a group past one of them is `out_of_bounds`.
     fn state(&mut self) -> Option<ArchiveState>;
 }
 

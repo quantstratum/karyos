@@ -5,6 +5,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use karyos_client::tool::{RemoteTool, attach_tool};
@@ -203,7 +204,7 @@ struct AttachedArchive {
     dir: PathBuf,
     gateway: Box<dyn crate::archive_state::ArchiveGateway>,
     /// What the last refresh read, and the host time of it.
-    last: Option<(crate::archive_state::ArchiveState, u64)>,
+    last: Option<(Arc<crate::archive_state::ArchiveState>, u64)>,
 }
 
 /// Who asked for an operation (karyos#708): the operator the journal and
@@ -626,8 +627,8 @@ impl Agent {
 
     /// The state of the Archive of the driver in `dir`, with the host time
     /// it was read: its gateway's at the last refresh, or what its control
-    /// streams told at the last listing (karyos#1768;
-    /// [`crate::archive_state`]).
+    /// streams told in the last collection that ended, at the time of its
+    /// listing (karyos#1768; [`crate::archive_state`]).
     ///
     /// # Errors
     ///
@@ -635,8 +636,9 @@ impl Agent {
     pub fn archive_state(
         &self,
         dir: &Path,
-    ) -> Result<(crate::archive_state::ArchiveState, u64), crate::archive_state::StateRefusal> {
-        use crate::archive_state::{ArchiveState, StateRefusal};
+    ) -> Result<(Arc<crate::archive_state::ArchiveState>, u64), crate::archive_state::StateRefusal>
+    {
+        use crate::archive_state::StateRefusal;
         if let Some(archive) = self.archives.iter().find(|archive| archive.dir == dir) {
             return archive.last.clone().ok_or(StateRefusal::Unavailable);
         }
@@ -646,10 +648,7 @@ impl Agent {
             .find(|driver| driver.dir == dir)
             .ok_or(StateRefusal::UnknownDriver)?;
         let watch = driver.catalog.as_ref().ok_or(StateRefusal::NoArchive)?;
-        let catalog = watch.view();
-        ArchiveState::from_catalog(&catalog, &watch.durable())
-            .zip(catalog.listed_at)
-            .ok_or(StateRefusal::Unavailable)
+        watch.state().ok_or(StateRefusal::Unavailable)
     }
 
     /// Makes admin command `command` with `parameters` on the Cluster
@@ -1986,7 +1985,7 @@ impl Agent {
             archive.last = archive
                 .gateway
                 .state()
-                .map(|state| (state, host_monotonic_ns()));
+                .map(|state| (Arc::new(state.bounded()), host_monotonic_ns()));
         }
         // The journal's integrity, again once its last verification is
         // old (karyos#702).

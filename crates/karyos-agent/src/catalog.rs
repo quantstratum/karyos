@@ -20,6 +20,9 @@
 //!   agent's attach) is counted in the view and retried after the
 //!   interval, on a new connection unless the Archive refused. The view
 //!   keeps the last complete listing.
+//! - **The Archive's state (karyos#1768).** After a listing the thread asks for
+//!   the retention state, if its stream is given, and for the durable positions,
+//!   and publishes all of it at once as one [`crate::archive_state`].
 //! - **Correlation.** The agent's correlation ids carry
 //!   [`CATALOG_CLIENT_ID`] in their high 32 bits; a host's other
 //!   requesters must not use it (§7a).
@@ -144,6 +147,7 @@ mod watch {
 
     use super::CatalogConfig;
     use crate::api::{Catalog, CatalogRecording, RecordingRetention, RetentionView};
+    use crate::archive_state::ArchiveState;
 
     /// The high 16 bits of the retention state queries' client id; the
     /// low 16 are this process's, so two agents of one host do not share
@@ -169,9 +173,23 @@ mod watch {
     const MAX_DURABLE_QUERIES: usize = 256;
     const DURABLE_DEADLINE: Duration = Duration::from_secs(1);
 
-    /// The durable position each recording was last answered with
-    /// (karyos#1768).
-    type Durable = Mutex<BTreeMap<u64, u64>>;
+    /// What the thread last found.
+    #[derive(Debug, Default)]
+    struct Found {
+        /// The catalog, each part of it as soon as it is read.
+        catalog: Mutex<Catalog>,
+        /// The Archive's state and the host time of its listing, replaced as a
+        /// whole once a collection has ended (karyos#1768).
+        state: Mutex<Option<(Arc<ArchiveState>, u64)>>,
+    }
+
+    /// What goes on across refreshes and sessions, so that a late answer to an
+    /// expired query never matches a later one (Codex review of #1177).
+    struct Requesters {
+        retention: Option<RetentionStateRequester>,
+        /// The sequence of the next durable position query.
+        durable: u32,
+    }
 
     /// A connection's handle, lent to a requester that owns its transports.
     struct Lent<'a, T>(&'a mut T);
@@ -208,8 +226,7 @@ mod watch {
     /// The thread listing one driver's catalog, and what it last found.
     #[derive(Debug)]
     pub(crate) struct CatalogWatch {
-        shared: Arc<Mutex<Catalog>>,
-        durable: Arc<Durable>,
+        found: Arc<Found>,
         signals: Arc<Signals>,
         thread: Option<JoinHandle<()>>,
     }
@@ -217,27 +234,24 @@ mod watch {
     impl CatalogWatch {
         /// Starts listing the catalog of the driver in `dir`.
         pub(crate) fn start(dir: PathBuf, config: CatalogConfig) -> Self {
-            let shared = Arc::new(Mutex::new(Catalog::default()));
-            let durable = Arc::new(Durable::default());
+            let found = Arc::new(Found::default());
             let signals = Arc::new(Signals::default());
             let thread = {
-                let (shared, signals) = (Arc::clone(&shared), Arc::clone(&signals));
-                let durable = Arc::clone(&durable);
+                let (found, signals) = (Arc::clone(&found), Arc::clone(&signals));
                 std::thread::Builder::new()
                     .name("karyos-agent-catalog".to_owned())
-                    .spawn(move || run(&dir, config, (&shared, &durable), &signals))
+                    .spawn(move || run(&dir, config, &found, &signals))
             };
             let thread = match thread {
                 Ok(thread) => Some(thread),
                 Err(error) => {
                     // No thread: the view says so, and nothing lists.
-                    fail(&shared, &format!("no catalog thread: {error}"));
+                    fail(&found, &format!("no catalog thread: {error}"));
                     None
                 }
             };
             Self {
-                shared,
-                durable,
+                found,
                 signals,
                 thread,
             }
@@ -245,16 +259,13 @@ mod watch {
 
         /// What it last found.
         pub(crate) fn view(&self) -> Catalog {
-            lock(&self.shared).clone()
+            lock(&self.found.catalog).clone()
         }
 
-        /// The durable position each recording was last answered with, of
-        /// those that still recorded at the last listing (karyos#1768).
-        pub(crate) fn durable(&self) -> BTreeMap<u64, u64> {
-            self.durable
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
+        /// The Archive's state of the last collection that ended, and the host
+        /// time of its listing (karyos#1768).
+        pub(crate) fn state(&self) -> Option<(Arc<ArchiveState>, u64)> {
+            lock(&self.found.state).clone()
         }
 
         /// The agent saw the driver close or become unavailable: the
@@ -274,33 +285,55 @@ mod watch {
         }
     }
 
-    fn lock(shared: &Mutex<Catalog>) -> MutexGuard<'_, Catalog> {
+    fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
         shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn fail(shared: &Mutex<Catalog>, error: &str) {
-        let mut catalog = lock(shared);
+    /// Counts a failure. The catalog and the state stay those of the last read,
+    /// and say that a later one failed.
+    fn fail(found: &Found, error: &str) {
+        let mut catalog = lock(&found.catalog);
         catalog.failures = catalog.failures.checked_add(1).unwrap_or(catalog.failures);
         catalog.last_error = Some(error.to_owned());
+        drop(catalog);
+        if let Some((state, _)) = lock(&found.state).as_mut() {
+            let mut failed = ArchiveState::clone(state);
+            failed.last_error = Some(error.to_owned());
+            *state = Arc::new(failed.bounded());
+        }
     }
 
-    fn listed(shared: &Mutex<Catalog>, listing: Listing) {
+    /// Publishes the state of one collection: the listing and the retention state
+    /// that the catalog has now, and the positions `answered` after them. The
+    /// thread that calls this is the only one that writes the catalog, so its parts
+    /// are of this collection.
+    fn collected(found: &Found, answered: &BTreeMap<u64, (u64, u64)>, partial: bool) {
+        let catalog = lock(&found.catalog).clone();
+        let state = ArchiveState::from_catalog(&catalog, answered, partial);
+        if let Some((state, listed_at)) = state.zip(catalog.listed_at) {
+            *lock(&found.state) = Some((Arc::new(state), listed_at));
+        }
+    }
+
+    /// Keeps `listing` in the view; `false` when this agent cannot name all of it.
+    fn listed(found: &Found, listing: Listing) -> bool {
         // A state or stop reason a later Archive version decodes has no
         // name in this API: the listing fails, the last catalog stays
         // (owner item 41).
         let Some(recordings) = listing.recordings.iter().map(recording).collect() else {
             fail(
-                shared,
+                found,
                 "a recording state or stop reason this agent does not know",
             );
-            return;
+            return false;
         };
-        let mut catalog = lock(shared);
+        let mut catalog = lock(&found.catalog);
         catalog.recordings = recordings;
         catalog.left_out = listing.left_out;
         catalog.listed_at = Some(host_monotonic_ns());
         catalog.listings = catalog.listings.checked_add(1).unwrap_or(catalog.listings);
         catalog.last_error = None;
+        true
     }
 
     /// Keeps a retention state answer, or the failure, in the view.
@@ -350,7 +383,8 @@ mod watch {
     /// ("retention state unsupported by this Archive"), a version 2 one
     /// with no such stream code 1. Pages from the first recording until a
     /// page comes back short, within `config.list_deadline` each. Read
-    /// only.
+    /// only. With the view, whether it stopped at its bound, so that it may not
+    /// be of every recording.
     fn retention_state(
         client: &mut Client<RemoteClient>,
         requester: &mut RetentionStateRequester,
@@ -358,13 +392,13 @@ mod watch {
         own: Option<&mut Responses<SharedTerms>>,
         config: CatalogConfig,
         signals: &Signals,
-    ) -> Result<RetentionView, String> {
+    ) -> Result<(RetentionView, bool), String> {
         let (requests, shared) = transports;
         let mut own = own;
         let mut view = RetentionView::default();
         let mut from_id = 0u64;
         let page = usize::try_from(MAX_LIST_COUNT).unwrap_or(usize::MAX);
-        loop {
+        let partial = loop {
             requester.start(from_id, MAX_LIST_COUNT);
             let start = Instant::now();
             let answered = loop {
@@ -413,11 +447,11 @@ mod watch {
                 {
                     from_id = next;
                 }
-                _ => break,
+                next => break next.is_some() && descriptors.len() >= page,
             }
-        }
+        };
         view.read_at = Some(host_monotonic_ns());
-        Ok(view)
+        Ok((view, partial))
     }
 
     fn recording(listed: &ListedRecording) -> Option<CatalogRecording> {
@@ -493,19 +527,20 @@ mod watch {
         signalled(signals).unwrap_or(Wake::Elapsed)
     }
 
-    /// Asks the Archive for the durable position (schema 4, R-CORE-12) of
-    /// each recording that still records in the last listing, one at a time
-    /// over the lister's own handles: at most [`MAX_DURABLE_QUERIES`] of them
-    /// within [`DURABLE_DEADLINE`]. One not answered keeps no position, so
-    /// it is shown as unknown. `false` for an Archive without schema 4, which
-    /// is not asked again on this connection.
+    /// Asks the Archive for the written and the durable position (schema 4,
+    /// R-CORE-12) of each recording that still records in the last listing, one at
+    /// a time over the lister's own handles: at most [`MAX_DURABLE_QUERIES`] of
+    /// them, none after [`DURABLE_DEADLINE`]. One not answered is left out, so its
+    /// durable position is shown as unknown. `None` for an Archive without schema
+    /// 4, which is not asked again on this connection.
     fn durable_positions(
         client: &mut Client<RemoteClient>,
         (requests, responses): (&mut Requests<SharedTerms>, &mut Responses<SharedTerms>),
-        (shared, durable): (&Mutex<Catalog>, &Durable),
+        sequence: &mut u32,
+        catalog: &Mutex<Catalog>,
         signals: &Signals,
-    ) -> bool {
-        let recording: Vec<u64> = lock(shared)
+    ) -> Option<BTreeMap<u64, (u64, u64)>> {
+        let recording: Vec<u64> = lock(catalog)
             .recordings
             .iter()
             .filter(|recording| recording.recording)
@@ -513,11 +548,14 @@ mod watch {
             .take(MAX_DURABLE_QUERIES)
             .collect();
         let client_id = DURABLE_CLIENT_BASE | (std::process::id() & 0xFFFF);
-        let mut query = DurableQuery::new(client_id, Lent(requests), Lent(responses));
-        let mut positions = BTreeMap::new();
-        let mut supported = true;
+        let mut query =
+            DurableQuery::new(client_id, Lent(requests), Lent(responses)).with_sequence(*sequence);
+        let mut positions = Some(BTreeMap::new());
         let start = Instant::now();
         'recordings: for id in recording {
+            if start.elapsed() >= DURABLE_DEADLINE {
+                break;
+            }
             query.ask(id);
             loop {
                 if signalled(signals).is_some() {
@@ -531,40 +569,34 @@ mod watch {
                         }
                         std::thread::sleep(TICK);
                     }
-                    // A late answer to an earlier pass may carry this
-                    // query's correlation id: it names its recording.
                     DurablePoll::Done(position) if position.recording_id == id => {
-                        let _ = positions.insert(id, position.durable);
+                        if let Some(positions) = &mut positions {
+                            let _ = positions.insert(id, (position.written, position.durable));
+                        }
                         break;
                     }
                     DurablePoll::Unsupported => {
-                        supported = false;
+                        positions = None;
                         break 'recordings;
                     }
                     _ => break,
                 }
             }
         }
-        *durable.lock().unwrap_or_else(PoisonError::into_inner) = positions;
-        supported
+        *sequence = query.sequence();
+        positions
     }
 
-    fn run(
-        dir: &Path,
-        config: CatalogConfig,
-        (shared, durable): (&Mutex<Catalog>, &Durable),
-        signals: &Signals,
-    ) {
-        // One retention state requester for the thread's life: its
-        // correlation ids go on across refreshes and sessions, so a late
-        // answer to an expired query never matches a later one (Codex
-        // review of #1177).
-        let mut requester = config.streams.retention.map(|stream_id| {
-            RetentionStateRequester::new(retention_state_client_id(), stream_id, "karyos:ipc")
-        });
+    fn run(dir: &Path, config: CatalogConfig, found: &Found, signals: &Signals) {
+        let mut requesters = Requesters {
+            retention: config.streams.retention.map(|stream_id| {
+                RetentionStateRequester::new(retention_state_client_id(), stream_id, "karyos:ipc")
+            }),
+            durable: 1,
+        };
         while !signals.stop.load(Ordering::Acquire) {
-            if let Err(error) = session(dir, config, (shared, durable), signals, &mut requester) {
-                fail(shared, &error);
+            if let Err(error) = session(dir, config, found, signals, &mut requesters) {
+                fail(found, &error);
             }
             // Between sessions only a stop matters: the signal that ended
             // the last one is spent, and the next connection finds out
@@ -584,9 +616,9 @@ mod watch {
     fn session(
         dir: &Path,
         config: CatalogConfig,
-        (shared, durable): (&Mutex<Catalog>, &Durable),
+        found: &Found,
         signals: &Signals,
-        requester: &mut Option<RetentionStateRequester>,
+        requesters: &mut Requesters,
     ) -> Result<(), String> {
         // A close seen before this connection is not this one's.
         signals.gone.store(false, Ordering::Release);
@@ -626,8 +658,9 @@ mod watch {
                 let _ = client.poll();
                 match lister.poll() {
                     ListPoll::Done(listing) => {
-                        listed(shared, listing);
-                        if let Some(requester) = requester.as_mut() {
+                        let known = listed(found, listing);
+                        let mut partial = false;
+                        if let Some(requester) = requesters.retention.as_mut() {
                             let read = retention_state(
                                 &mut client,
                                 requester,
@@ -636,20 +669,34 @@ mod watch {
                                 config,
                                 signals,
                             );
-                            retained(shared, read);
+                            partial = read.as_ref().is_ok_and(|(_, partial)| *partial);
+                            retained(&found.catalog, read.map(|(view, _)| view));
                         }
-                        ask_durable = ask_durable
-                            && durable_positions(
+                        // The state stays that of the last listing known whole.
+                        if !known {
+                            break;
+                        }
+                        let answered = if ask_durable {
+                            durable_positions(
                                 &mut client,
                                 lister.transports_mut(),
-                                (shared, durable),
+                                &mut requesters.durable,
+                                &found.catalog,
                                 signals,
-                            );
+                            )
+                        } else {
+                            None
+                        };
+                        ask_durable = answered.is_some();
+                        // Cut short, it is no collection that ended.
+                        if signalled(signals).is_none() {
+                            collected(found, &answered.unwrap_or_default(), partial);
+                        }
                         break;
                     }
                     // The Archive answered: the connection stays.
                     ListPoll::Refused { code, message } => {
-                        fail(shared, &format!("refused ({code:?}): {message}"));
+                        fail(found, &format!("refused ({code:?}): {message}"));
                         break;
                     }
                     ListPoll::Idle => break,

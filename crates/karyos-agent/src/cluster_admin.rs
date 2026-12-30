@@ -567,7 +567,7 @@ impl Clusters {
                 .or_default()
                 .update(rules, view, now);
             let _ = match state {
-                Some(state) => self.states.insert(cluster.instance, (state, now)),
+                Some(state) => self.states.insert(cluster.instance, (state.bounded(), now)),
                 None => self.states.remove(&cluster.instance),
             };
         }

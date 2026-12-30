@@ -289,6 +289,32 @@ fn test_durable_query_answer_is_matched_by_correlation() {
     assert_eq!(query.poll(), DurablePoll::Idle);
 }
 
+/// A requester that goes on from the sequence of an earlier one does not take a
+/// late answer to a query of that one, also not one of the same recording.
+#[test]
+fn test_durable_query_goes_on_from_a_sequence() {
+    let wire = Wire::default();
+    let mut query = DurableQuery::new(1, wire.clone(), wire.clone());
+    query.ask(42);
+    assert_eq!(query.poll(), DurablePoll::Pending);
+    let expired = wire.last_correlation();
+    let sequence = query.sequence();
+    drop(query);
+
+    let mut query = DurableQuery::new(1, wire.clone(), wire.clone()).with_sequence(sequence);
+    query.ask(42);
+    assert_eq!(query.poll(), DurablePoll::Pending);
+    assert!(wire.last_correlation() > expired);
+    wire.answer(encoded(&DurabilityMessage::DurablePosition(
+        DurableAnswer {
+            correlation_id: expired,
+            position: position(),
+        },
+    )));
+    assert_eq!(query.poll(), DurablePoll::Pending);
+    assert_eq!(query.with_sequence(0).sequence(), 1);
+}
+
 #[test]
 fn test_durable_query_refusals_are_typed() {
     let wire = Wire::default();

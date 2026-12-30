@@ -36,6 +36,14 @@ impl<T> Report<T> {
             Self::Unavailable(_) => None,
         }
     }
+
+    /// Keeps a reported group only if `fits` says so; one that does not is
+    /// unavailable, [`Unreported::OutOfBounds`].
+    pub(crate) fn keep_if(&mut self, fits: impl FnOnce(&T) -> bool) {
+        if self.reported().is_some_and(|group| !fits(group)) {
+            *self = Self::Unavailable(Unreported::OutOfBounds);
+        }
+    }
 }
 
 /// Why a group is not reported.
@@ -53,6 +61,10 @@ pub enum Unreported {
     /// The source should have it and the last read failed
     /// (`"unreadable"`).
     Unreadable,
+    /// What the source gave is past a bound of the group, or is not of its
+    /// form (`"out_of_bounds"`): the agent shows none of it rather than a part
+    /// that looks whole.
+    OutOfBounds,
 }
 
 impl Unreported {
@@ -64,11 +76,12 @@ impl Unreported {
             Self::NotConfigured => "not_configured",
             Self::NotCarried => "not_carried",
             Self::Unreadable => "unreadable",
+            Self::OutOfBounds => "out_of_bounds",
         }
     }
 }
 
-/// The most rows one group of an answer holds.
+/// The most rows one answer holds, in all its groups together.
 pub const MAX_ROWS: usize = 16_000;
 
 /// Rows of a group, at most [`MAX_ROWS`], and how many were left out.
@@ -105,6 +118,16 @@ impl<T> Rows<T> {
         // Saturating: a count at its end keeps its value.
         self.left_out = self.left_out.saturating_add(more);
         self
+    }
+
+    /// Only the first `most` rows; the others are counted.
+    pub(crate) fn keep(&mut self, most: usize) {
+        let more = self.rows.len().saturating_sub(most);
+        self.rows.truncate(most);
+        // Saturating: a count at its end keeps its value.
+        self.left_out = self
+            .left_out
+            .saturating_add(u64::try_from(more).unwrap_or(u64::MAX));
     }
 
     /// The rows kept.

@@ -1485,7 +1485,7 @@ fn a_viewer_reads_an_archives_state() {
     let (answer, served) = asked(&mut agent, &request);
     assert_eq!(served, [Served::ArchiveState]);
     for part in [
-        r#""source":"gateway","recordings":{"state":"unavailable","reason":"not_reported"}"#,
+        r#""source":"gateway","last_error":null,"recordings":{"state":"unavailable","reason":"not_reported"}"#,
         r#"{"recording_id":4,"replica":null,"state":null,"verified":false,"sealed_end":null,"verified_end":null,"lag_bytes":18446744073709551615}"#,
         r#""last_anchor_ns":null,"anchor_interval_ns":null,"anchor_beyond_policy":true"#,
     ] {

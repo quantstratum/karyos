@@ -163,3 +163,31 @@ fn members_and_evidence_out_of_bounds_are_refused() {
     assert!(UpgradeState::new(vec![one.clone(); MAX_EVIDENCE + 1]).is_none());
     assert!(UpgradeState::new(vec![one; MAX_EVIDENCE]).is_some());
 }
+
+/// A product can change a group after it made it. What is past a bound then is
+/// not shown when the agent takes the state in.
+#[test]
+fn a_group_changed_past_its_bounds_is_taken_in_as_out_of_bounds() {
+    let mut state = ClusterState::new(1, None);
+    state.snapshot = Report::Reported(SnapshotState::default());
+    let member = MemberVersions::new(1, None, None);
+    let mut versions = VersionState::new(None, vec![member]).unwrap();
+    let evidence = UpgradeEvidence::new("replay_diff", "passed", None).unwrap();
+    let mut upgrade = UpgradeState::new(vec![evidence]).unwrap();
+    state.versions = Report::Reported(versions.clone());
+    state.upgrade = Report::Reported(upgrade.clone());
+    assert_eq!(state.clone().bounded(), state);
+
+    versions.members.push(member);
+    upgrade.evidence[0].status = "a".repeat(MAX_WORD + 1);
+    state.versions = Report::Reported(versions);
+    state.upgrade = Report::Reported(upgrade);
+    let text = cluster_state("seq", &state.bounded(), 7);
+    for part in [
+        r#""snapshot":{"state":"reported","#,
+        r#""versions":{"state":"unavailable","reason":"out_of_bounds"}"#,
+        r#""upgrade":{"state":"unavailable","reason":"out_of_bounds"}"#,
+    ] {
+        assert!(text.contains(part), "{part} in {text}");
+    }
+}

@@ -185,11 +185,16 @@ impl VersionState {
         mut members: Vec<MemberVersions>,
     ) -> Option<Self> {
         members.sort_unstable_by_key(|member| member.id);
-        let unique = members.windows(2).all(|pair| match pair {
-            [first, second] => first.id != second.id,
-            _ => true,
-        });
-        (members.len() <= MAX_MEMBERS && unique).then_some(Self { pending, members })
+        Some(Self { pending, members }).filter(Self::fits)
+    }
+
+    /// Whether the members are in id order, each once, and within the bound.
+    fn fits(&self) -> bool {
+        self.members.len() <= MAX_MEMBERS
+            && self.members.windows(2).all(|pair| match pair {
+                [first, second] => first.id < second.id,
+                _ => true,
+            })
     }
 }
 
@@ -212,6 +217,14 @@ impl UpgradeEvidence {
     /// digits.
     #[must_use]
     pub fn new(kind: &str, status: &str, digest: Option<&str>) -> Option<Self> {
+        Self::valid(kind, status, digest).then(|| Self {
+            kind: kind.to_owned(),
+            status: status.to_owned(),
+            digest: digest.map(str::to_owned),
+        })
+    }
+
+    fn valid(kind: &str, status: &str, digest: Option<&str>) -> bool {
         let word = |text: &str| {
             (1..=MAX_WORD).contains(&text.len())
                 && text.bytes().all(|byte| {
@@ -224,11 +237,7 @@ impl UpgradeEvidence {
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         };
-        (word(kind) && word(status) && digest.is_none_or(hex)).then(|| Self {
-            kind: kind.to_owned(),
-            status: status.to_owned(),
-            digest: digest.map(str::to_owned),
-        })
+        word(kind) && word(status) && digest.is_none_or(hex)
     }
 }
 
@@ -245,7 +254,16 @@ impl UpgradeState {
     /// `evidence`; `None` for more than [`MAX_EVIDENCE`] entries.
     #[must_use]
     pub fn new(evidence: Vec<UpgradeEvidence>) -> Option<Self> {
-        (evidence.len() <= MAX_EVIDENCE).then_some(Self { evidence })
+        Some(Self { evidence }).filter(Self::fits)
+    }
+
+    /// Whether every entry is one that [`UpgradeEvidence::new`] makes, and
+    /// they are within the bound.
+    fn fits(&self) -> bool {
+        self.evidence.len() <= MAX_EVIDENCE
+            && self.evidence.iter().all(|entry| {
+                UpgradeEvidence::valid(&entry.kind, &entry.status, entry.digest.as_deref())
+            })
     }
 }
 
@@ -281,6 +299,15 @@ impl ClusterState {
             versions: Report::default(),
             upgrade: Report::default(),
         }
+    }
+
+    /// As the agent takes it in: the product can change a group after it made
+    /// it, so its bounds are checked here again. A group past them is
+    /// [`Unreported::OutOfBounds`](crate::report::Unreported::OutOfBounds).
+    pub(crate) fn bounded(mut self) -> Self {
+        self.versions.keep_if(VersionState::fits);
+        self.upgrade.keep_if(UpgradeState::fits);
+        self
     }
 }
 

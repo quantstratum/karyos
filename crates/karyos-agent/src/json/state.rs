@@ -162,6 +162,7 @@ pub fn archive_state(dir: &Path, state: &ArchiveState, read_ns: u64) -> String {
         fields.string("dir", &dir.to_string_lossy());
         fields.number("read_ns", read_ns);
         fields.string("source", state.source.name());
+        string(fields, "last_error", state.last_error.as_deref());
         group(fields, "recordings", &state.recordings, |fields, all| {
             rows(fields, "recordings", all, |fields, row| {
                 fields.number("recording_id", row.recording_id);
@@ -201,6 +202,7 @@ pub fn archive_state(dir: &Path, state: &ArchiveState, read_ns: u64) -> String {
                 fields
                     .key("reasons")
                     .array(&row.reasons, |out, reason| out.string(reason));
+                fields.number("reasons_left_out", row.reasons_left_out);
             });
         });
         group(fields, "seals", &state.seals, |fields, seals| {
@@ -212,8 +214,8 @@ pub fn archive_state(dir: &Path, state: &ArchiveState, read_ns: u64) -> String {
                 number(fields, "sealed_end", row.sealed_end);
             });
         });
-        group(fields, "policy", &state.policy, |fields, all| {
-            rows(fields, "rules", all, |fields, row| {
+        group(fields, "policy", &state.policy, |fields, policy| {
+            rows(fields, "rules", &policy.rules, |fields, row| {
                 string(fields, "class", row.class.as_deref());
                 fields.number("policy", row.policy);
                 fields.number("version", row.version);
@@ -222,6 +224,7 @@ pub fn archive_state(dir: &Path, state: &ArchiveState, read_ns: u64) -> String {
                 number(fields, "storage_tier", row.storage_tier);
                 string(fields, "purge", row.purge);
             });
+            fields.key("partial").bool(policy.partial);
         });
         group(fields, "purge", &state.purge, |fields, all| {
             rows(fields, "recordings", all, |fields, row| {
