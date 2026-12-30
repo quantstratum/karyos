@@ -189,6 +189,15 @@ pub enum ReplayError {
         /// The journal's.
         found: u64,
     },
+    /// A capture journal of another capture mode than the journal replayed:
+    /// a replay of it would answer calls that the recording does not.
+    #[error("a capture journal of mode {capture:?} for a replay of mode {journal:?}")]
+    CaptureMode {
+        /// The replayed journal's mode.
+        journal: Capture,
+        /// The capture journal's.
+        capture: Capture,
+    },
     /// The recovery stopped feeding the journal (`Recovery::full`): its
     /// prefixes cover only the journal's start, so replay would claim
     /// less than the journal holds.
@@ -1124,6 +1133,12 @@ impl<D: Disk> ReplayCursor<D> {
             .checked_add(1)
             .ok_or(ReplayError::InvalidConfig)?;
         Ok(Some(checkpoint))
+    }
+
+    /// The capture mode of the journal, as its header names it.
+    #[must_use]
+    pub(crate) const fn capture(&self) -> Capture {
+        self.journal.order().capture()
     }
 
     /// The journal, given back.

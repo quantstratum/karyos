@@ -1007,7 +1007,12 @@ impl<P: Port> Effects for Recording<'_, P> {
         // Taken out for the call, so that `push` can borrow the rest; the
         // scratch holds any `max` (`MAX_INLINE` bytes).
         let scratch = core::mem::take(&mut self.scratch);
-        let length = scratch.get_mut(..max).map(read);
+        // Zeroed: an earlier call's bytes, recorded or not, are not this
+        // value's.
+        let length = scratch.get_mut(..max).map(|room| {
+            room.fill(0);
+            read(room)
+        });
         let value = length
             .filter(|length| *length <= max)
             .and_then(|length| scratch.get(..length));

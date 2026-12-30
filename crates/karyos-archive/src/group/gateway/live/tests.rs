@@ -29,7 +29,7 @@ use crate::group::record::{
     CONTRACT_VERSION, CONTRACT_VERSION_1, Clock, JournalHeader, MAX_RECORD,
 };
 use crate::group::replay::gateway::{GatewayConfig, ReplayGateway};
-use crate::group::replay::{CaptureJournal, CursorConfig, ReplayConfig, ReplayCursor};
+use crate::group::replay::{CaptureJournal, CursorConfig, ReplayConfig, ReplayCursor, ReplayError};
 use crate::segment::SyncPolicy;
 
 struct NoRecordings;
@@ -1583,7 +1583,7 @@ impl Handler for Reads {
         for (kind, max, reported) in self.calls.clone() {
             let runs = &mut self.runs;
             let answer = effects.external(kind, max, &mut |out| {
-                assert_eq!(out.len(), usize::from(max));
+                assert_eq!(out, vec![0; usize::from(max)]);
                 *runs += 1;
                 out.fill(u8::try_from(kind).unwrap());
                 reported
@@ -1840,18 +1840,34 @@ fn replay_answers_external_calls_from_the_recording() {
         replay_reads(&disk, 4096, &[(7, 0, 0), (8, 4, 4)]),
         (recorded.clone(), event(1, true))
     );
-    for (calls, index) in [
-        (vec![(7, 0, 0), (8, 3, 3)], 1),
-        (vec![(7, 0, 0), (9, 4, 4)], 1),
-        (vec![(7, 0, 0), (8, 4, 4), (8, 4, 4)], 2),
+    // So is a buffer that holds the recorded event and no more: far less
+    // than the live event's, and than a value of the call's bound.
+    assert_eq!(
+        replay_reads(
+            &disk,
+            exactly(&[0, 4]),
+            &[(7, u16::MAX, 0), (8, u16::MAX, 0)]
+        ),
+        (recorded.clone(), event(1, true))
+    );
+    // Template 13 is an external value; 0, no observation left.
+    for (calls, index, expected) in [
+        (vec![(7, 0, 0), (8, 3, 3)], 1, 13),
+        (vec![(7, 0, 0), (9, 4, 4)], 1, 13),
+        (vec![(7, 0, 0), (8, 4, 4), (8, 4, 4)], 2, 0),
     ] {
         let (got, result) = replay_reads(&disk, 4096, &calls);
         assert_eq!(got[..index], recorded[..index]);
         assert_eq!(got[index..], [Got::Unknown]);
-        assert!(
-            matches!(result, Err(GatewayError::Diverged(at))
-                if at.index == u32::try_from(index).unwrap()),
-            "{calls:?}: {result:?}"
+        assert_eq!(
+            result,
+            Err(GatewayError::Diverged(crate::group::gateway::Divergence {
+                group_seq: 1,
+                index: u32::try_from(index).unwrap(),
+                expected,
+                found: 13,
+            })),
+            "{calls:?}"
         );
     }
 
@@ -1933,16 +1949,17 @@ fn an_admitted_value_can_still_be_lost() {
     assert_eq!(recovery.last_seen, 0);
 }
 
-/// One request to a destination outside Karyos, by the rules of
-/// [`Effects::external`] for strict capture: staged when its exact bytes
-/// were admitted, and performed after the dispatch, only when the event is
-/// complete, and only by a runtime that holds a destination. Returns
-/// whether it was staged.
+/// One request to a destination outside Karyos, by the rule of [`Effects`]
+/// for strict capture: staged when its exact bytes were admitted, and
+/// performed after the dispatch, only when the event is complete, and only
+/// by a runtime that holds a destination. With `more` the handler then reads
+/// a second value. Returns whether the request was staged, and the dispatch.
 fn relay(
     gateway: &mut impl GroupGateway,
     live: bool,
+    more: bool,
     destination: Option<&mut Vec<Vec<u8>>>,
-) -> bool {
+) -> (bool, Result<Dispatched, GatewayError>) {
     const REQUEST: &[u8] = b"buy";
     let mut staged = None;
     let mut handler = |_: &Event<'_>, effects: &mut dyn Effects| {
@@ -1952,6 +1969,9 @@ fn relay(
         });
         if let External::Admitted(REQUEST) = answer {
             staged = Some(REQUEST.to_vec());
+        }
+        if more {
+            assert_eq!(effects.external(8, 1, &mut |_| 1), External::Refused);
         }
     };
     let dispatched = if live {
@@ -1965,33 +1985,129 @@ fn relay(
     {
         destination.push(request);
     }
-    was_staged
+    (was_staged, dispatched)
+}
+
+/// A journal for a replay to write to, of capture mode `mode`.
+fn shadow(mode: Capture) -> (CaptureJournal<FaultDisk>, FaultDisk) {
+    let disk = FaultDisk::default();
+    let journal =
+        CaptureJournal::create(disk.clone(), Path::new("/g"), &header(mode), b"m", config())
+            .unwrap();
+    (journal, disk)
+}
+
+/// Closes the shadow of `replay`.
+fn close_shadow(replay: ReplayGateway<FaultDisk>) {
+    let (_, shadow) = replay.into_parts();
+    shadow.unwrap().into_journal().close().unwrap();
 }
 
 /// A request is performed once, by the complete live event. One that does
-/// not fit is not performed; and a replay, with a shadow capture or
-/// without, answers the handler as the live run did and performs nothing,
-/// since it has no destination.
+/// not fit is not performed, nor one that was staged in an event that a later
+/// refusal leaves incomplete. A replay, with a shadow capture or without, and
+/// a replay of that shadow, give the handler the same answer; the dispatch
+/// says `complete` again for the complete event alone, and nothing is
+/// performed, since a replay has no destination.
 #[test]
 fn only_a_complete_live_event_performs_a_request() {
-    for (room, performed) in [(exactly(&[3]), 1), (exactly(&[3]) - 1, 0)] {
+    let room = exactly(&[3]);
+    for (room, more, staged, performed) in [
+        (room, false, true, 1),
+        (room - 1, false, false, 0),
+        (room, true, true, 0),
+    ] {
         let (mut gateway, job, disk, _) = gateway(Capture::Strict, 1 << 16, room);
         let mut destination = Vec::new();
-        let staged = relay(&mut gateway, true, Some(&mut destination));
-        assert_eq!((staged, destination.len()), (performed == 1, performed));
+        assert_eq!(
+            relay(&mut gateway, true, more, Some(&mut destination)),
+            (staged, event(1, performed == 1))
+        );
+        assert_eq!(destination.len(), performed);
         let _ = records(job, &disk);
-        assert_eq!(relay(&mut replayed(&disk), false, None), staged);
-        let shadow = CaptureJournal::create(
-            FaultDisk::default(),
-            Path::new("/s"),
-            &header(Capture::Strict),
-            b"shadow",
-            config(),
-        )
-        .unwrap();
-        let mut replay = replayed(&disk).with_capture(shadow);
-        assert_eq!(relay(&mut replay, false, None), staged);
+        let replays = if performed == 1 {
+            event(1, true)
+        } else {
+            Err(GatewayError::NotReproducible { group_seq: 1 })
+        };
+        assert_eq!(
+            relay(&mut replayed(&disk), false, more, None),
+            (staged, replays)
+        );
+        let (journal, shadowed) = shadow(Capture::Strict);
+        let mut replay = replayed(&disk).with_capture(journal).unwrap();
+        assert_eq!(relay(&mut replay, false, more, None), (staged, replays));
+        close_shadow(replay);
+        assert_eq!(
+            relay(&mut replayed(&shadowed), false, more, None),
+            (staged, replays)
+        );
     }
+}
+
+/// A shadow capture has the capture mode of the journal replayed. Another
+/// one is refused, either way: past the records of an incomplete event a
+/// replay of it would say `Refused` for `Unknown`, or the reverse. A replay of
+/// the shadow answers as the replay that wrote it.
+#[test]
+fn a_shadow_capture_has_its_sources_mode() {
+    for (mode, other, past) in [
+        (Capture::Strict, Capture::BestEffort, Got::Refused),
+        (Capture::BestEffort, Capture::Strict, Got::Unknown),
+    ] {
+        let (mut gateway, job, disk, _) = gateway(mode, 1 << 16, exactly(&[4]));
+        let calls = [(7, 4, 4), (8, 1, 1)];
+        assert_eq!(
+            gateway.deliver_external(1, &INPUT, &mut Reads::new(&calls)),
+            event(1, false)
+        );
+        let _ = records(job, &disk);
+        let refused = replayed(&disk).with_capture(shadow(other).0);
+        assert!(
+            matches!(refused, Err(ReplayError::CaptureMode { journal, capture })
+                if (journal, capture) == (mode, other))
+        );
+        let (journal, shadowed) = shadow(mode);
+        let mut replay = replayed(&disk).with_capture(journal).unwrap();
+        let mut reads = Reads::new(&calls);
+        let stopped = Err(GatewayError::NotReproducible { group_seq: 1 });
+        assert_eq!(replay.dispatch(&mut reads), stopped);
+        assert_eq!(reads.got, [Got::Admitted(vec![7; 4]), past]);
+        close_shadow(replay);
+        assert_eq!(replay_reads(&shadowed, 4096, &calls), (reads.got, stopped));
+    }
+}
+
+/// The buffer that `read` gets is zeroed: a value of an event that was not
+/// captured does not reach a later one, whose `read` reports more than it
+/// wrote.
+#[test]
+fn a_short_write_records_no_earlier_value() {
+    let (mut gateway, job, disk, _) = gateway(Capture::BestEffort, 1 << 16, 1000);
+    let large = vec![0u8; MAX_INLINE + 1];
+    let mut secret = |_: &Event<'_>, effects: &mut dyn Effects| {
+        let answer = effects.external(7, 6, &mut |out| {
+            out.copy_from_slice(b"SECRET");
+            6
+        });
+        assert_eq!(answer, External::Unrecorded(b"SECRET"));
+    };
+    assert_eq!(
+        gateway.deliver_external(1, &large, &mut secret),
+        Ok(Dispatched::Uncaptured)
+    );
+    let mut short = |_: &Event<'_>, effects: &mut dyn Effects| {
+        let answer = effects.external(7, 6, &mut |out| {
+            out[0] = b'X';
+            6
+        });
+        assert_eq!(answer, External::Admitted(b"X\0\0\0\0\0"));
+    };
+    assert_eq!(
+        gateway.deliver_external(1, &INPUT, &mut short),
+        event(2, true)
+    );
+    assert_eq!(values(&records(job, &disk)), [(7, b"X\0\0\0\0\0".to_vec())]);
 }
 
 /// The capture mode is the journal's: a Gateway of another is refused,

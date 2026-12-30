@@ -562,7 +562,9 @@ fn captured(
         CONFIG,
     )
     .unwrap();
-    let mut gateway = replaying(capture, records, false).with_capture(journal);
+    let mut gateway = replaying(capture, records, false)
+        .with_capture(journal)
+        .unwrap();
     let stop = loop {
         match gateway.dispatch(handler) {
             Ok(Dispatched::Event { .. }) => {}
@@ -792,7 +794,9 @@ fn a_checkpoint_compares_the_handlers_state_in_its_events_dispatch() {
             CONFIG,
         )
         .unwrap();
-        let mut gateway = replaying(Capture::Strict, &records, false).with_capture(journal);
+        let mut gateway = replaying(Capture::Strict, &records, false)
+            .with_capture(journal)
+            .unwrap();
         if let Some(max_state) = max_state {
             gateway = gateway.with_state(max_state).unwrap();
         }

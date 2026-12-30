@@ -419,6 +419,22 @@ fn a_call_of_another_kind_or_other_arguments_diverges() {
         kind: 9,
         value: b"quote",
     })];
+    // A value longer than the call's bound: the divergence names both.
+    let longer = replay(&values, |effects| {
+        assert_eq!(
+            effects.external(9, 4, &mut |_| panic!("read runs under replay")),
+            External::Unknown
+        );
+    })
+    .unwrap_err();
+    assert_eq!((longer.group_seq, longer.index), (SEQ, 0));
+    assert_eq!(
+        longer.kind,
+        DivergenceKind::Call {
+            expected: Recorded::External { kind: 9, length: 5 },
+            found: Call::External { kind: 9, max: 4 },
+        }
+    );
     let external = replay(&values, |effects| {
         assert_eq!(
             effects.external(10, 5, &mut |_| panic!("read runs under replay")),

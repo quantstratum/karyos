@@ -162,11 +162,11 @@ impl ClaimCommit {
 }
 
 /// What [`Effects::external`] did with a value (karyos#1744). Exhaustive on
-/// purpose: a later variant must be a compile error for a caller that acts
-/// on the answer.
+/// purpose: a later variant is a compile error for a `match` without a
+/// wildcard.
 ///
 /// No answer gives the right to perform an effect outside Karyos: a replay
-/// gives the same answers as the live run. See [`Effects`].
+/// can give the same [`External::Admitted`]. See [`Effects`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "a value that was not admitted is not in the recording"]
 pub enum External<'a> {
@@ -190,10 +190,30 @@ pub enum External<'a> {
 /// [`clock`](Effects::clock) is one observation.
 ///
 /// **No answer of these calls, and no result of a dispatch, gives the right
-/// to perform an effect outside Karyos.** A replay answers a handler as the
-/// live run did, also with a shadow capture. That right lies outside the
-/// handler: only the code that made the live Gateway holds the destination,
-/// and a replay is built without one.
+/// to perform an effect outside Karyos.** A replay can give the same
+/// [`External::Admitted`] and the same complete [`Dispatched::Event`] as the
+/// live run, also with a shadow capture. That right lies outside the handler:
+/// only the code that made the live Gateway holds the destination, and a
+/// replay is built without one.
+///
+/// **A request to the outside under strict capture** is staged and then
+/// released, by the code around the dispatch:
+///
+/// 1. In the handler, read the request through
+///    [`external`](Effects::external), with its exact length as `max`. Stage
+///    it, for this dispatch only, on [`External::Admitted`] with equal bytes.
+///    On every other answer stage nothing.
+/// 2. After the dispatch, perform what it staged only on
+///    [`Dispatched::Event`] with `complete: true`. On `complete: false` or an
+///    error drop it, and stop.
+///
+/// A request performed so was admitted, and its whole event was submitted to
+/// the capture ring. It can still have left although the append to the
+/// journal fails later, and then no journal holds it. A caller that needs more
+/// waits, before it performs the request, until the event is durable
+/// ([`GroupWaiter::wait_durable`](super::capture::GroupWaiter::wait_durable),
+/// on a thread other than the event loop). Best effort capture needs a rule
+/// of the caller's own.
 pub trait Effects {
     /// The event's `logical_time`, however often it is called.
     fn clock(&self) -> u64;
@@ -239,10 +259,10 @@ pub trait Effects {
 
     /// A value read from outside Karyos, of at most `max` bytes; for a value
     /// whose length is known, that length. 0 is valid, and records an empty
-    /// value. Under capture `read` gets a buffer of `max` bytes, whose
-    /// content is unspecified, writes the value at its start and returns its
-    /// length. `read` only supplies the bytes: it must not perform the effect
-    /// that they describe.
+    /// value. Under capture `read` gets a zeroed buffer of `max` bytes,
+    /// writes the value at its start and returns its length; what it reports
+    /// and did not write is zeros. `read` only supplies the bytes: it must not
+    /// perform the effect that they describe.
     ///
     /// - **Strict capture** checks that a value of `max` bytes fits the event
     ///   before it runs `read`: [`External::Admitted`], or
