@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use super::*;
+use crate::agents::ControlNews;
 use karyos_protocol::network::{Control, NakReply, NakReplyReason, Rttm, RttmKind};
 use karyos_sys::log_buffer::AppendOptions;
 
@@ -271,4 +272,199 @@ fn a_nak_route_fault_resets_the_control_endpoint() {
     rig.until(true, |rig| rig.agents.receiver.counters().naks > naks);
     assert_eq!(epoch(&rig, b), before.0);
     assert_ne!(epoch(&rig, control), before.1);
+}
+
+/// Closes the control endpoint of `rig` for good and tells the receiver, as the
+/// driver does. Returns the address it had.
+fn fail_control(rig: &mut Rig) -> SocketAddr {
+    let failed = rig.solicit.unwrap();
+    let address = at(rig, failed);
+    rig.endpoints.retire(&rig.links, failed).unwrap();
+    rig.until(true, |rig| rig.endpoints.local_address(failed).is_none());
+    tell(rig, failed, ControlNews::Failed);
+    address
+}
+
+/// The endpoint that the last CHALLENGE or SOLICIT left from.
+fn last_exchange(rig: &Rig) -> EndpointId {
+    let sent = rig.agents.receiver.role.posted_challenges();
+    sent.last().unwrap().0
+}
+
+/// The images installed so far.
+fn installed(rig: &Rig) -> usize {
+    let installed = |event: &&ImageEvent| matches!(event, ImageEvent::Installed { .. });
+    rig.events.iter().filter(installed).count()
+}
+
+fn tell(rig: &mut Rig, failed: EndpointId, news: ControlNews) {
+    rig.links
+        .receiver
+        .post(|reply| AgentCommand::ControlEndpoint {
+            reply,
+            failed,
+            news,
+        })
+        .unwrap();
+    rig.round(true);
+}
+
+/// Opens an endpoint at `address` and gives it to the receiver in place of the
+/// one that failed.
+fn replace_control(rig: &mut Rig, address: SocketAddr) -> EndpointId {
+    let failed = rig.solicit.unwrap();
+    let request = EndpointRequest::new(address);
+    let new = rig.endpoints.open(&rig.links, request).unwrap();
+    rig.until(true, |rig| rig.endpoints.is_active(new));
+    rig.solicit = Some(new);
+    tell(rig, failed, ControlNews::Replaced(new));
+    new
+}
+
+/// While its control endpoint is being opened again an image sends nothing, and
+/// a new path waits. Then the image goes on with an SM at once, from the same
+/// address: the publisher sees the binding it had.
+#[test]
+fn an_image_goes_on_from_the_recovered_control_endpoint() {
+    let (mut rig, _b) = Rig::new(plain());
+    let slot = established(&mut rig);
+    sampled(&mut rig, slot, 1);
+    let address = fail_control(&mut rig);
+    let before = rig.agents.receiver.counters();
+    let challenges = challenge_endpoints(&rig).len();
+    let b2 = rig.second_path(&plain(), announce(65_536), None);
+    for _ in 0..300 {
+        rig.round(true);
+    }
+    let during = rig.agents.receiver.counters();
+    assert_eq!(
+        (during.sm_sent, during.rttm_requests),
+        (before.sm_sent, before.rttm_requests)
+    );
+    assert!(during.setups_deferred > 0, "{during:?}");
+    assert_eq!(challenge_endpoints(&rig).len(), challenges);
+    assert!(rig.agents.receiver.role.has_image(slot));
+
+    let new = replace_control(&mut rig, address);
+    assert_eq!(rig.agents.receiver.counters().sm_sent, during.sm_sent + 1);
+    rig.reannounce(b2, announce(65_536));
+    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+    assert_eq!(challenge_endpoints(&rig).last(), Some(&new));
+    sampled(&mut rig, slot, 2);
+    repairs_a_loss(&mut rig, slot);
+    assert_eq!(sources(&mut rig), [address]);
+    nothing_astray(&rig);
+}
+
+/// The image ends with its control endpoint if that does not come back. Then the
+/// next one is established from the new endpoint.
+#[test]
+fn an_image_ends_with_its_lost_control_endpoint() {
+    let (mut rig, _b) = Rig::new(Setup {
+        alias_quarantine: Some(50 * MS),
+        ..plain()
+    });
+    let slot = established(&mut rig);
+    let _ = fail_control(&mut rig);
+    let failed = rig.solicit.unwrap();
+    tell(&mut rig, failed, ControlNews::Lost);
+    rig.until(true, |rig| !rig.agents.receiver.role.has_image(slot));
+    assert_eq!(rig.agents.receiver.counters().images_closed_control_lost, 1);
+    let sent = |rig: &Rig| rig.agents.receiver.role.posted_challenges().len();
+    let challenges = sent(&rig);
+    for _ in 0..200 {
+        rig.round(true);
+    }
+    assert_eq!(sent(&rig), challenges, "it waits");
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
+    let new = replace_control(&mut rig, any);
+    rig.until(true, |rig| installed(rig) == 2);
+    assert_eq!(last_exchange(&rig), new);
+}
+
+/// If no control endpoint can be opened, a new image uses its receive endpoint.
+#[test]
+fn a_new_image_falls_back_to_the_receive_endpoint() {
+    let (mut rig, b) = Rig::new(Setup {
+        alias_quarantine: Some(50 * MS),
+        ..plain()
+    });
+    let _ = established(&mut rig);
+    let _ = fail_control(&mut rig);
+    let failed = rig.solicit.unwrap();
+    tell(&mut rig, failed, ControlNews::Lost);
+    tell(&mut rig, failed, ControlNews::Unavailable);
+    rig.until(true, |rig| installed(rig) == 2);
+    assert_eq!(last_exchange(&rig), b);
+}
+
+/// A declared path keeps the image when the control endpoint is lost. The other
+/// path does not come back to it.
+#[test]
+fn a_declared_path_keeps_the_image_of_a_lost_control_endpoint() {
+    let (mut rig, _b) = Rig::new(plain());
+    let slot = established(&mut rig);
+    let b2 = rig.second_path(&declared(), announce(65_536), None);
+    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+    let _ = sources(&mut rig);
+    let _ = fail_control(&mut rig);
+    let sms = |rig: &Rig| rig.agents.receiver.counters().sm_sent;
+    let before = sms(&rig);
+    rig.until(true, |rig| sms(rig) > before + 1);
+    let failed = rig.solicit.unwrap();
+    tell(&mut rig, failed, ControlNews::Lost);
+    let _ = replace_control(&mut rig, SocketAddr::from(([127, 0, 0, 1], 0)));
+    let before = sms(&rig);
+    for _ in 0..500 {
+        rig.round(true);
+    }
+    assert!(rig.agents.receiver.role.has_image(slot));
+    assert_eq!(rig.agents.receiver.role.live_paths(slot), 1);
+    assert!(sms(&rig) > before);
+    let counters = rig.agents.receiver.counters();
+    assert_eq!(counters.images_closed_control_lost, 0);
+    assert!(counters.setups_control_lost > 0, "{counters:?}");
+    assert_ne!(challenge_endpoints(&rig).last(), rig.solicit.as_ref());
+    assert!(sources(&mut rig).contains(&at(&rig, b2)));
+}
+
+/// An image that is being created when its control endpoint is lost ends as soon
+/// as it is there.
+#[test]
+fn an_image_created_from_a_lost_control_endpoint_ends() {
+    let (mut rig, _b) = Rig::new(plain());
+    rig.until(false, |rig| {
+        rig.agents.receiver.counters().create_image == 1
+    });
+    let failed = rig.solicit.unwrap();
+    for news in [ControlNews::Failed, ControlNews::Lost] {
+        rig.links
+            .receiver
+            .post(|reply| AgentCommand::ControlEndpoint {
+                reply,
+                failed,
+                news,
+            })
+            .unwrap();
+        rig.round(false);
+    }
+    rig.until(true, |rig| {
+        rig.agents.receiver.counters().images_closed_control_lost == 1
+    });
+}
+
+/// An exchange without an ANSWER ends with the endpoint it left from, without a
+/// holdoff, and the next one leaves from the recovered endpoint.
+#[test]
+fn an_exchange_is_cancelled_with_its_control_endpoint() {
+    let (mut rig, _b) = Rig::new(plain());
+    rig.until(true, |rig| !challenge_endpoints(rig).is_empty());
+    let failed = rig.solicit.unwrap();
+    tell(&mut rig, failed, ControlNews::Failed);
+    let sessions = rig.agents.receiver.role.session_counters();
+    assert_eq!(sessions.exchanges_cancelled, 1);
+    let new = replace_control(&mut rig, SocketAddr::from(([127, 0, 0, 1], 0)));
+    let _ = established(&mut rig);
+    assert_eq!(challenge_endpoints(&rig).last(), Some(&new));
+    nothing_astray(&rig);
 }

@@ -591,6 +591,16 @@ impl<I: ProbeIds> RttProbes<I> {
         Some(ReplyOutcome::Sample(sample))
     }
 
+    /// The outstanding probe of `path` is lost with the endpoint it left from: a
+    /// reply to it is unmatched, and the next is due at the interval.
+    pub(crate) fn probe_lost(&mut self, path: usize) {
+        if let Some(state) = self.paths.get_mut(path)
+            && state.outstanding.take().is_some()
+        {
+            bump(&mut self.counts.expired, &mut self.counts.overflows);
+        }
+    }
+
     /// `path` was bound again (a path lost and re-established): its
     /// generation moves, its samples go, and its estimate is
     /// `rtt_initial` until the first new sample. A reply to the old

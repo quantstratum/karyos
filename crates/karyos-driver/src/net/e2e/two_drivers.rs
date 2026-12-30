@@ -263,3 +263,93 @@ fn each_of_two_drivers_on_a_port_gets_its_replies() {
     }
     assert!(missing.is_empty(), "without their replies: {missing:?}");
 }
+
+/// What the driver recorded of its control endpoints.
+fn recoveries(driver: &EmbeddedDriver) -> Vec<[u64; 2]> {
+    let mut found = Vec::new();
+    let _ = driver.error_log().scan(&mut 0, |record| {
+        if record.code == crate::diagnostics::ErrorCode::ControlEndpointRecovery as u32 {
+            found.push(record.key);
+        }
+    });
+    found
+}
+
+/// Two drivers on a group, the control endpoint of the second of which fails for
+/// good because another socket has its port after a reset. Once the port is free
+/// the image goes on from the same address, with the binding that it had. If it
+/// stays taken, the image ends half a liveness later, and a new one comes from a
+/// new port.
+#[test]
+fn a_failed_control_endpoint_comes_back_or_its_image_ends() {
+    if let Err(why) = multicast_probe() {
+        crate::test_ports::skipped("host", why);
+        return;
+    }
+    let mut agents = AgentConfig {
+        image_liveness_timeout: 2 * LIVENESS,
+        ..AgentConfig::default()
+    };
+    agents.sessions.alias_quarantine = 100_000_000;
+    for freed in [true, false] {
+        let channel = UdpConfig {
+            interface: None,
+            ..to(8, free_port())
+        };
+        let mut a = driver_with(ThreadingMode::Shared, agents);
+        let mut b = driver_with(ThreadingMode::Shared, agents);
+        let _ = b.add_network_subscription(STREAM, &channel).unwrap();
+        let _ = a
+            .add_network_publication(aggregate(STREAM, 8, 1), &channel)
+            .unwrap();
+        pump(&mut [&mut a, &mut b], |drivers| {
+            drivers[1].network_image(STREAM, 8).is_some()
+        });
+        let image = b.network_image(STREAM, 8).unwrap().registration();
+        let address = b.network_solicit_endpoints()[0];
+        let net = b.net.as_mut().unwrap();
+        let old = net.solicit_endpoint_id().unwrap();
+        net.occupy_ports_on_reset();
+        let (endpoints, links) = net.endpoints_mut();
+        endpoints.reset(links, old).unwrap();
+        pump(&mut [&mut a, &mut b], |drivers| {
+            drivers[1].net.as_ref().unwrap().endpoints_failed() == 1
+        });
+        let taken = b.net.as_mut().unwrap().take_occupied();
+        assert_eq!(taken.len(), 1);
+        let held = (!freed).then_some(taken);
+        let failed_at = Instant::now();
+        pump(&mut [&mut a, &mut b], |drivers| {
+            !recoveries(drivers[1]).is_empty()
+        });
+        let took = failed_at.elapsed();
+        assert!(took < Duration::from_nanos(LIVENESS * 2), "{took:?}");
+        if freed {
+            assert_eq!(recoveries(&b), [[u64::from(old.0), 1]]);
+            assert_eq!(b.network_solicit_endpoints(), [address]);
+            let begin = Instant::now();
+            pump(&mut [&mut a, &mut b], |_| {
+                begin.elapsed() > Duration::from_nanos(LIVENESS * 5 / 2)
+            });
+            let now = b.network_image(STREAM, 8).unwrap().registration();
+            assert_eq!(now, image);
+            let seen = shared(&mut a).sender.counters();
+            assert_eq!((seen.bindings_adopted, seen.sm_unbound), (0, 0), "{seen:?}");
+        } else {
+            assert_eq!(recoveries(&b), [[u64::from(old.0), 2]]);
+            pump(&mut [&mut a, &mut b], |drivers| {
+                let now = drivers[1].network_image(STREAM, 8);
+                now.is_some_and(|now| now.registration() != image)
+            });
+            assert_ne!(b.network_solicit_endpoints(), [address]);
+        }
+        let ended = u64::from(!freed);
+        let expected = crate::net::ControlRecoveries {
+            recovered: 1 - ended,
+            failed: ended,
+            images_ended: ended,
+        };
+        assert_eq!(b.network_control_recoveries(), expected);
+        drop(held);
+    }
+}

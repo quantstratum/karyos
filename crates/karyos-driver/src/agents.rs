@@ -968,19 +968,18 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// The recreated view's link.
         link: karyos_sys::freshness::FreshnessLink,
     },
-    /// Receiver only: replace or clear the unicast control endpoint
-    /// (`solicit_from`) that `(endpoint, stream_id)` sends SOLICITs from
-    /// after its previous control endpoint failed for good (karyos#1569).
-    /// No reply: the unit is released.
-    SetSolicitEndpoint {
-        /// The reply's slot, unused.
+    /// Receiver only: what became of the unicast control endpoint `failed`,
+    /// which failed for good (ADR-0154 decisions 6 and 7), for every
+    /// subscription and image on it. [`ControlNews::Lost`] is answered with
+    /// [`AgentEvent::ControlPathsLost`]; the others have no reply, and the unit
+    /// is released.
+    ControlEndpoint {
+        /// The reply's slot.
         reply: Reservation,
-        /// The subscription's endpoint.
-        endpoint: EndpointId,
-        /// The subscribed stream.
-        stream_id: i32,
-        /// The new control endpoint, or `None` to fall back to `endpoint`.
-        solicit_from: Option<EndpointId>,
+        /// The endpoint that failed.
+        failed: EndpointId,
+        /// The news.
+        news: ControlNews,
     },
     /// Receiver only: replace or clear the endpoint joined to the NAK control
     /// group of `(endpoint, stream_id)`, for the images that exist too, after
@@ -1114,9 +1113,34 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
     },
 }
 
+/// What the receiver is told of a control endpoint that failed for good
+/// (ADR-0154 decision 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlNews {
+    /// The driver opens it again: what leaves from it waits.
+    Failed,
+    /// The new endpoint works. It is at the same address, or it comes after
+    /// [`ControlNews::Lost`] and then serves new images only.
+    Replaced(EndpointId),
+    /// It did not come back in time: the paths that send from it are lost. New
+    /// images go on waiting for another endpoint.
+    Lost,
+    /// No other endpoint could be opened for now: new images use their receive
+    /// endpoint until there is one.
+    Unavailable,
+}
+
 /// An agent's event to the conductor.
 #[derive(Debug)]
 pub enum AgentEvent<B: Backend, T: StreamTerms = HeapTerms> {
+    /// The answer to [`ControlNews::Lost`]: the paths on the control endpoint
+    /// `failed` are lost.
+    ControlPathsLost {
+        /// The endpoint.
+        failed: EndpointId,
+        /// The images that end with them, having no other path.
+        images: u32,
+    },
     /// The reply to a ping.
     Pong {
         /// The agent.
@@ -1770,7 +1794,7 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
                 | AgentCommand::CloseNetworkJournal { .. }
                 | AgentCommand::AttachImageCells { .. }
                 | AgentCommand::RelinkView { .. }
-                | AgentCommand::SetSolicitEndpoint { .. }
+                | AgentCommand::ControlEndpoint { .. }
                 | AgentCommand::ReplaceControlGroup { .. }) => {
                     if let Some((reply, event)) = role(command)
                         && self.reply(reply, event)?

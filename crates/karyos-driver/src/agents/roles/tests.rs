@@ -1802,6 +1802,7 @@ fn installed_image_with(
         uncertain_at: [None; 4],
         founding_gone: false,
         control: None,
+        source: super::control_source::Source::Up,
         own_route: Vec::new(),
         extra_lane: 0,
         control_group: None,

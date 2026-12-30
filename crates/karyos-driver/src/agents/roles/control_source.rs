@@ -12,11 +12,36 @@
 //!   receive endpoint, whatever image it is on, and an image that such a channel
 //!   established has no control endpoint.
 //! - So does a path of a subscription without a control endpoint.
+//! - While the driver opens a failed control endpoint again, what leaves from it
+//!   waits, and so do the exchanges that would. If it does not come back in time,
+//!   the paths that send from it are lost.
 
 use karyos_protocol::network::Identity;
 
-use super::{BindingKey, EndpointId, Installed, ReceiverRole};
+use super::{BindingKey, CloseReason, CopyRoute, EndpointId, Installed, ReceiverRole};
+use crate::agents::ControlNews;
 use crate::embedded::StreamTerms;
+
+/// Whether the control endpoint of an image works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    /// It does, or the image has none.
+    Up,
+    /// It failed for good, and the driver opens it again.
+    Recovering,
+    /// It did not come back: the paths that sent from it are lost, and no path
+    /// joins the image to send from it.
+    Lost,
+}
+
+/// What the new exchanges of a subscription do whose control endpoint failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Waiting {
+    /// They wait for the next endpoint.
+    Next,
+    /// They leave from the receive endpoint: no other could be opened.
+    Unavailable,
+}
 
 /// The endpoint that the path `key`, at index `path`, of an image sends from:
 /// the image's `control` endpoint, or the path's receive endpoint. The founding
@@ -41,6 +66,12 @@ impl<T: StreamTerms> Installed<T> {
     /// The endpoint its path `key`, at index `path`, sends from.
     pub(super) fn route(&self, key: &BindingKey, path: usize) -> EndpointId {
         route_of(self.control, &self.own_route, &self.key, key, path)
+    }
+
+    /// Whether its path `key`, at index `path`, cannot send: its control
+    /// endpoint does not work.
+    pub(super) fn silent(&self, key: &BindingKey, path: usize) -> bool {
+        self.source != Source::Up && self.control == Some(self.route(key, path))
     }
 }
 
@@ -98,5 +129,202 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 && named.is_none_or(|named| named == identity)
                 && declared.contains(&(key.endpoint, key.alias.stream_id))
         });
+    }
+
+    /// Whether the control endpoint of a new image works; `lost` if it was lost
+    /// since the exchange.
+    pub(super) fn source_of(&self, control: Option<EndpointId>, lost: bool) -> Source {
+        let Some(control) = control else {
+            return Source::Up;
+        };
+        if lost {
+            return Source::Lost;
+        }
+        if self.failed_controls.iter().any(|(at, _)| *at == control) {
+            return Source::Recovering;
+        }
+        Source::Up
+    }
+
+    /// Whether a path of the image at `index` can send an SM.
+    pub(super) fn sends(&self, index: usize) -> bool {
+        self.images.get(index).is_some_and(|image| {
+            image.source == Source::Up
+                || (0..image.own_route.len()).any(|path| {
+                    let key = self.sessions.paths().key(image.slot, path);
+                    key.is_some_and(|key| !image.silent(&key, path))
+                })
+        })
+    }
+
+    /// Whether `key` starts no exchange now, counted: its control endpoint is
+    /// being opened again, or it would join an image, `identity` if the trigger
+    /// names it, whose control endpoint is lost.
+    pub(super) fn holds_back(&mut self, key: &BindingKey, identity: Option<&Identity>) -> bool {
+        let lost = self.images.iter().any(|image| {
+            image.source == Source::Lost
+                && image.key.alias == key.alias
+                && identity.is_none_or(|identity| *identity == image.identity)
+        });
+        if lost && !self.sends_from_receive_endpoint(key) {
+            self.count(|c| &mut c.setups_control_lost);
+            return true;
+        }
+        let waits = !self.joins_apart(key)
+            && self.solicit_from.iter().any(|(held, stream, from)| {
+                (*held, *stream) == (key.endpoint, key.alias.stream_id)
+                    && self.failed_controls.contains(&(*from, Waiting::Next))
+            });
+        if waits {
+            self.count(|c| &mut c.setups_deferred);
+        }
+        waits
+    }
+
+    /// Takes the `news` of the control endpoint `failed` (ADR-0154 decisions 4,
+    /// 6 and 7). Returns how many images end, for [`ControlNews::Lost`].
+    pub(in crate::agents) fn control_endpoint(
+        &mut self,
+        failed: EndpointId,
+        news: ControlNews,
+    ) -> Option<u32> {
+        match news {
+            ControlNews::Failed => self.control_failed(failed),
+            ControlNews::Replaced(new) => self.control_replaced(failed, new),
+            ControlNews::Lost => return Some(self.control_lost(failed)),
+            ControlNews::Unavailable => {
+                for (at, waiting) in &mut self.failed_controls {
+                    if *at == failed {
+                        *waiting = Waiting::Unavailable;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// No subscription names it if they all went in the meantime: then its
+    /// images went too, or [`Self::forget_controls`] took them off it.
+    fn control_failed(&mut self, failed: EndpointId) {
+        let named = self.solicit_from.iter().any(|(.., from)| *from == failed);
+        if !named || self.failed_controls.iter().any(|(at, _)| *at == failed) {
+            return;
+        }
+        self.failed_controls.push((failed, Waiting::Next));
+        let _ = self.sessions.cancel_exchanges(|_, from, _| from == failed);
+        let Self {
+            images, sessions, ..
+        } = self;
+        for image in images.iter_mut() {
+            if image.control != Some(failed) || image.source != Source::Up {
+                continue;
+            }
+            image.source = Source::Recovering;
+            image.founding_gone = true;
+            for path in 0..image.own_route.len() {
+                let key = sessions.paths().key(image.slot, path);
+                if key.is_some_and(|key| image.silent(&key, path)) {
+                    image.rtt.probe_lost(path);
+                }
+            }
+        }
+    }
+
+    /// The images that wait go on from `new`, each with an SM at once. Its
+    /// uncertain NAKs were the failed endpoint's.
+    fn control_replaced(&mut self, failed: EndpointId, new: EndpointId) {
+        self.failed_controls.retain(|(at, _)| *at != failed);
+        for (.., from) in &mut self.solicit_from {
+            if *from == failed {
+                *from = new;
+            }
+        }
+        for chain in &mut self.chains {
+            if chain.from == Some(failed) && !chain.lost {
+                chain.from = Some(new);
+            }
+        }
+        let Self {
+            images, sessions, ..
+        } = self;
+        for image in images.iter_mut() {
+            if image.control != Some(failed) || image.source != Source::Recovering {
+                continue;
+            }
+            image.control = Some(new);
+            image.source = Source::Up;
+            image.schedule.hurry();
+            image.loss.uncertain_resolved();
+            image.reset_requested = None;
+            for path in 0..image.routes.len() {
+                let key = sessions.paths().key(image.slot, path);
+                let on_it = key.is_some_and(|key| image.route(&key, path) == new);
+                if on_it && let Some(route) = image.routes.get_mut(path) {
+                    *route = CopyRoute::default();
+                }
+            }
+        }
+    }
+
+    /// The paths that send from `failed` are lost. An image that has no other
+    /// ends; one that is being created ends once it is there. Returns how many
+    /// images end now.
+    fn control_lost(&mut self, failed: EndpointId) -> u32 {
+        for chain in &mut self.chains {
+            chain.lost |= chain.from == Some(failed);
+        }
+        let mut ended = 0u32;
+        for index in 0..self.images.len() {
+            let Some(image) = self.images.get_mut(index) else {
+                break;
+            };
+            if image.control != Some(failed) || image.source == Source::Lost {
+                continue;
+            }
+            image.source = Source::Lost;
+            image.founding_gone = true;
+            let (slot, paths) = (image.slot, image.own_route.len());
+            for path in 0..paths {
+                let key = self.sessions.paths().key(slot, path);
+                let on_it = self
+                    .images
+                    .get(index)
+                    .zip(key)
+                    .is_some_and(|(image, key)| image.silent(&key, path));
+                if on_it && self.sessions.paths_mut().lose(slot, path) {
+                    Self::mark_path_lost(&mut self.images, slot, path);
+                }
+            }
+            if self.sessions.paths().live(slot) == 0
+                && let Some(image) = self.images.get_mut(index)
+                && image.closing.is_none()
+            {
+                image.closing = Some(CloseReason::ControlLost);
+                ended = ended.saturating_add(1);
+            }
+        }
+        ended
+    }
+
+    /// After a subscription went: a control endpoint that no other names is
+    /// released with it, so nothing leaves from there any more.
+    pub(super) fn forget_controls(&mut self) {
+        let Self {
+            failed_controls,
+            solicit_from,
+            ..
+        } = self;
+        failed_controls.retain(|(at, _)| solicit_from.iter().any(|(.., from)| from == at));
+        for index in 0..self.images.len() {
+            let control = self
+                .images
+                .get(index)
+                .and_then(|image| image.control.filter(|_| image.source != Source::Lost));
+            if let Some(control) = control
+                && !self.solicit_from.iter().any(|(.., from)| *from == control)
+            {
+                let _ = self.control_lost(control);
+            }
+        }
     }
 }

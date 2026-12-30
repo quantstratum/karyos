@@ -803,7 +803,9 @@ impl Rig {
             .iter()
             .rev()
             .find_map(|(held, control)| match control {
-                karyos_protocol::network::Control::Challenge(challenge) if *held == endpoint => {
+                karyos_protocol::network::Control::Challenge(challenge)
+                    if *held == endpoint || Some(*held) == self.solicit =>
+                {
                     Some(*challenge)
                 }
                 _ => None,
