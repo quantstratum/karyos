@@ -242,6 +242,12 @@ pub enum NodeFault {
     /// they allow a snapshot above its limit.
     #[error(transparent)]
     LargestSnapshot(SnapshotTooLarge),
+    /// The core did not give back the output that the caller lent it for a
+    /// call: a fault of this crate. What the output had for other servers is
+    /// lost, as messages can be. The caller goes on with another output, for
+    /// what the node still owes its clients.
+    #[error("the core lost the output of a call")]
+    Output,
 }
 
 /// The session bounds and the service's parts allow a snapshot above the
@@ -687,7 +693,7 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     pending: VecDeque<Waiter>,
     /// The unknown outcomes that have no room yet, and whose turn it is.
     kept: Kept,
-    /// The refusals for clients of other servers that had no room.
+    /// The refusals that had no room: for clients of other servers.
     unanswered: u64,
     /// Whether the core led, and its term, at the end of the last duty.
     led: Option<u64>,
@@ -742,8 +748,8 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     /// the caller lent.
     wired: bool,
     released: Vec<(NodeId, C::Message)>,
-    /// The released messages without a place in `released`, which does not
-    /// grow.
+    /// The core's messages that had no way out: no place in `released`,
+    /// which does not grow, or a caller that takes no values.
     unreleased: u64,
     downed: Option<C>,
     /// The last snapshot due and not taken, of a node with a fixed
@@ -1380,8 +1386,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             if !self.kept.spares(length_of(envelope), out) {
                 return Err(NotTaken::Backpressure(Pressure::Output));
             }
-            out.forward(leader, taker, envelope);
-            return Ok(());
+            // One that does not go in was not taken, whatever the room said.
+            return if out.forward(leader, taker, envelope) {
+                Ok(())
+            } else {
+                Err(NotTaken::Backpressure(Pressure::Output))
+            };
         }
         Err(refused)
     }
@@ -1405,11 +1415,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             why: refused,
             own: self.id,
         };
-        if taker.destination() == Destination::Servers && !self.kept.spares(told.length(), out) {
+        let goes =
+            taker.destination() == Destination::Clients || self.kept.spares(told.length(), out);
+        if !(goes && out.answer(taker, &told, &mut self.replies)) {
             self.unanswered = self.unanswered.saturating_add(1);
-            return;
         }
-        out.answer(taker, &told, &mut self.replies);
     }
 
     /// Proposes `envelope` for `taker`, as a leader.
@@ -1778,7 +1788,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                         why: NotTaken::NotLeader { leader: None },
                         own: self.id,
                     };
-                    out.answer(taker, &told, &mut self.replies);
+                    if !out.answer(taker, &told, &mut self.replies) {
+                        self.unanswered = self.unanswered.saturating_add(1);
+                    }
                     continue;
                 }
                 let envelope = Envelope::Register {
@@ -1958,7 +1970,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 if release.is_some_and(|release| !durable(&release)) {
                     *early = early.saturating_add(1);
                 } else if !wired {
-                    out.send(to, Delivery::Core(message));
+                    if !out.send(to, Delivery::Core(message)) {
+                        *unreleased = unreleased.saturating_add(1);
+                    }
                 } else if released.len() < released.capacity() {
                     released.push((to, message));
                 } else {
@@ -2358,7 +2372,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if self.fixed.is_none()
             && let Some((base, sections)) = self.latest_snapshot()
         {
-            out.send(to, Delivery::Snapshot { base, sections });
+            // One that does not go is a lost message: the leader sends
+            // another.
+            let _ = out.send(to, Delivery::Snapshot { base, sections });
         }
     }
 
@@ -2594,8 +2610,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         }
         match (waiting, told) {
             (Some(waiter), Some(told)) => {
-                self.kept.answered(waiter.taker.destination());
-                out.answer(waiter.taker, &told, &mut self.replies);
+                // Its room was asked for before the entry applied. An outcome
+                // that does not go in all the same is still owed.
+                if out.answer(waiter.taker, &told, &mut self.replies) {
+                    self.kept.answered(waiter.taker.destination());
+                } else {
+                    self.unknown(waiter, out);
+                }
             }
             (Some(waiter), None) => self.unknown(waiter, out),
             (None, _) => {}
@@ -3123,6 +3144,15 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         Some(wire)
     }
 
+    /// The core did not give back what [`Self::lend`] gave it: the node goes
+    /// down, unless something else stopped it before.
+    pub(crate) fn keeps_output(&mut self, out: &mut dyn Sink<Message>) {
+        if self.node.stopped.is_none() {
+            self.node.stop(NodeFault::Output, out);
+        }
+        self.node.downed = None;
+    }
+
     /// The messages that waited for persistence and had no place then. No
     /// call makes as many as there are places.
     pub(crate) const fn unreleased(&self) -> u64 {
@@ -3270,9 +3300,9 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
     /// client as it is, and the node does its duty. `false` when it has to
     /// come again: it has no room, or an outcome of this server goes first.
     pub(crate) fn relay(&mut self, message: &[u8], out: &mut Answers<'_>) -> bool {
-        let goes = self.node.kept.relays::<Message>(message.len(), out);
+        let goes = self.node.kept.relays::<Message>(message.len(), out) && out.pass(message);
         if goes {
-            out.pass(message);
+            self.node.kept.passed();
         }
         self.node.duty(out);
         goes

@@ -1043,7 +1043,8 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
     }
 
     /// Runs `call` with the caller's output lent to the core. It comes back
-    /// with what it had, also from a core that goes down in the call.
+    /// with what it had, also from a core that goes down in the call. A core
+    /// that does not give it back stops the node ([`NodeFault::Output`]).
     fn lent<R>(
         &mut self,
         output: &mut NodeOutput,
@@ -1057,7 +1058,6 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         let away = self.node.lend(wire);
         let result = call(&mut self.node, &mut output.answers(sender));
         let home = away.or_else(|| self.node.home());
-        debug_assert!(home.is_some(), "a call kept its caller's output");
         if let Some(mut wire) = home {
             std::mem::swap(&mut wire.out, &mut output.peers);
             if self.node().is_up() {
@@ -1065,9 +1065,17 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
             } else {
                 self.peering.lost.extend(wire.all_lost());
             }
+        } else {
+            self.node.keeps_output(&mut output.answers(sender));
         }
         self.observe();
         result
+    }
+
+    /// A call whose core keeps the output.
+    #[cfg(test)]
+    pub(crate) fn keep_output(&mut self, output: &mut NodeOutput) {
+        self.lent(output, |node, _| drop(node.home()));
     }
 
     /// Hands out what a node that is down owes, as far as there is room.

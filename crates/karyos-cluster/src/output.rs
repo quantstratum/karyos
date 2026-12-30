@@ -117,8 +117,16 @@ pub struct OutputError {
 }
 
 /// What a node's calls leave for its host to send. A call adds to it and
-/// changes nothing that is there. The host sends the frames and clears it;
-/// to send them twice does no harm.
+/// changes nothing that is there. The host sends each frame and each answer
+/// once and clears it.
+///
+/// **Sent twice,** a frame of the consensus does no harm. What is a client's
+/// is not like that: a registration that is forwarded twice can open two
+/// sessions, and an answer that is passed on twice is two messages for its
+/// client. A node asks for a frame again in one case only, with
+/// [`ReceiveError::Full`], and then it has not taken it.
+///
+/// [`ReceiveError::Full`]: crate::persistent::ReceiveError::Full
 #[derive(Debug)]
 pub struct NodeOutput {
     /// The core's frames.
@@ -210,29 +218,30 @@ pub(crate) struct Answers<'a> {
 
 impl Answers<'_> {
     /// Adds the frame of `message`, which has `length` bytes, for `to`.
+    /// `false`, with nothing added, when it does not go in.
     fn share(&mut self, to: NodeId, message: &PeerMessage<'_>, length: usize) -> bool {
         let Sender { cluster, own } = self.sender;
-        self.shared
-            .push(to, length.saturating_add(PEER_HEADER_LEN), |out| {
-                encode_frame(cluster, own, message, out)
-            })
+        length.checked_add(PEER_HEADER_LEN).is_some_and(|length| {
+            self.shared
+                .push(to, length, |out| encode_frame(cluster, own, message, out))
+        })
     }
 
     /// Adds `message`, another server's answer to a client of this one, as it
-    /// is. Its room was asked for.
-    pub(crate) fn pass(&mut self, message: &[u8]) {
-        let passed = self.clients.push(0, message.len(), |out| {
+    /// is. `false`, with nothing added, when it does not go in.
+    #[must_use]
+    pub(crate) fn pass(&mut self, message: &[u8]) -> bool {
+        self.clients.push(0, message.len(), |out| {
             out.copy_from_slice(message);
             Ok(message.len())
-        });
-        debug_assert!(passed, "no room asked for");
+        })
     }
 }
 
 impl Sink<Message> for Answers<'_> {
     /// Its core's messages are frames, and it sends no snapshot.
-    fn send(&mut self, _: NodeId, _: TimedMessage) {
-        debug_assert!(false, "a node with an output sent a value");
+    fn send(&mut self, _: NodeId, _: TimedMessage) -> bool {
+        false
     }
 
     fn fits(&self, destination: Destination, length: usize) -> bool {
@@ -240,21 +249,21 @@ impl Sink<Message> for Answers<'_> {
             Destination::Clients => &self.clients,
             Destination::Servers => &self.shared,
         };
-        part.used.saturating_add(destination.room(length)) <= part.len()
+        part.used
+            .checked_add(destination.room(length))
+            .is_some_and(|end| end <= part.len())
     }
 
-    fn answer(&mut self, taker: Taker, told: &Told<'_>, _: &mut Vec<Vec<u8>>) {
+    fn answer(&mut self, taker: Taker, told: &Told<'_>, _: &mut Vec<Vec<u8>>) -> bool {
         let length = told.length();
-        let given = told
-            .message(taker)
+        told.message(taker)
             .is_some_and(|message| match taker.route {
                 Route::Direct => self.clients.push(0, length, |out| message.encode(out)),
                 Route::Through(server) => self.share(server, &message, length),
-            });
-        debug_assert!(given, "no room asked for, or no message: {told:?}");
+            })
     }
 
-    fn forward(&mut self, leader: NodeId, taker: Taker, envelope: &Envelope<'_>) {
+    fn forward(&mut self, leader: NodeId, taker: Taker, envelope: &Envelope<'_>) -> bool {
         let Taker { client, token, .. } = taker;
         let message = match *envelope {
             Envelope::Request { request, command } => PeerMessage::ForwardRequest(ForwardRequest {
@@ -268,8 +277,7 @@ impl Sink<Message> for Answers<'_> {
             // A client sends nothing else.
             _ => PeerMessage::ForwardRegister(ForwardRegister { client, token }),
         };
-        let forwarded = self.share(leader, &message, length_of(envelope));
-        debug_assert!(forwarded, "no room asked for: {message:?}");
+        self.share(leader, &message, length_of(envelope))
     }
 }
 
@@ -404,6 +412,7 @@ impl Part {
         }
         *receiver = to.to_le_bytes();
         *size = record.to_le_bytes();
+        // No sum saturates: all of it is inside `bytes`, split off above.
         self.used = self.used.saturating_add(RECORD).saturating_add(length);
         true
     }
@@ -712,7 +721,8 @@ mod tests {
     )]
 
     use super::*;
-    use crate::peer_codec::LEAST_LARGEST_FRAME;
+    use crate::node::Delivery;
+    use crate::peer_codec::{LEAST_LARGEST_FRAME, RegisterRefusal, Token};
 
     fn server(id: u32) -> ServerId {
         ServerId::new(id).unwrap()
@@ -865,5 +875,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What has no room is not added, and says so: an answer directly and
+    /// through a server, one that is passed on, and a request to the leader. A
+    /// value never goes. Nothing is changed.
+    #[test]
+    fn what_does_not_go_in_is_refused() {
+        let sizes = OutputSizes {
+            peers: 0,
+            shared: PEER_HEADER_LEN + RECORD,
+            clients: RECORD,
+        };
+        let mut output = NodeOutput::try_new(sizes).unwrap();
+        let sender = Sender {
+            cluster: ClusterId([7; 32]),
+            own: server(1),
+        };
+        let mut answers = output.answers(sender);
+        let told = Told::NotRegistered(RegisterRefusal::Unknown);
+        for route in [Route::Direct, Route::Through(2)] {
+            let taker = Taker {
+                route,
+                client: 9,
+                token: Token([1; 16]),
+            };
+            assert!(!answers.fits(taker.destination(), told.length()));
+            assert!(!answers.answer(taker, &told, &mut Vec::new()));
+            assert!(!answers.forward(2, taker, &Envelope::Register { client: 9 }));
+        }
+        assert!(!answers.pass(&[0; 1]));
+        assert!(!answers.fits(Destination::Clients, usize::MAX));
+        assert!(!answers.send(2, Delivery::Register));
+        assert!(output.peers().next().is_none() && output.clients().next().is_none());
     }
 }

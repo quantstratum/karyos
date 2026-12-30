@@ -42,9 +42,11 @@ const LONGEST: usize = MAX_TAIL;
 /// The room of an unknown outcome of a request.
 const UNKNOWN: usize = 83;
 
-/// Its reply has as many bytes as its command says.
+/// Its reply has as many bytes as its command says. After a command of 6
+/// bytes those of 7 need version 2, as those of 5 always do.
 #[derive(Debug, Clone, Default)]
 struct Echo {
+    locked: bool,
     commands: usize,
     /// Of every command, in their order.
     digest: u64,
@@ -58,6 +60,7 @@ impl ClusteredService for Echo {
         command: &[u8],
         reply: &mut [u8],
     ) -> Option<usize> {
+        self.locked |= command.len() == 6;
         self.commands += 1;
         for word in [context.index(), context.log_time(), client, fnv1a(command)] {
             self.digest = (self.digest ^ word).wrapping_mul(0x0100_0000_01b3);
@@ -67,9 +70,12 @@ impl ClusteredService for Echo {
         Some(length)
     }
 
-    /// A command of 5 bytes needs version 2.
     fn required_version(&self, command: &[u8]) -> Option<u32> {
-        Some(if command.len() == 5 { 2 } else { 1 })
+        Some(match command.len() {
+            5 => 2,
+            7 if self.locked => 2,
+            _ => 1,
+        })
     }
 
     fn supported_version(&self) -> u32 {
@@ -1852,6 +1858,88 @@ fn a_refusal_says_why_through_a_server_too() {
     let _ = one.deliver(server(3), &ask(1, 4)).unwrap();
     let [_, others] = answers(&one.output);
     assert_eq!(others, [not_proposed(NotProposed::Stopping)]);
+}
+
+/// Commands that the leader takes and that an entry before them makes too new
+/// for the active version: refused as they apply, directly and through a
+/// server, each with the versions.
+#[test]
+fn a_command_refused_as_it_applies_says_why_through_a_server_too() {
+    let (mut one, epoch) = One::leader_of(settings(LARGEST_FRAME, 16));
+    let request = Request::new(OWN, epoch, 1, 0);
+    // Nothing commits before all are taken.
+    one.cap = one.last_index();
+    let lock = Request::new(OWN, epoch, 0, 0);
+    let _ = one
+        .node
+        .request(lock, token(0), &[0; 6], &mut one.output)
+        .unwrap();
+    let _ = one
+        .node
+        .request(request, token(1), &[0; 7], &mut one.output)
+        .unwrap();
+    let asked = ClientMessage {
+        client: OWN,
+        token: token(1),
+        message: Delivery::Request {
+            request,
+            command: vec![0; 7],
+        },
+    };
+    let _ = one.deliver(server(3), &asked).unwrap();
+    assert_eq!(answers(&one.output).map(|part| part.len()), [0, 0]);
+    one.cap = u64::MAX;
+    one.run(30);
+    let codes = answers(&one.output).map(|part| {
+        let codes = part.iter().map(|message| match message {
+            PeerMessage::RelayAnswer(answer) => (answer.sequence, answer.code),
+            other => panic!("{other:?}"),
+        });
+        codes.collect::<Vec<_>>()
+    });
+    let inactive = AnswerCode::VersionInactive {
+        active_service: NonZeroU32::MIN,
+        active_schema: NonZeroU16::MIN,
+    };
+    let own = vec![(0, AnswerCode::Applied), (1, inactive)];
+    assert_eq!(codes, [own, vec![(1, inactive)]]);
+    assert_eq!(one.commands(), 1);
+}
+
+/// A core that keeps the output of a call stops the node, with a reason. What
+/// the node owes its clients comes out with another output.
+#[test]
+fn a_core_that_keeps_the_output_stops_the_node() {
+    let (mut one, epoch) = One::leader_of(settings(LARGEST_FRAME, 16));
+    one.cap = one.last_index();
+    let _ = one.request(epoch, 0, 4).unwrap();
+    one.clear_peers();
+    one.node.keep_output(&mut one.output);
+    assert!(matches!(one.node.stopped(), Some(NodeFault::Output)));
+    let sample = ClockSample {
+        monotonic_ns: one.now,
+        event_time_ns: EPOCH + one.now,
+    };
+    let refused = one.node.tick(sample, &mut one.output);
+    assert!(refused.is_err(), "{refused:?}");
+    let first: Vec<_> = one
+        .output
+        .clients()
+        .map(|(_, bytes)| bytes.to_vec())
+        .collect();
+    let mut output = NodeOutput::try_new(one.config.output).unwrap();
+    let left = one.node.tick(sample, &mut output).unwrap();
+    assert_eq!(left.outcomes, 0);
+    let later = output.clients().map(|(_, bytes)| bytes.to_vec());
+    let codes: Vec<_> = first
+        .into_iter()
+        .chain(later)
+        .map(|bytes| match PeerMessage::decode(&bytes).unwrap() {
+            PeerMessage::RelayAnswer(answer) => (answer.sequence, answer.code),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(codes, [(0, AnswerCode::Unknown)]);
 }
 
 /// The longest answer there is fits the least part, whatever the bounds of

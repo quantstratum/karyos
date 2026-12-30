@@ -318,7 +318,8 @@ pub(crate) enum Destination {
 pub(crate) const RECORD: usize = 8;
 
 impl Destination {
-    /// The room that a message of schema 7 with `length` bytes takes.
+    /// The room that a message of schema 7 with `length` bytes takes. A sum
+    /// that saturates has no room anywhere: no part has `usize::MAX` bytes.
     pub(crate) const fn room(self, length: usize) -> usize {
         let header = match self {
             Self::Clients => 0,
@@ -428,18 +429,25 @@ impl Waiter {
 
 /// Where a node puts what it sends and answers.
 pub(crate) trait Sink<M> {
-    /// `message` for server `to`, of a node that sends values.
-    fn send(&mut self, to: NodeId, message: Delivery<M>);
+    /// `message` for server `to`, of a node that sends values. `false` when
+    /// it does not go: to the core it is a lost one.
+    #[must_use]
+    fn send(&mut self, to: NodeId, message: Delivery<M>) -> bool;
 
     /// Whether a message of schema 7 with `length` bytes has room.
     fn fits(&self, destination: Destination, length: usize) -> bool;
 
     /// `told` for `taker`. One that must not be lost has asked for its room
-    /// before. A sink of values takes a reply's buffer from `buffers`.
-    fn answer(&mut self, taker: Taker, told: &Told<'_>, buffers: &mut Vec<Vec<u8>>);
+    /// before. `false`, with nothing added, when it does not go in all the
+    /// same: it is still owed. A sink of values takes a reply's buffer from
+    /// `buffers`.
+    #[must_use]
+    fn answer(&mut self, taker: Taker, told: &Told<'_>, buffers: &mut Vec<Vec<u8>>) -> bool;
 
     /// `envelope` of this server's own client `taker`, for the leader.
-    fn forward(&mut self, leader: NodeId, taker: Taker, envelope: &Envelope<'_>);
+    /// `false`, with nothing added, when it does not go in.
+    #[must_use]
+    fn forward(&mut self, leader: NodeId, taker: Taker, envelope: &Envelope<'_>) -> bool;
 }
 
 /// `envelope` as its client sent it.
@@ -454,20 +462,21 @@ fn message_of<M>(envelope: &Envelope<'_>) -> Delivery<M> {
     }
 }
 
-/// A harness's outbox has room for everything.
+/// A harness's outbox has room for everything. What is for a client whose
+/// number no node has is for nobody, so it is not owed.
 impl<M> Sink<M> for Outbox<Delivery<M>> {
-    fn send(&mut self, to: NodeId, message: Delivery<M>) {
+    fn send(&mut self, to: NodeId, message: Delivery<M>) -> bool {
         self.push((to, message));
+        true
     }
 
     fn fits(&self, _: Destination, _: usize) -> bool {
         true
     }
 
-    fn answer(&mut self, taker: Taker, told: &Told<'_>, buffers: &mut Vec<Vec<u8>>) {
-        // A harness's client has a node's number.
+    fn answer(&mut self, taker: Taker, told: &Told<'_>, buffers: &mut Vec<Vec<u8>>) -> bool {
         let Ok(client) = NodeId::try_from(taker.client) else {
-            return;
+            return true;
         };
         let message = told.value(buffers);
         self.push(match taker.route {
@@ -480,9 +489,10 @@ impl<M> Sink<M> for Outbox<Delivery<M>> {
                 },
             ),
         });
+        true
     }
 
-    fn forward(&mut self, leader: NodeId, taker: Taker, envelope: &Envelope<'_>) {
+    fn forward(&mut self, leader: NodeId, taker: Taker, envelope: &Envelope<'_>) -> bool {
         if let Ok(client) = NodeId::try_from(taker.client) {
             self.push((
                 leader,
@@ -492,6 +502,7 @@ impl<M> Sink<M> for Outbox<Delivery<M>> {
                 },
             ));
         }
+        true
     }
 }
 
@@ -499,15 +510,21 @@ impl<M> Sink<M> for Outbox<Delivery<M>> {
 pub(crate) struct NoRoom;
 
 impl<M> Sink<M> for NoRoom {
-    fn send(&mut self, _: NodeId, _: Delivery<M>) {}
+    fn send(&mut self, _: NodeId, _: Delivery<M>) -> bool {
+        false
+    }
 
     fn fits(&self, _: Destination, _: usize) -> bool {
         false
     }
 
-    fn answer(&mut self, _: Taker, _: &Told<'_>, _: &mut Vec<Vec<u8>>) {}
+    fn answer(&mut self, _: Taker, _: &Told<'_>, _: &mut Vec<Vec<u8>>) -> bool {
+        false
+    }
 
-    fn forward(&mut self, _: NodeId, _: Taker, _: &Envelope<'_>) {}
+    fn forward(&mut self, _: NodeId, _: Taker, _: &Envelope<'_>) -> bool {
+        false
+    }
 }
 
 /// What a node owes and has had no room for (see the module).
@@ -576,10 +593,11 @@ impl Kept {
                 Destination::Servers => servers,
             };
             let told = waiter.key.unknown();
-            *full = *full || !out.fits(destination, told.length());
+            // It has no reply. One that does not go in stays.
+            *full = *full
+                || !out.fits(destination, told.length())
+                || !out.answer(waiter.taker, &told, &mut Vec::new());
             if !*full {
-                // It has no reply.
-                out.answer(waiter.taker, &told, &mut Vec::new());
                 *relayed &= destination != Destination::Clients;
             }
             *full
@@ -608,13 +626,16 @@ impl Kept {
         self.relayed &= destination != Destination::Clients;
     }
 
-    /// Whether another server's answer of `length` bytes goes to this
-    /// server's clients now, and that it does.
-    pub(crate) fn relays<M>(&mut self, length: usize, out: &dyn Sink<M>) -> bool {
-        let waits = self.waits(Destination::Clients);
-        let goes = !(waits && self.relayed) && out.fits(Destination::Clients, length);
-        self.relayed |= goes && waits;
-        goes
+    /// Whether another server's answer of `length` bytes may go to this
+    /// server's clients now.
+    pub(crate) fn relays<M>(&self, length: usize, out: &dyn Sink<M>) -> bool {
+        !(self.relayed && self.waits(Destination::Clients))
+            && out.fits(Destination::Clients, length)
+    }
+
+    /// Another server's answer went to this server's clients.
+    pub(crate) fn passed(&mut self) {
+        self.relayed |= self.waits(Destination::Clients);
     }
 
     /// Whether a message that may be lost, or refused, has room with the
