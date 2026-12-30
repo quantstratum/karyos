@@ -2169,6 +2169,10 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
         self.receiver.role.published_bound()
     }
 
+    pub(crate) fn solicit_heard(&self) -> &[(EndpointId, i32, Option<EndpointId>)] {
+        self.receiver.role.solicit_heard()
+    }
+
     pub(crate) fn registered_sessions(&self) -> (usize, usize) {
         self.sender.role.registered_sessions()
     }

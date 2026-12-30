@@ -1976,6 +1976,33 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         posted
     }
 
+    /// What the Shared receiver was told of the SOLICIT endpoint of
+    /// `stream_id`: each command's path and endpoint, in order (tests;
+    /// karyos#1787).
+    #[cfg(test)]
+    pub(crate) fn solicit_heard(&self, stream_id: i32) -> Vec<(EndpointId, Option<EndpointId>)> {
+        let Agents::Shared(agents) = &self.agents else {
+            return Vec::new();
+        };
+        let heard = agents.solicit_heard().iter();
+        heard
+            .filter(|(_, stream, _)| *stream == stream_id)
+            .map(|(path, _, from)| (*path, *from))
+            .collect()
+    }
+
+    /// A cycle of the Shared receiver alone at `now`, as one on its own thread
+    /// has between two steps of the conductor (tests; karyos#1787).
+    #[cfg(test)]
+    pub(crate) fn receiver_cycle(&mut self, now: u64) {
+        if let Agents::Shared(agents) = &mut self.agents {
+            let _ = agents
+                .receiver
+                .do_work(&mut self.shared_halves.receiver, now)
+                .unwrap();
+        }
+    }
+
     /// The local authenticated publication aliases the Shared receiver
     /// holds bound (tests).
     #[cfg(test)]
@@ -3418,6 +3445,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             let Some(path_index) = item.slot.checked_add(1) else {
                 continue;
             };
+            // Its `AddSubscription` had the present SOLICIT endpoint, or that
+            // there is none: no news for it (karyos#1787).
+            if let Some(retry) = &mut entry.solicit_reopen.retry
+                && let Some(told) = retry.told.get_mut(path_index)
+            {
+                *told = true;
+            }
             if let Some(admitted) = entry.control_admitted.get_mut(path_index) {
                 *admitted = Some(opened.control.map(|(_, group)| group));
             }

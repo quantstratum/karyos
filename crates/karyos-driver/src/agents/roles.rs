@@ -1106,6 +1106,10 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// Per subscription key, the endpoint its SOLICITs leave from (plan
     /// 164), allocated at creation.
     solicit_from: Vec<(EndpointId, i32, EndpointId)>,
+    /// What each command said of the SOLICIT endpoint of a subscription key, in
+    /// the order the receiver took them (tests; karyos#1787).
+    #[cfg(test)]
+    solicit_heard: Vec<(EndpointId, i32, Option<EndpointId>)>,
     /// Per subscription key, its channel's `path-skew` in ns (karyos#1056),
     /// allocated at creation: its images' skew window.
     skews: Vec<(EndpointId, i32, u64)>,
@@ -2678,6 +2682,8 @@ pub(super) fn roles<T: StreamTerms>(
             group_start: 0,
             identities: Vec::with_capacity(config.subscriptions),
             solicit_from: Vec::with_capacity(config.subscriptions),
+            #[cfg(test)]
+            solicit_heard: Vec::new(),
             skews: Vec::with_capacity(config.subscriptions),
             registering: Vec::with_capacity(config.subscriptions),
             register_seqs: Vec::with_capacity(config.subscriptions),
@@ -2892,6 +2898,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
                             self.conflated.push((endpoint, stream_id, lane));
                         }
                         // And the endpoint its SOLICITs leave from.
+                        #[cfg(test)]
+                        self.solicit_heard.push((endpoint, stream_id, solicit_from));
                         if let Some(from) = solicit_from {
                             self.solicit_from.push((endpoint, stream_id, from));
                         }
@@ -3148,6 +3156,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 solicit_from,
                 ..
             } => {
+                #[cfg(test)]
+                self.solicit_heard.push((endpoint, stream_id, solicit_from));
                 self.solicit_from
                     .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
                 if let Some(from) = solicit_from {
