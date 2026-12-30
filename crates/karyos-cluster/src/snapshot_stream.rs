@@ -12,9 +12,10 @@
 //!   has one stream. The store reads any order, and an earlier build's
 //!   snapshot can have another one.
 //! - **What is checked.** [`StreamReader`] checks the framing, the order,
-//!   each version, and that the consensus section is one membership. It does
-//!   not compare that membership with a server's own, and reads no other
-//!   payload: the restore does. It allocates nothing, and compares a length
+//!   each version, and that the consensus section is one membership of ids
+//!   that servers have. It reads no other payload: the restore does. It does
+//!   not compare the membership with a server's own but gives it out at the
+//!   end, so that a fault of the stream comes before another membership. It allocates nothing, and compares a length
 //!   with what is left of the stream before it gives it out.
 //! - **Refusal.** Every [`StreamError`] is one reason for the other server,
 //!   [`TransferRefusal::Unreadable`](crate::peer_codec::TransferRefusal::Unreadable).
@@ -22,6 +23,8 @@
 //!   and proves nothing about the sender.
 //! - **Size.** [`largest_stream`] is the most that a node without guards
 //!   writes under its configuration.
+
+use std::ops::RangeInclusive;
 
 use karyos_archive::crc32c::Crc32c;
 
@@ -41,6 +44,9 @@ use crate::snapshot::{
 mod tests;
 
 const MEMBERSHIP_LENGTH: usize = MEMBERSHIP.max_length as usize;
+/// The core's id of a server is its own and one more, and a server's own is
+/// 1 to `u32::MAX`.
+const CORE_IDS: RangeInclusive<u64> = 2..=(u32::MAX as u64 + 1);
 /// The kinds of which a stream has exactly one section.
 const REQUIRED: [SectionKind; 3] = [
     SectionKind::Consensus,
@@ -99,6 +105,10 @@ pub enum StreamError {
     /// The consensus section is not one membership.
     #[error("the consensus section: {0}")]
     Consensus(SectionProblem),
+    /// A voter or a learner whose core id no server has: they are 2 to
+    /// `u32::MAX + 1`.
+    #[error("no server has the core id {0}")]
+    Server(u64),
     /// More bytes came than the stream has.
     #[error("more bytes than the stream has")]
     Excess,
@@ -334,6 +344,10 @@ impl StreamReader {
             if self.consensus.whole() {
                 let membership =
                     section_membership(&self.consensus.bytes).map_err(StreamError::Consensus)?;
+                let mut servers = membership.voters().chain(membership.learners());
+                if let Some(id) = servers.find(|id| !CORE_IDS.contains(id)) {
+                    return Err(StreamError::Server(id));
+                }
                 self.membership = Some(membership);
             }
         }
