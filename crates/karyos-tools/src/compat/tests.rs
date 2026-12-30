@@ -201,7 +201,7 @@ fn an_unknown_nested_field_or_rule_is_not_covered() {
     let main = this_side();
     assert!(main.unknown.is_empty(), "{:?}", main.unknown);
     let own = crate::versions::current().json();
-    let rows: [(&str, &str, &str); 8] = [
+    let rows: [(&str, &str, &str); 10] = [
         (
             "\"protocol\":{",
             "\"protocol\":{\"new_surface\":1,",
@@ -220,6 +220,16 @@ fn an_unknown_nested_field_or_rule_is_not_covered() {
             "c_abi.rule=semver",
         ),
         (",\"rule\":\"exact-0y-min-patch\"", "", "c_abi.rule missing"),
+        (
+            "\"capture_contract_rule\":\"min-reader\"",
+            "\"capture_contract_rule\":\"exact\"",
+            "wire.capture_contract_rule=exact",
+        ),
+        (
+            ",\"capture_contract_rule\":\"min-reader\"",
+            "",
+            "wire.capture_contract_rule missing",
+        ),
         (
             "\"backend_contract\":{",
             "\"backend_contract\":{\"digest\":\"x\",",
@@ -250,6 +260,36 @@ fn an_unknown_nested_field_or_rule_is_not_covered() {
     let next = side(&own.replacen("\"schema_version\":1", "\"schema_version\":2", 1)).unwrap();
     assert_eq!(next.unknown, vec!["schema_version=2".to_owned()]);
     assert_eq!(decide(&matrix, &main, &next).exit(), EXIT_NOT_COVERED);
+}
+
+/// karyos#1742: an object of a build whose capture contract is 1 names no rule
+/// of its own for it, as 0.1.0-alpha.10 prints it, and is known. The pair's
+/// capture contract is decided by direction: the new build reads the old
+/// one's journals, and not the reverse.
+#[test]
+fn a_contract_1_object_names_no_capture_rule() {
+    let matrix = matrix().unwrap();
+    let main = this_side();
+    let old = crate::versions::current()
+        .json()
+        .replacen(
+            "\"capture_contract\":2,\"capture_contract_rule\":\"min-reader\"",
+            "\"capture_contract\":1",
+            1,
+        )
+        .replacen("\"0.1.11\"", "\"0.1.10\"", 1);
+    let old = side(&old).unwrap();
+    assert!(old.unknown.is_empty(), "{:?}", old.unknown);
+    let capture = |from: &Side, to: &Side| {
+        decide(&matrix, from, to)
+            .surfaces
+            .iter()
+            .find(|surface| surface.surface == "capture_contract")
+            .unwrap()
+            .outcome
+    };
+    assert_eq!(capture(&old, &main), Outcome::Interoperate);
+    assert_eq!(capture(&main, &old), Outcome::Refuse);
 }
 
 /// The frame version appears twice, in `protocol` and in `wire`: an

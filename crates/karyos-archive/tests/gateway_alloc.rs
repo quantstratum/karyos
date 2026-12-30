@@ -163,7 +163,7 @@ fn a_gateway_allocates_nothing_per_event() {
             true
         });
         effects.schedule(TimerId(1), effects.clock() + 5);
-        let _ = effects.external(2, &mut |out| {
+        let _ = effects.external(2, 1, &mut |out| {
             out[0] = 1;
             1
         });
