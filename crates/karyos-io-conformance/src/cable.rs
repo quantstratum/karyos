@@ -117,6 +117,8 @@ pub enum Defect {
     RetireLoses,
     /// The items that a retirement returns are sent all the same.
     RetireSends,
+    /// The items that waited in an endpoint are sent when this part of it is dropped.
+    SendsWhenGone(Gone),
     /// After this step of one endpoint, a reset or a retirement, no other one
     /// sends any more.
     StopsOthers(End),
@@ -231,6 +233,17 @@ pub enum Defect {
     /// Releases later, and the completions of a closed queue make room in the newest
     /// one.
     LateDischarge,
+}
+
+/// What is dropped with the items of [`Defect::SendsWhenGone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gone {
+    /// A TX half that was not closed.
+    Half,
+    /// What a TX half gave back, which never joined.
+    Back,
+    /// A joined endpoint before its reset or its retirement is done.
+    Joined,
 }
 
 /// What [`Defect::Handoff`] tells the gate.
@@ -900,6 +913,13 @@ impl Cable {
         why: End,
     ) -> Result<Progress, OpenError> {
         let progress = self.next_step(endpoint, report, why)?;
+        if let Some(leaks) = endpoint
+            .leaks
+            .as_mut()
+            .filter(|_| progress == Progress::Done)
+        {
+            leaks.items.clear();
+        }
         endpoint.stage = match (why, progress) {
             (End::Reset, Progress::Done) => Stage::Reset,
             (End::Reset, _) => Stage::Resetting,
@@ -964,6 +984,33 @@ impl Cable {
     }
 }
 
+/// The items that a closed TX half did not send, for a defect that sends them.
+#[derive(Debug)]
+struct Leaks {
+    wire: Arc<Wire>,
+    source: SocketAddr,
+    items: Vec<(SocketAddr, Vec<u8>)>,
+    /// What has them now.
+    of: Gone,
+    device: Handle,
+}
+
+impl Leaks {
+    fn send(&mut self) {
+        for (destination, bytes) in self.items.drain(..) {
+            self.wire.carry(self.source, destination, bytes);
+        }
+    }
+}
+
+impl Drop for Leaks {
+    fn drop(&mut self) {
+        if self.device.has(Defect::SendsWhenGone(self.of)) {
+            self.send();
+        }
+    }
+}
+
 /// How far a joined endpoint is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -981,8 +1028,7 @@ pub struct Endpoint {
     epoch: BackendEpoch,
     /// What the TX half left, once the halves are joined.
     unsent: Option<VecDeque<TxEntry>>,
-    /// What [`Defect::RetireSends`] sends.
-    leaks: Vec<(SocketAddr, Vec<u8>)>,
+    leaks: Option<Leaks>,
     stage: Stage,
     /// When the reset or the retirement began.
     began: Option<u64>,
@@ -1100,7 +1146,7 @@ impl Backend for Cable {
             instance,
             epoch: BackendEpoch::FIRST,
             unsent: None,
-            leaks: Vec::new(),
+            leaks: None,
             stage: Stage::Joined,
             began: None,
             short,
@@ -1128,7 +1174,9 @@ impl Backend for Cable {
         }
         lock(&self.device.0).falls(Fall::Join);
         endpoint.unsent = Some(tx.unsent);
-        endpoint.leaks = tx.leaks;
+        let mut leaks = tx.leaks;
+        leaks.of = Gone::Joined;
+        endpoint.leaks = Some(leaks);
         endpoint.stage = Stage::Joined;
         Ok(())
     }
@@ -1210,9 +1258,7 @@ impl Backend for Cable {
             unsent.clear();
         }
         if self.has(Defect::RetireSends) {
-            for (destination, bytes) in endpoint.leaks.drain(..) {
-                self.wire.carry(endpoint.inbox.local, destination, bytes);
-            }
+            endpoint.leaks.iter_mut().for_each(Leaks::send);
         }
         self.give_back(endpoint, report, End::Retirement)
     }
@@ -1407,8 +1453,7 @@ pub struct RxSeat(Place);
 pub struct Left {
     of: (InstanceId, BackendEpoch),
     unsent: VecDeque<TxEntry>,
-    /// What [`Defect::RetireSends`] sends.
-    leaks: Vec<(SocketAddr, Vec<u8>)>,
+    leaks: Leaks,
 }
 
 impl Seat for TxSeat {
@@ -1456,13 +1501,19 @@ impl Seat for TxSeat {
             let local = half.common.place.inbox.local;
             lock(&half.common.place.device.0).dropped.push(local);
         }
-        let leaks = half
+        let items = half
             .queues
             .iter()
-            .filter(|_| half.common.place.device.has(Defect::RetireSends))
             .flat_map(|queue| queue.pending.iter().map(|item| (queue.destination, item)))
             .map(|(destination, item)| (destination, item.bytes.clone()))
             .collect();
+        let leaks = Leaks {
+            wire: Arc::clone(&half.wire),
+            source: half.common.place.inbox.local,
+            items,
+            of: Gone::Back,
+            device: half.common.place.device.clone(),
+        };
         let reason = ReturnReason::Reset;
         let port = lock(&half.common.place.device.0).port;
         let unproven = half.last.filter(|_| port).map(|entry| TxEntry {
@@ -1583,6 +1634,23 @@ pub struct Tx {
     dry: bool,
     /// Items in flight of queues that are closed, for [`Defect::LateDischarge`].
     orphans: usize,
+}
+
+impl Drop for Tx {
+    fn drop(&mut self) {
+        let dropped = !self.common.closed.get();
+        if dropped
+            && self
+                .common
+                .place
+                .device
+                .has(Defect::SendsWhenGone(Gone::Half))
+        {
+            for queue in &self.queues {
+                self.leak(queue);
+            }
+        }
+    }
 }
 
 impl Tx {

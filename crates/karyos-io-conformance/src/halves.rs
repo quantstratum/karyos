@@ -108,6 +108,11 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
             retired_for_good,
         ),
         case(
+            "halves_send_nothing_once_their_endpoint_is_gone",
+            &[PEER, TWO],
+            gone_for_good,
+        ),
+        case(
             "halves_go_on_while_another_endpoint_ends",
             &[PEER, TWO],
             others_go_on,
@@ -1880,6 +1885,118 @@ fn retired_for_good<H: Harness>(harness: &mut H) -> Done {
         sent: Vec::new(),
     };
     greet(&mut here, &mut there)
+}
+
+/// How the driver gives up an endpoint that did not retire.
+#[derive(Clone, Copy)]
+enum GivenUp {
+    /// Its halves are dropped on their threads, and nothing comes back.
+    HalvesDropped,
+    /// The endpoint is dropped while its halves are out, and these close later.
+    First,
+    /// Its halves closed and never joined, as when the join failed.
+    Closed,
+    Joined,
+    /// After one step of its reset, which is not done if its items fill the report.
+    InReset,
+    /// As in its reset.
+    InRetirement,
+}
+
+const GIVEN_UP: [(GivenUp, &str); 6] = [
+    (GivenUp::HalvesDropped, "with halves that were not closed"),
+    (GivenUp::First, "before its halves"),
+    (GivenUp::Closed, "with halves that did not join"),
+    (GivenUp::Joined, "with its halves joined"),
+    (GivenUp::InReset, "in its reset"),
+    (GivenUp::InRetirement, "in its retirement"),
+];
+
+/// What waited in an endpoint never leaves once that is dropped with its halves,
+/// in whatever state it was. The first endpoint of the backend sends the last
+/// datagrams: one, and another in case the old items leave with its flush.
+fn gone_for_good<H: Harness>(harness: &mut H) -> Done {
+    let (mut here, mut there) = both(harness)?;
+    let time = (here.began, here.limit);
+    let mut other = second(&mut here.backend, here.local)?;
+    let local = other.local;
+    for (instance, (how, when)) in (3..).zip(GIVEN_UP) {
+        let (_, queue) = open_queue(&mut other.tx, there.local)?;
+        let mut waiting = 0;
+        until(&mut here, &mut there, "items wait in their queue", |_| {
+            other.drive(&mut Seen::default());
+            while waiting < MANY {
+                if try_send(&mut other.tx, queue, 0, GREETING)?.is_none() {
+                    break;
+                }
+                waiting += 1;
+                if waiting == 1 {
+                    // It can come back, so more follow.
+                    let _ = flush(&mut other.tx, queue, 0, &mut TxReport::new());
+                }
+            }
+            Ok((waiting > 1).then_some(()))
+        })?;
+        give_up(&mut here.backend, other, how)?;
+        for _ in 0..2 {
+            only(&mut here, &mut there, &[])
+                .map_err(|error| format!("an endpoint dropped {when}: {error}"))?;
+        }
+        let (tx, rx) = (&mut here.tx, &mut here.rx);
+        let calls = || {
+            let _ = tx.poll_completions(PLENTY, &mut Unheard);
+            let _ = rx.poll_rx(PLENTY, &mut here.came);
+        };
+        other = Opened::of(opens_again(
+            &mut here.backend,
+            calls,
+            local,
+            instance,
+            time,
+        )?)?;
+    }
+    Ok(())
+}
+
+/// Drops `opened` and all that its halves gave back.
+fn give_up<B: Backend>(backend: &mut B, opened: Opened<B>, how: GivenUp) -> Done {
+    let failed = |error| format!("a reset or a retirement fails: {error}");
+    match how {
+        GivenUp::HalvesDropped => {
+            let Opened {
+                tx, rx, endpoint, ..
+            } = opened;
+            drop((tx, rx));
+            drop(endpoint);
+        }
+        GivenUp::First => {
+            let Opened {
+                tx, rx, endpoint, ..
+            } = opened;
+            drop(endpoint);
+            drop((B::TxSeat::close(tx), B::RxSeat::close(rx)));
+        }
+        GivenUp::Closed => {
+            let (endpoint, backs) = opened.close();
+            drop(backs);
+            drop(endpoint);
+        }
+        GivenUp::Joined | GivenUp::InReset | GivenUp::InRetirement => {
+            let (mut endpoint, backs) = opened.close();
+            join(backend, &mut endpoint, backs)?;
+            let mut report = TxReport::new();
+            match how {
+                GivenUp::InReset => {
+                    let _ = backend.reset(&mut endpoint, &mut report).map_err(failed)?;
+                }
+                GivenUp::InRetirement => {
+                    let _ = backend.retire(&mut endpoint, &mut report).map_err(failed)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// More items than one report can hold, in a queue to `destination`, for a

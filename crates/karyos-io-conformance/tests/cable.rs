@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use karyos_driver::agents::AgentKind;
-use karyos_io_conformance::cable::{Cable, Defect, End, Fall, Handle, Untrue};
+use karyos_io_conformance::cable::{Cable, Defect, End, Fall, Gone, Handle, Untrue};
 use karyos_io_conformance::{Fault, Harness, Need, Outcome, Report, Suite, UnknownCase};
 
 /// Long enough for an agent to fail meanwhile, on a loaded host too.
@@ -381,7 +381,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 101] = [
+const DEFECTS: [(Defect, &[&str]); 104] = [
     (
         Defect::TakesAnyGroup,
         &["halves_refuse_a_group_without_its_settings"],
@@ -417,6 +417,7 @@ const DEFECTS: [(Defect, &[&str]); 101] = [
             // The second endpoint takes the address of the peer.
             "halves_do_not_send_what_a_retirement_returned",
             "halves_go_on_while_another_endpoint_waits",
+            "halves_send_nothing_once_their_endpoint_is_gone",
         ],
     ),
     (Defect::SlotLost, &["halves_refuse_bad_claims_and_commits"]),
@@ -474,6 +475,7 @@ const DEFECTS: [(Defect, &[&str]); 101] = [
         &[
             "halves_expose_what_the_gate_permits",
             "managed_guards_learn_of_each_handoff",
+            "halves_send_nothing_once_their_endpoint_is_gone",
         ],
     ),
     (
@@ -554,6 +556,7 @@ const DEFECTS: [(Defect, &[&str]); 101] = [
         &[
             "halves_open_again_after_a_reset",
             "halves_do_not_send_what_a_retirement_returned",
+            "halves_send_nothing_once_their_endpoint_is_gone",
         ],
     ),
     (
@@ -585,7 +588,22 @@ const DEFECTS: [(Defect, &[&str]); 101] = [
     ),
     (
         Defect::RetireSends,
-        &["halves_do_not_send_what_a_retirement_returned"],
+        &[
+            "halves_do_not_send_what_a_retirement_returned",
+            "halves_send_nothing_once_their_endpoint_is_gone",
+        ],
+    ),
+    (
+        Defect::SendsWhenGone(Gone::Half),
+        &["halves_send_nothing_once_their_endpoint_is_gone"],
+    ),
+    (
+        Defect::SendsWhenGone(Gone::Back),
+        &["halves_send_nothing_once_their_endpoint_is_gone"],
+    ),
+    (
+        Defect::SendsWhenGone(Gone::Joined),
+        &["halves_send_nothing_once_their_endpoint_is_gone"],
     ),
     (
         Defect::StopsOthers(End::Reset),
@@ -670,7 +688,10 @@ const DEFECTS: [(Defect, &[&str]); 101] = [
     ),
     (
         Defect::AbandonStops,
-        &["halves_go_on_while_another_endpoint_ends"],
+        &[
+            "halves_go_on_while_another_endpoint_ends",
+            "halves_send_nothing_once_their_endpoint_is_gone",
+        ],
     ),
     (
         Defect::ReopenTakesEpoch,
