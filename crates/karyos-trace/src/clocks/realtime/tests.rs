@@ -485,8 +485,9 @@ fn the_realtime_epoch_grows_over_a_gap_and_only_there() {
     assert_eq!(new(&[one, segment(2, 20, 29, UNIX, 3)]), refused(1));
 }
 
-/// A snapshot is accepted exactly when some whole history without holes gives
-/// it, by going through all of them in a small time.
+/// With a known coverage, a snapshot is accepted exactly when some whole
+/// history without holes gives it: gaps only, at most two records held, cursors
+/// 1 to 4, times 0 to 6. The epochs and an unknown coverage are not part of it.
 #[test]
 fn a_snapshot_is_accepted_exactly_when_a_whole_history_gives_it() {
     use std::collections::BTreeSet;
@@ -688,6 +689,58 @@ fn the_coverage_must_be_that_of_the_cursor() {
     assert_eq!(new(&[], 0, 5), refused(5));
 }
 
+/// Also without a known coverage, every record lost at the end takes a
+/// nanosecond, and no time is after the last one of `u64`.
+#[test]
+fn records_lost_at_the_end_need_time_that_is_left() {
+    let new = |last, cursor| {
+        let records = [gap(0, 5, last)];
+        RealtimeEvidence::new(snapshot(&records, cursor, None)).map(|_| ())
+    };
+    let refused = |cursor| Err(EvidenceError::Cursor { cursor });
+    assert_eq!(new(u64::MAX, 1), Ok(()));
+    assert_eq!(new(u64::MAX, 2), refused(2));
+    assert_eq!(new(u64::MAX - 1, 2), Ok(()));
+    assert_eq!(new(u64::MAX - 1, 3), refused(3));
+    assert_eq!(new(5, u64::MAX), refused(u64::MAX));
+    // With nothing held, there is a nanosecond for every number.
+    assert!(RealtimeEvidence::new(snapshot(&[], u64::MAX, None)).is_ok());
+}
+
+/// A driver that writes no records has no cursor above 0, also when they are
+/// said to be lost.
+#[test]
+fn a_collection_that_writes_nothing_has_no_records() {
+    let records = [segment(0, 100, 199, UNIX, 1)];
+    let writes = [Collection::Running, Collection::Ended, Collection::Closed];
+    let writes_nothing = [
+        Collection::Unsupported,
+        Collection::NoDetector,
+        Collection::Absent,
+    ];
+    for (held, covered_to) in [(&records[..], Some(199)), (&[], Some(199)), (&[], None)] {
+        let new = |collection| {
+            RealtimeEvidence::new(RealtimeSnapshot {
+                collection,
+                ..snapshot(held, 1, covered_to)
+            })
+            .map(|_| ())
+        };
+        for collection in writes {
+            assert_eq!(new(collection), Ok(()), "{collection:?}");
+        }
+        for collection in writes_nothing {
+            assert_eq!(
+                new(collection),
+                Err(EvidenceError::Collection {
+                    cursor: 1,
+                    collection
+                })
+            );
+        }
+    }
+}
+
 /// Every interval over the history and its edges.
 fn intervals() -> Vec<(i128, i128)> {
     let edges = [
@@ -727,7 +780,7 @@ fn any_loss_leaves_the_answer_or_states_the_loss() {
 }
 
 /// The answer at a cursor is the same on every replay, and a later cursor
-/// changes only a pending one.
+/// changes only a pending one, when no record is lost.
 #[test]
 fn later_records_change_no_answer_but_a_pending_one() {
     let whole = history();

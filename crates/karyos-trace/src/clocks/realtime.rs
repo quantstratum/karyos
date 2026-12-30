@@ -204,6 +204,21 @@ pub enum EvidenceError {
         /// Its index.
         index: usize,
     },
+    /// The cursor says that more records follow the last one held than the
+    /// nanoseconds left after it.
+    #[error("no time is left for the records below cursor {cursor}")]
+    Cursor {
+        /// The cursor.
+        cursor: u64,
+    },
+    /// The cursor counts records of a driver that writes none.
+    #[error("records below cursor {cursor} of a driver that writes none: {collection:?}")]
+    Collection {
+        /// The cursor.
+        cursor: u64,
+        /// The collection.
+        collection: Collection,
+    },
     /// The coverage cannot be that of the cursor: it is not the end of the
     /// cursor's last record, or has no room for the records lost after the
     /// last one held.
@@ -461,6 +476,16 @@ impl<'a> RealtimeEvidence<'a> {
                 version: snapshot.version,
             });
         }
+        let writes_nothing = matches!(
+            snapshot.collection,
+            Collection::Unsupported | Collection::NoDetector | Collection::Absent
+        );
+        if writes_nothing && snapshot.cursor != 0 {
+            return Err(EvidenceError::Collection {
+                cursor: snapshot.cursor,
+                collection: snapshot.collection,
+            });
+        }
         let mut before: Option<Before> = None;
         let mut epochs = Epochs::default();
         for (index, held) in snapshot.records.iter().enumerate() {
@@ -493,9 +518,15 @@ impl<'a> RealtimeEvidence<'a> {
             }
             before = Some(Before { held: *held, end });
         }
+        let lost = lost_between(before.map(|before| before.held.sequence), snapshot.cursor);
+        let from = next_time(before.map(|before| before.end));
+        if next_time(Some(u64::MAX)) - from < lost {
+            return Err(EvidenceError::Cursor {
+                cursor: snapshot.cursor,
+            });
+        }
         if let Some(covered_to) = snapshot.covered_to {
-            let lost = lost_between(before.map(|before| before.held.sequence), snapshot.cursor);
-            let free = i128::from(covered_to) + 1 - next_time(before.map(|before| before.end));
+            let free = next_time(Some(covered_to)) - from;
             if free < lost || (lost == 0 && free != 0) {
                 return Err(EvidenceError::CoveredTo { covered_to });
             }
