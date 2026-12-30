@@ -3504,6 +3504,13 @@ impl<B: Backend, T: StreamTerms> AgentRunner<B, T> {
             .collect()
     }
 
+    /// Whether the thread of `agent` failed so far; without allocating, for every cycle.
+    pub(crate) fn has_failed(&self, agent: AgentKind) -> bool {
+        self.threads.iter().any(|thread| {
+            thread.state.load(Ordering::Acquire) == FAILED && thread.kinds.contains(&agent)
+        })
+    }
+
     /// Stops both agents (DN-8): sets their stop flags, which no full ring
     /// can refuse, waits up to the configured timeout for their threads and
     /// hands the agents back. A thread still running is returned in

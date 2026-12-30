@@ -5391,7 +5391,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// later cycle. A thread's FAILED is read with Acquire, after its gate's last store.
     fn gates_stopped(&self) -> bool {
         match &self.agents {
-            Agents::Threads(runner) => runner.failed().contains(&AgentKind::Sender),
+            Agents::Threads(runner) => runner.has_failed(AgentKind::Sender),
             Agents::Shared(_) | Agents::Closed => true,
         }
     }
