@@ -659,3 +659,31 @@ fn an_embedded_awaiting_subscription_reads_from_the_join_what_came_before() {
         Err(crate::error::DriverError::NoAwaitingCell)
     ));
 }
+
+/// A removal that the full ring refuses leaves the awaiting reader of the subscription
+/// where it is, and one that is accepted withdraws it.
+#[test]
+fn a_refused_removal_keeps_the_awaiting_reader() {
+    let mut a = driver(ThreadingMode::Shared);
+    let mut b = driver(ThreadingMode::Shared);
+    let address = SocketAddr::new(LOOPBACK, free_port());
+    let subscription = b.add_network_subscription(10, &channel(address)).unwrap();
+    b.await_network_images(subscription, Role::Required)
+        .unwrap();
+    let _ = a
+        .add_network_publication(aggregate(10, 3, 1), &channel(address))
+        .unwrap();
+    let awaiting = |b: &EmbeddedDriver| {
+        let cells: usize = b.streams.iter().map(|stream| stream.awaiting.len()).sum();
+        (b.embedded_awaiting.len(), cells)
+    };
+    pump(&mut a, &mut b, |_, b| awaiting(b) == (1, 1));
+
+    assert!(b.net.as_ref().unwrap().fill_receiver_ring() > 0);
+    let refused = b.remove_network_subscription(subscription);
+    assert_eq!(refused, Err(crate::error::DriverError::NetworkBusy));
+    assert_eq!(awaiting(&b), (1, 1));
+    let _ = b.do_work().unwrap();
+    assert_eq!(b.remove_network_subscription(subscription), Ok(true));
+    assert_eq!(awaiting(&b), (0, 0));
+}

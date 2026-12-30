@@ -430,17 +430,27 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         )
     }
 
-    /// Stops `subscription`: its images retire, which seals their streams
-    /// with `ImageRetired`. `false` when it is not a subscription of this
-    /// driver.
+    /// Gives back one handle of `subscription`. Handles are counted: each add
+    /// of the same stream on the same address gives an equal one, and takes one
+    /// removal. The last removal stops the subscription: its images retire,
+    /// which seals their streams with `ImageRetired`. `false` when this driver
+    /// has no such subscription, also once its last handle was given back.
+    ///
+    /// With `true` for the last handle the driver ends the removal. The command
+    /// ring of the receiver may have taken only a part of it, for a
+    /// channel with `paths`: [`EmbeddedDriver::do_work`] then posts the rest as
+    /// there is room, and until that is done an add of the same stream on an
+    /// address that it still has is refused with [`DriverError::NetworkBusy`], which passes.
     ///
     /// # Errors
     ///
-    /// [`DriverError::NetworkBusy`]; nothing changes then.
+    /// [`DriverError::NetworkBusy`] when the ring takes nothing of it; nothing
+    /// changes then, and the subscription goes on.
     pub fn remove_network_subscription(
         &mut self,
         subscription: NetworkSubscription,
     ) -> Result<bool, DriverError> {
+        let removed = self.unsubscribe_network(subscription)?;
         // Its awaiting entry goes with it (ADR-0100 decision 5): a cell
         // registered for it and not placed yet ends at `Installed`, and one
         // placed is withdrawn now.
@@ -453,7 +463,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             self.withdraw_awaiting(|awaiting| awaiting.parent == entry.parent);
             self.refresh_awaiting();
         }
-        self.unsubscribe_network(subscription)
+        Ok(removed)
     }
 
     /// Makes `subscription` await its images as `role` (ADR-0100 decisions
@@ -603,9 +613,11 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// NAK control group joins that failed (RC-15): those subscriptions
     /// run without peer suppression input. One that failed at the add is not
-    /// tried again. Where the endpoint failed for good later the driver opens
-    /// another, and each try that fails counts here, but not one that finds the
-    /// address in use by another endpoint of the driver for a moment
+    /// tried again. One that found the address in use by another endpoint of the
+    /// driver for a moment is, for about 5 s: it counts here once, if another
+    /// cause ends the tries or none succeeds (karyos#1606). Where the endpoint
+    /// failed for good later the driver opens another, and each try that fails
+    /// counts here, but not one that finds the address in use in that way
     /// (karyos#1695).
     #[must_use]
     pub fn network_control_join_failures(&self) -> u64 {
@@ -636,7 +648,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// Channels with `paths` refused because their sockets cannot be
     /// isolated (owner item 12), and later paths of subscriptions that
-    /// could not be held.
+    /// could not be held. A later path that found its address in use by another
+    /// endpoint of the driver for a moment is tried again for about 5 s, and
+    /// counts once if another cause ends the tries or none succeeds
+    /// (karyos#1606).
     #[must_use]
     pub fn network_path_counters(&self) -> (u64, u64) {
         self.net
@@ -941,11 +956,14 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         }
     }
 
-    /// Stops `subscription`, as [`EmbeddedDriver::remove_network_subscription`].
+    /// Gives back one handle of `subscription`, as
+    /// [`EmbeddedDriver::remove_network_subscription`]: with `true` for the last
+    /// one the driver ends the removal.
     ///
     /// # Errors
     ///
-    /// [`DriverError::NetworkBusy`]; nothing changes then.
+    /// [`DriverError::NetworkBusy`] when the receiver's ring takes nothing of
+    /// it; nothing changes then.
     pub(crate) fn unsubscribe_network(
         &mut self,
         subscription: NetworkSubscription,
