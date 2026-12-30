@@ -248,6 +248,9 @@ pub struct ClientPublication<T: TermBytes = HeapTerms> {
     inner: Publication<Arc<LogBuffer<T>>>,
     allow_unconnected: bool,
     origin: Option<Origin>,
+    /// The registration of a grant taken from another process, which has no
+    /// `origin`: its lease ends with its export.
+    remote_registration: Option<u64>,
     /// The link to the stream's successor mappings, if the driver gave one
     /// (`quantstratum-docs: karyos/design/mapping-generations.md`).
     link: Option<Arc<GenerationLink<T>>>,
@@ -295,6 +298,7 @@ impl<T: TermBytes> ClientPublication<T> {
             inner,
             allow_unconnected,
             origin: None,
+            remote_registration: None,
             link: None,
             base: 0,
             trace: None,
@@ -565,6 +569,27 @@ impl<T: TermBytes> ClientPublication<T> {
         Self {
             origin: Some(origin),
             ..Self::new(inner, allow_unconnected)
+        }
+    }
+
+    /// The handle with the registration of its grant, taken from another
+    /// process.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "remote clients exist only on Linux")
+    )]
+    #[must_use]
+    pub(crate) fn with_remote_registration(mut self, registration: u64) -> Self {
+        self.remote_registration = Some(registration);
+        self
+    }
+
+    /// The registration of the handle's grant, in process or remote.
+    #[must_use]
+    pub(crate) fn granted_registration(&self) -> Option<u64> {
+        match &self.origin {
+            Some(origin) => Some(origin.registration),
+            None => self.remote_registration,
         }
     }
 

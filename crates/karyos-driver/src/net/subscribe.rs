@@ -433,8 +433,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Gives back one handle of `subscription`. Handles are counted: each add
     /// of the same stream on the same address gives an equal one, and takes one
     /// removal. The last removal stops the subscription: its images retire,
-    /// which seals their streams with `ImageRetired`. `false` when this driver
-    /// has no such subscription, also once its last handle was given back.
+    /// which seals their streams with `ImageRetired`. `false` when this API
+    /// holds no handle of it, also once its last one was given back: nothing
+    /// changes then, and a client's handle on the same key keeps its subscription.
     ///
     /// What [`EmbeddedDriver::await_network_images`] asked for ends with the last
     /// handle that this API gave, and not before.
@@ -453,6 +454,11 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         &mut self,
         subscription: NetworkSubscription,
     ) -> Result<bool, DriverError> {
+        // The count is the key's, a client's handles included: a spent handle
+        // may not lower it.
+        if !self.holds_in_process(subscription) {
+            return Ok(false);
+        }
         let removed = self.unsubscribe_network(subscription)?;
         // The awaiting entry is the key's, and goes with its last handle here
         // (ADR-0100 decision 5, karyos#1788): a cell registered for it and not

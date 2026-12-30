@@ -771,6 +771,38 @@ fn a_clients_handle_is_not_one_of_the_embedded_api() {
     }
 }
 
+/// A handle that was given back takes nothing more: the subscription of a client with
+/// the same key goes on, and ends with the client's own handle.
+#[test]
+fn a_spent_handle_does_not_remove_a_clients_subscription() {
+    let mut rig = Rig::new(SubscriberRole::Required, 1_000_000_000);
+    let (parent, client) = (rig.parent, rig.b.net_owned[0].client);
+    let address = rig.b.network_subscription_address(10).unwrap();
+    let mut add = || {
+        let added = rig.b.add_network_subscription(10, &channel(address));
+        added.unwrap()
+    };
+    let (embedded, again) = (add(), add());
+    assert_eq!(embedded, again);
+    let handles = |b: &EmbeddedDriver| b.net.as_ref().unwrap().subscription_handles(embedded);
+    assert_eq!(handles(&rig.b), 3);
+    for (removed, left) in [(true, 2), (true, 1), (false, 1), (false, 1)] {
+        assert_eq!(rig.b.remove_network_subscription(embedded), Ok(removed));
+        assert_eq!(handles(&rig.b), left);
+    }
+    assert_eq!(rig.b.network_subscription_address(10), Some(address));
+
+    // Nor does it take the client's removal, which waits for room in the ring.
+    assert!(rig.b.net.as_ref().unwrap().fill_receiver_ring() > 0);
+    assert!(rig.b.remove_owned_subscription(client, parent));
+    assert_eq!(rig.b.remove_network_subscription(embedded), Ok(false));
+    assert_eq!(rig.b.net.as_ref().unwrap().pending_unsubscribes(), 1);
+    let _ = rig.b.do_work().unwrap();
+    let _ = rig.b.do_work().unwrap();
+    assert_eq!(rig.b.net.as_ref().unwrap().pending_unsubscribes(), 0);
+    assert_eq!(rig.b.network_subscription_address(10), None);
+}
+
 /// Nor is one whose removal still waits for room in the ring of the receiver.
 #[test]
 fn a_handle_that_waits_to_be_removed_keeps_no_awaiting_reader() {
