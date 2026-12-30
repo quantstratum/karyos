@@ -1079,8 +1079,17 @@ impl Aborts {
         Self { busy, tried }
     }
 
-    /// The abort of another incarnation with the same alias.
+    /// Binds every receiver to the next incarnation of the same alias.
+    fn rebind(&mut self) {
+        for binding in &mut self.busy.rig.sender.bindings {
+            binding.identity.incarnation += 1;
+        }
+    }
+
+    /// The receivers are bound to the next incarnation, which has an abort of
+    /// its own.
     fn another(&mut self) {
+        self.rebind();
         self.busy.abort(0);
         let abort = self.busy.rig.sender.aborts.last_mut().unwrap();
         abort.identity.incarnation += 1;
@@ -1212,51 +1221,54 @@ fn a_round_without_receivers_waits() {
     }
 }
 
-/// karyos#1624: two aborts that find no buffers at one receiver do not both pay
-/// in each duty: the first is tried again at once, the second in its next
-/// round. Once the first got there, the second is tried again at once too.
+/// karyos#1751: an abort is not tried at a receiver that is bound to another
+/// incarnation with the same alias, neither in its round nor at once.
 #[test]
-fn two_aborts_without_buffers_at_one_receiver_pay_once_a_round() {
-    let mut aborts = Aborts::new(&[7001], 5);
-    aborts.another();
+fn an_abort_goes_to_no_receiver_of_another_incarnation() {
+    let mut aborts = Aborts::new(&[6666, 7001], 4);
     let none = Err(Errno::NOBUFS);
-    let (one, two) = (vec![7001], vec![7001, 7001]);
-    assert_eq!(aborts.cycle(1_000, &[none; 2]), (two.clone(), (0, 0, 1)));
-    for _ in 0..8 {
-        assert_eq!(aborts.cycle(1_000, &[none]), (one.clone(), (0, 0, 1)));
-    }
     assert_eq!(
-        aborts.cycle(10_000_000, &[none; 2]),
-        (two.clone(), (0, 0, 2))
+        aborts.cycle(1_000, &[none, Ok(())]),
+        (vec![6666, 7001], (1, 0, 0))
     );
-    assert_eq!(aborts.cycle(1_000, &[Ok(())]), (one.clone(), (1, 0, 2)));
-    assert_eq!(aborts.cycle(1_000, &[]), (vec![], (1, 0, 2)));
-    // The second round of the first, and the third of the second.
-    assert_eq!(aborts.cycle(20_000_000, &[Ok(()), none]), (two, (1, 1, 2)));
-    assert_eq!(aborts.cycle(1_000, &[none]), (one, (1, 1, 2)));
-    assert_eq!(aborts.held(), 0);
+    aborts.rebind();
+    for (after, failed) in [(1_000, 0), (10_000_000, 1)] {
+        assert_eq!(aborts.cycle(after, &[]), (vec![], (1, 0, failed)));
+    }
+    aborts.busy.abort(0);
+    aborts.busy.rig.sender.aborts[1].identity.incarnation += 1;
+    assert_eq!(
+        aborts.cycle(1_000, &[Ok(()), Ok(())]),
+        (vec![6666, 7001], (2, 0, 1))
+    );
 }
 
-/// karyos#1624: an abort that is tried again at once at one receiver, and lost
-/// another one to an older abort, waits for its next round: at once, that round
-/// would pay for the other one in each duty.
+/// karyos#1751: a session that goes takes the abort of its incarnation with it,
+/// counted once, whether it had ended or not. One of another incarnation or of
+/// another publication stays.
 #[test]
-fn an_abort_that_lost_one_of_two_receivers_waits() {
-    let mut aborts = Aborts::new(&[6666, 7001], 4);
-    aborts.another();
-    let none = Err(Errno::NOBUFS);
-    // The older one reaches 7001, the newer one nobody.
-    assert_eq!(
-        aborts.cycle(1_000, &[none, Ok(()), none, none]),
-        (vec![6666, 7001, 6666, 7001], (1, 0, 1))
-    );
-    for _ in 0..8 {
-        assert_eq!(
-            aborts.cycle(1_000, &[none; 2]),
-            (vec![6666, 7001], (1, 0, 1))
-        );
+fn a_session_settles_only_its_own_abort() {
+    for (ended, interrupted) in [(None, 1), (Some(true), 0), (Some(false), 0)] {
+        let mut busy = Busy::new(2);
+        for at in [1, 0, 0] {
+            busy.abort(at);
+        }
+        let sender = &mut busy.rig.sender;
+        let alias = busy.aliases[0];
+        let held = sender.sessions.identity(EndpointId(1), alias).unwrap();
+        for (abort, incarnation) in sender.aborts.iter_mut().zip([0, 1, 0]) {
+            abort.identity = held;
+            abort.identity.incarnation += incarnation;
+        }
+        sender.aborts[2].ended = ended;
+        for _ in 0..2 {
+            sender.settle_aborts(EndpointId(1), alias);
+            assert_eq!(sender.aborts.len(), 2);
+            assert_eq!(sender.counters().aborts_interrupted, interrupted);
+        }
+        assert_eq!(sender.aborts[0].alias, busy.aliases[1]);
+        assert_eq!(sender.aborts[1].identity.incarnation, held.incarnation + 1);
     }
-    assert_eq!(aborts.held(), 0);
 }
 
 /// karyos#1624: the abort of a new incarnation pays for its frame, although an
