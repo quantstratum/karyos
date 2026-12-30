@@ -41,7 +41,7 @@ impl LostRig {
     }
 
     /// The idle heartbeats of a cycle in which every lane is due.
-    fn heartbeats(&mut self) {
+    pub(super) fn heartbeats(&mut self) {
         // The first call starts the wait of a lane that was never idle.
         for _ in 0..2 {
             self.now += INTERVAL;
@@ -59,7 +59,7 @@ impl LostRig {
     }
 
     /// A cycle of the removal.
-    fn removal(&mut self) {
+    pub(super) fn removal(&mut self) {
         let _ = if self.outbound.is_routed() {
             self.outbound
                 .serve_removal_routes(&mut self.halves, self.now)

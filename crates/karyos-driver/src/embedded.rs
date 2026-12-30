@@ -333,7 +333,13 @@ pub struct DriverConfig {
     /// the clock reading of the guard's last check to the return of the send:
     /// a handoff that takes longer, or returns at or past its batch's
     /// cutoff, is a late exposure, and the driver latches. The time for which
-    /// the host stops the sender in between counts. Nonzero.
+    /// the host stops the sender in between counts. Every frame of the
+    /// publication is judged: DATA, repairs, heartbeats, and controls such as an
+    /// ANNOUNCE or an ERR (karyos#1735). Its SESSION_ABORT is not,
+    /// nor is what a receiver sends. One late handoff latches **every** managed guard
+    /// of the driver, however long their leases still are. Each has to be
+    /// recovered, and a publication that its guard stopped does not start again.
+    /// Nonzero.
     pub managed_handoff_bound: u64,
     /// Late exposures within [`DriverConfig::managed_breach_window`] at
     /// which a managed guard is disabled: its reopens are refused until the

@@ -74,6 +74,15 @@ pub trait LaneGate: SenderGate {
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
         let _ = (lane, staged, how);
     }
+
+    /// The flush of `lane`'s head, `staged`, ended with
+    /// [`SenderFailure::Invariant`]: the backend did not say what became of it,
+    /// or contradicted itself. The head stays in the sender's queue. A gate that
+    /// denied it cannot take it for unsent any more. The default is for a gate
+    /// that keeps no such record; one that wraps another must pass it on.
+    fn contradicted(&mut self, lane: usize, staged: Staged) {
+        let _ = (lane, staged);
+    }
 }
 
 /// What a rate says of a head ([`LaneGate::rate`]).
@@ -463,6 +472,11 @@ impl<B: TxBackend, G: LaneGate> Source<'_, B, G> {
     /// Stops the call with `Stop::Halted`: nothing is forfeited and the
     /// visit is kept for the control path to resume after it acts.
     fn fail(&mut self, failure: SenderFailure) -> Service {
+        if let SenderFailure::Invariant { lane, .. } = failure
+            && let Some(head) = self.lanes.get(lane).and_then(|entry| entry.staged.front())
+        {
+            self.gate.contradicted(lane, *head);
+        }
         self.failure = Some(failure);
         Service::Halt
     }

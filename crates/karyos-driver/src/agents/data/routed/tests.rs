@@ -12,8 +12,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 
-use karyos_io::backend::InstanceId;
-use karyos_io::backend::TxReport;
+use karyos_io::backend::{BackendEpoch, InstanceId, TxReport};
 use karyos_io::sockets::endpoint::{SocketsConfig, SocketsEndpoint, SocketsRx};
 use karyos_io::sockets::ops::{Errno, SendResult};
 use karyos_io::sockets::scripted::ScriptedSocket;
@@ -21,6 +20,7 @@ use karyos_protocol::lanes::drr::Budget;
 use karyos_protocol::network::{Alias, Datagram, TermParams, classify};
 use karyos_sys::log_buffer::AppendOptions;
 
+use super::super::super::ended::EndedBefore;
 use super::super::super::{EndpointId, Half};
 use super::super::testing::{TestLog, outbound, outbound_routed, outbound_routed_joined};
 use super::super::{GuardSpec, Outbound};
@@ -42,6 +42,13 @@ const TERM: TermParams = TermParams {
     initial_term_id: 9,
     mtu: 1408,
 };
+
+/// What the endpoint of B proves for `outbound` from now on: nothing yet.
+fn ended_b(outbound: &mut Outbound) -> EndedBefore {
+    let ended = EndedBefore::default();
+    outbound.set_ended(|endpoint| (endpoint == EndpointId(2)).then(|| ended.clone()));
+    ended
+}
 
 /// The DATA datagrams one socket sent.
 type Seen = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -1576,8 +1583,13 @@ fn a_close_does_not_wait_on_a_detached_left_path() {
             .unwrap();
     }
     let applied = cell.try_read().unwrap();
-    assert_eq!(applied.epoch, 3);
-    assert_eq!(applied.in_flight, 0, "nothing waits on the detached path");
+    // The copies are given up. The close waits for the end of their epoch.
+    assert_eq!((applied.epoch, applied.in_flight), (3, 1));
+    ended_b(&mut outbound).reset(BackendEpoch::FIRST);
+    let _ = outbound
+        .serve_routes(&mut halves, BUDGET, None, 40)
+        .unwrap();
+    assert_eq!(cell.try_read().unwrap().in_flight, 0);
     assert_eq!(outbound.routed_sender().unwrap().pending(0, 1), Some(0));
     // The leave's cancel found B detached once; the close forgot its
     // copies and attempted no more cancels on it (#350 review).
@@ -2650,22 +2662,22 @@ fn the_wait_of_a_repair_ends_with_it() {
     }
 }
 
-/// karyos#1635: a repair that waited and is kept back by the moment, for lack
-/// of room or by the error of an earlier datagram, keeps its wait. One that a
-/// path refuses as it is, as too large, does not, also while the other path
-/// has no room: it may never leave, and first sends go on.
+/// karyos#1732: a repair that waited, and that the rate can pay for now, holds up
+/// no first send when no path takes it: for lack of room, by the error of an
+/// earlier datagram, or as it is, as too large (karyos#1635). It takes its turn
+/// again once it is the rate that it waits for.
 #[test]
 fn a_refused_repair_holds_up_no_first_send() {
     use crate::repair::scheduler::RepairBudget;
 
-    for (errno, waits) in [
-        (Errno::AGAIN, true),
-        (Errno::NOBUFS, true),
-        (Errno::INTR, true),
-        (Errno::CONNREFUSED, true),
-        (Errno::MSGSIZE, false),
+    for errno in [
+        Errno::AGAIN,
+        Errno::NOBUFS,
+        Errno::INTR,
+        Errno::CONNREFUSED,
+        Errno::MSGSIZE,
     ] {
-        let (mut outbound, _log, mut halves, observer_a, _seen_a, now) =
+        let (mut outbound, _log, mut halves, observer_a, seen_a, now) =
             waiting_rig((2, 6), |_, _, now| now);
         assert_eq!(observer_a.remaining_sends(), 0);
         let now = now + SECOND;
@@ -2679,8 +2691,19 @@ fn a_refused_repair_holds_up_no_first_send() {
         let _ = outbound
             .serve_routes(&mut halves, BUDGET, None, now)
             .unwrap();
-        let left = if waits { 2 } else { 0 };
-        assert_eq!(tokens(&outbound), Some(left), "{errno:?}");
+        assert_eq!(tokens(&outbound), Some(0), "{errno:?}: first sends");
+        // One token does not pay for its two messages, and two do.
+        for (second, left) in [(1, 1), (2, 0)] {
+            let now = now + second * SECOND;
+            let mut budget = RepairBudget::default();
+            let served = outbound.serve_repair_routes(&mut halves, &mut budget, now);
+            assert_eq!(served, u32::from(left == 0), "{errno:?}");
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+            assert_eq!(tokens(&outbound), Some(left), "{errno:?}: its turn");
+        }
+        assert_eq!(seen_a.lock().unwrap().last().unwrap().len(), 128);
     }
 }
 
@@ -3504,12 +3527,13 @@ fn what_an_away_path_held_does_not_hold_the_eos() {
     }
 }
 
-/// karyos#1663: the endpoint of a path that holds a copy fails for good. The
-/// close of the guard is effective all the same, with another path or without
-/// one, whether the copy was never exposed, exposed without a result or of
-/// unknown exposure. The frontier stays where it is on an aborted lane.
+/// karyos#1663 and karyos#1758: the half of a path that holds a copy is gone, and the
+/// path never opens again. The copy is given up at once, with another path or
+/// without one. If it was exposed the close of the guard waits until the endpoint
+/// proves that the epoch is over, by a reset or by its end. An absent half proves
+/// nothing. The frontier stays where it is on an aborted lane.
 #[test]
-fn a_close_does_not_wait_for_an_endpoint_that_failed() {
+fn a_close_waits_for_the_proof_of_an_endpoint_that_failed_and_not_for_its_reopen() {
     for (exposed, unknown) in [(false, false), (true, false), (false, true)] {
         for other in [true, false] {
             let (mut outbound, _log, mut halves, mut away, (_, _rx), word) = if unknown {
@@ -3518,6 +3542,7 @@ fn a_close_does_not_wait_for_an_endpoint_that_failed() {
                 away_rig(exposed, None)
             };
             let case = format!("exposed {exposed}, unknown {unknown}, other {other}");
+            let ended = ended_b(&mut outbound);
             let a = (!other).then(|| halves.pop().unwrap());
             let high = outbound.submitted_high(0);
             let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
@@ -3526,9 +3551,19 @@ fn a_close_does_not_wait_for_an_endpoint_that_failed() {
                     .serve_routes(&mut halves, BUDGET, None, now)
                     .unwrap();
             }
-            let guard = outbound.guard_gate().unwrap();
-            assert_eq!(guard.in_flight(), Some(0), "{case}");
+            let in_flight = |outbound: &Outbound| outbound.guard_gate().unwrap().in_flight();
+            let left = u64::from(exposed || unknown);
+            assert_eq!(in_flight(&outbound), Some(left), "{case}");
             assert_eq!(outbound.routed_pending(0, 1), 0, "{case}");
+            if other {
+                ended.reset(BackendEpoch::FIRST);
+            } else {
+                ended.gone();
+            }
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, 13)
+                .unwrap();
+            assert_eq!(in_flight(&outbound), Some(0), "{case}");
             assert_eq!(outbound.submitted_high(0), high, "{case}");
             halves.extend(a);
             away.0 = EndpointId(9);
@@ -3625,7 +3660,8 @@ fn what_an_away_path_held_pays_the_rate_once() {
             first,
             "exposed {exposed}, unknown {unknown}"
         );
-        assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
+        let in_flight = outbound.guard_gate().unwrap().in_flight();
+        assert_eq!(in_flight, Some(u64::from(exposed || unknown)));
         assert_eq!(repair_second(&mut outbound, &mut halves, 4), 1);
         assert_eq!(paid(&outbound), 2, "exposed {exposed}, unknown {unknown}");
         assert_eq!(seen_a.lock().unwrap().last().unwrap()[40], 1);
@@ -3858,7 +3894,7 @@ fn an_exposed_copy_of_an_away_path_takes_no_capacity_for_good() {
     sent(&observer_a, 64);
     let away = halves.pop().unwrap();
     let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
-    assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
+    assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(1));
     let _ = outbound.nak_on(&first_nak(), MEMBER, (0, true), 3);
     let mut budget = crate::repair::scheduler::RepairBudget::default();
     let repaired = outbound.serve_repair_routes(&mut halves, &mut budget, 3);
@@ -3964,7 +4000,17 @@ fn a_late_reopen_during_the_linger_leaves_nothing_in_flight() {
         let _ = outbound.serve_removal_routes(&mut halves, now);
     }
     assert!(!beats(&seen_a, before).is_empty(), "the EOS is repeated");
-    assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
+    // Of the second epoch: the end of the first one says nothing of it.
+    let ended = ended_b(&mut outbound);
+    let second = BackendEpoch::FIRST.next().unwrap();
+    for (epoch, left) in [(BackendEpoch::FIRST, 1), (second, 0)] {
+        ended.reset(epoch);
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, 1_100)
+            .unwrap();
+        let in_flight = outbound.guard_gate().unwrap().in_flight();
+        assert_eq!(in_flight, Some(left), "{epoch:?}");
+    }
     assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
     assert!(outbound.serve_removal_routes(&mut halves, 1_101).drained);
     halves.push(away);
@@ -4129,7 +4175,11 @@ fn split_between_away_paths(reliable: bool, exposed: bool, held: &[usize]) {
         [0, 1].map(|route| outbound.routed_pending(0, route)),
         [0; 2]
     );
-    assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
+    // Only the first datagram was exposed. What A had is over with its reset. B's
+    // half is only away.
+    let left = u64::from(exposed && held[0] > 0);
+    let in_flight = outbound.guard_gate().unwrap().in_flight();
+    assert_eq!(in_flight, Some(left), "{case}");
     assert_eq!(outbound.submitted_high(0), Some(end), "{case}");
     if reliable {
         for index in 0..u64::from(count) {

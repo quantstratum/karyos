@@ -1620,6 +1620,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 if let Some(cells) = cells {
                     outbound.set_cells(cells);
                 }
+                outbound.set_ended(|endpoint| net.ended_before(endpoint));
                 outbound.set_retransmit_window(retransmit_window);
                 outbound.set_path_skew(path_skew);
                 Ok(outbound)
