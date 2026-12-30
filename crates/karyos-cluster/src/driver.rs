@@ -605,6 +605,12 @@ impl<M> ReadyBuf<M> {
         }
     }
 
+    /// The entries that its pool holds without growing.
+    #[cfg(test)]
+    pub(crate) const fn spare_room(&self) -> usize {
+        self.spare.capacity()
+    }
+
     /// Moves the pool's entries to `into`, for a core that converts its
     /// entries before [`ConsensusCore::ready_into`] runs and keeps a pool of
     /// its own.

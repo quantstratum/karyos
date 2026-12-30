@@ -94,6 +94,7 @@ use crate::backlog::{BacklogError, BacklogLimits, Extent, Gate, Metered, Pressur
 use crate::consensus::TimeoutProfile;
 use crate::custom::{
     Bounds, CoreRoom, CoreSettings, Custom, READ_WINDOW, REPLAY, StartError, free_entries,
+    within_append,
 };
 use crate::dedup::{ConfigError, Outcome, Request};
 use crate::driver::{
@@ -2856,7 +2857,8 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
 
     /// As [`Self::deliver`] for a node with a fixed membership: an append
     /// with another one stops the node, and the core gets none of it. An
-    /// append of an earlier term is the core's to refuse.
+    /// append of an earlier term is the core's to refuse, and one past the
+    /// limits is as lost, whatever it holds.
     pub(crate) fn deliver_fixed(
         &mut self,
         from: NodeId,
@@ -2868,6 +2870,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
             && core
                 .append_term()
                 .is_some_and(|term| term >= running.term())
+            && within_append(&core.entries)
             && let Err(fault) = check_entries(own, &core.entries)
         {
             self.node.stopped = Some(NodeFault::Membership(fault));

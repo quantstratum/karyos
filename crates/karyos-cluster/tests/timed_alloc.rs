@@ -16,7 +16,7 @@ use karyos_cluster::backlog::BacklogLimits;
 use karyos_cluster::consensus::{LAN_DEDICATED, Message as CoreMessage};
 use karyos_cluster::custom::Message;
 use karyos_cluster::driver::Limits;
-use karyos_cluster::node::{Delivery, TimedConfig, TimedMessage, TimedNode};
+use karyos_cluster::node::{Delivery, Storage, TimedConfig, TimedMessage, TimedNode};
 use karyos_cluster::peer_codec::{LARGEST_FRAME, MAX_ENTRIES, MAX_ENTRY_PAYLOAD};
 use karyos_cluster::service::{ClusteredService, ContainerConfig, Context, Envelope, MAX_COMMAND};
 use karyos_cluster::{DedupConfig, Entry, Request};
@@ -45,6 +45,10 @@ const _: () = {
     moves_between_threads::<Node>();
 };
 
+fn geometry() -> Geometry {
+    Geometry::with_default_length(1 << 27).unwrap()
+}
+
 /// A directory of its own, removed at the end.
 struct Root(PathBuf);
 
@@ -57,31 +61,40 @@ impl Root {
         Self(path)
     }
 
-    /// A new follower. Its log stays in one segment.
-    fn create(&self, name: &str) -> Node {
+    fn dir(&self, name: &str) -> PathBuf {
         let dir = self.0.join(name);
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn config() -> TimedConfig {
         let container = ContainerConfig::default().with_dedup(
             DedupConfig::default()
                 .with_sessions(4)
                 .with_response_bytes(16),
         );
-        let config = TimedConfig {
+        TimedConfig {
             profile: LAN_DEDICATED,
             limits: Limits::W2,
             largest_frame: LARGEST_FRAME,
             container,
             backlog: BacklogLimits::of(&container),
-        };
-        Node::create(
-            0,
-            vec![0, 1, 2],
-            (StdDisk, &dir),
-            Geometry::with_default_length(1 << 27).unwrap(),
-            Nothing,
-            &config,
-        )
-        .unwrap()
+        }
+    }
+
+    /// A new follower. Its log stays in one segment.
+    fn create(&self, name: &str) -> Node {
+        let at = (StdDisk, &*self.dir(name));
+        let config = Self::config();
+        Node::create(0, vec![0, 1, 2], at, geometry(), Nothing, &config).unwrap()
+    }
+
+    /// The follower that an earlier one left there.
+    fn open(&self, name: &str) -> Node {
+        let at = (StdDisk, &*self.dir(name));
+        let config = Self::config();
+        let storage = Storage::default();
+        Node::open(0, vec![0, 1, 2], at, geometry(), Nothing, &config, storage).unwrap()
     }
 }
 
@@ -184,6 +197,31 @@ fn the_first_message_reserves_nothing_large() {
         let ((), bytes) = count_bytes(|| node.deliver(1, message, &mut out));
         assert!(bytes.peak < 16 * 1024, "{}", bytes.peak);
     }
+}
+
+/// A node that opens a log reads it in runs, with the memory that it has
+/// reserved: a log of 20 MiB takes no more than one of an entry, but for its
+/// index.
+#[test]
+fn a_long_log_is_opened_with_the_memory_of_a_short_one() {
+    let root = Root::new("reopen");
+    let peak = |name: &str, shapes: &[Vec<usize>]| {
+        let mut last = 0;
+        let mut node = root.create(name);
+        for message in appends(&mut last, shapes, 0) {
+            node.deliver(1, message, &mut Vec::new());
+        }
+        node.shutdown(&mut Vec::new()).unwrap();
+        drop(node);
+        let (node, bytes) = count_bytes(|| root.open(name));
+        assert_eq!(node.node().behind(), last);
+        bytes.peak
+    };
+    // The first open fills what the process keeps.
+    let _ = peak("warm", &[vec![1]]);
+    let short = peak("short", &[vec![1]]);
+    let long = peak("long", &vec![vec![MAX_COMMAND; 15]; 21]);
+    assert!(long - short < 256 * 1024, "{short} {long}");
 }
 
 /// Each round leaves nothing held, though a node holds megabytes.

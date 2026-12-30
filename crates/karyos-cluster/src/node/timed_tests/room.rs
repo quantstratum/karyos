@@ -34,6 +34,13 @@ fn held<D: Disk + Clone>(node: &TimedNode<Journal, D>) -> [usize; 4] {
     ]
 }
 
+/// The room for the entries of a Ready on their way back, in the node and in
+/// its core: a whole queue and an append.
+fn way_back<D: Disk + Clone>(node: &TimedNode<Journal, D>) -> [usize; 2] {
+    let node = node.node();
+    [node.ready.spare_room(), node.core().unwrap().spare_room()]
+}
+
 /// The append of server 1 in `term` after `prev`, with a payload of each
 /// length.
 fn append(term: u64, prev: (u64, u64), lengths: &[usize], commit: u64) -> TimedMessage {
@@ -131,7 +138,12 @@ fn a_message_past_the_bounds_of_an_append_is_as_lost() {
     let root = Root::new();
     let config = config(SAME_HOST);
     let mut node = create(&root, 0, &config).unwrap();
-    for lengths in [&[1; MAX_ENTRIES + 1][..], &[1, MAX_ENTRY_PAYLOAD + 1]] {
+    for lengths in [
+        &[1; MAX_ENTRIES + 1][..],
+        &[1, MAX_ENTRY_PAYLOAD + 1],
+        // 1,049,296 bytes, above 1 MiB.
+        &[MAX_ENTRY_PAYLOAD; 16],
+    ] {
         let mut out = Vec::new();
         node.deliver(1, append(2, (0, 0), lengths, 0), &mut out);
         assert!(out.is_empty());
@@ -140,6 +152,56 @@ fn a_message_past_the_bounds_of_an_append_is_as_lost() {
     }
     node.deliver(1, append(2, (0, 0), &[1; MAX_ENTRIES], 0), &mut Vec::new());
     assert_eq!(node.node().core().unwrap().received(), Some(64));
+}
+
+/// A snapshot whose base is among the entries that are not written yet: those
+/// up to it come home at once, and the others once they are written.
+#[test]
+fn the_buffers_below_an_installed_snapshot_come_home() {
+    let root = Root::new();
+    let config = config(SAME_HOST);
+    let with_store = |id: NodeId| {
+        let store = root.server(id).join("snapshots");
+        std::fs::create_dir_all(&store).unwrap();
+        let policy = SnapshotConfig::default().with_every_entries(2);
+        create(&root, id, &config)
+            .unwrap()
+            .with_snapshots(&store, policy, ServiceSnapshot::new(1 << 16, 8))
+            .unwrap()
+    };
+    let mut ahead = with_store(1);
+    ahead.deliver(2, append(2, (0, 0), &[0, 0], 2), &mut Vec::new());
+    let (base, sections) = ahead.node().latest_snapshot().unwrap();
+    assert_eq!((base.index, base.term), (2, 2));
+
+    let mut node = with_store(0);
+    let (long, short, _) = home(&config);
+    let (core, log) = node.node.running.as_mut().unwrap();
+    let lengths = [MAX_ENTRY_PAYLOAD, 1, 1, MAX_ENTRY_PAYLOAD];
+    let Delivery::Core(message) = append(2, (0, 0), &lengths, 0) else {
+        panic!("an append");
+    };
+    core.step(1, message, &mut LogView::new(log));
+    assert_eq!(core.free(), (long - 2, short - 2, 0));
+    node.node.install(base, &sections);
+    assert_eq!(node.node().base(), Some(base));
+    assert_eq!(free(&node), (long - 1, short - 1, 0));
+    node.deliver(1, append(2, (4, 2), &[], 2), &mut Vec::new());
+    assert!(node.node().is_up());
+    assert_eq!(node.node().core().unwrap().received(), Some(4));
+    assert_eq!(free(&node), home(&config));
+}
+
+/// A window without a limit sizes nothing: what a host reserves is the same.
+#[test]
+fn a_host_starts_with_a_window_without_a_limit() {
+    let root = Root::new();
+    let mut config = config(SAME_HOST);
+    config.limits.in_flight_entries = u64::MAX;
+    let mut node = create(&root, 0, &config).unwrap();
+    node.deliver(1, append(2, (0, 0), &[1; MAX_ENTRIES], 0), &mut Vec::new());
+    assert_eq!(node.node().core().unwrap().received(), Some(64));
+    assert_eq!(free(&node), home(&config));
 }
 
 /// The most short entries of one call: the firings, up to the queue. And a
@@ -202,6 +264,8 @@ fn a_node_that_goes_down_frees_its_buffers() {
     .unwrap();
     let up = held(&node);
     assert!(up.iter().all(|&held| held > 0), "{up:?}");
+    let whole = home(&config).1 + MAX_ENTRIES;
+    assert_eq!(way_back(&node), [whole; 2]);
     for (round, end) in ["crash", "shutdown", "fault"].into_iter().enumerate() {
         let prev = round as u64;
         let term = prev + 1;
@@ -226,6 +290,7 @@ fn a_node_that_goes_down_frees_its_buffers() {
         assert_eq!(held(&node), [0; 4], "{end}");
         node.restart(disk.clone()).unwrap();
         assert_eq!(held(&node), up, "{end}");
+        assert_eq!(way_back(&node), [whole; 2], "{end}");
         assert_eq!(free(&node), home(&config), "{end}");
         if end != "fault" {
             node.deliver(1, append(term, (prev, prev), &[0], prev + 1), &mut out);

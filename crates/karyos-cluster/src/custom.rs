@@ -121,6 +121,7 @@ use crate::{Entry, HardState, stamp};
 use crate::driver::{
     Change, ChangeRefused, Configuration, ConsensusCore, InstallRefused, Limit, Limits, LogView,
     NodeId, NotLeader, Persisted, Ready, ReadyBuf, Refused, SnapshotBase, Unsupported,
+    max_event_time,
 };
 
 /// The shortest election timeout, in ticks: the C5 manifest's timing
@@ -534,10 +535,7 @@ impl Own {
     /// Copies a message's entries. `false`, with none taken, for a message
     /// that no server may send.
     fn receive(&mut self, entries: &[Entry], into: &mut Vec<Entry>) -> bool {
-        let legal = entries.len() <= MAX_ENTRIES
-            && entries
-                .iter()
-                .all(|entry| entry.payload.len() <= MAX_ENTRY_PAYLOAD);
+        let legal = within_append(entries);
         if legal {
             for entry in entries {
                 into.push(self.entry(entry.index, entry.term, entry.event_time, &entry.payload));
@@ -545,6 +543,17 @@ impl Own {
         }
         legal
     }
+}
+
+/// Whether one append may carry `entries` (ADR-0152 section 7): their count,
+/// the length of each and their bytes in all.
+pub(crate) fn within_append(entries: &[Entry]) -> bool {
+    let lengths = || entries.iter().map(|entry| entry.payload.len());
+    lengths().all(|length| length <= MAX_ENTRY_PAYLOAD)
+        && lengths()
+            .try_fold(0, usize::checked_add)
+            .and_then(|payload| append_frame_length(entries.len(), payload))
+            .is_some()
 }
 
 /// An entry without a buffer.
@@ -936,50 +945,50 @@ fn membership_of(payload: &[u8]) -> Option<Membership> {
     MembershipEntry::decode(payload).ok().map(|entry| entry.0)
 }
 
-/// Reports every configuration entry `log` holds to `core`, in order: a
-/// restart's (karyos#711). Recovery reads the whole log once.
-fn replay_configurations(core: &mut Core, log: &mut LogView<'_>) -> bool {
+/// Reads the whole log once, at a restart: reports every configuration entry
+/// that it holds to `core`, in order (karyos#711), and gives its watermark
+/// ([`LogView::watermark`]). `None` when it cannot be read back.
+///
+/// At most [`REPLAY`] entries at once, in `run`, with the buffers of `free`,
+/// which gets them back: a log is as long as its cluster is old.
+fn replay_log(
+    core: &mut Core,
+    log: &mut LogView<'_>,
+    (run, free, window): (&mut Vec<Entry>, &mut Vec<Entry>, &mut Vec<u8>),
+) -> Option<u64> {
     let Some(last) = log.last_index() else {
-        return true;
+        // Without entries it is known at once.
+        return log.watermark();
     };
-    let first = log.first_index();
-    let mut entries = Vec::new();
-    let mut window = Vec::new();
-    let mut found = Vec::new();
-    let mut next = first;
-    while next <= last {
-        if log
-            .entries_into(
-                next..last.saturating_add(1),
-                u64::MAX,
-                &mut entries,
-                &mut window,
-            )
-            .is_err()
-            || entries.is_empty()
-        {
-            break;
+    let end = last.saturating_add(1);
+    let mut watermark = log.base_time();
+    let mut next = log.first_index();
+    while next < end {
+        let to = end.min(next.saturating_add(REPLAY as u64));
+        let wanted = usize::try_from(to - next).ok()?;
+        while run.len() < wanted {
+            let Some(entry) = free.pop() else { break };
+            run.push(entry);
         }
-        for entry in &entries {
+        log.entries_into(next..to, u64::MAX, run, window).ok()?;
+        if run.len() != wanted {
+            return None;
+        }
+        watermark = Some(max_event_time(run, watermark));
+        let view = View {
+            log,
+            pending: &[],
+            truncate: None,
+        };
+        for entry in run.iter() {
             if let Some(membership) = membership_of(&entry.payload) {
-                found.push((entry.index, membership));
+                core.configured(entry.index, membership, &view);
             }
         }
-        next = entries
-            .last()
-            .map_or(last, |entry| entry.index)
-            .saturating_add(1);
+        free.append(run);
+        next = to;
     }
-    let whole = next > last;
-    let view = View {
-        log,
-        pending: &[],
-        truncate: None,
-    };
-    for (index, membership) in found {
-        core.configured(index, membership, &view);
-    }
-    whole
+    Some(watermark.unwrap_or(0))
 }
 
 /// A harness change in the core's ids.
@@ -1107,12 +1116,9 @@ impl Custom {
             }
             None => Core::new(config, term_vote, commit),
         };
-        let configured = replay_configurations(&mut core, log);
-        let watermark = log.watermark();
-        let whole = configured && watermark.is_some();
         let CoreRoom {
             bounds,
-            own,
+            mut own,
             pending,
             outgoing,
             after,
@@ -1120,11 +1126,21 @@ impl Custom {
             sent_after,
             snapshot_to,
             terms,
-            window,
+            mut window,
             spare,
             reserved,
             returned,
         } = room;
+        let watermark = match own.as_mut() {
+            Some(own) => {
+                let buffers = (&mut own.received, &mut own.long, &mut window);
+                replay_log(&mut core, log, buffers)
+            }
+            None => {
+                let buffers = (&mut Vec::new(), &mut Vec::new(), &mut window);
+                replay_log(&mut core, log, buffers)
+            }
+        };
         let started = Self {
             id,
             core,
@@ -1158,7 +1174,7 @@ impl Custom {
             reserved,
             returned,
         };
-        (started, whole)
+        (started, watermark.is_some())
     }
 
     /// [`Custom::start`] with the harness's timing and batch.
@@ -1387,6 +1403,12 @@ impl Custom {
             own.received = entries;
         }
         true
+    }
+
+    /// The room for the entries of a Ready on their way back.
+    #[cfg(test)]
+    pub(crate) const fn spare_room(&self) -> usize {
+        self.spare.capacity()
     }
 
     /// The free entries of a host's core, long and short, and how many came
@@ -1899,5 +1921,62 @@ mod tests {
             ..Limits::W2
         };
         assert_eq!(Bounds::host(&limits, 3), None);
+    }
+
+    /// Recovery takes the latest membership and the largest event time,
+    /// whichever of the reads holds them, and gives every buffer back.
+    #[test]
+    fn recovery_reads_a_log_of_several_runs() {
+        use crate::RaftLog;
+        use crate::consensus::SAME_HOST;
+        use karyos_archive::disk::StdDisk;
+        use karyos_archive::segment::Geometry;
+
+        let dir = std::env::temp_dir().join(format!("karyos-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let geometry = Geometry::new(1 << 20, 1 << 24).unwrap();
+        let mut log = RaftLog::create(StdDisk, &dir, geometry, 1).unwrap();
+        let settings = CoreSettings {
+            profile: SAME_HOST,
+            limits: Limits::W2,
+            largest_frame: LARGEST_FRAME,
+        };
+        let changes = [(10, 4), (100, 5), (190, 6)];
+        let mut written = 0;
+        // None, less than a run, exactly one, one more, and several.
+        for length in [0, 9, 64, 65, 150, 200] {
+            let entries: Vec<Entry> = (written + 1..=length)
+                .map(|index| Entry {
+                    index,
+                    term: 1,
+                    event_time: if index == 70 { 900 } else { index },
+                    payload: changes.iter().find(|(at, _)| *at == index).map_or_else(
+                        Vec::new,
+                        |(_, learner)| {
+                            let membership = Membership::new(&[1, 2, 3], &[*learner]).unwrap();
+                            MembershipEntry(membership).to_vec()
+                        },
+                    ),
+                })
+                .collect();
+            if !entries.is_empty() {
+                let _ = log.append(&entries).unwrap();
+            }
+            written = length;
+            let learner = changes.iter().rev().find(|(at, _)| *at <= length);
+            let time = if length >= 70 { 900 } else { length };
+            let view = &mut LogView::new(&mut log);
+            let host = Custom::recover_timed(0, &[0, 1, 2], &settings, None, view).unwrap();
+            assert_eq!(host.free(), (MAX_ENTRIES, 1_025, 0), "{length}");
+            let harness = Custom::recover(0, &[0, 1, 2], view);
+            for core in [&host, &harness] {
+                let learners: Vec<u64> = core.core.membership().learners().collect();
+                let expected: Vec<u64> = learner.iter().map(|(_, id)| *id).collect();
+                assert_eq!((learners, core.watermark), (expected, time), "{length}");
+            }
+        }
+        drop(log);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,9 +8,11 @@
   thread, and is freed when the node goes down. A start refuses only
   a queue that would take more than 256 MiB, above 812,595 entries with
   three voters on a 64 bit target, and no longer a large
-  `in_flight_entries`. What a leader sends
+  `in_flight_entries`. A node that opens reads its log back 64 entries at a
+  time, where it held the whole log in memory once more. What a leader sends
   still takes its memory from the allocator. The harness keeps its pool. The
   crate stays internal (karyos#1717).
-- A `ClusterNode` and a `TimedNode` are `Send` when their service and disk
-  are. `node::Storage::hold` and `ClusterNode::with_hold` take a
-  `Box<dyn HoldSource + Send>` (karyos#1717).
+- A `ClusterNode` and a `TimedNode` are `Send` when their service, their
+  disk and its file type are. `node::Storage::hold` and `ClusterNode::with_hold` take a
+  `Box<dyn HoldSource + Send>`: a `Retention` is one when its journal, its
+  disk and that disk's file type are `Send` (karyos#1717).

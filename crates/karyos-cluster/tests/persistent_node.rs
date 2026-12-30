@@ -555,6 +555,28 @@ fn an_append_with_another_membership_stops_the_node_before_its_core() {
     }
 }
 
+/// The limits of an append are checked before what it holds: one past them is
+/// as lost, also with another membership in it.
+#[test]
+fn an_append_past_the_limits_does_not_stop_it_whatever_it_holds() {
+    let (mut cluster, leader, follower, append) = behind();
+    let before = cluster.node(follower).log_extent();
+    let (mut many, _) = with_entry(&append, MembershipEntry(other()).to_vec());
+    while matches!(&many, Delivery::Core(core) if core.entries.len() <= 64) {
+        many = with_entry(&many, Vec::new()).0;
+    }
+    let mut long = MembershipEntry(other()).to_vec();
+    long.resize(65_582, 0);
+    let (long, _) = with_entry(&append, long);
+    for message in [many, long] {
+        cluster.deliver(leader, follower, message);
+        assert!(cluster.node(follower).stopped().is_none());
+        assert_eq!(cluster.node(follower).log_extent(), before);
+    }
+    cluster.deliver(leader, follower, append);
+    assert!(cluster.node(follower).log_extent().entries > before.entries);
+}
+
 #[test]
 fn an_append_of_an_earlier_term_and_one_with_its_own_membership_do_not_stop_it() {
     let (mut cluster, leader, follower, append) = behind();
