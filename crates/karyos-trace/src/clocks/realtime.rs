@@ -25,11 +25,14 @@
 //!   the first one on, so a lost run of numbers is the time between its
 //!   neighbours. Without a neighbour it reaches as far as the evidence does.
 //! - **The same answer again.** The result depends on the evidence, the facts
-//!   and the interval alone. A consumer that keeps them gets it again.
+//!   and the interval alone. A consumer that keeps them gets it again. The cursor
+//!   and its `covered_to` are kept together: when the cursor's last record is
+//!   lost, no check can tell a later `covered_to` from the right one.
 //! - **What it does not say.** `CLOCK_REALTIME` is what that kernel said. It
-//!   is no statement about UTC. The evidence assumes that the kernel's notice
-//!   of a clock set runs before the driver's next check, while the set still
-//!   holds.
+//!   is no statement about UTC. The evidence assumes that no clock is set
+//!   while the driver's detector starts, and that afterwards the kernel's
+//!   notice of a clock set runs before the driver's next check, while the set
+//!   still holds. A set outside of that can escape detection.
 //!
 //! No producer writes these records yet: this module is the consumer's half,
 //! and its API may still change in alpha.
@@ -142,8 +145,11 @@ pub struct NumberedRecord {
 pub enum Collection {
     /// It goes on: a later record can state a later time.
     Running,
-    /// It ended with the driver: no later record comes.
+    /// It ended with the driver, as the driver or its agent said: no later
+    /// record comes. An agent that only detached says no such thing.
     Ended,
+    /// The consumer closed it for itself, without proof that the driver ended.
+    Closed,
     /// The driver's platform cannot give this evidence.
     Unsupported,
     /// The driver cannot learn of clock sets, so it proves nothing.
@@ -175,8 +181,32 @@ pub enum EvidenceError {
         /// Its index.
         index: usize,
     },
-    /// The coverage is not that of the cursor: it differs from the end of the
-    /// cursor's last record, or is not past the last record held.
+    /// Records contradict each other: one number with two contents, or a time
+    /// that is not after that of the record before it. More than one
+    /// calibration could then apply to one time, so none is used.
+    #[error("realtime record at index {index} contradicts the one before it")]
+    Contradiction {
+        /// Its index.
+        index: usize,
+    },
+    /// The time between a record and the one before it does not fit the
+    /// numbers between them: a hole with no number lost, or less than one
+    /// nanosecond for each lost one.
+    #[error("realtime record at index {index} does not fit the time after the one before it")]
+    Spacing {
+        /// Its index.
+        index: usize,
+    },
+    /// A realtime epoch of 0, one that does not grow over a gap or that goes
+    /// back, or one that changes without a gap.
+    #[error("realtime record at index {index} has an impossible realtime epoch")]
+    Epoch {
+        /// Its index.
+        index: usize,
+    },
+    /// The coverage cannot be that of the cursor: it is not the end of the
+    /// cursor's last record, or has no room for the records lost after the
+    /// last one held.
     #[error("covered_to {covered_to} is not the coverage at the cursor")]
     CoveredTo {
         /// The coverage given.
@@ -311,6 +341,8 @@ pub enum Missing {
     NotCollected,
     /// The collection ended before it.
     CollectionEnded,
+    /// The consumer closed the collection before it.
+    CollectionClosed,
     /// The driver's platform cannot give this evidence.
     Unsupported,
     /// The driver cannot learn of clock sets.
@@ -320,7 +352,21 @@ pub enum Missing {
 }
 
 /// Why an interval has no Unix time. When several reasons hold, the answer is
-/// the first of them in the order below.
+/// the first of these:
+///
+/// 1. [`InvalidInterval`](Self::InvalidInterval).
+/// 2. [`Unbound`](Self::Unbound).
+/// 3. [`ExportLost`](Self::ExportLost).
+/// 4. The interval ends after the evidence: [`Pending`](Self::Pending) while
+///    the collection goes on, or else [`Missing`](Self::Missing) with what the
+///    [`Collection`] says.
+/// 5. [`NotValid`](Self::NotValid).
+/// 6. [`Missing`](Self::Missing) with a gap, or before the first record.
+/// 7. [`Overflow`](Self::Overflow).
+///
+/// There is no ambiguous interval: evidence in which more than one calibration
+/// could apply is refused by [`RealtimeEvidence::new`], with
+/// [`EvidenceError::Contradiction`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RealtimeUnavailable {
@@ -342,9 +388,6 @@ pub enum RealtimeUnavailable {
     /// Calibrations cover parts of it, and none covers all of it.
     #[error("no single calibration covers the whole interval")]
     NotValid,
-    /// Records contradict each other over it.
-    #[error("more than one record states the interval")]
-    Ambiguous,
     /// The result does not fit.
     #[error("the result does not fit")]
     Overflow,
@@ -355,11 +398,59 @@ fn touches(low: i128, high: i128, first: i128, last: i128) -> bool {
     low.max(first) <= high.min(last)
 }
 
+/// The last record before the one being checked.
+#[derive(Clone, Copy)]
+struct Before {
+    held: NumberedRecord,
+    /// The last nanosecond it states.
+    end: u64,
+}
+
+/// What the checked records say of the realtime epoch.
+#[derive(Clone, Copy, Default)]
+struct Epochs {
+    /// The epoch of the last segment; 0 before any.
+    last: u64,
+    /// Whether a gap came after it.
+    gap: bool,
+}
+
+impl Epochs {
+    /// Takes the next record; `false` if its epoch is impossible. `lost` says
+    /// that a record right before it is lost, which may have been a gap.
+    fn take(&mut self, record: &RealtimeRecord, lost: bool) -> bool {
+        let epoch = match record {
+            RealtimeRecord::Gap { .. } => {
+                self.gap = true;
+                return true;
+            }
+            RealtimeRecord::Segment(calibration) => calibration.to.epoch,
+        };
+        let possible = match self {
+            Self { gap: true, .. } | Self { last: 0, .. } => epoch > self.last,
+            _ if lost => epoch >= self.last,
+            _ => epoch == self.last,
+        };
+        *self = Self {
+            last: epoch,
+            gap: false,
+        };
+        possible
+    }
+}
+
 impl<'a> RealtimeEvidence<'a> {
     /// Checks a snapshot. It allocates nothing and reads each record once.
     ///
-    /// Records may overlap in time: that is evidence that contradicts itself,
-    /// which [`RealtimeEvidence::resolve`] reports where it matters.
+    /// The records must be a part of one history: numbers and times grow
+    /// together, neighbours leave no hole, and what is lost has room for at
+    /// least a nanosecond for each record. Evidence that contradicts itself is
+    /// refused whole, so at most one segment can cover any time.
+    ///
+    /// A check cannot know what the driver did. These stay trusted: the offset,
+    /// its uncertainty, the drift and the reference of a segment, that the
+    /// driver wrote a gap wherever it proved nothing, and that a `covered_to`
+    /// past the last record held is the one that came with the cursor.
     ///
     /// # Errors
     ///
@@ -370,25 +461,42 @@ impl<'a> RealtimeEvidence<'a> {
                 version: snapshot.version,
             });
         }
-        let mut last: Option<u64> = None;
+        let mut before: Option<Before> = None;
+        let mut epochs = Epochs::default();
         for (index, held) in snapshot.records.iter().enumerate() {
             if !held.record.is_of(snapshot.instance) {
                 return Err(EvidenceError::Record { index });
             }
-            if held.sequence >= snapshot.cursor || last.is_some_and(|last| held.sequence < last) {
+            if held.sequence >= snapshot.cursor
+                || before.is_some_and(|before| held.sequence < before.held.sequence)
+            {
                 return Err(EvidenceError::Order { index });
             }
-            last = Some(held.sequence);
+            let (first, end) = held.record.span();
+            if let Some(before) = before {
+                // The same record delivered again.
+                if before.held == *held {
+                    continue;
+                }
+                if before.held.sequence == held.sequence || first <= before.end {
+                    return Err(EvidenceError::Contradiction { index });
+                }
+            }
+            let lost = lost_between(before.map(|before| before.held.sequence), held.sequence);
+            let free = i128::from(first) - next_time(before.map(|before| before.end));
+            // Only the first record of all may start later than it must.
+            if free < lost || (lost == 0 && free != 0 && before.is_some()) {
+                return Err(EvidenceError::Spacing { index });
+            }
+            if !epochs.take(&held.record, lost != 0) {
+                return Err(EvidenceError::Epoch { index });
+            }
+            before = Some(Before { held: *held, end });
         }
         if let Some(covered_to) = snapshot.covered_to {
-            let stands = match snapshot.records.last() {
-                Some(held) if follows(Some(held.sequence), snapshot.cursor) => {
-                    held.record.span().1 == covered_to
-                }
-                Some(held) => held.record.span().1 < covered_to,
-                None => snapshot.cursor != 0,
-            };
-            if !stands {
+            let lost = lost_between(before.map(|before| before.held.sequence), snapshot.cursor);
+            let free = i128::from(covered_to) + 1 - next_time(before.map(|before| before.end));
+            if free < lost || (lost == 0 && free != 0) {
                 return Err(EvidenceError::CoveredTo { covered_to });
             }
         }
@@ -397,13 +505,14 @@ impl<'a> RealtimeEvidence<'a> {
 
     /// Converts `interval` to Unix `CLOCK_REALTIME` through the one segment
     /// that covers all of it. `facts` are those of the interval's journal,
-    /// from the trace page that delivered the record. It allocates nothing and
-    /// reads each record at most twice.
+    /// from the trace page that delivered the record. It allocates nothing. Its
+    /// time is linear in the records held: it reads each at most twice, for
+    /// every interval that is asked for.
     ///
     /// # Errors
     ///
-    /// Returns the first reason that holds, in the order of
-    /// [`RealtimeUnavailable`].
+    /// Returns the first reason that holds, in the order that
+    /// [`RealtimeUnavailable`] gives.
     pub fn resolve(
         &self,
         facts: &JournalFacts,
@@ -426,6 +535,7 @@ impl<'a> RealtimeEvidence<'a> {
             return Err(match self.snapshot.collection {
                 Collection::Running => RealtimeUnavailable::Pending,
                 Collection::Ended => RealtimeUnavailable::Missing(Missing::CollectionEnded),
+                Collection::Closed => RealtimeUnavailable::Missing(Missing::CollectionClosed),
                 Collection::Unsupported => RealtimeUnavailable::Missing(Missing::Unsupported),
                 Collection::NoDetector => RealtimeUnavailable::Missing(Missing::NoDetector),
                 Collection::Absent => RealtimeUnavailable::Missing(Missing::NoProducer),
@@ -485,66 +595,59 @@ impl<'a> RealtimeEvidence<'a> {
     /// Whether a number below the cursor that is not held can state a part of
     /// `[low, high]`.
     fn lost(&self, low: i128, high: i128) -> bool {
-        let mut last: Option<u64> = None;
+        let mut before: Option<u64> = None;
         // The first nanosecond that the records so far do not state.
         let mut from = i128::MIN;
         for held in self.snapshot.records {
             let (first, end) = held.record.span();
-            if !follows(last, held.sequence) && touches(low, high, from, i128::from(first) - 1) {
+            if lost_between(before, held.sequence) != 0
+                && touches(low, high, from, i128::from(first) - 1)
+            {
                 return true;
             }
-            last = Some(held.sequence);
-            from = from.max(i128::from(end) + 1);
+            before = Some(held.sequence);
+            from = next_time(Some(end));
         }
         let to = self.snapshot.covered_to.map_or(i128::MAX, i128::from);
-        !follows(last, self.snapshot.cursor) && touches(low, high, from, to)
+        lost_between(before, self.snapshot.cursor) != 0 && touches(low, high, from, to)
     }
 
-    /// The one segment that states `[low, high]`.
+    /// The one segment that covers `[low, high]`. The records do not overlap,
+    /// so there is no second one.
     fn select(&self, low: i128, high: i128) -> Result<(u64, Calibration), RealtimeUnavailable> {
-        let mut touched = false;
-        let mut several = false;
-        let mut covering = None;
         let mut partly = false;
         let mut gap = None;
-        let mut previous = None;
         for held in self.snapshot.records {
-            // The same record delivered again.
-            if previous == Some(held) {
-                continue;
-            }
-            previous = Some(held);
             let (first, last) = held.record.span();
             if !touches(low, high, i128::from(first), i128::from(last)) {
                 continue;
             }
-            several = touched;
-            touched = true;
             match held.record {
                 RealtimeRecord::Segment(calibration) if calibration.covers(low, high) => {
-                    covering = Some((held.sequence, calibration));
+                    return Ok((held.sequence, calibration));
                 }
                 RealtimeRecord::Segment(_) => partly = true,
                 RealtimeRecord::Gap { reason, .. } => gap = gap.or(Some(reason)),
             }
         }
-        match (covering, gap) {
-            (Some(only), _) if !several => Ok(only),
-            (Some(_), _) => Err(RealtimeUnavailable::Ambiguous),
-            (None, _) if partly => Err(RealtimeUnavailable::NotValid),
-            (None, Some(reason)) => Err(RealtimeUnavailable::Missing(Missing::Gap(reason))),
-            (None, None) => Err(RealtimeUnavailable::Missing(Missing::NotCollected)),
-        }
+        Err(match gap {
+            _ if partly => RealtimeUnavailable::NotValid,
+            Some(reason) => RealtimeUnavailable::Missing(Missing::Gap(reason)),
+            None => RealtimeUnavailable::Missing(Missing::NotCollected),
+        })
     }
 }
 
-/// Whether record `next` is the one after `last`, or `last` again: no number
-/// between them is lost. The first record has number 0.
-fn follows(last: Option<u64>, next: u64) -> bool {
-    match last {
-        None => next == 0,
-        Some(last) => next.checked_sub(last).is_some_and(|step| step <= 1),
-    }
+/// How many numbers lie between record `before` and `next`: 0 for neighbours
+/// and for the same number. The first record has number 0.
+fn lost_between(before: Option<u64>, next: u64) -> i128 {
+    let expected = before.map_or(0, |before| i128::from(before) + 1);
+    (i128::from(next) - expected).max(0)
+}
+
+/// The first nanosecond after `end`, or 0 before any record.
+fn next_time(end: Option<u64>) -> i128 {
+    end.map_or(0, |end| i128::from(end) + 1)
 }
 
 #[cfg(test)]

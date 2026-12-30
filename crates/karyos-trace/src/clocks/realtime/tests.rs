@@ -334,6 +334,10 @@ fn a_time_past_the_evidence_is_pending_until_the_collection_ends() {
             Collection::Ended,
             RealtimeUnavailable::Missing(Missing::CollectionEnded),
         ),
+        (
+            Collection::Closed,
+            RealtimeUnavailable::Missing(Missing::CollectionClosed),
+        ),
     ] {
         let evidence = RealtimeSnapshot {
             collection,
@@ -353,6 +357,10 @@ fn a_driver_without_records_says_why() {
         (
             Collection::Ended,
             RealtimeUnavailable::Missing(Missing::CollectionEnded),
+        ),
+        (
+            Collection::Closed,
+            RealtimeUnavailable::Missing(Missing::CollectionClosed),
         ),
         (
             Collection::Unsupported,
@@ -375,24 +383,172 @@ fn a_driver_without_records_says_why() {
     }
 }
 
+/// Contradicting evidence is refused whole, wherever a query would fall.
 #[test]
-fn records_that_contradict_each_other_are_ambiguous_also_with_equal_offsets() {
-    let lost = Err(RealtimeUnavailable::Ambiguous);
-    // Another record over the same time, whole or in part, and a gap.
-    for second in [
-        segment(1, 100, 199, UNIX, 1),
-        segment(1, 150, 260, UNIX, 1),
-        gap(1, 150, 260),
-        // The same number with other words.
-        segment(0, 100, 199, UNIX + 1, 1),
-    ] {
-        let records = [segment(0, 100, 199, UNIX, 1), second];
-        let evidence = snapshot(&records, second.sequence + 1, None);
-        assert_eq!(ask(evidence, 155, 160), lost, "{second:?}");
+fn records_that_contradict_each_other_are_refused_whatever_the_query() {
+    let first = segment(0, 100, 199, UNIX, 1);
+    let mut other_reason = gap(0, 100, 199);
+    if let RealtimeRecord::Gap { reason, .. } = &mut other_reason.record {
+        *reason = GapReason::ReadFailed;
     }
-    // Away from the contradiction, one record states the time.
-    let records = [segment(0, 100, 199, UNIX, 1), segment(1, 150, 260, UNIX, 1)];
-    assert!(ask(snapshot(&records, 2, None), 100, 149).is_ok());
+    // One number with two contents: the same time, another one, a part of it.
+    for (one, two) in [
+        (first, segment(0, 100, 199, UNIX + 1, 1)),
+        (first, segment(0, 200, 299, UNIX, 1)),
+        (first, segment(0, 150, 260, UNIX, 1)),
+        (first, gap(0, 100, 199)),
+        (gap(0, 100, 199), other_reason),
+    ] {
+        for records in [[one, two], [two, one]] {
+            assert_eq!(
+                RealtimeEvidence::new(snapshot(&records, 1, None)),
+                Err(EvidenceError::Contradiction { index: 1 }),
+                "{records:?}"
+            );
+        }
+    }
+    // Two numbers for one time, also with equal offsets, or time going back.
+    for (sequence, second) in [
+        (1, (100, 199)),
+        (1, (150, 260)),
+        (1, (199, 260)),
+        (1, (0, 99)),
+        (3, (199, 260)),
+    ] {
+        for next in [
+            segment(sequence, second.0, second.1, UNIX, 1),
+            gap(sequence, second.0, second.1),
+        ] {
+            let records = [first, next];
+            assert_eq!(
+                RealtimeEvidence::new(snapshot(&records, 4, None)),
+                Err(EvidenceError::Contradiction { index: 1 }),
+                "{next:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_time_between_records_must_fit_the_numbers_between_them() {
+    let first = segment(0, 100, 199, UNIX, 1);
+    let new = |second: NumberedRecord| {
+        RealtimeEvidence::new(snapshot(&[first, second], second.sequence + 1, None)).map(|_| ())
+    };
+    let refused = Err(EvidenceError::Spacing { index: 1 });
+    // Neighbours leave no hole.
+    assert_eq!(new(gap(1, 200, 299)), Ok(()));
+    assert_eq!(new(gap(1, 201, 299)), refused);
+    // Three lost records take three nanoseconds at least.
+    assert_eq!(new(gap(4, 203, 299)), Ok(()));
+    assert_eq!(new(gap(4, 202, 299)), refused);
+    assert_eq!(new(gap(4, 200, 299)), refused);
+    // Those lost before the first one held, too.
+    let front = |sequence, first| {
+        RealtimeEvidence::new(snapshot(&[gap(sequence, first, 50)], 100, None)).map(|_| ())
+    };
+    assert_eq!(front(0, 7), Ok(()));
+    assert_eq!(front(3, 3), Ok(()));
+    assert_eq!(front(3, 2), Err(EvidenceError::Spacing { index: 0 }));
+    // The extremes do not overflow.
+    let edge = [gap(u64::MAX - 1, u64::MAX, u64::MAX)];
+    assert!(RealtimeEvidence::new(snapshot(&edge, u64::MAX, Some(u64::MAX))).is_ok());
+}
+
+#[test]
+fn the_realtime_epoch_grows_over_a_gap_and_only_there() {
+    let new =
+        |records: &[NumberedRecord]| RealtimeEvidence::new(snapshot(records, 9, None)).map(|_| ());
+    let refused = |index| Err(EvidenceError::Epoch { index });
+    assert_eq!(new(&[segment(0, 1, 9, UNIX, 0)]), refused(0));
+    let one = segment(0, 1, 9, UNIX, 4);
+    // Neighbours without a gap are of one epoch.
+    assert_eq!(new(&[one, segment(1, 10, 19, UNIX, 4)]), Ok(()));
+    assert_eq!(new(&[one, segment(1, 10, 19, UNIX, 5)]), refused(1));
+    assert_eq!(new(&[one, segment(1, 10, 19, UNIX, 3)]), refused(1));
+    // Over one gap or two it is a later one.
+    let (a, b) = (gap(1, 10, 19), gap(2, 20, 29));
+    assert_eq!(new(&[one, a, segment(2, 20, 29, UNIX, 5)]), Ok(()));
+    assert_eq!(new(&[one, a, segment(2, 20, 29, UNIX, 4)]), refused(2));
+    // And that one stays for the neighbours after it.
+    let next = segment(2, 20, 29, UNIX, 5);
+    assert_eq!(new(&[one, a, next, segment(3, 30, 39, UNIX, 5)]), Ok(()));
+    assert_eq!(
+        new(&[one, a, next, segment(3, 30, 39, UNIX, 6)]),
+        refused(3)
+    );
+    assert_eq!(new(&[one, a, b, segment(3, 30, 39, UNIX, 4)]), refused(3));
+    assert_eq!(new(&[one, a, segment(5, 30, 39, UNIX, 4)]), refused(2));
+    // Over a loss it is not known whether there was a gap. It never goes back.
+    assert_eq!(new(&[one, segment(2, 20, 29, UNIX, 4)]), Ok(()));
+    assert_eq!(new(&[one, segment(2, 20, 29, UNIX, 5)]), Ok(()));
+    assert_eq!(new(&[one, segment(2, 20, 29, UNIX, 3)]), refused(1));
+}
+
+/// A snapshot is accepted exactly when some whole history without holes gives
+/// it, by going through all of them in a small time.
+#[test]
+fn a_snapshot_is_accepted_exactly_when_a_whole_history_gives_it() {
+    use std::collections::BTreeSet;
+    const END: u64 = 6;
+    type Held = Vec<(u64, u64, u64)>;
+    /// Every history of `length` records, with every part of it held.
+    fn of_length(history: &mut Held, length: usize, set: &mut BTreeSet<(u64, Held)>) {
+        if history.len() == length {
+            let last = history[length - 1].2;
+            for held in 0u32..1 << length {
+                let part = (0..length).filter(|bit| held & (1 << bit) != 0);
+                set.insert((last, part.map(|bit| history[bit]).collect()));
+            }
+            return;
+        }
+        let starts = match history.last() {
+            Some((_, _, last)) => last + 1..=last + 1,
+            None => 0..=END,
+        };
+        for first in starts {
+            for end in first..=END {
+                history.push((history.len() as u64, first, end));
+                of_length(history, length, set);
+                history.pop();
+            }
+        }
+    }
+    let mut by_cursor = vec![BTreeSet::new(); 5];
+    for (cursor, set) in by_cursor.iter_mut().enumerate().skip(1) {
+        of_length(&mut Vec::new(), cursor, set);
+    }
+    let mut records = Vec::new();
+    for sequence in 0..4 {
+        for first in 0..=END {
+            records.extend((first..=END).map(|last| (sequence, first, last)));
+        }
+    }
+    let mut asked: Vec<Held> = vec![Vec::new()];
+    asked.extend(records.iter().map(|one| vec![*one]));
+    for one in &records {
+        asked.extend(records.iter().map(|two| vec![*one, *two]));
+    }
+    let mut accepted = 0;
+    for held in asked {
+        let numbered: Vec<_> = held.iter().map(|(s, f, l)| gap(*s, *f, *l)).collect();
+        let mut once = held;
+        once.dedup();
+        for (cursor, set) in by_cursor.iter().enumerate().skip(1) {
+            for covered_to in 0..=END {
+                let key = (covered_to, once.clone());
+                let got =
+                    RealtimeEvidence::new(snapshot(&numbered, cursor as u64, Some(covered_to)));
+                assert_eq!(
+                    got.is_ok(),
+                    set.contains(&key),
+                    "cursor {cursor} {key:?} {got:?}"
+                );
+                accepted += u32::from(got.is_ok());
+            }
+        }
+    }
+    assert!(accepted > 0);
 }
 
 #[test]
@@ -523,6 +679,11 @@ fn the_coverage_must_be_that_of_the_cursor() {
     // With the last records lost, it is past the last one held.
     assert_eq!(new(&records[..2], 4, 449), Ok(()));
     assert_eq!(new(&records[..2], 4, 299), refused(299));
+    // Two lost records take two nanoseconds at least.
+    assert_eq!(new(&records[..2], 4, 300), refused(300));
+    assert_eq!(new(&records[..2], 4, 301), Ok(()));
+    assert_eq!(new(&[], 4, 2), refused(2));
+    assert_eq!(new(&[], 4, 3), Ok(()));
     // No record, no coverage.
     assert_eq!(new(&[], 0, 5), refused(5));
 }
