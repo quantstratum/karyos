@@ -415,9 +415,12 @@ fn a_declared_path_keeps_the_image_of_a_lost_control_endpoint() {
     tell(&mut rig, failed, ControlNews::Lost);
     let _ = replace_control(&mut rig, SocketAddr::from(([127, 0, 0, 1], 0)));
     let before = sms(&rig);
+    let checks = rig.agents.receiver.role.path_checks;
     for _ in 0..500 {
         rig.round(true);
     }
+    // While no path ends, no cycle asks again whether one is left.
+    assert_eq!(rig.agents.receiver.role.path_checks, checks);
     assert!(rig.agents.receiver.role.has_image(slot));
     assert_eq!(rig.agents.receiver.role.live_paths(slot), 1);
     assert!(sms(&rig) > before);

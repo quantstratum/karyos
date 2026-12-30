@@ -1216,6 +1216,12 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// retires the images of streams no longer subscribed (bounded by the
     /// subscription table).
     unsubscribed: bool,
+    /// A path expired or a subscription went since the last image timers: they ask
+    /// once whether each image with a lost control endpoint still has a path.
+    paths_ended: bool,
+    /// How often that was asked of an image (tests).
+    #[cfg(test)]
+    pub(super) path_checks: u64,
     /// Aliases published per endpoint.
     published: Vec<(EndpointId, Alias)>,
     /// The NAK control groups of subscriptions (RC-15): the data
@@ -2842,6 +2848,9 @@ pub(super) fn roles<T: StreamTerms>(
             conflated: Vec::with_capacity(config.subscriptions),
             barrier_ack_timeout: config.barrier_ack_timeout,
             unsubscribed: false,
+            paths_ended: false,
+            #[cfg(test)]
+            path_checks: 0,
             published: Vec::with_capacity(config.subscriptions),
             max_entries: config.subscriptions,
             rsp_destinations,
@@ -3135,6 +3144,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         .retain(|key| (key.endpoint, key.stream_id) != (endpoint, stream_id));
                     self.sessions.withdraw_solicits_of(endpoint, stream_id);
                     self.unsubscribed = true;
+                    self.paths_ended = true;
                 }
                 if let Some(index) = self
                     .groups
@@ -5049,9 +5059,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
             Refill::Drew => self.count(|c| &mut c.nak_delay_draws),
             Refill::Failed => self.count(|c| &mut c.nak_delay_refill_failures),
         }
+        let paths_ended = std::mem::take(&mut self.paths_ended);
         let mut index = 0usize;
         while index < self.images.len() {
-            let _ = self.end_without_path(index);
+            if paths_ended {
+                let _ = self.end_without_path(index);
+            }
             let Some(image) = self.images.get(index) else {
                 break;
             };
@@ -5881,8 +5894,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
         // the terms it was lost in (RP-6). The term is the contiguous
         // prefix's, deliberately: frames above a hole put the cut at the
         // hole, which charges the lost path less, never more.
-        let images = &mut self.images;
+        let (images, paths_ended) = (&mut self.images, &mut self.paths_ended);
         let mut work = self.sessions.timers_with(now, |slot, path, _| {
+            *paths_ended = true;
             Self::mark_path_lost(images, slot, path)
         });
         self.cycle = self.cycle.checked_add(1).ok_or(overflow.clone())?;

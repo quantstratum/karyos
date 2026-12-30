@@ -342,14 +342,19 @@ impl<T: StreamTerms> ReceiverRole<T> {
     }
 
     /// Ends the image at `index` if its control endpoint is lost and no path that
-    /// a subscription still holds is left. Returns whether it ends now. The image
-    /// timers ask in every cycle, however its last path went.
+    /// a subscription still holds is left. Returns whether it ends now. Asked when
+    /// the control endpoint is lost, and by the image timers after a path expired
+    /// or a subscription went.
     pub(super) fn end_without_path(&mut self, index: usize) -> bool {
         let Some(image) = self.images.get_mut(index) else {
             return false;
         };
         if image.source != Source::Lost || image.closing.is_some() {
             return false;
+        }
+        #[cfg(test)]
+        {
+            self.path_checks += 1;
         }
         let paths = self.sessions.paths();
         let held = (0..image.own_route.len()).any(|path| {
