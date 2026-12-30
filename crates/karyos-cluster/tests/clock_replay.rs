@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use karyos_archive::disk::StdDisk;
 use karyos_archive::segment::Geometry;
+use karyos_cluster::backlog::BacklogLimits;
 use karyos_cluster::consensus::SAME_HOST;
 use karyos_cluster::custom::Custom;
 use karyos_cluster::driver::{ConsensusCore, Limits, NodeId};
@@ -278,6 +279,7 @@ fn a_recorded_log_and_snapshot_keep_their_bytes_and_replay_the_same() {
                 limits: Limits::W2,
                 largest_frame: karyos_cluster::peer_codec::LARGEST_FRAME,
                 container: container(),
+                backlog: BacklogLimits::of(&container()),
             },
             Storage {
                 snapshots: Some((&dir.join("snapshots"), config, parts)),

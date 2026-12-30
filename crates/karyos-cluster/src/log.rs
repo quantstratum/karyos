@@ -1590,6 +1590,19 @@ impl<D: Disk + Clone> RaftLog<D> {
         end.checked_sub(start)
     }
 
+    /// The bytes of the frames after entry `index`, written or durable: 0
+    /// when it is the last one.
+    #[must_use]
+    pub fn bytes_after(&self, index: u64) -> u64 {
+        let next = index.saturating_add(1).max(self.first_index);
+        let written = self.store.written();
+        let start = self
+            .slot(next)
+            .and_then(|slot| self.entries.get(slot))
+            .map_or(written, |(start, _)| *start);
+        written.saturating_sub(start)
+    }
+
     fn slot(&self, index: u64) -> Option<usize> {
         usize::try_from(index.checked_sub(self.first_index)?).ok()
     }

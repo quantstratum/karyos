@@ -105,6 +105,7 @@ pub use upgrade::{
 
 use karyos_codec::{CodecError, Decoder, ENVELOPE_LENGTH, Encoder, Template, VAR_HEADER_LENGTH};
 
+use crate::backlog::Pressure;
 use crate::dedup::{
     ConfigError, DedupConfig, Outcome, RegisterError, Registered, Request, SessionTable,
 };
@@ -511,9 +512,12 @@ impl NotLeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CoreRefused {
-    /// It does not lead, or has no room now.
+    /// It does not lead.
     #[error(transparent)]
     NotLeader(#[from] NotLeader),
+    /// It leads and has no room now: the same server may take it later.
+    #[error("no room now: {0:?}")]
+    Backpressure(Pressure),
     /// The entry is larger than a server can ever send to another: no retry
     /// and no other server takes it.
     #[error("the entry is larger than a server can send")]
@@ -542,7 +546,8 @@ pub trait Propose {
     /// # Errors
     ///
     /// [`CoreRefused::NotLeader`] when it does not, with the leader it knows
-    /// of; [`CoreRefused::TooLarge`] for an entry that no server takes.
+    /// of; [`CoreRefused::Backpressure`] without room;
+    /// [`CoreRefused::TooLarge`] for an entry that no server takes.
     fn propose(&mut self, payload: Vec<u8>) -> Result<(), CoreRefused>;
 
     /// [`Propose::propose`], borrowing `payload`, for a host that keeps
@@ -573,6 +578,10 @@ pub enum ProposeRefused {
     /// This node does not lead.
     #[error(transparent)]
     NotLeader(#[from] NotLeader),
+    /// This node leads and has no room now: nothing was proposed, and the
+    /// client may try again.
+    #[error("no room now: {0:?}")]
+    Backpressure(Pressure),
     /// A registration on a leader whose log has not applied the session
     /// bounds yet (ADR-0087, karyos#1053): nothing was proposed. The host
     /// holds it until [`ServiceContainer::bounds_logged`], or answers its
@@ -609,6 +618,7 @@ impl From<CoreRefused> for ProposeRefused {
     fn from(refused: CoreRefused) -> Self {
         match refused {
             CoreRefused::NotLeader(refused) => Self::NotLeader(refused),
+            CoreRefused::Backpressure(pressure) => Self::Backpressure(pressure),
             CoreRefused::TooLarge => Self::TooLarge,
         }
     }

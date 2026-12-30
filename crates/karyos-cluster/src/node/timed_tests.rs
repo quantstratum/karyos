@@ -3,7 +3,8 @@
 //! A node on a host's two clocks (karyos#1723): three
 //! shipped nodes on the custom core, over real logs, driven in
 //! nanoseconds. Each server's monotonic clock has its own origin, and its
-//! event time its own error.
+//! event time its own error. What a leader takes while it is behind is in
+//! `backlog`.
 
 #![allow(
     clippy::unwrap_used,
@@ -12,12 +13,15 @@
     reason = "test helpers, as ADR-0007 allows in tests"
 )]
 
+mod backlog;
+
 use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::backlog::BacklogLimits;
 use crate::consensus::{
     ConfigError as CoreConfigError, LAN_DEDICATED, LAN_SHARED, SAME_HOST, TimeoutProfile,
 };
@@ -49,13 +53,19 @@ fn geometry() -> Geometry {
     Geometry::new(1 << 20, 1 << 24).unwrap()
 }
 
-/// Records the log time of every command and firing. A command of eight
-/// bytes schedules timer 1 for that log time.
+/// Records the log time of every command and firing, and the timer of each
+/// firing. A command of eight bytes schedules timer 1 for that log time. One
+/// of sixteen bytes has the timer too, and cancels it for a time of 0. A
+/// timer from `AGAIN` on schedules itself again when it fires, for a time
+/// that is long past.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Journal {
     commands: Vec<u64>,
     fired: Vec<u64>,
+    timers: Vec<u64>,
 }
+
+const AGAIN: u64 = 1 << 32;
 
 impl ClusteredService for Journal {
     fn on_command(
@@ -68,12 +78,22 @@ impl ClusteredService for Journal {
         self.commands.push(context.log_time());
         if let Ok(deadline) = <[u8; 8]>::try_from(command) {
             context.schedule(1, u64::from_le_bytes(deadline)).unwrap();
+        } else if command.len() == 16 {
+            let part = |at: usize| u64::from_le_bytes(command[at..at + 8].try_into().unwrap());
+            match (part(0), part(8)) {
+                (timer, 0) => assert!(context.cancel(timer)),
+                (timer, deadline) => context.schedule(timer, deadline).unwrap(),
+            }
         }
         Some(0)
     }
 
-    fn on_timer(&mut self, context: &mut Context<'_>, _: u64) {
+    fn on_timer(&mut self, context: &mut Context<'_>, timer: u64) {
         self.fired.push(context.log_time());
+        self.timers.push(timer);
+        if timer >= AGAIN {
+            context.schedule(timer, 1).unwrap();
+        }
     }
 
     fn on_configuration(&mut self, _: &mut Context<'_>, _: &[u8]) {}
@@ -137,11 +157,13 @@ impl Drop for Root {
 }
 
 fn config(profile: TimeoutProfile) -> TimedConfig {
+    let container = ContainerConfig::default().with_dedup(DedupConfig::default().with_sessions(4));
     TimedConfig {
         profile,
         limits: Limits::W2,
         largest_frame: LARGEST_FRAME,
-        container: ContainerConfig::default().with_dedup(DedupConfig::default().with_sessions(4)),
+        container,
+        backlog: BacklogLimits::of(&container),
     }
 }
 
@@ -1191,7 +1213,9 @@ fn history(dir: &Path, epoch: u64, rounds: u64) -> u64 {
 #[test]
 fn a_leader_elected_during_a_long_replay_keeps_its_term() {
     const ROUNDS: u64 = 20_000;
-    let config = config(SAME_HOST);
+    let mut config = config(SAME_HOST);
+    // The registration enters behind all of it.
+    config.backlog.unapplied_entries = 1 << 20;
     let root = Root::new();
     let nodes = (0..3)
         .map(|id| Node::Timed(create(&root, id, &config).unwrap()))

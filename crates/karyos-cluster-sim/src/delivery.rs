@@ -91,6 +91,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone> DeliveryServer<C, S> {
                 | NodeError::Restore(_)
                 | NodeError::Core(_)
                 | NodeError::Clock(_)
+                | NodeError::Backlog(_)
                 | NodeError::Membership(_)
                 | NodeError::Section { .. }
                 | NodeError::NotWhole { .. }),

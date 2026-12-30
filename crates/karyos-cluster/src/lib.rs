@@ -49,6 +49,7 @@
 //! `karyos-cluster-sim` is the public simulation surface of the Cluster.
 //! Depend on the `karyos` facade rather than on this crate.
 
+pub mod backlog;
 #[cfg(feature = "backup")]
 pub mod backup;
 pub mod client;

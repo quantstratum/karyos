@@ -15,6 +15,7 @@
 use std::path::Path;
 
 use karyos_archive::segment::Geometry;
+use karyos_cluster::backlog::BacklogLimits;
 use karyos_cluster::cluster_identity::{ClusterId, IdentityRecord};
 use karyos_cluster::cluster_members;
 use karyos_cluster::consensus::LAN_DEDICATED;
@@ -47,6 +48,11 @@ fn dir() -> &'static Path {
 }
 
 fn config() -> PersistentConfig {
+    let container = ContainerConfig::default().with_dedup(
+        DedupConfig::default()
+            .with_sessions(2)
+            .with_response_bytes(16),
+    );
     PersistentConfig {
         id: 0,
         voters: vec![0, 1, 2],
@@ -56,11 +62,8 @@ fn config() -> PersistentConfig {
             profile: LAN_DEDICATED,
             limits: Limits::W2,
             largest_frame: karyos_cluster::peer_codec::LARGEST_FRAME,
-            container: ContainerConfig::default().with_dedup(
-                DedupConfig::default()
-                    .with_sessions(2)
-                    .with_response_bytes(16),
-            ),
+            container,
+            backlog: BacklogLimits::of(&container),
         },
         snapshots: SnapshotConfig::default(),
         part_bytes: 64,
@@ -424,4 +427,82 @@ fn a_long_replay_cut_short_anywhere_ends_in_the_same_state() {
     starts.dedup();
     // It goes on from the last share whose snapshot is durable.
     assert_eq!(starts, [0, 1_024, 2_048, LONG]);
+}
+
+/// A leader whose disk fails says once of each request and registration it
+/// had taken that its outcome is unknown, in the call that fails.
+#[test]
+fn a_leader_whose_disk_fails_answers_all_that_it_took() {
+    use karyos_cluster::Request;
+    use karyos_cluster::node::{Answer, Delivery};
+    const CLIENT: u32 = 9;
+    let whole = SimDisk::new();
+    drop(create(&whole, &config()).unwrap());
+    let mut most = 0;
+    for more in 0..60 {
+        let disk = SimDisk::with_budget(whole.used() + more);
+        let mut node = create(&disk, &config()).unwrap();
+        let (mut taken, mut unknown) = (0, 0);
+        for step in 0..200u64 {
+            let mut out = Vec::new();
+            let ns = step * 1_000_000;
+            node.tick(
+                ClockSample {
+                    monotonic_ns: ns,
+                    event_time_ns: 1_800_000_000_000_000_000 + ns,
+                },
+                &mut out,
+            );
+            // The answers to a round of votes can ask for the next one.
+            for _ in 0..2 {
+                for (to, message) in std::mem::take(&mut out) {
+                    match grant(&message) {
+                        Some(granted) => node.deliver(to, granted, &mut out),
+                        None if to == CLIENT => out.push((to, message)),
+                        None => {}
+                    }
+                }
+            }
+            let leads = |node: &Node| {
+                node.node()
+                    .core()
+                    .is_some_and(karyos_cluster::driver::ConsensusCore::leads)
+            };
+            // Nobody acknowledges, so both wait: one for the session
+            // bounds, the other in the log.
+            if leads(&node) && taken < 6 {
+                node.deliver(CLIENT, Delivery::Register, &mut out);
+                taken += 1;
+                if leads(&node) {
+                    let request = Request::new(u64::from(CLIENT), 1, step, step);
+                    let command = vec![1];
+                    node.deliver(CLIENT, Delivery::Request { request, command }, &mut out);
+                    taken += 1;
+                }
+            }
+            for (to, message) in out {
+                if to == CLIENT {
+                    assert!(matches!(
+                        message,
+                        Delivery::RegisterUnknown
+                            | Delivery::Answer {
+                                answer: Answer::Unknown,
+                                ..
+                            }
+                    ));
+                    unknown += 1;
+                }
+            }
+            // It fails, or gives the leadership up for want of a quorum.
+            if node.stopped().is_some() || (taken > 0 && !leads(&node)) {
+                break;
+            }
+            assert_eq!(unknown, 0);
+        }
+        assert_eq!(unknown, taken, "operation {more}");
+        if node.stopped().is_some() {
+            most = most.max(taken);
+        }
+    }
+    assert!(most > 3, "{most}");
 }

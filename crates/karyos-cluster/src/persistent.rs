@@ -72,8 +72,8 @@ use crate::log::{self, FIRST_INDEX_FILE, Found, ORIGIN_FILE};
 use crate::mark::MARK_FILE;
 use crate::membership::Membership;
 use crate::node::{
-    ClusterNode, Delivery, NodeError, NodeFault, Outbox, Storage, TimedConfig, TimedMessage,
-    TimedNode,
+    ClusterNode, Delivery, NodeError, NodeFault, Outbox, Storage, Tables, TimedConfig,
+    TimedMessage, TimedNode,
 };
 use crate::service::{ClusteredService, ServiceSnapshot};
 use crate::snapshot::SnapshotConfig;
@@ -223,6 +223,8 @@ struct Checked {
     own: Membership,
     /// The memory of the service's parts, reserved.
     parts: ServiceSnapshot,
+    /// The memory of the open requests, reserved.
+    tables: Tables,
 }
 
 impl Checked {
@@ -235,7 +237,7 @@ impl Checked {
         if !peers.contains(&config.id) {
             return Err(PersistentError::NotAVoter(config.id));
         }
-        TimedNode::<S, D>::validate(config.id, &peers, service.clone(), &config.timed)
+        let tables = TimedNode::<S, D>::validate(config.id, &peers, service.clone(), &config.timed)
             .map_err(PersistentError::Config)?;
         config
             .snapshots
@@ -256,7 +258,12 @@ impl Checked {
                 bytes: config.part_bytes,
             }
         })?;
-        Ok(Self { peers, own, parts })
+        Ok(Self {
+            peers,
+            own,
+            parts,
+            tables,
+        })
     }
 }
 
@@ -536,7 +543,12 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         service: S,
         config: &PersistentConfig,
     ) -> Result<Self, PersistentError> {
-        let Checked { peers, own, parts } = Checked::of::<S, D>(config, &service)?;
+        let Checked {
+            peers,
+            own,
+            parts,
+            tables,
+        } = Checked::of::<S, D>(config, &service)?;
         let lock = lock(&mut disk, dir)?;
         let found = Directory::read(&mut disk, dir, config, own)?;
         found.admits_create(&mut disk, dir)?;
@@ -563,7 +575,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
             (disk.clone(), dir),
             config.geometry,
             service,
-            &config.timed,
+            (&config.timed, tables),
         )
         .map_err(PersistentError::Node)?;
         let snapshots = snapshots_dir(&mut disk, dir)?;
@@ -586,7 +598,12 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         service: S,
         config: &PersistentConfig,
     ) -> Result<Self, PersistentError> {
-        let Checked { peers, own, parts } = Checked::of::<S, D>(config, &service)?;
+        let Checked {
+            peers,
+            own,
+            parts,
+            tables,
+        } = Checked::of::<S, D>(config, &service)?;
         let lock = lock(&mut disk, dir)?;
         Directory::read(&mut disk, dir, config, own)?.admits_open(&mut disk, dir)?;
         let snapshots = snapshots_dir(&mut disk, dir)?;
@@ -595,7 +612,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
             (disk, dir),
             config.geometry,
             service,
-            &config.timed,
+            (&config.timed, tables),
             Storage {
                 snapshots: Some((&snapshots, config.snapshots, parts)),
                 hold: None,

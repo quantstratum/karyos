@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use karyos_archive::disk::StdDisk;
 use karyos_archive::segment::Geometry;
 use karyos_cluster::DedupConfig;
+use karyos_cluster::backlog::BacklogLimits;
 use karyos_cluster::cluster_identity::ClusterId;
 use karyos_cluster::consensus::LAN_DEDICATED;
 use karyos_cluster::driver::Limits;
@@ -49,6 +50,11 @@ impl ClusteredService for Nothing {
 type Node = PersistentNode<Nothing, StdDisk>;
 
 fn config() -> PersistentConfig {
+    let container = ContainerConfig::default().with_dedup(
+        DedupConfig::default()
+            .with_sessions(4)
+            .with_response_bytes(16),
+    );
     PersistentConfig {
         id: 0,
         voters: vec![0, 1, 2],
@@ -58,11 +64,8 @@ fn config() -> PersistentConfig {
             profile: LAN_DEDICATED,
             limits: Limits::W2,
             largest_frame: karyos_cluster::peer_codec::LARGEST_FRAME,
-            container: ContainerConfig::default().with_dedup(
-                DedupConfig::default()
-                    .with_sessions(4)
-                    .with_response_bytes(16),
-            ),
+            container,
+            backlog: BacklogLimits::of(&container),
         },
         snapshots: SnapshotConfig::default(),
         part_bytes: 64,

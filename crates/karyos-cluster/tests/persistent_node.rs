@@ -21,6 +21,7 @@ use std::sync::{Arc, Barrier};
 
 use karyos_archive::disk::{Disk, EntryKind, StdDisk};
 use karyos_archive::segment::Geometry;
+use karyos_cluster::backlog::BacklogLimits;
 use karyos_cluster::cluster_identity::{ClusterId, IdentityRecord};
 use karyos_cluster::cluster_members;
 use karyos_cluster::consensus::{LAN_DEDICATED, Message as CoreMessage};
@@ -122,6 +123,11 @@ fn geometry() -> Geometry {
 }
 
 fn config(id: NodeId) -> PersistentConfig {
+    let container = ContainerConfig::default().with_dedup(
+        DedupConfig::default()
+            .with_sessions(4)
+            .with_response_bytes(16),
+    );
     PersistentConfig {
         id,
         voters: vec![2, 0, 1],
@@ -131,11 +137,8 @@ fn config(id: NodeId) -> PersistentConfig {
             profile: LAN_DEDICATED,
             limits: Limits::W2,
             largest_frame: karyos_cluster::peer_codec::LARGEST_FRAME,
-            container: ContainerConfig::default().with_dedup(
-                DedupConfig::default()
-                    .with_sessions(4)
-                    .with_response_bytes(16),
-            ),
+            container,
+            backlog: BacklogLimits::of(&container),
         },
         // As little log as the policy can ask for.
         snapshots: SnapshotConfig::default()
@@ -1672,4 +1675,47 @@ fn a_failed_write_ends_a_replay() {
     let mut node = open(&dir).unwrap();
     while ticked(&mut node, MS).1 > 0 {}
     assert_eq!(node.node().container().applied(), Some(total));
+}
+
+/// A tail that was never committed is replaced while the committed entries
+/// before it still wait: the new entries apply in its place, once each.
+#[test]
+fn a_tail_that_is_replaced_during_a_replay_applies_as_replaced() {
+    let (cluster, dir, _, _) = recorded();
+    let mut payloads = vec![Vec::new(); 3_000];
+    payloads.extend(requests(&cluster, vec![vec![1]; 200]));
+    let old = extend(&dir, payloads, 200);
+    let committed = old - 200;
+    let mut node = open(&dir).unwrap();
+    assert!(ticked(&mut node, MS).1 > 1_024);
+    let term = node.node().core().unwrap().term();
+    let entries: Vec<Entry> = (committed + 1..)
+        .zip(requests(&cluster, vec![vec![2]; 3]))
+        .map(|(index, payload)| Entry {
+            index,
+            term: term + 1,
+            event_time: EPOCH,
+            payload,
+        })
+        .collect();
+    let last = committed + 3;
+    let append = Message {
+        core: CoreMessage::Append {
+            term: term + 1,
+            prev_index: committed,
+            prev_term: term,
+            entries: 3,
+            commit: last,
+            epoch: 1,
+        },
+        entries,
+    };
+    node.deliver(1, Delivery::Core(append), &mut Vec::new());
+    assert_eq!(node.log_extent().entries, last);
+    assert!(node.node().behind() > 0);
+    while ticked(&mut node, MS).1 > 0 {}
+    let container = node.node().container();
+    assert_eq!(container.applied(), Some(last));
+    assert_eq!(container.service().commands, 8 + 3);
+    assert_eq!(container.service().bytes, 2);
 }
