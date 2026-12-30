@@ -209,6 +209,21 @@ impl ServiceSnapshot {
         }
     }
 
+    /// As [`ServiceSnapshot::new`], for a budget that may be too large.
+    ///
+    /// # Errors
+    ///
+    /// The memory cannot be reserved.
+    pub(crate) fn try_new(
+        budget: usize,
+        slots: usize,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        let mut sink = Self::new(0, slots);
+        sink.bytes.try_reserve_exact(budget)?;
+        sink.budget = budget;
+        Ok(sink)
+    }
+
     /// The memory and disk a snapshot of `budget` bytes in `slots` parts
     /// reserves, metadata included: the bytes, and [`PART_METADATA`] per
     /// part. `None` on overflow.
@@ -226,14 +241,15 @@ impl ServiceSnapshot {
     ///
     /// [`SnapshotFull`]: nothing is written.
     pub fn part(&mut self, id: u16, version: u32, bytes: &[u8]) -> Result<(), SnapshotFull> {
+        let start = self.bytes.len();
+        // Before any refusal: what the service asked for.
+        self.asked = start.saturating_add(bytes.len());
         if self.parts.iter().any(|(held, ..)| *held == id) {
             return Err(SnapshotFull::Repeated { id });
         }
         if self.parts.len() >= self.slots {
             return Err(SnapshotFull::Parts { slots: self.slots });
         }
-        let start = self.bytes.len();
-        self.asked = start.saturating_add(bytes.len());
         if start
             .checked_add(bytes.len())
             .is_none_or(|end| end > self.budget)

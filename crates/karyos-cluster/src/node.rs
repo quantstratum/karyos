@@ -2139,9 +2139,18 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if let Some((_, log)) = self.running.as_mut() {
             // The log's seal duty (karyos#1050 review): a committed tail
             // waits at most its seal interval unsealed. A failed seal
-            // poisons the log; the next drive stops the server.
+            // poisons the log; the next drive stops the server, and a node
+            // with a fixed membership stops here, with the cause: it may
+            // have nothing more to write.
             log.set_seal_interval(self.seal_interval);
-            let _ = log.tick(now);
+            if let Err(error) = log.tick(now)
+                && self.fixed.is_some()
+            {
+                self.stopped = Some(NodeFault::Storage(DriveError::Log(error)));
+                self.running = None;
+                self.duty(out);
+                return;
+            }
         }
         self.propose_due(now, event_time);
         // The registrations held for the bounds go once they apply.

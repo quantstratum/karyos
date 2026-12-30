@@ -51,12 +51,13 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use karyos_archive::disk::Disk;
+use karyos_archive::disk::{Disk, EntryKind};
 
 use crate::rng::Rng;
 
@@ -811,6 +812,20 @@ impl Disk for SimDisk {
             entry.pending.clear();
         }
         Ok(())
+    }
+
+    /// A directory exists as soon as a path names it.
+    fn create_dir(&mut self, _path: &Path) -> io::Result<()> {
+        self.step("create_dir").map(drop)
+    }
+
+    /// Files only: no directory lists another one.
+    fn entries(&mut self, dir: &Path) -> io::Result<Vec<(OsString, EntryKind)>> {
+        let names = self.list(dir)?;
+        Ok(names
+            .into_iter()
+            .map(|name| (name.into(), EntryKind::File))
+            .collect())
     }
 
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {

@@ -3,8 +3,20 @@
 //! The file operations of the Archive's stores, behind a trait so that the
 //! torn-write and restart tests can crash them at any point.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::Path;
+
+/// What an entry of a directory is ([`Disk::entries`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Directory,
+    /// Anything else, a symbolic link included.
+    Other,
+}
 
 /// The file operations of the Archive's stores.
 pub trait Disk {
@@ -100,17 +112,31 @@ pub trait Disk {
 
     /// Creates the directory `path`, whose parent exists; one that is there
     /// already is left as it is. Its name is durable only after
-    /// [`Disk::sync_dir`] of the parent. The default does nothing, for a
-    /// disk where a directory exists as soon as a path names it (the
-    /// in-memory test disks).
+    /// [`Disk::sync_dir`] of the parent. A disk where a directory exists as
+    /// soon as a path names it has nothing to do, and says so with a body of
+    /// its own.
     ///
     /// # Errors
     ///
-    /// The operating system's error, also when `path` is another kind of
-    /// file.
+    /// [`io::ErrorKind::Unsupported`] by default, else the operating
+    /// system's error, also when `path` is another kind of file, a symbolic
+    /// link to a directory included.
     fn create_dir(&mut self, path: &Path) -> io::Result<()> {
         let _ = path;
-        Ok(())
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    /// Every entry of `dir` with its kind, read without following a link: for
+    /// an owner that must know all that its directory holds, where
+    /// [`Disk::list`] leaves out a name that is not UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::Unsupported`] by default, else the operating
+    /// system's error.
+    fn entries(&mut self, dir: &Path) -> io::Result<Vec<(OsString, EntryKind)>> {
+        let _ = dir;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
     /// The names of the files in `dir`.
@@ -258,9 +284,31 @@ impl Disk for StdDisk {
 
     fn create_dir(&mut self, path: &Path) -> io::Result<()> {
         match std::fs::create_dir(path) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    && std::fs::symlink_metadata(path)?.is_dir() =>
+            {
+                Ok(())
+            }
             created => created,
         }
+    }
+
+    fn entries(&mut self, dir: &Path) -> io::Result<Vec<(OsString, EntryKind)>> {
+        std::fs::read_dir(dir)?
+            .map(|entry| {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                let kind = if kind.is_file() {
+                    EntryKind::File
+                } else if kind.is_dir() {
+                    EntryKind::Directory
+                } else {
+                    EntryKind::Other
+                };
+                Ok((entry.file_name(), kind))
+            })
+            .collect()
     }
 
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
@@ -357,6 +405,10 @@ impl<D: Disk> Disk for ReadOnly<D> {
 
     fn create_dir(&mut self, _path: &Path) -> io::Result<()> {
         Err(read_only())
+    }
+
+    fn entries(&mut self, dir: &Path) -> io::Result<Vec<(OsString, EntryKind)>> {
+        self.0.entries(dir)
     }
 
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {

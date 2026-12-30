@@ -11,6 +11,7 @@
   snapshot or an append stops the node before it takes it. The log is never
   purged. The crate stays internal, and the facade does not export it yet
   (karyos#1717).
-- `Disk::create_dir` in `karyos-archive`, with a default that does nothing,
-  for a disk whose directories exist as soon as a path names them. A disk
-  that forwards to the file system must forward it too (karyos#1717).
+- `Disk::create_dir` and `Disk::entries` in `karyos-archive`, for an owner
+  that makes a directory and must know all that is in one. Both answer
+  `Unsupported` by default; `StdDisk` has them, and follows no symbolic link
+  in either (karyos#1717).

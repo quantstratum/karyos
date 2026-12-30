@@ -19,8 +19,9 @@
 //! [`PersistentNode::create`] goes on, with the voters and the identity that
 //! are durable already; after it only [`PersistentNode::open`] does. A name
 //! that this order does not leave makes `create` refuse, so no directory of
-//! another origin gets the record that `open` asks for. (A disk may list
-//! no name that is not UTF-8, as [`StdDisk`] does: such a file is not seen.)
+//! another origin gets the record that `open` asks for. Neither call follows
+//! a symbolic link in the directory or in `snapshots`: it refuses one
+//! before it writes or cleans up.
 //!
 //! **Open** reads the records and compares them before it repairs anything.
 //! It then opens the snapshot store and the log, which may repair what a
@@ -30,19 +31,25 @@
 //! **The lock** is as strong as [`Disk::lock`]. [`StdDisk`] excludes every
 //! other handle, in this process and in another, on Linux and macOS, the
 //! platforms where it is tested, and the system releases it when a process
-//! dies. A disk that keeps the trait's default excludes nobody. The lock is
+//! dies. A disk that keeps the trait's default excludes nobody, and is for
+//! tests that see to it themselves. The lock is
 //! advisory: it stops another node and no other program. The file is never
 //! removed or replaced.
 //!
 //! **The log stays whole.** The node purges nothing and neither sends nor
 //! installs a snapshot, so a server that was away catches up by appends.
 //!
+//! **The disk** must have [`Disk::create_dir`] and [`Disk::entries`], which
+//! refuse by default. What this module calls durable is as durable as the
+//! disk's syncs: with [`StdDisk`], on Linux and macOS.
+//!
 //! [`StdDisk`]: karyos_archive::disk::StdDisk
 
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use karyos_archive::disk::Disk;
+use karyos_archive::disk::{Disk, EntryKind};
 use karyos_archive::segment::Geometry;
 
 use crate::cluster_identity::{
@@ -118,6 +125,12 @@ pub enum PersistentError {
         /// The most.
         most: usize,
     },
+    /// The memory for the service's parts cannot be reserved.
+    #[error("the service's parts of a snapshot cannot have {bytes} bytes")]
+    PartBytes {
+        /// The configured bytes.
+        bytes: usize,
+    },
     /// Another node has the directory. Try again once it is gone.
     #[error("another node has the directory")]
     Busy,
@@ -157,8 +170,10 @@ pub enum PersistentError {
     /// this node never runs.
     #[error("the directory is an isolated rebuild")]
     Isolated,
-    /// `create` of a directory with something that it does not leave.
-    #[error("the directory holds {0:?}, which is not of an unfinished creation")]
+    /// The directory holds a symbolic link or another special file, which
+    /// this node never follows; or `create` found something that a creation
+    /// does not leave.
+    #[error("the directory holds {0:?}, which no node leaves there")]
     Foreign(String),
     /// The disk failed.
     #[error("{during}: {error}")]
@@ -179,8 +194,8 @@ fn io_error(during: &'static str) -> impl Fn(io::Error) -> PersistentError {
     move |error| PersistentError::Io { during, error }
 }
 
-/// What the node's log holds, from memory: the last values stay after the
-/// node went down.
+/// What the node's log holds, from memory. Once the node is down these are
+/// the values after the last call that it survived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogExtent {
     /// The index of the first entry, 1 while the log is whole.
@@ -197,6 +212,8 @@ struct Checked {
     /// The voters' servers, ascending.
     peers: Vec<NodeId>,
     own: Membership,
+    /// The memory of the service's parts, reserved.
+    parts: ServiceSnapshot,
 }
 
 impl Checked {
@@ -225,7 +242,12 @@ impl Checked {
         let ids: Vec<u64> = peers.iter().map(|&peer| core_id(peer)).collect();
         // The core took these voters just above.
         let own = Membership::new(&ids, &[]).map_err(|_| PersistentError::NotAVoter(config.id))?;
-        Ok(Self { peers, own })
+        let parts = ServiceSnapshot::try_new(config.part_bytes, config.parts).map_err(|_| {
+            PersistentError::PartBytes {
+                bytes: config.part_bytes,
+            }
+        })?;
+        Ok(Self { peers, own, parts })
     }
 }
 
@@ -234,12 +256,32 @@ impl Checked {
 struct Directory {
     voters: bool,
     identity: bool,
-    names: Vec<String>,
+    names: Vec<OsString>,
+}
+
+/// The names in `dir`, none of them a link or another special file: a record
+/// written through one, or a clean up in one, would reach files outside.
+fn names<D: Disk>(disk: &mut D, dir: &Path) -> Result<Vec<OsString>, PersistentError> {
+    let mut entries = disk
+        .entries(dir)
+        .map_err(io_error("listing the directory"))?;
+    entries.sort_unstable_by(|(one, _), (other, _)| one.cmp(other));
+    entries
+        .into_iter()
+        .map(|(name, kind)| match kind {
+            EntryKind::File | EntryKind::Directory => Ok(name),
+            EntryKind::Other => Err(PersistentError::Foreign(lossy(&name))),
+        })
+        .collect()
+}
+
+fn lossy(name: &OsStr) -> String {
+    name.to_string_lossy().into_owned()
 }
 
 /// A record's temporary file, which a crash can leave.
-fn is_temporary(name: &str, record: &str) -> bool {
-    name.strip_suffix(".tmp") == Some(record)
+fn is_temporary(name: &OsStr, record: &str) -> bool {
+    name.to_str().and_then(|name| name.strip_suffix(".tmp")) == Some(record)
 }
 
 impl Directory {
@@ -249,6 +291,7 @@ impl Directory {
         config: &PersistentConfig,
         own: Membership,
     ) -> Result<Self, PersistentError> {
+        let names = names(disk, dir)?;
         let voters = cluster_members::load(disk, dir).map_err(|error| match error {
             MembersError::Io(error) => io_error("reading the voters")(error),
             MembersError::Refused(problem) => PersistentError::Voters(problem),
@@ -260,8 +303,6 @@ impl Directory {
             // A load gives neither.
             Err(IdentityError::Missing | IdentityError::Exists) => None,
         };
-        let mut names = disk.list(dir).map_err(io_error("listing the directory"))?;
-        names.sort_unstable();
         let directory = Self {
             voters: voters.is_some(),
             identity: identity.is_some(),
@@ -322,7 +363,7 @@ impl Directory {
         if self.has(FIRST_INDEX_FILE) {
             return Err(PersistentError::Exists);
         }
-        let known = |name: &str| {
+        let known = |name: &OsStr| {
             [
                 LOCK_FILE,
                 CLUSTER_MEMBERS_FILE,
@@ -330,7 +371,8 @@ impl Directory {
                 MARK_FILE,
                 ORIGIN_FILE,
             ]
-            .contains(&name)
+            .iter()
+            .any(|known| name == *known)
                 || [
                     CLUSTER_MEMBERS_FILE,
                     CLUSTER_IDENTITY_FILE,
@@ -341,7 +383,7 @@ impl Directory {
                 .any(|record| is_temporary(name, record))
         };
         if let Some(name) = self.names.iter().find(|name| !known(name)) {
-            return Err(PersistentError::Foreign(name.clone()));
+            return Err(PersistentError::Foreign(lossy(name)));
         }
         // A disk that keeps no directories lists none of them.
         match disk.list(&dir.join(SNAPSHOTS_DIR)) {
@@ -377,6 +419,9 @@ impl Directory {
                 }
                 Err(error) => Err(error),
             };
+        }
+        if self.has(SNAPSHOTS_DIR) {
+            let _ = names(disk, &dir.join(SNAPSHOTS_DIR))?;
         }
         log::check_whole(disk, dir)
             .and_then(|()| log::check_records(disk, dir))
@@ -465,7 +510,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         service: S,
         config: &PersistentConfig,
     ) -> Result<Self, PersistentError> {
-        let Checked { peers, own } = Checked::of::<S, D>(config, &service)?;
+        let Checked { peers, own, parts } = Checked::of::<S, D>(config, &service)?;
         let lock = lock(&mut disk, dir)?;
         let found = Directory::read(&mut disk, dir, config, own)?;
         found.admits_create(&mut disk, dir)?;
@@ -497,11 +542,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         .map_err(PersistentError::Node)?;
         let snapshots = snapshots_dir(&mut disk, dir)?;
         let node = node
-            .with_snapshots(
-                &snapshots,
-                config.snapshots,
-                ServiceSnapshot::new(config.part_bytes, config.parts),
-            )
+            .with_snapshots(&snapshots, config.snapshots, parts)
             .map_err(PersistentError::Node)?;
         Ok(Self::up(node, lock))
     }
@@ -519,11 +560,10 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         service: S,
         config: &PersistentConfig,
     ) -> Result<Self, PersistentError> {
-        let Checked { peers, own } = Checked::of::<S, D>(config, &service)?;
+        let Checked { peers, own, parts } = Checked::of::<S, D>(config, &service)?;
         let lock = lock(&mut disk, dir)?;
         Directory::read(&mut disk, dir, config, own)?.admits_open(&mut disk, dir)?;
         let snapshots = snapshots_dir(&mut disk, dir)?;
-        let parts = ServiceSnapshot::new(config.part_bytes, config.parts);
         let node = TimedNode::open_fixed(
             (config.id, (peers, own)),
             (disk, dir),

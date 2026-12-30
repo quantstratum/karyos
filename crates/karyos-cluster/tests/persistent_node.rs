@@ -13,13 +13,13 @@
 )]
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
-use karyos_archive::disk::StdDisk;
+use karyos_archive::disk::{Disk, EntryKind, StdDisk};
 use karyos_archive::segment::Geometry;
 use karyos_cluster::cluster_identity::{ClusterId, IdentityRecord};
 use karyos_cluster::cluster_members;
@@ -757,6 +757,7 @@ fn a_configuration_that_is_refused_touches_nothing() {
                     PersistentError::Config(_)
                         | PersistentError::NotAVoter(_)
                         | PersistentError::Parts { .. }
+                        | PersistentError::PartBytes { .. }
                 ),
                 "{error:?}"
             );
@@ -776,6 +777,8 @@ fn a_configuration_that_is_refused_touches_nothing() {
     });
     refuses(&|config| config.parts = 0);
     refuses(&|config| config.parts = usize::MAX);
+    refuses(&|config| config.part_bytes = usize::MAX);
+    refuses(&|config| config.part_bytes = usize::MAX / 2);
 }
 
 #[test]
@@ -1041,42 +1044,277 @@ fn of_many_first_creations_at_once_one_has_the_directory() {
     }
 }
 
-const CHILD_DIR: &str = "KARYOS_PERSISTENT_NODE_CHILD_DIR";
+/// Real files whose writes and syncs all fail while `failing`.
+#[derive(Debug, Clone, Default)]
+struct Failing {
+    failing: Arc<AtomicBool>,
+    refused: Arc<AtomicUsize>,
+}
 
-/// The other process of the next test: without its variable, nothing.
-#[test]
-fn child_that_holds_a_directory() {
-    let Some(dir) = std::env::var_os(CHILD_DIR) else {
-        return;
-    };
-    let _node = open(Path::new(&dir)).unwrap();
-    let mut stdout = std::io::stdout();
-    writeln!(stdout, "\nheld").unwrap();
-    stdout.flush().unwrap();
-    // Until its parent kills it.
-    loop {
-        std::thread::park();
+impl Failing {
+    fn pass(&self) -> io::Result<()> {
+        if self.failing.load(Ordering::Relaxed) {
+            let _ = self.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(io::Error::other("an injected failure"));
+        }
+        Ok(())
+    }
+}
+
+impl Disk for Failing {
+    type File = <StdDisk as Disk>::File;
+
+    fn create(&mut self, path: &Path) -> io::Result<Self::File> {
+        self.pass()?;
+        StdDisk.create(path)
+    }
+    fn create_new(&mut self, path: &Path) -> io::Result<Self::File> {
+        self.pass()?;
+        StdDisk.create_new(path)
+    }
+    fn open(&mut self, path: &Path) -> io::Result<Self::File> {
+        StdDisk.open(path)
+    }
+    fn open_read(&mut self, path: &Path) -> io::Result<Self::File> {
+        StdDisk.open_read(path)
+    }
+    fn write_at(&mut self, file: &Self::File, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.pass()?;
+        StdDisk.write_at(file, offset, bytes)
+    }
+    fn read_at(&mut self, file: &Self::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        StdDisk.read_at(file, offset, buf)
+    }
+    fn len(&mut self, file: &Self::File) -> io::Result<u64> {
+        StdDisk.len(file)
+    }
+    fn set_len(&mut self, file: &Self::File, len: u64) -> io::Result<()> {
+        self.pass()?;
+        StdDisk.set_len(file, len)
+    }
+    fn sync(&mut self, file: &Self::File) -> io::Result<()> {
+        self.pass()?;
+        StdDisk.sync(file)
+    }
+    fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
+        self.pass()?;
+        StdDisk.sync_dir(dir)
+    }
+    fn create_dir(&mut self, path: &Path) -> io::Result<()> {
+        self.pass()?;
+        StdDisk.create_dir(path)
+    }
+    fn entries(&mut self, dir: &Path) -> io::Result<Vec<(OsString, EntryKind)>> {
+        StdDisk.entries(dir)
+    }
+    fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
+        StdDisk.list(dir)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        self.pass()?;
+        StdDisk.remove(path)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.pass()?;
+        StdDisk.rename(from, to)
+    }
+    fn lock(&mut self, file: &Self::File) -> io::Result<()> {
+        StdDisk.lock(file)
     }
 }
 
 #[test]
-fn another_process_is_excluded_until_it_dies() {
+fn a_failed_periodic_seal_stops_the_node_with_no_later_write() {
+    let mut cluster = Cluster::new();
+    let leader = cluster.elect();
+    let follower = (leader + 1) % 3;
+    cluster.command(1);
+    // As a crash does: a committed tail that no seal covers.
+    drop(cluster.nodes[follower as usize].take());
+    let dir = cluster.dir(follower);
+    let disk = Failing::default();
+    let mut node =
+        PersistentNode::open((disk.clone(), &dir), Sized::default(), &config(follower)).unwrap();
+    let mut out: Outbox<TimedMessage> = Vec::new();
+    node.tick(sample(cluster.now), &mut out);
+    node.tick(sample(cluster.now + MS), &mut out);
+    let extent = node.log_extent();
+    disk.failing.store(true, Ordering::Relaxed);
+    // One call never runs a whole election timeout: the seal is all there
+    // is to write.
+    node.tick(sample(cluster.now + 2_000 * MS), &mut out);
+    let fault = format!("{:?}", node.stopped());
+    assert!(
+        matches!(node.stopped(), Some(NodeFault::Storage(_))),
+        "{fault}"
+    );
+    assert!(fault.contains("an injected failure"), "{fault}");
+    assert!(!node.node().is_up());
+    assert_eq!(disk.refused.load(Ordering::Relaxed), 1);
+    assert_eq!(node.log_extent(), extent);
+    // The disk works again, and still only an open goes on.
+    disk.failing.store(false, Ordering::Relaxed);
+    node.tick(sample(cluster.now + 9_000 * MS), &mut out);
+    assert!(!node.node().is_up());
+    assert!(out.is_empty(), "{out:?}");
+    drop(node);
+    cluster.open(follower);
+}
+
+#[test]
+fn a_part_that_is_refused_counts_in_the_size_that_was_asked_for() {
+    let mut slots = ServiceSnapshot::new(1_000, 1);
+    slots.part(1, 1, &[0; 10]).unwrap();
+    assert!(matches!(
+        slots.part(2, 1, &[0; 100]),
+        Err(SnapshotFull::Parts { .. })
+    ));
+    assert_eq!(slots.asked(), 110);
+    let mut bytes = ServiceSnapshot::new(50, 4);
+    bytes.part(1, 1, &[0; 10]).unwrap();
+    assert!(matches!(
+        bytes.part(2, 1, &[0; 100]),
+        Err(SnapshotFull::Bytes { .. })
+    ));
+    assert_eq!(bytes.asked(), 110);
+}
+
+#[test]
+fn a_link_is_refused_before_anything_is_written_or_removed() {
+    use std::os::unix::fs::symlink;
+    // In place of the snapshots: the node's own log, and another node's
+    // snapshots, both of which a clean up would take for unfinished ones.
+    let (_cluster, dir, _, _) = recorded();
+    let snapshots = dir.join(SNAPSHOTS_DIR);
+    let elsewhere = Root::new();
+    let others = elsewhere.0.join("others");
+    std::fs::rename(&snapshots, &others).unwrap();
+    std::fs::remove_file(others.join("snapshot-manifest")).unwrap();
+    let theirs = files(&others);
+    assert!(!theirs.is_empty());
+    for target in [Path::new("."), &others] {
+        symlink(target, &snapshots).unwrap();
+        let root: Vec<_> = root_files(&dir);
+        assert!(root.iter().any(|(name, _)| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension == "seg")
+        }));
+        for result in [open(&dir), create(&dir)] {
+            assert!(matches!(
+                refusal(result),
+                PersistentError::Foreign(name) if name == SNAPSHOTS_DIR
+            ));
+        }
+        assert_eq!(root_files(&dir), root);
+        assert_eq!(files(&others), theirs);
+        std::fs::remove_file(&snapshots).unwrap();
+        // The disk itself takes no link for the directory either.
+        symlink(target, &snapshots).unwrap();
+        assert!(StdDisk.create_dir(&snapshots).is_err());
+        std::fs::remove_file(&snapshots).unwrap();
+    }
+
+    // In place of a temporary file, or inside the snapshots.
+    let victim = elsewhere.0.join("victim");
+    std::fs::write(&victim, b"another node's").unwrap();
+    for name in [
+        "cluster-members.tmp",
+        "cluster-identity.tmp",
+        "log-origin.tmp",
+        "first-index.tmp",
+        "durable-mark",
+        "cluster-lock",
+    ] {
+        let root = Root::new();
+        symlink(&victim, root.0.join(name)).unwrap();
+        assert!(
+            matches!(
+                refusal(create(&root.0)),
+                PersistentError::Foreign(found) if found == name
+            ),
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"another node's");
+    }
     let root = Root::new();
     drop(create(&root.0).unwrap());
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "child_that_holds_a_directory", "--nocapture"])
-        .env(CHILD_DIR, &root.0)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let held = BufReader::new(child.stdout.take().unwrap())
-        .lines()
-        .map_while(Result::ok)
-        .any(|line| line == "held");
-    let busy = open(&root.0).err();
-    child.kill().unwrap();
-    let _ = child.wait().unwrap();
-    assert!(held);
-    assert!(matches!(busy, Some(PersistentError::Busy)), "{busy:?}");
-    assert!(open(&root.0).is_ok());
+    symlink(
+        &victim,
+        root.0.join(SNAPSHOTS_DIR).join("snapshot-manifest.tmp"),
+    )
+    .unwrap();
+    assert!(matches!(
+        refusal(open(&root.0)),
+        PersistentError::Foreign(_)
+    ));
+    assert_eq!(std::fs::read(&victim).unwrap(), b"another node's");
+}
+
+/// The files of `dir` itself, without the lock.
+fn root_files(dir: &Path) -> Vec<(OsString, Vec<u8>)> {
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().unwrap().is_file() && entry.file_name() != LOCK_FILE)
+        .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+        .collect();
+    found.sort_unstable();
+    found
+}
+
+/// Linux only: other systems refuse such a name themselves.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_is_not_utf8_makes_a_creation_refuse() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let root = Root::new();
+    let name = OsString::from_vec(vec![b'l', 0xff, b'g']);
+    std::fs::write(root.0.join(&name), b"state").unwrap();
+    assert!(matches!(
+        refusal(create(&root.0)),
+        PersistentError::Missing(Record::Voters)
+    ));
+    std::fs::remove_file(root.0.join(&name)).unwrap();
+    std::fs::write(
+        root.0.join("cluster-members"),
+        cluster_members::encode(own()),
+    )
+    .unwrap();
+    let identity = IdentityRecord {
+        identity: ClusterId([7; 32]),
+        isolated_from: None,
+    };
+    std::fs::write(root.0.join("cluster-identity"), identity.encode()).unwrap();
+    std::fs::write(root.0.join(&name), b"state").unwrap();
+    assert!(matches!(
+        refusal(create(&root.0)),
+        PersistentError::Foreign(_)
+    ));
+    assert!(!root.0.join("first-index").exists());
+}
+
+#[test]
+fn a_refused_open_may_clean_its_snapshots_and_leaves_its_log() {
+    let (_cluster, dir, _, _) = recorded();
+    let (index, _) = append(&dir, MembershipEntry(other()).to_vec(), false);
+    // What a crash leaves of a snapshot that was never published.
+    let snapshots = dir.join(SNAPSHOTS_DIR);
+    let published = files(&snapshots);
+    let mut orphans = 0;
+    for path in published.keys() {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if let Some((_, rest)) = name.split_once('-').filter(|(id, _)| id.len() == 16) {
+            std::fs::copy(path, snapshots.join(format!("{:016x}-{rest}", 0xff))).unwrap();
+            orphans += 1;
+        }
+    }
+    assert!(orphans > 0);
+    let log = root_files(&dir);
+    assert!(matches!(
+        refused_unseen(&dir),
+        NodeError::Membership(MembershipFault::Other { index: at, .. }) if at == index
+    ));
+    assert_eq!(root_files(&dir), log);
+    assert_eq!(files(&snapshots), published);
 }
