@@ -15,6 +15,9 @@ The command makes `<version>.txt` here, and refuses if it is there. A pull reque
 nothing else. The tests of the next version fail without it. A file never changes afterwards, and none is
 written from another tree than the tag's: it would say what a later build does.
 
+A branch that repairs a release takes the file of that release first, before it changes anything: its version
+is a later one, so its tests ask for the file.
+
 ## What a file has
 
 | Line | What it is |
@@ -22,7 +25,7 @@ written from another tree than the tag's: it would say what a later build does.
 | `version`, `clock` | The release, and the nanoseconds of its clock when the servers closed |
 | `directory`, `file` | A directory; a file with its length |
 | `at` | Bytes of the last file: the offset and the bytes, or one byte and how often. What no line names is 0 |
-| `opened` | A server alone: its log and snapshot as it opens, then its state once it has applied its log |
+| `opened` | A server alone: the term, vote and commit in its log; as it opens, its log, snapshot, term and commit; then all that its container holds, from the snapshot and once more when it has applied its log: the service, each timer with its deadline, each session with its window, replies and digests |
 | `ask` | A client's request to the three together: client, epoch, sequence, lowest unanswered, command and the outcome |
 | `wait` | Seconds that pass, for timers and for sessions that end |
 | `end` | The state of every server after the last of these |

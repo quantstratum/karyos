@@ -36,12 +36,12 @@ use karyos_cluster::output::OutputSizes;
 use karyos_cluster::peer_codec::LARGEST_FRAME;
 use karyos_cluster::persistent::{PersistentConfig, PersistentNode};
 use karyos_cluster::service::{
-    ClusteredService, ContainerConfig, Context, RestoreRefused, ServicePart, ServiceSnapshot,
-    SnapshotFull,
+    ClusteredService, ContainerConfig, Context, Envelope, RestoreRefused, ServicePart,
+    ServiceSnapshot, SnapshotFull,
 };
 use karyos_cluster::snapshot::SnapshotConfig;
 use karyos_cluster::timed::ClockSample;
-use karyos_cluster::{DedupConfig, Request};
+use karyos_cluster::{DedupConfig, HardState, RaftLog, Request};
 
 use frames::{CLIENT, CLUSTER, Values as _};
 
@@ -463,6 +463,8 @@ fn record() -> (Root, u64, Vec<Step>) {
         ask(one, first, 11, 11, b"command 11"),
         ask(one, first, 11, 11, b"command 12"),
         ask(one, first, 3, 3, &[CANCEL, 2]),
+        // Of the longest command.
+        ask(two, second, 5, 5, &[0xa5; 65_535]),
         ask(two, second, 6, 5, &long),
         ask(two, second, 6, 5, &[LONG_REPLY, 8]),
         ask(two, second, 8, 5, b"over a hole"),
@@ -486,23 +488,41 @@ fn record() -> (Root, u64, Vec<Step>) {
     (cluster.close(), now, steps)
 }
 
-/// What the node of each directory in `files` is as it opens, and once it has
-/// applied its log.
+/// What the node of each directory in `files` is as it opens, before any time
+/// passes, and once it has applied its log. The first line of each server is
+/// what its log says of elections.
 fn opened(files: &Files, now: u64) -> Vec<String> {
     let root = files.restore();
+    // Read apart: a node does not show its vote.
+    let logs = files.restore();
     let mut found = Vec::new();
     for id in SERVERS {
+        let mut line = |what: String| found.push(format!("server {id} {what}"));
+        let log = RaftLog::open(StdDisk, &logs.server(id), config(id).geometry).unwrap();
+        let HardState {
+            current_term,
+            voted_for,
+            commit,
+            ..
+        } = log.log.hard_state().unwrap();
+        line(format!(
+            "stored term {current_term} vote {voted_for:?} commit {commit:?}"
+        ));
+
         let mut node = root.open(id);
         let extent = node.log_extent();
         let base = node.node().base().unwrap();
-        found.push(format!(
-            "server {id} log {} {} snapshot {} {} {}",
+        let core = node.node().core().unwrap();
+        line(format!(
+            "log {} {} snapshot {} {} term {} commit {:?}",
             extent.first_index,
             extent.entries,
             base.index,
             base.term,
-            node.node().container().service().state(),
+            core.term(),
+            core.committed(),
         ));
+        container(&node).into_iter().for_each(&mut line);
         for _ in 0..100 {
             if node.node().behind() == 0 {
                 break;
@@ -511,14 +531,76 @@ fn opened(files: &Files, now: u64) -> Vec<String> {
             assert!(node.stopped().is_none(), "{id}: {:?}", node.stopped());
         }
         assert_eq!(node.node().behind(), 0);
-        found.push(format!(
-            "server {id} applied {} {}",
-            node.node().container().applied().unwrap(),
-            node.node().container().service().state(),
-        ));
+        container(&node).into_iter().for_each(&mut line);
         node.close_values(&mut Vec::new()).unwrap();
     }
     found
+}
+
+/// All that the container of `node` holds, a line for each thing.
+fn container(node: &Node) -> Vec<String> {
+    let container = node.node().container();
+    let version = container.active_version();
+    let mut lines = vec![format!(
+        "applied {} version {} {} bounds-logged {} {}",
+        container.applied().unwrap(),
+        version.service,
+        version.schema,
+        container.bounds_logged(),
+        container.service().state(),
+    )];
+    // Every timer is due at the end of time.
+    lines.extend(container.due(u64::MAX).map(|due| match due {
+        Envelope::TimerFired { timer, deadline } => format!("timer {timer} at {deadline}"),
+        other => panic!("no timer: {other:?}"),
+    }));
+    lines.extend(sessions(&container.sessions().encode()));
+    lines
+}
+
+/// The session table that `bytes` are, a line for the table, one for each
+/// session and one for each sequence in its window. It reads the encoding of
+/// this build: one that changes it changes this reader, and the lines stay.
+fn sessions(bytes: &[u8]) -> Vec<String> {
+    let mut rest = bytes;
+    let mut take = |length: usize| {
+        let (head, tail) = rest.split_at(length);
+        rest = tail;
+        head
+    };
+    let word = |bytes: &[u8]| bytes.iter().rfold(0, |word, b| word << 8 | u64::from(*b));
+    assert_eq!((take(4), word(take(4))), (&b"KRDT"[..], 2));
+    let [sessions, window, response] = [(); 3].map(|()| word(take(4)));
+    let [ttl, time] = [(); 2].map(|()| word(take(8)));
+    let registered = (take(1)[0], word(take(8)));
+    let exact = take(1)[0];
+    let live = word(take(4));
+    let mut lines = vec![format!(
+        "sessions {live} of {sessions} window {window} reply {response} ttl {ttl} time {time} \
+         registered {registered:?} exact {exact}"
+    )];
+    for _ in 0..live {
+        let slot = word(take(4));
+        let [client, epoch, activity, base, next] = [(); 5].map(|()| word(take(8)));
+        lines.push(format!(
+            "session {client} {epoch} slot {slot} activity {activity} from {base} to {next}"
+        ));
+        for sequence in base..next {
+            let kept = match take(1)[0] {
+                0 => "nothing".to_owned(),
+                1 => {
+                    let length = word(take(4));
+                    let reply = hex(take(length.try_into().unwrap()));
+                    format!("{reply} of {:016x}", word(take(8)))
+                }
+                2 => format!("too-large of {:016x}", word(take(8))),
+                other => panic!("{other}"),
+            };
+            lines.push(format!("kept {client} {epoch} {sequence} {kept}"));
+        }
+    }
+    assert!(rest.is_empty());
+    lines
 }
 
 /// The steps with the outcomes that a cluster on the directories in `files`
@@ -655,7 +737,14 @@ impl Release {
                         lowest_unanswered,
                         ..
                     } = request;
-                    let command = hex(command);
+                    let command = match command[..] {
+                        [first, ..]
+                            if command.len() >= MANY && command.iter().all(|b| *b == first) =>
+                        {
+                            format!("{first:02x}*{}", command.len())
+                        }
+                        _ => hex(command),
+                    };
                     writeln!(
                         out,
                         "ask {client} {epoch} {sequence} {lowest_unanswered} {command} {outcome}"
@@ -695,8 +784,7 @@ impl Release {
                 }
                 "at" => {
                     let (at, piece) = rest.split_once(' ').unwrap();
-                    let (value, times) = piece.split_once('*').unwrap_or((piece, "1"));
-                    let piece = unhex(value).repeat(times.parse().unwrap());
+                    let piece = piece_of(piece);
                     let at: usize = at.parse().unwrap();
                     let bytes = release.files.files.get_mut(&file).unwrap();
                     bytes[at..at + piece.len()].copy_from_slice(&piece);
@@ -710,7 +798,7 @@ impl Release {
                     let number = |at: usize| words[at].parse::<u64>().unwrap();
                     release.steps.push(Step::Ask {
                         request: Request::new(number(0), number(1), number(2), number(3)),
-                        command: unhex(words[4]),
+                        command: piece_of(words[4]),
                         outcome: words[5].to_owned(),
                     });
                 }
@@ -722,10 +810,18 @@ impl Release {
     }
 }
 
+/// So many times the same byte are written once.
+const MANY: usize = 24;
+
+/// Bytes, or one byte and how often.
+fn piece_of(text: &str) -> Vec<u8> {
+    let (value, times) = text.split_once('*').unwrap_or((text, "1"));
+    unhex(value).repeat(times.parse().unwrap())
+}
+
 /// Writes `bytes` as lines: one byte many times, or 32 bytes at most. Many
 /// bytes 0 have no line.
 fn pieces(bytes: &[u8], out: &mut String) {
-    const MANY: usize = 24;
     let same = |at: usize| bytes[at..].iter().take_while(|b| **b == bytes[at]).count();
     let mut at = 0;
     while at < bytes.len() {
@@ -828,6 +924,7 @@ fn what_this_build_writes_reads_back_and_has_every_case() {
             "applied-before",
             "other-command",
             "reply-gone",
+            "applied-before",
             "reply-too-large",
             "other-command",
             "applied-before",
