@@ -8497,6 +8497,12 @@ impl<T: StreamTerms> SenderRole<T> {
             .map(|pending| (pending.guard_epoch, pending.first, pending.deadline))
     }
 
+    /// The identity of the session of `alias` on `endpoint` (tests).
+    #[cfg(test)]
+    pub(super) fn session_identity(&self, endpoint: EndpointId, alias: Alias) -> Option<Identity> {
+        self.sessions.identity(endpoint, alias)
+    }
+
     /// Gives every pending abort to the incarnation after its own (tests).
     #[cfg(test)]
     pub(super) fn misplace_aborts(&mut self) {
@@ -9658,11 +9664,10 @@ impl<T: StreamTerms> SenderRole<T> {
         let Some(identity) = self.sessions.identity(endpoint, alias) else {
             return false;
         };
-        if let Some(held) = self
-            .aborts
-            .iter()
-            .find(|held| (held.endpoint, held.alias, held.identity) == (endpoint, alias, identity))
-        {
+        if let Some(held) = self.aborts.iter().find(|held| {
+            (held.endpoint, held.alias) == (endpoint, alias)
+                && same_incarnation(held.identity, identity)
+        }) {
             return (held.guard_id, held.guard_epoch) == (guard_id, guard_epoch);
         }
         if reason == 0 || guard_epoch == 0 || self.aborts.len() >= self.aborts.capacity() {
@@ -9738,7 +9743,10 @@ impl<T: StreamTerms> SenderRole<T> {
             let Some(identity) = self.sessions.identity(endpoint, alias) else {
                 continue;
             };
-            if auth.aborted == Some(identity) {
+            if auth
+                .aborted
+                .is_some_and(|aborted| same_incarnation(aborted, identity))
+            {
                 continue;
             }
             let Some(epoch) = self.applied_close(endpoint, alias) else {
@@ -9826,13 +9834,16 @@ impl<T: StreamTerms> SenderRole<T> {
         let Some(index) = self.publication_auth_index(endpoint, alias) else {
             return false;
         };
-        let identity = self.sessions.identity(endpoint, alias);
+        let Some(identity) = self.sessions.identity(endpoint, alias) else {
+            return false;
+        };
         self.publication_auth
             .get(index)
-            .is_some_and(|auth| identity.is_some() && auth.aborted == identity)
+            .and_then(|auth| auth.aborted)
+            .is_some_and(|aborted| same_incarnation(aborted, identity))
             || self.aborts.iter().any(|pending| {
                 (pending.endpoint, pending.alias) == (endpoint, alias)
-                    && Some(pending.identity) == identity
+                    && same_incarnation(pending.identity, identity)
             })
     }
 
@@ -9860,10 +9871,12 @@ impl<T: StreamTerms> SenderRole<T> {
         let aborted = self
             .publication_auth_index(endpoint, alias)
             .and_then(|index| self.publication_auth.get(index))
-            .is_some_and(|auth| auth.aborted == Some(identity));
+            .and_then(|auth| auth.aborted)
+            .is_some_and(|aborted| same_incarnation(aborted, identity));
         aborted
             || self.aborts.iter().any(|pending| {
-                (pending.endpoint, pending.alias, pending.identity) == (endpoint, alias, identity)
+                (pending.endpoint, pending.alias) == (endpoint, alias)
+                    && same_incarnation(pending.identity, identity)
             })
     }
 

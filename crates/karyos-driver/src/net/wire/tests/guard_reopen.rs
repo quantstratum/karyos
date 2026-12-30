@@ -59,6 +59,10 @@ fn tuned(files: &[(&'static str, String)], liveness: u64, publications: usize) -
     driver
 }
 
+/// The image liveness of a relayed receiver, which is also how long it answers a
+/// repeated abort without looking at it again.
+const REMEMBERED: Duration = Duration::from_secs(2);
+
 /// Between the publisher and the receiver: it passes everything on and keeps a
 /// copy of what the publisher sent. Deaf, it loses what the receiver sends.
 struct Relay {
@@ -129,7 +133,7 @@ impl Pair {
             tuned(&publisher_files(), 10_000 * MS, 1),
             tuned(
                 &subscriber_files(),
-                10_000 * MS,
+                u64::try_from(REMEMBERED.as_nanos()).unwrap(),
                 AgentConfig::default().publications,
             ),
             true,
@@ -467,7 +471,9 @@ fn an_abort_without_its_ack_ends_with_its_session() {
     assert_eq!(of(&pair.relay.as_ref().unwrap().sent, ABORT), 0);
     assert_eq!(pair.sender().aborts_resent, sender.aborts_resent);
 
-    // Every frame of the old incarnation again, at a receiver with the next.
+    // Every frame of the old incarnation again, at a receiver with the next. It
+    // has forgotten the abort by then, so it looks at it again.
+    pair.wait(REMEMBERED);
     let image = |pair: &Pair| pair.subscriber.net.as_ref().unwrap().auth_image();
     let current = image(&pair);
     assert!(current.is_some_and(|(_, held, aborted)| held.incarnation == 2 && !aborted));
@@ -480,7 +486,9 @@ fn an_abort_without_its_ack_ends_with_its_session() {
         let receiver = subscriber.net.as_ref().unwrap().receiver_counters();
         let setups = receiver.unwrap().setup_after_abort - before.setup_after_abort;
         let refused = receiver.unwrap().auth_rejected - before.auth_rejected;
-        setups >= of(&old, Domain::SetupProof as u8) as u64
+        let aborts = receiver.unwrap().aborts_refused - before.aborts_refused;
+        aborts >= 1
+            && setups >= of(&old, Domain::SetupProof as u8) as u64
             && refused >= of(&old, Domain::Data as u8) as u64
     });
     pair.wait(QUARANTINE);
