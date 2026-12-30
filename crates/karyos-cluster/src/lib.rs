@@ -22,6 +22,8 @@
 //!   ([`ingress`]) and the client's failover ([`client`]).
 //! - **Identity:** the durable cluster identity and the peer frame that
 //!   carries it ([`cluster_identity`], [`peer_frame`], ADR-0123).
+//! - **Between peers:** the encoding of the messages in that frame, schema 7
+//!   ([`peer_codec`], ADR-0152). No node sends it yet.
 //! - **Standby and backup:** the standby cluster's follower of the
 //!   primary's Cluster log ([`standby`], ADR-0120), and backups to remote
 //!   storage with a rebuild from one (`backup`, behind the `backup`
@@ -62,6 +64,7 @@ pub mod log;
 pub mod mark;
 pub mod membership;
 pub mod node;
+pub mod peer_codec;
 pub mod peer_frame;
 pub mod service;
 pub mod snapshot;

@@ -5217,6 +5217,15 @@
           "features": [
             "std"
           ],
+          "from": "workspace:karyos-cluster@0.1.0-alpha.10",
+          "kind": "dev",
+          "target": null,
+          "uses_default_features": false
+        },
+        {
+          "features": [
+            "std"
+          ],
           "from": "workspace:karyos-driver@0.1.0-alpha.10",
           "kind": "dev",
           "target": null,
