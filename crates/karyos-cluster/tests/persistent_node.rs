@@ -897,6 +897,7 @@ fn a_configuration_that_is_refused_touches_nothing() {
                         | PersistentError::NotAVoter(_)
                         | PersistentError::Parts { .. }
                         | PersistentError::PartBytes { .. }
+                        | PersistentError::LargestSnapshot(_)
                         | PersistentError::VoterZero
                         | PersistentError::Timers { .. }
                         | PersistentError::Output(_)
@@ -926,7 +927,17 @@ fn a_configuration_that_is_refused_touches_nothing() {
     refuses(&|config| config.parts = 0);
     refuses(&|config| config.parts = usize::MAX);
     refuses(&|config| config.part_bytes = usize::MAX);
-    refuses(&|config| config.part_bytes = usize::MAX / 2);
+    // A limit that allows them does not give the memory for them.
+    let mut most = config(1);
+    (most.part_bytes, most.largest_snapshot) = (usize::MAX / 2, u64::MAX);
+    refuses(&|config| *config = most.clone());
+    for call in [Node::create, Node::open] {
+        let error = refusal(call((StdDisk, &root.0), Sized::default(), &most));
+        assert!(
+            matches!(error, PersistentError::PartBytes { .. }),
+            "{error:?}"
+        );
+    }
 }
 
 /// A directory that an earlier build made for the voters 0, 1 and 2: with
