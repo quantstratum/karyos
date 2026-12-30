@@ -36,6 +36,9 @@
 //!   container's configured ones restores them, as the log's bounds entry
 //!   would, within the container's session budget; bounds the log never
 //!   carried must match.
+//! - **Order.** A service may write its parts in any order. It gets them
+//!   back by ascending id, from a snapshot of any build and from its own
+//!   disk or a leader alike (karyos#1717).
 //! - **Versions.** A part carries its own id and version. A service meets
 //!   a part id it does not know, or a version newer than it reads, with a
 //!   typed refusal ([`RestoreRefused`]), never a guess; the snapshot is
@@ -277,7 +280,8 @@ impl<'a> ComposedSnapshot<'a> {
     /// Every section, for [`crate::snapshot::SnapshotStore::write`] at
     /// [`Self::index`]: sessions, timers, guards (once the log's guard
     /// bounds applied), then the service's parts in the order written.
-    /// The caller adds its own consensus section.
+    /// The caller adds its own consensus section and puts them in the
+    /// order of a snapshot (see [`crate::snapshot`]).
     #[must_use]
     pub fn sections(&self) -> Vec<Section<'_>> {
         let mut sections = Vec::with_capacity(3_usize.saturating_add(self.service.parts.len()));
@@ -456,8 +460,9 @@ impl<S: ClusteredService> ServiceContainer<S> {
     /// (its consensus section, if any, is the caller's and is skipped):
     /// every container section is checked first, then the service's
     /// parts go to [`ClusteredService::restore`], and only once it
-    /// accepts them are the container's tables replaced. The next entry
-    /// to apply is `index + 1`.
+    /// accepts them are the container's tables replaced. The sections may
+    /// come in any order; the service gets its parts by ascending id. The
+    /// next entry to apply is `index + 1`.
     ///
     /// # Errors
     ///
@@ -550,7 +555,9 @@ impl<S: ClusteredService> ServiceContainer<S> {
             None => GuardTable::new(self.guards.bounds()),
         };
         // Every container section holds: the service's parts last, so a
-        // refusal leaves everything as it was.
+        // refusal leaves everything as it was. By id: a snapshot of an
+        // earlier build has them in the order the service wrote them.
+        parts.sort_unstable_by_key(|part| part.id);
         self.service.restore(&parts)?;
         // A table holding a live session is never fresh, whatever the
         // flags say: different logged bounds must then stop the container

@@ -611,6 +611,7 @@ pub trait ClusteredService {
     /// `parts`, as one or more parts (R-CORE-9; the contract is
     /// [`ServiceContainer::snapshot`]'s). It is called between two applies,
     /// never during one, so every part is from the same log position. The
+    /// order does not matter: [`Self::restore`] gets them by id. The
     /// default writes none: a service with no state of its own.
     ///
     /// # Errors
@@ -621,9 +622,11 @@ pub trait ClusteredService {
         Ok(())
     }
 
-    /// Replaces the service's state with the `parts` a snapshot holds, in
-    /// the order they were written: all of them, or, on refusal, none
-    /// (the state must stay as it was). The default accepts no part.
+    /// Replaces the service's state with the `parts` a snapshot holds: all
+    /// of them, or, on refusal, none (the state must stay as it was). They
+    /// come by ascending id, whatever the order [`Self::snapshot`] wrote
+    /// them in: a service finds a part by its id, or relies on that order.
+    /// The default accepts no part.
     ///
     /// # Errors
     ///

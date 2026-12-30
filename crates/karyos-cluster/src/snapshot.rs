@@ -9,6 +9,10 @@
 //!   service's own bytes), each with a version (the schema's, or the
 //!   service's and its schema's, as the caller packs them). Each is framed
 //!   by a 24-byte header: magic `KRSN`, the kind, the version, the length.
+//! - **Order.** A node writes the sections by ascending kind, and the
+//!   service's parts by ascending id, so one state has one sequence of
+//!   bytes (karyos#1717). The store itself writes and reads any order: the
+//!   snapshots of earlier builds have another one.
 //! - **Store.** Each snapshot is its own segment store (A2) in the
 //!   snapshot directory, as a recording group's checkpoints are (A9),
 //!   recording `id`, so a purge removes its files whole; A2 checks every
@@ -319,6 +323,14 @@ impl SectionKind {
             _ => return None,
         })
     }
+}
+
+/// Where a section of `kind` and `version` goes among a snapshot's
+/// sections: by kind, then by version. Only the service has more than one
+/// section, and its version starts with the part's id
+/// ([`crate::service::ServicePart::section_version`]).
+pub(crate) fn section_order(kind: SectionKind, version: u64) -> (u32, u64) {
+    (kind.code(), version)
 }
 
 /// A section to write.

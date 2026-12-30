@@ -233,14 +233,19 @@ fn record(root: &Path) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// The digests of the build before the change (`bd71cee7`), of this same
-/// recording: each server's directory, and the state. A change of a
-/// recorded format, or of the harness's schedule, changes them too.
-const FILES: [u64; 3] = [
-    0xe400_4260_9d16_75be,
-    0x21a3_4315_0295_a268,
-    0x21a3_4315_0295_a268,
+/// The digests of this same recording: each server's log directory and
+/// the state, both as the build before the two clocks wrote them
+/// (`bd71cee7`). A change of a recorded format, or of the harness's
+/// schedule, changes them too.
+const LOGS: [u64; 3] = [
+    0x9589_3bcf_7ee8_ac91,
+    0xc270_f36f_9575_4ef7,
+    0xc270_f36f_9575_4ef7,
 ];
+/// Each server's snapshot directory. These changed with the one order of a
+/// snapshot's sections (karyos#1717); `section_order.rs` shows that a
+/// snapshot in the earlier order restores to the same state.
+const SNAPSHOTS: [u64; 3] = [0x03ff_554d_254c_97e5; 3];
 const STATE: (u64, u64) = (86, 0x6849_0f8e_48b4_9e2a);
 
 #[test]
@@ -248,8 +253,17 @@ fn a_recorded_log_and_snapshot_keep_their_bytes_and_replay_the_same() {
     let root = std::env::temp_dir().join(format!("karyos-clock-replay-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let states = record(&root);
-    let digests: Vec<u64> = (0..3).map(|id| files(&root.join(id.to_string()))).collect();
-    assert_eq!((digests, states), (FILES.to_vec(), vec![STATE; 3]));
+    let digests = |part: &str| -> Vec<u64> {
+        (0..3)
+            .map(|id| files(&root.join(id.to_string()).join(part)))
+            .collect()
+    };
+    assert_eq!(
+        (digests("log"), states),
+        (LOGS.to_vec(), vec![STATE; 3]),
+        "a recorded log and its state never change"
+    );
+    assert_eq!(digests("snapshots"), SNAPSHOTS);
     for id in 0..3_u32 {
         let dir = root.join(id.to_string());
         let (config, parts) = snapshots();

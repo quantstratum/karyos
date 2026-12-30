@@ -92,6 +92,7 @@ use crate::service::{
 };
 use crate::snapshot::{
     Section, SectionKind, SectionRead, SnapshotConfig, SnapshotError, SnapshotInfo, SnapshotStore,
+    section_order,
 };
 use crate::timed::{ClockError, ClockSample, TickClock, TimedCore};
 use crate::{Entry, LogError, RaftLog};
@@ -1546,6 +1547,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             CONSENSUS_SECTION_VERSION,
             configuration,
         ));
+        sections.sort_unstable_by_key(|section| section_order(section.kind, section.version));
         if snapshots.store.write(applied, term, &sections).is_err() {
             return;
         }
@@ -2213,13 +2215,16 @@ fn durable(release: &Release) -> bool {
 /// none when it is empty or missing (the bootstrap configuration).
 /// Publishes a leader's snapshot at `base` from its `sections`, keeping
 /// the kept snapshot `pin` from the purge (the one the node stands on
-/// until the new one is installed). An unfinished one is abandoned.
+/// until the new one is installed). An unfinished one is abandoned. The
+/// sections are written in this build's order, whatever order they came in.
 fn publish<D: Disk + Clone>(
     store: &mut SnapshotStore<D>,
     base: SnapshotBase,
     sections: &[SectionRead],
     pin: Option<u64>,
 ) -> Result<SnapshotInfo, SnapshotError> {
+    let mut sections: Vec<&SectionRead> = sections.iter().collect();
+    sections.sort_unstable_by_key(|section| section_order(section.kind, section.version));
     let mut pending = store.begin(base.index, base.term)?;
     let written = sections.iter().try_for_each(|section| {
         let length = u64::try_from(section.bytes.len()).map_err(|_| SnapshotError::Failed)?;
