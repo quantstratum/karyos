@@ -81,17 +81,24 @@ use crate::consensus::TimeoutProfile;
 use crate::custom::{Custom, StartError};
 use crate::dedup::{ConfigError, Outcome, Request};
 use crate::driver::{
-    Change, ConsensusCore, Detail, DriveFault, Limits, LogView, NodeId, ReadyBuf, Refused, Release,
-    SnapshotBase, Step, drive_inner,
+    Change, ConsensusCore, Detail, DriveError, DriveFault, Limits, LogView, NodeId, ReadyBuf,
+    Refused, Release, SnapshotBase, Step, drive_inner,
+};
+use crate::fixed::{
+    LogRefused, MembershipFault, SectionFault, SectionProblem, WholeLog, check_entries,
+    check_sections,
 };
 use crate::guards::{GuardEffect, GuardEntry, GuardTable};
 use crate::log::{DEFAULT_SEAL_INTERVAL_NS, HoldSource};
+use crate::membership::{Membership, MembershipEntry};
 use crate::service::{
-    Applied, ApplyError, ClusteredService, ContainerConfig, CoreRefusal, Envelope, NotLeader,
-    Propose, ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot, SessionBounds,
+    Applied, ApplyError, ClusteredService, ComposeError, ContainerConfig, CoreRefusal, Envelope,
+    NotLeader, Propose, ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot,
+    SessionBounds,
 };
 use crate::snapshot::{
     Section, SectionKind, SectionRead, SnapshotConfig, SnapshotError, SnapshotInfo, SnapshotStore,
+    section_order,
 };
 use crate::timed::{ClockError, ClockSample, TickClock, TimedCore};
 use crate::{Entry, LogError, RaftLog};
@@ -162,6 +169,70 @@ pub enum NodeError {
     /// The timeout profile's tick, of a node with two clocks.
     #[error("the node's clock: {0}")]
     Clock(#[from] ClockError),
+    /// Another membership than the one a node with a fixed one has.
+    #[error("the node's membership: {0}")]
+    Membership(#[from] MembershipFault),
+    /// The snapshot's consensus section, of a node with a fixed
+    /// membership.
+    #[error("the consensus section of the snapshot at {index}: {problem}")]
+    Section {
+        /// The snapshot's index.
+        index: u64,
+        /// What is wrong with it.
+        problem: SectionProblem,
+    },
+    /// The log lost its beginning, which a node that keeps the whole log
+    /// never removes.
+    #[error("the log starts at {first_index} and is not whole")]
+    NotWhole {
+        /// Its first index.
+        first_index: u64,
+    },
+}
+
+/// Why a node that ran went down.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum NodeFault {
+    /// The log or the hard state could not be made durable.
+    #[error("the node's storage failed: {0:?}")]
+    Storage(DriveError),
+    /// A snapshot could not be written, of a node with a fixed
+    /// membership. It may be published or not: an open tells.
+    #[error("the node's snapshot failed: {0}")]
+    Snapshot(SnapshotError),
+    /// An append carried another membership.
+    #[error("the node's membership: {0}")]
+    Membership(MembershipFault),
+}
+
+/// A snapshot that was not taken: the service's parts do not fit their
+/// capacity. The last snapshot stays, and the log stays whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SnapshotRefused {
+    /// The index it was to be taken at.
+    pub index: u64,
+    /// Why.
+    pub error: ComposeError,
+    /// The bytes the parts had asked for when one was refused: the state
+    /// is at least that large.
+    pub asked: u64,
+    /// The log's bytes since the last snapshot, then.
+    since: u64,
+}
+
+/// What the last opening of the snapshot store found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SnapshotRecovery {
+    /// Ids of unpublished or purged snapshots removed.
+    pub removed: Vec<u64>,
+    /// Published snapshots that no longer read whole: not used.
+    pub damaged: Vec<SnapshotInfo>,
+    /// Published snapshots with a section this build does not know: not
+    /// used.
+    pub unknown: Vec<SnapshotInfo>,
 }
 
 /// What [`ClusterNode::open`] reopens beside the log: the snapshot store
@@ -418,6 +489,24 @@ struct Snapshots<D: Disk + Clone> {
     config: SnapshotConfig,
     /// The service's parts, allocated once and reused.
     parts: ServiceSnapshot,
+    recovery: SnapshotRecovery,
+}
+
+/// Opens a snapshot store, with what the opening found.
+fn open_store<D: Disk + Clone>(
+    (disk, dir): (D, &Path),
+    geometry: Geometry,
+    config: SnapshotConfig,
+) -> Result<(SnapshotStore<D>, SnapshotRecovery), SnapshotError> {
+    let opened = SnapshotStore::open(disk, dir, geometry, config)?;
+    Ok((
+        opened.store,
+        SnapshotRecovery {
+            removed: opened.removed,
+            damaged: opened.damaged,
+            unknown: opened.unknown,
+        },
+    ))
 }
 
 /// The Archive's hold as the log reads it: none without a source.
@@ -539,6 +628,14 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     outcomes: Vec<(u64, Option<Answer>)>,
     /// Why the container stopped, if it did.
     halted: Option<ApplyError>,
+    /// The one membership of a node that takes no other and keeps its
+    /// whole log ([`crate::persistent`]). `None` for every other node.
+    fixed: Option<Membership>,
+    /// Why it went down, if it did.
+    stopped: Option<NodeFault>,
+    /// The last snapshot due and not taken, of a node with a fixed
+    /// membership.
+    snapshot_refused: Option<SnapshotRefused>,
     /// Whether it records every applied entry's kind and outcome (a
     /// harness's observation; off by default: it grows without bound).
     records: bool,
@@ -654,7 +751,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             service,
             config,
             storage,
-            Start::Harness,
+            (Start::Harness, None),
         )
     }
 
@@ -665,7 +762,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         service: S,
         config: ContainerConfig,
         storage: Storage<'_>,
-        start: Start<C>,
+        (start, fixed): (Start<C>, Option<Membership>),
     ) -> Result<Self, NodeError> {
         let container = ServiceContainer::new(service.clone(), config)?;
         let mut node = Self::down(
@@ -676,11 +773,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             config,
             start,
         );
+        node.fixed = fixed;
         node.hold = storage.hold;
         if let Some((snapshots, config, parts)) = storage.snapshots {
             node = node.with_snapshots(snapshots, config, parts)?;
         }
-        node.start()?;
+        node.start_opened()?;
         Ok(node)
     }
 
@@ -730,6 +828,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             identities: Vec::new(),
             outcomes: Vec::new(),
             halted: None,
+            fixed: None,
+            stopped: None,
+            snapshot_refused: None,
             ready: ReadyBuf::default(),
             fault: DriveFault::None,
             early: 0,
@@ -794,12 +895,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         config: SnapshotConfig,
         parts: ServiceSnapshot,
     ) -> Result<Self, NodeError> {
-        let store = SnapshotStore::open(self.disk.clone(), dir, self.geometry, config)?.store;
+        let (store, recovery) = open_store((self.disk.clone(), dir), self.geometry, config)?;
         self.snapshots = Some(Snapshots {
             store,
             dir: dir.to_path_buf(),
             config,
             parts,
+            recovery,
         });
         Ok(self)
     }
@@ -1092,6 +1194,26 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     #[must_use]
     pub fn halted(&self) -> Option<ApplyError> {
         self.halted
+    }
+
+    /// Why it went down, if a failure or a refusal did it. A restart that
+    /// works clears it.
+    #[must_use]
+    pub fn stopped(&self) -> Option<&NodeFault> {
+        self.stopped.as_ref()
+    }
+
+    /// The last snapshot that was due and did not fit, of a node with a
+    /// fixed membership, until one is taken.
+    #[must_use]
+    pub fn snapshot_refused(&self) -> Option<SnapshotRefused> {
+        self.snapshot_refused
+    }
+
+    /// What the last opening of its snapshot store found.
+    #[must_use]
+    pub fn snapshot_recovery(&self) -> Option<&SnapshotRecovery> {
+        self.snapshots.as_ref().map(|snapshots| &snapshots.recovery)
     }
 
     /// The core, while up.
@@ -1444,6 +1566,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         // A failed persistence stops the node until a restart, as for
         // `ServerNode`; what it committed before still applies.
         let failed = driven.is_err();
+        if let Err(error) = driven {
+            self.stopped = Some(NodeFault::Storage(error));
+        }
         // A released hold (R-CORE-4 hook 2): what waited applies first, in
         // order, before what this duty committed.
         #[cfg(feature = "sim-hooks")]
@@ -1467,7 +1592,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.spare = spare;
         if !failed {
             self.compact(&mut core, &mut log);
-            self.running = Some((core, log));
+            if self.stopped.is_none() {
+                self.running = Some((core, log));
+            }
         }
         for to in snapshot_to {
             self.send_snapshot(to, out);
@@ -1505,6 +1632,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// is due ([`SnapshotConfig::due`]: entries or log bytes applied since
     /// the base), then purges the log below [`SnapshotConfig::log_floor`]
     /// unless the Archive holds it, and tells the core.
+    ///
+    /// A node with a fixed membership purges nothing, and a snapshot that it
+    /// cannot write stops it. One that the service's parts do not fit is
+    /// reported, and tried again after another interval of the policy.
     fn compact(&mut self, core: &mut C, log: &mut RaftLog<D>) {
         let (Some(snapshots), Some(applied)) = (self.snapshots.as_mut(), self.container.applied())
         else {
@@ -1530,31 +1661,62 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             }
         }
         self.since = (applied, bytes);
-        if !snapshots.config.due(entries, bytes) {
+        if !snapshots.config.due(entries, bytes)
+            || self.snapshot_refused.is_some_and(|refused| {
+                !snapshots.config.due(
+                    applied.saturating_sub(refused.index),
+                    bytes.saturating_sub(refused.since),
+                )
+            })
+        {
             return;
         }
         let Some(term) = log.term(applied) else {
             return;
         };
-        let Ok(composed) = self.container.snapshot(&mut snapshots.parts) else {
-            return;
+        let composed = match self.container.snapshot(&mut snapshots.parts) {
+            Ok(composed) => composed,
+            Err(error) => {
+                if self.fixed.is_some() {
+                    self.snapshot_refused = Some(SnapshotRefused {
+                        index: applied,
+                        error,
+                        asked: snapshots.parts.asked(),
+                        since: bytes,
+                    });
+                }
+                return;
+            }
         };
-        let configuration = self.configuration.as_deref().unwrap_or_default();
+        let fixed = self.fixed.map(|own| MembershipEntry(own).to_vec());
+        let configuration = fixed
+            .as_deref()
+            .or(self.configuration.as_deref())
+            .unwrap_or_default();
         let mut sections = composed.sections();
         sections.push(Section::new(
             SectionKind::Consensus,
             CONSENSUS_SECTION_VERSION,
             configuration,
         ));
-        if snapshots.store.write(applied, term, &sections).is_err() {
+        sections.sort_unstable_by_key(|section| section_order(section.kind, section.version));
+        if let Err(error) = snapshots.store.write(applied, term, &sections) {
+            if self.fixed.is_some() {
+                self.stopped = Some(NodeFault::Snapshot(error));
+            }
             return;
         }
+        self.snapshot_refused = None;
         let base = SnapshotBase {
             index: applied,
             term,
         };
         self.base = Some(base);
         self.since = (applied, 0);
+        if self.fixed.is_some() {
+            let _ = core.compacted(base, &mut LogView::new(log).with_base(Some(base)));
+            return;
+        }
         // Below the oldest kept snapshot, but the allowance's bytes.
         let oldest = snapshots
             .store
@@ -1580,8 +1742,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     }
 
     /// Sends `to` its latest snapshot, which its core asked for.
+    /// None from a node with a fixed membership, whose log holds every
+    /// entry that a follower can ask for.
     fn send_snapshot(&self, to: NodeId, out: &mut Outbox<Delivery<C::Message>>) {
-        if let Some((base, sections)) = self.latest_snapshot() {
+        if self.fixed.is_none()
+            && let Some((base, sections)) = self.latest_snapshot()
+        {
             out.push((to, Delivery::Snapshot { base, sections }));
         }
     }
@@ -1633,6 +1799,14 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         // again, and the same snapshot installs once the hold clears.
         let hold = Hold(self.hold.as_deref());
         if hold.hold_state() != HoldState::None {
+            return true;
+        }
+        // Two would leave the choice to their order, which publishing
+        // changes: this node and its restart could take different ones.
+        let mut consensus = sections
+            .iter()
+            .filter(|section| section.kind == SectionKind::Consensus);
+        if consensus.nth(1).is_some() {
             return true;
         }
         let Some(container) = ServiceContainer::new(self.fresh.clone(), self.config)
@@ -1835,30 +2009,47 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let _ = self.start();
     }
 
-    /// Opens the snapshot store and the log, restores the container from
-    /// the snapshot the log stands on, recovers the core and rebuilds the
-    /// container from the entries it hands out again.
+    /// Opens the snapshot store again, then as [`Self::start_opened`].
     fn start(&mut self) -> Result<(), NodeError> {
         if let Some(snapshots) = self.snapshots.as_mut() {
             // A store a crash cut short reopens without what it left
             // unpublished.
-            snapshots.store = SnapshotStore::open(
-                self.disk.clone(),
-                &snapshots.dir,
+            (snapshots.store, snapshots.recovery) = open_store(
+                (self.disk.clone(), &snapshots.dir),
                 self.geometry,
                 snapshots.config,
-            )?
-            .store;
+            )?;
         }
+        self.start_opened()
+    }
+
+    /// The log, opened. A node with a fixed membership checks what it holds
+    /// before the open writes anything.
+    fn open_log(&self) -> Result<RaftLog<D>, NodeError> {
         let store = self.snapshots.as_ref().map(|snapshots| &snapshots.store);
-        let opened = RaftLog::open_with_under(
-            self.disk.clone(),
-            &self.dir,
-            self.geometry,
-            store,
-            &Hold(self.hold.as_deref()),
-        )?;
-        let mut log = opened.log;
+        let disk = self.disk.clone();
+        let hold = Hold(self.hold.as_deref());
+        let Some(own) = self.fixed else {
+            let opened = RaftLog::open_with_under(disk, &self.dir, self.geometry, store, &hold)?;
+            return Ok(opened.log);
+        };
+        let mut whole = WholeLog::new(own);
+        match RaftLog::open_admitted(disk, &self.dir, self.geometry, store, &hold, &mut whole) {
+            Ok(opened) => Ok(opened.log),
+            Err(error) => Err(match whole.refused {
+                Some(LogRefused::Purged { first_index }) => NodeError::NotWhole { first_index },
+                Some(LogRefused::Membership(fault)) => fault.into(),
+                None => error.into(),
+            }),
+        }
+    }
+
+    /// Opens the log beside the snapshot store that is open, restores the
+    /// container from the snapshot the log stands on, recovers the core and
+    /// rebuilds the container from the entries it hands out again.
+    fn start_opened(&mut self) -> Result<(), NodeError> {
+        let mut log = self.open_log()?;
+        let store = self.snapshots.as_ref().map(|snapshots| &snapshots.store);
         let mut container = ServiceContainer::new(self.fresh.clone(), self.config)?;
         // The snapshot the log stands on: the newest its commit reaches.
         // One past the commit is an install a crash cut short.
@@ -1880,6 +2071,16 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let mut base = None;
         let mut configuration = None;
         if let Some((info, sections)) = active {
+            // Before the service sees any of it.
+            if let Some(own) = self.fixed {
+                check_sections(own, info.index, &sections).map_err(|fault| match fault {
+                    SectionFault::Bad(problem) => NodeError::Section {
+                        index: info.index,
+                        problem,
+                    },
+                    SectionFault::Membership(fault) => fault.into(),
+                })?;
+            }
             container.restore(info.index, &sections)?;
             base = Some(SnapshotBase {
                 index: info.index,
@@ -1907,6 +2108,8 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.guard_bounds_proposed = false;
         self.deferred.clear();
         self.halted = None;
+        self.stopped = None;
+        self.snapshot_refused = None;
         if self.guards {
             self.guard_changes = vec![self.installed()];
         }
@@ -1936,9 +2139,18 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if let Some((_, log)) = self.running.as_mut() {
             // The log's seal duty (karyos#1050 review): a committed tail
             // waits at most its seal interval unsealed. A failed seal
-            // poisons the log; the next drive stops the server.
+            // poisons the log; the next drive stops the server, and a node
+            // with a fixed membership stops here, with the cause: it may
+            // have nothing more to write.
             log.set_seal_interval(self.seal_interval);
-            let _ = log.tick(now);
+            if let Err(error) = log.tick(now)
+                && self.fixed.is_some()
+            {
+                self.stopped = Some(NodeFault::Storage(DriveError::Log(error)));
+                self.running = None;
+                self.duty(out);
+                return;
+            }
         }
         self.propose_due(now, event_time);
         // The registrations held for the bounds go once they apply.
@@ -2070,9 +2282,95 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
             service,
             config.container,
             storage,
-            Self::start(config),
+            (Self::start(config), None),
         )?;
         Ok(Self { node, clock })
+    }
+
+    /// As [`TimedNode::create`], with `own` as its fixed membership.
+    pub(crate) fn create_fixed(
+        (id, own): (NodeId, (Vec<NodeId>, Membership)),
+        (disk, dir): (D, &Path),
+        geometry: Geometry,
+        service: S,
+        config: &TimedConfig,
+    ) -> Result<Self, NodeError> {
+        let (peers, own) = own;
+        let mut created = Self::create(id, peers, (disk, dir), geometry, service, config)?;
+        created.node.fixed = Some(own);
+        Ok(created)
+    }
+
+    /// As [`TimedNode::open`], with `own` as its fixed membership.
+    pub(crate) fn open_fixed(
+        (id, own): (NodeId, (Vec<NodeId>, Membership)),
+        (disk, dir): (D, &Path),
+        geometry: Geometry,
+        service: S,
+        config: &TimedConfig,
+        storage: Storage<'_>,
+    ) -> Result<Self, NodeError> {
+        let (peers, own) = own;
+        let clock = Self::check(id, &peers, config)?;
+        let node = ClusterNode::open_with(
+            (id, peers),
+            (disk, dir),
+            geometry,
+            service,
+            config.container,
+            storage,
+            (Self::start(config), Some(own)),
+        )?;
+        Ok(Self { node, clock })
+    }
+
+    /// All that a start can refuse of `config` alone.
+    pub(crate) fn validate(
+        id: NodeId,
+        peers: &[NodeId],
+        service: S,
+        config: &TimedConfig,
+    ) -> Result<(), NodeError> {
+        let _ = Self::check(id, peers, config)?;
+        let _ = ServiceContainer::new(service, config.container)?;
+        Ok(())
+    }
+
+    /// The first index, the number of entries and the bytes of its log,
+    /// from memory; `None` while it is down.
+    pub(crate) fn log_extent(&self) -> Option<(u64, u64, u64)> {
+        let (_, log) = self.node.running.as_ref()?;
+        let first = log.first_index();
+        let entries = log.next_index().unwrap_or(u64::MAX).saturating_sub(first);
+        Some((
+            first,
+            entries,
+            log.written().saturating_sub(log.store_start()),
+        ))
+    }
+
+    /// As [`Self::deliver`] for a node with a fixed membership: an append
+    /// with another one stops the node, and the core gets none of it. An
+    /// append of an earlier term is the core's to refuse.
+    pub(crate) fn deliver_fixed(
+        &mut self,
+        from: NodeId,
+        message: TimedMessage,
+        out: &mut Outbox<TimedMessage>,
+    ) {
+        if let (Delivery::Core(core), Some(own), Some((running, _))) =
+            (&message, self.node.fixed, self.node.running.as_ref())
+            && core
+                .append_term()
+                .is_some_and(|term| term >= running.term())
+            && let Err(fault) = check_entries(own, &core.entries)
+        {
+            self.node.stopped = Some(NodeFault::Membership(fault));
+            self.node.running = None;
+            self.node.duty(out);
+            return;
+        }
+        self.deliver(from, message, out);
     }
 
     /// The clock of `config`, once the core takes its configuration.
@@ -2209,17 +2507,18 @@ fn durable(release: &Release) -> bool {
         && (release.needs_state.is_none() || release.needs_state == release.stored_state)
 }
 
-/// The core's configuration entry a snapshot's consensus section holds:
-/// none when it is empty or missing (the bootstrap configuration).
 /// Publishes a leader's snapshot at `base` from its `sections`, keeping
 /// the kept snapshot `pin` from the purge (the one the node stands on
-/// until the new one is installed). An unfinished one is abandoned.
+/// until the new one is installed). An unfinished one is abandoned. The
+/// sections are written in this build's order, whatever order they came in.
 fn publish<D: Disk + Clone>(
     store: &mut SnapshotStore<D>,
     base: SnapshotBase,
     sections: &[SectionRead],
     pin: Option<u64>,
 ) -> Result<SnapshotInfo, SnapshotError> {
+    let mut sections: Vec<&SectionRead> = sections.iter().collect();
+    sections.sort_unstable_by_key(|section| section_order(section.kind, section.version));
     let mut pending = store.begin(base.index, base.term)?;
     let written = sections.iter().try_for_each(|section| {
         let length = u64::try_from(section.bytes.len()).map_err(|_| SnapshotError::Failed)?;
@@ -2234,6 +2533,8 @@ fn publish<D: Disk + Clone>(
     store.publish_sealed(sealed, pin)
 }
 
+/// The core's configuration entry a snapshot's consensus section holds:
+/// none when it is empty or missing (the bootstrap configuration).
 fn consensus_section(sections: &[SectionRead]) -> Option<Vec<u8>> {
     sections
         .iter()

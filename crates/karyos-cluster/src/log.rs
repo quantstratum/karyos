@@ -476,6 +476,17 @@ pub enum LogError {
     /// [`RaftLog::create`] found a log, or what is left of one.
     #[error("a log, or what is left of one, is already there")]
     Exists,
+    /// The log's owner refuses what the log holds
+    /// ([`crate::persistent`]): nothing was written.
+    #[error("the log's owner refuses what it holds")]
+    NotAdmitted,
+    /// The records of a log that lost its beginning, or never started at 1,
+    /// where the owner asks for a whole one.
+    #[error("the log's records are of a log from {first_index} that is not whole")]
+    NotWhole {
+        /// The first index they name.
+        first_index: u64,
+    },
     /// The first-index file is missing or not one this version wrote.
     #[error("the first-index file is missing or invalid")]
     FirstIndex,
@@ -665,6 +676,116 @@ pub struct Opened<D: Disk + Clone> {
     /// reopened [`RaftLog::last_index`] is what was kept, above the
     /// watermark either way.
     pub cut: Option<u64>,
+}
+
+/// What a log's owner checks as the log opens, before the open writes
+/// anything. A refusal is [`LogError::NotAdmitted`].
+pub(crate) trait Admission {
+    /// The first index and A2's first position, both as the open would
+    /// leave them.
+    fn log(&mut self, first_index: u64, start: u64) -> bool;
+    /// An entry that the open would keep, committed or not.
+    fn entry(&mut self, index: u64, payload: &[u8]) -> bool;
+}
+
+/// Takes every log.
+struct AnyLog;
+
+impl Admission for AnyLog {
+    fn log(&mut self, _: u64, _: u64) -> bool {
+        true
+    }
+
+    fn entry(&mut self, _: u64, _: &[u8]) -> bool {
+        true
+    }
+}
+
+/// A record of the log as its owner finds it before any open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// No such file.
+    Missing,
+    /// What [`RaftLog::create`] writes for a log from index 1.
+    Created,
+    /// Anything else.
+    Other,
+}
+
+/// The origin record of `dir`, read only.
+pub(crate) fn find_origin<D: Disk>(disk: &mut D, dir: &Path) -> std::io::Result<Found> {
+    Ok(match file::read(disk, dir, ORIGIN_FILE, ORIGIN_LEN)? {
+        Read::Missing => Found::Missing,
+        Read::Bytes(bytes) if bytes == encode_origin(1, None) => Found::Created,
+        Read::Bytes(_) | Read::TooLong(_) => Found::Other,
+    })
+}
+
+/// Whether the first-index and origin records of `dir` are those of a log
+/// that starts at 1 and lost nothing, read only.
+///
+/// # Errors
+///
+/// [`LogError::NotWhole`], [`LogError::FirstIndex`] for a record that is
+/// missing or not one this version wrote, or the disk's error.
+pub(crate) fn check_whole<D: Disk>(disk: &mut D, dir: &Path) -> Result<(), LogError> {
+    let Read::Bytes(first) = file::read(disk, dir, FIRST_INDEX_FILE, INSTALLED_LEN)? else {
+        return Err(LogError::FirstIndex);
+    };
+    let (first_index, base_term) = decode_first(&first).ok_or(LogError::FirstIndex)?;
+    let Read::Bytes(origin) = file::read(disk, dir, ORIGIN_FILE, ORIGIN_LEN)? else {
+        return Err(LogError::FirstIndex);
+    };
+    let (origin, base) = decode_origin(&origin).ok_or(LogError::FirstIndex)?;
+    if first_index != 1 || base_term.is_some() || origin != 1 || base.is_some() {
+        return Err(LogError::NotWhole { first_index });
+    }
+    Ok(())
+}
+
+/// The watermark of `dir`, read only: [`Found::Created`] for an unset one,
+/// also when a crash cut its first write short, which leaves some of its
+/// bytes and zeros for the others. The log then never had an entry.
+pub(crate) fn find_mark<D: Disk>(disk: &mut D, dir: &Path) -> std::io::Result<Found> {
+    let mut created = [0u8; MARK_LEN];
+    if let Some(first) = created.first_chunk_mut::<{ mark::SLOT_LEN }>() {
+        *first = CREATED.1.encode();
+    }
+    Ok(match file::read(disk, dir, MARK_FILE, MARK_LEN)? {
+        Read::Missing => Found::Missing,
+        Read::Bytes(bytes)
+            if bytes
+                .iter()
+                .zip(&created)
+                .all(|(byte, created)| byte == created || *byte == 0) =>
+        {
+            Found::Created
+        }
+        Read::Bytes(_) | Read::TooLong(_) => Found::Other,
+    })
+}
+
+/// Whether the watermark and the hard state of `dir` read back, which
+/// [`RaftLog::open`] asks too: for an owner that asks before it opens
+/// anything else.
+///
+/// # Errors
+///
+/// [`LogError::Mark`], [`LogError::HardState`] or the disk's error.
+pub(crate) fn check_records<D: Disk>(disk: &mut D, dir: &Path) -> Result<(), LogError> {
+    match file::read(disk, dir, MARK_FILE, MARK_LEN)? {
+        Read::Bytes(bytes) if mark::newest(&bytes).is_some() => {}
+        _ => return Err(LogError::Mark),
+    }
+    match file::read(disk, dir, HARD_STATE_FILE, HARD_STATE_LEN)? {
+        Read::Missing => Ok(()),
+        Read::Bytes(bytes) => HardState::decode(&bytes)
+            .map(|_| ())
+            .map_err(LogError::HardState),
+        Read::TooLong(length) => Err(LogError::HardState(HardStateProblem::Length(
+            usize::try_from(length).unwrap_or(usize::MAX),
+        ))),
+    }
 }
 
 fn encode_origin(origin: u64, snapshot_base: Option<u64>) -> [u8; ORIGIN_LEN] {
@@ -880,11 +1001,29 @@ impl<D: Disk + Clone> RaftLog<D> {
     ///
     /// As [`RaftLog::open_with`], and [`LogError::ArchiveHeld`].
     pub fn open_with_under<E: Disk + Clone>(
+        disk: D,
+        dir: &Path,
+        geometry: Geometry,
+        snapshots: Option<&SnapshotStore<E>>,
+        hold: &impl HoldSource,
+    ) -> Result<Opened<D>, LogError> {
+        Self::open_admitted(disk, dir, geometry, snapshots, hold, &mut AnyLog)
+    }
+
+    /// [`RaftLog::open_with_under`] for an owner that checks the log
+    /// first: `admission` sees the log's start and every entry the open
+    /// would keep, and only then is anything written.
+    ///
+    /// # Errors
+    ///
+    /// As [`RaftLog::open_with_under`], and [`LogError::NotAdmitted`].
+    pub(crate) fn open_admitted<E: Disk + Clone>(
         mut disk: D,
         dir: &Path,
         geometry: Geometry,
         snapshots: Option<&SnapshotStore<E>>,
         hold: &impl HoldSource,
+        admission: &mut impl Admission,
     ) -> Result<Opened<D>, LogError> {
         let (first_index, base_term) =
             match file::read(&mut disk, dir, FIRST_INDEX_FILE, INSTALLED_LEN)? {
@@ -945,6 +1084,9 @@ impl<D: Disk + Clone> RaftLog<D> {
                 check_mark(mark.durable, None)?;
             }
             check_seals(&disk, dir, 0)?;
+            if !admission.log(first_index, 0) {
+                return Err(LogError::NotAdmitted);
+            }
             if let Some(commit) = hard_state.and_then(|state| state.commit)
                 && base.is_none_or(|base| commit > base)
             {
@@ -1002,6 +1144,9 @@ impl<D: Disk + Clone> RaftLog<D> {
         } else {
             first_index
         };
+        if !admission.log(first_index, kept.start) {
+            return Err(LogError::NotAdmitted);
+        }
         let walk = if stale {
             Walk {
                 entries: Vec::new(),
@@ -1014,6 +1159,7 @@ impl<D: Disk + Clone> RaftLog<D> {
                 (kept.start, kept.written),
                 (first_index, base_term),
                 geometry,
+                admission,
             )?
         };
         let last = index_after(first_index, walk.entries.len());
@@ -2386,12 +2532,13 @@ struct Walk {
 /// Walks the frames of `[start, written)`. A frame that runs past
 /// `written` is the torn tail when the log ends at a segment's end (A2
 /// splits a write only there); any other frame that is not the next one
-/// is [`LogError::Chain`].
+/// is [`LogError::Chain`]. `admission` sees each entry it keeps.
 fn walk<D: Disk>(
     reader: &mut RawReader<'_, D>,
     (start, written): (u64, u64),
     (first_index, base_term): (u64, Option<u64>),
     geometry: Geometry,
+    admission: &mut impl Admission,
 ) -> Result<Walk, LogError> {
     let mut entries = Vec::new();
     let mut position = start;
@@ -2458,6 +2605,9 @@ fn walk<D: Disk>(
                 last,
                 got: frame.term,
             }));
+        }
+        if !admission.entry(frame.index, &payload) {
+            return Err(LogError::NotAdmitted);
         }
         entries.push((position, frame.term));
         last_term = Some(frame.term);
