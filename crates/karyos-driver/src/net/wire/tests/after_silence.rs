@@ -222,25 +222,27 @@ fn a_destination_of_a_list_is_established_again_after_a_silence() {
     let net = channel.drivers[1].net.as_mut().unwrap();
     net.set_clock(stepped_clock::now);
     let mut flow = Flow::default();
-    flow.read(&mut channel.drivers[2]);
-    flow.read(&mut channel.drivers[1]);
+    flow.read(&mut channel.drivers[2], 0..=0);
+    flow.read(&mut channel.drivers[1], 0..=0);
     flow.limit = 32;
     assert!(channel.flow(&mut flow, |_| true), "{}", channel.state());
-    let (_, last) = flow.readers.pop().unwrap();
+    drop(flow.readers.pop());
 
     flow.limit += 32;
     stepped_clock::pass_liveness();
     let gone = channel.flow(&mut flow, |drivers| ended(drivers[1]) == 1);
     assert!(gone, "the other reads on: {}", channel.state());
     stepped_clock::pass_liveness();
+    // It joins at one of the messages sent while it comes back.
+    let join = flow.sent;
     flow.limit += 32;
     let back = channel.flow(&mut flow, |drivers| images(drivers[1]) == 1);
     assert!(back, "the other reads on: {}", channel.state());
 
-    flow.read(&mut channel.drivers[1]);
+    let join = join..=flow.sent;
+    flow.read(&mut channel.drivers[1], join);
     flow.limit += 32;
     assert!(channel.flow(&mut flow, |_| true), "{}", channel.state());
-    assert!(flow.readers[1].1 > last);
     assert_eq!(ended(&channel.drivers[2]), 0, "the other goes on");
 }
 
@@ -554,10 +556,9 @@ fn a_registered_subscription_is_established_again_after_a_silence() {
         let mut challenged = role.pairs_sent();
         challenged.dedup();
         assert_eq!(challenged.len(), round + 1, "{challenged:?}");
-        // Its messages follow those of the image before it.
-        let last = flow.readers.pop().and_then(|(_, next)| next);
-        assert_eq!(last.unwrap_or(0), flow.sent);
-        flow.read(drivers[0]);
+        // Its first message is the one the image before it expected next.
+        let next = flow.readers.pop().map_or(0..=0, |(_, next)| next);
+        flow.read(drivers[0], next);
         flow.limit += 32;
         let delivered = pump(&mut drivers, |_| {
             flow.turn(&mut lane);
@@ -593,7 +594,7 @@ fn two_subscriptions_share_one_window_and_one_image() {
     let mut drivers = [&mut subscriber, &mut publisher];
     assert!(pump(&mut drivers, |drivers| images(drivers[0]) == 1));
     let mut flow = Flow::default();
-    flow.read(drivers[0]);
+    flow.read(drivers[0], 0..=0);
     for _ in 0..2 {
         flow.limit += 32;
         assert!(pump(&mut drivers, |_| {
@@ -608,6 +609,57 @@ fn two_subscriptions_share_one_window_and_one_image() {
         // The second round has one subscription left.
         let _ = drivers[0].remove_network_subscription(first).unwrap();
     }
+}
+
+/// Two receiver ids of one process at one publication, on two endpoints: the
+/// first has an image of its own with one path, and the second none, which is
+/// counted. Once the first is gone, the second has its image.
+#[test]
+fn two_receiver_ids_of_a_process_never_share_an_image() {
+    let (channel, second) = (channel_key(3, STREAM), second_pairwise());
+    let files = [
+        ("3-1.key", channel.as_str()),
+        ("9-1.key", PAIRWISE),
+        ("29-1.key", second.as_str()),
+    ];
+    let (mut subscriber, _receiver_keys) = keyed(&files);
+    let receivers = [(9, RECEIVER), (SECOND_KEY, SECOND)];
+    let addresses = [(); 2].map(|()| SocketAddr::new(LOOPBACK, crate::test_ports::test_port()));
+    let mut added = Vec::new();
+    for (receiver, address) in receivers.iter().zip(addresses) {
+        let udp = channel_to(&format!("endpoint={address}"), &[*receiver]);
+        let one = subscriber.add_network_subscription_as(STREAM, &udp, identity(receiver.1));
+        added.push(one.unwrap());
+    }
+    let (mut publisher, _keys) = keyed(&files);
+    let list = format!("destinations={};{}", addresses[0], addresses[1]);
+    let _ = publisher
+        .add_network_publication(aggregate(STREAM), &channel_to(&list, &receivers))
+        .unwrap();
+    for driver in [&mut subscriber, &mut publisher] {
+        driver.net.as_mut().unwrap().set_clock(stepped_clock::now);
+    }
+    let counters = |driver: &EmbeddedDriver| {
+        let net = driver.net.as_ref().unwrap();
+        net.receiver_counters().unwrap()
+    };
+    let mut drivers = [&mut subscriber, &mut publisher];
+    let refused = pump(&mut drivers, |drivers| {
+        images(drivers[0]) == 1 && counters(drivers[0]).setup_other_receiver > 3
+    });
+    assert!(refused, "{:?}", counters(drivers[0]));
+    assert_eq!(counters(drivers[0]).paths_bound, 0);
+    let first = receiver(drivers[0]).image_boot_ids()[0].1;
+    // Which of the two was first is not decided.
+    let of = receiver(drivers[0]).image_receiver_ids()[0];
+    let at = receivers.iter().position(|(_, id)| *id == of).unwrap();
+    assert!(drivers[0].remove_network_subscription(added[at]).unwrap());
+    assert!(pump(&mut drivers, |drivers| ended(drivers[0]) == 1));
+    stepped_clock::pass_liveness();
+    assert!(pump(&mut drivers, |drivers| images(drivers[0]) == 1));
+    let role = receiver(drivers[0]);
+    assert_eq!(role.image_receiver_ids(), [receivers[1 - at].1]);
+    assert_ne!(role.image_boot_ids()[0].1, first);
 }
 
 /// While no random numbers come, no window opens; that is counted. An image
@@ -646,7 +698,7 @@ fn an_image_goes_on_while_no_random_numbers_come() {
     let mut drivers = [&mut subscriber, &mut publisher, &mut second];
     assert!(pump(&mut drivers, |drivers| images(drivers[0]) == 1));
     let mut flow = Flow::default();
-    flow.read(drivers[0]);
+    flow.read(drivers[0], 0..=0);
     let missing = |driver: &mut EmbeddedDriver| receiver(driver).session_counters().no_random;
     let before = missing(drivers[0]);
     let asked = receiver(drivers[0]).pairs_sent();

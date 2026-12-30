@@ -308,19 +308,23 @@ struct Flow {
     sent: u32,
     /// Messages are sent up to this one, one in each turn.
     limit: u32,
-    /// Each reader and the message it expects: the first one it reads, then
-    /// each next one, so none is missed and none comes twice.
-    readers: Vec<(karyos_client::aggregate::AggregateSubscription, Option<u32>)>,
+    /// Each reader and the message it expects: one of its join boundary at
+    /// first, then the next one, so none is missed and none comes twice.
+    readers: Vec<(
+        karyos_client::aggregate::AggregateSubscription,
+        std::ops::RangeInclusive<u32>,
+    )>,
 }
 
 impl Flow {
-    /// Reads the present image of `STREAM` on `driver` too, from now on.
-    fn read(&mut self, driver: &mut EmbeddedDriver) {
+    /// Reads the present image of `STREAM` on `driver` too. Its first message
+    /// is one of `from`: the image joined there.
+    fn read(&mut self, driver: &mut EmbeddedDriver, from: std::ops::RangeInclusive<u32>) {
         let image = driver.network_image(STREAM, 1).unwrap();
         let reader = driver
             .subscribe_aggregate(&image, karyos_sys::log_buffer::Role::Optional)
             .unwrap();
-        self.readers.push((reader, None));
+        self.readers.push((reader, from));
     }
 
     fn turn(&mut self, lane: &mut karyos_client::ClientPublication) {
@@ -334,8 +338,8 @@ impl Flow {
             let _ = reader.poll(
                 |bytes, _, _| {
                     let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-                    assert_eq!(index, next.unwrap_or(index), "in order, exactly once");
-                    *next = Some(index + 1);
+                    assert!(next.contains(&index), "{index} is not of {next:?}");
+                    *next = index + 1..=index + 1;
                 },
                 karyos_protocol::lanes::drr::Budget {
                     work: 256,
@@ -347,8 +351,8 @@ impl Flow {
 
     /// Whether every message was sent and every reader has the last one.
     fn complete(&self) -> bool {
-        let read = |next: &Option<u32>| *next == Some(self.limit);
-        self.sent == self.limit && self.readers.iter().all(|(_, next)| read(next))
+        let all = self.limit..=self.limit;
+        self.sent == self.limit && self.readers.iter().all(|(_, next)| *next == all)
     }
 }
 

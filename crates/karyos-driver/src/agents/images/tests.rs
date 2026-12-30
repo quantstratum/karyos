@@ -4012,6 +4012,77 @@ fn a_later_path_binds_and_keeps_the_image() {
     rig.until(true, |rig| !rig.agents.receiver.role.has_image(slot));
 }
 
+/// An authenticated image is of one receiver id (karyos#1776): the
+/// publication's announcement at an endpoint subscribed as another receiver,
+/// and its answer there, bind no path, though there is room for one. Each is
+/// counted. The same receiver has its path there.
+#[test]
+fn an_image_is_not_shared_with_another_receiver_id() {
+    use crate::agents::roles::receive_auth::SubscriptionAuth;
+    use karyos_protocol::network::{ChallengeBlock, Control, SetupAnswer};
+
+    for (receiver_id, paths) in [(78, 1), (77, 2)] {
+        let (mut rig, b, channel) = authenticated_rig();
+        let slot = established(&mut rig);
+        let b2 = rig.second_path(
+            &Setup {
+                identity: Some(crate::membership::ReceiverIdentity {
+                    receiver_id: core::num::NonZeroU64::new(receiver_id).unwrap(),
+                    group_tag: 0,
+                }),
+                reliable: true,
+                ..Setup::default()
+            },
+            announce(65_536),
+            None,
+        );
+        let (_, pairwise) = auth_keys(receiver_id);
+        let auth = SubscriptionAuth::new(b2, alias(), &channel, &pairwise, receiver_id).unwrap();
+        rig.agents.receiver.role.authenticate_subscription(auth);
+        let source = rig.endpoints.local_address(rig.publisher).unwrap();
+        let verified = |rig: &mut Rig, control: Control| {
+            let (receiver, now) = (&mut rig.agents.receiver, rig.now);
+            receiver
+                .role
+                .inject_verified(&receiver.sessions, b2, source, control, now);
+        };
+        let refused = |rig: &Rig| rig.agents.receiver.counters().setup_other_receiver;
+        verified(&mut rig, Control::SetupAnnounce(announce(65_536)));
+        assert_eq!(refused(&rig), u64::from(paths == 1), "the announcement");
+        let asked = rig.agents.receiver.role.posted_challenges().iter();
+        let challenge = asked.rev().find_map(|(at, control)| match control {
+            Control::Challenge(challenge) if *at == b2 => Some(challenge.challenge),
+            _ => None,
+        });
+        assert_eq!(challenge.is_some(), paths == 2);
+        let answer = SetupAnswer {
+            alias: alias(),
+            identity: identity(),
+            term: term(65_536),
+            challenge: challenge.unwrap_or(ChallengeBlock {
+                receiver_boot_id: [1, 2],
+                nonce: [3, 4],
+            }),
+            joins: Lanes::new(&[0, 0]).unwrap(),
+        };
+        verified(&mut rig, Control::SetupAnswer(answer));
+        assert_eq!(refused(&rig), 2 * u64::from(paths == 1), "the answer");
+        assert_eq!(rig.agents.receiver.role.live_paths(slot), paths);
+        if paths == 2 {
+            continue;
+        }
+        // Its data there asks for no setup.
+        let (receiver, now) = (&mut rig.agents.receiver, rig.now);
+        let data = [0; 32];
+        receiver
+            .role
+            .inject_data(&receiver.sessions, b2, source, alias(), &data, now);
+        assert_eq!(refused(&rig), 3, "the data");
+        let asked = rig.agents.receiver.role.posted_challenges();
+        assert!(asked.iter().all(|(at, _)| *at == b), "{asked:?}");
+    }
+}
+
 /// rp-w1, RP-1: a later path whose announcement does not match the
 /// image (another lane count) binds nothing: the image keeps one path.
 #[test]
@@ -10425,6 +10496,18 @@ fn a_generation_change_ends_an_image_that_waits_for_its_installation() {
         !rig.agents.receiver.role.image_boot_ids().is_empty()
     });
     assert_eq!(refused(&rig), 1);
+    // The one it was asked with before is no image, not for a moment.
+    let sessions = rig.agents.receiver.role.session_counters();
+    assert_eq!((sessions.installed, sessions.retired), (1, 0));
+    assert_eq!(rig.images.counters().installed, 1);
+    assert!(
+        matches!(
+            rig.events.as_slice(),
+            [ImageEvent::Released { .. }, ImageEvent::Installed { .. }]
+        ),
+        "{:?}",
+        rig.events
+    );
     let images = rig.agents.receiver.role.image_boot_ids();
     assert!(
         asked.iter().all(|(_, boot_id, _)| *boot_id != images[0].1),

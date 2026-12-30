@@ -3214,6 +3214,50 @@ fn a_rate_limited_solicit_leaves_no_entry() {
     assert_eq!((counters.solicits, counters.solicits_withdrawn), (2, 0));
 }
 
+/// The open SOLICIT of a removed subscription ends with it (karyos#1776):
+/// nothing is retried. A new subscription asks at once.
+#[test]
+fn a_removed_subscription_ends_its_solicit() {
+    use super::super::AgentCommand;
+
+    let (sender, mut receiver) = super::roles(&AgentConfig::default()).unwrap();
+    let (sessions, _link) = event_ring();
+    let subscription = (EndpointId(1), 6, 1 << 20, true, false);
+    receiver.subscriptions.push(subscription);
+    let source: SocketAddr = "10.0.0.9:5000".parse().unwrap();
+    let sent = || {
+        let mut count = 0;
+        while let Ok(Some(_)) = sender.from_receiver.try_take() {
+            count += 1;
+        }
+        count
+    };
+    let bytes = [0u8; 32];
+    receiver.inject_data(&sessions, EndpointId(1), source, alias(), &bytes, 1);
+    assert_eq!(sent(), 1);
+    let (replies, _keep) =
+        super::super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
+    let _ = receiver.command(AgentCommand::<Os>::RemoveSubscription {
+        reply: replies.reserve().unwrap(),
+        endpoint: EndpointId(1),
+        stream_id: 6,
+    });
+    for at in 1..8 {
+        assert_eq!(receiver.retry_solicits(&sessions, at * 500_000_000), 0);
+    }
+    assert_eq!(sent(), 0);
+    receiver.subscriptions.push(subscription);
+    receiver.inject_data(
+        &sessions,
+        EndpointId(1),
+        source,
+        alias(),
+        &bytes,
+        4_000_000_000,
+    );
+    assert_eq!(sent(), 1);
+}
+
 /// Mutants of the #275 review: DATA solicits only on a subscribed stream
 /// and from an answerable source (no entry at all otherwise), and a
 /// solicited answer cannot size an image above the subscription's term

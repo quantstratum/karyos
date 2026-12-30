@@ -359,6 +359,11 @@ pub struct ReceiverCounters {
     /// SETUP ANNOUNCEs or ANSWERs of an incarnation this receiver
     /// aborted, refused before any challenge (H8 RCV-4).
     pub setup_after_abort: u64,
+    /// SETUP ANNOUNCEs, ANSWERs and DATA with no binding, of an authenticated
+    /// publication that another receiver id of this process has an image of:
+    /// refused or not asked for, since a process has one image of a
+    /// publication, of one receiver id.
+    pub setup_other_receiver: u64,
     /// Applied SESSION_ABORTs whose reason is unknown here (or 6, never
     /// sent): applied all the same, reported as unknown.
     pub aborts_unknown_reason: u64,
@@ -3062,6 +3067,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
                     self.registering
                         .retain(|key| (key.endpoint, key.stream_id) != (endpoint, stream_id));
+                    self.sessions.withdraw_solicits_of(endpoint, stream_id);
                     self.unsubscribed = true;
                 }
                 if let Some(index) = self
@@ -3589,6 +3595,22 @@ impl<T: StreamTerms> ReceiverRole<T> {
             work: 0,
         };
         intake.control(source, control);
+    }
+
+    /// [`ReceiverRole::inject_control`] for a SETUP whose envelope was
+    /// verified (tests).
+    #[cfg(test)]
+    pub(super) fn inject_verified(
+        &mut self,
+        sessions: &SessionEnd<T>,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        control: Control,
+        now: u64,
+    ) {
+        self.verified_setup = true;
+        self.inject_control(sessions, endpoint, source, control, now);
+        self.verified_setup = false;
     }
 
     /// Hands the receiver `bytes` as a datagram of the control group
@@ -4154,6 +4176,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
             .collect()
     }
 
+    /// The receiver id of each image (tests).
+    #[cfg(test)]
+    pub(crate) fn image_receiver_ids(&self) -> Vec<u64> {
+        self.images.iter().map(|image| image.receiver_id).collect()
+    }
+
     /// The boot id and the next sequence of each multicast publication kept
     /// (tests).
     #[cfg(test)]
@@ -4504,7 +4532,21 @@ impl<T: StreamTerms> ReceiverRole<T> {
             let (reply, event) = match command {
                 SessionCommand::InstallImage { reply, slot, owner } => {
                     let chain = self.take_chain(slot);
-                    let event = match self.sessions.image_ready(slot, now) {
+                    // An establishment begun before a change of the machine's
+                    // generation is never an image, not for a moment.
+                    let ended = chain.as_ref().is_some_and(|chain| {
+                        chain.ended
+                            || (chain.boot_id != self.sessions.boot_id()
+                                && crate::wire_enc::vm_generation::quiesced())
+                    });
+                    let outcome = if ended {
+                        self.sessions.image_refused(slot);
+                        self.count(|c| &mut c.auth_install_refused);
+                        ImageOutcome::Release(slot)
+                    } else {
+                        self.sessions.image_ready(slot, now)
+                    };
+                    let event = match outcome {
                         ImageOutcome::Installed(installed) => {
                             let freshness = match self.install(installed, owner, chain, now) {
                                 Ok(freshness) => freshness,
@@ -6850,21 +6892,38 @@ impl<T: StreamTerms> Intake<'_, T> {
                 .map(|registered| BootId::Given(registered.boot_id));
         }
         let Some(membership) = self.membership_of(key) else {
-            // A publication that another receiver of this process has an
-            // image of is another association.
-            let own = role.receiver_id_of(key.endpoint, stream_id);
-            let other = role.images.iter().any(|image| {
-                identity == Some(&image.identity)
-                    && image.key.endpoint != key.endpoint
-                    && role.receiver_id_of(image.key.endpoint, stream_id) != own
-            });
-            return Some(if other { BootId::Fresh } else { BootId::Window });
+            return Some(BootId::Window);
         };
         Some(
             role.group_identities
                 .boot_id(&membership, identity)
                 .map_or(BootId::Fresh, BootId::Kept),
         )
+    }
+
+    /// Whether the authenticated publication of `key` has an image of
+    /// another receiver id in this process, counted: the publication
+    /// `identity`, or if it is not known the one on the alias. A process has
+    /// one image of a publication (ADR-0018), and an authenticated one is of
+    /// one receiver id: `key` is no path of it, and gets no image while it
+    /// lives. On a trusted channel `key` is a path, and the publisher counts
+    /// the duplicate receiver (karyos#1607).
+    fn of_another_receiver(&mut self, key: &BindingKey, identity: Option<&Identity>) -> bool {
+        if !self.subscription_authenticated(key.alias.stream_id) {
+            return false;
+        }
+        let role = &*self.role;
+        let Some(own) = role.receiver_id_of(key.endpoint, key.alias.stream_id) else {
+            return false;
+        };
+        let other = role.images.iter().any(|image| {
+            image.receiver_id != own
+                && identity.map_or(image.key.alias == key.alias, |held| *held == image.identity)
+        });
+        if other {
+            self.role.count(|c| &mut c.setup_other_receiver);
+        }
+        other
     }
 
     /// What `key`'s authenticated multicast publication is kept under;
@@ -7198,6 +7257,9 @@ impl<T: StreamTerms> Intake<'_, T> {
             self.role.count(|c| &mut c.unanswerable_source);
             return;
         }
+        if self.of_another_receiver(&key, None) {
+            return;
+        }
         // §7.4 first, charging nothing: DATA arrives at line rate, and a
         // SOLICIT the rates would refuse must not draw a nonce and create
         // an entry per datagram only to withdraw it.
@@ -7385,6 +7447,9 @@ impl<T: StreamTerms> Intake<'_, T> {
                     source,
                     alias: announce.alias,
                 };
+                if self.of_another_receiver(&key, Some(&announce.identity)) {
+                    return;
+                }
                 let Some(own) = self.boot_id_for(&key, Some(&announce.identity)) else {
                     return;
                 };
@@ -7485,6 +7550,9 @@ impl<T: StreamTerms> Intake<'_, T> {
                     source,
                     alias: answer.alias,
                 };
+                if self.of_another_receiver(&key, Some(&answer.identity)) {
+                    return;
+                }
                 // A SOLICIT names no publication. If the boot id it asked
                 // with is kept for another one than answers, the window
                 // ends, and the next one has its own.

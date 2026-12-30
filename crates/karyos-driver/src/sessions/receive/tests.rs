@@ -2442,3 +2442,69 @@ fn an_association_is_of_its_endpoint() {
     assert_ne!(registered.nonce, first.nonce);
     assert_eq!(asked(&mut sessions, 3, 0, &mut nonces, given), registered);
 }
+
+/// Two endpoints that registered one receiver at one publisher have one boot
+/// id, and one nonce of an open window or an image. Another alias has a
+/// nonce of its own.
+#[test]
+fn endpoints_with_one_registered_boot_id_share_a_window() {
+    let given = BootId::Given([50, 51]);
+    let mut sessions = table(SessionConfig::default());
+    let mut nonces = Counter::default();
+    let first = asked(&mut sessions, 1, 0, &mut nonces, given);
+    let mut ask = |sessions: &mut ReceiveSessions, port: u16, session_id: i32| {
+        let key = BindingKey {
+            endpoint: EndpointId(2),
+            alias: Alias {
+                session_id,
+                ..key(port).alias
+            },
+            ..key(port)
+        };
+        let outcome = sessions.solicit_with(key, 2 * MS, &mut nonces, given);
+        sent(sessions, outcome).challenge
+    };
+    assert_eq!(ask(&mut sessions, 1, 5), first);
+    let other = ask(&mut sessions, 1, 7);
+    assert_eq!(other.receiver_boot_id, first.receiver_boot_id);
+    assert_ne!(other.nonce, first.nonce);
+
+    let reply = SetupAnswer {
+        challenge: first,
+        ..answer(1, first.nonce)
+    };
+    let pending = accepted(sessions.answer(key(1), &reply, 3 * MS, || true));
+    let ReadyOutcome::Installed(_) = sessions.image_ready(pending, 4 * MS) else {
+        panic!("not installed");
+    };
+    assert_eq!(ask(&mut sessions, 2, 5), first);
+    assert_eq!(ask(&mut sessions, 2, 7).nonce, other.nonce);
+}
+
+/// The entries of a removed subscription go with it, with no holdoff; those
+/// of another stream or endpoint stay and are asked again.
+#[test]
+fn a_removed_subscription_is_not_asked_for_again() {
+    let mut sessions = table(SessionConfig::default());
+    let mut nonces = Counter::default();
+    let elsewhere = BindingKey {
+        endpoint: EndpointId(2),
+        ..key(1)
+    };
+    let other = BindingKey {
+        alias: Alias {
+            stream_id: 7,
+            ..key(1).alias
+        },
+        ..key(1)
+    };
+    for held in [key(1), key(2), elsewhere, other] {
+        solicited(sessions.solicit(held, 0, &mut nonces));
+    }
+    sessions.withdraw_solicits_of(EndpointId(1), 6);
+    assert_eq!(sessions.counters().solicits_withdrawn, 2);
+    let mut due = Vec::with_capacity(8);
+    sessions.due_solicits(SECOND, &mut due);
+    assert_eq!(due, [elsewhere, other]);
+    solicited(sessions.solicit(key(1), SECOND, &mut nonces));
+}

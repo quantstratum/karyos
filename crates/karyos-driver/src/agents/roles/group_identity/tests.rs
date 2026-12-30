@@ -163,6 +163,49 @@ fn a_state_follows_its_keys_without_an_image() {
     assert_eq!(last.seal_control(&mut [0; 80], 32), None);
 }
 
+/// The image of a publication that was asked for takes its boot id over and
+/// leaves its place among those asked for, also when every place is in use.
+/// With every place of the joined ones in use it is refused, and the
+/// publication is still asked for with the same boot id.
+#[test]
+fn a_publication_that_is_joined_leaves_its_place_among_those_asked_for() {
+    let mut table = GroupIdentities::new(1, 2);
+    let other = |stream_id: i32| Membership {
+        alias: Alias {
+            session_id: 5,
+            stream_id,
+        },
+        ..MEMBERSHIP
+    };
+    table.asked(MEMBERSHIP, None, [1, 1], |_| true);
+    table.asked(other(2), None, [2, 2], |_| true);
+    table.asked(other(3), None, [3, 3], |_| true);
+    assert_eq!(table.boot_id(&other(3), None), None, "every place is used");
+
+    let held = image(&mut table, publication(1), [1, 1], &[[1, 1], [2, 2]]).unwrap();
+    assert_eq!(table.positions(), [([1, 1], 0)]);
+    assert_eq!(table.boot_id(&MEMBERSHIP, None), Some([1, 1]));
+    table.asked(other(3), None, [3, 3], |_| true);
+    assert_eq!(table.boot_id(&other(3), None), Some([3, 3]));
+    assert_eq!(table.boot_id(&other(2), None), Some([2, 2]));
+
+    // The one joined place is in use.
+    let join = |table: &mut GroupIdentities| {
+        let party = Party::Receiver {
+            identity: publication(2),
+            receiver_boot_id: [2, 2],
+            receiver_id: 66,
+        };
+        let make = || Sealer::new(&pairwise(1), party, other(2).alias);
+        table.sealer(other(2), publication(2), [2, 2], |_| true, make)
+    };
+    assert_eq!(join(&mut table).unwrap_err(), KeyError::NoKey);
+    assert_eq!(table.boot_id(&other(2), None), Some([2, 2]));
+    drop(held);
+    let refused = join(&mut table).unwrap_err();
+    assert_eq!(refused, KeyError::NoKey, "an establishment uses it");
+}
+
 /// Before its first image a publication keeps the boot id it was asked for
 /// with, over any number of windows; the image takes it over. What is only
 /// asked for has a table of its own, where the oldest that nothing uses goes.

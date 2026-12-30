@@ -397,8 +397,8 @@ pub struct SessionCounters {
     pub solicit_retries_refused: u64,
     /// Solicited answers accepted (an image created or a path bound).
     pub solicits_answered: u64,
-    /// Solicit entries withdrawn: never sent, or answered with no command
-    /// chain; freed with no holdoff.
+    /// Solicit entries withdrawn: never sent, answered with no command
+    /// chain, or of a subscription since removed; freed with no holdoff.
     pub solicits_withdrawn: u64,
     /// Announcements, answers and DATA-driven solicits dropped, all
     /// reasons; DATA for a bound key or a key with an entry counts once
@@ -446,8 +446,7 @@ pub(crate) enum BootId {
     /// request to the end of its image: authenticated unicast.
     Window,
     /// As `Window`, shared with no other entry: for a multicast publication
-    /// nothing is kept of, and for one that another receiver of this process
-    /// has an image of.
+    /// nothing is kept of.
     Fresh,
     /// As `Window`, with the id the subscription already registered.
     Given([u64; 2]),
@@ -898,9 +897,15 @@ impl ReceiveSessions {
         now: u64,
     ) -> Option<([u64; 2], [u64; 2])> {
         let timeout = self.config.setup_challenge_timeout;
-        let same = |held: &BindingKey, boot_id: [u64; 2]| match given {
-            Some(given) => boot_id == given,
-            None => (held.endpoint, held.alias) == (key.endpoint, key.alias),
+        // A registered boot id is one for its receiver, publisher and stream,
+        // whatever endpoints registered it, and the publisher takes one nonce
+        // under it: the endpoints share the window of an alias.
+        let same = |held: &BindingKey, boot_id: [u64; 2]| {
+            held.alias == key.alias
+                && match given {
+                    Some(given) => boot_id == given,
+                    None => held.endpoint == key.endpoint,
+                }
         };
         let found = self.slots.iter().find_map(|slot| match slot.state {
             State::Active {
@@ -1252,6 +1257,20 @@ impl ReceiveSessions {
         if let Some(slot) = found {
             slot.state = State::Free;
             self.counters.bump(|c| &mut c.solicits_withdrawn);
+        }
+    }
+
+    /// Frees the solicit entries of `stream_id` on `endpoint`, whose
+    /// subscription was removed: nothing more is asked for it. No holdoff:
+    /// a new subscription asks at once.
+    pub(crate) fn withdraw_solicits_of(&mut self, endpoint: EndpointId, stream_id: i32) {
+        for slot in &mut self.slots {
+            if matches!(slot.state, State::Solicited { key, .. }
+                if (key.endpoint, key.alias.stream_id) == (endpoint, stream_id))
+            {
+                slot.state = State::Free;
+                self.counters.bump(|c| &mut c.solicits_withdrawn);
+            }
         }
     }
 

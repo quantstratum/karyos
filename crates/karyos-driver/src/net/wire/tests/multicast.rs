@@ -650,12 +650,12 @@ fn a_group_reads_on_while_a_member_comes_back() {
     };
     group.step(&[1]);
     let mut flow = Flow::default();
-    flow.read(&mut group.drivers[2]);
-    flow.read(&mut group.drivers[1]);
+    flow.read(&mut group.drivers[2], 0..=0);
+    flow.read(&mut group.drivers[1], 0..=0);
     flow.limit = 32;
     assert!(group.flow(&mut flow, |_| true));
     for _ in 0..3 {
-        let (_, last) = flow.readers.pop().unwrap();
+        drop(flow.readers.pop());
         let before = received(&group.drivers[1]).images_retired;
         stepped_clock::pass_liveness();
         flow.limit += 32;
@@ -663,14 +663,16 @@ fn a_group_reads_on_while_a_member_comes_back() {
             received(drivers[1]).images_retired > before
         }));
         stepped_clock::pass_liveness();
+        // It joins at one of the messages sent while it comes back.
+        let join = flow.sent;
         flow.limit += 32;
         assert!(group.flow(&mut flow, |drivers| images(drivers[1]) == 1));
-        flow.read(&mut group.drivers[1]);
+        let join = join..=flow.sent;
+        flow.read(&mut group.drivers[1], join);
         flow.limit += 32;
         assert!(group.flow(&mut flow, |_| true), "{:?}", flow.sent);
-        assert!(flow.readers[1].1 > last);
     }
-    assert_eq!(flow.readers[0].1, Some(flow.sent));
+    assert_eq!(flow.readers[0].1, flow.sent..=flow.sent);
     assert_eq!(received(&group.drivers[2]).images_retired, 0);
     assert_eq!(sender(&group.drivers[0]).auth_rejected, 0);
 }
@@ -689,7 +691,7 @@ fn the_first_windows_of_a_member_have_one_boot_id() {
     group.step(&[2]);
     role(&mut group.drivers[2]).hold_setup(true);
     let mut flow = Flow::default();
-    flow.read(&mut group.drivers[1]);
+    flow.read(&mut group.drivers[1], 0..=0);
     let asked = |driver: &mut EmbeddedDriver| {
         let mut pairs = role(driver).pairs_sent();
         pairs.dedup();
@@ -1000,11 +1002,13 @@ fn a_member_joins_an_established_group() {
         return;
     };
     let mut flow = Flow::default();
-    flow.read(&mut group.drivers[1]);
+    flow.read(&mut group.drivers[1], 0..=0);
     flow.limit = 32;
     let joined = group.flow(&mut flow, |drivers| images(drivers[2]) == 1);
     assert!(joined, "never joined: {:?}", received(&group.drivers[2]));
-    flow.read(&mut group.drivers[2]);
+    // It joined at one of the messages sent until then.
+    let join = 0..=flow.sent;
+    flow.read(&mut group.drivers[2], join);
     flow.limit += 64;
     assert!(group.flow(&mut flow, |_| true), "{:?}", flow.sent);
 }
