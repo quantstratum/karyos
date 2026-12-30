@@ -2457,6 +2457,9 @@ pub struct SenderRole<T: StreamTerms = HeapTerms> {
     /// [`super::CLOSE_IN_FLIGHT_TIMEOUT`] (allocated at creation, as
     /// `closing`).
     closing_again: Vec<(super::data::Opened, u64)>,
+    /// What guard senders that ended still have in flight here, until its queues
+    /// close (allocated at creation; without room only the endpoint proves it).
+    ending: Vec<ending::Ending>,
     /// Test only: the next closes of removed entries to report in flight,
     /// before touching any handle (the sockets backend has no such state
     /// a driver test can reach).
@@ -2680,6 +2683,14 @@ pub(super) fn roles<T: StreamTerms>(
                         karyos_io::lanes::routes::MAX_ROUTES
                             .saturating_add(config.max_destinations.saturating_mul(2)),
                     )
+                    .ok_or(AgentError::InvalidConfig("publications too large"))?,
+            ),
+            // The driver makes room for all the guard senders that it keeps
+            // ([`SenderRole::reserve_ends`]).
+            ending: Vec::with_capacity(
+                config
+                    .publications
+                    .checked_mul(super::ended::PARTS)
                     .ok_or(AgentError::InvalidConfig("publications too large"))?,
             ),
             close_report: karyos_io::backend::TxReport::new(),
@@ -9782,15 +9793,20 @@ impl<T: StreamTerms> SenderRole<T> {
         // standing reset it asks for drops it.
         if let Some(outbound) = outbound.as_deref() {
             let mut closing = std::mem::take(&mut self.closing);
+            let sender = outbound.guard_sender();
             outbound.opened_resources(|opened| {
                 if closing.len() < closing.capacity() {
-                    closing.push(opened);
+                    closing.push(super::data::Opened { sender, ..opened });
                 } else {
                     self.count(|c| &mut c.removed_unrecorded);
                     self.note_close_failure(opened.endpoint, opened.epoch);
                 }
             });
             self.closing = closing;
+        }
+        // Before its controls lose their alias below.
+        if let Some(outbound) = outbound.as_deref_mut() {
+            self.end_guard(outbound);
         }
         // Every path's SETUP side and bindings go with it, a deferred one
         // too.
@@ -9803,7 +9819,8 @@ impl<T: StreamTerms> SenderRole<T> {
                     let _ = self.sessions.remove(path, alias);
                     for slot in &mut self.routes {
                         if slot.endpoint == Some(path) {
-                            slot.routes.publication_removed(alias);
+                            let sender = outbound.guard_sender();
+                            slot.routes.publication_removed(alias, sender);
                         }
                     }
                 }
@@ -9816,7 +9833,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 let _ = self.sessions.remove(endpoint, alias);
                 for slot in &mut self.routes {
                     if slot.endpoint == Some(endpoint) {
-                        slot.routes.publication_removed(alias);
+                        slot.routes.publication_removed(alias, None);
                     }
                 }
                 self.bindings
@@ -9903,9 +9920,7 @@ impl<T: StreamTerms> SenderRole<T> {
             match outcome {
                 EntryClosed::Done | EntryClosed::Dropped => {
                     self.closing_again.swap_remove(index);
-                    if outcome == EntryClosed::Done {
-                        self.route_closed(&opened);
-                    }
+                    self.left_the_lists(&opened, false);
                 }
                 EntryClosed::InFlight if !late => {
                     if let Some(slot) = self.closing_again.get_mut(index) {
@@ -9919,6 +9934,7 @@ impl<T: StreamTerms> SenderRole<T> {
                     }
                     self.closing_again.swap_remove(index);
                     self.close_failed(opened.endpoint, opened.epoch);
+                    self.left_the_lists(&opened, true);
                 }
             }
         }
@@ -9928,37 +9944,43 @@ impl<T: StreamTerms> SenderRole<T> {
         // `closing_again` full (it holds every route a removal can leave,
         // so only removals faster than one bound can fill it), an entry in
         // flight stays in the close list for the next duty, counted, never
-        // failed for want of room.
+        // failed for want of room; its time runs there too.
         let mut index = 0;
         while let Some(mut opened) = self.closing.get(index).copied() {
             let outcome = self.close_entry(halves, &mut opened);
+            let since = opened.since.unwrap_or(now);
+            let late = super::close_late(since, now);
             match outcome {
                 EntryClosed::Done | EntryClosed::Dropped => {
                     self.closing.swap_remove(index);
-                    if outcome == EntryClosed::Done {
-                        self.route_closed(&opened);
-                    }
+                    self.left_the_lists(&opened, false);
                 }
                 EntryClosed::InFlight
                     if self.closing_again.len() < self.closing_again.capacity() =>
                 {
                     self.count(|c| &mut c.removed_close_deferred);
                     self.closing.swap_remove(index);
-                    self.closing_again.push((opened, now));
+                    self.closing_again.push((opened, since));
                 }
-                EntryClosed::InFlight => {
+                EntryClosed::InFlight if !late => {
+                    opened.since = Some(since);
                     self.count(|c| &mut c.removed_close_overflow);
                     if let Some(slot) = self.closing.get_mut(index) {
                         *slot = opened;
                     }
                     index += 1;
                 }
-                EntryClosed::Failed => {
+                EntryClosed::InFlight | EntryClosed::Failed => {
+                    if outcome == EntryClosed::InFlight {
+                        self.count(|c| &mut c.removed_close_timeouts);
+                    }
                     self.closing.swap_remove(index);
                     self.close_failed(opened.endpoint, opened.epoch);
+                    self.left_the_lists(&opened, true);
                 }
             }
         }
+        self.tell_closed_ends();
     }
 
     /// Tells the publications on its endpoint that `opened` is closed whole:
@@ -14698,6 +14720,7 @@ fn lost_from_start() -> Vec<u32> {
 }
 
 mod bind_auth;
+mod ending;
 mod group_identity;
 mod path_intake;
 pub(crate) mod publish_auth;

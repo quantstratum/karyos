@@ -77,7 +77,8 @@
 //!              [--message <bytes>] [--messages <n>] [--warmup <n>]
 //!              [--rate <messages/s>|max] [--term-length <bytes>]
 //!              [--receiver-threads <n>] [--sender-cpu <n>]
-//!              [--receiver-cpus <n>,<n>...] [--runs <n>] [--record <file>]
+//!              [--receiver-cpus <n>,<n>...] [--runs <n>] [--round <n>]
+//!              [--record <file>]
 //! karyos-bench fanout-cell [--reads <n>] [--read-period-ns <ns>]
 //!              [--seed <n>] [--runs <n>] [--period-ns <ns>] [--destinations <n>] [--changed <n>]
 //!              [--record <file>]
@@ -480,7 +481,7 @@ fn fanout_command(args: &[String], out: &mut impl Write) -> Result<bool, String>
         }
     }
     let mut config = Config::new(kind, destinations);
-    let (mut runs, mut record) = (1u32, None);
+    let (mut runs, mut record, mut round) = (1u32, None, 1u64);
     for (flag, value) in rest {
         match flag {
             "--message" => config.message = number(flag, value)?,
@@ -498,12 +499,13 @@ fn fanout_command(args: &[String], out: &mut impl Write) -> Result<bool, String>
                     .collect::<Result<_, _>>()?;
             }
             "--runs" => runs = number(flag, value)?,
+            "--round" => round = number(flag, value)?,
             "--record" => record = Some(PathBuf::from(value)),
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    if runs == 0 {
-        return Err("--runs is at least 1".to_string());
+    if runs == 0 || round == 0 {
+        return Err("--runs and --round are at least 1".to_string());
     }
     config.check().map_err(|e| e.0)?;
     karyos_bench::fanout::timing_only().map_err(|e| e.0)?;
@@ -512,7 +514,8 @@ fn fanout_command(args: &[String], out: &mut impl Write) -> Result<bool, String>
     for _ in 0..runs {
         let outcome = run(&config).map_err(|e| e.0)?;
         let _ = write!(out, "{}", outcome.text(&labels));
-        append(record.as_ref(), &outcome.line(&labels))?;
+        append(record.as_ref(), &outcome.line(&labels, round))?;
+        round = round.saturating_add(1);
         all &= outcome.counts();
     }
     Ok(all)
@@ -566,7 +569,7 @@ fn fanout_cell_command(args: &[String], out: &mut impl Write) -> Result<bool, St
 /// `karyos-bench fanout-compare ...`: whether no configuration is slower and each
 /// has a verdict.
 fn fanout_compare_command(args: &[String], out: &mut impl Write) -> Result<bool, String> {
-    use karyos_bench::fanout::compare::{Verdict, compare};
+    use karyos_bench::fanout::compare::{UNSEEN, Verdict, compare};
     let [old_flag, old, again_flag, again, new_flag, new] = args else {
         return Err("fanout-compare needs --old, --again and --new, in this order".to_string());
     };
@@ -578,7 +581,7 @@ fn fanout_compare_command(args: &[String], out: &mut impl Write) -> Result<bool,
     for row in &rows {
         let _ = writeln!(out, "{row}");
     }
-    let _ = writeln!(out, "{}", karyos_bench::fanout::LIMITS);
+    let _ = writeln!(out, "{UNSEEN}\n{}", karyos_bench::fanout::LIMITS);
     Ok(rows
         .iter()
         .all(|row| matches!(row.verdict, Verdict::Within | Verdict::Faster)))

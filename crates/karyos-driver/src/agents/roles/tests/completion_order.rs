@@ -73,6 +73,8 @@ fn completions_come_before_closes_and_sends() {
         epoch: tx.capabilities().epoch,
         route,
         queues,
+        sender: None,
+        since: None,
     });
     let slot = &mut sender.routes[0];
     slot.endpoint = Some(id);

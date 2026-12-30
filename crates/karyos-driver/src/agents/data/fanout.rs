@@ -1005,6 +1005,8 @@ impl Fanout {
                     epoch: opened,
                     route,
                     queues,
+                    sender: None,
+                    since: None,
                 });
             }
             // Expired records go first; only one still in its quarantine
@@ -1082,6 +1084,8 @@ impl Fanout {
                 epoch,
                 route,
                 queues,
+                sender: None,
+                since: None,
             });
         }
     }
@@ -2920,6 +2924,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// everything fits. Returns what did not (never): it waits in the
     /// publication for a later duty, and the caller counts it.
     pub(crate) fn drain_retired(&mut self, closing: &mut Vec<Opened>) -> u64 {
+        let sender = self.guard_sender();
         let Some(fanout) = self.fanout.as_deref_mut() else {
             return 0;
         };
@@ -2929,7 +2934,8 @@ impl<T: StreamTerms> Outbound<T> {
         );
         let room = closing.capacity().saturating_sub(closing.len());
         let taken = room.min(fanout.retired.len());
-        closing.extend(fanout.retired.drain(..taken));
+        let retired = fanout.retired.drain(..taken);
+        closing.extend(retired.map(|opened| Opened { sender, ..opened }));
         u64::try_from(fanout.retired.len()).unwrap_or(u64::MAX)
     }
 
@@ -3570,6 +3576,8 @@ mod tests {
             epoch: BackendEpoch::FIRST,
             route,
             queues,
+            sender: None,
+            since: None,
         }
     }
 

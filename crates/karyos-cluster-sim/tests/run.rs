@@ -330,7 +330,7 @@ fn a_leader_clock_step_keeps_the_run_safe() {
         for event in &history.events {
             if let Event::Answered { answer, .. } = event {
                 assert!(
-                    !matches!(answer, Answer::Other(_)),
+                    !matches!(answer, Answer::OutOfOrder { .. }),
                     "seed {seed}: {answer:?}"
                 );
             }

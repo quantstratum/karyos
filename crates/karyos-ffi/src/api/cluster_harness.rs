@@ -470,7 +470,7 @@ fn answered_with(answer: &node::Answer) -> Result<Delivered, Status> {
         // The C ABI has no code for a refused entry yet: the request stays
         // open, so it is fed as an unknown outcome (karyos#1722).
         node::Answer::Refused(_) | node::Answer::Unknown => (ReplyKind::Unknown, Vec::new()),
-        node::Answer::Other(_) => return Err(Status::Unknown),
+        node::Answer::OutOfOrder { .. } => return Err(Status::Unknown),
     };
     Ok(Delivered {
         reply,

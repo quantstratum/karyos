@@ -349,6 +349,22 @@ impl GuardGate {
         ended
     }
 
+    /// Whether a removed destination has work in flight on `route`.
+    pub(crate) fn departed_on(&self, route: RouteId) -> bool {
+        let seats = self.seats.iter();
+        seats
+            .flat_map(|seats| &seats.departed)
+            .any(|(held, _)| *held == route)
+    }
+
+    /// Whether the queues of all that removed destinations have in flight are known:
+    /// `named` says it of a route.
+    pub(crate) fn departed_named(&self, named: impl Fn(RouteId) -> bool) -> bool {
+        self.seats.as_ref().is_none_or(|seats| {
+            seats.departed_more == 0 && seats.departed.iter().all(|(route, _)| named(*route))
+        })
+    }
+
     /// Every queue on `route` was closed, so nothing of a removed destination
     /// is left there to be exposed or reported.
     pub(crate) fn route_closed(&mut self, route: RouteId) {

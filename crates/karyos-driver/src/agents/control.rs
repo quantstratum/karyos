@@ -387,6 +387,15 @@ pub enum ControlSendError {
     Withheld,
 }
 
+/// A control that may have left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Doubt {
+    /// The publication that sent it.
+    alias: Alias,
+    /// The guard sender of that publication, once it is removed.
+    ended: Option<u64>,
+}
+
 /// One cached control destination.
 #[derive(Debug, Clone, Copy)]
 struct Destination {
@@ -409,7 +418,7 @@ struct Destination {
     /// The publication whose control may have left through it. Its guard's
     /// close waits until this queue is closed (karyos#1734). At most one: such
     /// a control evicts the entry.
-    doubt: Option<Alias>,
+    doubt: Option<Doubt>,
     /// Its queue did not close with a control in doubt: it stays until the
     /// reset, which alone ends that.
     stuck: bool,
@@ -915,21 +924,40 @@ impl ControlRoutes {
     /// queue is not closed.
     pub(crate) fn in_doubt(&self, alias: Alias) -> u64 {
         let own = self.entries.iter();
-        let count = own.filter(|entry| entry.doubt == Some(alias)).count();
+        let count = own.filter(|entry| {
+            let doubt = entry.doubt;
+            doubt.is_some_and(|doubt| doubt.alias == alias && doubt.ended.is_none())
+        });
+        let count = count.count();
         u64::try_from(count).unwrap_or(u64::MAX)
     }
 
     /// The publication `alias` is removed: its ANNOUNCEs waiting go, and what
-    /// it has in doubt here is not of the next one with that alias.
-    pub(crate) fn publication_removed(&mut self, alias: Alias) {
+    /// it has in doubt here is not of the next one with that alias. It stays in doubt
+    /// for its guard `sender`, which ended (karyos#1758).
+    pub(crate) fn publication_removed(&mut self, alias: Alias, sender: Option<u64>) {
         self.purge_announces(alias, None);
-        for entry in &mut self.entries {
-            entry.doubt = entry.doubt.filter(|held| *held != alias);
+        for doubt in self.entries.iter_mut().map(|entry| &mut entry.doubt) {
+            match (doubt.as_mut(), sender) {
+                (Some(held), _) if held.alias != alias || held.ended.is_some() => {}
+                (Some(held), Some(_)) => held.ended = sender,
+                _ => *doubt = None,
+            }
         }
         // Without an owner such an entry only waits for the reset, which the
         // close failure recorded.
         self.entries
             .retain(|entry| !entry.stuck || entry.doubt.is_some());
+    }
+
+    /// Whether the guard `sender`, which ended, has a control in doubt here since
+    /// `epoch`; `None` when the queues of that epoch are not here any more.
+    pub(crate) fn ended_in_doubt(&self, sender: u64, epoch: BackendEpoch) -> Option<bool> {
+        let doubts = self.entries.iter().filter_map(|entry| entry.doubt);
+        (self.epoch == Some(epoch)).then(|| {
+            let mut ended = doubts.filter_map(|doubt| doubt.ended);
+            ended.any(|held| held == sender)
+        })
     }
 
     /// The entry at `index` goes: its queue is closed, or it is given up.
@@ -1732,7 +1760,7 @@ impl ControlRoutes {
                     }
                     let held = self.entries.iter_mut().find(|entry| entry.queue == queue);
                     if let Some(entry) = held {
-                        entry.doubt = sender;
+                        entry.doubt = sender.map(|alias| Doubt { alias, ended: None });
                         self.doubt_changed = true;
                     }
                     self.evict(tx, queue);

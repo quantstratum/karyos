@@ -72,6 +72,9 @@ pub const PART_METADATA: u64 = 24 + crate::snapshot::SECTION_HEADER as u64;
 /// flags (bit 0: the log's session bounds applied; bit 1: no registration
 /// applied yet), then the timers.
 pub const TIMERS_VERSION: u64 = 1;
+/// The bytes of the longest timers section with the default capacity: its
+/// flags, the count, and 16 for each timer.
+pub(crate) const LARGEST_TIMERS: u64 = 1 + 4 + 16 * super::DEFAULT_TIMERS as u64;
 const BOUNDS_LOGGED: u8 = 1;
 const FRESH: u8 = 2;
 /// The version of the sessions section this build writes: 2 since

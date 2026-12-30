@@ -203,7 +203,7 @@ pub enum CapabilityState {
 
 /// The capability names of API v1, a closed list: a later agent may add
 /// names, and a client ignores the ones it does not know.
-pub const CAPABILITIES: [&str; 21] = [
+pub const CAPABILITIES: [&str; 23] = [
     "view",
     "guard-close",
     "guard-reopen",
@@ -225,6 +225,8 @@ pub const CAPABILITIES: [&str; 21] = [
     "journal-append",
     "cluster-view",
     "trace-calibrations",
+    "cluster-state",
+    "archive-state",
 ];
 
 /// The byte bound of a `trace-buckets` reply (R-CORE-23). A reply holds

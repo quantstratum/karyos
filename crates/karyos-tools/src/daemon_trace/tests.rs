@@ -415,3 +415,104 @@ fn a_stop_reads_to_the_mirror_end_or_reports_the_rest() {
     assert_eq!(publisher.sink.taken.last(), Some(&loss(0, 5, 7)));
     assert_eq!(publisher.cursor(), end);
 }
+
+/// karyos#1460 (ADR-0138, decision 10): the publisher passes the 25 words
+/// of a mirrored record to the recording and reads none of them. The words
+/// come from the driver's own mirror here, and reach the stream unchanged
+/// through a refusal and its retry: a layout version 5 `Publish`, the same
+/// record with a declaration no decoder accepts, and words of a layout that
+/// does not exist. Words of another length are a loss, never cut or filled.
+#[test]
+fn a_mirrored_records_words_reach_the_recording_unchanged() {
+    use karyos_sys::trace_mirror::{JournalEntry, JournalKind, trace_mirror};
+    use karyos_trace::{RECORD_VERSION_5, decode_record_with_sampling};
+
+    let declared = declared_publish();
+    assert_eq!(declared[0] & 0xFF, u64::from(RECORD_VERSION_5));
+    let mut malformed = declared;
+    malformed[16] = u64::MAX;
+    assert!(decode_record_with_sampling(&malformed).is_err());
+    let mut unknown: [u64; RECORD_WORDS] =
+        std::array::from_fn(|index| !(index as u64).wrapping_mul(0x0123_4567_89ab_cdef));
+    unknown[0] = 0xFF;
+    assert!(decode_record_with_sampling(&unknown).is_err());
+    let written = [declared, malformed, unknown];
+
+    let mut mirror = trace_mirror(2, 1, 8, 4).unwrap();
+    let mut entry = JournalEntry::open(7, 1, JournalKind::Publisher, 25, 16);
+    entry.mirrored = 4;
+    entry.attempted = 4;
+    entry.last_record = Some(3);
+    assert!(mirror.write_entry(0, Some(&entry)));
+    for (sequence, words) in (0u64..).zip(&written) {
+        let _ = mirror.append(7, sequence, words).unwrap();
+    }
+    let _ = mirror.append(7, 3, &declared[..RECORD_WORDS - 1]).unwrap();
+
+    let mut publisher = TracePublisher::new(Stream::default(), mirror.reader(), OWN);
+    let _ = publisher.publish();
+    assert!(publisher.sink.taken.is_empty(), "the stream refuses");
+    publisher.sink.open = true;
+    assert!(publisher.publish());
+    let mut recorded = Vec::new();
+    let mut lost = Vec::new();
+    for message in &publisher.sink.taken {
+        match message {
+            StreamMessage::Record(record) => {
+                recorded.push((record.journal, record.sequence, record.words));
+            }
+            StreamMessage::Loss(loss) => lost.push((loss.journal, loss.first, loss.last)),
+            _ => {}
+        }
+    }
+    let expected: Vec<_> = (0u64..)
+        .zip(written)
+        .map(|(sequence, words)| (7, sequence, words))
+        .collect();
+    assert_eq!(recorded, expected);
+    assert_eq!(lost, [(7, 3, 3)]);
+}
+
+/// The words of a valid layout version 5 `Publish`, no two of its
+/// identity words equal.
+fn declared_publish() -> [u64; RECORD_WORDS] {
+    use karyos_trace::{
+        ObservedTime, Point, PublicationId, PublishSampling, Sampling, SamplingClass, TraceIds,
+        TraceRecord, encode_publish_record_with_sampling,
+    };
+    let record = TraceRecord {
+        point: Point::Publish,
+        publication: PublicationId {
+            driver: [0x0123_4567_89ab_cdef, 0x0011_2233_4455_6677],
+            registration: 41,
+            stream_id: -5,
+            session_id: 9,
+            incarnation: 2,
+        },
+        lane: 1,
+        position: 4096,
+        ids: TraceIds {
+            trace_id: [0x51, 0x62],
+            span_id: 0x73,
+            parent_span_id: 0,
+            message_id: 6,
+        },
+        observed: ObservedTime {
+            time: 1000,
+            clock: 1,
+            epoch: 1,
+            uncertainty: 5,
+        },
+        subscriber: None,
+        packet: None,
+        network: None,
+        root: true,
+    };
+    let sampling = PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap();
+    let stamp = karyos_sys::record_journal::Stamp {
+        time: 1000,
+        clock: 1,
+        epoch: 1,
+    };
+    encode_publish_record_with_sampling(&record, sampling, stamp).unwrap()
+}

@@ -7,8 +7,9 @@
 //! Each sender gate serving a guard registers its [`AppliedEpoch`] cell
 //! with the guard's owner, the driver
 //! ([`EmbeddedDriver::register_guard_sender`]), and deregisters it when
-//! the gate retires or its sender session ends. On a close the owner reads
-//! every registered cell ([`EmbeddedDriver::close_guard_ack`]) and reports
+//! the gate retires or its sender session ends. It is answered for until then, and
+//! after its end as long as a close that concerned it is the guard's last one
+//! (karyos#1758). On a close the owner reads every one's cell ([`EmbeddedDriver::close_guard_ack`]) and reports
 //! each sender as applied, with its last submitted positions and the work
 //! it still has in flight, or pending. A pending sender is never reported
 //! as closed: past `DriverConfig::guard_ack_timeout` it is reported
@@ -16,7 +17,9 @@
 //!
 //! A close is **effective** at a sender once the sender applied it and has
 //! no work in flight; applied with work in flight is a distinct state,
-//! never folded into either.
+//! never folded into either. A sender that ended is effective once nothing that it
+//! exposed is left to submit, also if it never applied the close. That says nothing
+//! of the wire: what was submitted can still leave the device.
 //!
 //! For a sender with several destinations the acknowledgement also says what is
 //! provably handed over for each membership (ADR-0151): [`SenderRows`], from
@@ -36,6 +39,9 @@ use crate::counters::{DriverCounters, TYPE_GAUGE};
 use crate::embedded::{EmbeddedDriver, StreamTerms};
 use crate::error::DriverError;
 use crate::guards::GuardHandle;
+
+mod senders;
+pub(crate) use senders::{GuardSenders, Proof};
 
 pub use karyos_sys::applied_epoch::{MembershipId, MembershipRow, ProvenRun};
 
@@ -63,8 +69,10 @@ impl GuardSenderId {
 /// One sender's state in an acknowledgement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SenderAck {
-    /// The sender applied the close: the last positions it submitted per
-    /// lane under the closed epoch, and the backend work still in flight.
+    /// The sender applied the close, or it ended and its work is settled: the
+    /// last positions it submitted per lane under the closed epoch, and the
+    /// backend work still in flight. After a failure of the sender agent the
+    /// positions are the last that it published.
     Applied {
         /// The last position submitted per lane.
         positions: [u64; Lane::COUNT as usize],
@@ -117,7 +125,12 @@ pub struct SenderRows {
 pub struct CloseAck {
     /// The close epoch acknowledged.
     pub epoch: u64,
-    /// Every sender registered with the guard, in registration order.
+    /// Every sender that the close concerned, in registration order: those
+    /// registered with the guard before it, and those that ended since. One that
+    /// ended before it is here if its work was not settled then.
+    ///
+    /// For a close that a later one of the guard replaced, senders that ended can be
+    /// missing.
     pub senders: Vec<(GuardSenderId, SenderAck)>,
     /// The destinations of each applied sender that has a list of them, as
     /// its cell gave them together with its positions and work in flight. A
@@ -128,88 +141,17 @@ pub struct CloseAck {
 }
 
 impl CloseAck {
-    /// Whether the close is effective at every registered sender; `None`
-    /// when no sender is registered, which says nothing about one.
+    /// Whether the close is effective at every sender that it concerned; `None`
+    /// when there is none, which says nothing about one.
+    ///
+    /// `Some(true)` can go back to `Some(false)` for the same close when the sender agent
+    /// fails afterwards: nobody can tell any more what the agent had in flight, so the
+    /// sender counts as not settled until its endpoints are gone. The earlier answer was
+    /// right for that incarnation of the sender, whose gate had applied the close. A
+    /// caller that acted on it has nothing to undo and nothing more to do.
     #[must_use]
     pub fn effective(&self) -> Option<bool> {
         (!self.senders.is_empty()).then(|| self.senders.iter().all(|(_, ack)| ack.effective()))
-    }
-}
-
-#[derive(Debug)]
-struct Entry {
-    id: GuardSenderId,
-    guard: GuardHandle,
-    /// The guard's epoch when the sender registered: a close at or before
-    /// it is none of this sender's concern.
-    registered: u64,
-    cell: Arc<AppliedEpoch>,
-}
-
-/// The sender gates registered with their guards: bounded, in registration
-/// order.
-#[derive(Debug)]
-pub(crate) struct GuardSenders {
-    max: usize,
-    entries: Vec<Entry>,
-    next: u64,
-}
-
-impl GuardSenders {
-    pub(crate) fn new(max: usize) -> Self {
-        Self {
-            max,
-            entries: Vec::with_capacity(max),
-            next: 1,
-        }
-    }
-
-    /// The senders of `guard`'s close at `epoch`, counted as
-    /// [`EmbeddedDriver::close_guard_ack`] reports them, without
-    /// allocating (M4b): applied with nothing in flight, applied with work
-    /// in flight, pending, and pending past the timeout (`overdue`).
-    pub(crate) fn counts(&self, guard: GuardHandle, epoch: u64, overdue: bool) -> AckCounts {
-        let mut counts = AckCounts::default();
-        for entry in self
-            .entries
-            .iter()
-            .filter(|entry| entry.guard == guard && entry.registered < epoch)
-        {
-            let slot = match read(&entry.cell) {
-                Some(applied) if applied.epoch >= epoch && applied.in_flight == 0 => {
-                    &mut counts.applied
-                }
-                Some(applied) if applied.epoch >= epoch => &mut counts.in_flight,
-                _ if overdue => &mut counts.overdue,
-                _ => &mut counts.pending,
-            };
-            // At most `max_guard_senders`: never past `u64`.
-            if let Some(next) = slot.checked_add(1) {
-                *slot = next;
-            }
-        }
-        counts
-    }
-}
-
-impl GuardSenders {
-    /// The ids of `guard`'s senders registered before its close at `epoch`.
-    pub(crate) fn registered_before(&self, guard: GuardHandle, epoch: u64) -> Vec<u64> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.guard == guard && entry.registered < epoch)
-            .map(|entry| entry.id.id)
-            .collect()
-    }
-
-    /// Whether `sender` applied the close at `epoch` with nothing in
-    /// flight; false for a sender no longer registered.
-    pub(crate) fn effective(&self, sender: u64, epoch: u64) -> bool {
-        self.entries
-            .iter()
-            .find(|entry| entry.id.id == sender)
-            .and_then(|entry| read(&entry.cell))
-            .is_some_and(|applied| applied.epoch >= epoch && applied.in_flight == 0)
     }
 }
 
@@ -255,7 +197,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// # Errors
     ///
     /// [`DriverError::UnknownGuard`]; [`DriverError::TooManyGuardSenders`]
-    /// past `DriverConfig::max_guard_senders`;
+    /// past `DriverConfig::max_guard_senders` live ones, or twice as many with
+    /// those that ended and are not settled;
     /// [`DriverError::GuardSenderIdsExhausted`] once ids run out.
     pub fn register_guard_sender(
         &mut self,
@@ -277,65 +220,64 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ) -> Result<GuardSenderId, DriverError> {
         let registered = self.guards.state(guard)?.epoch;
         let driver = self.id;
-        let senders = &mut self.guard_senders;
-        if senders.entries.len() >= senders.max {
-            return Err(DriverError::TooManyGuardSenders);
-        }
-        let id = GuardSenderId {
-            driver,
-            id: senders.next,
-        };
-        senders.next = senders
-            .next
-            .checked_add(1)
-            .ok_or(DriverError::GuardSenderIdsExhausted)?;
-        senders.entries.push(Entry {
-            id,
-            guard,
-            registered,
-            cell,
-        });
-        Ok(id)
+        self.guard_senders.refresh(&self.guards);
+        self.guard_senders
+            .register(driver, (guard, registered), cell)
     }
 
     /// Deregisters a sender gate whose gate retired or whose sender session
-    /// ended: later acknowledgements no longer list it. A managed guard's
-    /// outstanding close keeps it pending, marked deregistered (karyos#683,
-    /// design §7).
+    /// ended. No close after it concerns it once its work is settled: its cell says
+    /// that the last close was applied, with nothing in flight. Until then it
+    /// stays in every close, and in the record of a managed guard, marked
+    /// deregistered (karyos#683, design §7). The host can still publish in the
+    /// cell for that, but the gate must not let anything through any more.
     ///
     /// # Errors
     ///
     /// [`DriverError::UnknownGuardSender`] for a sender not registered
-    /// here (another driver's included).
+    /// here (another driver's included), and for one of a network publication,
+    /// which ends with it: nothing changes.
     pub fn deregister_guard_sender(&mut self, sender: GuardSenderId) -> Result<(), DriverError> {
-        let entries = &mut self.guard_senders.entries;
-        let index = entries
-            .iter()
-            .position(|entry| entry.id == sender)
-            .ok_or(DriverError::UnknownGuardSender { sender: sender.id })?;
-        let entry = entries.remove(index);
-        if let Some(managed) = self.guards.managed_of(entry.guard) {
-            // Its last acknowledgement resolves what it applied; only what
-            // it had not stays pending, marked deregistered.
-            let last = read(&entry.cell);
-            let sender = entry.id.id;
-            managed.resolve_outstanding(|pending, epoch| {
-                pending == sender
-                    && last.is_some_and(|applied| applied.epoch >= epoch && applied.in_flight == 0)
-            });
-            managed.deregistered(sender);
-        }
+        self.end_guard_sender(sender, false, true)?;
+        self.resolve_outstanding();
         self.store_managed();
         Ok(())
     }
 
+    /// Ends the live `sender`, of a `network` publication or of the host, whose gate
+    /// `ran` or never did. The caller then resolves and stores the managed closes, after
+    /// the last of the senders that ended together: until then the others look live.
+    pub(crate) fn end_guard_sender(
+        &mut self,
+        sender: GuardSenderId,
+        network: bool,
+        ran: bool,
+    ) -> Result<(), DriverError> {
+        self.guard_senders.refresh(&self.guards);
+        match self.guard_senders.end(sender, network, ran) {
+            Some(guard) => {
+                if let Some(managed) = self.guards.managed_of(guard) {
+                    managed.deregistered(sender.id);
+                }
+            }
+            // The network releases each of its senders once. The end that the agent
+            // told settled this one before.
+            None if network && self.guard_senders.left(sender) => {}
+            None => return Err(DriverError::UnknownGuardSender { sender: sender.id }),
+        }
+        Ok(())
+    }
+
     /// The effective-close acknowledgement of `guard`'s close at `epoch`:
-    /// every sender registered before that close, applied (with its
+    /// every sender that it concerned, ended or not, applied (with its
     /// positions, in-flight work and rows for its destinations) or pending (overdue past
     /// `guard_ack_timeout`, measured from the close by the driver clock).
     /// A clock read behind the close is never overdue. For a close older
     /// than the guard's kept history (`guards::CLOSE_HISTORY`), the time of
     /// a later close is used, so overdue can only come late, never early.
+    ///
+    /// An effective answer can go back to not effective after a failure of the sender
+    /// agent: [`CloseAck::effective`] says what that means.
     ///
     /// # Errors
     ///
@@ -359,28 +301,34 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let overdue = now
             .checked_sub(closed_at)
             .is_some_and(|elapsed| elapsed >= self.config.guard_ack_timeout);
+        self.guard_senders.refresh(&self.guards);
         let mut destinations = Vec::new();
-        let senders = self
-            .guard_senders
-            .entries
-            .iter()
-            .filter(|entry| entry.guard == guard && entry.registered < epoch)
-            .map(|entry| {
-                let ack = match read_rows(&entry.cell) {
-                    Some((applied, rows, forgotten)) if applied.epoch >= epoch => {
-                        if entry.cell.room() > 0 {
-                            destinations.push(SenderRows {
-                                sender: entry.id,
-                                rows,
-                                forgotten,
-                            });
-                        }
-                        SenderAck::Applied {
-                            positions: applied.positions,
-                            in_flight: applied.in_flight,
-                        }
-                    }
-                    _ => SenderAck::Pending { overdue },
+        let senders = self.guard_senders.concerned(guard, epoch);
+        let senders = senders
+            .into_iter()
+            .map(|(entry, settled)| {
+                let read = || {
+                    let read = read_rows(&entry.cell);
+                    read.map(|(applied, rows, forgotten)| (applied, (rows, forgotten)))
+                };
+                let read = if settled {
+                    read()
+                } else {
+                    entry.in_flight(epoch, read)
+                };
+                let Some((applied, (rows, forgotten))) = read else {
+                    return (entry.id, SenderAck::Pending { overdue });
+                };
+                if entry.cell.room() > 0 {
+                    destinations.push(SenderRows {
+                        sender: entry.id,
+                        rows,
+                        forgotten,
+                    });
+                }
+                let ack = SenderAck::Applied {
+                    positions: applied.positions,
+                    in_flight: if settled { 0 } else { applied.in_flight },
                 };
                 (entry.id, ack)
             })
@@ -438,7 +386,7 @@ struct AckCells {
 /// Each guard's close acknowledgement as gauges for tools (M4b), keyed by
 /// participant kind `KIND_GUARD` and the guard id, beside its word gauge.
 /// While a guard is closed by a close (epoch 3 or later, odd), the gauges
-/// count its registered senders as [`EmbeddedDriver::close_guard_ack`]
+/// count the senders that it concerned as [`EmbeddedDriver::close_guard_ack`]
 /// would report them, recomputed at every conductor duty cycle without
 /// allocating, since a pending sender becomes overdue with time alone.
 /// They are written inside a pass on the guard's `guard ack pass` cell,
@@ -459,7 +407,7 @@ impl GuardAckCells {
     pub(crate) fn sync(
         &mut self,
         guards: &crate::guards::Guards,
-        senders: &GuardSenders,
+        senders: &mut GuardSenders,
         counters: &mut DriverCounters,
         now: &mut dyn FnMut() -> u64,
         timeout: u64,
@@ -471,6 +419,8 @@ impl GuardAckCells {
             }
             None => true,
         };
+        senders.refresh(guards);
+        senders.count();
         let mut refused = false;
         let mut clock: Option<u64> = None;
         for (index, id) in guards.ids().enumerate() {
@@ -535,7 +485,7 @@ impl GuardAckCells {
                     let overdue = closed_at
                         .and_then(|at| now.checked_sub(at))
                         .is_some_and(|elapsed| elapsed >= timeout);
-                    let counts = senders.counts(handle, state.epoch, overdue);
+                    let counts = senders.counts(index, overdue);
                     Some([
                         state.epoch,
                         counts.applied,

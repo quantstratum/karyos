@@ -2034,6 +2034,11 @@ impl ConsensusCore for Custom {
         (commit > 0).then_some(commit)
     }
 
+    fn withdraw(&mut self) -> Result<(), Unsupported> {
+        self.core.withdraw();
+        Ok(())
+    }
+
     fn compacted(&mut self, base: SnapshotBase, log: &mut LogView<'_>) -> Result<(), Unsupported> {
         let _ = log;
         // The node compacts only what it applied, which the core

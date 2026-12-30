@@ -14,6 +14,8 @@ use super::*;
 use crate::clock::MonotonicClock;
 use crate::embedded::DriverConfig;
 
+mod ended;
+
 const SECOND: u64 = 1_000_000_000;
 
 #[derive(Debug, Clone, Default)]
@@ -271,10 +273,10 @@ fn only_a_close_is_acknowledged() {
     ));
 }
 
-/// The registry is bounded, a retired sender leaves later acks, and a
+/// The live senders are bounded, one that ended makes room for another, and a
 /// sender serves one guard only.
 #[test]
-fn the_registry_is_bounded_and_senders_retire() {
+fn the_live_senders_are_bounded() {
     let config = DriverConfig {
         max_guard_senders: 2,
         ..DriverConfig::default()
@@ -295,7 +297,11 @@ fn the_registry_is_bounded_and_senders_retire() {
         "the other guard's sender is not listed"
     );
     driver.deregister_guard_sender(first).unwrap();
-    assert!(driver.close_guard_ack(guard, 3).unwrap().senders.is_empty());
+    assert_eq!(
+        driver.close_guard_ack(guard, 3).unwrap().senders,
+        [(first, SenderAck::Pending { overdue: false })],
+        "it ended without applying the close"
+    );
     assert_eq!(
         driver.deregister_guard_sender(first),
         Err(DriverError::UnknownGuardSender {
@@ -306,59 +312,36 @@ fn the_registry_is_bounded_and_senders_retire() {
     assert!(third.get() > second.get(), "ids are never reused");
 }
 
-/// A sender that retires takes its acknowledgement with it, also when work of it
-/// was still in flight: alone it leaves `None`, and beside a sender that is
-/// effective it leaves `Some(true)`. That is about the senders registered now,
-/// not about all those that the close concerned: a reader who needs these keeps
-/// their ids and acknowledgements before any of them retires.
-#[test]
-fn a_retired_sender_takes_its_unresolved_work_out_of_the_acknowledgement() {
-    for beside in [false, true] {
-        let (mut driver, guard, _) = driver(DriverConfig::default());
-        let table = Memberships::new(2);
-        let cell = Arc::clone(table.cell());
-        let unresolved = driver
-            .register_guard_cell(guard, Arc::clone(&cell))
-            .unwrap();
-        let other = beside.then(|| driver.register_guard_sender(guard).unwrap());
-        assert_eq!(driver.close_guard(guard, 1), Ok(Closed::Now { epoch: 3 }));
-        cell.publish(applied(3, 1));
-        if let Some((_, cell)) = &other {
-            cell.publish(applied(3, 0));
-        }
-        let before = driver.close_guard_ack(guard, 3).unwrap();
-        assert_eq!(before.effective(), Some(false));
-        assert_eq!(before.destinations[0].sender, unresolved);
+/// Sends `command` to the managed `guard` as its `sequence`th.
+fn manage(
+    driver: &mut EmbeddedDriver,
+    guard: GuardHandle,
+    sequence: u64,
+    command: karyos_protocol::cnc::ManagedCommand,
+) {
+    use karyos_protocol::cnc::{ManagedId, ManagedOutcome, ManagedRequest};
 
-        driver.deregister_guard_sender(unresolved).unwrap();
-        // The sender of the next incarnation is not concerned by that close.
-        assert_eq!(driver.reopen_guard(guard, 3, 3), Ok(4));
-        let (next, _) = driver.register_guard_sender(guard).unwrap();
-        assert_ne!(next, unresolved);
-        let after = driver.close_guard_ack(guard, 3).unwrap();
-        assert_eq!(after.effective(), beside.then_some(true));
-        let left: Vec<_> = after.senders.iter().map(|(id, _)| *id).collect();
-        let expected: Vec<_> = other.iter().map(|(id, _)| *id).collect();
-        assert_eq!(left, expected);
-        assert_eq!(after.destinations, []);
-    }
-}
-
-/// A managed guard does not lose it: the sender that retires with work in flight
-/// stays pending on its outstanding close, marked, while one that was effective
-/// does not.
-#[test]
-fn a_managed_close_keeps_a_sender_that_retires_unresolved() {
-    use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedOutcome, ManagedRequest};
-
-    let mut driver = EmbeddedDriver::new().unwrap();
-    let guard = driver.add_managed_guard("managed").unwrap();
-    let id = |sequence| ManagedId {
+    let id = ManagedId {
         session: 1,
         sequence,
     };
+    let request = ManagedRequest::Command(command);
+    let (outcome, _) = driver.managed_guard(guard, id, request).unwrap();
+    assert_eq!(outcome, ManagedOutcome::Applied);
+}
+
+/// A driver with an open managed guard; its next command is the fourth.
+fn managed() -> (EmbeddedDriver, GuardHandle) {
+    use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedRequest};
+
+    let mut driver = EmbeddedDriver::new().unwrap();
+    let guard = driver.add_managed_guard("managed").unwrap();
+    let id = ManagedId {
+        session: 1,
+        sequence: 1,
+    };
     let (_, view) = driver
-        .managed_guard(guard, id(1), ManagedRequest::Read)
+        .managed_guard(guard, id, ManagedRequest::Read)
         .unwrap();
     let token = 1 << 63;
     let commands = [
@@ -375,28 +358,27 @@ fn a_managed_close_keeps_a_sender_that_retires_unresolved() {
         },
     ];
     for (sequence, command) in (2..).zip(commands) {
-        let request = ManagedRequest::Command(command);
-        let (outcome, _) = driver.managed_guard(guard, id(sequence), request).unwrap();
-        assert_eq!(outcome, ManagedOutcome::Applied);
+        manage(&mut driver, guard, sequence, command);
     }
-    let (unresolved, cell) = driver.register_guard_sender(guard).unwrap();
-    let (settled, other) = driver.register_guard_sender(guard).unwrap();
+    (driver, guard)
+}
+
+/// Closes the open managed `guard` with its fourth command. Returns the epoch.
+fn close_managed(driver: &mut EmbeddedDriver, guard: GuardHandle) -> u64 {
     let open = driver.guard_state(guard).unwrap().epoch;
-    let request = ManagedRequest::Command(ManagedCommand::Close { word: open });
-    let (outcome, _) = driver.managed_guard(guard, id(4), request).unwrap();
-    assert_eq!(outcome, ManagedOutcome::Applied);
-    let epoch = open + 1;
-    cell.publish(applied(epoch, 1));
-    other.publish(applied(epoch, 0));
-    driver.deregister_guard_sender(unresolved).unwrap();
-    driver.deregister_guard_sender(settled).unwrap();
+    let close = karyos_protocol::cnc::ManagedCommand::Close { word: open };
+    manage(driver, guard, 4, close);
+    open + 1
+}
+
+/// The senders pending on the outstanding close of `guard`, and whether each is
+/// marked as one that ended.
+fn outstanding(driver: &mut EmbeddedDriver, guard: GuardHandle) -> Vec<(u64, bool)> {
     let report = driver.managed_loss_report(guard).unwrap();
-    let pending: Vec<_> = report
-        .pending
-        .iter()
+    let pending = report.pending.iter();
+    pending
         .map(|pending| (pending.pending.sender, pending.pending.deregistered))
-        .collect();
-    assert_eq!(pending, [(unresolved.get(), true)]);
+        .collect()
 }
 
 #[test]

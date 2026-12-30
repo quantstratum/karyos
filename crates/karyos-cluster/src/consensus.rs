@@ -99,6 +99,21 @@
 //! driver's to keep with the snapshot and give back
 //! ([`Core::restore_membership`]); a restart replays the configuration
 //! entries its log holds through [`Core::configured`].
+//!
+//! **A server that no longer applies** (karyos#1748). After
+//! [`Core::withdraw`] the core never stands for election. It still votes,
+//! stores and acknowledges, so the quorum does not shrink. A leader goes on
+//! until every other voter that answers it holds its whole log, and then steps
+//! down in its term, without a message: the others elect one of them once
+//! their timeouts pass. If it left earlier, a server with a shorter log would
+//! need its vote and not get it. It waits for [`WITHDRAW_CHECKS`] quorum checks
+//! at most. While a quorum has not withdrawn, one of it can always be elected.
+//! Past that, a server that lacks entries that the withdrawn ones hold cannot win
+//! until one of them is recovered again: one that did not answer, and also one
+//! that answered at every check and did not catch up in time. The bound is a trade:
+//! without it the leader could bring that one up to its log, and with a voter
+//! that never catches up it would lead for ever and take nothing.
+//!
 //! A node takes an append of at least its own term from any sender, in
 //! its configuration or not, as from that term's leader, so a leader
 //! elected without this node's uncommitted change can truncate it
@@ -389,12 +404,13 @@ pub enum ProposeError {
 }
 
 /// What a node has no number left for (ADR-0152 section 2): `u64::MAX` is no
-/// term and no index.
+/// term and no index. It does not end by waiting, nor by another start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exhausted {
     /// Its next term would be `u64::MAX`: it campaigns no more.
     Term,
-    /// Its next index would be `u64::MAX`: as a leader it appends no more.
+    /// Its next index would be `u64::MAX`: as a leader it appends no more,
+    /// and refuses each request as backpressure of its queue, for good.
     Index,
 }
 
@@ -828,6 +844,11 @@ impl Sends {
     }
 }
 
+/// The most quorum checks, one in each minimum election timeout, that a
+/// withdrawn leader goes on for while a voter that answers it still lacks an
+/// entry of its log ([`Core::withdraw`]).
+pub const WITHDRAW_CHECKS: u32 = 16;
+
 /// The custom Raft core of one node.
 #[derive(Debug, Clone)]
 pub struct Core {
@@ -858,6 +879,8 @@ pub struct Core {
     round: u64,
     /// Ticks since a leader's last quorum check.
     quorum_elapsed: u32,
+    /// Withdrawn ([`Core::withdraw`]): the quorum checks it led through since.
+    withdrawn: Option<u32>,
     /// The last pipeline epoch given to a follower.
     epoch: u64,
     /// The latest snapshot's base: its last index and that entry's term.
@@ -898,6 +921,7 @@ impl Core {
             rng: config.seed ^ config.id.wrapping_mul(0x9E37_79B9_7F4A_7C15),
             round: 0,
             quorum_elapsed: 0,
+            withdrawn: None,
             epoch: 0,
             base: (0, 0),
             #[cfg(feature = "test-hooks")]
@@ -1273,10 +1297,50 @@ impl Core {
         self.timeout
     }
 
+    /// This server no longer leads nor stands for election, for the life of
+    /// this core: its container stopped (karyos#1748). A candidate gives up at
+    /// once, and a leader at a quorum check of [`Core::tick`], once every other
+    /// voter that answers it holds its whole log, or at the check number
+    /// [`WITHDRAW_CHECKS`], also if a voter that answers has not caught up by
+    /// then. Until then it replicates, and its driver proposes
+    /// nothing. It votes and acknowledges as before. Again, it changes nothing.
+    pub fn withdraw(&mut self) {
+        if self.withdrawn.is_some() {
+            return;
+        }
+        self.withdrawn = Some(0);
+        if matches!(self.role, Role::PreCandidate | Role::Candidate) {
+            self.role = Role::Follower { leader: None };
+            self.reset_timer();
+        }
+    }
+
+    /// Whether [`Core::withdraw`] was called.
+    #[must_use]
+    pub const fn is_withdrawn(&self) -> bool {
+        self.withdrawn.is_some()
+    }
+
+    /// At a quorum check, before the answers since the last one are
+    /// forgotten: whether a withdrawn leader steps down now.
+    fn leaves(&mut self, last: u64) -> bool {
+        let id = self.config.id;
+        let behind = self
+            .member_peers()
+            .any(|peer| peer.voter && peer.id != id && peer.recent && peer.matched < last);
+        let Some(checks) = self.withdrawn.as_mut() else {
+            return false;
+        };
+        *checks = checks.saturating_add(1);
+        !behind || *checks >= WITHDRAW_CHECKS
+    }
+
     /// One tick: a follower or candidate whose timeout passes asks for
     /// pre-votes; a leader heartbeats, and steps down when a quorum has
     /// not answered it within the minimum election timeout (check
     /// quorum), so followers it still reaches stop refusing pre-votes.
+    /// A withdrawn core asks for none, and forgets its leader instead
+    /// ([`Core::withdraw`]).
     pub fn tick(&mut self, log: &impl LogTerms, out: &mut impl Effects) {
         let log = &Based::new(log, self.base);
         self.elapsed = self.elapsed.saturating_add(1);
@@ -1289,10 +1353,11 @@ impl Core {
                     .member_peers()
                     .filter(|peer| peer.voter && (peer.recent || peer.id == id))
                     .count();
+                let leaves = self.leaves(log.last_index());
                 for peer in &mut self.peers {
                     peer.recent = false;
                 }
-                if heard < self.members.quorum() {
+                if heard < self.members.quorum() || leaves {
                     self.role = Role::Follower { leader: None };
                     self.reset_timer();
                     return;
@@ -1320,7 +1385,12 @@ impl Core {
             }
         } else if self.elapsed >= self.timeout && self.members.is_voter(self.config.id) {
             // A learner never stands for election.
-            self.pre_campaign(log, out);
+            if self.withdrawn.is_some() {
+                self.role = Role::Follower { leader: None };
+                self.reset_timer();
+            } else {
+                self.pre_campaign(log, out);
+            }
         }
     }
 

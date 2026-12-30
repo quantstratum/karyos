@@ -176,6 +176,9 @@ pub const DEFAULT_RESPONSE_BYTES: u32 = 8 * 1024;
 /// initial value, to be measured).
 pub const DEFAULT_TTL: u64 = 60_000_000_000;
 
+/// The bytes of an encoded table before its first session.
+const LARGEST_HEAD: u64 = 50;
+
 /// The table's bounds, advertised to a client at registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -231,6 +234,18 @@ impl DedupConfig {
         slots
             .checked_mul(u64::from(self.response_bytes))?
             .checked_add(metadata)
+    }
+
+    /// The bytes of the longest table under these bounds
+    /// ([`SessionTable::encode`]): every session with its window full of the
+    /// longest replies. `None` on overflow.
+    pub(crate) fn largest_encoded(&self) -> Option<u64> {
+        // A reply's tag, length and digest; a session's slot and 5 fields.
+        let reply = u64::from(self.response_bytes).checked_add(13)?;
+        let session = u64::from(self.window).checked_mul(reply)?.checked_add(44)?;
+        u64::from(self.sessions)
+            .checked_mul(session)?
+            .checked_add(LARGEST_HEAD)
     }
 
     /// With `sessions` live sessions at most.

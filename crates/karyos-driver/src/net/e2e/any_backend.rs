@@ -140,14 +140,14 @@ fn a_stream_goes_on_after_its_repair_queue_is_lost() {
 /// karyos#1758: the publisher's backend is still at the reset of an endpoint on which a
 /// datagram is of unknown exposure. The sender has no half by then, and the close of
 /// the guard is not effective. It is once the reset ended, also if the endpoint then
-/// fails for good and never comes back.
+/// fails for good and never comes back, and also if the publication is `gone` by then.
 #[test]
 fn a_close_waits_for_the_reset_that_the_backend_has_not_finished() {
     use karyos_sys::guard::Closed;
 
     for mode in MODES {
-        for reopens in [true, false] {
-            let what = format!("{mode:?} {reopens}");
+        for (reopens, gone) in [(true, false), (false, false), (true, true), (false, true)] {
+            let what = format!("{mode:?} {reopens} {gone}");
             let backend = OsLocal::os();
             let device = Arc::clone(&backend.device);
             let mut a = over(backend, config(mode)).unwrap();
@@ -206,6 +206,16 @@ fn a_close_waits_for_the_reset_that_the_backend_has_not_finished() {
                 assert_eq!(ack.senders.len(), 1, "{what}");
                 ack.effective()
             };
+            if gone {
+                a.remove_aggregate(&publication).unwrap();
+                pump(&mut [&mut a, &mut b], |drivers| {
+                    // The removal lasts longer than the calls which the device bounds.
+                    device.lock().unwrap().asked = 1;
+                    assert_ne!(state(drivers[0]), Some(true), "{what}");
+                    let left = drivers[0].network_publication_state(&publication);
+                    left.is_none()
+                });
+            }
             let asked = Device::asked(&device);
             pump(&mut [&mut a, &mut b], |drivers| {
                 assert_ne!(state(drivers[0]), Some(true), "{what}");
@@ -216,8 +226,16 @@ fn a_close_waits_for_the_reset_that_the_backend_has_not_finished() {
             pump(&mut [&mut a, &mut b], |drivers| {
                 state(drivers[0]) == Some(true)
             });
-            let net = a.net.as_ref().unwrap();
-            assert_eq!(net.endpoints_failed(), u64::from(!reopens), "{what}");
+            let ack = a.close_guard_ack(guard, epoch).unwrap();
+            let crate::guard_ack::SenderAck::Applied { in_flight, .. } = ack.senders[0].1 else {
+                panic!("{what}: {ack:?}");
+            };
+            assert_eq!(in_flight, 0, "{what}");
+            // Nobody holds the endpoint of a publication that is gone.
+            if !gone {
+                let net = a.net.as_ref().unwrap();
+                assert_eq!(net.endpoints_failed(), u64::from(!reopens), "{what}");
+            }
         }
     }
 }
