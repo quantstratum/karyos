@@ -2911,6 +2911,109 @@ fn an_ended_abort_retires_only_its_own_incarnation() {
     });
 }
 
+/// The same report for a publication with a guard of this driver ends its
+/// incarnation only. Another incarnation's report changes nothing, two of its
+/// own start one reincarnation, and a removal or a reopen that has begun goes
+/// first.
+#[test]
+fn an_ended_abort_of_a_guarded_publication_keeps_it_for_the_reopen() {
+    use karyos_sys::guard::Closed;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Before {
+        Nothing,
+        Removal,
+        Reopen,
+    }
+
+    for before in [Before::Nothing, Before::Removal, Before::Reopen] {
+        let mut driver = reincarnating_driver(20_000_000, 64);
+        let guard = open_guard(&mut driver, "net");
+        let socket = receiver();
+        let mut config = aggregate(10, 1);
+        config.stream.buffer.spare_slots = 4;
+        let handle = driver
+            .add_guarded_network_publication(
+                config,
+                &channel(Destination::Unicast(socket.local_addr().unwrap())),
+                crate::net::NetworkGuard {
+                    guard,
+                    messages: 2,
+                    rate: None,
+                },
+            )
+            .unwrap();
+        let state = |driver: &EmbeddedDriver| driver.network_publication_state(&handle);
+        until(&mut driver, |driver| {
+            state(driver) == Some(NetworkPublicationState::Active)
+        });
+        let registration = handle.registration();
+        let lane = handle.lane(Lane::ZERO).unwrap();
+        let post = |driver: &EmbeddedDriver, incarnation| {
+            let net = driver.net.as_ref().unwrap();
+            assert!(net.post_abort_ended(registration, incarnation));
+        };
+        post(&driver, 2);
+        for _ in 0..50 {
+            let _ = driver.do_work().unwrap();
+        }
+        assert_eq!(state(&driver), Some(NetworkPublicationState::Active));
+
+        let Closed::Now { epoch } = driver.close_guard(guard, 2).unwrap() else {
+            panic!("not closed");
+        };
+        until(&mut driver, |driver| {
+            driver.seal_reason(lane) == Ok(Some(karyos_sys::log_buffer::SealReason::GuardClosed))
+        });
+        // Both wait in the ring for the next cycle.
+        post(&driver, 1);
+        post(&driver, 1);
+        if before == Before::Removal {
+            driver.remove_aggregate(&handle).unwrap();
+            until(&mut driver, |driver| {
+                driver.net.as_ref().unwrap().send_endpoints() == 0
+            });
+            assert_eq!(state(&driver), None);
+            continue;
+        }
+        if before == Before::Reopen {
+            let _ = driver.reopen_guard(guard, epoch, epoch).unwrap();
+            // The lane's seal may not be positioned yet: then nothing begins
+            // here, and the reports do it.
+            let _ = driver.publication(lane).map(drop);
+        }
+        until(&mut driver, |driver| {
+            driver.net.as_ref().unwrap().key_of(registration).is_none()
+        });
+        assert_eq!(state(&driver), Some(NetworkPublicationState::Reincarnating));
+        if before == Before::Nothing {
+            let _ = driver.reopen_guard(guard, epoch, epoch).unwrap();
+        }
+        until(&mut driver, |driver| match driver.publication(lane) {
+            Err(DriverError::GuardSealed { .. } | DriverError::QuarantinedAlias { .. }) => false,
+            other => {
+                drop(other.unwrap());
+                true
+            }
+        });
+        until(&mut driver, |driver| {
+            state(driver) == Some(NetworkPublicationState::Active)
+        });
+        // One reincarnation, whose holds are released: the publication's own
+        // endpoint is left, and the old incarnation's report is stale.
+        post(&driver, 1);
+        for _ in 0..50 {
+            let _ = driver.do_work().unwrap();
+        }
+        assert_eq!(state(&driver), Some(NetworkPublicationState::Active));
+        assert_eq!(driver.trace_identity(lane).unwrap().incarnation, 2);
+        driver.remove_aggregate(&handle).unwrap();
+        until(&mut driver, |driver| {
+            driver.net.as_ref().unwrap().send_endpoints() == 0
+        });
+    }
+}
+
 /// ADR-0109 (#625): the `etf` route needs the channel's declaration and
 /// the declaration needs the route; the leaf's `delta` is at most the
 /// declared advance; a multicast destination is refused; off Linux the
