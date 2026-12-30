@@ -33,6 +33,13 @@ use crate::trace_export::{LOSS_BYTES, OVERWRITE_RETRIES};
 /// Reads of the ring's bounds retried while a publication is in progress.
 const BUSY_RETRIES: usize = 16;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: run at each record that a scan delivers, to lap the ring there.
+    static DURING_SCAN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
 /// Up to `count` records (at most [`crate::api::CALIBRATIONS_MAX`]) of the
 /// realtime evidence in `mirror`, of driver instance `epoch`, from number
 /// `from` on, in a reply of at most `max_bytes` plus one record; `asked` is
@@ -62,7 +69,8 @@ pub fn calibrations(
     if from > bounds.next {
         return Err(ExportRefusal::Ahead { next: bounds.next });
     }
-    let count = u64::try_from(count.min(crate::api::CALIBRATIONS_MAX)).unwrap_or(u64::MAX);
+    // What the scans of this read may still copy, all of them together.
+    let mut left = u64::try_from(count.min(crate::api::CALIBRATIONS_MAX)).unwrap_or(u64::MAX);
     let mut cursor = from;
     let mut lost: Vec<ExportLoss> = Vec::new();
     let mut records: Vec<CalibrationEntry> = Vec::new();
@@ -74,7 +82,13 @@ pub fn calibrations(
     let mut retries = 0;
     loop {
         let before = cursor;
-        let scan = mirror.scan_evidence(&mut cursor, count, |record| {
+        let scan = mirror.scan_evidence(&mut cursor, left, |record| {
+            #[cfg(test)]
+            DURING_SCAN.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
             if stop.is_some() {
                 return;
             }
@@ -99,6 +113,7 @@ pub fn calibrations(
                 });
             }
         });
+        left = left.saturating_sub(scan.delivered);
         // Only a scan before the first record finds any: they come first.
         if let Some(end) = scan.overwritten.checked_sub(1) {
             lost.push(ExportLoss {

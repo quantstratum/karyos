@@ -28,6 +28,11 @@
 //!   and the interval alone. A consumer that keeps them gets it again. The cursor
 //!   and its `covered_to` are kept together: when the cursor's last record is
 //!   lost, no check can tell a later `covered_to` from the right one.
+//! - **Closing with a rest unread.** A consumer keeps the highest number that
+//!   the export named as the next one of this driver. When the collection ends,
+//!   or the consumer closes it, before the consumer has read up to there, the
+//!   cursor is that number and `covered_to` is `None`: the records in between
+//!   existed, so their time is lost and not missing.
 //! - **What it does not say.** `CLOCK_REALTIME` is what that kernel said. It
 //!   is no statement about UTC. The evidence assumes that no clock is set
 //!   while the driver's detector starts, and that afterwards the kernel's

@@ -296,6 +296,38 @@ fn a_page_stays_within_its_bytes() {
     assert_eq!(page.records.len(), crate::api::CALIBRATIONS_MAX);
 }
 
+/// The scans of one read share its count: records that cannot be read, each
+/// followed by an overwrite, give a retry no new allowance.
+#[test]
+fn the_retries_of_a_read_share_its_count() {
+    let mut mirror = mirror(4, 0);
+    let unknown = [9; EVIDENCE_WORDS];
+    let lap = move |mirror: &mut TraceMirror| {
+        for _ in 0..4 {
+            let _ = mirror.append_evidence(&unknown).unwrap();
+        }
+    };
+    lap(&mut mirror);
+    let reader = mirror.reader();
+    // The ring is lapped under every record: each scan delivers one.
+    DURING_SCAN.with(|hook| *hook.borrow_mut() = Some(Box::new(move || lap(&mut mirror))));
+    let page = calibrations(&reader, EPOCH, 0, 3, None, usize::MAX);
+    DURING_SCAN.with(|hook| *hook.borrow_mut() = None);
+    let page = page.unwrap();
+    assert!(page.records.is_empty());
+    assert_eq!(
+        page.lost,
+        [
+            loss(0, 0, LossReason::Malformed),
+            loss(1, 3, LossReason::Overwritten),
+            loss(4, 4, LossReason::Malformed),
+            loss(5, 7, LossReason::Overwritten),
+            loss(8, 8, LossReason::Malformed),
+        ]
+    );
+    assert_eq!((page.next, page.head, page.covered_to), (9, 16, None));
+}
+
 /// Against a driver that writes and then ends: each record once or lost, the
 /// coverage that of the cursor, and the end only after the last record.
 #[test]
