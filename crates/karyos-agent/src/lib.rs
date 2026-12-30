@@ -42,10 +42,12 @@
 //!   calibrate` produces calibrations, karyos#749, and the agent does not
 //!   read them), so a clocks view legitimately shows no cross-host
 //!   calibration.
-//! - **Cluster state** (karyos#1767): [`cluster_state`] reports what a
-//!   product's gateway tells of snapshots, standbys and versions, in the
-//!   shape of [`report`]: a group that nobody reports is unavailable with
-//!   its reason, and an unknown value is `null`, never 0.
+//! - **Cluster and Archive state** (karyos#1767, karyos#1768):
+//!   [`cluster_state`] and [`archive_state`] report what a product's
+//!   gateways or an Archive's control streams tell of snapshots, standbys,
+//!   versions, replication, seals and policy, in the one shape of
+//!   [`report`]: a group that nobody reports is unavailable with its
+//!   reason, and an unknown value is `null`, never 0.
 //! - **Not yet.** An endpoint's capability gauges read as one group in
 //!   the view (M6b's `karyos_client::capabilities` reads them).
 //! - **Operations journal** (M10b): [`journal`] keeps the agent's guard
@@ -77,6 +79,7 @@
 )]
 pub mod alerts;
 pub mod api;
+pub mod archive_state;
 pub mod catalog;
 pub mod cli;
 pub mod cluster_admin;

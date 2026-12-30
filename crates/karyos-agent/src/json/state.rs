@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `cluster-state` as JSON (karyos#1767):
+//! `cluster-state` and `archive-state` as JSON (karyos#1767, karyos#1768):
 //! each group `{"state":"reported",...}` or
 //! `{"state":"unavailable","reason":R}` ([`crate::report`]).
 
+use std::path::Path;
+
 use super::{Fields, Out};
+use crate::archive_state::{ArchiveState, StateRefusal};
 use crate::cluster_state::{ClusterState, LogPosition, RecoveryPoint, TailBound, Version};
-use crate::report::Report;
+use crate::report::{Report, Rows};
 
 /// One group: `write` adds the fields of a reported one.
 fn group<T>(
@@ -27,6 +30,19 @@ fn group<T>(
     });
 }
 
+/// `rows` under `key`, then how many were left out.
+fn rows<T>(
+    fields: &mut Fields<'_, '_>,
+    key: &str,
+    rows: &Rows<T>,
+    mut write: impl FnMut(&mut Fields<'_, '_>, &T),
+) {
+    fields.key(key).array(rows.rows(), |out, row| {
+        out.object(|fields| write(fields, row));
+    });
+    fields.number("left_out", rows.left_out());
+}
+
 fn number(fields: &mut Fields<'_, '_>, key: &str, value: Option<impl core::fmt::Display>) {
     fields
         .key(key)
@@ -37,6 +53,10 @@ fn string(fields: &mut Fields<'_, '_>, key: &str, value: Option<&str>) {
     fields
         .key(key)
         .option(value, |out, value| out.string(value));
+}
+
+fn boolean(fields: &mut Fields<'_, '_>, key: &str, value: Option<bool>) {
+    fields.key(key).option(value, |out, value| out.bool(value));
 }
 
 fn position(out: &mut Out<'_>, position: LogPosition) {
@@ -129,5 +149,96 @@ pub fn cluster_state(cluster: &str, state: &ClusterState, read_ns: u64) -> Strin
                 });
         });
     });
+    text
+}
+
+/// `archive-state DIR` as one JSON object (karyos#1768;
+/// [`crate::archive_state`]): the state of the Archive of the driver in
+/// `dir`, read at host time `read_ns`.
+#[must_use]
+pub fn archive_state(dir: &Path, state: &ArchiveState, read_ns: u64) -> String {
+    let mut text = String::new();
+    Out(&mut text).object(|fields| {
+        fields.string("dir", &dir.to_string_lossy());
+        fields.number("read_ns", read_ns);
+        fields.string("source", state.source.name());
+        group(fields, "recordings", &state.recordings, |fields, all| {
+            rows(fields, "recordings", all, |fields, row| {
+                fields.number("recording_id", row.recording_id);
+                string(fields, "mode", row.mode);
+                fields.number("written", row.written);
+                number(fields, "durable", row.durable);
+            });
+        });
+        group(fields, "replication", &state.replication, |fields, all| {
+            rows(fields, "recordings", all, |fields, row| {
+                fields.number("recording_id", row.recording_id);
+                string(fields, "replica", row.replica.as_deref());
+                string(fields, "state", row.state);
+                boolean(fields, "verified", row.verified);
+                number(fields, "sealed_end", row.sealed_end);
+                number(fields, "verified_end", row.verified_end);
+                number(fields, "lag_bytes", row.lag_bytes);
+            });
+        });
+        group(fields, "tiering", &state.tiering, |fields, all| {
+            rows(fields, "ranges", all, |fields, row| {
+                fields.number("recording_id", row.recording_id);
+                fields.number("start", row.start);
+                fields.number("end", row.end);
+                fields.string("tier", row.tier.name());
+            });
+        });
+        group(fields, "scrub", &state.scrub, |fields, scrub| {
+            number(fields, "last_ns", scrub.last_ns);
+            number(fields, "next_ns", scrub.next_ns);
+            rows(fields, "mismatches", &scrub.mismatches, |fields, row| {
+                fields.string("kind", row.kind);
+                number(fields, "recording_id", row.range.map(|range| range.0));
+                number(fields, "start", row.range.map(|range| range.1));
+                number(fields, "end", row.range.map(|range| range.2));
+                number(fields, "first_inconsistent", row.first_inconsistent);
+                fields
+                    .key("reasons")
+                    .array(&row.reasons, |out, reason| out.string(reason));
+            });
+        });
+        group(fields, "seals", &state.seals, |fields, seals| {
+            number(fields, "last_anchor_ns", seals.last_anchor_ns);
+            number(fields, "anchor_interval_ns", seals.anchor_interval_ns);
+            boolean(fields, "anchor_beyond_policy", seals.anchor_beyond_policy);
+            rows(fields, "recordings", &seals.recordings, |fields, row| {
+                fields.number("recording_id", row.recording_id);
+                number(fields, "sealed_end", row.sealed_end);
+            });
+        });
+        group(fields, "policy", &state.policy, |fields, all| {
+            rows(fields, "rules", all, |fields, row| {
+                string(fields, "class", row.class.as_deref());
+                fields.number("policy", row.policy);
+                fields.number("version", row.version);
+                number(fields, "retain_for_ns", row.retain_for_ns);
+                number(fields, "min_copies", row.min_copies);
+                number(fields, "storage_tier", row.storage_tier);
+                string(fields, "purge", row.purge);
+            });
+        });
+        group(fields, "purge", &state.purge, |fields, all| {
+            rows(fields, "recordings", all, |fields, row| {
+                fields.number("recording_id", row.recording_id);
+                boolean(fields, "eligible", row.eligible);
+                string(fields, "reason", row.reason.as_deref());
+            });
+        });
+    });
+    text
+}
+
+/// An `archive-state` refusal: `{"error":"unknown driver"}`,
+/// `{"error":"no archive"}` or `{"error":"state unavailable"}`.
+#[must_use]
+pub fn archive_state_refusal(refusal: StateRefusal) -> String {
+    let mut text = String::new();
+    Out(&mut text).object(|fields| fields.string("error", &refusal.to_string()));
     text
 }

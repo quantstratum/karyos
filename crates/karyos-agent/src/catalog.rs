@@ -118,6 +118,7 @@ impl CatalogConfig {
 
 #[cfg(target_os = "linux")]
 mod watch {
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -131,9 +132,11 @@ mod watch {
         ListPoll, ListedRecording, ListerConfig, Listing, RecordingLister,
     };
     use karyos_archive::client::retention_state::{RetentionStatePoll, RetentionStateRequester};
+    use karyos_archive::client::{ControlRequests, ControlResponses};
     use karyos_archive::control::{
         FREE_UNKNOWN, HoldState, MAX_LIST_COUNT, NO_EXPIRY, RecordingState, RetentionDescriptor,
     };
+    use karyos_archive::durable::{DurablePoll, DurableQuery};
     use karyos_client::ipc::RemoteClient;
     use karyos_client::{Client, Context};
     use karyos_sys::host_clock::host_monotonic_ns;
@@ -158,6 +161,33 @@ mod watch {
     /// How long it sleeps between polls of the connection while it waits.
     const IDLE_TICK: Duration = Duration::from_millis(10);
 
+    /// The high 16 bits of the durable position queries' client id, the low
+    /// 16 being this process's, as the retention state's are.
+    const DURABLE_CLIENT_BASE: u32 = 0x4b44_0000;
+    /// The recordings asked for their durable position after one listing, at
+    /// most, and the bound on asking them all (karyos#1768).
+    const MAX_DURABLE_QUERIES: usize = 256;
+    const DURABLE_DEADLINE: Duration = Duration::from_secs(1);
+
+    /// The durable position each recording was last answered with
+    /// (karyos#1768).
+    type Durable = Mutex<BTreeMap<u64, u64>>;
+
+    /// A connection's handle, lent to a requester that owns its transports.
+    struct Lent<'a, T>(&'a mut T);
+
+    impl<T: ControlRequests> ControlRequests for Lent<'_, T> {
+        fn send(&mut self, message: &[u8]) -> bool {
+            self.0.send(message)
+        }
+    }
+
+    impl<T: ControlResponses> ControlResponses for Lent<'_, T> {
+        fn next(&mut self, out: &mut [u8]) -> Option<usize> {
+            self.0.next(out)
+        }
+    }
+
     /// What the agent tells the thread.
     #[derive(Debug, Default)]
     struct Signals {
@@ -179,6 +209,7 @@ mod watch {
     #[derive(Debug)]
     pub(crate) struct CatalogWatch {
         shared: Arc<Mutex<Catalog>>,
+        durable: Arc<Durable>,
         signals: Arc<Signals>,
         thread: Option<JoinHandle<()>>,
     }
@@ -187,12 +218,14 @@ mod watch {
         /// Starts listing the catalog of the driver in `dir`.
         pub(crate) fn start(dir: PathBuf, config: CatalogConfig) -> Self {
             let shared = Arc::new(Mutex::new(Catalog::default()));
+            let durable = Arc::new(Durable::default());
             let signals = Arc::new(Signals::default());
             let thread = {
                 let (shared, signals) = (Arc::clone(&shared), Arc::clone(&signals));
+                let durable = Arc::clone(&durable);
                 std::thread::Builder::new()
                     .name("karyos-agent-catalog".to_owned())
-                    .spawn(move || run(&dir, config, &shared, &signals))
+                    .spawn(move || run(&dir, config, (&shared, &durable), &signals))
             };
             let thread = match thread {
                 Ok(thread) => Some(thread),
@@ -204,6 +237,7 @@ mod watch {
             };
             Self {
                 shared,
+                durable,
                 signals,
                 thread,
             }
@@ -212,6 +246,15 @@ mod watch {
         /// What it last found.
         pub(crate) fn view(&self) -> Catalog {
             lock(&self.shared).clone()
+        }
+
+        /// The durable position each recording was last answered with, of
+        /// those that still recorded at the last listing (karyos#1768).
+        pub(crate) fn durable(&self) -> BTreeMap<u64, u64> {
+            self.durable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
 
         /// The agent saw the driver close or become unavailable: the
@@ -450,7 +493,68 @@ mod watch {
         signalled(signals).unwrap_or(Wake::Elapsed)
     }
 
-    fn run(dir: &Path, config: CatalogConfig, shared: &Mutex<Catalog>, signals: &Signals) {
+    /// Asks the Archive for the durable position (schema 4, R-CORE-12) of
+    /// each recording that still records in the last listing, one at a time
+    /// over the lister's own handles: at most [`MAX_DURABLE_QUERIES`] of them
+    /// within [`DURABLE_DEADLINE`]. One not answered keeps no position, so
+    /// it is shown as unknown. `false` for an Archive without schema 4, which
+    /// is not asked again on this connection.
+    fn durable_positions(
+        client: &mut Client<RemoteClient>,
+        (requests, responses): (&mut Requests<SharedTerms>, &mut Responses<SharedTerms>),
+        (shared, durable): (&Mutex<Catalog>, &Durable),
+        signals: &Signals,
+    ) -> bool {
+        let recording: Vec<u64> = lock(shared)
+            .recordings
+            .iter()
+            .filter(|recording| recording.recording)
+            .map(|recording| recording.recording_id)
+            .take(MAX_DURABLE_QUERIES)
+            .collect();
+        let client_id = DURABLE_CLIENT_BASE | (std::process::id() & 0xFFFF);
+        let mut query = DurableQuery::new(client_id, Lent(requests), Lent(responses));
+        let mut positions = BTreeMap::new();
+        let mut supported = true;
+        let start = Instant::now();
+        'recordings: for id in recording {
+            query.ask(id);
+            loop {
+                if signalled(signals).is_some() {
+                    break 'recordings;
+                }
+                let _ = client.poll();
+                match query.poll() {
+                    DurablePoll::Pending => {
+                        if start.elapsed() >= DURABLE_DEADLINE {
+                            break 'recordings;
+                        }
+                        std::thread::sleep(TICK);
+                    }
+                    // A late answer to an earlier pass may carry this
+                    // query's correlation id: it names its recording.
+                    DurablePoll::Done(position) if position.recording_id == id => {
+                        let _ = positions.insert(id, position.durable);
+                        break;
+                    }
+                    DurablePoll::Unsupported => {
+                        supported = false;
+                        break 'recordings;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        *durable.lock().unwrap_or_else(PoisonError::into_inner) = positions;
+        supported
+    }
+
+    fn run(
+        dir: &Path,
+        config: CatalogConfig,
+        (shared, durable): (&Mutex<Catalog>, &Durable),
+        signals: &Signals,
+    ) {
         // One retention state requester for the thread's life: its
         // correlation ids go on across refreshes and sessions, so a late
         // answer to an expired query never matches a later one (Codex
@@ -459,7 +563,7 @@ mod watch {
             RetentionStateRequester::new(retention_state_client_id(), stream_id, "karyos:ipc")
         });
         while !signals.stop.load(Ordering::Acquire) {
-            if let Err(error) = session(dir, config, shared, signals, &mut requester) {
+            if let Err(error) = session(dir, config, (shared, durable), signals, &mut requester) {
                 fail(shared, &error);
             }
             // Between sessions only a stop matters: the signal that ended
@@ -480,7 +584,7 @@ mod watch {
     fn session(
         dir: &Path,
         config: CatalogConfig,
-        shared: &Mutex<Catalog>,
+        (shared, durable): (&Mutex<Catalog>, &Durable),
         signals: &Signals,
         requester: &mut Option<RetentionStateRequester>,
     ) -> Result<(), String> {
@@ -507,6 +611,9 @@ mod watch {
             Some(stream_id) => Responses::open(&mut client, stream_id).ok(),
             None => None,
         };
+        // Whether to ask for durable positions: until the Archive says that
+        // it has no schema 4.
+        let mut ask_durable = true;
         loop {
             lister.start();
             let start = Instant::now();
@@ -531,6 +638,13 @@ mod watch {
                             );
                             retained(shared, read);
                         }
+                        ask_durable = ask_durable
+                            && durable_positions(
+                                &mut client,
+                                lister.transports_mut(),
+                                (shared, durable),
+                                signals,
+                            );
                         break;
                     }
                     // The Archive answered: the connection stays.

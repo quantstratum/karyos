@@ -190,7 +190,8 @@ fn capabilities_tell_unavailable_from_forbidden() {
             r#"{"name":"journal-history","state":"unavailable","reason":"not_configured"},"#,
             r#"{"name":"journal-append","state":"unavailable","reason":"not_configured"},"#,
             r#"{"name":"cluster-view","state":"unavailable","reason":"not_configured"},"#,
-            r#"{"name":"cluster-state","state":"unavailable","reason":"not_configured"}]}"#,
+            r#"{"name":"cluster-state","state":"unavailable","reason":"not_configured"},"#,
+            r#"{"name":"archive-state","state":"unavailable","reason":"not_configured"}]}"#,
             "\n"
         )
     );
@@ -1417,4 +1418,102 @@ fn a_viewer_reads_a_clusters_state() {
         answer.contains(r#"{"name":"cluster-state","state":"served","reason":null}"#),
         "{answer}"
     );
+}
+
+/// An Archive beside the agent, in the states given, one per refresh.
+#[derive(Debug)]
+struct Archived(Vec<Option<karyos_agent::archive_state::ArchiveState>>);
+
+impl karyos_agent::archive_state::ArchiveGateway for Archived {
+    fn state(&mut self) -> Option<karyos_agent::archive_state::ArchiveState> {
+        self.0.pop().flatten()
+    }
+}
+
+/// karyos#1768: `archive-state` over the socket, for a viewer: the state the
+/// last refresh read from an attached Archive, and none once its gateway
+/// reports none; a driver without an Archive, an unknown one and bad
+/// arguments are refused, typed.
+#[test]
+fn a_viewer_reads_an_archives_state() {
+    use karyos_agent::archive_state::{
+        ArchiveState, AttachArchiveError, RecordingReplication, SealState,
+    };
+    use karyos_agent::report::{Report, Rows};
+
+    let _serial = serial();
+    let dir = dir("archive-state");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Two drivers that do not run: an Archive's state needs no attach.
+    let (with, without) = (dir.join("with"), dir.join("without"));
+    let mut agent = Agent::new(
+        AgentConfig::new(vec![with.clone(), without.clone()])
+            .with_attach_timeout(Duration::from_millis(1)),
+    );
+    let mut server =
+        Server::bind(ApiConfig::new(dir.join("api"), vec![(own(), Role::Viewer)])).unwrap();
+    let mut asked = |agent: &mut Agent, request: &str| {
+        ask(&mut server, agent, &format!("KARYOS-AGENT 1 {request}\n"))
+    };
+    let mut replica = RecordingReplication::new(4, None);
+    replica.verified = Some(false);
+    replica.lag_bytes = Some(u64::MAX);
+    let mut seals = SealState::default();
+    seals.anchor_beyond_policy = Some(true);
+    let mut state = ArchiveState::new();
+    state.replication = Report::Reported(Rows::new(vec![replica]));
+    state.seals = Report::Reported(seals);
+    assert_eq!(
+        agent.attach_archive(&dir, Box::new(Archived(Vec::new()))),
+        Err(AttachArchiveError::UnknownDriver)
+    );
+    agent
+        .attach_archive(&with, Box::new(Archived(vec![None, Some(state)])))
+        .unwrap();
+    assert_eq!(
+        agent.attach_archive(&with, Box::new(Archived(Vec::new()))),
+        Err(AttachArchiveError::Duplicate)
+    );
+    let request = format!("archive-state {}", with.display());
+    let (answer, served) = asked(&mut agent, &request);
+    assert_eq!(served, [Served::Refused]);
+    assert_eq!(
+        answer, "{\"error\":\"state unavailable\"}\n",
+        "not read yet"
+    );
+    agent.refresh();
+    let (answer, served) = asked(&mut agent, &request);
+    assert_eq!(served, [Served::ArchiveState]);
+    for part in [
+        r#""source":"gateway","recordings":{"state":"unavailable","reason":"not_reported"}"#,
+        r#"{"recording_id":4,"replica":null,"state":null,"verified":false,"sealed_end":null,"verified_end":null,"lag_bytes":18446744073709551615}"#,
+        r#""last_anchor_ns":null,"anchor_interval_ns":null,"anchor_beyond_policy":true"#,
+    ] {
+        assert!(answer.contains(part), "{part} in {answer}");
+    }
+    let (capabilities, _) = asked(&mut agent, "capabilities");
+    assert!(
+        capabilities.contains(r#"{"name":"archive-state","state":"served","reason":null}"#),
+        "{capabilities}"
+    );
+    agent.refresh();
+    for (request, error) in [
+        (request, r#"{"error":"state unavailable"}"#),
+        (
+            format!("archive-state {}", without.display()),
+            r#"{"error":"no archive"}"#,
+        ),
+        (
+            "archive-state /nowhere".to_owned(),
+            r#"{"error":"unknown driver"}"#,
+        ),
+        (
+            "archive-state".to_owned(),
+            r#"{"error":"bad arguments","request":"archive-state"}"#,
+        ),
+    ] {
+        let (answer, served) = asked(&mut agent, &request);
+        assert_eq!(served, [Served::Refused], "{request}");
+        assert_eq!(answer, format!("{error}\n"), "{request}");
+    }
 }

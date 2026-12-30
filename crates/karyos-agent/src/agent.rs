@@ -197,6 +197,15 @@ struct Driver {
     refused_at_attach: Option<u64>,
 }
 
+/// An Archive attached by a gateway (karyos#1768).
+#[derive(Debug)]
+struct AttachedArchive {
+    dir: PathBuf,
+    gateway: Box<dyn crate::archive_state::ArchiveGateway>,
+    /// What the last refresh read, and the host time of it.
+    last: Option<(crate::archive_state::ArchiveState, u64)>,
+}
+
 /// Who asked for an operation (karyos#708): the operator the journal and
 /// the driver's audit name, and the relay that carried the request, kept
 /// apart so that a relayed request never reads as the relay's own.
@@ -265,6 +274,9 @@ pub struct Agent {
     boot: Vec<u8>,
     /// The product Clusters attached for admin commands (karyos#772).
     clusters: crate::cluster_admin::Clusters,
+    /// The Archives attached by a gateway, by their driver's directory
+    /// (karyos#1768).
+    archives: Vec<AttachedArchive>,
     /// The operations in the two-person flow, rebuilt from the journal at
     /// start (karyos#739).
     approvals: crate::approval::Approvals,
@@ -405,6 +417,7 @@ impl Agent {
             used_ids,
             boot,
             clusters: crate::cluster_admin::Clusters::default(),
+            archives: Vec::new(),
             approvals,
             guard_imports,
             guard_verification: crate::guard_import::Verification::default(),
@@ -582,6 +595,61 @@ impl Agent {
         cluster: &str,
     ) -> Result<(&crate::cluster_state::ClusterState, u64), crate::cluster_admin::ViewRefusal> {
         self.clusters.state(cluster)
+    }
+
+    /// Attaches the Archive that runs beside the driver in `dir`
+    /// (karyos#1768; [`crate::archive_state`]): from the next refresh on, its
+    /// gateway answers `archive-state` in place of the control streams.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::archive_state::AttachArchiveError`], with nothing attached.
+    pub fn attach_archive(
+        &mut self,
+        dir: &Path,
+        gateway: Box<dyn crate::archive_state::ArchiveGateway>,
+    ) -> Result<(), crate::archive_state::AttachArchiveError> {
+        use crate::archive_state::AttachArchiveError;
+        if !self.drivers.iter().any(|driver| driver.dir == dir) {
+            return Err(AttachArchiveError::UnknownDriver);
+        }
+        if self.archives.iter().any(|archive| archive.dir == dir) {
+            return Err(AttachArchiveError::Duplicate);
+        }
+        self.archives.push(AttachedArchive {
+            dir: dir.to_path_buf(),
+            gateway,
+            last: None,
+        });
+        Ok(())
+    }
+
+    /// The state of the Archive of the driver in `dir`, with the host time
+    /// it was read: its gateway's at the last refresh, or what its control
+    /// streams told at the last listing (karyos#1768;
+    /// [`crate::archive_state`]).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::archive_state::StateRefusal`].
+    pub fn archive_state(
+        &self,
+        dir: &Path,
+    ) -> Result<(crate::archive_state::ArchiveState, u64), crate::archive_state::StateRefusal> {
+        use crate::archive_state::{ArchiveState, StateRefusal};
+        if let Some(archive) = self.archives.iter().find(|archive| archive.dir == dir) {
+            return archive.last.clone().ok_or(StateRefusal::Unavailable);
+        }
+        let driver = self
+            .drivers
+            .iter()
+            .find(|driver| driver.dir == dir)
+            .ok_or(StateRefusal::UnknownDriver)?;
+        let watch = driver.catalog.as_ref().ok_or(StateRefusal::NoArchive)?;
+        let catalog = watch.view();
+        ArchiveState::from_catalog(&catalog, &watch.durable())
+            .zip(catalog.listed_at)
+            .ok_or(StateRefusal::Unavailable)
     }
 
     /// Makes admin command `command` with `parameters` on the Cluster
@@ -1913,6 +1981,13 @@ impl Agent {
         // Each attached Cluster's replication view (karyos#703).
         self.clusters
             .refresh(&self.config.alerts, host_monotonic_ns());
+        // Each attached Archive's state (karyos#1768).
+        for archive in &mut self.archives {
+            archive.last = archive
+                .gateway
+                .state()
+                .map(|state| (state, host_monotonic_ns()));
+        }
         // The journal's integrity, again once its last verification is
         // old (karyos#702).
         // A journal hold in memory only becomes durable once it can
@@ -2197,6 +2272,12 @@ impl Agent {
                     "cluster-view" | "cluster-state" => {
                         (self.clusters.is_empty().then_some("not_configured"), true)
                     }
+                    // Every role reads the state of an Archive, listed or
+                    // attached (karyos#1768).
+                    "archive-state" => (
+                        (!catalog && self.archives.is_empty()).then_some("not_configured"),
+                        true,
+                    ),
                     // A name added to CAPABILITIES must be classified here.
                     _ => (Some("not_configured"), true),
                 };
