@@ -1,3 +1,0 @@
-### Added
-
-- `karyos-trace` can turn a host-monotonic trace time into Unix `CLOCK_REALTIME` nanoseconds from evidence that a driver measured (`clocks::realtime`, karyos#1726). It uses exactly one calibration that covers the whole interval, or gives a typed reason: an invalid interval, a clock that is not the driver's, lost evidence, evidence that is still to come, none, one that does not cover all of it, or an overflow. Evidence that contradicts itself, so that more than one calibration could apply, is refused whole. It never guesses an offset. The module is not part of the surface supported in alpha.
