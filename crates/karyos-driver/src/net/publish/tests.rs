@@ -618,8 +618,6 @@ fn a_key_still_being_removed_is_refused_until_it_is_gone() {
 /// key while that removal waits for room drops it from the queue.
 #[test]
 fn a_refused_publication_releases_its_endpoint_and_alias() {
-    use karyos_protocol::network::{Alias, Identity, TermParams};
-
     let mut network = NetworkConfig {
         threading: ThreadingMode::Shared,
         ..NetworkConfig::default()
@@ -633,48 +631,7 @@ fn a_refused_publication_releases_its_endpoint_and_alias() {
     let socket = receiver();
     let destination = Destination::Unicast(socket.local_addr().unwrap());
     // One entry of the sender's table the conductor does not track.
-    let term = TermParams {
-        term_length: 65_536,
-        initial_term_id: 9,
-        mtu: 1408,
-    };
-    let foreign = Alias {
-        session_id: 99,
-        stream_id: 99,
-    };
-    let endpoint = crate::agents::EndpointId(999);
-    let (outbound, _log) = crate::agents::data::testing::outbound(
-        endpoint,
-        foreign,
-        socket.local_addr().unwrap(),
-        term,
-        1,
-        false,
-    );
-    driver
-        .net
-        .as_ref()
-        .unwrap()
-        .links()
-        .sender
-        .post(|reply| crate::agents::AgentCommand::AddPublication {
-            reply,
-            publication: crate::sessions::send::Publication {
-                endpoint,
-                alias: foreign,
-                identity: Identity {
-                    driver_id: [0, 0],
-                    registration_id: 999,
-                    incarnation: 1,
-                },
-                term,
-                lane_count: 1,
-            },
-            outbound,
-            guard: None,
-            roles: None,
-        })
-        .unwrap();
+    let _ = take_a_sender_entry(&driver, socket.local_addr().unwrap());
     let first = driver
         .add_network_publication(aggregate(10, 1), &channel(destination.clone()))
         .unwrap();
@@ -894,7 +851,6 @@ fn a_guarded_publication_refused_late_deregisters_its_sender() {
 /// its guard sender with its endpoint: nothing waits on it.
 #[test]
 fn a_guarded_publication_the_sender_refuses_releases_its_guard_sender() {
-    use karyos_protocol::network::{Alias, Identity, TermParams};
     use karyos_sys::guard::Closed;
 
     use crate::net::NetworkGuard;
@@ -913,48 +869,7 @@ fn a_guarded_publication_the_sender_refuses_releases_its_guard_sender() {
     let socket = receiver();
     let destination = Destination::Unicast(socket.local_addr().unwrap());
     // The sender's only entry, which the conductor does not track.
-    let term = TermParams {
-        term_length: 65_536,
-        initial_term_id: 9,
-        mtu: 1408,
-    };
-    let foreign = Alias {
-        session_id: 99,
-        stream_id: 99,
-    };
-    let endpoint = crate::agents::EndpointId(999);
-    let (outbound, _log) = crate::agents::data::testing::outbound(
-        endpoint,
-        foreign,
-        socket.local_addr().unwrap(),
-        term,
-        1,
-        false,
-    );
-    driver
-        .net
-        .as_ref()
-        .unwrap()
-        .links()
-        .sender
-        .post(|reply| crate::agents::AgentCommand::AddPublication {
-            reply,
-            publication: crate::sessions::send::Publication {
-                endpoint,
-                alias: foreign,
-                identity: Identity {
-                    driver_id: [0, 0],
-                    registration_id: 999,
-                    incarnation: 1,
-                },
-                term,
-                lane_count: 1,
-            },
-            outbound,
-            guard: None,
-            roles: None,
-        })
-        .unwrap();
+    let _ = take_a_sender_entry(&driver, socket.local_addr().unwrap());
     let mut config = aggregate(11, 1);
     config.stream.buffer.spare_slots = 4;
     let refused = driver
@@ -981,6 +896,130 @@ fn a_guarded_publication_the_sender_refuses_releases_its_guard_sender() {
             .senders
             .is_empty()
     );
+}
+
+/// Takes one entry of the sender's table that the conductor does not track,
+/// and returns its key and registration.
+fn take_a_sender_entry(
+    driver: &EmbeddedDriver,
+    to: SocketAddr,
+) -> (
+    crate::agents::EndpointId,
+    karyos_protocol::network::Alias,
+    u64,
+) {
+    use karyos_protocol::network::{Alias, Identity, TermParams};
+
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let foreign = Alias {
+        session_id: 99,
+        stream_id: 99,
+    };
+    let endpoint = crate::agents::EndpointId(999);
+    let (outbound, _log) =
+        crate::agents::data::testing::outbound(endpoint, foreign, to, term, 1, false);
+    driver
+        .net
+        .as_ref()
+        .unwrap()
+        .links()
+        .sender
+        .post(|reply| crate::agents::AgentCommand::AddPublication {
+            reply,
+            publication: crate::sessions::send::Publication {
+                endpoint,
+                alias: foreign,
+                identity: Identity {
+                    driver_id: [0, 0],
+                    registration_id: 999,
+                    incarnation: 1,
+                },
+                term,
+                lane_count: 1,
+            },
+            outbound,
+            guard: None,
+            roles: None,
+        })
+        .unwrap();
+    (endpoint, foreign, 999)
+}
+
+/// A sender that has no room refuses a publication whose guard closed and opened
+/// before the answer came, so while it is being removed for the reopen: the
+/// refusal ends the old session, and the next incarnation comes when there is
+/// room.
+#[test]
+fn a_refusal_during_the_removal_for_a_reopen_ends_the_old_session() {
+    use karyos_sys::guard::Closed;
+    use karyos_sys::log_buffer::SealReason;
+
+    let mut network = NetworkConfig {
+        threading: ThreadingMode::Shared,
+        ..NetworkConfig::default()
+    };
+    network.agents.publications = 1;
+    network.agents.sessions.alias_quarantine = 20_000_000;
+    let mut driver = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(network),
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    let guard = open_guard(&mut driver, "net");
+    let socket = receiver();
+    let to = socket.local_addr().unwrap();
+    let (endpoint, alias, registration) = take_a_sender_entry(&driver, to);
+    let handle = guarded_pair(&mut driver, guard, Destination::Unicast(to)).unwrap();
+    let Closed::Now { epoch } = driver.close_guard(guard, 2).unwrap() else {
+        panic!("not closed");
+    };
+    // The driver seals the lanes before the sender runs, which then finds the
+    // add and the removal together.
+    let net = driver.net.as_mut().unwrap();
+    let agents = std::mem::replace(&mut net.agents, crate::net::Agents::Closed);
+    until(&mut driver, |driver| {
+        handle
+            .streams()
+            .all(|lane| driver.seal_reason(lane) == Ok(Some(SealReason::GuardClosed)))
+    });
+    driver.net.as_mut().unwrap().agents = agents;
+    let _ = driver.reopen_guard(guard, epoch, epoch).unwrap();
+    let lane = handle.lane(Lane::ZERO).unwrap();
+    let first = driver.publication(lane).map(drop);
+    assert!(
+        matches!(first, Err(DriverError::QuarantinedAlias { .. })),
+        "{first:?}"
+    );
+    let net = driver.net.as_ref().unwrap();
+    assert!(net.key_of(handle.registration()).is_some());
+    let _ = driver.do_work().unwrap();
+    let net = driver.net.as_ref().unwrap();
+    assert!(net.key_of(handle.registration()).is_none(), "refused");
+    assert_eq!(
+        driver.network_publication_state(&handle),
+        Some(NetworkPublicationState::Reincarnating)
+    );
+
+    net.links()
+        .sender
+        .post(|reply| crate::agents::AgentCommand::RemoveSenderSession {
+            reply,
+            endpoint,
+            alias,
+            registration,
+        })
+        .unwrap();
+    until(&mut driver, |driver| match driver.publication(lane) {
+        Err(DriverError::QuarantinedAlias { .. }) => false,
+        other => other.map(|_| true).unwrap(),
+    });
+    until(&mut driver, |driver| {
+        driver.network_publication_state(&handle) == Some(NetworkPublicationState::Active)
+    });
 }
 
 /// A guarded publication of two lanes, with spare slots for the sender's
@@ -2909,6 +2948,109 @@ fn an_ended_abort_retires_only_its_own_incarnation() {
     until(&mut driver, |driver| {
         driver.net.as_ref().unwrap().alias_held(endpoint, alias) == Some((false, false))
     });
+}
+
+/// The same report for a publication with a guard of this driver ends its
+/// incarnation only. Another incarnation's report changes nothing, two of its
+/// own start one reincarnation, and a removal or a reopen that has begun goes
+/// first.
+#[test]
+fn an_ended_abort_of_a_guarded_publication_keeps_it_for_the_reopen() {
+    use karyos_sys::guard::Closed;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Before {
+        Nothing,
+        Removal,
+        Reopen,
+    }
+
+    for before in [Before::Nothing, Before::Removal, Before::Reopen] {
+        let mut driver = reincarnating_driver(20_000_000, 64);
+        let guard = open_guard(&mut driver, "net");
+        let socket = receiver();
+        let mut config = aggregate(10, 1);
+        config.stream.buffer.spare_slots = 4;
+        let handle = driver
+            .add_guarded_network_publication(
+                config,
+                &channel(Destination::Unicast(socket.local_addr().unwrap())),
+                crate::net::NetworkGuard {
+                    guard,
+                    messages: 2,
+                    rate: None,
+                },
+            )
+            .unwrap();
+        let state = |driver: &EmbeddedDriver| driver.network_publication_state(&handle);
+        until(&mut driver, |driver| {
+            state(driver) == Some(NetworkPublicationState::Active)
+        });
+        let registration = handle.registration();
+        let lane = handle.lane(Lane::ZERO).unwrap();
+        let post = |driver: &EmbeddedDriver, incarnation| {
+            let net = driver.net.as_ref().unwrap();
+            assert!(net.post_abort_ended(registration, incarnation));
+        };
+        post(&driver, 2);
+        for _ in 0..50 {
+            let _ = driver.do_work().unwrap();
+        }
+        assert_eq!(state(&driver), Some(NetworkPublicationState::Active));
+
+        let Closed::Now { epoch } = driver.close_guard(guard, 2).unwrap() else {
+            panic!("not closed");
+        };
+        until(&mut driver, |driver| {
+            driver.seal_reason(lane) == Ok(Some(karyos_sys::log_buffer::SealReason::GuardClosed))
+        });
+        // Both wait in the ring for the next cycle.
+        post(&driver, 1);
+        post(&driver, 1);
+        if before == Before::Removal {
+            driver.remove_aggregate(&handle).unwrap();
+            until(&mut driver, |driver| {
+                driver.net.as_ref().unwrap().send_endpoints() == 0
+            });
+            assert_eq!(state(&driver), None);
+            continue;
+        }
+        if before == Before::Reopen {
+            let _ = driver.reopen_guard(guard, epoch, epoch).unwrap();
+            // The lane's seal may not be positioned yet: then nothing begins
+            // here, and the reports do it.
+            let _ = driver.publication(lane).map(drop);
+        }
+        until(&mut driver, |driver| {
+            driver.net.as_ref().unwrap().key_of(registration).is_none()
+        });
+        assert_eq!(state(&driver), Some(NetworkPublicationState::Reincarnating));
+        if before == Before::Nothing {
+            let _ = driver.reopen_guard(guard, epoch, epoch).unwrap();
+        }
+        until(&mut driver, |driver| match driver.publication(lane) {
+            Err(DriverError::GuardSealed { .. } | DriverError::QuarantinedAlias { .. }) => false,
+            other => {
+                drop(other.unwrap());
+                true
+            }
+        });
+        until(&mut driver, |driver| {
+            state(driver) == Some(NetworkPublicationState::Active)
+        });
+        // One reincarnation, whose holds are released: the publication's own
+        // endpoint is left, and the old incarnation's report is stale.
+        post(&driver, 1);
+        for _ in 0..50 {
+            let _ = driver.do_work().unwrap();
+        }
+        assert_eq!(state(&driver), Some(NetworkPublicationState::Active));
+        assert_eq!(driver.trace_identity(lane).unwrap().incarnation, 2);
+        driver.remove_aggregate(&handle).unwrap();
+        until(&mut driver, |driver| {
+            driver.net.as_ref().unwrap().send_endpoints() == 0
+        });
+    }
 }
 
 /// ADR-0109 (#625): the `etf` route needs the channel's declaration and

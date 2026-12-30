@@ -70,6 +70,10 @@ use crate::embedded::StreamTerms;
 use crate::guard_gate::{Ended, GateHead, GuardGate};
 use crate::membership::MemberRef;
 
+mod table;
+
+pub(crate) use table::DestinationTable;
+
 /// Consecutive send faults after which an optional destination is removed
 /// and a required one held (MD-12).
 pub const DESTINATION_FAULT_LIMIT: u8 = 3;
@@ -1144,16 +1148,9 @@ impl Fanout {
 }
 
 impl<T: StreamTerms> Outbound<T> {
-    /// The fan-out of a multi-destination publication toward
-    /// `destinations`, `required` among them, replacing the single
-    /// destination it was built with (control path, before it is posted).
-    ///
-    /// # Errors
-    ///
-    /// [`super::OutboundError::Routes`] for no destination, one named twice,
-    /// a required one that is not a destination, an endpoint of unknown
-    /// family (`ipv4` is `None`), or a destination of another family than
-    /// the endpoint's: it could never open.
+    /// [`Self::set_table`] of the listed `destinations`, `required` among them
+    /// (tests).
+    #[cfg(test)]
     pub(crate) fn set_destinations(
         &mut self,
         max_destinations: usize,
@@ -1161,53 +1158,8 @@ impl<T: StreamTerms> Outbound<T> {
         required: &[SocketAddr],
         ipv4: Option<bool>,
     ) -> Result<(), super::OutboundError> {
-        // An authenticated publication is unicast single-path only
-        // (ADR-0086 open point 6).
-        // A gate is built over the destinations, never the other way round.
-        if self.authenticated() || self.guard.is_some() {
-            return Err(super::OutboundError::Routes);
-        }
-        let Some(ipv4) = ipv4 else {
-            return Err(super::OutboundError::Routes);
-        };
-        let distinct = destinations.iter().enumerate().all(|(at, address)| {
-            !destinations
-                .iter()
-                .skip(at + 1)
-                .any(|other| other == address)
-        });
-        if destinations.is_empty()
-            || destinations.len() > max_destinations
-            || !distinct
-            || destinations.iter().any(|address| address.is_ipv4() != ipv4)
-            || required
-                .iter()
-                .any(|address| !destinations.contains(address))
-            || self.routed.is_some()
-        {
-            return Err(super::OutboundError::Routes);
-        }
-        let joins: Vec<u64> = self
-            .readers
-            .iter()
-            .map(|reader| reader.position())
-            .collect();
-        let fanout = Fanout::new(
-            max_destinations,
-            destinations,
-            required,
-            self.drr,
-            self.readers.len(),
-            self.mtu,
-            &joins,
-            // Every destination shares the endpoint's address family, fixed
-            // here: an addition of another family is `Unknown`, whatever is
-            // left of the others.
-            ipv4,
-        )
-        .ok_or(super::OutboundError::Lanes)?;
-        self.fanout = Some(Box::new(fanout));
-        Ok(())
+        let table = DestinationTable::listed(destinations, required, None);
+        self.set_table(max_destinations, &table, ipv4)
     }
 
     /// The fan-out of a `control-mode=dynamic` publication admitting
@@ -2877,7 +2829,15 @@ fn remove_target(target: &mut Target, reason: RemovalReason, now: u64) {
 
 /// A destination's removal, for the conductor (design 4.5; MD-7, MD-12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DestinationRemoval {
+    /// The sender that removed it, on a guarded publication: a new one after
+    /// each reopen of the guard, as in
+    /// [`CloseAck::senders`](crate::guard_ack::CloseAck::senders). A
+    /// `membership` is of this sender only: another one can have the same slot
+    /// and generation for another receiver. `None` without a guard, and in the
+    /// event of the sender, where the conductor puts it.
+    pub sender: Option<crate::guard_ack::GuardSenderId>,
     /// The destination.
     pub destination: SocketAddr,
     /// Why.
@@ -2903,6 +2863,7 @@ impl<T: StreamTerms> Outbound<T> {
                 // queues' state; its report retires it in the same cycle.
                 let (reason, _) = target.removed.filter(|_| !target.reported)?;
                 Some(DestinationRemoval {
+                    sender: None,
                     destination: target.address,
                     reason,
                     membership: target.ended.map(|ended| ended.membership),

@@ -572,7 +572,7 @@ pub struct Outbound<T: StreamTerms = HeapTerms> {
     /// The redundant paths of a routed publication ([`Outbound::new_routed`]).
     routed: Option<Box<routed::Routed>>,
     /// The destinations of a multi-destination publication
-    /// ([`Outbound::set_destinations`]).
+    /// ([`Outbound::set_table`]).
     fanout: Option<Box<fanout::Fanout>>,
     /// The registration policy of a `control-mode=dynamic` publication
     /// (design 3.2; karyos#644): its destinations are its admitted
@@ -3793,6 +3793,7 @@ mod sealing;
 pub use sealing::AuthUnsupported;
 use sealing::SenderAuth;
 
+pub(crate) use fanout::DestinationTable;
 pub use fanout::{
     DEFAULT_MAX_DESTINATIONS, DESTINATION_FAULT_LIMIT, DestinationChange, DestinationRemoval,
     MAX_MAX_DESTINATIONS, RemovalReason, TargetCounters,
