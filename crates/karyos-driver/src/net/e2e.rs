@@ -244,7 +244,7 @@ fn wait_established(a: &mut EmbeddedDriver, b: &mut EmbeddedDriver, publication:
 /// host stops, and a step past the liveness retires a silent one at once
 /// (karyos#1772). What is added belongs to the thread, so it is for drivers in
 /// Shared mode, whose duties run on the test's own.
-mod stepped_clock {
+pub(super) mod stepped_clock {
     use std::cell::Cell;
 
     thread_local! {
@@ -252,12 +252,12 @@ mod stepped_clock {
     }
 
     /// The clock, for `Network::set_clock`.
-    pub(super) fn now() -> u64 {
+    pub(in crate::net) fn now() -> u64 {
         karyos_sys::host_clock::host_monotonic_ns() + AHEAD.get()
     }
 
     /// Steps it past the default liveness.
-    pub(super) fn pass_liveness() {
+    pub(in crate::net) fn pass_liveness() {
         let liveness = crate::agents::AgentConfig::default().image_liveness_timeout;
         AHEAD.set(AHEAD.get() + liveness + 1_000 * super::MS);
     }

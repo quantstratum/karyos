@@ -1020,7 +1020,7 @@ struct DropTail {
 #[derive(Debug)]
 pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// Test only: the DATA datagrams to drop at the intake, by their
-    /// count since the hook was set (a lossy path).
+    /// count since the hook was set, idle heartbeats apart (a lossy path).
     #[cfg(test)]
     drop_data: Vec<u64>,
     /// Test only: the largest datagram each endpoint's intake read
@@ -1042,7 +1042,8 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// move and a repair for another receiver does not fill.
     #[cfg(test)]
     drop_once_at: Vec<u32>,
-    /// Test only: DATA datagrams seen since the hook was set.
+    /// Test only: DATA datagrams seen since the hook was set, idle
+    /// heartbeats apart.
     #[cfg(test)]
     data_seen: u64,
     /// Test only: DATA datagrams from this count on arrive twice (a path
@@ -6136,8 +6137,13 @@ impl<T: StreamTerms> Intake<'_, T> {
             {
                 self.role.rx_offsets.push(at);
             }
+            // An idle heartbeat carries nothing to lose, and a slow host makes
+            // more of them, so it is not one of those `drop_data` counts.
+            let idle = drop_tail_frame(bytes).is_some_and(|(length, ..)| {
+                u32::try_from(length).is_ok_and(|length| length <= karyos_sys::frame::HEADER_LENGTH)
+            });
             let seen = self.role.data_seen;
-            if let Some(next) = seen.checked_add(1) {
+            if !idle && let Some(next) = seen.checked_add(1) {
                 self.role.data_seen = next;
             }
             if let Some((_, at, _)) = drop_tail_frame(bytes)
@@ -6154,7 +6160,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                 }
                 return true;
             }
-            if self.role.drop_data.contains(&seen) {
+            if !idle && self.role.drop_data.contains(&seen) {
                 if let (Some(dropped), Some((_, at, _))) =
                     (self.role.dropped.as_ref(), drop_tail_frame(bytes))
                     && let (Ok(length), Ok(mut held)) = (u64::try_from(bytes.len()), dropped.lock())

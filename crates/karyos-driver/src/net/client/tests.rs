@@ -514,7 +514,7 @@ fn an_identity_travels_by_command() {
 fn a_network_publication_reports_its_admission_to_its_client() {
     use karyos_protocol::cnc::NetworkAdmission;
 
-    let mut driver = driver();
+    let mut driver = patient_driver();
     let mut client = driver.connect().unwrap();
     let mut outcomes = Vec::new();
     let unread = silent();
@@ -777,7 +777,7 @@ fn a_connected_client_reads_true_for_its_own_subscription_once_endpoint_fails() 
 fn subscription_endpoint_failed_state_is_restored_after_a_lap() {
     use karyos_client::Outcome;
 
-    let mut driver = driver();
+    let mut driver = patient_driver();
     let p = port();
     let sub_uri = format!("karyos:udp?endpoint=127.0.0.1:{p}");
 
@@ -1203,6 +1203,13 @@ fn driver_with(change: impl FnOnce(&mut DriverConfig)) -> EmbeddedDriver {
     };
     change(&mut config);
     EmbeddedDriver::with_config(config).unwrap()
+}
+
+/// A driver that waits long for a silent client. While another client fills the
+/// broadcast, the lapped one does not poll; a slow host takes longer over that
+/// than the default liveness, and the driver would drop the client for it.
+fn patient_driver() -> EmbeddedDriver {
+    driver_with(|config| config.client_liveness_timeout = 120_000_000_000)
 }
 
 /// Runs `driver` until `done`, for at most 30 s: bounded by time, never
