@@ -341,12 +341,16 @@ fn a_close_aborts_the_incarnation_and_publishes_the_applied_epoch_once() {
     assert_eq!(f.socket.send_calls(), 1, "nothing exposed after the close");
     assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Guard));
     assert_eq!(f.gate.abort_cause(1), Some(AbortCause::Guard));
+    // Not before the step between gates (karyos#1746).
+    assert_eq!(f.cell.try_read().unwrap().epoch, 0);
+    f.gate.between_gates();
     let applied = f.cell.try_read().unwrap();
     assert_eq!(applied.epoch, 3);
     assert_eq!(applied.positions[0], sent);
     assert_eq!(applied.positions[1], 0);
     for _ in 0..3 {
         let _ = f.serve(0);
+        f.gate.between_gates();
     }
     let counts = f.gate.counts();
     assert_eq!(
@@ -393,6 +397,7 @@ fn a_reopen_to_a_later_epoch_does_not_resume() {
     assert_eq!(served(&report, 0), 0);
     assert_eq!(f.socket.send_calls(), 0);
     assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Guard));
+    f.gate.between_gates();
     assert_eq!(f.cell.try_read().unwrap().epoch, 4);
 }
 
@@ -1865,7 +1870,8 @@ fn a_gap_before_the_first_staged_datagram_is_unsent() {
     let frame = u64::from(FRAME);
     f.gate.start_at(0, 5 * frame);
     f.next_position[0] = 6 * frame;
-    let (_, _, staged) = f.stage(0);
+    let (token, _, staged) = f.stage(0);
+    assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
     f.gate.left(0, staged, Left::Submitted);
     let gap = (5 * frame, 6 * frame);
     assert_eq!(f.gate.unsent(0, 0, 9 * frame), Some((0, gap.1)));
@@ -1888,9 +1894,10 @@ fn what_left_once_is_named_no_more() {
 fn left_once_is_named_no_more(unsent: Left) {
     let mut f = Fixture::new(1, None);
     let frame = u64::from(FRAME);
-    let staged: Vec<Staged> = (0..4).map(|_| f.stage(0).2).collect();
-    f.gate.left(0, staged[0], unsent);
-    f.gate.left(0, staged[1], Left::Submitted);
+    let staged: Vec<_> = (0..4).map(|_| f.stage(0)).collect();
+    f.gate.left(0, staged[0].2, unsent);
+    assert_eq!(check(&mut f.gate, 0, &[staged[1].0]), permit(1));
+    f.gate.left(0, staged[1].2, Left::Submitted);
     let named = |gate: &GuardGate| -> Vec<bool> {
         (0..4)
             .map(|at| gate.unsent(0, at * frame, (at + 1) * frame).is_some())

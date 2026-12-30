@@ -799,13 +799,16 @@ impl RoutedLaneSender {
                             }
                         }
                         Flushed::Hold => queue.control = true,
-                        Flushed::Fail(failure) if several => {
+                        Flushed::Fail(failure) => {
+                            if matches!(failure, Failure::Invariant(_)) {
+                                gate.contradicted(lane, head.staged);
+                            }
+                            if !several {
+                                done.failure = Some(failure.at(lane));
+                                return done;
+                            }
                             keep(failures, index, failure.at(lane));
                             *out = true;
-                        }
-                        Flushed::Fail(failure) => {
-                            done.failure = Some(failure.at(lane));
-                            return done;
                         }
                     }
                 }
@@ -1106,12 +1109,16 @@ impl<R: Routes, G: LaneGate> LaneSource for Source<'_, R, G> {
                     }
                 }
                 Flushed::Hold => queue.control = true,
-                // One route of several: only it stops (module docs).
-                Flushed::Fail(failure) if self.count > 1 => {
-                    keep(self.failures, index, failure.at(lane));
-                    *out = true;
-                }
                 Flushed::Fail(failure) => {
+                    if matches!(failure, Failure::Invariant(_)) {
+                        self.gate.contradicted(lane, head.staged);
+                    }
+                    // One route of several: only it stops (module docs).
+                    if self.count > 1 {
+                        keep(self.failures, index, failure.at(lane));
+                        *out = true;
+                        continue;
+                    }
                     self.failure = Some(failure.at(lane));
                     if served {
                         // Debited first: the next probe stops the call.

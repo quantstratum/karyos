@@ -928,7 +928,7 @@ struct FirstExposure<'a> {
     paid: bool,
     /// The gate let a copy through whose report was not read yet.
     permitted: bool,
-    /// A copy that it had not let through may have left.
+    /// The copy flushed last may have left, and it had not let it through.
     defied: bool,
 }
 
@@ -1209,6 +1209,7 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
         }
         let mut best: Option<Submit> = None;
         let mut refused = false;
+        let mut defied = [false; MAX_ROUTES];
         for (index, tx) in self.routes.iter_mut().enumerate() {
             let queue = self.queues.get(index).copied().flatten();
             let (Some(tx), Some(queue)) = (tx.as_deref_mut(), queue) else {
@@ -1228,6 +1229,9 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
                 first.as_mut(),
                 (self.report, self.counts, &mut refused),
             );
+            if let (Some(defied), Some(first)) = (defied.get_mut(index), first.as_mut()) {
+                *defied = std::mem::take(&mut first.defied);
+            }
             if let Some(lost) = self.lost.get_mut(index)
                 && !*lost
                 && is_lost(tx, queue, outcome)
@@ -1263,8 +1267,10 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
                     };
                     first.guard.repair_proven(first.lane, range, bounds);
                 }
-                if first.defied {
-                    first.guard.repair_defied(first.lane);
+                for (route, defied) in defied.into_iter().enumerate() {
+                    if defied {
+                        first.guard.repair_defied(first.lane, route, head.next());
+                    }
                 }
             } else if first.charge && first.paid {
                 first.guard.refund_repair(first.cost.0, first.cost.1);

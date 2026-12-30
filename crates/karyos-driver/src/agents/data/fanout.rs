@@ -724,6 +724,12 @@ impl LaneGate for TargetGate<'_> {
         }
     }
 
+    fn contradicted(&mut self, lane: usize, staged: Staged) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.contradicted(lane, staged);
+        }
+    }
+
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.left(lane, staged, how);
@@ -1982,7 +1988,7 @@ impl<T: StreamTerms> Outbound<T> {
             let report = target.sender.serve(tx, &mut gate, budget);
             target.guard_held = gate.guard_held;
             if let Some(guard) = self.guard.as_deref_mut()
-                && guard.first_send_defied(report.failure)
+                && guard.take_defied().contains(&true)
             {
                 self.needs_reset = true;
             }

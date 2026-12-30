@@ -821,6 +821,12 @@ impl LaneGate for RoutedGate<'_> {
         }
     }
 
+    fn contradicted(&mut self, lane: usize, staged: Staged) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.contradicted(lane, staged);
+        }
+    }
+
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.left(lane, staged, how);
@@ -2293,6 +2299,8 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         // route, or the whole publication's (a DRR error): every route
         // resets, never only the founding one (#331 review).
         let whole = report.failure.or(caught.failure);
+        // The routes where a copy may have left that the gate had not let through.
+        let defied = gate.guard.map(GuardGate::take_defied).unwrap_or_default();
         for slot in failed.iter_mut().take(routed.routes.len()) {
             *slot = slot.or(whole);
         }
@@ -2319,6 +2327,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 self.counters.bump(|c| &mut c.send_failures, 1);
                 slot.needs_reset = true;
             }
+            slot.needs_reset |= defied.get(index) == Some(&true);
             for lane in 0..self.readers.len() {
                 let unknown = routed
                     .tracks

@@ -289,6 +289,9 @@ fn a_close_between_routes_denies_the_later_route() {
     assert_eq!(f.routes[0].socket.send_calls(), 1);
     assert_eq!(f.routes[1].socket.send_calls(), 0);
     assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Guard));
+    // The step between gates publishes it.
+    assert_eq!(f.cell.try_read().unwrap().epoch, 0);
+    f.gate.between_gates();
     let applied = f.cell.try_read().unwrap();
     assert_eq!(applied.epoch, 3);
     assert_eq!(applied.positions[0], end);

@@ -37,7 +37,6 @@
 use std::net::SocketAddr;
 
 use karyos_io::backend::RouteId;
-use karyos_io::lanes::SenderFailure;
 use karyos_sys::applied_epoch::{MembershipId, Memberships, ProvenRun};
 
 use super::*;
@@ -70,11 +69,6 @@ pub(super) struct Seats {
     rows_changed: bool,
     /// The seat whose destination is served.
     at: usize,
-    /// The gate let the first send through that is flushed or was last.
-    permitted: bool,
-    /// One that it had not let through may have left: its endpoint needs a
-    /// reset.
-    defied: bool,
     /// The first send that waits for the rate.
     turn: Option<Turn>,
     /// The seat whose repair waits for the rate.
@@ -94,8 +88,6 @@ impl Seats {
             rows,
             rows_changed: false,
             at: 0,
-            permitted: false,
-            defied: false,
             turn: None,
             repair_turn: None,
             // Removals can be faster than the closes: twice the seats.
@@ -107,17 +99,6 @@ impl Seats {
     /// The seat whose destination is served.
     pub(super) const fn at(&self) -> usize {
         self.at
-    }
-
-    pub(super) const fn permit(&mut self, permitted: bool) {
-        self.permitted = permitted;
-    }
-
-    /// The first send flushed last may have left: whether the gate had denied it,
-    /// which is noted.
-    pub(super) const fn defied(&mut self) -> bool {
-        self.defied |= !self.permitted;
-        !self.permitted
     }
 
     /// Whether a row changed since the last publication.
@@ -559,36 +540,6 @@ impl GuardGate {
                             .is_none_or(|read| !read.admits(state.epoch, now))
                     })
             })
-    }
-
-    /// A repair in `lane` that the gate had not let through was reported as one that
-    /// left, or its reports contradict each other: a fault, which ends the lane.
-    pub(crate) fn repair_defied(&mut self, lane: usize) {
-        let _ = self.fault(Some(lane));
-    }
-
-    /// The destination served was served its first sends, which ended with `failure`.
-    /// Whether one that the gate had not let through may have left: it was reported
-    /// so, or its reports contradict each other, which is a fault too. Only a reset
-    /// proves what became of it.
-    pub(crate) fn first_send_defied(&mut self, failure: Option<SenderFailure>) -> bool {
-        let Some(seats) = &mut self.seats else {
-            return false;
-        };
-        let seat = seats.at();
-        if let Some(SenderFailure::Invariant { lane, .. }) = failure
-            && seats.defied()
-            && let Some(state) = self.lanes.get_mut(lane)
-        {
-            state.frontier.may_have_left(state.frontier.staged_hi);
-            if let Some(count) = state.unknown.get_mut(seat) {
-                bump(count, &mut self.counts.overflows);
-            }
-            self.fault(Some(lane));
-        }
-        self.seats
-            .as_mut()
-            .is_some_and(|seats| std::mem::take(&mut seats.defied))
     }
 
     /// Whether the gate is one over several destinations.

@@ -261,6 +261,12 @@ impl LaneGate for DataGate<'_> {
         }
     }
 
+    fn contradicted(&mut self, lane: usize, staged: Staged) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.contradicted(lane, staged);
+        }
+    }
+
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.left(lane, staged, how);
@@ -2396,6 +2402,7 @@ impl<T: StreamTerms> Outbound<T> {
         // Once a cycle, even with nothing flushed, so a close becomes
         // effective with no pending traffic (DN 3.1 step 10).
         if let Some(guard) = self.guard.as_deref_mut() {
+            self.needs_reset |= guard.take_defied().contains(&true);
             guard.between_gates();
         }
         self.cancel_aborted(tx);

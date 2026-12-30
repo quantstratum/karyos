@@ -14,6 +14,8 @@ const SECOND: u64 = 1_000_000_000;
 struct Rated {
     rig: LostRig,
     word: Arc<karyos_client::HeapWords>,
+    cell: Arc<karyos_sys::applied_epoch::AppliedEpoch>,
+    frontier: Arc<karyos_sys::submission_frontier::SubmissionFrontier>,
     /// How many messages there are.
     count: u32,
 }
@@ -46,10 +48,13 @@ impl Rated {
         };
         let word = open_guard();
         let (spec, _) = guard_spec(&word, Some(policy));
+        let (cell, frontier) = (Arc::clone(&spec.cell), Arc::clone(&spec.frontier));
         rig.outbound.guard(spec, 0).unwrap();
         let mut rated = Self {
             rig,
             word,
+            cell,
+            frontier,
             count: 1,
         };
         rated.publish(2);
@@ -331,20 +336,91 @@ fn a_first_send_that_comes_back_gives_its_token_back() {
     }
 }
 
-/// A repair that the gate denied took no token. One that is reported as sent all the
-/// same may have left, and is a fault of its lane.
+/// karyos#1746: the guard closes at the flush of a repair or of a first send, on one
+/// path or on either of two. The denial alone says that nothing left: the close is
+/// effective in the same cycle, once the report was read. A report that contradicts
+/// the denial says that the copy may have left: it is in flight until the reset that
+/// its path asks for, and it is a fault of its lane.
 #[test]
-fn a_denied_repair_that_may_have_left_is_a_fault() {
-    for (fault, faults) in [(RepairFault::Denied, 0), (RepairFault::DeniedSent, 1)] {
-        let mut rated = Rated::new(Shape::OnePath);
-        rated.refill();
-        rated.fault(fault);
-        let word = Some(Arc::clone(&rated.word));
-        rated.rig.paths[0].backend.device.lock().unwrap().closes = word;
-        rated.repair(0);
-        assert_eq!(rated.tokens(), 2, "{fault:?}");
-        let counts = rated.rig.outbound.guard_gate().unwrap().counts();
-        assert_eq!(counts.faults, faults, "{fault:?}");
-        assert_eq!(rated.rig.outbound.needs_reset(), faults == 1, "{fault:?}");
+fn a_close_waits_for_the_report_of_a_denied_copy() {
+    let faults = [
+        RepairFault::Denied,
+        RepairFault::DeniedSent,
+        RepairFault::DeniedTwice,
+        RepairFault::DeniedStray,
+    ];
+    for (shape, path) in [
+        (Shape::OnePath, 0),
+        (Shape::TwoPaths, 0),
+        (Shape::TwoPaths, 1),
+    ] {
+        for fault in faults {
+            for repair in [true, false] {
+                denied(shape, path, fault, repair);
+            }
+        }
     }
+}
+
+fn denied(shape: Shape, path: usize, fault: RepairFault, repair: bool) {
+    let what = format!("{shape:?}, path {path}, {fault:?}, repair: {repair}");
+    let defied = u64::from(fault != RepairFault::Denied);
+    let mut rated = Rated::new(shape);
+    rated.refill();
+    let (cell, before) = (Arc::clone(&rated.cell), rated.count);
+    {
+        let mut device = rated.rig.paths[path].backend.device.lock().unwrap();
+        if !repair {
+            // The queues of more than one frame are those of the lanes.
+            device.repairs = device.rooms.iter().map(|(queue, _)| *queue).collect();
+        }
+        device.repair_fault = Some(fault);
+        device.closes = Some(Arc::clone(&rated.word));
+        device.cell = Some(Arc::clone(&cell));
+    }
+    if repair {
+        rated.repair(0);
+        assert_eq!(cell.try_read().unwrap().epoch, 0, "{what}");
+    } else {
+        rated.publish(1);
+    }
+    rated.rig.cycle();
+    // Before the flush returned its report.
+    let read = rated.rig.paths[path]
+        .backend
+        .device
+        .lock()
+        .unwrap()
+        .applied
+        .clone();
+    let [at_the_denial] = read[..] else {
+        panic!("{what}: one flush: {read:?}");
+    };
+    assert_eq!(at_the_denial.epoch, 0, "{what}");
+    let applied = cell.try_read().unwrap();
+    assert_eq!((applied.epoch, applied.in_flight), (3, defied), "{what}");
+    // The first path had sent its copy before the second one was denied.
+    let sent = u32::from(path == 1);
+    let proven = u64::from(before + if repair { 0 } else { sent }) * 1_056;
+    assert_eq!(rated.tokens(), 2 - u64::from(sent), "{what}");
+    let counts = rated.rig.outbound.guard_gate().unwrap().counts();
+    assert_eq!(counts.faults, defied, "{what}");
+    // What has no proof is `Aborted` only if it cannot have left.
+    let (_, at) = rated.frontier.read(Lane::ZERO);
+    let position = applied.positions[0];
+    assert!(position == proven || at.unknown_hi >= position, "{what}");
+    if !repair {
+        let left = proven.max(u64::from(before + 1) * 1_056 * defied);
+        assert_eq!(at.sent_hi, left, "{what}");
+    }
+    let asked = rated.rig.asked(0);
+    let own = [EndpointId(u32::try_from(path).unwrap() + 1)];
+    assert_eq!(asked, own[..usize::from(defied > 0)], "{what}");
+    rated.rig.serve();
+    assert_eq!(cell.try_read().unwrap().in_flight, defied, "{what}");
+    rated.rig.reset_path(path);
+    rated.rig.serve();
+    let applied = cell.try_read().unwrap();
+    assert_eq!((applied.epoch, applied.in_flight), (3, 0), "{what}");
+    assert_eq!(applied.positions[0], position, "{what}");
 }
