@@ -683,6 +683,8 @@ fn a_publication_that_lost_one_of_two_paths_goes_on_with_the_other() {
         assert_eq!(records[0].0, [u64::from(paths[lost].0), 0]);
         assert_eq!(a.net.as_ref().unwrap().send_endpoints(), 1, "{mode:?}");
         delivers_on(&mut a, &mut b, &mut lane, &image);
+        // The sender has run since the failure: it has one path left.
+        assert_eq!(admission_gauge(&a, &first), Some(1), "{mode:?}");
 
         let next = a
             .add_network_publication(aggregate(11, 3, 1), &paired)
@@ -854,6 +856,60 @@ fn a_publication_with_a_failed_endpoint_reports_endpoint_failed_admission() {
         a.network_publication_admission(&publication),
         Some(NetworkAdmission::EndpointFailed),
     );
+}
+
+/// The gauge `network admission` of `publication`: `None` once its cells are
+/// freed.
+fn admission_gauge(driver: &EmbeddedDriver, publication: &AggregateHandle) -> Option<u64> {
+    let mut found = cells(driver, "network admission")
+        .into_iter()
+        .filter(|(_, keys)| keys.stream == publication.registration());
+    let value = found.next().map(|(value, _)| value);
+    assert!(found.next().is_none(), "one cell for a publication");
+    value
+}
+
+/// The gauge `network admission` goes from open to 4 once the endpoint of a
+/// publication failed for good (karyos#1761). Its sender owns the cell and goes on
+/// writing it, so it stays 4 while that runs, until the publication is removed.
+#[test]
+fn the_admission_gauge_shows_a_failed_endpoint_until_the_publication_is_removed() {
+    for mode in MODES {
+        let (mut a, mut b) = (fixed_port_driver(mode), driver(mode));
+        let (publication, image) = connected(&mut a, &mut b, true, 10);
+        let _lane = delivers(&mut a, &mut b, &publication, &image);
+        pump(&mut [&mut a, &mut b], |drivers| {
+            admission_gauge(drivers[0], &publication) == Some(1)
+        });
+        a.net.as_mut().unwrap().occupy_ports_on_reset();
+        force_reset(&a, &publication);
+        wait_failed(&mut [&mut a, &mut b]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while admission_gauge(&a, &publication) != Some(4) {
+            let read = admission_gauge(&a, &publication);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{mode:?}: it reads {read:?}"
+            );
+            let _ = a.do_work().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..50 {
+            let _ = a.do_work().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+            assert_eq!(admission_gauge(&a, &publication), Some(4), "{mode:?}");
+        }
+        // The removal lingers, so one mode is enough for it.
+        if mode != ThreadingMode::Shared {
+            continue;
+        }
+        a.remove_aggregate(&publication).unwrap();
+        pump(&mut [&mut a, &mut b], |drivers| {
+            let gauge = admission_gauge(drivers[0], &publication);
+            assert!(matches!(gauge, None | Some(4)), "{mode:?}: {gauge:?}");
+            gauge.is_none()
+        });
+    }
 }
 
 /// A subscription whose endpoint failed for good is flagged by

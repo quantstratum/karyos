@@ -289,6 +289,9 @@ fn a_close_between_routes_denies_the_later_route() {
     assert_eq!(f.routes[0].socket.send_calls(), 1);
     assert_eq!(f.routes[1].socket.send_calls(), 0);
     assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Guard));
+    // The step between gates publishes it.
+    assert_eq!(f.cell.try_read().unwrap().epoch, 0);
+    f.gate.between_gates();
     let applied = f.cell.try_read().unwrap();
     assert_eq!(applied.epoch, 3);
     assert_eq!(applied.positions[0], end);
@@ -298,6 +301,119 @@ fn a_close_between_routes_denies_the_later_route() {
     assert_eq!(f.gate.in_flight(), Some(0));
     assert_eq!(f.cell.try_read().unwrap().in_flight, 0);
     assert_eq!(f.sender.pending(0, 1), Some(0));
+}
+
+/// karyos#1746: both sockets had no room for a datagram that is paid for. Then the
+/// guard closes, and the report of route 1 contradicts its denial. That copy may
+/// have left, so the token stays when both come back, and it is in flight.
+#[test]
+fn a_contradicted_copy_keeps_the_token_of_its_datagram() {
+    for contradicted in [false, true] {
+        let mut f = Fixture::new(Some(rate(2)));
+        let _ = f.stage(&[0, 1]);
+        let _ = f.serve();
+        assert_eq!(f.gate.message_tokens(), Some(1));
+        f.close();
+        f.gate.flushing(0);
+        f.gate.between_gates();
+        if contradicted {
+            let staged = Staged {
+                ticket: f.gate.lanes[0].heads[1].front().unwrap().ticket,
+                charge: u64::from(FRAME),
+                len: FRAME,
+            };
+            f.gate.contradicted(0, staged);
+        }
+        // One for each copy, before they are taken back and after it.
+        assert_eq!(f.gate.in_flight(), Some(2), "{contradicted}");
+        f.cancel();
+        let left = u64::from(contradicted);
+        assert_eq!(f.gate.message_tokens(), Some(2 - left));
+        assert_eq!(f.gate.in_flight(), Some(left));
+    }
+}
+
+/// karyos#1734: a repair in doubt keeps what it holds from being `Aborted` only if
+/// it can have been the first to expose it. It is in flight either way.
+#[test]
+fn only_a_first_exposure_in_doubt_changes_what_may_have_left() {
+    for first in [true, false] {
+        let mut f = Fixture::new(None);
+        let frontier = Arc::new(SubmissionFrontier::new());
+        f.gate.set_frontier(Arc::clone(&frontier));
+        let end = f.stage(&[0, 1]);
+        f.gate.repair_uncertain(0, 1, end, first);
+        assert!(f.gate.in_doubt(0, 1) && !f.gate.in_doubt(0, 0));
+        assert_eq!(f.gate.in_flight(), Some(1));
+        f.close();
+        f.gate.between_gates();
+        let (_, at) = frontier.read(Lane::ZERO);
+        assert_eq!(at.sent_hi, if first { end } else { 0 });
+        assert_eq!(at.unknown_hi, 0);
+    }
+}
+
+/// A header-only frame that the gate had not let through and that is reported as
+/// sent is a fault too.
+#[test]
+fn a_defied_header_is_a_fault() {
+    for defied in [false, true] {
+        let mut f = Fixture::new(None);
+        f.gate.header_uncertain(0, 1, defied);
+        assert_eq!(f.gate.in_flight(), Some(1));
+        assert_eq!(f.gate.counts().faults, u64::from(defied));
+        assert_eq!(LaneGate::aborting(&f.gate, 0), defied);
+    }
+}
+
+/// Only the end of the epoch that a control left in tells that it is over. What
+/// happens to the DATA of its path says nothing, also when that is over.
+#[test]
+fn a_control_is_in_flight_as_long_as_its_own_epoch() {
+    let later = BackendEpoch::FIRST.next().unwrap();
+    for (over, left) in [(true, 2), (false, 4)] {
+        let mut f = Fixture::new(None);
+        assert!(!f.gate.controls_in_doubt());
+        for path in 0..2 {
+            f.gate.controls_uncertain(path, 2, later);
+        }
+        for path in 0..2 {
+            f.gate.route_away(0, path, true);
+        }
+        assert_eq!(f.gate.in_flight(), Some(4), "{over}");
+        f.gate.controls_reset(1, |sent| {
+            assert_eq!(sent, later);
+            over
+        });
+        assert_eq!(f.gate.in_flight(), Some(left), "{over}");
+        f.gate.controls_uncertain(0, 0, later);
+        assert_eq!(f.gate.in_flight(), Some(left - 2), "{over}");
+        assert_eq!(f.gate.controls_in_doubt(), left == 4, "{over}");
+    }
+}
+
+/// A header-only frame in doubt closes the queue of its lane on its path, until the
+/// reset of that one or until its endpoint ended the epoch without its half. An absent
+/// half ends neither it nor a repair, which keeps no queue closed.
+#[test]
+fn a_header_in_doubt_keeps_its_queue_closed_until_it_ends() {
+    let mut f = Fixture::new(None);
+    f.gate.repair_uncertain(0, 0, 1, false);
+    assert!(!f.gate.header_in_doubt(0, 0));
+    for path in 0..2 {
+        f.gate.header_uncertain(0, path, false);
+    }
+    assert_eq!(f.gate.in_flight(), Some(3));
+    for _ in 0..2 {
+        f.gate.route_away(0, 0, false);
+        assert!(f.gate.header_in_doubt(0, 0));
+        assert_eq!(f.gate.in_flight(), Some(3));
+    }
+    f.gate.route_away(0, 0, true);
+    assert_eq!(f.gate.in_flight(), Some(1));
+    assert!(!f.gate.header_in_doubt(0, 0) && f.gate.header_in_doubt(0, 1));
+    f.gate.drop_route(0, 1, false);
+    assert!(!f.gate.header_in_doubt(0, 1));
 }
 
 /// A close before any exposure stops both routes: nothing is sent.
@@ -660,7 +776,7 @@ impl Fixture {
                 self.gate.reopen_route(&mut self.sender, 0, 0, queue, false);
             }
             Unproven::Away => {
-                self.gate.route_away(0, 0);
+                self.gate.route_away(0, 0, true);
                 let _ = self.sender.forget(0, 0, &mut self.gate);
             }
         }

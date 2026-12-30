@@ -841,6 +841,10 @@ impl<G: LaneGate> LaneGate for TimedView<'_, G> {
         self.inner.flushing(lane);
     }
 
+    fn contradicted(&mut self, lane: usize, staged: Staged) {
+        self.inner.contradicted(lane, staged);
+    }
+
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
         // Lost at its flush, it could only go late, as a repair: under
         // cancel-on-deadline a miss (ADR-0109 point 8). The inner gate takes
@@ -965,6 +969,10 @@ impl<G: LaneGate> LaneGate for TimedGate<G> {
 
     fn flushing(&mut self, lane: usize) {
         self.view().flushing(lane);
+    }
+
+    fn contradicted(&mut self, lane: usize, staged: Staged) {
+        self.view().contradicted(lane, staged);
     }
 
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {

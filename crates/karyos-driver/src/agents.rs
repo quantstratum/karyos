@@ -35,11 +35,13 @@
 //!   resources can be released. The conductor treats it as fatal for the
 //!   driver.
 
+mod alone;
 pub mod chain;
 pub(crate) mod conflated_gate;
 pub use conflated_gate::BarrierAckBound;
 pub mod control;
 pub mod data;
+pub(crate) mod ended;
 pub mod endpoints;
 pub mod images;
 pub mod net_trace;
@@ -1919,7 +1921,8 @@ pub(crate) const PUBLICATION_CELLS: [&str; 19] = [
     "network naks received",
     // A gauge, not a count: the admission state's code, 0 before the
     // sender's first cycle, then 1 open, 2 not joined, 3 lost required
-    // (karyos#637).
+    // (karyos#637), or 4 once the endpoint of every path failed for good
+    // (karyos#1761).
     "network admission",
     // Rate policies its guard's sender gate refused (R-CORE-21): never
     // reached while the driver validates first, so a non-zero value is a

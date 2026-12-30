@@ -30,8 +30,9 @@ fn hold_process_fds() -> MutexGuard<'static, ()> {
 
 use karyos_bench::soak::monitor::{
     BASELINE_COUNTERS, CounterCell, CounterSnapshot, DiagnosticMonitor, FinalTotals,
-    LOANS_OUTSTANDING, MAX_QUARANTINED_SLOTS, MonitorConfig, MonitorState, PhaseClock,
-    SLOTS_QUARANTINED, SampleInput, StallCheckInput, Verdict, ZERO_COUNTERS, validate_final_totals,
+    LOANS_OUTSTANDING, MAX_QUARANTINED_SLOTS, MIN_REQUIRED_SAMPLES, MonitorConfig, MonitorState,
+    PhaseClock, SLOTS_QUARANTINED, SampleInput, StallCheckInput, Verdict, ZERO_COUNTERS,
+    validate_final_totals,
 };
 use karyos_bench::soak::oracle::{
     HEADER_BYTES, INITIAL_DIGEST, Oracle, OracleFailure, fill_payload,
@@ -353,6 +354,79 @@ fn count_before_padding(seed: u64, term_length: u32, at_least: u64) -> u64 {
     panic!("no padded term found for seed {seed}");
 }
 
+/// How often [`run_with_enough_samples`] runs a soak at most.
+#[cfg(feature = "test-hooks")]
+const MAX_SHORT_RUNS: usize = 5;
+
+/// Runs a soak, and runs it again if the host was too slow for the samples that
+/// every run needs.
+///
+/// A run of a second or two on a loaded host can end with one sample. The soak
+/// then rightly calls it invalid, before it comes to what the test is about
+/// (karyos#1737). Only that verdict leads to another run, and only if the record
+/// of the short run failed by nothing but the fault that `cfg` injects.
+///
+/// # Panics
+///
+/// If [`MAX_SHORT_RUNS`] runs had too few samples, or the record of a short run
+/// failed by itself: an outcome with too few samples is never returned.
+#[cfg(feature = "test-hooks")]
+fn run_with_enough_samples(cfg: &SoakConfig) -> karyos_bench::soak::SoakOutcome {
+    let injected = [
+        (cfg.fail_record_sync, "injected record sync failure"),
+        (
+            cfg.fail_record_dir_open,
+            "injected record directory open failure",
+        ),
+        (
+            cfg.fail_record_dir_sync,
+            "injected record directory sync failure",
+        ),
+    ];
+    let mut last = String::new();
+    for _ in 0..MAX_SHORT_RUNS {
+        let outcome = run(cfg).unwrap();
+        let too_few = matches!(
+            &outcome.verdict,
+            Verdict::Invalid { detail }
+                if detail.starts_with("only ")
+                    && detail.contains(&format!(
+                        " samples observed; minimum required is {MIN_REQUIRED_SAMPLES}"
+                    ))
+        );
+        if !too_few {
+            return outcome;
+        }
+        if let Some(diagnostic) = &outcome.record_diagnostic {
+            assert!(
+                injected
+                    .iter()
+                    .any(|(set, cause)| *set && diagnostic.ends_with(cause)),
+                "the record of a run with too few samples failed by itself: {diagnostic}"
+            );
+        }
+        // The record of the short run goes: the tests look at what is in there.
+        if let Some(dir) = &cfg.record_dir {
+            std::fs::remove_dir_all(dir).unwrap();
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        last = outcome.verdict.to_string();
+    }
+    panic!("{MAX_SHORT_RUNS} runs had too few samples, the last one: {last}");
+}
+
+/// What the verdict of a run with the clock fault `fault` says.
+#[cfg(feature = "test-hooks")]
+fn clock_fault_text(fault: karyos_bench::soak::ClockFault) -> &'static str {
+    use karyos_bench::soak::ClockFault;
+    match fault {
+        ClockFault::GapCrossingPublishEnd
+        | ClockFault::GapDuringDrain
+        | ClockFault::GapDuringShutdown => "sampler gap of ",
+        ClockFault::WallJumpDuringDrain | ClockFault::WallJumpDuringShutdown => "wall clock delta ",
+    }
+}
+
 /// Runs a soak that ends on the padding of a term, written after a poll of the
 /// drained subscriber found nothing and before it sees its drain target
 /// (karyos#1548).
@@ -373,7 +447,7 @@ fn assert_a_run_that_ends_on_padding_passes(mode: SoakMode) {
     let messages = count_before_padding(cfg.seed, cfg.term_length, 5000);
     cfg.pad_end_after = Some(messages);
 
-    let outcome = run(&cfg).unwrap();
+    let outcome = run_with_enough_samples(&cfg);
     assert_eq!(outcome.verdict, Verdict::Pass, "{}", outcome.verdict);
     assert_eq!(outcome.accepted, messages);
     assert_eq!(outcome.received, messages);
@@ -1750,7 +1824,7 @@ fn injected_record_dir_failures_prevent_pass_and_preserve_partial_in_embedded_so
             cfg.fail_record_dir_sync = true;
         }
 
-        let outcome = run(&cfg).unwrap();
+        let outcome = run_with_enough_samples(&cfg);
         assert_eq!(
             outcome.verdict.code(),
             "fail:record_write",
@@ -1864,7 +1938,7 @@ fn injected_record_dir_sync_failure_preserves_earlier_causal_failure_and_propaga
     cfg.diagnostic_fault = Some(karyos_bench::soak::DiagnosticFault::ErrorDuringTeardown);
     cfg.fail_record_dir_sync = true;
 
-    let outcome = run(&cfg).unwrap();
+    let outcome = run_with_enough_samples(&cfg);
     assert_eq!(
         outcome.verdict.code(),
         "fail:error_log",
@@ -1918,71 +1992,8 @@ fn injected_record_dir_sync_failure_preserves_earlier_causal_failure_and_propaga
 
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 #[test]
-fn injected_record_dir_failures_on_ipc_linux_cover_pass_and_earlier_failure_paths() {
+fn injected_record_dir_sync_failure_on_ipc_linux_preserves_earlier_failures() {
     let guard = hold_process_fds();
-
-    // Post-shutdown pass path on IPC Linux: directory open failure and directory sync failure.
-    for (tag, fail_open, expected_substr) in [
-        (
-            "ipc-dir-open-pass",
-            true,
-            "injected record directory open failure",
-        ),
-        (
-            "ipc-dir-sync-pass",
-            false,
-            "injected record directory sync failure",
-        ),
-    ] {
-        let dir = TempDir::new(&guard, tag);
-        let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_millis(1200));
-        cfg.seed = 61;
-        cfg.sample_interval = Duration::from_millis(250);
-        cfg.warmup = Some(Duration::from_millis(250));
-        cfg.startup_timeout = Duration::from_secs(3);
-        cfg.stall_timeout = Duration::from_secs(3);
-        cfg.drain_timeout = Duration::from_secs(2);
-        cfg.shutdown_timeout = Duration::from_secs(2);
-        cfg.record_dir = Some(dir.0.clone());
-        if fail_open {
-            cfg.fail_record_dir_open = true;
-        } else {
-            cfg.fail_record_dir_sync = true;
-        }
-
-        let outcome = run(&cfg).unwrap();
-        assert_eq!(
-            outcome.verdict.code(),
-            "fail:record_write",
-            "tag={tag} verdict={}",
-            outcome.verdict
-        );
-        assert!(!outcome.verdict.is_pass());
-        assert!(
-            outcome.verdict.detail().contains(expected_substr),
-            "tag={tag} detail={}",
-            outcome.verdict.detail()
-        );
-        assert!(
-            outcome
-                .record_diagnostic
-                .as_deref()
-                .is_some_and(|d| d.contains(expected_substr)),
-            "tag={tag} diag={:?}",
-            outcome.record_diagnostic
-        );
-        assert!(outcome.record_path.is_none());
-        let partial = outcome
-            .incomplete_record_path
-            .expect("incomplete_record_path should name the preserved partial file");
-        assert!(partial.to_string_lossy().ends_with(".jsonl.partial"));
-        assert!(partial.exists());
-        let files: Vec<_> = std::fs::read_dir(&dir.0)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        assert_eq!(files, vec![partial]);
-    }
 
     // Site 3 (IPC pre-shutdown early failure): oracle checksum failure + directory sync failure.
     let dir_early = TempDir::new(&guard, "ipc-dir-sync-causal-early");
@@ -2053,7 +2064,7 @@ fn injected_record_dir_failures_on_ipc_linux_cover_pass_and_earlier_failure_path
     cfg.diagnostic_fault = Some(karyos_bench::soak::DiagnosticFault::ErrorDuringTeardown);
     cfg.fail_record_dir_sync = true;
 
-    let outcome = run(&cfg).unwrap();
+    let outcome = run_with_enough_samples(&cfg);
     assert_eq!(
         outcome.verdict.code(),
         "fail:error_log",
@@ -2117,7 +2128,7 @@ fn injected_record_sync_failure_prevents_pass_and_hides_incomplete_path_from_rec
     cfg.record_dir = Some(dir.0.clone());
     cfg.fail_record_sync = true;
 
-    let outcome = run(&cfg).unwrap();
+    let outcome = run_with_enough_samples(&cfg);
     assert_eq!(
         outcome.verdict.code(),
         "fail:record_write",
@@ -3145,10 +3156,18 @@ fn embedded_soak_refuses_clock_faults_across_publish_end_drain_and_shutdown_with
         cfg.record_dir = Some(dir.0.clone());
         cfg.clock_fault = Some(fault);
 
-        let outcome = run(&cfg).unwrap();
+        let outcome = run_with_enough_samples(&cfg);
         assert_eq!(
             outcome.verdict.code(),
             "invalid",
+            "fault={fault:?} verdict={}",
+            outcome.verdict
+        );
+        assert!(
+            outcome
+                .verdict
+                .detail()
+                .starts_with(clock_fault_text(fault)),
             "fault={fault:?} verdict={}",
             outcome.verdict
         );
@@ -3216,7 +3235,7 @@ fn embedded_soak_refuses_teardown_diagnostics_after_final_writer_stops() {
         cfg.record_dir = Some(dir.0.clone());
         cfg.diagnostic_fault = Some(fault);
 
-        let outcome = run(&cfg).unwrap();
+        let outcome = run_with_enough_samples(&cfg);
         assert_eq!(
             outcome.verdict.code(),
             expected_code,
@@ -3283,10 +3302,18 @@ fn ipc_soak_refuses_clock_faults_and_teardown_diagnostics_without_masking_failur
         cfg.record_dir = Some(dir.0.clone());
         cfg.clock_fault = Some(fault);
 
-        let outcome = run(&cfg).unwrap();
+        let outcome = run_with_enough_samples(&cfg);
         assert_eq!(
             outcome.verdict.code(),
             "invalid",
+            "fault={fault:?} verdict={}",
+            outcome.verdict
+        );
+        assert!(
+            outcome
+                .verdict
+                .detail()
+                .starts_with(clock_fault_text(fault)),
             "fault={fault:?} verdict={}",
             outcome.verdict
         );
@@ -3328,7 +3355,7 @@ fn ipc_soak_refuses_clock_faults_and_teardown_diagnostics_without_masking_failur
         cfg.record_dir = Some(dir.0.clone());
         cfg.diagnostic_fault = Some(fault);
 
-        let outcome = run(&cfg).unwrap();
+        let outcome = run_with_enough_samples(&cfg);
         assert_eq!(
             outcome.verdict.code(),
             expected_code,

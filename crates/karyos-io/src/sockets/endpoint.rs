@@ -57,13 +57,15 @@ use crate::backend::{
 };
 
 /// Pending items discarded by a TX half dropped outside unwinding
-/// (decision S-19), over the process. A driver bug, counted and never a
-/// panic (karyos#880).
+/// (decision S-19), over the process. Counted and never a panic
+/// (karyos#880).
 static TX_DISCARDED_ON_DROP: AtomicU64 = AtomicU64::new(0);
 
 /// Pending items discarded by TX halves dropped outside unwinding, over the
-/// process: the `tx_discarded_on_drop` counter of section 7.4. Nonzero only
-/// after a driver bug.
+/// process: the `tx_discarded_on_drop` counter of section 7.4. Nonzero when
+/// the driver dropped an endpoint without taking its items back first. The contract
+/// allows that ([`Backend`](crate::backend::driver::Backend)) for one that failed for
+/// good, or when an agent did not stop in time. Otherwise it is a driver bug.
 #[must_use]
 pub fn tx_discarded_on_drop() -> u64 {
     TX_DISCARDED_ON_DROP.load(Ordering::Relaxed)

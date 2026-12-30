@@ -70,6 +70,10 @@ use crate::embedded::StreamTerms;
 use crate::guard_gate::{Ended, GateHead, GuardGate};
 use crate::membership::MemberRef;
 
+mod table;
+
+pub(crate) use table::DestinationTable;
+
 /// Consecutive send faults after which an optional destination is removed
 /// and a required one held (MD-12).
 pub const DESTINATION_FAULT_LIMIT: u8 = 3;
@@ -562,9 +566,9 @@ pub(super) struct Fanout {
     /// The last serve met backpressure on the shared socket, or an
     /// inactive endpoint: no target is slow then (design 6.5).
     backpressure: bool,
-    /// The epoch whose reset the gate was told of while the publication was
-    /// not served ([`Outbound::seats_after_reset`]).
-    reset_seen: Option<BackendEpoch>,
+    /// The epoch of the queues whose end the gate was told of while the
+    /// publication was not served ([`Outbound::seats_over`]).
+    seats_over: Option<BackendEpoch>,
     /// Until when the member noted for each target stays what it is: as long as
     /// the membership has this count of changes and before this time
     /// ([`Membership::members_until`]). `None` once a target is added or the table is
@@ -724,6 +728,12 @@ impl LaneGate for TargetGate<'_> {
         }
     }
 
+    fn contradicted(&mut self, lane: usize, staged: Staged) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.contradicted(lane, staged);
+        }
+    }
+
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.left(lane, staged, how);
@@ -850,7 +860,7 @@ impl Fanout {
             scratch: (0..lanes).map(|_| vec![0; mtu]).collect(),
             rotation: 0,
             backpressure: false,
-            reset_seen: None,
+            seats_over: None,
             members_noted: None,
             repair: None,
             retransmits: 0,
@@ -1138,16 +1148,9 @@ impl Fanout {
 }
 
 impl<T: StreamTerms> Outbound<T> {
-    /// The fan-out of a multi-destination publication toward
-    /// `destinations`, `required` among them, replacing the single
-    /// destination it was built with (control path, before it is posted).
-    ///
-    /// # Errors
-    ///
-    /// [`super::OutboundError::Routes`] for no destination, one named twice,
-    /// a required one that is not a destination, an endpoint of unknown
-    /// family (`ipv4` is `None`), or a destination of another family than
-    /// the endpoint's: it could never open.
+    /// [`Self::set_table`] of the listed `destinations`, `required` among them
+    /// (tests).
+    #[cfg(test)]
     pub(crate) fn set_destinations(
         &mut self,
         max_destinations: usize,
@@ -1155,53 +1158,8 @@ impl<T: StreamTerms> Outbound<T> {
         required: &[SocketAddr],
         ipv4: Option<bool>,
     ) -> Result<(), super::OutboundError> {
-        // An authenticated publication is unicast single-path only
-        // (ADR-0086 open point 6).
-        // A gate is built over the destinations, never the other way round.
-        if self.authenticated() || self.guard.is_some() {
-            return Err(super::OutboundError::Routes);
-        }
-        let Some(ipv4) = ipv4 else {
-            return Err(super::OutboundError::Routes);
-        };
-        let distinct = destinations.iter().enumerate().all(|(at, address)| {
-            !destinations
-                .iter()
-                .skip(at + 1)
-                .any(|other| other == address)
-        });
-        if destinations.is_empty()
-            || destinations.len() > max_destinations
-            || !distinct
-            || destinations.iter().any(|address| address.is_ipv4() != ipv4)
-            || required
-                .iter()
-                .any(|address| !destinations.contains(address))
-            || self.routed.is_some()
-        {
-            return Err(super::OutboundError::Routes);
-        }
-        let joins: Vec<u64> = self
-            .readers
-            .iter()
-            .map(|reader| reader.position())
-            .collect();
-        let fanout = Fanout::new(
-            max_destinations,
-            destinations,
-            required,
-            self.drr,
-            self.readers.len(),
-            self.mtu,
-            &joins,
-            // Every destination shares the endpoint's address family, fixed
-            // here: an addition of another family is `Unknown`, whatever is
-            // left of the others.
-            ipv4,
-        )
-        .ok_or(super::OutboundError::Lanes)?;
-        self.fanout = Some(Box::new(fanout));
-        Ok(())
+        let table = DestinationTable::listed(destinations, required, None);
+        self.set_table(max_destinations, &table, ipv4)
     }
 
     /// The fan-out of a `control-mode=dynamic` publication admitting
@@ -1651,6 +1609,7 @@ impl<T: StreamTerms> Outbound<T> {
         // epoch: one asked in this epoch stays for the sender to act on.
         if self.opened != Some(epoch) {
             self.needs_reset = false;
+            self.epoch_over = false;
             self.reset_requested = None;
         }
         self.opened = Some(epoch);
@@ -1661,23 +1620,29 @@ impl<T: StreamTerms> Outbound<T> {
     /// If that is a later one than it was served in, a reset ended all that was
     /// in flight. A closed publication may never be served again, so its gate
     /// is told here (ADR-0151, 4.6). What the reset took back is read or caught
-    /// up when it is served again. Once for each epoch.
+    /// up when it is served again.
     pub(crate) fn seats_after_reset(&mut self, epoch: BackendEpoch) {
-        let earlier = self.opened.is_some_and(|opened| opened != epoch);
-        let (Some(fanout), Some(guard), true) = (
-            self.fanout.as_deref_mut(),
-            self.guard.as_deref_mut(),
-            earlier,
-        ) else {
-            return;
+        if let Some(opened) = self.opened
+            && opened != epoch
+        {
+            let _ = self.seats_over(opened);
+        }
+    }
+
+    /// `opened`, the epoch that the publication was served in, is over: tells its
+    /// gate, once. Returns whether it did.
+    pub(super) fn seats_over(&mut self, opened: BackendEpoch) -> bool {
+        let (Some(fanout), Some(guard)) = (self.fanout.as_deref_mut(), self.guard.as_deref_mut())
+        else {
+            return false;
         };
-        if fanout.reset_seen.replace(epoch) == Some(epoch) {
-            return;
+        if fanout.seats_over.replace(opened) == Some(opened) {
+            return false;
         }
         fanout.pending.fill(None);
         guard.seats_reset(self.reliable && fanout.repair.is_none());
         if !self.reliable || fanout.repair.is_none() {
-            return;
+            return true;
         }
         // What each one will catch up is still to come for it.
         for target in fanout.targets.iter().filter(|t| t.removed.is_none()) {
@@ -1686,6 +1651,7 @@ impl<T: StreamTerms> Outbound<T> {
                 guard.catching_up(lane, seat, track.lacks_after_reset(reader.position()));
             }
         }
+        true
     }
 
     /// Tells the guard's gate what the catch-up of each destination has still to
@@ -1982,7 +1948,7 @@ impl<T: StreamTerms> Outbound<T> {
             let report = target.sender.serve(tx, &mut gate, budget);
             target.guard_held = gate.guard_held;
             if let Some(guard) = self.guard.as_deref_mut()
-                && guard.first_send_defied(report.failure)
+                && guard.take_defied().contains(&true)
             {
                 self.needs_reset = true;
             }
@@ -2146,7 +2112,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// [`Outbound::cancel_aborted`] for each target: what the guard's close
     /// keeps back is returned, and the datagram read for the lane goes to
     /// nobody else.
-    fn cancel_aborted_targets<X: TxHalf>(&mut self, tx: &mut X) {
+    pub(super) fn cancel_aborted_targets<X: TxHalf>(&mut self, tx: &mut X) {
         let epoch = tx.capabilities().epoch;
         let Self {
             guard: Some(guard),
@@ -2242,6 +2208,19 @@ impl<T: StreamTerms> Outbound<T> {
             return Ok(staged);
         }
         let burst = self.guard.as_deref().and_then(GuardGate::message_burst);
+        // The destinations with a header-only frame in doubt on this lane: their
+        // queue takes nothing more until the reset that it asked for (karyos#1734).
+        let doubts = match (self.guard.as_deref(), self.fanout.as_deref()) {
+            (Some(guard), Some(fanout)) => {
+                let targets = fanout.targets.iter().enumerate();
+                let held = targets.filter(|(_, target)| {
+                    let seat = target.seat;
+                    seat.is_some_and(|seat| guard.header_in_doubt(lane, seat))
+                });
+                held.fold(0, |doubts, (at, _)| doubts | bit(at))
+            }
+            _ => 0,
+        };
         loop {
             // A protected publication's targets seal only while its role's
             // key fence admits the sender (H8 R3-1).
@@ -2350,11 +2329,12 @@ impl<T: StreamTerms> Outbound<T> {
             };
             // Whether some live target takes datagrams: MD-7's "while the
             // others take it".
-            let advancing = fanout
-                .targets
-                .iter()
-                .filter(|target| target.live && target.opened == Some(epoch))
-                .any(room);
+            let taking = |(at, target): &(usize, &Target)| {
+                target.live && target.opened == Some(epoch) && doubts & bit(*at) == 0
+            };
+            let targets = || fanout.targets.iter().enumerate().filter(taking);
+            let advancing = targets().any(|(_, target)| room(target));
+            let alone = doubts != 0 && targets().next().is_none();
             let backpressure = fanout.backpressure;
             let mut waiting = false;
             for (at, target) in fanout.targets.iter_mut().enumerate() {
@@ -2365,6 +2345,13 @@ impl<T: StreamTerms> Outbound<T> {
                     .copied()
                     .unwrap_or(true);
                 if done || !target.live {
+                    continue;
+                }
+                if doubts & bit(at) != 0 {
+                    // A required one bounds the publisher until the reset, and so
+                    // does an optional one when no other takes anything. Else it
+                    // misses this one, as before it is open.
+                    waiting |= target.required || alone;
                     continue;
                 }
                 if target.opened != Some(epoch) || (protected && (fenced || !target.auth.ready())) {
@@ -2568,18 +2555,22 @@ impl<T: StreamTerms> Outbound<T> {
                 let Some(queue) = target.queues.get(lane).copied() else {
                     continue;
                 };
+                let seat = target.seat.unwrap_or(0);
                 let Some(position) = self.readers.get(lane).map(|reader| reader.position()) else {
                     continue;
                 };
-                // Asked for each copy: a close between two stops the later one.
-                if self.header_withheld(lane) {
+                // Before anything is written: the flush asks again.
+                if self.eos_closed(lane) {
                     continue;
                 }
                 let result = self.with_target_auth(at, |outbound| {
-                    outbound.write_heartbeat_on(tx, queue, lane, position, false)
+                    outbound.write_heartbeat_on(tx, (queue, seat), lane, position, false)
                 });
                 if result == HeaderSent::Lost {
                     self.target_lane_lost(at, lane);
+                }
+                if result == HeaderSent::Uncertain {
+                    self.header_in_doubt();
                 }
                 // Counted, but not toward the limit that removes the
                 // destination: idle, it holds up nobody, and an error that
@@ -2646,11 +2637,13 @@ impl<T: StreamTerms> Outbound<T> {
                         .as_deref()
                         .and_then(|fanout| fanout.targets.get(at))
                         .filter(|target| target.removed.is_none())
-                        .and_then(|target| target.queues.get(lane).copied());
+                        .and_then(|target| {
+                            let queue = target.queues.get(lane).copied()?;
+                            Some((queue, target.seat.unwrap_or(0)))
+                        });
                     if let Some(queue) = queue {
-                        // The guard closed, now or at an earlier one: the rest
-                        // finds it closed at the next step.
-                        closed = closed || outbound.header_withheld(lane);
+                        // The guard kept back an earlier one: the rest finds it
+                        // closed at the next step.
                         if closed {
                             missed |= bit(at);
                             continue;
@@ -2665,9 +2658,12 @@ impl<T: StreamTerms> Outbound<T> {
                             })
                         };
                         full |= sent == HeaderSent::Full;
+                        closed |= sent == HeaderSent::Withheld;
                         match sent {
                             HeaderSent::Submitted => submitted |= bit(at),
-                            HeaderSent::Full | HeaderSent::Later => missed |= bit(at),
+                            HeaderSent::Full | HeaderSent::Later | HeaderSent::Withheld => {
+                                missed |= bit(at);
+                            }
                             // As for a heartbeat, not a fault of the
                             // destination.
                             HeaderSent::Faulted => {
@@ -2676,6 +2672,10 @@ impl<T: StreamTerms> Outbound<T> {
                             }
                             HeaderSent::Lost => {
                                 outbound.target_lane_lost(at, lane);
+                                failed |= bit(at);
+                            }
+                            HeaderSent::Uncertain => {
+                                outbound.header_in_doubt();
                                 failed |= bit(at);
                             }
                             HeaderSent::NotSent => failed |= bit(at),
@@ -2700,11 +2700,12 @@ impl<T: StreamTerms> Outbound<T> {
         )
     }
 
-    /// Whether the guard, if any, keeps back a header-only frame of `lane` now.
-    fn header_withheld(&mut self, lane: usize) -> bool {
-        self.guard
-            .as_deref_mut()
-            .is_some_and(|guard| !guard.permits_header(lane))
+    /// A header-only frame may have left to some destination: the shared endpoint
+    /// needs a reset, as for a first send of unknown exposure.
+    fn header_in_doubt(&mut self) {
+        if !std::mem::replace(&mut self.needs_reset, true) {
+            self.counters.bump(|c| &mut c.send_faults, 1);
+        }
     }
 }
 
@@ -2823,7 +2824,15 @@ fn remove_target(target: &mut Target, reason: RemovalReason, now: u64) {
 
 /// A destination's removal, for the conductor (design 4.5; MD-7, MD-12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DestinationRemoval {
+    /// The sender that removed it, on a guarded publication: a new one after
+    /// each reopen of the guard, as in
+    /// [`CloseAck::senders`](crate::guard_ack::CloseAck::senders). A
+    /// `membership` is of this sender only: another one can have the same slot
+    /// and generation for another receiver. `None` without a guard, and in the
+    /// event of the sender, where the conductor puts it.
+    pub sender: Option<crate::guard_ack::GuardSenderId>,
     /// The destination.
     pub destination: SocketAddr,
     /// Why.
@@ -2849,6 +2858,7 @@ impl<T: StreamTerms> Outbound<T> {
                 // queues' state; its report retires it in the same cycle.
                 let (reason, _) = target.removed.filter(|_| !target.reported)?;
                 Some(DestinationRemoval {
+                    sender: None,
                     destination: target.address,
                     reason,
                     membership: target.ended.map(|ended| ended.membership),

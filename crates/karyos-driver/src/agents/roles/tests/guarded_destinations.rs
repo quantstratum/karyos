@@ -19,10 +19,10 @@
 
 use std::cell::Cell;
 use std::net::SocketAddr;
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 
-use karyos_io::backend::{InstanceId, TxReport};
+use karyos_io::backend::{BackendEpoch, InstanceId, TxReport};
 use karyos_io::sockets::endpoint::{SocketsConfig, SocketsEndpoint, SocketsRx};
 use karyos_io::sockets::ops::SendResult;
 use karyos_io::sockets::scripted::ScriptedSocket;
@@ -40,6 +40,7 @@ use karyos_sys::sync::Ordering;
 
 use super::super::super::data::testing::TestLog;
 use super::super::super::data::{DestinationChange, GuardSpec};
+use super::super::super::ended::EndedBefore;
 use super::super::super::{AgentCommand, AgentConfig, AgentEvent, EndpointId, Half};
 use super::{FRAME, Halves, alias, identity, loopback, publication};
 use crate::agents::test_backend::Os;
@@ -55,6 +56,7 @@ std::thread_local! {
     static CLOCK: Cell<u64> = const { Cell::new(0) };
 }
 
+mod apart;
 mod proof;
 
 fn lease_clock() -> u64 {
@@ -152,6 +154,8 @@ struct Shape<'a> {
     required: &'a [SocketAddr],
     strategy: Strategy,
     control_routes: usize,
+    /// Receivers register with it, and one has room.
+    registers: bool,
 }
 
 impl Default for Shape<'_> {
@@ -163,6 +167,7 @@ impl Default for Shape<'_> {
             required: &[],
             strategy: Strategy::Min,
             control_routes: AgentConfig::default().control_routes,
+            registers: false,
         }
     }
 }
@@ -242,6 +247,9 @@ impl Fan {
             outbound
                 .set_destinations(3, shape.destinations, shape.required, Some(true))
                 .unwrap();
+        }
+        if shape.registers {
+            outbound.set_registration(1, apart::anybody()).unwrap();
         }
         let cell = outbound
             .destinations_cell()
@@ -931,6 +939,88 @@ fn a_reset_ends_what_a_removed_destination_had_in_flight() {
     assert_eq!(fan.applied(), (3, 0));
 }
 
+/// karyos#1758: the sender gave the half back, and the endpoint never opens again. What
+/// each destination had in flight, a removed one included, waits for the proof that
+/// the epoch is over.
+#[test]
+fn an_absent_half_ends_nothing_of_the_destinations() {
+    for reliable in [false, true] {
+        for remove in [false, true] {
+            for session in [false, true] {
+                for first in [false, true] {
+                    let what = format!("{reliable} {remove} {session} {first}");
+                    let mut fan = Fan::live(reliable, None);
+                    let ended = EndedBefore::default();
+                    fan.sender.publications[0].set_ended(|_| Some(ended.clone()));
+                    fan.append(1);
+                    fan.accept(1);
+                    fan.unknown();
+                    fan.duty();
+                    let lost = fan.sent()[1].0;
+                    if remove {
+                        fan.sender.close_in_flight = 100;
+                        fan.remove(lost);
+                    }
+                    if !session {
+                        fan.now += AgentConfig::default().image_liveness_timeout + 1;
+                        fan.duty();
+                    }
+                    let _ = fan.halves.pop();
+                    if first {
+                        fan.close();
+                    }
+                    for _ in 0..3 {
+                        fan.duty();
+                    }
+                    assert_eq!(fan.gate().in_flight(), Some(1), "{what}");
+                    ended.reset(BackendEpoch::FIRST);
+                    fan.duty();
+                    if !first {
+                        fan.close();
+                    }
+                    fan.duty();
+                    assert_eq!(fan.applied(), (3, 0), "{what}");
+                    assert_eq!(fan.record(0), Record::Submitted, "{what}: one has it");
+                }
+            }
+        }
+    }
+}
+
+/// The last epoch that an endpoint can have ends as every other one. What was exposed
+/// in it is settled, though the one before it was settled without a half too.
+#[test]
+fn the_last_two_epochs_both_end_without_a_half() {
+    let last = BackendEpoch::new(NonZeroU32::MAX);
+    let before = BackendEpoch::new(NonZeroU32::new(u32::MAX - 1).unwrap());
+    for session in [false, true] {
+        let mut fan = Fan::live(false, None);
+        let ended = EndedBefore::default();
+        fan.sender.publications[0].set_ended(|_| Some(ended.clone()));
+        for epoch in [before, last] {
+            fan.append(1);
+            fan.accept(1);
+            fan.unknown();
+            fan.duty();
+            assert_eq!(fan.gate().in_flight(), Some(1), "{session} {epoch:?}");
+            // The scripted endpoint has early epochs.
+            fan.sender.publications[0].set_opened(epoch);
+            if !session && epoch == last {
+                fan.now += AgentConfig::default().image_liveness_timeout + 1;
+            }
+            let half = fan.halves.pop().unwrap();
+            fan.duty();
+            assert_eq!(fan.gate().in_flight(), Some(1), "{session} {epoch:?}");
+            ended.reset(epoch);
+            fan.duty();
+            assert_eq!(fan.gate().in_flight(), Some(0), "{session} {epoch:?}");
+            assert!(!fan.sender.publications[0].settle_without_half(), "once");
+            fan.halves.push(half);
+            fan.reset();
+        }
+    }
+}
+
 /// ADR-0151, 4.5: a required destination that never answered, or that went
 /// silent with DATA sent to it, holds no close back.
 #[test]
@@ -1070,6 +1160,44 @@ fn a_reset_ends_what_was_in_flight_also_for_a_session_that_ended() {
                 assert_eq!(fan.applied(), (3, 0), "{what}");
                 assert_eq!(fan.record(0), Record::Submitted, "{what}: one has it");
             }
+        }
+    }
+}
+
+/// karyos#1755: the sockets had no room, and then both receivers expired. The close
+/// takes back what the queues of the destinations still hold in the cycle that
+/// applies it, without a reset. Nothing leaves once there is room.
+#[test]
+fn a_close_without_a_session_takes_back_what_found_no_room() {
+    for reliable in [false, true] {
+        for taken in [0, 1] {
+            let what = format!("{reliable} {taken}");
+            let mut fan = Fan::live(reliable, None);
+            fan.append(1);
+            fan.accept(taken);
+            fan.duty();
+            fan.now += AgentConfig::default().image_liveness_timeout + 1;
+            fan.duty();
+            let outbound = &fan.sender.publications[0];
+            assert!(
+                !super::super::established(&fan.sender.sessions, outbound),
+                "{what}"
+            );
+            let kept = u64::try_from(2 - taken).unwrap();
+            assert_eq!(fan.gate().in_flight(), Some(kept), "{what}: open, so kept");
+            fan.close();
+            fan.duty();
+            assert_eq!(fan.applied(), (3, 0), "{what}");
+            let _ = fan.sent();
+            fan.accept(64);
+            for _ in 0..5 {
+                fan.duty();
+            }
+            assert_eq!(fan.count(Kind::Data), 0, "{what}");
+            assert_eq!(fan.applied(), (3, 0), "{what}");
+            // The memberships that it was for had ended before the close.
+            let record = [Record::Unknown, Record::Submitted];
+            assert_eq!(fan.record(0), record[taken], "{what}");
         }
     }
 }
@@ -1224,11 +1352,10 @@ fn a_mixed_catch_up_takes_tokens_when_it_leaves() {
 }
 
 /// On one path too, an ERR does not leave once a repair of its round found the
-/// guard closed. A repair asks the gate there when what it holds has not
-/// provably left before.
+/// guard closed or its lease at an end. Each of them asks the gate.
 #[test]
 fn an_err_on_one_path_does_not_leave_after_a_close_among_the_repairs() {
-    for end in [None, Some(End::Close)] {
+    for end in ENDS {
         let mut fan = Fan::of(Shape {
             reliable: true,
             ..Shape::default()
@@ -1250,12 +1377,14 @@ fn an_err_on_one_path_does_not_leave_after_a_close_among_the_repairs() {
         fan.end_after(end, Kind::Data, 1);
         let checks = fan.gate().counts().checks;
         fan.duty();
-        assert_eq!(fan.gate().counts().checks, checks + 1, "one asks");
+        // The two repairs and the ERR, or the round ends at the second repair.
+        let asked = if end.is_some() { 2 } else { 3 };
+        assert_eq!(fan.gate().counts().checks, checks + asked, "{end:?}");
         let sent = fan.sent();
         let of = |kind| sent.iter().filter(|(_, sent)| *sent == kind).count();
         assert_eq!(of(Kind::Data), if end.is_some() { 1 } else { 2 }, "{end:?}");
         assert_eq!(of(Kind::Err), usize::from(end.is_none()), "{end:?}");
-        if end.is_some() {
+        if end == Some(End::Close) {
             assert_eq!(fan.applied(), (3, 0));
         }
     }

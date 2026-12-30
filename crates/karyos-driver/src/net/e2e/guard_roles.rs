@@ -573,21 +573,21 @@ fn a_client_of_the_command_ring_is_refused_the_guarded_publication() {
     assert_eq!(refused, Some(ErrorCode::InvalidPublicationMode));
 }
 
-/// The lease of a managed guard ends by itself: what is committed after it does
-/// not leave, although the required receiver is there and has room.
+/// The recovery of a managed guard: a lease of an hour, and its word open. `round`
+/// tells its commands and its token from those of another.
 #[cfg(target_os = "linux")]
-#[test]
-fn nothing_leaves_after_the_lease_of_a_managed_guard() {
+fn recover(driver: &mut EmbeddedDriver, guard: crate::guards::GuardHandle, round: u64) {
     use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedOutcome, ManagedRequest};
 
-    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
-    let guard = a.add_managed_guard("managed").unwrap();
-    let id = |sequence| ManagedId {
-        session: 1,
-        sequence,
+    let mut run = |step, request| {
+        let id = ManagedId {
+            session: 1,
+            sequence: 3 * round + step,
+        };
+        driver.managed_guard(guard, id, request).unwrap()
     };
-    let (_, view) = a.managed_guard(guard, id(1), ManagedRequest::Read).unwrap();
-    let token = 1 << 63;
+    let (_, view) = run(0, ManagedRequest::Read);
+    let token = 1 << 63 | round;
     let commands = [
         ManagedCommand::RecoveryCutoff {
             generation: view.generation,
@@ -601,11 +601,100 @@ fn nothing_leaves_after_the_lease_of_a_managed_guard() {
             token,
         },
     ];
-    for (sequence, command) in (2..).zip(commands) {
-        let request = ManagedRequest::Command(command);
-        let (outcome, _) = a.managed_guard(guard, id(sequence), request).unwrap();
+    for (step, command) in (1..).zip(commands) {
+        let (outcome, _) = run(step, ManagedRequest::Command(command));
         assert_eq!(outcome, ManagedOutcome::Applied);
     }
+}
+
+/// karyos#1735: an ANNOUNCE that is handed over late is a breach like DATA, with an
+/// hour of the lease to go. It latches both managed guards of the driver, also the
+/// one that sent nothing, and counts for its own. Both recover, and an ANNOUNCE of
+/// another publication in time is no breach. The first one stays silent.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_late_control_latches_every_managed_guard_of_the_driver() {
+    let mut a = driver(ThreadingMode::Shared);
+    let guards = ["first", "second"].map(|name| a.add_managed_guard(name).unwrap());
+    for guard in guards {
+        recover(&mut a, guard, 1);
+    }
+    let open = |a: &EmbeddedDriver| guards.map(|guard| a.guard_state(guard).unwrap().open);
+    let late = |a: &EmbeddedDriver| {
+        guards.map(|guard| {
+            let (_, count, disabled) = a.managed_late_exposures(guard).unwrap();
+            (count, disabled)
+        })
+    };
+    assert_eq!(open(&a), [true; 2]);
+    // Nobody answers, so a publication sends nothing but its ANNOUNCE.
+    let nobody = silent();
+    nobody.set_nonblocking(true).unwrap();
+    let there = channel(nobody.local_addr().unwrap(), true);
+    // The stream of each ANNOUNCE that came.
+    let received = || {
+        let mut bytes = [0; 2048];
+        let next = || {
+            let length = nobody.recv(&mut bytes).ok()?;
+            match classify(&bytes[..length]) {
+                Ok(Datagram::Control(Control::SetupAnnounce(announce))) => {
+                    Some(announce.alias.stream_id)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        std::iter::from_fn(next).collect::<Vec<_>>()
+    };
+    // A busy host does not make the record of the breach late here, which would disable
+    // the guards at the first one.
+    a.config.guard_cutoff_slack = 600_000 * MS;
+    a.config.managed_breach_window = 3_600_000 * MS;
+
+    // No handoff is as short as a nanosecond.
+    a.config.managed_handoff_bound = 1;
+    let _ = add(&mut a, guards[0], &there, Strategy::Min);
+    pump(&mut [&mut a], |drivers| open(drivers[0]) == [false; 2]);
+    assert_eq!(late(&a), [(1, false), (0, false)]);
+    for _ in 0..500 {
+        let _ = a.do_work().unwrap();
+    }
+    assert_eq!(received(), [10], "the late one, and none after it");
+
+    // The recovery of each guard. The first publication does not come back with it.
+    a.config.managed_handoff_bound = 3_600_000 * MS;
+    for guard in guards {
+        recover(&mut a, guard, 2);
+    }
+    assert_eq!(open(&a), [true; 2]);
+    let mut config = config();
+    config.stream.buffer.stream_id = 11;
+    let _ = a
+        .add_guarded_network_publication(config, &there, guarded(guards[1]))
+        .unwrap();
+    let mut seen = Vec::new();
+    pump(&mut [&mut a], |_| {
+        seen.extend(received());
+        !seen.is_empty()
+    });
+    for _ in 0..500 {
+        let _ = a.do_work().unwrap();
+    }
+    seen.extend(received());
+    assert!(seen.iter().all(|stream| *stream == 11), "{seen:?}");
+    assert_eq!(open(&a), [true; 2]);
+    assert_eq!(late(&a), [(1, false), (0, false)]);
+}
+
+/// The lease of a managed guard ends by itself: what is committed after it does
+/// not leave, although the required receiver is there and has room.
+#[cfg(target_os = "linux")]
+#[test]
+fn nothing_leaves_after_the_lease_of_a_managed_guard() {
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
+    // A busy host does not make a handoff late here.
+    a.config.managed_handoff_bound = 3_600_000 * MS;
+    let guard = a.add_managed_guard("managed").unwrap();
+    recover(&mut a, guard, 1);
     let _ = b
         .add_network_subscription_as(10, &channel(ANY_PORT, true), required())
         .unwrap();

@@ -13,11 +13,18 @@
 //! - **Guard.** One Acquire load of the guard word per call. A word other
 //!   than exactly `(e, Open)` denies and puts the lane's incarnation in
 //!   `Aborting` for good; a later reopen cannot resume it. If the observed
-//!   epoch is above the applied epoch, the gate publishes it once, with the
-//!   last positions submitted per lane and the work in flight, through its
-//!   [`AppliedEpoch`] cell, which this gate alone writes; the between gates
-//!   step publishes again as that work drains, for the effective-close
-//!   acknowledgement (`crate::guard_ack`).
+//!   epoch is above the applied epoch, the between gates step publishes it
+//!   once, with the last positions submitted per lane and the work in flight,
+//!   through its [`AppliedEpoch`] cell, which this gate alone writes; it
+//!   publishes again as that work drains, for the effective-close
+//!   acknowledgement (`crate::guard_ack`). Never the check itself: the report
+//!   of the copy that it denies is still to come. One that says that the copy
+//!   left, or that contradicts itself, is in flight until its endpoint is reset
+//!   or gone, a fault of its lane, and asks for that reset.
+//! - **What goes past the lanes.** A repeated repair, a header-only frame and a
+//!   control ask the same word and the same lease when they are flushed, once for
+//!   each, and take no tokens. Their handoff is judged as that of a first send, so
+//!   a late control stops the gate as late DATA does (karyos#1735).
 //! - **Submission frontier.** For a guarded network publication
 //!   ([`GuardGate::set_frontier`]), the gate publishes per lane, every
 //!   cycle it changed, the frontier the driver's outcome walker records by
@@ -45,7 +52,8 @@
 //!   whether it is paid or exempt, can be paid now, or cannot
 //!   ([`LaneGate::rate`]).
 //!   Tokens are reserved when an exposure is permitted and kept once the
-//!   head is reported submitted (or unknown, which may have left). A head
+//!   head is reported submitted (or unknown, which may have left), and while
+//!   its report is missing or contradicts the record (karyos#1736). A head
 //!   exposed again while pending is not charged twice; a head that left
 //!   without exposure, or that an abort or a reopen drops unexposed, gets its
 //!   tokens back. One that a reopen drops after its exposure and before its
@@ -121,7 +129,9 @@ use std::sync::Arc;
 use core::num::NonZeroU16;
 
 use karyos_client::SharedWords;
-use karyos_io::backend::{Exposure, GateDecision, SenderGate, SenderToken, TxQueueId, TxTicket};
+use karyos_io::backend::{
+    BackendEpoch, Exposure, GateDecision, SenderGate, SenderToken, TxQueueId, TxTicket,
+};
 use karyos_io::lanes::routes::{MAX_ROUTES, RoutedLaneSender, RoutedStaged};
 use karyos_io::lanes::{HeadRate, LaneGate, LaneSender, Left, StageError, Staged};
 use karyos_sys::applied_epoch::{Applied, AppliedEpoch};
@@ -609,6 +619,9 @@ struct State {
     /// (`Unknown`), in flight until the control path resolves them with a
     /// reopen.
     unknown: Vec<u64>,
+    /// Per route or seat, whether a header-only frame is one of `unknown`: its
+    /// queue takes nothing more until that ends.
+    headers: Vec<bool>,
     /// The last charge is of a datagram that its destinations still get: the
     /// read holds it as a copy does ([`GuardGate::read`]).
     reading: bool,
@@ -889,6 +902,16 @@ pub struct GuardGate {
     policy: Option<PolicySlot>,
     /// The lane the sender is flushing, from [`LaneGate::flushing`].
     flushing: Option<usize>,
+    /// It let the first send through that is flushed or was last.
+    permitted: bool,
+    /// The routes where a first send may have left that it had not let through:
+    /// their endpoints need a reset. Several destinations have one endpoint, the
+    /// first place.
+    defied: [bool; MAX_ROUTES],
+    /// The controls of the publication that may have left on each path, and the
+    /// epoch of its endpoint. Several destinations have one endpoint, the first
+    /// place.
+    controls: [Option<(u64, BackendEpoch)>; MAX_ROUTES],
     /// The highest closed epoch applied.
     applied: u64,
     /// It waits for the between gates step to be published.
@@ -1044,6 +1067,7 @@ impl GuardGate {
                     bound: lane.bound,
                     aborting: None,
                     unknown: vec![0; routes],
+                    headers: vec![false; routes],
                     reading: false,
                     frontier: LaneFrontier::default(),
                 })
@@ -1060,6 +1084,9 @@ impl GuardGate {
             max_datagram,
             policy: None,
             flushing: None,
+            permitted: false,
+            defied: [false; MAX_ROUTES],
+            controls: [None; MAX_ROUTES],
             applied: 0,
             guard_closed: false,
             unpublished: false,
@@ -1468,6 +1495,17 @@ impl GuardGate {
         Ok(())
     }
 
+    /// Whether `lane` has a copy on `route`, or one of unknown exposure there.
+    pub(crate) fn holds(&self, lane: usize, route: usize) -> bool {
+        self.lanes.get(lane).is_some_and(|state| {
+            state
+                .heads
+                .get(route)
+                .is_some_and(|heads| !heads.is_empty())
+                || state.unknown.get(route).is_some_and(|unknown| *unknown > 0)
+        })
+    }
+
     /// Gives `lane` a new `queue` in `sender` ([`LaneSender::reopen`]),
     /// after an endpoint reset or a queue close: both records go, and the
     /// tokens reserved for a head come back unless it was exposed: then it may
@@ -1508,6 +1546,7 @@ impl GuardGate {
             heads,
             charges,
             unknown,
+            headers,
             aborting,
             frontier,
             ..
@@ -1535,31 +1574,28 @@ impl GuardGate {
         if let Some(unknown) = unknown.get_mut(route) {
             *unknown = 0;
         }
+        if let Some(header) = headers.get_mut(route) {
+            *header = false;
+        }
     }
 
     /// `index`'s incarnation aborts for good, once, with `cause`; the
-    /// tokens of its heads, which will never be sent, come back. That
-    /// includes a head exposed but not reported yet: an abort denies every
-    /// later exposure, and a submission the backend still reports keeps
-    /// its position counted (`left`) but not its refunded charge, so the
-    /// bucket errs generous by at most the heads in flight at the close.
-    ///
-    /// Over several destinations such a head keeps its charge (ADR-0151,
-    /// section 6): its report, or what takes it back, decides.
+    /// tokens of its heads that were not exposed, which will never be sent,
+    /// come back. A head exposed and not reported yet may have left, so it
+    /// keeps its charge: its report, or what takes it back, decides
+    /// (karyos#1736; ADR-0151, section 6).
     fn abort(&mut self, index: usize, cause: AbortCause) {
-        let seated = self.seats.is_some();
         if let Some(state) = self.lanes.get_mut(index)
             && state.aborting.is_none()
         {
             state.aborting = Some(cause);
             for charge in &mut state.charges {
                 let end = charge.head.end;
-                let exposed = seated
-                    && state
-                        .heads
-                        .iter()
-                        .flatten()
-                        .any(|entry| entry.exposed && entry.head.end == end);
+                let exposed = state
+                    .heads
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.exposed && entry.head.end == end);
                 if !charge.sent && !exposed {
                     refund(&mut self.limiter, charge);
                 }
@@ -1572,9 +1608,9 @@ impl GuardGate {
     /// and an observed epoch above the applied one is published once, with
     /// the last positions submitted per lane.
     ///
-    /// Over several destinations it is published by the between gates step, once
-    /// the reports of the flush that asked were read: one of them can say that a
-    /// copy denied here left all the same.
+    /// It is published by the between gates step, once the reports of the flush that
+    /// asked were read: one of them can say that a copy denied here left all the
+    /// same (karyos#1746).
     fn apply_close(&mut self, index: usize, observed: Option<GuardState>) {
         self.guard_closed = true;
         self.abort(index, AbortCause::Guard);
@@ -1582,32 +1618,35 @@ impl GuardGate {
             && observed.epoch > self.applied
         {
             self.applied = observed.epoch;
-            if self.seats.is_some() {
-                self.unpublished = true;
-            } else {
-                self.publish();
-            }
+            self.unpublished = true;
             bump(&mut self.counts.applied, &mut self.counts.overflows);
         }
     }
 
     /// Backend work in flight: heads exposed and not yet left, and heads
-    /// that left unproven (or whose report contradicted the record) until a
-    /// reopen resolves them (DN-7), on every route. `None` only past `u64`,
+    /// that left unproven (or whose report contradicted the record) until the
+    /// epoch of their queues is over (DN-7), on every route: a reopen shows it,
+    /// and so does what the endpoint proved without one. The repairs, header-only
+    /// frames and controls without a conclusive report count as well, a
+    /// control until its queue is closed (karyos#1734). `None` only past `u64`,
     /// which would take 2^64 unresolved reports.
     ///
     /// The count errs high, never low: the matching prefix of a
     /// contradicted exposure, a permitted head the backend keeps pending,
     /// and a head marked exposed in a batch cut short all count until they
-    /// leave or a reopen settles them. After those, only a reopen makes a
-    /// close effective.
+    /// leave or that epoch is over. After those, only its end makes a close
+    /// effective.
     #[must_use]
     pub fn in_flight(&self) -> Option<u64> {
         let departed = self
             .seats
             .as_ref()
             .map_or(Some(0), seats::Seats::departed)?;
-        self.lanes.iter().try_fold(departed, |total, state| {
+        let controls = self.controls.iter().flatten();
+        let apart = controls
+            .map(|(count, _)| *count)
+            .try_fold(departed, u64::checked_add)?;
+        self.lanes.iter().try_fold(apart, |total, state| {
             state
                 .heads
                 .iter()
@@ -1900,9 +1939,7 @@ impl SenderGate for GuardGate {
         let Some(count) = NonZeroU16::new(permitted) else {
             return GateDecision::Deny;
         };
-        if let Some(seats) = &mut self.seats {
-            seats.permit(true);
-        }
+        self.permitted = true;
         GateDecision::Permit { count }
     }
 }
@@ -1930,18 +1967,62 @@ impl GuardGate {
         // A managed guard's lease, on a fresh clock reading: the word still
         // at the lane's epoch (I11), unlatched, before the cutoff, and no
         // late exposure reported by this gate (karyos#683).
-        if let Some(lease) = self.lease.as_ref() {
-            let now = (self.handoff.clock)();
-            let read = lease.read_with(|| self.word.load_acquire(0));
-            let admitted = read.filter(|read| read.admits(state.epoch, now));
-            match admitted {
-                Some(read) if !self.handoff.breached => {
-                    self.handoff.checked = read.cutoff.map(|cutoff| Checked { at: now, cutoff });
-                }
-                _ => return false,
+        let epoch = state.epoch;
+        self.lease_open(epoch)
+    }
+
+    /// Whether the lease, if any, permits an exposure at `epoch` now: the time that
+    /// it was compared with is what the handoff is measured from.
+    fn lease_open(&mut self, epoch: u64) -> bool {
+        let Some(lease) = self.lease.as_ref() else {
+            return true;
+        };
+        let now = (self.handoff.clock)();
+        let read = lease.read_with(|| self.word.load_acquire(0));
+        match read.filter(|read| read.admits(epoch, now)) {
+            Some(read) if !self.handoff.breached => {
+                self.handoff.checked = read.cutoff.map(|cutoff| Checked { at: now, cutoff });
+                true
             }
+            _ => false,
         }
-        true
+    }
+
+    /// The check of what goes past the lanes and takes no tokens, for `lane`: a
+    /// repeated repair, a heartbeat or an EOS. The one of a first send, without the
+    /// rate (karyos#1735).
+    pub(crate) fn check_lane(&mut self, lane: usize) -> bool {
+        bump(&mut self.counts.checks, &mut self.counts.overflows);
+        self.open_now(lane)
+    }
+
+    /// The same for a control, which is of the whole publication: every lane has to
+    /// be open. It applies no close: the next check of a lane does.
+    pub(crate) fn check_publication(&mut self) -> bool {
+        bump(&mut self.counts.checks, &mut self.counts.overflows);
+        let mut epochs = self.lanes.iter().map(|state| state.epoch);
+        let Some(epoch) = epochs.next() else {
+            return false;
+        };
+        let same = epochs.all(|other| other == epoch);
+        let open = same && !self.guard_closed;
+        open && self.load() == Some(GuardState { epoch, open: true }) && self.lease_open(epoch)
+    }
+
+    /// Whether the gate holds back what goes past the lanes, a SETUP or an ERR, by
+    /// the word now and the lease as of the last [`GuardGate::set_now`]. It is for
+    /// planning: the exposure is checked again ([`GuardGate::check_publication`]).
+    /// It applies nothing.
+    pub(crate) fn withholds(&self) -> bool {
+        self.guard_closed
+            || self.handoff.breached
+            || self.lanes.iter().any(|state| {
+                let open = GuardState {
+                    epoch: state.epoch,
+                    open: true,
+                };
+                guard::load_in(&*self.word, 0) != Ok(open) || !self.lease_admits(state.epoch)
+            })
     }
 
     /// The part of `lane` that `from` to `to` touches and that has not
@@ -2050,16 +2131,23 @@ impl GuardGate {
     /// result may have been sent, so its charge stays. It may as well not have
     /// been, as when the socket was full, so the gate checks a repair of it as a
     /// first exposure, which takes no tokens.
-    /// None of them is in flight any more, nor one of unknown exposure: without
-    /// the half nothing exposes them again, as after a reopen.
-    pub(crate) fn route_away(&mut self, lane: usize, route: usize) {
+    ///
+    /// The backend can still have it, though, until the epoch of the route's queues
+    /// has `ended` for sure: it stays in flight, as one of unknown exposure, and this
+    /// is called again until then. An absent half alone proves nothing
+    /// (karyos#1758). A header-only frame in doubt closes its queue as long. Its
+    /// controls have a route of their own, which can be of a later epoch
+    /// ([`GuardGate::controls_reset`]).
+    pub(crate) fn route_away(&mut self, lane: usize, route: usize, ended: bool) {
         let Some(state) = self.lanes.get_mut(lane) else {
             return;
         };
+        let mut exposed = 0u64;
         for entry in state.heads.get(route).into_iter().flatten() {
             if !entry.exposed {
                 continue;
             }
+            bump(&mut exposed, &mut self.counts.overflows);
             let GateHead { start, end, .. } = entry.head;
             state.frontier.unpaid.take(start, end);
             state.frontier.left_hi = state.frontier.left_hi.max(end);
@@ -2073,7 +2161,96 @@ impl GuardGate {
             }
         }
         if let Some(unknown) = state.unknown.get_mut(route) {
-            *unknown = 0;
+            // Too many to count never read as drained.
+            *unknown = if ended {
+                0
+            } else {
+                unknown.saturating_add(exposed)
+            };
+        }
+        if ended && let Some(header) = state.headers.get_mut(route) {
+            *header = false;
+        }
+    }
+
+    /// A repair in `lane` up to `to` may have left on `route`: in flight until a
+    /// reset. If it can be a `first` exposure, what it holds is not `Aborted` any
+    /// more. Over several destinations [`GuardGate::repaired`] notes both.
+    pub(crate) fn repair_uncertain(&mut self, lane: usize, route: usize, to: u64, first: bool) {
+        if self.seats.is_some() {
+            return;
+        }
+        if first && let Some(state) = self.lanes.get_mut(lane) {
+            // No hole: another path may have proven it.
+            state.frontier.left_hi = state.frontier.left_hi.max(to);
+        }
+        self.uncertain(lane, route);
+    }
+
+    /// A header-only frame of `lane` may have left on `route`, or at that seat: in
+    /// flight until a reset. It carries nothing, so no message changes. `defied`:
+    /// it had not been let through, which is a fault.
+    pub(crate) fn header_uncertain(&mut self, lane: usize, route: usize, defied: bool) {
+        self.uncertain(lane, route);
+        let state = self.lanes.get_mut(lane);
+        if let Some(header) = state.and_then(|state| state.headers.get_mut(route)) {
+            *header = true;
+        }
+        if defied {
+            let _ = self.fault(Some(lane));
+        }
+    }
+
+    /// A control that had not been let through is reported as sent: a fault, of no
+    /// lane.
+    pub(crate) fn control_defied(&mut self) {
+        let _ = self.fault(None);
+    }
+
+    fn uncertain(&mut self, lane: usize, route: usize) {
+        let state = self.lanes.get_mut(lane);
+        if let Some(count) = state.and_then(|state| state.unknown.get_mut(route)) {
+            bump(count, &mut self.counts.overflows);
+        }
+    }
+
+    /// Whether something of `lane` may have left on `route`, or at that seat, and
+    /// only a reset ends it: until then no header-only frame follows it.
+    pub(crate) fn in_doubt(&self, lane: usize, route: usize) -> bool {
+        self.lanes
+            .get(lane)
+            .and_then(|state| state.unknown.get(route))
+            .is_some_and(|count| *count > 0)
+    }
+
+    /// Whether a header-only frame of `lane` may have left on `route`, or at that
+    /// seat, and only a reset ends it: the backend may still take datagrams on that
+    /// queue, and the frame may still be ahead of them. So no DATA is staged there.
+    pub(crate) fn header_in_doubt(&self, lane: usize, route: usize) -> bool {
+        self.lanes
+            .get(lane)
+            .and_then(|state| state.headers.get(route))
+            .is_some_and(|header| *header)
+    }
+
+    /// `count` controls of the publication may have left on the endpoint of
+    /// `path`, in its `epoch`: those in flight there now.
+    pub(crate) fn controls_uncertain(&mut self, path: usize, count: u64, epoch: BackendEpoch) {
+        if let Some(controls) = self.controls.get_mut(path) {
+            *controls = (count > 0).then_some((count, epoch));
+        }
+    }
+
+    /// Whether a control of the publication may have left on some path.
+    pub(crate) fn controls_in_doubt(&self) -> bool {
+        self.controls.iter().any(Option::is_some)
+    }
+
+    /// The controls of `path` are not in flight any more if `over` says so of the
+    /// epoch that they left in.
+    pub(crate) fn controls_reset(&mut self, path: usize, over: impl FnOnce(BackendEpoch) -> bool) {
+        if let Some(controls) = self.controls.get_mut(path) {
+            *controls = controls.filter(|(_, sent)| !over(*sent));
         }
     }
 
@@ -2115,8 +2292,7 @@ impl GuardGate {
         (length, messages): (u64, u64),
         paid: &mut bool,
     ) -> bool {
-        bump(&mut self.counts.checks, &mut self.counts.overflows);
-        if !self.open_now(lane) {
+        if !self.check_lane(lane) {
             return false;
         }
         if !*paid && let Some(limiter) = self.limiter.as_mut() {
@@ -2124,6 +2300,38 @@ impl GuardGate {
             return *paid;
         }
         true
+    }
+
+    /// A first send on `route` that the gate had not let through may have left.
+    fn note_defied(&mut self, route: usize) {
+        let endpoint = if self.seats.is_some() { 0 } else { route };
+        if let Some(defied) = self.defied.get_mut(endpoint) {
+            *defied = true;
+        }
+    }
+
+    /// The routes where a first send may have left that the gate had not let
+    /// through, since the last call: it was reported so, or its reports contradict
+    /// each other. Only a reset of their endpoints proves what became of it.
+    pub(crate) fn take_defied(&mut self) -> [bool; MAX_ROUTES] {
+        std::mem::take(&mut self.defied)
+    }
+
+    /// A repair in `lane` up to `to` that the gate had not let through on `route`
+    /// was reported as one that left, or its reports contradict each other: a fault,
+    /// which ends the lane. It is in flight until a reset, which over several
+    /// destinations [`GuardGate::repaired`] noted.
+    pub(crate) fn repair_defied(&mut self, lane: usize, route: usize, to: u64) {
+        if self.seats.is_none()
+            && let Some(state) = self.lanes.get_mut(lane)
+        {
+            // No hole: what it repeats may be proven by a first send.
+            state.frontier.left_hi = state.frontier.left_hi.max(to);
+            if let Some(count) = state.unknown.get_mut(route) {
+                bump(count, &mut self.counts.overflows);
+            }
+        }
+        let _ = self.fault(Some(lane));
     }
 
     /// Gives back what [`GuardGate::check_repair`] charged a repair no copy
@@ -2238,9 +2446,7 @@ impl LaneGate for GuardGate {
 
     fn flushing(&mut self, lane: usize) {
         self.flushing = Some(lane);
-        if let Some(seats) = &mut self.seats {
-            seats.permit(false);
-        }
+        self.permitted = false;
     }
 
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
@@ -2297,13 +2503,12 @@ impl LaneGate for GuardGate {
             // The records diverged: the lane cannot be trusted any more, and
             // the item's fate is unknown, so it stays in flight until a
             // reopen, as an `Unknown` one does. Nothing the lane staged can
-            // be trusted as unsent any more. Over several destinations its
-            // charge stays with it.
+            // be trusted as unsent any more. Its charge stays with it.
             if let Some(charge) = settle(
                 &mut self.limiter,
                 charges,
                 entry.head.end,
-                seat.is_some(),
+                true,
                 Fate::MaybeSent,
             ) {
                 frontier.decided(&charge, aborting.is_some(), false);
@@ -2315,10 +2520,9 @@ impl LaneGate for GuardGate {
             self.fault(Some(lane));
             return;
         }
-        // Over several destinations a copy that this gate denied and that is
-        // reported as one that left proves nothing, and is a fault.
-        let defied = matches!(how, Left::Submitted | Left::Unknown)
-            && self.seats.as_mut().is_some_and(seats::Seats::defied);
+        // A copy that this gate denied and that is reported as one that left
+        // proves nothing, and is a fault.
+        let defied = matches!(how, Left::Submitted | Left::Unknown) && !self.permitted;
         let how = if defied { Left::Unknown } else { how };
         let decided = match how {
             Left::Submitted => {
@@ -2387,8 +2591,54 @@ impl LaneGate for GuardGate {
             frontier.decided(&charge, aborting.is_some(), false);
         }
         if defied {
+            self.note_defied(route);
             self.fault(Some(lane));
         }
+    }
+
+    fn contradicted(&mut self, lane: usize, staged: Staged) {
+        // One that was let through is exposed, so it is in flight already.
+        if self.permitted {
+            return;
+        }
+        let seat = self.seats.as_ref().map(seats::Seats::at);
+        let Some(state) = self.lanes.get_mut(lane) else {
+            return;
+        };
+        let State {
+            heads,
+            charges,
+            frontier,
+            ..
+        } = state;
+        let found = heads.iter_mut().enumerate().find_map(|(route, ring)| {
+            let head = ring.front_mut()?;
+            let own = head.ticket == staged.ticket && seat.is_none_or(|seat| seat == route);
+            own.then(|| {
+                // It was let through before if the socket had no room then. From here
+                // on it is in flight as one of unknown exposure, and only as that.
+                head.exposed = false;
+                (route, head.head.end)
+            })
+        });
+        if let Some((_, end)) = found {
+            // This copy alone, not what is staged behind it. No hole by itself:
+            // another path can have submitted the datagram.
+            frontier.left_hi = frontier.left_hi.max(end);
+            if let Some(charge) = charges.iter_mut().find(|charge| charge.head.end == end) {
+                charge.sent = true;
+                charge.maybe_sent = true;
+            }
+        } else {
+            // The records diverged, as in [`LaneGate::left`].
+            frontier.may_have_left(frontier.staged_hi);
+        }
+        let route = found.map_or(seat.unwrap_or(0), |(route, _)| route);
+        if let Some(count) = state.unknown.get_mut(route) {
+            bump(count, &mut self.counts.overflows);
+        }
+        self.note_defied(route);
+        self.fault(Some(lane));
     }
 }
 

@@ -44,8 +44,8 @@ use std::num::NonZeroU16;
 
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
-    ClaimError, Commit, Exposure, FlushRequest, GateDecision, PendingCause, SenderGate,
-    SenderToken, TxFrame, TxItemOutcome, TxOptions, TxQueueId, TxReport,
+    ClaimError, Commit, FlushRequest, PendingCause, SenderToken, TxFrame, TxOptions, TxQueueId,
+    TxReport,
 };
 use karyos_io::lanes::routes::MAX_ROUTES;
 use karyos_protocol::frame::{FRAME_ALIGNMENT, Lane};
@@ -56,6 +56,7 @@ use karyos_protocol::network::{
 use karyos_sys::log_buffer::{NakRead, ReadError, ReadOutcome};
 use karyos_sys::sizing::align_frame;
 
+use super::alone::{Alone, Check, Fate, fate, said};
 use super::data::{LaneReader, message_bounds, messages_within, record_bounds};
 use crate::embedded::StreamTerms;
 use crate::guard_gate::GuardGate;
@@ -916,57 +917,43 @@ struct SubmitView<'a, 'b, 'g, X: TxHalf> {
     now: u64,
 }
 
-/// A repair that may be the first exposure of what it holds.
-struct FirstExposure<'a> {
+/// A repair of a guarded publication.
+struct Guarded<'a> {
     guard: &'a mut GuardGate,
     lane: usize,
+    /// It may be the first exposure of what it holds.
+    first: Option<FirstExposure>,
+    /// The copy flushed last may have left.
+    uncertain: bool,
+    /// So it did, and the gate had not let it through.
+    defied: bool,
+}
+
+impl Guarded<'_> {
+    /// The gate of one copy. A repeat is asked for the lane alone, one that may be
+    /// a first exposure for its rate too.
+    fn gate(&mut self) -> Alone<'_> {
+        let lane = self.lane;
+        let check = match &mut self.first {
+            Some(first) => Check::First {
+                lane,
+                cost: first.cost,
+                paid: &mut first.paid,
+            },
+            None => Check::Lane(lane),
+        };
+        Alone::new(Some(&mut *self.guard), check)
+    }
+}
+
+/// What a repair that may be a first exposure pays.
+struct FirstExposure {
     /// Its bytes and the messages it starts, as a first send is charged.
     cost: (u64, u64),
     /// It takes tokens: it was not paid for before.
     charge: bool,
     /// It was paid for before, or a copy on an earlier route paid.
     paid: bool,
-    /// The gate let a copy through whose report was not read yet.
-    permitted: bool,
-    /// A copy that it had not let through may have left.
-    defied: bool,
-}
-
-/// The gate of repair traffic: every candidate is permitted, unless it may
-/// be a first exposure, which passes its guard as a first send does. A
-/// guarded publication's close holds the others before this gate: the lanes
-/// in `closed`, read from a fresh load of the guard word each cycle, read
-/// nothing (GC-6).
-struct RepairGate<'a, 'g>(Option<&'a mut FirstExposure<'g>>);
-
-impl SenderGate for RepairGate<'_, '_> {
-    fn handed_over(&mut self, handoff: karyos_io::backend::Handoff) {
-        if let Some(first) = self.0.as_deref_mut() {
-            first.guard.handed_over(handoff);
-        }
-    }
-
-    fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
-        if let Some(first) = self.0.as_deref_mut()
-            && !first
-                .guard
-                .check_repair(first.lane, first.cost, &mut first.paid)
-        {
-            return GateDecision::Deny;
-        }
-        match u16::try_from(candidate.tokens.len())
-            .ok()
-            .and_then(NonZeroU16::new)
-        {
-            Some(count) => {
-                if let Some(first) = self.0.as_deref_mut() {
-                    first.permitted = true;
-                }
-                GateDecision::Permit { count }
-            }
-            None => GateDecision::Deny,
-        }
-    }
 }
 
 /// Returns what the repair queue still holds after a flush; `false` when
@@ -1003,7 +990,7 @@ fn submit_on<X: TxHalf>(
     queue: TxQueueId,
     bytes: &[u8],
     seal: Option<&mut (dyn DatagramSeal + 'static)>,
-    first: Option<&mut FirstExposure<'_>>,
+    mut guarded: Option<&mut Guarded<'_>>,
     (report, counts, refused): (&mut TxReport, &mut RepairCounts, &mut bool),
 ) -> Submit {
     let frames = bytes.len();
@@ -1043,7 +1030,10 @@ fn submit_on<X: TxHalf>(
         *refused = true;
         return Submit::NotSubmitted;
     };
-    let mut gate = RepairGate(first);
+    let strict = guarded.is_some();
+    let mut gate = guarded
+        .as_deref_mut()
+        .map_or_else(|| Alone::new(None, Check::Publication), Guarded::gate);
     let _ = tx.flush(
         FlushRequest {
             queue,
@@ -1053,41 +1043,29 @@ fn submit_on<X: TxHalf>(
         &mut gate,
         report,
     );
-    let mut outcome = None;
-    // Every report so far is the only one, and of this copy.
-    let mut conclusive = true;
-    while let Some(entry) = report.pop_front() {
-        conclusive &= outcome.is_none() && entry.ticket == ticket;
-        outcome = Some(entry.outcome);
-    }
-    // Over several destinations a copy may have left unless its own report, and no
-    // other, says what became of it (ADR-0151, 4.6). It is proven only if the gate
-    // let it through too: a report that says that a denied copy left contradicts
-    // the gate, which is a fault. A denied copy without any report did not leave.
-    // The queue is not trusted until a reset, as after an unknown exposure.
-    if let Some(first) = gate.0
-        && first.guard.seated()
-    {
-        let permitted = std::mem::take(&mut first.permitted);
-        let settled = conclusive
-            && match outcome {
-                Some(TxItemOutcome::Submitted { .. } | TxItemOutcome::Unknown) => permitted,
-                Some(TxItemOutcome::Pending { .. } | TxItemOutcome::Returned { .. }) => true,
-                None => !permitted,
-            };
-        if !settled {
-            first.defied |= !permitted;
-            let _ = cancel(tx, queue, report, counts);
-            return Submit::Uncertain;
+    // A guarded publication's repair may have left unless its own report, and no
+    // other, says what became of it (karyos#1736; ADR-0151, 4.6).
+    let permitted = gate.permitted();
+    let fate = if strict {
+        fate(report, ticket, permitted)
+    } else {
+        said(report).last
+    };
+    match fate {
+        Fate::Submitted => Submit::Submitted,
+        Fate::Returned => Submit::NotSubmitted,
+        // The queue is not trusted until a reset.
+        Fate::Uncertain { defied } => {
+            if let Some(guarded) = guarded {
+                guarded.uncertain = true;
+                guarded.defied = defied;
+                let _ = cancel(tx, queue, report, counts);
+            }
+            Submit::Uncertain
         }
-    }
-    match outcome {
-        Some(TxItemOutcome::Submitted { .. }) => Submit::Submitted,
-        Some(TxItemOutcome::Returned { .. }) => Submit::NotSubmitted,
-        Some(TxItemOutcome::Unknown) => Submit::Uncertain,
         // Not taken now: cancelled, so no stale repair waits; the job keeps
         // its cursor. A queue left faulted is retried.
-        Some(TxItemOutcome::Pending { cause }) => {
+        Fate::Pending(cause) => {
             *refused |= !matches!(
                 cause,
                 PendingCause::GateDenied
@@ -1105,7 +1083,7 @@ fn submit_on<X: TxHalf>(
             Submit::NotSubmitted
         }
         // The flush reported nothing: the backend stopped.
-        None => {
+        Fate::Unreported => {
             let _ = cancel(tx, queue, report, counts);
             Submit::Broken
         }
@@ -1175,42 +1153,48 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
         if seated && self.lost.first() == Some(&true) {
             return Submit::Broken;
         }
-        let mut first = None;
+        let mut guarded = None;
         let index = usize::from(lane);
-        if let Some(guard) = guard.as_deref_mut()
-            && guard.unsent(index, from, head.next()).is_some()
-        {
-            if !guard.can_note(index, from, head.next()) {
-                self.waiting
-                    .set(from.checked_add(1).map(|end| Waiting::Gate((from, end))));
-                return Submit::NotSubmitted;
+        if let Some(guard) = guard.as_deref_mut() {
+            let mut first = None;
+            if guard.unsent(index, from, head.next()).is_some() {
+                if !guard.can_note(index, from, head.next()) {
+                    self.waiting
+                        .set(from.checked_add(1).map(|end| Waiting::Gate((from, end))));
+                    return Submit::NotSubmitted;
+                }
+                // A canonical record starts no message, as in a first send.
+                let messages = match head {
+                    Head::Data { .. } => messages_within(bytes, u64::MAX).0,
+                    Head::Record { .. } => 0,
+                };
+                let cost = (u64::try_from(len).unwrap_or(u64::MAX), messages);
+                // What may have left was paid for (karyos#1664).
+                let unpaid = guard.unpaid(index, from, head.next());
+                if let Some(range) = unpaid
+                    && !guard.affords_repair(cost.0, cost.1)
+                {
+                    self.waiting.set(Some(Waiting::Rate(range)));
+                    return Submit::NotSubmitted;
+                }
+                first = Some(FirstExposure {
+                    cost,
+                    charge: unpaid.is_some(),
+                    paid: unpaid.is_none(),
+                });
             }
-            // A canonical record starts no message, as in a first send.
-            let messages = match head {
-                Head::Data { .. } => messages_within(bytes, u64::MAX).0,
-                Head::Record { .. } => 0,
-            };
-            let cost = (u64::try_from(len).unwrap_or(u64::MAX), messages);
-            // What may have left was paid for (karyos#1664).
-            let unpaid = guard.unpaid(index, from, head.next());
-            if let Some(range) = unpaid
-                && !guard.affords_repair(cost.0, cost.1)
-            {
-                self.waiting.set(Some(Waiting::Rate(range)));
-                return Submit::NotSubmitted;
-            }
-            first = Some(FirstExposure {
+            guarded = Some(Guarded {
                 guard,
                 lane: index,
-                cost,
-                charge: unpaid.is_some(),
-                paid: unpaid.is_none(),
-                permitted: false,
+                first,
+                uncertain: false,
                 defied: false,
             });
         }
         let mut best: Option<Submit> = None;
         let mut refused = false;
+        // Per route, whether its copy may have left, and had not been let through.
+        let mut uncertain = [None; MAX_ROUTES];
         for (index, tx) in self.routes.iter_mut().enumerate() {
             let queue = self.queues.get(index).copied().flatten();
             let (Some(tx), Some(queue)) = (tx.as_deref_mut(), queue) else {
@@ -1222,14 +1206,27 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
                 }
                 continue;
             };
+            // A guarded one sends nothing more on a queue that only a reset
+            // brings back: it could only add to what is in doubt there.
+            if guarded.is_some() && self.lost.get(index) == Some(&true) {
+                if let Some(counts) = self.route_counts.get_mut(index) {
+                    counts.bump(|c| &mut c.skipped);
+                }
+                continue;
+            }
             let outcome = submit_on(
                 tx,
                 queue,
                 bytes,
                 self.seal.as_deref_mut(),
-                first.as_mut(),
+                guarded.as_mut(),
                 (self.report, self.counts, &mut refused),
             );
+            if let (Some(slot), Some(guarded)) = (uncertain.get_mut(index), guarded.as_mut())
+                && std::mem::take(&mut guarded.uncertain)
+            {
+                *slot = Some(std::mem::take(&mut guarded.defied));
+            }
             if let Some(lost) = self.lost.get_mut(index)
                 && !*lost
                 && is_lost(tx, queue, outcome)
@@ -1253,31 +1250,40 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, '_, X> {
         }
         // No live route with a repair queue: as one path without one.
         let outcome = best.unwrap_or(Submit::Broken);
-        if let Some(first) = first {
-            if matches!(outcome, Submit::Submitted | Submit::Uncertain) {
-                let left = outcome == Submit::Submitted;
-                let range = (from, head.next());
-                first.guard.repaired(first.lane, range, left);
-                if left && seated {
-                    let bounds = match head {
-                        Head::Data { .. } => message_bounds(bytes, from),
-                        Head::Record { .. } => Some(record_bounds(range)),
-                    };
-                    first.guard.repair_proven(first.lane, range, bounds);
+        if let Some(Guarded {
+            guard, lane, first, ..
+        }) = guarded
+        {
+            let range = (from, head.next());
+            if let Some(first) = &first {
+                if matches!(outcome, Submit::Submitted | Submit::Uncertain) {
+                    let left = outcome == Submit::Submitted;
+                    guard.repaired(lane, range, left);
+                    if left && seated {
+                        let bounds = match head {
+                            Head::Data { .. } => message_bounds(bytes, from),
+                            Head::Record { .. } => Some(record_bounds(range)),
+                        };
+                        guard.repair_proven(lane, range, bounds);
+                    }
+                } else if first.charge && first.paid {
+                    guard.refund_repair(first.cost.0, first.cost.1);
                 }
-                if first.defied {
-                    first.guard.repair_defied(first.lane);
+            }
+            for (route, defied) in uncertain.into_iter().enumerate() {
+                match defied {
+                    Some(true) => guard.repair_defied(lane, route, range.1),
+                    Some(false) => guard.repair_uncertain(lane, route, range.1, first.is_some()),
+                    None => {}
                 }
-            } else if first.charge && first.paid {
-                first.guard.refund_repair(first.cost.0, first.cost.1);
             }
         }
         match outcome {
             Submit::Submitted => self.counts.bump(|c| &mut c.submitted),
             Submit::NotSubmitted if refused => self.waiting.set(Some(Waiting::Refused)),
-            // The rate could pay for it, so it keeps no turn there: the other
-            // destinations go on (ADR-0151, section 6).
-            Submit::NotSubmitted | Submit::NoRoom if seated => {
+            // The rate could pay for it, so it keeps no turn there: first sends
+            // (karyos#1732) and other destinations (ADR-0151, section 6) go on.
+            Submit::NotSubmitted | Submit::NoRoom => {
                 self.waiting.set(Some(Waiting::Queue));
             }
             _ => {}
