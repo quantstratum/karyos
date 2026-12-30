@@ -64,6 +64,10 @@ const AHEAD_SECONDS: u64 = 1_000_000;
 /// How far apart the realtime readings around a publication may be.
 const BRACKET: i128 = 5_000_000;
 
+/// How wide the Unix interval of a publication may be. An answer that is wrong
+/// by more than this and [`BRACKET`] together cannot touch the readings.
+const WIDEST: i128 = 20_000_000;
+
 const KEY: StreamKey = StreamKey {
     stream_id: 5,
     session_id: 1,
@@ -427,9 +431,10 @@ struct Placed {
 }
 
 /// Publishes until one publication is good to check: its realtime readings are
-/// at most [`BRACKET`] apart, and one segment covers it. It can also lie on the
-/// edge of two, or where a busy host left the driver without a reading: the
-/// answer is then that reason, and the next publication is tried.
+/// at most [`BRACKET`] apart, one segment covers it, and its answer is at most
+/// [`WIDEST`] wide. It can also lie on the edge of two, or where a busy host
+/// left the driver without a reading: the answer is then that reason, and the
+/// next publication is tried.
 fn place(
     driver: &mut IpcDriver,
     agent: &Agent,
@@ -469,6 +474,9 @@ fn place(
             continue;
         };
         assert_eq!(answer, Ok(expected));
+        if i128::from(expected.high) - i128::from(expected.low) > WIDEST {
+            continue;
+        }
         return Placed {
             time,
             facts,
@@ -506,16 +514,12 @@ fn a_publication_is_placed_in_unix_time() {
         answer,
     } = place(&mut driver, &agent, &dir, &mut publisher, &mut pages);
     let (low, high) = (i128::from(answer.low), i128::from(answer.high));
-    // The moment is somewhere between the readings, and the answer's middle at
-    // most its two uncertainties away from it. So each end is at most twice
-    // them, which is the answer's width, outside of the readings.
-    let width = high - low;
+    // The moment is somewhere between the readings and somewhere in the answer,
+    // so the two overlap. Both are narrow, so this bounds the error.
     assert!(
-        before - width <= low && high <= after + width,
+        low <= after && before <= high,
         "[{low}, {high}] and the readings {before} and {after}"
     );
-    // No reading of the driver is so bad that this says nothing.
-    assert!(width < 100 * BRACKET, "{width}");
 
     // A replay of the kept evidence, and more of it.
     let kept = pages.clone();

@@ -2,7 +2,10 @@
 
 //! The snapshot of a consumer that reads the evidence in pages.
 
-use super::{Collection, NumberedRecord, REALTIME_EVIDENCE_VERSION, RealtimeSnapshot};
+use super::{
+    Collection, NumberedRecord, REALTIME_EVIDENCE_VERSION, RealtimeSnapshot, has_room,
+    lost_between, next_time,
+};
 
 /// One page of an export of a driver's evidence, as the management agent's
 /// request `trace-calibrations` gives it.
@@ -63,12 +66,25 @@ pub enum PageError {
         /// The highest `head` seen.
         head: u64,
     },
-    /// The page gives another coverage than an earlier one for the same cursor.
-    #[error("covered_to {covered_to} is not the {known} known at the cursor")]
+    /// The page gives a coverage that cannot follow the last one known: another
+    /// one for the same cursor, or one without room for the numbers in between.
+    #[error("covered_to {covered_to} does not follow the known coverage {known}")]
     CoveredTo {
         /// The coverage of the page.
         covered_to: u64,
-        /// The one known.
+        /// The last one known.
+        known: u64,
+    },
+    /// The page's first record cannot follow the last coverage known: it
+    /// starts before it, without room for the numbers lost in between, or
+    /// later than right after it with none lost.
+    #[error("record {sequence} starts at {first} and does not follow the known coverage {known}")]
+    Start {
+        /// The record's number.
+        sequence: u64,
+        /// Its first nanosecond.
+        first: u64,
+        /// The last coverage known.
         known: u64,
     },
     /// The collection has ended or was closed.
@@ -79,6 +95,21 @@ pub enum PageError {
     },
 }
 
+/// The last coverage that a page gave, with the cursor it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Coverage {
+    cursor: u64,
+    to: u64,
+}
+
+impl Coverage {
+    /// Whether a record with number `sequence` can start at `first`.
+    fn precedes(self, sequence: u64, first: i128) -> bool {
+        let lost = lost_between(self.cursor.checked_sub(1), sequence);
+        has_room(next_time(Some(self.to)), first, lost)
+    }
+}
+
 /// The evidence of one driver instance, collected page by page.
 ///
 /// It keeps what a consumer must not mix up: `covered_to` with its own cursor,
@@ -87,7 +118,7 @@ pub enum PageError {
 /// up to there, [`Self::snapshot`] says that the rest is lost.
 ///
 /// It checks how the pages fit together: their numbers, heads, ends and
-/// coverages. What their records mean is not checked here:
+/// coverages, and that a page starts after the last coverage known. What their records mean is not checked here:
 /// [`RealtimeEvidence::new`](super::RealtimeEvidence::new) does that, and
 /// refuses a snapshot whose pages were all taken when a record or a coverage is
 /// impossible.
@@ -98,7 +129,7 @@ pub enum PageError {
 pub struct RealtimePages {
     instance: [u64; 2],
     cursor: u64,
-    covered_to: Option<u64>,
+    known: Option<Coverage>,
     head: u64,
     collection: Collection,
     records: Vec<NumberedRecord>,
@@ -111,7 +142,7 @@ impl RealtimePages {
         Self {
             instance,
             cursor: 0,
-            covered_to: None,
+            known: None,
             head: 0,
             collection: Collection::Running,
             records: Vec::new(),
@@ -166,17 +197,37 @@ impl RealtimePages {
                 head,
             });
         }
-        // A page without a new number is at the same cursor as the last one.
-        let known = self.covered_to.filter(|_| page.next == self.cursor);
-        if let (Some(known), Some(covered_to)) = (known, page.covered_to)
-            && known != covered_to
-        {
-            return Err(PageError::CoveredTo { covered_to, known });
+        if let Some(known) = self.known {
+            // With a record, how the coverage fits it is checked with the
+            // evidence.
+            if let Some(held) = page.records.first() {
+                let (sequence, (first, _)) = (held.sequence, held.record.span());
+                if !known.precedes(sequence, i128::from(first)) {
+                    return Err(PageError::Start {
+                        sequence,
+                        first,
+                        known: known.to,
+                    });
+                }
+            } else if let Some(covered_to) = page.covered_to
+                && !known.precedes(page.next, next_time(Some(covered_to)))
+            {
+                return Err(PageError::CoveredTo {
+                    covered_to,
+                    known: known.to,
+                });
+            }
         }
         self.records.extend_from_slice(page.records);
         self.cursor = page.next;
-        // The record at its end can be gone from the driver since.
-        self.covered_to = page.covered_to.or(known);
+        // A page that gives none takes nothing away from the last one known: the
+        // record at its end can be gone from the driver since.
+        if let Some(to) = page.covered_to {
+            self.known = Some(Coverage {
+                cursor: page.next,
+                to,
+            });
+        }
         self.head = head;
         self.collection = page.collection;
         Ok(())
@@ -208,7 +259,8 @@ impl RealtimePages {
         let (cursor, covered_to) = if unread {
             (self.head, None)
         } else {
-            (self.cursor, self.covered_to)
+            let known = self.known.filter(|known| known.cursor == self.cursor);
+            (self.cursor, known.map(|known| known.to))
         };
         RealtimeSnapshot {
             version: REALTIME_EVIDENCE_VERSION,

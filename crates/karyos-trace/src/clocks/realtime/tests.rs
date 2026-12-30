@@ -755,6 +755,64 @@ fn a_page_that_does_not_go_on_is_refused() {
     );
 }
 
+/// What a page said of its cursor holds for the pages after it, also when the
+/// records before that cursor are lost: later ones start after it, with a
+/// nanosecond at least for each number lost in between.
+#[test]
+fn a_page_does_not_go_back_behind_a_known_coverage() {
+    let records = history();
+    let mut pages = RealtimePages::new(DRIVER);
+    // Number 1 is lost, and ends at 299.
+    pages.add(&page(&records[..1], 0, 2, 5, 299)).unwrap();
+    let lost = Err(RealtimeUnavailable::ExportLost);
+    assert_eq!(ask(pages.snapshot(), 275, 275), lost);
+    let refuses = |pages: &RealtimePages, bad: &EvidencePage<'_>, why: PageError| {
+        let mut after = pages.clone();
+        assert_eq!(after.add(bad), Err(why), "{bad:?}");
+        assert_eq!(after, *pages);
+    };
+    let start = |sequence, first| PageError::Start {
+        sequence,
+        first,
+        known: 299,
+    };
+    // The next number starts right after it.
+    for first in [250, 299, 301] {
+        let bad = [segment(2, first, 349, UNIX, 1)];
+        refuses(&pages, &page(&bad, 2, 3, 5, 349), start(2, first));
+    }
+    // Number 2 is lost too, and takes a nanosecond.
+    let early = [segment(3, 300, 449, UNIX, 1)];
+    refuses(&pages, &page(&early, 2, 4, 5, 449), start(3, 300));
+    let covered = |covered_to| PageError::CoveredTo {
+        covered_to,
+        known: 299,
+    };
+    for covered_to in [250, 299, 300] {
+        let bad = page(&[], 2, 4, 5, covered_to);
+        refuses(&pages, &bad, covered(covered_to));
+    }
+    // A page that knows no coverage does not make the last one forgotten.
+    let mut unknown = pages.clone();
+    let none = EvidencePage {
+        covered_to: None,
+        ..page(&[], 2, 3, 5, 0)
+    };
+    unknown.add(&none).unwrap();
+    assert_eq!(unknown.snapshot().covered_to, None);
+    refuses(&unknown, &page(&early, 3, 4, 5, 449), start(3, 300));
+    refuses(&unknown, &page(&[], 3, 3, 5, 299), covered(299));
+
+    let next = [segment(3, 301, 449, UNIX, 1)];
+    for (mut pages, from) in [(pages.clone(), 2), (unknown, 3)] {
+        pages.add(&page(&next, from, 4, 5, 449)).unwrap();
+        assert_eq!(ask(pages.snapshot(), 275, 275), lost);
+        assert!(ask(pages.snapshot(), 301, 449).is_ok());
+    }
+    pages.add(&page(&[], 2, 4, 5, 301)).unwrap();
+    assert_eq!(pages.snapshot().covered_to, Some(301));
+}
+
 #[test]
 fn a_result_that_does_not_fit_is_an_overflow() {
     let records = [segment(0, 0, u64::MAX, i64::MAX - 10, 1)];

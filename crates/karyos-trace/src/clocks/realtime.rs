@@ -538,9 +538,9 @@ impl<'a> RealtimeEvidence<'a> {
                 }
             }
             let lost = lost_between(before.map(|before| before.held.sequence), held.sequence);
-            let free = i128::from(first) - next_time(before.map(|before| before.end));
+            let from = next_time(before.map(|before| before.end));
             // Only the first record of all may start later than it must.
-            if free < lost || (lost == 0 && free != 0 && before.is_some()) {
+            if (lost != 0 || before.is_some()) && !has_room(from, i128::from(first), lost) {
                 return Err(EvidenceError::Spacing { index });
             }
             if !epochs.take(&held.record, lost != 0) {
@@ -555,11 +555,10 @@ impl<'a> RealtimeEvidence<'a> {
                 cursor: snapshot.cursor,
             });
         }
-        if let Some(covered_to) = snapshot.covered_to {
-            let free = next_time(Some(covered_to)) - from;
-            if free < lost || (lost == 0 && free != 0) {
-                return Err(EvidenceError::CoveredTo { covered_to });
-            }
+        if let Some(covered_to) = snapshot.covered_to
+            && !has_room(from, next_time(Some(covered_to)), lost)
+        {
+            return Err(EvidenceError::CoveredTo { covered_to });
         }
         Ok(Self { snapshot })
     }
@@ -704,6 +703,13 @@ impl<'a> RealtimeEvidence<'a> {
 fn lost_between(before: Option<u64>, next: u64) -> i128 {
     let expected = before.map_or(0, |before| i128::from(before) + 1);
     (i128::from(next) - expected).max(0)
+}
+
+/// Whether the time from `from` up to right before `to` fits `lost` records:
+/// a nanosecond at least for each, and no hole without one.
+fn has_room(from: i128, to: i128, lost: i128) -> bool {
+    let free = to - from;
+    if lost == 0 { free == 0 } else { free >= lost }
 }
 
 /// The first nanosecond after `end`, or 0 before any record.
