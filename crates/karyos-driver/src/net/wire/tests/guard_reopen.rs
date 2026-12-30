@@ -21,6 +21,8 @@ use crate::guards::GuardHandle;
 use crate::net::{NetworkGuard, NetworkPublicationState};
 use crate::sessions::receive::SessionConfig;
 
+mod in_flight;
+
 const MS: u64 = 1_000_000;
 const QUARANTINE: Duration = Duration::from_millis(20);
 
