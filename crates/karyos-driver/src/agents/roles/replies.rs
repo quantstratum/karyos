@@ -24,7 +24,9 @@ use karyos_protocol::network::{
     Alias, Control, Datagram, Identity, NakReply, Receiver, RttmKind, classify,
 };
 
-use super::{EndpointId, Intake, ReceiverRole, observe_hole, receive_auth, sender_frame_alias};
+use super::{
+    EndpointId, Intake, ReceiverRole, SlotRef, observe_hole, receive_auth, sender_frame_alias,
+};
 use crate::embedded::StreamTerms;
 use crate::rtt::TwoProbes;
 
@@ -203,10 +205,23 @@ impl<T: StreamTerms> Intake<'_, T> {
             .is_some_and(|image| image.auth.is_some())
     }
 
-    /// Tells the image of `target` which hole is open now, after the DATA that
+    /// Delivers the DATA queued on every path of the image at `slot`, any of
+    /// which can hold the repair that a `NAK_REPLY` must not overtake.
+    pub(super) fn drain_paths(&mut self, slot: SlotRef) {
+        let arrival = self.endpoint;
+        for path in 0..usize::from(self.role.path_config.max_paths) {
+            if let Some(key) = self.role.sessions.paths().key(slot, path) {
+                self.endpoint = key.endpoint;
+                self.drain_own_queue();
+            }
+        }
+        self.endpoint = arrival;
+    }
+
+    /// Tells the image at `slot` which hole is open now, after the DATA that
     /// came before `reply`, if `reply` answers its outstanding request: that
     /// request can be repaired by now, in whole or in part.
-    fn look_again(&mut self, target: ReplyTarget, reply: &NakReply) {
+    pub(super) fn look_again(&mut self, slot: SlotRef, reply: &NakReply) {
         let ReceiverRole {
             images,
             counters,
@@ -214,7 +229,8 @@ impl<T: StreamTerms> Intake<'_, T> {
             ..
         } = &mut *self.role;
         if let Some(image) = images
-            .get_mut(target.image)
+            .iter_mut()
+            .find(|image| image.slot == slot)
             .filter(|image| image.reliable && image.loss.answers(reply))
         {
             observe_hole(image, counters, trace, reply.range.lane, self.now);
@@ -242,16 +258,11 @@ impl<T: StreamTerms> Intake<'_, T> {
                 return;
             }
         };
-        if let Control::NakReply(reply) = &control {
-            if let Some(slot) = self.role.images.get(target.image).map(|image| image.slot) {
-                for path in 0..usize::from(self.role.path_config.max_paths) {
-                    if let Some(key) = self.role.sessions.paths().key(slot, path) {
-                        self.endpoint = key.endpoint;
-                        self.drain_own_queue();
-                    }
-                }
-            }
-            self.look_again(target, reply);
+        if let Control::NakReply(reply) = &control
+            && let Some(slot) = self.role.images.get(target.image).map(|image| image.slot)
+        {
+            self.drain_paths(slot);
+            self.look_again(slot, reply);
         }
         self.endpoint = target.endpoint;
         self.drain_own_queue();

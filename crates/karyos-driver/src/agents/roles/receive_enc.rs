@@ -1852,11 +1852,19 @@ impl<T: StreamTerms> Intake<'_, T> {
                 Some(accepted) => accepted,
             },
             (false, Ok(Datagram::Control(control))) => {
+                if let Control::NakReply(_) = &control {
+                    self.drain_paths(queued.slot);
+                }
                 self.drain_own_queue();
                 // The drain hands its queued datagrams to their handlers
                 // and commits them: this one is checked again after it.
                 self.enc_freeze(queued.slot, queued.pending.epochs);
                 self.enc_check(queued)?;
+                // A repair handled before a refusal wins over it, which then
+                // has no effect and is not committed.
+                if let Control::NakReply(reply) = &control {
+                    self.look_again(queued.slot, reply);
+                }
                 self.enc_sender_control(source, control)
             }
             _ => return Err(EncRejection::InnerRejected),
@@ -3215,7 +3223,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
 
     /// Makes `length` bytes of lane 0 from `start` the outstanding NAK of
     /// the image at `slot`: a hole observed at `now`, its NAK submitted
-    /// once its skew deadline passed. Returns that NAK (tests).
+    /// once its skew deadline passed. Returns that NAK (tests). A range that
+    /// is not missing is no longer asked for once a reply is handled.
     #[cfg(test)]
     pub(crate) fn awaited_nak(
         &mut self,

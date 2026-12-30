@@ -12418,8 +12418,8 @@ fn a_next_epoch_sender_control_its_handler_would_refuse_marks_nothing() {
             receiver,
             range: NakRange {
                 lane,
-                length: 64,
-                start: 0,
+                length: ENC_HOLE_LENGTH,
+                start: u64::from(ENC_HOLE),
             },
             reason: NakReplyReason::RangeUnavailable { lowest_retained: 0 },
         })
@@ -12448,13 +12448,8 @@ fn a_next_epoch_sender_control_its_handler_would_refuse_marks_nothing() {
     VIRTUAL_NOW.with(|now| now.set(rig.now));
     // A NAK_REPLY takes effect only as the exact echo of an outstanding
     // NAK (H8-34): the genuine one answers this one.
-    let outstanding = rig
-        .agents
-        .receiver
-        .role
-        .awaited_nak(slot, 0, 64, rig.now)
-        .unwrap();
-    assert_eq!(outstanding.range.length, 64);
+    let outstanding = enc_hole(&mut rig, b, slot, &data);
+    assert_eq!(outstanding.range.length, ENC_HOLE_LENGTH);
     let cases = [
         (vec![heartbeat(other)], heartbeat(identity)),
         (
@@ -13165,6 +13160,117 @@ fn quiet_encrypted_image(
     (rig, b, slot, last, receiver, subscriber)
 }
 
+/// A hole of `ENC_HOLE_LENGTH` bytes after what [`quiet_encrypted_image`]
+/// took: the DATA after it comes on `b`, sealed after `last`, and the NAK for
+/// it is outstanding. Returns that NAK.
+fn enc_hole(
+    rig: &mut Rig,
+    b: EndpointId,
+    slot: SlotRef,
+    last: &crate::wire_enc::SealedRecord,
+) -> karyos_protocol::network::Nak {
+    let committed = rig.agents.receiver.counters().data_committed;
+    let after = sealed_after(last, 2, stale_frame(9, ENC_HOLE + ENC_HOLE_LENGTH, 32));
+    enc_inject(rig, b, &after);
+    let role = &mut rig.agents.receiver.role;
+    if role.counters().data_committed == committed {
+        // Queued on its path: the next duty takes it.
+        rig.round(true);
+    }
+    assert_eq!(rig.agents.receiver.counters().data_committed, committed + 1);
+    let role = &mut rig.agents.receiver.role;
+    role.awaited_nak(slot, u64::from(ENC_HOLE), ENC_HOLE_LENGTH, rig.now)
+        .unwrap()
+}
+
+/// Where the hole of [`enc_hole`] starts, after three frames of 160 bytes.
+const ENC_HOLE: u32 = 480;
+const ENC_HOLE_LENGTH: u32 = 128;
+
+/// `frames` sealed as `record` was, `after` sequences later.
+fn sealed_after(record: &crate::wire_enc::SealedRecord, after: u64, frames: Vec<u8>) -> Vec<u8> {
+    let mut record = record.clone();
+    record.seq += after;
+    record.frames = frames;
+    replayed(&record)
+}
+
+/// `bytes` from the publisher, at `endpoint`.
+fn enc_inject(rig: &mut Rig, endpoint: EndpointId, bytes: &[u8]) {
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let receiver = &mut rig.agents.receiver;
+    receiver
+        .role
+        .inject_datagram(&receiver.sessions, endpoint, source, bytes, rig.now);
+}
+
+/// karyos#1750: a repair that was handled, or waits in the queue of any path
+/// of the image, before the refusal of its range keeps the image, and the refusal is
+/// not committed. Without the repair, or with a part of it, the refusal closes
+/// the image and is.
+#[test]
+fn an_encrypted_repair_wins_over_a_later_nak_reply() {
+    use crate::agents::roles::receive_enc::SubscriptionEnc;
+    use karyos_protocol::network::{Control, NakReply, NakReplyReason};
+
+    for (queued, elsewhere) in [(false, false), (true, false), (true, true)] {
+        for repair in [None, Some(32), Some(96)] {
+            let case = format!("queued {queued}, elsewhere {elsewhere}, repair {repair:?}");
+            let (mut rig, b, slot, data, _receiver, _subscriber) = quiet_encrypted_image(0);
+            let mut at = b;
+            if queued {
+                let setup = Setup {
+                    reliable: true,
+                    ..Setup::default()
+                };
+                let b2 = rig.second_path(&setup, announce(setup.term_length), None);
+                rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+                let (channel, pairwise) = enc_keys(77);
+                let stream = alias().stream_id;
+                rig.agents.receiver.role.encrypt_subscription(
+                    SubscriptionEnc::new(b2, stream, &[&channel], &[&pairwise], 77).unwrap(),
+                );
+                if elsewhere {
+                    at = b2;
+                }
+            }
+            let nak = enc_hole(&mut rig, b, slot, &data);
+            let epochs = rig.agents.receiver.role.enc_epochs(slot).unwrap();
+            let before = rig.agents.receiver.counters();
+            if let Some(payload) = repair {
+                enc_inject(
+                    &mut rig,
+                    at,
+                    &sealed_after(&data, 3, stale_frame(9, ENC_HOLE, payload)),
+                );
+            }
+            let waits = u64::from(queued && repair.is_some());
+            let after = rig.agents.receiver.counters();
+            assert_eq!(after.path_queued, before.path_queued + waits, "{case}");
+            let refusal = control_frames(&Control::NakReply(NakReply::answering(
+                &nak,
+                NakReplyReason::RangeUnavailable {
+                    lowest_retained: u64::from(ENC_HOLE + ENC_HOLE_LENGTH),
+                },
+            )));
+            enc_inject(&mut rig, b, &next_epoch(&data, refusal, 0));
+            let whole = repair == Some(96);
+            let promoted = (epochs.0, epochs.1 + 1);
+            assert_eq!(
+                rig.agents.receiver.role.enc_epochs(slot),
+                Some(if whole { epochs } else { promoted }),
+                "{case}"
+            );
+            for _ in 0..5 {
+                rig.round(true);
+            }
+            let closed = rig.agents.receiver.counters().images_closed_unrecoverable;
+            assert_eq!(closed, u64::from(!whole), "{case}");
+            assert_eq!(rig.agents.receiver.role.has_image(slot), whole, "{case}");
+        }
+    }
+}
+
 /// `frames` sealed as `record` was, under its context's next `party_epoch`
 /// at `seq`.
 fn next_epoch(record: &crate::wire_enc::SealedRecord, frames: Vec<u8>, seq: u64) -> Vec<u8> {
@@ -13319,19 +13425,18 @@ fn a_next_epoch_nak_reply_echoing_no_outstanding_nak_marks_nothing() {
     let epochs = rig.agents.receiver.role.enc_epochs(slot);
     let before = refused(&rig);
     let unmatched_before = unmatched(&rig);
-    inject(&mut rig, &next_epoch(&data, reply(0, 64), 0));
+    let start = u64::from(ENC_HOLE);
+    inject(
+        &mut rig,
+        &next_epoch(&data, reply(start, ENC_HOLE_LENGTH), 0),
+    );
     assert_eq!(
         rig.agents.receiver.role.enc_epochs(slot),
         epochs,
         "none outstanding"
     );
-    let nak = rig
-        .agents
-        .receiver
-        .role
-        .awaited_nak(slot, 0, 64, rig.now)
-        .unwrap();
-    inject(&mut rig, &next_epoch(&data, reply(0, 32), 0));
+    let nak = enc_hole(&mut rig, b, slot, &data);
+    inject(&mut rig, &next_epoch(&data, reply(start, 32), 0));
     assert_eq!(
         rig.agents.receiver.role.enc_epochs(slot),
         epochs,
@@ -13348,7 +13453,10 @@ fn a_next_epoch_nak_reply_echoing_no_outstanding_nak_marks_nothing() {
         promoted,
         "the echo opens: its sequence was never marked"
     );
-    inject(&mut rig, &next_epoch(&data, reply(0, 64), 1));
+    inject(
+        &mut rig,
+        &next_epoch(&data, reply(start, ENC_HOLE_LENGTH), 1),
+    );
     assert_eq!(refused(&rig), before + 3, "answered: no longer outstanding");
     // Each refusal is an unmatched reply of the repair state too: the
     // genuine late echo of a NAK a repair already answered (R4 under
