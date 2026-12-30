@@ -490,10 +490,10 @@ struct NetPublication {
 pub(crate) struct SenderChannel {
     /// Where it sends.
     pub(crate) destination: SocketAddr,
-    /// A multi-destination channel's destinations (empty otherwise).
-    pub(crate) destinations: Vec<SocketAddr>,
-    /// The required ones among them, by endpoint (MD-11).
-    pub(crate) required_destinations: Vec<SocketAddr>,
+    /// The destinations of a manual list, `None` for another channel: at
+    /// first the channel's, then what the sender of each incarnation served
+    /// last (ADR-0151). It can be empty.
+    pub(crate) destinations: Option<crate::agents::data::DestinationTable>,
     /// The local address of each path's endpoint and where that path
     /// sends, the founding path first: every path of a multicast channel
     /// sends to its group, path `i` of a paired unicast paths channel to
@@ -549,13 +549,39 @@ struct Reincarnation {
     /// reincarnation starts, so the endpoints stay open for the next
     /// incarnation; released once its sender is posted.
     held: Vec<EndpointId>,
-    /// When the old session's removal ended (`PublicationRemoved`), on the
-    /// network clock.
-    removed: Option<u64>,
+    old: OldSender,
     /// Whether the conductor already swapped in the next incarnation's
     /// lanes, so a later call only posts its sender.
     swapped: bool,
     channel: SenderChannel,
+}
+
+impl Reincarnation {
+    /// The sender of the old incarnation ended at `now` and gave `table` back.
+    fn ended(&mut self, now: u64, table: Option<crate::agents::data::DestinationTable>) {
+        self.old = if self.channel.destinations.is_some() && table.is_none() {
+            OldSender::EndedWithoutTable
+        } else {
+            OldSender::Ended(now)
+        };
+        if table.is_some() {
+            self.channel.destinations = table;
+        }
+    }
+}
+
+/// The sender of the incarnation before.
+#[derive(Debug, Clone, Copy)]
+enum OldSender {
+    /// It is being removed.
+    Leaving,
+    /// Its session ended at this time of the network clock. If it served a
+    /// list, the channel has the table that it gave back.
+    Ended(u64),
+    /// It ended and gave back no table of the list that it served: what it
+    /// served last is not known, so there is no next incarnation (ADR-0151,
+    /// 5.5).
+    EndedWithoutTable,
 }
 
 /// Where a reincarnating network publication stands.
@@ -566,6 +592,8 @@ pub(crate) enum ReincarnationPhase {
     Waiting { until_ns: u64 },
     /// The next incarnation can be added; `swapped` once its lanes are.
     Ready { swapped: bool },
+    /// None can be added: the old sender did not give its destinations back.
+    DestinationsLost,
 }
 
 /// An endpoint shared by the publications and subscriptions bound to one
@@ -4432,7 +4460,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             registration,
             alias,
             held,
-            removed: None,
+            old: OldSender::Leaving,
             swapped: false,
             channel,
         });
@@ -4470,12 +4498,18 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             return Ok(None);
         };
         let now = self.now();
-        let until_ns = entry
-            .removed
+        let ended = match entry.old {
+            OldSender::Leaving => None,
+            OldSender::Ended(at) => Some(at),
+            OldSender::EndedWithoutTable => {
+                return Ok(Some(ReincarnationPhase::DestinationsLost));
+            }
+        };
+        let until_ns = ended
             .unwrap_or(now)
             .checked_add(self.alias_quarantine)
             .ok_or(DriverError::InvalidConfig)?;
-        Ok(Some(if entry.removed.is_some() && now >= until_ns {
+        Ok(Some(if ended.is_some() && now >= until_ns {
             ReincarnationPhase::Ready {
                 swapped: entry.swapped,
             }
@@ -4669,6 +4703,31 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             },
             interrupted: true,
             lanes: None,
+        })
+    }
+
+    /// Posts, as the sender, the end of the publication `registration` without
+    /// its data path: removed, or `refused` (tests). Returns whether the ring
+    /// took it.
+    #[cfg(test)]
+    pub(crate) fn post_ended_without_table(&self, registration: u64, refused: bool) -> bool {
+        let Some((endpoint, alias)) = self.key_of(registration) else {
+            return false;
+        };
+        self.links.sender.post_event(if refused {
+            AgentEvent::PublicationRefused {
+                agent: AgentKind::Sender,
+                endpoint,
+                alias,
+                registration,
+            }
+        } else {
+            AgentEvent::PublicationRemoved {
+                endpoint,
+                alias,
+                registration,
+                outbound: None,
+            }
         })
     }
 
@@ -5773,6 +5832,13 @@ fn publication_answer<T: StreamTerms, B: Backend>(
                 match publications.get_mut(index) {
                     // Removed before the answer: nothing is left to remove.
                     Some(entry) if entry.state == NetworkPublicationState::Removing => {
+                        if entry.reincarnating
+                            && let Some(next) = reincarnations
+                                .iter_mut()
+                                .find(|next| next.registration == registration)
+                        {
+                            next.ended(clock(), None);
+                        }
                         publications.swap_remove(index);
                     }
                     Some(entry) => entry.state = NetworkPublicationState::Refused,
@@ -6005,11 +6071,11 @@ fn publication_answer<T: StreamTerms, B: Backend>(
             endpoint,
             alias,
             registration,
-            outbound,
+            mut outbound,
         } => {
             // Its cells (M2b) go to the conductor to free; the lane readers
             // drop here, on the control path.
-            if let Some(mut taken) = outbound.and_then(|mut outbound| outbound.take_cells()) {
+            if let Some(mut taken) = outbound.as_mut().and_then(|outbound| outbound.take_cells()) {
                 cells.extend(taken.take());
             }
             if let Some(index) = find(publications, endpoint, alias, registration) {
@@ -6025,7 +6091,11 @@ fn publication_answer<T: StreamTerms, B: Backend>(
                         .iter_mut()
                         .find(|next| next.registration == registration)
                 {
-                    next.removed = Some(clock());
+                    let now = clock();
+                    next.ended(
+                        now,
+                        outbound.and_then(|mut outbound| outbound.take_table(now)),
+                    );
                 }
             }
         }

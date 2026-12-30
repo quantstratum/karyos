@@ -1898,6 +1898,7 @@ mod failed_half;
 
 mod guard_lanes;
 mod guard_roles;
+mod guarded_reopen;
 
 #[cfg(target_os = "linux")]
 mod idle_paths;

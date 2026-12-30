@@ -1564,6 +1564,10 @@ pub struct EmbeddedDriver<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// fails, as a walker short of a spare slot does.
     #[cfg(test)]
     pub(crate) guard_lane_fault: Option<usize>,
+    /// Tests: takes a guard with a manual list of destinations, which no call
+    /// takes yet (karyos#1702).
+    #[cfg(test)]
+    pub(crate) guarded_destinations: bool,
     /// Test only (karyos#1479): probe invoked right after
     /// `announce_image(..., false)` in `ImageEvent::Retiring`, after the
     /// image's lanes are sealed and before retirement completion.
@@ -2144,6 +2148,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             guard_senders: crate::guard_ack::GuardSenders::new(config.max_guard_senders),
             #[cfg(test)]
             guard_lane_fault: None,
+            #[cfg(test)]
+            guarded_destinations: false,
             #[cfg(test)]
             after_retire_announce: None,
             binding_exports: Vec::new(),
@@ -4269,7 +4275,12 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// first call after the reopen removes the old incarnation's session,
     /// unless the close has ended it already (an authenticated channel); the
     /// call past the alias's quarantine adds the next one, every lane
-    /// at once (see [`EmbeddedDriver::reopen_guard`]). Nothing is taken on
+    /// at once (see [`EmbeddedDriver::reopen_guard`]). An add that this call
+    /// refuses, for a full command ring or an endpoint without room, say, is
+    /// tried again by the next call, with the same destinations and
+    /// quarantines. One that the sender refuses later is not: the publication
+    /// is then `Refused`, as after a first add. [`DriverError::DestinationsLost`]
+    /// is final: the publication can only be removed. Nothing is taken on
     /// error.
     pub fn publication(
         &mut self,
@@ -4832,6 +4843,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                     });
                 }
                 return Err(DriverError::QuarantinedAlias { stream, until_ns });
+            }
+            Some(crate::net::ReincarnationPhase::DestinationsLost) => {
+                return Err(DriverError::DestinationsLost { stream });
             }
             Some(crate::net::ReincarnationPhase::Ready { swapped }) => Some(swapped),
             None => None,
