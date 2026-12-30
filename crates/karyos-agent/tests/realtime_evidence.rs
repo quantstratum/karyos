@@ -40,15 +40,15 @@ use karyos_sys::term::TermId;
 use karyos_sys::term_bytes::SharedTerms;
 use karyos_sys::trace_mirror::TimeNamespace;
 use karyos_trace::clocks::realtime::{
-    Collection, EvidencePage, JournalFacts, JournalTable, NumberedRecord, RealtimeEvidence,
-    RealtimeInterval, RealtimePages, RealtimeRecord, RealtimeUnavailable, SourceInterval, Unbound,
-    WriterNamespace,
+    Collection, EvidencePage, JournalFacts, JournalTable, Missing, NumberedRecord,
+    RealtimeEvidence, RealtimeInterval, RealtimePages, RealtimeRecord, RealtimeUnavailable,
+    SourceInterval, Unbound, WriterNamespace,
 };
 use karyos_trace::clocks::{Calibration, ClockKey, Observation};
 use karyos_trace::record::decode_record;
 use karyos_trace::{
     ClockProvenance, HostMonotonicClock, ObserverId, Point, PublicationId, RECORD_WORDS,
-    TraceClock, TraceIds, TraceRecord, trace_writer,
+    TraceClock, TraceIds, TraceRecord, TraceWriter, trace_writer,
 };
 
 use common::Spawned;
@@ -60,6 +60,9 @@ const CHILD: &str = "KARYOS_REALTIME_CHILD";
 const IDENTITY: &str = "KARYOS_REALTIME_IDENTITY";
 /// How far the other namespace's `CLOCK_MONOTONIC` is ahead.
 const AHEAD_SECONDS: u64 = 1_000_000;
+
+/// How far apart the realtime readings around a publication may be.
+const BRACKET: i128 = 5_000_000;
 
 const KEY: StreamKey = StreamKey {
     stream_id: 5,
@@ -186,58 +189,90 @@ fn journal(client: &mut RemoteClient, provenance: ClockProvenance) -> ClientJour
     client.take_journal(&fetchable).unwrap()
 }
 
-/// Records one `Publish` of `publication` with the host clock.
-fn publish(journal: ClientJournal, publication: PublicationId) {
-    let (number, raw) = journal.into_parts();
-    let observer = ObserverId {
-        driver: publication.driver,
-        journal: number,
-    };
-    let mut writer = trace_writer(raw, observer, 1).unwrap();
-    let observed = HostMonotonicClock::new(1).now();
-    let record = TraceRecord {
-        point: Point::Publish,
-        publication,
-        lane: 0,
-        position: 0,
-        ids: TraceIds {
-            trace_id: [1, 1],
-            span_id: 1,
-            parent_span_id: 0,
-            message_id: 0,
-        },
-        observed,
-        subscriber: None,
-        packet: None,
-        network: None,
-        root: true,
-    };
-    let collected = Stamp {
-        time: observed.time,
-        clock: observed.clock,
-        epoch: observed.epoch,
-    };
-    let _ = writer.record(&record, collected).unwrap();
+/// A client's trace of its own publication.
+struct Publisher {
+    writer: TraceWriter,
+    publication: PublicationId,
+    clock: HostMonotonicClock,
 }
 
-/// What a consumer takes from the `trace-export` page that delivers the one
-/// `Publish` of a test: its time, and the driver's facts about its journal.
-fn published(driver: &mut IpcDriver, agent: &Agent, dir: &Path) -> (SourceInterval, JournalFacts) {
-    let read = || agent.trace_export(dir, 0, 16, None).unwrap().unwrap();
-    serve_until(driver, || !read().records.is_empty());
-    let page = read();
-    let [exported] = &page.records[..] else {
-        panic!("one record, got {:?}", page.records);
+impl Publisher {
+    fn new(journal: ClientJournal, publication: PublicationId) -> Self {
+        let (number, raw) = journal.into_parts();
+        let observer = ObserverId {
+            driver: publication.driver,
+            journal: number,
+        };
+        Self {
+            writer: trace_writer(raw, observer, 1).unwrap(),
+            publication,
+            clock: HostMonotonicClock::new(1),
+        }
+    }
+
+    /// Records the `Publish` of a message at `position` with the host clock.
+    fn publish(&mut self, position: u64) {
+        let observed = self.clock.now();
+        let record = TraceRecord {
+            point: Point::Publish,
+            publication: self.publication,
+            lane: 0,
+            position,
+            ids: TraceIds {
+                trace_id: [1, position],
+                span_id: 1,
+                parent_span_id: 0,
+                message_id: position,
+            },
+            observed,
+            subscriber: None,
+            packet: None,
+            network: None,
+            root: true,
+        };
+        let collected = Stamp {
+            time: observed.time,
+            clock: observed.clock,
+            epoch: observed.epoch,
+        };
+        let _ = self.writer.record(&record, collected).unwrap();
+    }
+}
+
+/// What a consumer takes from the `trace-export` page that delivers the
+/// `Publish` of `publication` at `position`: its time, and the driver's facts
+/// about its journal.
+fn published(
+    driver: &mut IpcDriver,
+    agent: &Agent,
+    dir: &Path,
+    publication: PublicationId,
+    position: u64,
+) -> (SourceInterval, JournalFacts) {
+    let find = || {
+        let page = agent.trace_export(dir, 0, 64, None).unwrap().unwrap();
+        let found = page.records.iter().find_map(|exported| {
+            let (record, _) = decode_record(exported.payload[..].try_into().unwrap()).unwrap();
+            (record.position == position).then_some((exported.journal, record))
+        });
+        found.map(|(journal, record)| (page, journal, record))
     };
-    let (record, _) = decode_record(exported.payload[..].try_into().unwrap()).unwrap();
+    serve_until(driver, || find().is_some());
+    let (page, journal, record) = find().unwrap();
+    // It is the record that the client wrote, of this driver.
+    assert_eq!((record.point, record.root), (Point::Publish, true));
+    assert_eq!((record.publication, record.lane), (publication, 0));
+    assert_eq!(record.publication.driver, halves(page.epoch));
+    assert_eq!(record.ids.trace_id, [1, position]);
+    assert_eq!(record.subscriber, None);
     let observer = ObserverId {
         driver: halves(page.epoch),
-        journal: exported.journal,
+        journal,
     };
     let [ExportJournal::Live(entry)] = &page.journals[..] else {
         panic!("one journal in the table, got {:?}", page.journals);
     };
-    assert_eq!(entry.journal, exported.journal);
+    assert_eq!(entry.journal, journal);
     let table = JournalTable::Live {
         provenance: ClockProvenance::from_word(entry.provenance),
         namespace: match entry.time_namespace {
@@ -259,6 +294,65 @@ fn published(driver: &mut IpcDriver, agent: &Agent, dir: &Path) -> (SourceInterv
         SourceInterval::from(&time),
         JournalFacts { observer, table },
     )
+}
+
+/// The answer that the driver's exported words give for `time`, worked out
+/// here from the one segment that covers all of it, and without the resolver.
+/// `None` when no segment does.
+fn expected(
+    agent: &Agent,
+    dir: &Path,
+    instance: [u64; 2],
+    time: &SourceInterval,
+) -> Option<RealtimeInterval> {
+    let page = agent.trace_calibrations(dir, 0, 64, None).unwrap().unwrap();
+    assert_eq!((page.lost.len(), page.next), (0, page.head));
+    let covering: Vec<_> = page
+        .records
+        .iter()
+        .filter_map(|entry| match entry {
+            CalibrationEntry::Segment { seq, words } => Some((*seq, *words)),
+            _ => None,
+        })
+        .filter(|(_, words)| {
+            i128::from(words[16]) <= time.low && time.high <= i128::from(words[17])
+        })
+        .collect();
+    assert!(covering.len() <= 1, "{covering:?}");
+    let (sequence, words) = *covering.first()?;
+    let [high, low] = instance;
+    // Version 1. From the driver's own clock: journal 0, domain 1, epoch 1. To
+    // its realtime clock: journal 0, domain 2, and the realtime epoch.
+    assert_eq!(words[..6], [1, high, low, 0, 1, 1]);
+    assert_eq!(words[6..10], [high, low, 0, 2]);
+    // The driver states no drift, and refers to the segment's first nanosecond.
+    assert_eq!(words[14..16], [0, 0]);
+    assert_eq!(words[11], words[16]);
+    let offset = words[12].cast_signed();
+    let around = i128::from(words[13]);
+    Some(RealtimeInterval {
+        low: i64::try_from(time.low + i128::from(offset) - around).unwrap(),
+        high: i64::try_from(time.high + i128::from(offset) + around).unwrap(),
+        calibration: Calibration {
+            from: time.clock,
+            to: ClockKey {
+                observer: ObserverId {
+                    driver: instance,
+                    journal: 0,
+                },
+                domain: 2,
+                epoch: words[10],
+            },
+            reference: words[11],
+            offset,
+            offset_uncertainty: words[13],
+            drift: 0,
+            drift_uncertainty: 0,
+            valid_from: words[16],
+            valid_to: words[17],
+        },
+        sequence,
+    })
 }
 
 fn halves(epoch: u128) -> [u64; 2] {
@@ -322,44 +416,106 @@ fn resolve(pages: &RealtimePages, facts: &JournalFacts, time: &SourceInterval) -
         .resolve(facts, time)
 }
 
-/// The Unix interval of a publication holds the moment of it, which two
-/// realtime readings enclose. Before the driver's record of that time it is
-/// pending. The same evidence gives the same answer, also with later records
-/// and after the driver has gone.
+/// A publication's time and what the test knows of it.
+struct Placed {
+    time: SourceInterval,
+    facts: JournalFacts,
+    /// Realtime readings right before and after it.
+    before: i128,
+    after: i128,
+    answer: RealtimeInterval,
+}
+
+/// Publishes until one publication is good to check: its realtime readings are
+/// at most [`BRACKET`] apart, and one segment covers it. It can also lie on the
+/// edge of two, or where a busy host left the driver without a reading: the
+/// answer is then that reason, and the next publication is tried.
+fn place(
+    driver: &mut IpcDriver,
+    agent: &Agent,
+    dir: &Path,
+    publisher: &mut Publisher,
+    pages: &mut RealtimePages,
+) -> Placed {
+    for position in (0..30).map(|message| 64 * message) {
+        let before = unix_ns();
+        publisher.publish(position);
+        let after = unix_ns();
+        let (time, facts) = published(driver, agent, dir, publisher.publication, position);
+        assert!(before <= after, "this host's clock was set back");
+        if after - before > BRACKET {
+            continue;
+        }
+        // The driver has not stated this time yet.
+        assert_eq!(
+            resolve(pages, &facts, &time),
+            Err(RealtimeUnavailable::Pending)
+        );
+        serve_until(driver, || {
+            let _ = read(agent, dir, pages, 16);
+            resolve(pages, &facts, &time) != Err(RealtimeUnavailable::Pending)
+        });
+        let answer = resolve(pages, &facts, &time);
+        let expected = expected(agent, dir, publisher.publication.driver, &time);
+        let Some(expected) = expected else {
+            assert!(
+                matches!(
+                    answer,
+                    Err(RealtimeUnavailable::NotValid
+                        | RealtimeUnavailable::Missing(Missing::Gap(_)))
+                ),
+                "{answer:?} without a segment that covers {time:?}"
+            );
+            continue;
+        };
+        assert_eq!(answer, Ok(expected));
+        return Placed {
+            time,
+            facts,
+            before,
+            after,
+            answer: expected,
+        };
+    }
+    panic!("no publication of 30 was good to check");
+}
+
+/// A publication gets the Unix time of the moment it was made, which two
+/// realtime readings enclose, by the one segment that the driver exported for
+/// it. Before the driver's record of that time it is pending. The same evidence
+/// gives the same answer, also with later records and after the driver has
+/// gone.
 #[test]
 fn a_publication_is_placed_in_unix_time() {
     let _serial = serial();
     let (mut driver, publication, mut agent, dir) = attached("place");
     let instance = halves(driver.instance().unwrap());
-    let (before, after, client) = serve_while(&mut driver, || {
+    let (client, mut publisher) = serve_while(&mut driver, || {
         let mut client = attach(&dir, Duration::from_secs(5), 16).unwrap();
         let journal = journal(&mut client, ClockProvenance::HostMonotonic);
-        let before = unix_ns();
-        publish(journal, publication);
-        (before, unix_ns(), client)
+        (client, Publisher::new(journal, publication))
     });
-    let (time, facts) = published(&mut driver, &agent, &dir);
     let mut pages = RealtimePages::new(instance);
-    assert_eq!(
-        resolve(&pages, &facts, &time),
-        Err(RealtimeUnavailable::Pending)
-    );
     // Reads one record a page and stops short of what there is.
     let mut slow = RealtimePages::new(instance);
-    serve_until(&mut driver, || {
-        let _ = read(&agent, &dir, &mut pages, 16);
-        resolve(&pages, &facts, &time) != Err(RealtimeUnavailable::Pending)
-    });
-    let answer = resolve(&pages, &facts, &time).unwrap();
+    let Placed {
+        time,
+        facts,
+        before,
+        after,
+        answer,
+    } = place(&mut driver, &agent, &dir, &mut publisher, &mut pages);
     let (low, high) = (i128::from(answer.low), i128::from(answer.high));
+    // The moment is somewhere between the readings, and the answer's middle at
+    // most its two uncertainties away from it. So each end is at most twice
+    // them, which is the answer's width, outside of the readings.
+    let width = high - low;
     assert!(
-        low <= after && high >= before,
+        before - width <= low && high <= after + width,
         "[{low}, {high}] and the readings {before} and {after}"
     );
-    // It says something: as wide as its uncertainties, and no wider.
-    let uncertainty = i128::from(answer.calibration.offset_uncertainty);
-    assert_eq!(high - low, time.high - time.low + 2 * uncertainty);
-    assert!(high - low < 1_000_000_000, "{}", high - low);
+    // No reading of the driver is so bad that this says nothing.
+    assert!(width < 100 * BRACKET, "{width}");
 
     // A replay of the kept evidence, and more of it.
     let kept = pages.clone();
@@ -374,7 +530,7 @@ fn a_publication_is_placed_in_unix_time() {
     let page = read(&agent, &dir, &mut slow, 1);
     assert_eq!(page.next, 1);
     assert!(page.head > 1);
-    serve_while(&mut driver, move || drop(client));
+    serve_while(&mut driver, move || drop((publisher, client)));
     drop(driver);
     let last = read(&agent, &dir, &mut pages, 16);
     assert_eq!(last.collection, CalibrationCollection::Ended);
@@ -408,10 +564,10 @@ fn a_clock_that_is_not_the_hosts_gets_a_reason() {
     let client = serve_while(&mut driver, || {
         let mut client = attach(&dir, Duration::from_secs(5), 16).unwrap();
         let journal = journal(&mut client, ClockProvenance::Opaque);
-        publish(journal, publication);
+        Publisher::new(journal, publication).publish(0);
         client
     });
-    let (time, facts) = published(&mut driver, &agent, &dir);
+    let (time, facts) = published(&mut driver, &agent, &dir, publication, 0);
     let mut pages = RealtimePages::new(halves(driver.instance().unwrap()));
     serve_until(&mut driver, || {
         let page = read(&agent, &dir, &mut pages, 16);
@@ -439,7 +595,9 @@ fn in_another_time_namespace() -> Command {
 
 /// A client in another time namespace gets a reason and never a Unix time: its
 /// `CLOCK_MONOTONIC` is not the driver's. It needs a host that lets this user
-/// make a time namespace. Elsewhere it says on stderr that it did not run.
+/// make a time namespace. Elsewhere it says so on a `KARYOS-SKIP` line and
+/// returns, unless `KARYOS_TIMENS_REQUIRED` is set, when it fails: a job of
+/// `.github/workflows/ci.yml` sets it, on a machine that permits it.
 #[test]
 fn a_client_in_another_time_namespace_gets_a_reason() {
     let _serial = serial();
@@ -450,12 +608,17 @@ fn a_client_in_another_time_namespace_gets_a_reason() {
         Err(error) => Some(error.to_string()),
     };
     if let Some(refused) = refused {
-        // Past the capture of the test harness, so that a run shows it.
-        let _ = writeln!(
-            std::io::stderr(),
-            "NOT RUN: a_client_in_another_time_namespace_gets_a_reason: this host does not let \
-             this user make a time namespace: {refused}"
+        assert!(
+            std::env::var_os("KARYOS_TIMENS_REQUIRED").is_none(),
+            "KARYOS_TIMENS_REQUIRED is set and this user cannot make a time namespace: {refused}"
         );
+        // One write, on standard error directly: libtest keeps what a passing
+        // test prints to itself.
+        let line = format!(
+            "KARYOS-SKIP host: {}: this user cannot make a time namespace here: {refused}\n",
+            std::thread::current().name().unwrap_or("?")
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
         return;
     }
     let (mut driver, publication, agent, dir) = attached("namespace");
@@ -482,7 +645,7 @@ fn a_client_in_another_time_namespace_gets_a_reason() {
         status.is_some()
     });
     assert!(status.unwrap().success());
-    let (time, facts) = published(&mut driver, &agent, &dir);
+    let (time, facts) = published(&mut driver, &agent, &dir, publication, 0);
     // The other clock is really another one.
     let here = i128::from(HostMonotonicClock::new(1).now().time);
     let ahead = i128::from(AHEAD_SECONDS) * 1_000_000_000;
@@ -519,5 +682,5 @@ fn child_publishes_and_exits() {
     };
     let mut client = attach(Path::new(&dir), Duration::from_secs(5), 16).unwrap();
     let journal = journal(&mut client, ClockProvenance::HostMonotonic);
-    publish(journal, publication);
+    Publisher::new(journal, publication).publish(0);
 }
