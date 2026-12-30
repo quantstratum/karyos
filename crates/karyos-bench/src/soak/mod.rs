@@ -3317,3 +3317,171 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
         record_diagnostic,
     })
 }
+
+#[cfg(all(test, feature = "test-hooks"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests, as ADR-0007 allows"
+)]
+mod tests {
+    use super::*;
+
+    const HEADER: &str = "{\"type\":\"header\"}";
+    const SUMMARY: &str = "{\"type\":\"summary\"}";
+
+    struct RecordDir(PathBuf);
+
+    impl RecordDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("karyos-soak-commit-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn files(&self) -> Vec<PathBuf> {
+            std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect()
+        }
+    }
+
+    impl Drop for RecordDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What one commit of a summary leaves.
+    struct Applied {
+        verdict: Verdict,
+        committed: Option<PathBuf>,
+        incomplete: Option<PathBuf>,
+        diagnostic: Option<String>,
+    }
+
+    /// Commits a summary to a real staged record in `dir`, as a run with
+    /// `verdict` does.
+    fn apply(dir: &RecordDir, config: &SoakConfig, verdict: Verdict) -> Applied {
+        let mut writer = RecordWriter::create(&dir.0, "test").unwrap();
+        writer.write_line(HEADER).unwrap();
+        let mut applied = Applied {
+            verdict,
+            committed: None,
+            incomplete: None,
+            diagnostic: None,
+        };
+        apply_summary_commit_result(
+            &mut writer,
+            SUMMARY,
+            config,
+            &mut applied.verdict,
+            &mut applied.committed,
+            &mut applied.incomplete,
+            &mut applied.diagnostic,
+        );
+        applied
+    }
+
+    fn config() -> SoakConfig {
+        SoakConfig::new(SoakMode::Embedded, Duration::from_secs(1))
+    }
+
+    /// Each fault of the commit, with the cause it injects.
+    fn faults() -> [(&'static str, SoakConfig, &'static str); 3] {
+        let (mut sync, mut dir_open, mut dir_sync) = (config(), config(), config());
+        sync.fail_record_sync = true;
+        dir_open.fail_record_dir_open = true;
+        dir_sync.fail_record_dir_sync = true;
+        [
+            ("sync", sync, "injected record sync failure"),
+            (
+                "dir-open",
+                dir_open,
+                "injected record directory open failure",
+            ),
+            (
+                "dir-sync",
+                dir_sync,
+                "injected record directory sync failure",
+            ),
+        ]
+    }
+
+    /// Only the staged file is left, and it is named as incomplete.
+    fn assert_only_the_partial_file_stays(dir: &RecordDir, applied: &Applied, cause: &str) {
+        assert_eq!(applied.committed, None, "{cause}");
+        let partial = applied.incomplete.clone().expect("the partial file");
+        assert!(
+            partial.to_string_lossy().ends_with(".jsonl.partial"),
+            "{}",
+            partial.display()
+        );
+        assert_eq!(dir.files(), vec![partial], "{cause}");
+        let diagnostic = applied.diagnostic.as_deref().expect("a diagnostic");
+        assert!(diagnostic.contains(cause), "{diagnostic}");
+    }
+
+    #[test]
+    fn a_pass_whose_record_fails_ends_as_record_write() {
+        for (name, config, cause) in faults() {
+            let dir = RecordDir::new(&format!("pass-{name}"));
+            let applied = apply(&dir, &config, Verdict::Pass);
+            assert_eq!(
+                applied.verdict.code(),
+                "fail:record_write",
+                "{}",
+                applied.verdict
+            );
+            assert!(
+                applied.verdict.detail().contains(cause),
+                "{}",
+                applied.verdict
+            );
+            assert_only_the_partial_file_stays(&dir, &applied, cause);
+        }
+    }
+
+    #[test]
+    fn an_earlier_verdict_stays_when_the_record_fails_too() {
+        for (name, config, cause) in faults() {
+            for earlier in [
+                Verdict::Fail {
+                    rule: "error_log",
+                    detail: "earlier cause".to_string(),
+                },
+                Verdict::Invalid {
+                    detail: "earlier cause".to_string(),
+                },
+            ] {
+                let dir = RecordDir::new(&format!("earlier-{name}"));
+                let code = earlier.code().to_string();
+                let applied = apply(&dir, &config, earlier);
+                assert_eq!(applied.verdict.code(), code, "{}", applied.verdict);
+                let detail = applied.verdict.detail();
+                assert!(
+                    detail.starts_with("earlier cause; secondary record commit failure: "),
+                    "{detail}"
+                );
+                assert!(detail.contains(cause), "{detail}");
+                assert_only_the_partial_file_stays(&dir, &applied, cause);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pass_whose_record_is_committed_stays_a_pass() {
+        let dir = RecordDir::new("committed");
+        let applied = apply(&dir, &config(), Verdict::Pass);
+        assert_eq!(applied.verdict, Verdict::Pass);
+        assert_eq!((applied.incomplete, applied.diagnostic), (None, None));
+        let committed = applied.committed.expect("a committed record");
+        assert_eq!(dir.files(), vec![committed.clone()]);
+        let content = std::fs::read_to_string(&committed).unwrap();
+        assert_eq!(content, format!("{HEADER}\n{SUMMARY}\n"));
+    }
+}
