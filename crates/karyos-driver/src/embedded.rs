@@ -7095,6 +7095,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         {
             let (endpoint, error) = (failed.endpoint.0, &failed.error);
             let message = match failed.held {
+                Some((local, users)) if failed.replaced => format!(
+                    "network endpoint {endpoint} failed for good: {error}; opened for {local}, \
+                     users {users}: the driver opens another for them"
+                ),
                 Some((local, users)) => format!(
                     "network endpoint {endpoint} failed for good: {error}; opened for {local}, \
                      users {users}: remove and add them again"

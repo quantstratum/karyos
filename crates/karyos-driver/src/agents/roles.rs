@@ -3116,7 +3116,66 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 }
                 None
             }
+            AgentCommand::ReplaceControlGroup {
+                endpoint,
+                stream_id,
+                control_group,
+                ..
+            } => {
+                self.replace_control_group(endpoint, stream_id, control_group);
+                None
+            }
             _ => None,
+        }
+    }
+
+    /// Gives the subscription of `stream_id` on `endpoint` the control group
+    /// `new` in place of the one it has, and its images with it: each took its
+    /// group when it was made or when its path bound.
+    fn replace_control_group(
+        &mut self,
+        endpoint: EndpointId,
+        stream_id: i32,
+        new: Option<(EndpointId, SocketAddr)>,
+    ) {
+        let subscribed = self
+            .subscriptions
+            .iter()
+            .any(|(held, stream, ..)| (*held, *stream) == (endpoint, stream_id));
+        if !subscribed {
+            return;
+        }
+        let old = self
+            .groups
+            .iter()
+            .position(|(held, stream, ..)| (*held, *stream) == (endpoint, stream_id))
+            .map(|index| self.groups.swap_remove(index))
+            .map(|(.., control, _)| control);
+        // At most one per subscription, which the table has room for.
+        if let Some((control, group)) = new {
+            self.groups.push((endpoint, stream_id, control, group));
+        }
+        let paths = self.sessions.paths();
+        for image in self
+            .images
+            .iter_mut()
+            .filter(|image| image.key.alias.stream_id == stream_id)
+        {
+            if image.key.endpoint == endpoint {
+                image.control_group = new;
+            }
+            for (path, slot) in image.path_groups.iter_mut().enumerate() {
+                let bound = paths
+                    .key(image.slot, path)
+                    .is_some_and(|key| key.endpoint == endpoint);
+                // That of a path which is no longer bound goes too.
+                if slot.is_some_and(|(control, _)| Some(control) == old) {
+                    *slot = None;
+                }
+                if bound {
+                    *slot = new;
+                }
+            }
         }
     }
 
@@ -3399,6 +3458,34 @@ impl<T: StreamTerms> ReceiverRole<T> {
             work: 0,
         };
         intake.bytes(bytes);
+    }
+
+    /// Each distinct control group that the image at `slot` copies its NAKs to
+    /// (tests).
+    #[cfg(test)]
+    pub(super) fn control_groups_of(&self, slot: SlotRef) -> Vec<(EndpointId, SocketAddr)> {
+        let image = self.images.iter().find(|image| image.slot == slot);
+        let mut found = Vec::new();
+        for held in image.into_iter().flat_map(|image| {
+            let later = image.path_groups.iter().flatten();
+            image.control_group.iter().chain(later)
+        }) {
+            if !found.contains(held) {
+                found.push(*held);
+            }
+        }
+        found
+    }
+
+    /// The control group of the subscription on `endpoint` (tests).
+    #[cfg(test)]
+    pub(super) fn control_group_at(
+        &self,
+        endpoint: EndpointId,
+    ) -> Option<(EndpointId, SocketAddr)> {
+        let mut groups = self.groups.iter();
+        let held = groups.find(|(held, ..)| *held == endpoint);
+        held.map(|(_, _, control, group)| (*control, *group))
     }
 
     /// The receiver block this receiver puts in the NAKs of the image at
@@ -5369,6 +5456,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
     pub(super) fn duty<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
+        control_groups: &[EndpointId],
         sessions: &SessionEnd<T>,
         now: u64,
     ) -> Result<u32, AgentError> {
@@ -5406,7 +5494,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             let Half::Rx(rx) = half else {
                 continue;
             };
-            if self.is_control_endpoint(*endpoint) {
+            if control_groups.contains(endpoint) {
                 continue;
             }
             // An encrypted endpoint with receive shards: they receive, and
@@ -5452,7 +5540,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             .checked_add(self.drain_path_queues(sessions))
             .ok_or(overflow.clone())?;
         work = work
-            .checked_add(self.poll_control_groups(halves, now)?)
+            .checked_add(self.poll_control_groups(halves, control_groups, now)?)
             .ok_or(overflow)?;
         Ok(work)
     }
@@ -5647,18 +5735,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
         sent
     }
 
-    /// Whether `endpoint` is joined to a subscription's NAK control group.
-    fn is_control_endpoint(&self, endpoint: EndpointId) -> bool {
-        self.groups
-            .iter()
-            .any(|(.., control, _)| *control == endpoint)
-    }
-
     /// The control group endpoints' datagrams (RC-15): one
     /// `group_nak_budget` per cycle, spent by every datagram the backend
     /// consumed (dropped ones too). The first endpoint polled rotates each
-    /// cycle, so one busy group cannot starve the others. Returns the
-    /// datagrams consumed.
+    /// cycle, so one busy group cannot starve the others. One that no
+    /// subscription names yet, or any more, is read all the same: its NAKs
+    /// find no image (karyos#1695). Returns the datagrams consumed.
     ///
     /// # Errors
     ///
@@ -5666,11 +5748,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
     fn poll_control_groups<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
+        control_groups: &[EndpointId],
         now: u64,
     ) -> Result<u32, AgentError> {
         let overflow = AgentError::CountOverflow(AgentKind::Receiver);
         let count = halves.len();
-        if count == 0 || self.groups.is_empty() {
+        if count == 0 || control_groups.is_empty() {
             return Ok(0);
         }
         let start = self
@@ -5688,7 +5771,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             let Some((endpoint, Half::Rx(rx))) = halves.get_mut(at) else {
                 continue;
             };
-            if left == 0 || !self.is_control_endpoint(*endpoint) {
+            if left == 0 || !control_groups.contains(endpoint) {
                 continue;
             }
             let budget = Budget::new(

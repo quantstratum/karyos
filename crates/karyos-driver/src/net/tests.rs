@@ -373,3 +373,56 @@ fn an_invalid_agent_configuration_is_refused() {
     });
     assert!(matches!(built, Err(DriverError::InvalidConfig)));
 }
+
+/// karyos#1569, karyos#1695: when a failed control endpoint is opened again, by
+/// the clock alone. The first pause is 10 ms, each refused try doubles it up to
+/// 1 s, and it stays there without an end. A new endpoint that fails at once
+/// goes on from the pause it had; one that was held for 1 s begins again.
+#[test]
+fn the_pause_before_a_reopen_doubles_to_a_second_and_begins_again_after_a_stable_one() {
+    use super::Reopen;
+    use crate::agents::EndpointId;
+
+    const MS: u64 = 1_000_000;
+    // The pause ends at that time and not a nanosecond before.
+    let due_after = |reopen: &Reopen, from: u64, pause: u64| {
+        assert!(!reopen.due(from + pause - 1, None), "{pause}: {reopen:?}");
+        assert!(reopen.due(from + pause, None), "{pause}: {reopen:?}");
+        from + pause
+    };
+    let new = Some(EndpointId(7));
+    let mut reopen = Reopen::default();
+    assert!(!reopen.due(u64::MAX, None), "nothing failed");
+
+    let mut now = 5;
+    reopen.failed(now);
+    for pause in [10, 20, 40, 80, 160, 320, 640, 1000, 1000] {
+        now = due_after(&reopen, now, pause * MS);
+        assert!(!reopen.due(now, new), "there is one");
+        reopen.refused(now);
+    }
+    for _ in 0..100_000 {
+        now = due_after(&reopen, now, 1000 * MS);
+        reopen.refused(now);
+    }
+
+    // It opens at last, and fails just before it has been held for 1 s.
+    now += 1000 * MS;
+    reopen.told(now, new);
+    assert!(!reopen.due(u64::MAX, None), "replaced");
+    now += 1000 * MS - 1;
+    reopen.failed(now);
+    now = due_after(&reopen, now, 1000 * MS);
+    // Then one that is held for 1 s.
+    reopen.told(now, new);
+    now += 1000 * MS;
+    reopen.failed(now);
+    now = due_after(&reopen, now, 10 * MS);
+    // Its replacement fails at once, and so does the next, of which the
+    // receiver was not told yet.
+    reopen.told(now, new);
+    reopen.failed(now);
+    now = due_after(&reopen, now, 20 * MS);
+    reopen.failed(now);
+    let _ = due_after(&reopen, now, 40 * MS);
+}

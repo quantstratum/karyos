@@ -602,7 +602,11 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     }
 
     /// NAK control group joins that failed (RC-15): those subscriptions
-    /// run without peer suppression input.
+    /// run without peer suppression input. One that failed at the add is not
+    /// tried again. Where the endpoint failed for good later the driver opens
+    /// another, and each try that fails counts here, but not one that finds the
+    /// address in use by another endpoint of the driver for a moment
+    /// (karyos#1695).
     #[must_use]
     pub fn network_control_join_failures(&self) -> u64 {
         self.net
