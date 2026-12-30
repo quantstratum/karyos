@@ -538,3 +538,5 @@ blocks the tag (`RELEASING.md`).
 | Joint package dry run with the facade's features | the command above with `--features karyos/archive,karyos/cluster` | x86_64 Linux, clean clone | not set | Not run yet |
 | Packaged requirements and notice | the manifests in the archives of the two dry runs | the same archives | not set | Not run yet |
 | Crate names | `https://crates.io/api/v1/crates/<crate>` and `/owners` for the fourteen, anonymous, read only | crates.io, 2026-12-30 at 23:19Z | `35e17b4e` | Each of the fourteen is owned only by `joaquinbejar`, and answers 0.1.0-alpha.10 as its newest version; none has 0.1.0-alpha.11. The one version yanked is 0.1.0-alpha.4 of `karyos-driver`. Log sha256 `d8f744141e2e65671d70c6d59515fedc8b812a6b9cf5a48c05d6f0cbe58d4545` |
+
+`scripts/privileged-test.sh` was not run at this head.
