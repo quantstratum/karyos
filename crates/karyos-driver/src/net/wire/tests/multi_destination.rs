@@ -287,6 +287,40 @@ pub(super) fn posted_addition(
     answers[0].1
 }
 
+/// Removes `address` from a trusted list of its own on `publisher` and waits
+/// until that list takes it back: every quarantine that began before is over.
+fn wait_out_a_quarantine(publisher: &mut EmbeddedDriver, address: SocketAddr) {
+    let channel = parsed(&format!(
+        "karyos:udp?destinations={address}|interface=127.0.0.1"
+    ));
+    let trusted = publisher
+        .add_network_publication(aggregate(STREAM + 1), &channel)
+        .unwrap();
+    assert!(pump(&mut [&mut *publisher], |drivers| {
+        drivers[0].network_publication_state(&trusted)
+            == Some(crate::net::NetworkPublicationState::Active)
+    }));
+    publisher
+        .remove_network_destination(&trusted, address)
+        .unwrap();
+    let mut answers = Vec::new();
+    assert!(pump(&mut [&mut *publisher], |drivers| {
+        answers.extend(drivers[0].take_network_destination_changes(&trusted));
+        match answers.last() {
+            Some((_, DestinationChange::Added)) => true,
+            // One question at a time.
+            Some(_) => {
+                answers.clear();
+                drivers[0]
+                    .add_network_destination(&trusted, address)
+                    .unwrap();
+                false
+            }
+            None => false,
+        }
+    }));
+}
+
 /// karyos#1752: a protected list takes no address without its receiver, be it a
 /// new one, one it serves, a required one or one that was removed. The call is
 /// refused and leaves nothing behind, and the sender refuses it too.
@@ -296,7 +330,18 @@ fn a_protected_list_takes_no_address_without_its_receiver() {
         let class = layout.class;
         let [served, required, new] =
             [1, 2, 3].map(|port| SocketAddr::new(LOOPBACK, 40_000 + port));
-        let (mut publisher, _keys) = keyed(&layout.files(&layout.receivers));
+        // A quarantine of a second.
+        let mut network = NetworkConfig {
+            threading: ThreadingMode::Shared,
+            ..NetworkConfig::default()
+        };
+        network.agents.image_liveness_timeout = 1_000_000_000;
+        let driver = EmbeddedDriver::with_config(DriverConfig {
+            network: Some(network),
+            ..DriverConfig::default()
+        })
+        .unwrap();
+        let (mut publisher, _keys) = keyed_on(driver, &layout.files(&layout.receivers));
         let handle = publisher
             .add_network_publication_with_destinations(
                 aggregate(STREAM),
@@ -323,6 +368,12 @@ fn a_protected_list_takes_no_address_without_its_receiver() {
                 );
             }
         }
+        // A group is refused for what it is, as on any list.
+        assert_eq!(
+            publisher.add_network_destination(&handle, SocketAddr::from(([239, 1, 1, 1], 4_000))),
+            Err(DriverError::UnsupportedChannel),
+            "{class}"
+        );
         for address in [new, served, required] {
             assert_eq!(
                 posted_addition(&mut publisher, &handle, address),
@@ -340,11 +391,21 @@ fn a_protected_list_takes_no_address_without_its_receiver() {
             !answers.is_empty()
         }));
         assert_eq!(answers, [(served, DestinationChange::Removed)], "{class}");
-        assert_eq!(
-            publisher.add_network_destination(&handle, served),
-            refused,
-            "{class}"
-        );
+        for quarantined in [true, false] {
+            if !quarantined {
+                wait_out_a_quarantine(&mut publisher, served);
+            }
+            assert_eq!(
+                publisher.add_network_destination(&handle, served),
+                refused,
+                "{class}, quarantined {quarantined}"
+            );
+            assert_eq!(
+                posted_addition(&mut publisher, &handle, served),
+                DestinationChange::ReceiverRequired,
+                "{class}, quarantined {quarantined}"
+            );
+        }
     }
 }
 

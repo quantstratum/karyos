@@ -1130,7 +1130,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ///
     /// An authenticated or encrypted publication takes no addition: its sender
     /// knows a receiver's key by the receiver id, and the address does not name
-    /// one. The call is refused at once, whatever the address, and no answer
+    /// one. The call is refused at once for any unicast address, and no answer
     /// follows. The receivers of a dynamic publication still join by their
     /// registration.
     ///
@@ -1171,9 +1171,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// never removed (ADR-0082). Answered as
     /// [`EmbeddedDriver::add_network_destination`].
     ///
-    /// On an authenticated or encrypted list this is final: the destination
-    /// comes back only with a new publication, as does one that the sender
-    /// removed because it was slow or its sends kept failing.
+    /// On an authenticated or encrypted list set by hand this is final: the
+    /// destination comes back only with a new publication, as does one that the
+    /// sender removed because it was slow or its sends kept failing. A receiver
+    /// of a dynamic publication can register again after its quarantine.
     ///
     /// # Errors
     ///
