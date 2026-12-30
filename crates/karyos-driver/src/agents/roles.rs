@@ -359,10 +359,11 @@ pub struct ReceiverCounters {
     /// SETUP ANNOUNCEs or ANSWERs of an incarnation this receiver
     /// aborted, refused before any challenge (H8 RCV-4).
     pub setup_after_abort: u64,
-    /// SETUP ANNOUNCEs, ANSWERs and DATA with no binding, of an authenticated
-    /// publication that another receiver id of this process has an image of:
-    /// refused or not asked for, since a process has one image of a
-    /// publication, of one receiver id.
+    /// SETUP ANNOUNCEs and ANSWERs of an authenticated publication that
+    /// another receiver id of this process has an image of, refused, since a
+    /// process has one image of a publication, of one receiver id. On
+    /// multicast its DATA too, which then asks for no setup; on unicast DATA
+    /// with no binding never does, and is only in `auth_unbound`.
     pub setup_other_receiver: u64,
     /// Applied SESSION_ABORTs whose reason is unknown here (or 6, never
     /// sent): applied all the same, reported as unknown.
@@ -4560,7 +4561,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
                     let event = match outcome {
                         ImageOutcome::Installed(installed) => {
                             let freshness = match self.install(installed, owner, chain, now) {
-                                Ok(freshness) => freshness,
+                                Ok(freshness) => {
+                                    self.withdraw_solicits_of_others();
+                                    freshness
+                                }
                                 Err(retire) => {
                                     refused = Some((installed, retire));
                                     None
@@ -5955,6 +5959,50 @@ impl<T: StreamTerms> ReceiverRole<T> {
         served
     }
 
+    /// Whether the authenticated publication of `key` has an image of
+    /// another receiver id in this process: the publication `identity`. If it
+    /// is not known, the one on the alias from the sender whose `group` key
+    /// `key`'s source uses; of a sender that is not known, none is, and the
+    /// ANSWER tells. A process has one image of a publication (ADR-0018), and
+    /// an authenticated one is of one receiver id: `key` is no path of it,
+    /// and gets no image while it lives. On a trusted channel `key` is a
+    /// path, and the publisher counts the duplicate receiver (karyos#1607).
+    fn another_receiver_has(&self, key: &BindingKey, identity: Option<&Identity>) -> bool {
+        let stream_id = key.alias.stream_id;
+        let authenticated = self
+            .subscription_auth
+            .iter()
+            .any(|auth| (auth.endpoint, auth.stream_id) == (key.endpoint, stream_id));
+        let own = self.receiver_id_of(key.endpoint, stream_id);
+        let (true, Some(own)) = (authenticated, own) else {
+            return false;
+        };
+        let sender = self.group_sources.key_of(stream_id, key.source);
+        self.images.iter().any(|image| {
+            let same = match identity {
+                Some(identity) => image.identity == *identity,
+                None => {
+                    let held = image.auth.as_deref().and_then(ImageAuth::group_key);
+                    sender.is_some() && held == sender && image.key.alias == key.alias
+                }
+            };
+            same && image.receiver_id != own
+        })
+    }
+
+    /// Ends the open SOLICITs of a publication that another receiver id has
+    /// an image of now: their ANSWER would be refused.
+    fn withdraw_solicits_of_others(&mut self) {
+        loop {
+            let mut asked = self.sessions.solicited();
+            let Some(key) = asked.find(|key| self.another_receiver_has(key, None)) else {
+                return;
+            };
+            drop(asked);
+            self.sessions.withdraw_solicit(&key);
+        }
+    }
+
     /// Retries the solicit entries whose ANSWER has not come
     /// (network-control-schemas.md §6.3, plan 164): each with its entry's
     /// nonce, through the RSP_SETUP limits of §7.4 like a first SOLICIT. A
@@ -5966,6 +6014,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
         self.sessions.due_solicits(now, &mut due);
         let mut sent = 0u32;
         for key in due.drain(..) {
+            if self.another_receiver_has(&key, None) {
+                self.sessions.withdraw_solicit(&key);
+                continue;
+            }
             let Some(solicit) = self.sessions.retry_solicit(&key) else {
                 continue;
             };
@@ -6912,25 +6964,10 @@ impl<T: StreamTerms> Intake<'_, T> {
         )
     }
 
-    /// Whether the authenticated publication of `key` has an image of
-    /// another receiver id in this process, counted: the publication
-    /// `identity`, or if it is not known the one on the alias. A process has
-    /// one image of a publication (ADR-0018), and an authenticated one is of
-    /// one receiver id: `key` is no path of it, and gets no image while it
-    /// lives. On a trusted channel `key` is a path, and the publisher counts
-    /// the duplicate receiver (karyos#1607).
+    /// Whether `key`'s publication has an image of another receiver id
+    /// ([`ReceiverRole::another_receiver_has`]), counted.
     fn of_another_receiver(&mut self, key: &BindingKey, identity: Option<&Identity>) -> bool {
-        if !self.subscription_authenticated(key.alias.stream_id) {
-            return false;
-        }
-        let role = &*self.role;
-        let Some(own) = role.receiver_id_of(key.endpoint, key.alias.stream_id) else {
-            return false;
-        };
-        let other = role.images.iter().any(|image| {
-            image.receiver_id != own
-                && identity.map_or(image.key.alias == key.alias, |held| *held == image.identity)
-        });
+        let other = self.role.another_receiver_has(key, identity);
         if other {
             self.role.count(|c| &mut c.setup_other_receiver);
         }

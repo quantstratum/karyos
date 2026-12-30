@@ -4019,6 +4019,7 @@ fn a_later_path_binds_and_keeps_the_image() {
 #[test]
 fn an_image_is_not_shared_with_another_receiver_id() {
     use crate::agents::roles::receive_auth::SubscriptionAuth;
+    use crate::wire_auth::Sealer;
     use karyos_protocol::network::{ChallengeBlock, Control, SetupAnswer};
 
     for (receiver_id, paths) in [(78, 1), (77, 2)] {
@@ -4071,13 +4072,21 @@ fn an_image_is_not_shared_with_another_receiver_id() {
         if paths == 2 {
             continue;
         }
-        // Its data there asks for no setup.
+        // Its data there has no binding, and asks for no setup on unicast.
+        let party = rig.agents.sender.role.outbound(0).unwrap().sealer_party();
+        let mut sealer = Sealer::new(&channel, party.unwrap(), alias()).unwrap();
+        let data = sealed(&mut sealer, &stale_frame(9, 0, 32));
+        let before = rig.agents.receiver.counters();
         let (receiver, now) = (&mut rig.agents.receiver, rig.now);
-        let data = [0; 32];
         receiver
             .role
-            .inject_data(&receiver.sessions, b2, source, alias(), &data, now);
-        assert_eq!(refused(&rig), 3, "the data");
+            .inject_datagram(&receiver.sessions, b2, source, &data, now);
+        only_changed(
+            before,
+            rig.agents.receiver.counters(),
+            |c| &mut c.auth_unbound,
+            1,
+        );
         let asked = rig.agents.receiver.role.posted_challenges();
         assert!(asked.iter().all(|(at, _)| *at == b), "{asked:?}");
     }

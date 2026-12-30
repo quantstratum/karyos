@@ -489,6 +489,11 @@ impl ImageAuth {
         self.floor = Some(floor);
     }
 
+    /// The `group` key of a multicast image's sender.
+    pub(crate) fn group_key(&self) -> Option<u32> {
+        self.floor.map(|floor| floor.key_id)
+    }
+
     /// The floor of a multicast image, if it has one (tests).
     #[cfg(test)]
     #[cfg_attr(

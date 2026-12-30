@@ -36,10 +36,14 @@ fn group(key_id: u32, publisher_id: u64) -> KeyFile {
 
 /// Receiver 77's pairwise file `key_id` toward `publisher_id`.
 fn pairwise(key_id: u32, publisher_id: u64) -> KeyFile {
+    pairwise_of(77, key_id, publisher_id)
+}
+
+fn pairwise_of(receiver_id: u64, key_id: u32, publisher_id: u64) -> KeyFile {
     key(
         &format!("{key_id}-1.key"),
         &format!(
-            "format=karyos-wire-key-v1\nkey_id={key_id}\nfile_epoch=1\npurpose=pairwise\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret={:02x}{}\nreceiver_id=77\npublisher_id={publisher_id}\n",
+            "format=karyos-wire-key-v1\nkey_id={key_id}\nfile_epoch=1\npurpose=pairwise\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret={:02x}{}\nreceiver_id={receiver_id}\npublisher_id={publisher_id}\n",
             key_id % 256,
             "88".repeat(31)
         ),
@@ -108,11 +112,16 @@ fn announce_as(who: Identity) -> Vec<u8> {
 }
 
 fn auth_mc_answer(challenge: ChallengeBlock, seq_floor: u64) -> Vec<u8> {
+    mc_answer_of(identity(), challenge, seq_floor)
+}
+
+/// The AUTH MC ANSWER of `who` on the test alias.
+fn mc_answer_of(who: Identity, challenge: ChallengeBlock, seq_floor: u64) -> Vec<u8> {
     let mut out = [0u8; MAX_AUTH_MC_ANSWER_LENGTH];
     let length = AuthMcAnswer {
         answer: SetupAnswer {
             alias: alias(),
-            identity: identity(),
+            identity: who,
             term: term(65_536),
             challenge,
             joins: Lanes::new(&[0, 0]).unwrap(),
@@ -597,4 +606,130 @@ fn unverified_data_asks_for_a_setup_within_bounds() {
             assert!(seal.is_some(), "{control:?}");
         }
     }
+}
+
+/// [`group_rig`] with its publisher silent, and a second endpoint of the
+/// process that follows both senders as receiver 78.
+fn two_receiver_ids() -> (Rig, EndpointId, EndpointId) {
+    let (mut rig, b) = group_rig();
+    rig.sender_stopped = true;
+    // Of a stream nobody subscribed: only the endpoint and its subscription.
+    let nothing = SetupAnnounce {
+        alias: Alias {
+            stream_id: 99,
+            ..alias()
+        },
+        identity: identity(),
+        term: term(65_536),
+        lane_count: 2,
+    };
+    let other = Setup {
+        identity: Some(crate::membership::ReceiverIdentity {
+            receiver_id: core::num::NonZeroU64::new(78).unwrap(),
+            group_tag: 0,
+        }),
+        reliable: true,
+        ..Setup::default()
+    };
+    let second = rig.second_path(&other, nothing, None);
+    for (sender, publisher_id, key_id) in [(21, 5, 12), (22, 6, 13)] {
+        let auth = SubscriptionAuth::new(
+            second,
+            alias(),
+            &group(sender, publisher_id),
+            &pairwise_of(78, key_id, publisher_id),
+            78,
+        );
+        let role = &mut rig.agents.receiver.role;
+        role.authenticate_subscription(auth.unwrap());
+    }
+    (rig, b, second)
+}
+
+/// A DATA of `who` on the test alias, under the `group` key of `file`.
+fn data_of(file: &KeyFile, who: Identity) -> Vec<u8> {
+    let party = Party::GroupSender {
+        identity: who,
+        lane_count: 2,
+    };
+    let mut sealer = Sealer::new(file, party, alias()).unwrap();
+    sealed(&mut sealer, &stale_frame(9, 0, 32))
+}
+
+/// The SOLICITs sent for `endpoint`.
+fn solicits(rig: &Rig, endpoint: EndpointId) -> Vec<ChallengeBlock> {
+    let posted = rig.agents.receiver.role.posted_challenges().iter();
+    posted
+        .filter_map(|(at, control)| match control {
+            Control::Solicit(solicit) if *at == endpoint => Some(solicit.challenge),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first receiver id has its image of the publication of key 21.
+fn first_image(rig: &mut Rig, b: EndpointId, source: SocketAddr) {
+    inject(rig, b, source, &setup_sealed(&group(21, 5), &announce()));
+    let challenge = last_challenge(rig).unwrap();
+    let answer = setup_sealed(&group(21, 5), &auth_mc_answer(challenge, 0));
+    inject(rig, b, source, &answer);
+    rig.until(true, |rig| {
+        rig.agents.receiver.role.image_receiver_ids() == [77]
+    });
+}
+
+/// A request that was open before another receiver id of the process had its
+/// image of the publication ends with that installation (karyos#1776): it is
+/// not sent again, its answer binds nothing, and later data, which is counted,
+/// asks for no other.
+#[test]
+fn an_open_request_ends_once_another_receiver_id_has_the_image() {
+    let (mut rig, b, second) = two_receiver_ids();
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let data = data_of(&group(21, 5), identity());
+    inject(&mut rig, second, source, &data);
+    let asked = solicits(&rig, second);
+    assert_eq!(asked.len(), 1);
+    let refused = |rig: &Rig| rig.agents.receiver.counters().setup_other_receiver;
+    assert_eq!(refused(&rig), 0);
+
+    first_image(&mut rig, b, source);
+    let sessions = rig.agents.receiver.role.session_counters();
+    assert_eq!(sessions.solicits_withdrawn, 1, "{sessions:?}");
+    let answer = setup_sealed(&group(21, 5), &auth_mc_answer(asked[0], 0));
+    inject(&mut rig, second, source, &answer);
+    for _ in 0..3_000 {
+        rig.round(true);
+    }
+    inject(&mut rig, second, source, &data);
+    assert!(refused(&rig) >= 1);
+    assert_eq!(solicits(&rig, second), asked, "sent once");
+    let sessions = rig.agents.receiver.role.session_counters();
+    assert_eq!(sessions.solicit_retries, 0, "{sessions:?}");
+    assert_eq!(rig.agents.receiver.role.image_receiver_ids(), [77]);
+}
+
+/// Another publisher with the same stream and session id is another
+/// publication (karyos#1776): its data asks for a setup while the first one's
+/// image lives, and each receiver id has its own image.
+#[test]
+fn another_publisher_on_the_alias_is_asked_for_its_setup() {
+    let (mut rig, b, second) = two_receiver_ids();
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    first_image(&mut rig, b, source);
+    let who = Identity {
+        driver_id: [0xB, 0xB],
+        ..identity()
+    };
+    let elsewhere: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+    inject(&mut rig, second, elsewhere, &data_of(&group(22, 6), who));
+    assert_eq!(rig.agents.receiver.counters().setup_other_receiver, 0);
+    let asked = solicits(&rig, second);
+    assert_eq!(asked.len(), 1);
+    let answer = mc_answer_of(who, asked[0], 0);
+    let answer = setup_sealed(&group(22, 6), &answer);
+    inject(&mut rig, second, elsewhere, &answer);
+    rig.until(true, |rig| {
+        rig.agents.receiver.role.image_receiver_ids() == [77, 78]
+    });
 }

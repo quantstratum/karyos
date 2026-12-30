@@ -398,7 +398,8 @@ pub struct SessionCounters {
     /// Solicited answers accepted (an image created or a path bound).
     pub solicits_answered: u64,
     /// Solicit entries withdrawn: never sent, answered with no command
-    /// chain, or of a subscription since removed; freed with no holdoff.
+    /// chain, of a subscription since removed, or of a publication that
+    /// another receiver id has an image of; freed with no holdoff.
     pub solicits_withdrawn: u64,
     /// Announcements, answers and DATA-driven solicits dropped, all
     /// reasons; DATA for a bound key or a key with an entry counts once
@@ -1258,6 +1259,14 @@ impl ReceiveSessions {
             slot.state = State::Free;
             self.counters.bump(|c| &mut c.solicits_withdrawn);
         }
+    }
+
+    /// The keys of the open solicit entries.
+    pub(crate) fn solicited(&self) -> impl Iterator<Item = BindingKey> + '_ {
+        self.slots.iter().filter_map(|slot| match slot.state {
+            State::Solicited { key, .. } => Some(key),
+            _ => None,
+        })
     }
 
     /// Frees the solicit entries of `stream_id` on `endpoint`, whose
