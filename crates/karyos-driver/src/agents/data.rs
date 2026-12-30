@@ -60,7 +60,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use karyos_io::backend::driver::{Backend, TxHalf};
 use karyos_io::backend::{
@@ -626,11 +626,16 @@ pub struct Outbound<T: StreamTerms = HeapTerms> {
     /// Its admission state's code as the last cycle observed it
     /// ([`karyos_protocol::cnc::NetworkAdmission::code`]; 0 before the
     /// first), stored for the conductor in the slot it shares, and in the
-    /// `network admission` cell (owner item 7, karyos#637).
+    /// `network admission` cell (owner item 7, karyos#637). The cell reads
+    /// `EndpointFailed` instead once [`Self::endpoints_failed`] is set.
     admission: u8,
     /// The slot the conductor reads the admission state from, when it gave
     /// one ([`Outbound::set_admission_slot`]).
     admission_slot: Option<Arc<AtomicU8>>,
+    /// Set by the conductor, for good, once the endpoint of every path failed
+    /// for good, which a sender cannot tell from a reset. This agent is the only
+    /// writer of the cell, so it stores the state there (karyos#1761).
+    endpoints_failed: Option<Arc<AtomicBool>>,
 }
 
 /// The guard of a guarded publication, as the conductor hands it to the
@@ -949,6 +954,7 @@ impl<T: StreamTerms> Outbound<T> {
             cells: None,
             admission: 0,
             admission_slot: None,
+            endpoints_failed: None,
         })
     }
 
@@ -961,6 +967,22 @@ impl<T: StreamTerms> Outbound<T> {
     /// state's code there (karyos#637).
     pub(crate) fn set_admission_slot(&mut self, slot: Arc<AtomicU8>) {
         self.admission_slot = Some(slot);
+    }
+
+    /// Shares the flag by which the conductor says that the endpoint of every
+    /// path failed for good (karyos#1761).
+    pub(crate) fn set_endpoints_failed(&mut self, failed: Arc<AtomicBool>) {
+        self.endpoints_failed = Some(failed);
+    }
+
+    /// The code that the `network admission` cell shows.
+    fn admission_shown(&self) -> u64 {
+        let failed = self.endpoints_failed.as_ref();
+        if failed.is_some_and(|failed| failed.load(Ordering::Relaxed)) {
+            karyos_protocol::cnc::NetworkAdmission::EndpointFailed.code()
+        } else {
+            u64::from(self.admission)
+        }
     }
 
     /// Observes its admission state at `now`, at the end of the sender's
@@ -991,6 +1013,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// Stores its counts that changed into its CnC cells, at the end of
     /// the sender's duty cycle (M2b).
     pub(crate) fn publish_cells(&mut self) {
+        let admission = self.admission_shown();
         let Some(cells) = self.cells.as_mut() else {
             return;
         };
@@ -1016,7 +1039,7 @@ impl<T: StreamTerms> Outbound<T> {
             Some(counters.bytes),
             Some(retransmits),
             naks,
-            Some(u64::from(self.admission)),
+            Some(admission),
             Some(
                 self.guard
                     .as_deref()

@@ -471,6 +471,9 @@ struct NetPublication {
     /// The slot its sender stores its admission state's code in each cycle
     /// (karyos#637; 0 before the first).
     admission: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// Set once the endpoint of every path failed for good, for its sender,
+    /// which shows it in the `network admission` cell (karyos#1761).
+    endpoints_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What the host reads of the run-time destination changes of a publication
@@ -4106,6 +4109,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.stale_aliases.retain(|key| !mine(key));
         let admission = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         outbound.set_admission_slot(std::sync::Arc::clone(&admission));
+        // Its endpoints are held, so none has failed yet.
+        let endpoints_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        outbound.set_endpoints_failed(std::sync::Arc::clone(&endpoints_failed));
         // Its remote guard is followed first, on the receiver; its keys
         // and abort authority reach the sender in the same command as the
         // publication, one ring slot (H8 R3-5).
@@ -4198,6 +4204,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             reincarnating: false,
             history: DestinationHistory::new(self.max_destinations, guard_sender),
             admission,
+            endpoints_failed,
         });
         Ok(())
     }
@@ -5184,6 +5191,18 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 }
                 !gone
             });
+            // In every state: one that its sender has not taken yet shows it from
+            // the first cycle there.
+            for entry in &self.publications {
+                if entry
+                    .paths()
+                    .all(|path| self.endpoints.local_address(path).is_none())
+                {
+                    entry
+                        .endpoints_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             self.note_failed_controls(now);
         }
         self.reopen_controls(now);
