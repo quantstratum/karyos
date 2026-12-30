@@ -1293,6 +1293,33 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         (away, can_send)
     }
 
+    /// Over redundant paths, [`settle_away`] for the lanes that the guard
+    /// aborted, with no path to send on. Returns whether it settled any copy, or
+    /// a report that proved nothing, which no queue holds.
+    pub(super) fn settle_away_aborted<B: Backend>(
+        &mut self,
+        halves: &[(EndpointId, Half<B>)],
+    ) -> bool {
+        let (away, _) = self.away_routes(halves);
+        let Some(routed) = self.routed.as_deref_mut() else {
+            return false;
+        };
+        let before = self.guard.as_deref().and_then(GuardGate::in_flight);
+        let mut gate = RoutedGate {
+            tracks: &mut routed.tracks,
+            held: false,
+            guard: self.guard.as_deref_mut(),
+        };
+        let settled = settle_away(
+            &mut routed.sender,
+            &mut routed.routes,
+            (away, false),
+            self.readers.len(),
+            &mut gate,
+        );
+        settled || self.guard.as_deref().and_then(GuardGate::in_flight) != before
+    }
+
     /// The routes that can send now, by route: those whose endpoint's TX
     /// half is held, live in its epoch.
     fn sending_routes<B: Backend>(&self, halves: &[(EndpointId, Half<B>)]) -> [bool; MAX_ROUTES] {
@@ -1995,23 +2022,8 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             // No route this cycle, but a guard close still applies, and
             // waits for no route.
             self.guard_tick(now);
-            let (away, _) = self.away_routes(halves);
-            if let Some(routed) = self.routed.as_deref_mut() {
-                let mut gate = RoutedGate {
-                    tracks: &mut routed.tracks,
-                    held: false,
-                    guard: self.guard.as_deref_mut(),
-                };
-                let lanes = self.readers.len();
-                if settle_away(
-                    &mut routed.sender,
-                    &mut routed.routes,
-                    (away, false),
-                    lanes,
-                    &mut gate,
-                ) {
-                    self.guard_tick(now);
-                }
+            if self.settle_away_aborted(halves) {
+                self.guard_tick(now);
             }
             return Ok(0);
         }
