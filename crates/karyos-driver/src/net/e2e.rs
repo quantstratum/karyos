@@ -225,6 +225,44 @@ fn pump<T: StreamTerms, B: Backend>(
     panic!("not reached: {counters:?}");
 }
 
+/// Pumps until `a` has a send session for `publication`. B exposes its image
+/// before its status message has reached A, and a removal before that frees
+/// the stream at once: no EOS, and what was not sent never goes (karyos#993,
+/// karyos#1772).
+fn wait_established(a: &mut EmbeddedDriver, b: &mut EmbeddedDriver, publication: &AggregateHandle) {
+    let registration = publication.registration();
+    pump(&mut [a, b], |drivers| {
+        drivers[0]
+            .net
+            .as_ref()
+            .is_some_and(|net| net.publication_established(registration))
+    });
+}
+
+/// A network clock that its test steps: the host's time and what the test
+/// added. A receiver with the default liveness keeps its image however long the
+/// host stops, and a step past the liveness retires a silent one at once
+/// (karyos#1772). What is added belongs to the thread, so it is for drivers in
+/// Shared mode, whose duties run on the test's own.
+mod stepped_clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        static AHEAD: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The clock, for `Network::set_clock`.
+    pub(super) fn now() -> u64 {
+        karyos_sys::host_clock::host_monotonic_ns() + AHEAD.get()
+    }
+
+    /// Steps it past the default liveness.
+    pub(super) fn pass_liveness() {
+        let liveness = crate::agents::AgentConfig::default().image_liveness_timeout;
+        AHEAD.set(AHEAD.get() + liveness + 1_000 * super::MS);
+    }
+}
+
 const BUDGET: Budget = Budget {
     work: 256,
     bytes: 1 << 22,
@@ -2946,10 +2984,7 @@ fn a_malformed_marker_aborts_the_open_cycle() {
 fn a_retired_image_releases_its_closed_view() {
     use karyos_sys::freshness::{TERMINAL_BARRIER_TIMEOUT, Terminal};
 
-    let (mut a, mut b) = (
-        fast_driver(ThreadingMode::Shared),
-        fast_driver(ThreadingMode::Shared),
-    );
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
     let (publication, image, _subscription) = conflated_pair(&mut a, &mut b, VIEW);
     let mut lane = a
         .publication(publication.lane(Lane::ZERO).unwrap())
@@ -2965,6 +3000,8 @@ fn a_retired_image_releases_its_closed_view() {
         drivers[1].holds_closed_network_view(&image, Lane::ZERO)
     });
     drop(lane);
+    // The image retires with the EOS.
+    wait_established(&mut a, &mut b, &publication);
     a.remove_aggregate(&publication).unwrap();
     pump(&mut [&mut a, &mut b], |drivers| {
         !drivers[1].holds_closed_network_view(&image, Lane::ZERO)
@@ -4559,10 +4596,8 @@ fn a_guard_close_on_a_trusted_channel_ends_the_remote_image_at_liveness() {
     use crate::guard_ack::SenderAck;
     use crate::net::NetworkGuard;
 
-    let (mut a, mut b) = (
-        fast_driver(ThreadingMode::Shared),
-        fast_driver(ThreadingMode::Shared),
-    );
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
+    b.net.as_mut().unwrap().set_clock(stepped_clock::now);
     let guard = a.add_guard("trusted").unwrap();
     assert_eq!(a.reopen_guard(guard, 1, 1).unwrap(), 2);
     let _ = b
@@ -4674,6 +4709,7 @@ fn a_guard_close_on_a_trusted_channel_ends_the_remote_image_at_liveness() {
         shared(&mut a).sender.outbound_counters(0).unwrap(),
         shared(&mut a).sender.counters(),
     );
+    stepped_clock::pass_liveness();
     let mut end = None;
     pump(&mut [&mut a, &mut b], |_| {
         let poll = reader.poll(|_, _, _| panic!("a message after the close"), BUDGET);
@@ -4738,10 +4774,7 @@ fn two_lanes_at_the_same_position_keep_their_own_outcomes_through_a_close() {
 
     const LANES: u8 = 2;
     const FRAME: u64 = 160;
-    let (mut a, mut b) = (
-        fast_driver(ThreadingMode::Shared),
-        fast_driver(ThreadingMode::Shared),
-    );
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
     let guard = a.add_guard("same-position").unwrap();
     assert_eq!(a.reopen_guard(guard, 1, 1).unwrap(), 2);
     let _ = b

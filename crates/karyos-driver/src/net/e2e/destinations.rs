@@ -1055,20 +1055,11 @@ fn move_at_capacity(threading: ThreadingMode) {
 fn a_destination_added_back_starts_with_a_fresh_repair_path() {
     use crate::agents::data::DestinationChange;
 
-    // Images retire within 100 ms: the quarantine is that short too.
+    // A quarantine of 100 ms at the sender. The receivers keep the default
+    // liveness, so a loaded host retires no image that is read below
+    // (karyos#1772).
     let mut a = super::fast_driver(ThreadingMode::Shared);
-    let mut receivers: Vec<EmbeddedDriver> = (0..2)
-        .map(|_| super::fast_driver(ThreadingMode::Shared))
-        .collect();
-    let addresses: Vec<SocketAddr> = receivers
-        .iter_mut()
-        .map(|receiver| {
-            let _ = receiver
-                .add_network_subscription(10, &channel(ANY_PORT, true))
-                .unwrap();
-            bound(receiver, 10)
-        })
-        .collect();
+    let (mut receivers, addresses) = receivers_on(2, true);
     let (publication, images) = connect(
         &mut a,
         &mut receivers,
