@@ -1472,18 +1472,34 @@ impl<T: StreamTerms> Outbound<T> {
     /// one path keeps its copies until it is served, as in [`Outbound::resets_seen`].
     pub(crate) fn tick_without_half(&mut self, now: u64) {
         self.guard_tick(now);
+        let _ = self.settle_without_half();
+    }
+
+    /// [`Outbound::tick_without_half`] after the guard's step of this cycle. Returns
+    /// whether anything was left to settle: once for each epoch over several
+    /// destinations, and on one path for each lane that the guard aborted.
+    pub(crate) fn settle_without_half(&mut self) -> bool {
         let Some(opened) = self.opened else {
-            return;
+            return false;
         };
         if self.guard.is_none() || self.routed.is_some() || !self.ended(0, opened) {
-            return;
+            return false;
         }
-        if self.fanout.is_some() {
-            self.seats_ended(opened);
+        let settled = if self.fanout.is_some() {
+            self.seats_over(opened)
         } else {
-            let _ = self.settle_old_queues();
+            self.settle_old_queues()
+        };
+        if settled && let Some(guard) = self.guard.as_deref_mut() {
+            guard.between_gates();
         }
-        self.guard_tick(now);
+        settled
+    }
+
+    /// Tests: its queues count as opened in `epoch`.
+    #[cfg(test)]
+    pub(crate) fn set_opened(&mut self, epoch: BackendEpoch) {
+        self.opened = Some(epoch);
     }
 
     /// The guard's between gates step at `now`, for a publication not
@@ -2853,16 +2869,16 @@ impl<T: StreamTerms> Outbound<T> {
         let Some(guard) = self.guard.as_deref_mut() else {
             return false;
         };
-        let before = guard.in_flight();
-        let mut held = false;
+        let mut settled = false;
         for (lane, queue) in self.queues.iter().enumerate() {
-            if LaneGate::aborting(&*guard, lane) {
-                held |= self.sender.pending(lane).is_some_and(|pending| pending > 0);
+            let held = guard.holds(lane, 0) || self.sender.needs_control(lane) == Some(true);
+            if held && LaneGate::aborting(&*guard, lane) {
                 // The queue is gone: the next open gives the lane another.
                 guard.reopen(&mut self.sender, lane, *queue, false);
+                settled = true;
             }
         }
-        held || guard.in_flight() != before
+        settled
     }
 
     /// Posts, through `post` (which says whether the request was posted),

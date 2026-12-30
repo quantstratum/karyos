@@ -11328,7 +11328,7 @@ impl<T: StreamTerms> SenderRole<T> {
                         *held == own && matches!(half, Half::Tx(_))
                     };
                     if !outbound.is_routed() && !halves.iter().any(here) {
-                        outbound.tick_without_half(now);
+                        let _ = outbound.settle_without_half();
                     }
                 }
                 let _ = self.serve_removal(halves, place, now);

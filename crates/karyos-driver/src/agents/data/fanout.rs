@@ -562,9 +562,9 @@ pub(super) struct Fanout {
     /// The last serve met backpressure on the shared socket, or an
     /// inactive endpoint: no target is slow then (design 6.5).
     backpressure: bool,
-    /// The epoch whose reset the gate was told of while the publication was
-    /// not served ([`Outbound::seats_after_reset`]).
-    reset_seen: Option<BackendEpoch>,
+    /// The epoch of the queues whose end the gate was told of while the
+    /// publication was not served ([`Outbound::seats_over`]).
+    seats_over: Option<BackendEpoch>,
     /// Until when the member noted for each target stays what it is: as long as
     /// the membership has this count of changes and before this time
     /// ([`Membership::members_until`]). `None` once a target is added or the table is
@@ -856,7 +856,7 @@ impl Fanout {
             scratch: (0..lanes).map(|_| vec![0; mtu]).collect(),
             rotation: 0,
             backpressure: false,
-            reset_seen: None,
+            seats_over: None,
             members_noted: None,
             repair: None,
             retransmits: 0,
@@ -1667,32 +1667,29 @@ impl<T: StreamTerms> Outbound<T> {
     /// If that is a later one than it was served in, a reset ended all that was
     /// in flight. A closed publication may never be served again, so its gate
     /// is told here (ADR-0151, 4.6). What the reset took back is read or caught
-    /// up when it is served again. Once for each epoch.
+    /// up when it is served again.
     pub(crate) fn seats_after_reset(&mut self, epoch: BackendEpoch) {
-        if self.opened.is_some_and(|opened| opened != epoch) {
-            self.seats_over(epoch);
+        if let Some(opened) = self.opened
+            && opened != epoch
+        {
+            let _ = self.seats_over(opened);
         }
     }
 
-    /// [`Outbound::seats_after_reset`] without the half of the next epoch: the endpoint
-    /// told that `opened`, the one it was served in, is over.
-    pub(super) fn seats_ended(&mut self, opened: BackendEpoch) {
-        // No endpoint has an epoch after the last one, and it is told once all the same.
-        self.seats_over(opened.next().unwrap_or(opened));
-    }
-
-    fn seats_over(&mut self, epoch: BackendEpoch) {
+    /// `opened`, the epoch that the publication was served in, is over: tells its
+    /// gate, once. Returns whether it did.
+    pub(super) fn seats_over(&mut self, opened: BackendEpoch) -> bool {
         let (Some(fanout), Some(guard)) = (self.fanout.as_deref_mut(), self.guard.as_deref_mut())
         else {
-            return;
+            return false;
         };
-        if fanout.reset_seen.replace(epoch) == Some(epoch) {
-            return;
+        if fanout.seats_over.replace(opened) == Some(opened) {
+            return false;
         }
         fanout.pending.fill(None);
         guard.seats_reset(self.reliable && fanout.repair.is_none());
         if !self.reliable || fanout.repair.is_none() {
-            return;
+            return true;
         }
         // What each one will catch up is still to come for it.
         for target in fanout.targets.iter().filter(|t| t.removed.is_none()) {
@@ -1701,6 +1698,7 @@ impl<T: StreamTerms> Outbound<T> {
                 guard.catching_up(lane, seat, track.lacks_after_reset(reader.position()));
             }
         }
+        true
     }
 
     /// Tells the guard's gate what the catch-up of each destination has still to

@@ -514,6 +514,8 @@ fn an_absent_half_proves_nothing_until_its_endpoint_ends_the_epoch() {
                         rig.cycles(1);
                     }
                     assert_eq!(rig.applied(), (3, 0), "{case}");
+                    // It is settled once.
+                    assert!(!rig.sender.publications[0].settle_without_half(), "{case}");
                     rig.cycles(2);
                     assert_eq!(rig.applied(), (3, 0), "{case}");
                     let (_, at) = rig.outcomes.read(Lane::ZERO);
@@ -521,6 +523,54 @@ fn an_absent_half_proves_nothing_until_its_endpoint_ends_the_epoch() {
                 }
             }
         }
+    }
+}
+
+/// A publication that waits for the first open of its guard counts one wait for each
+/// duty, also while its endpoint has no half.
+#[test]
+fn a_duty_without_a_half_counts_one_wait_for_the_admission() {
+    let (mut sender, _receiver) = super::super::roles(&AgentConfig::default()).unwrap();
+    let word = Arc::new(karyos_client::HeapWords::zeroed(1));
+    word.words()[0].store(karyos_sys::guard::created(), Ordering::Release);
+    let (mut outbound, _log) = super::super::super::data::testing::outbound(
+        EndpointId(1),
+        alias(),
+        receiver(),
+        publication(EndpointId(1)).term,
+        1,
+        true,
+    );
+    outbound.guard_remote(GuardSpec {
+        lease: None,
+        handoff_bound: 0,
+        word,
+        cell: Arc::new(AppliedEpoch::new()),
+        epoch: 0,
+        empty_since: None,
+        rate: None,
+        reserve: None,
+        policy: None,
+        frontier: Default::default(),
+    });
+    let (replies, _keep) =
+        super::super::ring::ring::<AgentEvent<Os>>(NonZeroUsize::new(4).unwrap());
+    let added = sender.command(AgentCommand::<Os>::AddPublication {
+        reply: replies.reserve().unwrap(),
+        publication: publication(EndpointId(1)),
+        outbound,
+        guard: None,
+        roles: None,
+    });
+    assert!(matches!(
+        added,
+        Some((_, AgentEvent::PublicationAdded { .. }))
+    ));
+    let mut halves = Halves::new();
+    for duty in 1..=3 {
+        let _ = sender.duty(&mut halves, duty).unwrap();
+        let waits = sender.publications[0].counters().admission_waits;
+        assert_eq!(waits, duty);
     }
 }
 

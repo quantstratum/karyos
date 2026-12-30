@@ -1480,6 +1480,17 @@ impl GuardGate {
         Ok(())
     }
 
+    /// Whether `lane` has a copy on `route`, or one of unknown exposure there.
+    pub(crate) fn holds(&self, lane: usize, route: usize) -> bool {
+        self.lanes.get(lane).is_some_and(|state| {
+            state
+                .heads
+                .get(route)
+                .is_some_and(|heads| !heads.is_empty())
+                || state.unknown.get(route).is_some_and(|unknown| *unknown > 0)
+        })
+    }
+
     /// Gives `lane` a new `queue` in `sender` ([`LaneSender::reopen`]),
     /// after an endpoint reset or a queue close: both records go, and the
     /// tokens reserved for a head come back unless it was exposed: then it may

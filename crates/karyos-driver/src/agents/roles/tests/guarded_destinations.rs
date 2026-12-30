@@ -19,7 +19,7 @@
 
 use std::cell::Cell;
 use std::net::SocketAddr;
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 
 use karyos_io::backend::{BackendEpoch, InstanceId, TxReport};
@@ -976,6 +976,40 @@ fn an_absent_half_ends_nothing_of_the_destinations() {
                     assert_eq!(fan.record(0), Record::Submitted, "{what}: one has it");
                 }
             }
+        }
+    }
+}
+
+/// The last epoch that an endpoint can have ends as every other one. What was exposed
+/// in it is settled, though the one before it was settled without a half too.
+#[test]
+fn the_last_two_epochs_both_end_without_a_half() {
+    let last = BackendEpoch::new(NonZeroU32::MAX);
+    let before = BackendEpoch::new(NonZeroU32::new(u32::MAX - 1).unwrap());
+    for session in [false, true] {
+        let mut fan = Fan::live(false, None);
+        let ended = EndedBefore::default();
+        fan.sender.publications[0].set_ended(|_| Some(ended.clone()));
+        for epoch in [before, last] {
+            fan.append(1);
+            fan.accept(1);
+            fan.unknown();
+            fan.duty();
+            assert_eq!(fan.gate().in_flight(), Some(1), "{session} {epoch:?}");
+            // The scripted endpoint has early epochs.
+            fan.sender.publications[0].set_opened(epoch);
+            if !session && epoch == last {
+                fan.now += AgentConfig::default().image_liveness_timeout + 1;
+            }
+            let half = fan.halves.pop().unwrap();
+            fan.duty();
+            assert_eq!(fan.gate().in_flight(), Some(1), "{session} {epoch:?}");
+            ended.reset(epoch);
+            fan.duty();
+            assert_eq!(fan.gate().in_flight(), Some(0), "{session} {epoch:?}");
+            assert!(!fan.sender.publications[0].settle_without_half(), "once");
+            fan.halves.push(half);
+            fan.reset();
         }
     }
 }
