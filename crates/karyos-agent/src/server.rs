@@ -112,7 +112,9 @@
 //!   calibrate` produces calibrations, karyos#749, and the agent does not
 //!   read them): every clock reads `no_calibration` and `calibrations` is
 //!   empty with `"calibrations_unavailable":"no_producer"`, so a clocks
-//!   view legitimately shows no cross-host calibration. `rate-limits DIR`
+//!   view legitimately shows no cross-host calibration. That says nothing of
+//!   the driver's realtime evidence, which `trace-calibrations` serves and
+//!   `clocks` does not look at. `rate-limits DIR`
 //!   answers [`json::rate_limits`]: per network publication, the rate
 //!   policy version in force and its two limiters (the publication's
 //!   bucket and the control reserve's), each limited with its policy and
@@ -667,6 +669,8 @@ pub enum Served {
     TraceBuckets,
     /// Raw trace records, or the export's refusal (R-CORE-13).
     TraceExport,
+    /// A driver's realtime evidence, or the refusal (karyos#1726).
+    TraceCalibrations,
     /// A driver's clocks and calibrations (R-CORE-40, karyos#741).
     Clocks,
     /// A page of the journal's history, or its refusal (R-CORE-14,
@@ -1140,6 +1144,19 @@ impl Server {
                 Ok(Err(refusal)) => (json::export_refusal(&refusal), Served::Refused),
                 Err(answer) => (json::guard_answer(&answer), Served::Refused),
             },
+            (
+                Some(_),
+                Request::TraceCalibrations {
+                    dir,
+                    from,
+                    count,
+                    epoch,
+                },
+            ) => match agent.trace_calibrations(Path::new(dir), from, count, epoch) {
+                Ok(Ok(page)) => (json::trace_calibrations(&page), Served::TraceCalibrations),
+                Ok(Err(refusal)) => (json::export_refusal(&refusal), Served::Refused),
+                Err(answer) => (json::guard_answer(&answer), Served::Refused),
+            },
             // Every role reads the history (R-CORE-14).
             // A product service's records (R-CORE-42, karyos#773).
             (Some((requester, role)), Request::JournalAppend(append)) => {
@@ -1440,6 +1457,13 @@ enum Request<'a> {
         epoch: Option<u64>,
     },
     TraceExport {
+        dir: &'a str,
+        from: u64,
+        count: usize,
+        epoch: Option<u128>,
+    },
+    /// `trace-calibrations DIR FROM [COUNT [EPOCH]]` (karyos#1726).
+    TraceCalibrations {
         dir: &'a str,
         from: u64,
         count: usize,
@@ -1954,40 +1978,68 @@ fn request(rest: &str) -> Option<Request<'_>> {
             })();
             Some(parsed.unwrap_or(Request::BadArguments("trace-buckets")))
         }
-        // `trace-export DIR FROM [COUNT [EPOCH]]` (R-CORE-13): EPOCH is
-        // the driver instance, 32 hex digits; a count of 0 or above
-        // EXPORT_MAX is a bad argument.
-        "trace-export" => {
-            let mut fields = arguments.split(' ');
-            let parsed = (|| {
-                let dir = fields.next().filter(|dir| !dir.is_empty())?;
-                let from = number(fields.next()?)?;
-                let count = match fields.next() {
-                    None => crate::api::EXPORT_DEFAULT,
-                    Some(word) => usize::try_from(number(word)?)
-                        .ok()
-                        .filter(|count| (1..=crate::api::EXPORT_MAX).contains(count))?,
-                };
-                let epoch = match fields.next() {
-                    None => None,
-                    Some(word)
-                        if word.len() == 32 && word.bytes().all(|b| b.is_ascii_hexdigit()) =>
-                    {
-                        Some(u128::from_str_radix(word, 16).ok()?)
-                    }
-                    Some(_) => return None,
-                };
-                fields.next().is_none().then_some(Request::TraceExport {
+        "trace-export" => Some(
+            page_arguments(
+                arguments,
+                crate::api::EXPORT_DEFAULT,
+                crate::api::EXPORT_MAX,
+            )
+            .map_or(
+                Request::BadArguments("trace-export"),
+                |(dir, from, count, epoch)| Request::TraceExport {
                     dir,
                     from,
                     count,
                     epoch,
-                })
-            })();
-            Some(parsed.unwrap_or(Request::BadArguments("trace-export")))
-        }
+                },
+            ),
+        ),
+        "trace-calibrations" => Some(
+            page_arguments(
+                arguments,
+                crate::api::CALIBRATIONS_DEFAULT,
+                crate::api::CALIBRATIONS_MAX,
+            )
+            .map_or(
+                Request::BadArguments("trace-calibrations"),
+                |(dir, from, count, epoch)| Request::TraceCalibrations {
+                    dir,
+                    from,
+                    count,
+                    epoch,
+                },
+            ),
+        ),
         _ => None,
     }
+}
+
+/// `DIR FROM [COUNT [EPOCH]]`, of `trace-export` (R-CORE-13) and of
+/// `trace-calibrations` (karyos#1726): EPOCH is the driver instance, 32 hex
+/// digits; a count of 0 or above `max` is a bad argument.
+fn page_arguments(
+    arguments: &str,
+    default: usize,
+    max: usize,
+) -> Option<(&str, u64, usize, Option<u128>)> {
+    let number = |word: &str| word.parse::<u64>().ok();
+    let mut fields = arguments.split(' ');
+    let dir = fields.next().filter(|dir| !dir.is_empty())?;
+    let from = number(fields.next()?)?;
+    let count = match fields.next() {
+        None => default,
+        Some(word) => usize::try_from(number(word)?)
+            .ok()
+            .filter(|count| (1..=max).contains(count))?,
+    };
+    let epoch = match fields.next() {
+        None => None,
+        Some(word) if word.len() == 32 && word.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(u128::from_str_radix(word, 16).ok()?)
+        }
+        Some(_) => return None,
+    };
+    fields.next().is_none().then_some((dir, from, count, epoch))
 }
 
 #[cfg(test)]
@@ -2186,6 +2238,42 @@ mod tests {
         }
     }
 
+    /// karyos#1726: `trace-calibrations` takes the arguments of
+    /// `trace-export`, with a maximum of its own.
+    #[test]
+    fn trace_calibrations_parses_with_its_bounds() {
+        let ask = |from, count, epoch| Request::TraceCalibrations {
+            dir: "/run/k",
+            from,
+            count,
+            epoch,
+        };
+        let epoch = "000000000000000000000000000000ff";
+        assert_eq!(
+            parse("KARYOS-AGENT 1 trace-calibrations /run/k 4\n"),
+            ask(4, 1024, None)
+        );
+        assert_eq!(
+            parse(&format!(
+                "KARYOS-AGENT 1 trace-calibrations /run/k 4 4096 {epoch}\n"
+            )),
+            ask(4, 4096, Some(0xff))
+        );
+        for bad in [
+            "",
+            " /run/k",
+            " /run/k 4 0",
+            " /run/k 4 4097",
+            " /run/k 4 6 ff",
+        ] {
+            assert_eq!(
+                parse(&format!("KARYOS-AGENT 1 trace-calibrations{bad}\n")),
+                Request::BadArguments("trace-calibrations"),
+                "{bad}"
+            );
+        }
+    }
+
     /// A reply that a client reads too slowly is cut short at the write
     /// deadline, never holding the polling thread for longer, and the
     /// connection closed: the client reads part of it with no final
@@ -2198,7 +2286,7 @@ mod tests {
             crate::WindowConfig::default().with_window(60, 6),
             [1, 2],
         );
-        let mirror = karyos_sys::trace_mirror::trace_mirror(4, 4, 4).unwrap();
+        let mirror = karyos_sys::trace_mirror::trace_mirror(4, 4, 4, 4).unwrap();
         window.scan(&mirror.reader(), 1);
         window.scan(&mirror.reader(), 25);
         let cursor = crate::api::BucketCursor::new(0, 0);

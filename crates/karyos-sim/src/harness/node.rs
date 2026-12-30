@@ -4068,7 +4068,7 @@ impl<C: ConsensusCore> ServerNode<C> {
                                     server: leader,
                                 }
                             }
-                            Refused::NotLeader(_) => Wire::Refused {
+                            Refused::NotLeader(_) | Refused::TooLarge => Wire::Refused {
                                 cluster: self.identity.identity,
                                 sequence,
                             },

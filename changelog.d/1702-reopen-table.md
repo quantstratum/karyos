@@ -1,0 +1,3 @@
+### Added
+
+- The next incarnation of a guarded publication over a list of destinations serves what the sender of the one before served last, not the list of the channel: a destination that was added stays, a removed one stays out, a required one stays required, and on a protected channel each keeps its own receiver. An empty table is one too. A quarantine keeps the deadline that it had from the removal, and the count of forgotten ones goes on. A sender that ends without giving its destinations back leaves nothing to reopen: `publication()` then answers `DriverError::DestinationsLost` until the publication is removed. The public calls still refuse a guard with destinations, so no publication reopens this way yet (Part of `karyos#1702`).

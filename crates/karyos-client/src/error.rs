@@ -181,15 +181,23 @@ impl From<SysError> for ClientError {
 }
 
 impl ClientError {
-    /// Returns `true` when this refusal signals a transient network-agent
-    /// busy: the endpoint's address is still closing after a previous
-    /// remove, or the agent's command ring is full (karyos#1578).
+    /// Whether the driver takes this refusal for one that can pass: its network
+    /// is busy, and a retry can succeed a little later (karyos#1578).
     ///
-    /// After `true` a retry can succeed a little later. If the port turns out
-    /// to be held by another program, the later refusal has no mark. `false`
-    /// says only that the refusal is not this one: with `ResourcesUnavailable`
-    /// it can be a port that another program holds, but also a full table or
-    /// a removed publication that still lingers.
+    /// So it is, for example, while the endpoint at the address closes after a
+    /// removal or a failure, or opens again after a reset, and while a command ring
+    /// of a network agent is full. There are other causes, such as an earlier
+    /// publication with the same stream and session id on an overlapping path.
+    ///
+    /// `true` does not say that no other program holds the port. One that took it
+    /// while the endpoint closed or was reset can look for a short time like the
+    /// driver's own socket, and the refusal can have the mark: after a removal for
+    /// up to one second. Once the driver has forgotten that closing, the
+    /// address collision alone no longer earns the mark.
+    ///
+    /// `false` says only that the refusal is not this one: with
+    /// `ResourcesUnavailable` it can be a port that another program holds, but
+    /// also a full table or a removed publication that still lingers.
     #[must_use]
     pub fn is_network_busy(&self) -> bool {
         matches!(
@@ -220,7 +228,7 @@ mod tests {
     fn is_network_busy_checks_code_and_top_byte() {
         let stream_id = 42u64;
 
-        // Top byte 4 + ResourcesUnavailable → busy (address still closing).
+        // Top byte 4 + ResourcesUnavailable → busy.
         assert!(
             ClientError::Refused {
                 code: ErrorCode::ResourcesUnavailable,

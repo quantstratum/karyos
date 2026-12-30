@@ -24,7 +24,8 @@ use karyos_archive::segment::{Geometry, SegmentStore, SyncPolicy};
 use karyos_cluster::hard_state::{HARD_STATE_FILE, HARD_STATE_LEN, HardStateProblem};
 use karyos_cluster::log::{FIRST_INDEX_FILE, FRAME_HEADER, LOG_RECORDING};
 use karyos_cluster::mark::{MARK_FILE, MARK_LEN, SLOT_LEN, Slot, newest};
-use karyos_cluster::{ChainProblem, Corruption, Entry, HardState, LogError, RaftLog};
+use karyos_cluster::service::SessionBounds;
+use karyos_cluster::{ChainProblem, Corruption, DedupConfig, Entry, HardState, LogError, RaftLog};
 
 /// A test's directory, removed when it ends.
 struct TempDir(PathBuf);
@@ -1597,6 +1598,35 @@ fn store_and_io_errors_are_transparent() {
 
 // Prefix purge (C8b).
 
+/// The log knows its first entry with session bounds: from an append, after
+/// a truncation and after a reopen.
+#[test]
+fn a_log_knows_its_first_session_bounds() {
+    let dir = TempDir::new("bounds");
+    let bounds = SessionBounds::new(DedupConfig::default()).to_vec().unwrap();
+    let mut log = RaftLog::create(StdDisk, &dir.0, geometry(), 1).unwrap();
+    log.append(&entries(1..3, 1)).unwrap();
+    assert_eq!(log.first_bounds(), None);
+    log.append(&[
+        entry(3, 1, &bounds),
+        entry(4, 1, b"x"),
+        entry(5, 1, &bounds),
+    ])
+    .unwrap();
+    assert_eq!(log.first_bounds(), Some(3));
+    log.truncate_suffix(4).unwrap();
+    assert_eq!(log.first_bounds(), Some(3));
+    log.sync().unwrap();
+    drop(log);
+    let mut log = open(StdDisk, &dir.0, geometry());
+    assert_eq!(log.first_bounds(), Some(3));
+    log.truncate_suffix(3).unwrap();
+    assert_eq!(log.first_bounds(), None);
+    log.append(&[entry(3, 2, b"x"), entry(4, 2, &bounds)])
+        .unwrap();
+    assert_eq!(log.first_bounds(), Some(4));
+}
+
 /// A log of 40 entries of 300 bytes at 4 KiB segments, synced and
 /// committed through `commit`.
 fn purge_log(dir: &Path, commit: u64) -> RaftLog<StdDisk> {
@@ -2213,7 +2243,8 @@ fn an_archive_hold_refuses_a_purge_and_an_install_until_released() {
     }
     // Not retention: an uncommitted suffix is truncated, and the log goes on.
     log.truncate_suffix(36).unwrap();
-    let _ = log.append(&[entry(36, 2, b"held, still written")]).unwrap();
+    let bounds = SessionBounds::new(DedupConfig::default()).to_vec().unwrap();
+    let _ = log.append(&[entry(36, 2, &bounds)]).unwrap();
     let _ = log.sync().unwrap();
     drop(log);
     // Reopened under the hold, with nothing half removed: it opens, and
@@ -2230,7 +2261,8 @@ fn an_archive_hold_refuses_a_purge_and_an_install_until_released() {
     assert_eq!(log.entries(1..37, u64::MAX).unwrap().len(), 36);
     // Released: the purge and the install go through.
     assert_eq!(log.purge_prefix_under(20, &HoldState::None).unwrap(), 20);
+    assert_eq!(log.first_bounds(), Some(36));
     log.install_under(60, 2, &snapshots, &HoldState::None)
         .unwrap();
-    assert_eq!(log.first_index(), 61);
+    assert_eq!((log.first_index(), log.first_bounds()), (61, None));
 }

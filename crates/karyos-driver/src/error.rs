@@ -297,6 +297,12 @@ pub enum DriverError {
         /// What it would take with this publication.
         needed: u32,
     },
+    /// An address alone does not add a destination to an authenticated or
+    /// encrypted publication with a list: each of its destinations is a
+    /// receiver with a key of its own, and the address does not say which one
+    /// it is (karyos#1752). Nothing changed.
+    #[error("a protected list takes no destination without its receiver")]
+    DestinationReceiverRequired,
     /// `AgentConfig::subscriptions` distinct network subscriptions are
     /// held: the receiver's table is full.
     #[error("too many network subscriptions")]
@@ -537,6 +543,17 @@ pub enum DriverError {
         stream: u64,
         /// The earliest retry, in ns on the network clock.
         until_ns: u64,
+    },
+    /// A guarded network publication with a list of destinations cannot be
+    /// reopened: the sender of its last incarnation ended without giving back
+    /// the destinations that it served. The list of the channel can be out of
+    /// date by then, so it is not used (`quantstratum-docs:
+    /// karyos/adr/0151-a-guard-over-several-destinations.md`, 5.5). Every call
+    /// answers this until the publication is removed.
+    #[error("the destinations of stream {stream}'s last incarnation are lost")]
+    DestinationsLost {
+        /// The stream id.
+        stream: u64,
     },
     /// `guard_stream` could not admit the stream's walker, a reader that
     /// holds one spare-slot credit for the stream's life

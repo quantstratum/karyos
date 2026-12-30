@@ -436,6 +436,7 @@ pub mod cluster {
     };
     pub use karyos_cluster::cluster_identity::ClusterId;
     pub use karyos_cluster::dedup::{DedupConfig, Registered, Request};
+    pub use karyos_cluster::service::{ActiveVersion, CoreRefusal};
 }
 
 /// The clocks of timed publications (TT-2): [`now`](crate::schedule::now)

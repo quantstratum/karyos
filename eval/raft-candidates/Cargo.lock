@@ -537,6 +537,7 @@ version = "0.1.0-alpha.10"
 dependencies = [
  "karyos-archive",
  "karyos-codec",
+ "karyos-codec-derive",
  "thiserror 2.0.21",
 ]
 

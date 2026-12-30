@@ -35,11 +35,13 @@
 //!   resources can be released. The conductor treats it as fatal for the
 //!   driver.
 
+mod alone;
 pub mod chain;
 pub(crate) mod conflated_gate;
 pub use conflated_gate::BarrierAckBound;
 pub mod control;
 pub mod data;
+pub(crate) mod ended;
 pub mod endpoints;
 pub mod images;
 pub mod net_trace;
@@ -1074,7 +1076,9 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
     /// Sender only: add (`add`) or remove the optional destination
     /// `destination` of the multi-destination publication `alias` on
     /// `endpoint` (MD-3; karyos#630). Answer
-    /// [`AgentEvent::DestinationChanged`].
+    /// [`AgentEvent::DestinationChanged`]. An authenticated or encrypted
+    /// publication refuses an addition
+    /// ([`DestinationChange::ReceiverRequired`](data::DestinationChange::ReceiverRequired)).
     ChangeDestination {
         /// The reply's slot.
         reply: Reservation,
@@ -1932,7 +1936,8 @@ pub(crate) const PUBLICATION_CELLS: [&str; 19] = [
     "network naks received",
     // A gauge, not a count: the admission state's code, 0 before the
     // sender's first cycle, then 1 open, 2 not joined, 3 lost required
-    // (karyos#637).
+    // (karyos#637), or 4 once the endpoint of every path failed for good
+    // (karyos#1761).
     "network admission",
     // Rate policies its guard's sender gate refused (R-CORE-21): never
     // reached while the driver validates first, so a non-zero value is a

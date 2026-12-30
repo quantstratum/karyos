@@ -402,6 +402,9 @@ fn the_boot_epoch_differs_across_boots_and_namespaces() {
     assert_ne!(epoch, boot_epoch(&other, 4_026_531_834));
     assert_ne!(epoch, boot_epoch(&boot, 4_026_532_000));
     assert_ne!(epoch, 0);
+    // The driver states the same number with its realtime evidence
+    // (karyos#1726), and its test has the same one.
+    assert_eq!(epoch, 7_648_308_963_783_703_144);
     // The first 8 bytes of SHA-256(boot id || inode LE), little-endian.
     use sha2::Digest as _;
     let mut hasher = Sha256::new();

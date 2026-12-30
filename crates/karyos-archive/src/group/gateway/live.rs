@@ -28,8 +28,8 @@
 //!   value's scratch are allocated at configuration.
 
 use super::{
-    ClaimCommit, DeliveryOutcome, Dispatched, Effects, Event, GatewayError, GroupGateway, Handler,
-    PublicationId, TimerId,
+    ClaimCommit, DeliveryOutcome, Dispatched, Effects, Event, External, GatewayError, GroupGateway,
+    Handler, PublicationId, TimerId,
 };
 use crate::crc32c::crc32c;
 use crate::group::capture::{CaptureSender, GroupState, Refusal};
@@ -65,7 +65,11 @@ pub trait Port {
     /// The publication's stream and session.
     fn publication(&self, publication: PublicationId) -> (i32, i32);
 
-    /// Offers `payload`.
+    /// Offers `payload`. An offer of a concurrent publication whose
+    /// reservation an abort won is [`Outcome::Aborted`], with the lane and
+    /// position the client gives. The handler gets it as it is; a journal
+    /// of capture contract 1 cannot hold it, so there its event ends
+    /// incomplete.
     fn offer(&mut self, publication: PublicationId, payload: &[u8]) -> Outcome;
 
     /// Claims `length` bytes; on a reservation runs `write` on them, then
@@ -199,6 +203,15 @@ pub enum ConfigError {
     /// The first `group_seq` is 0.
     #[error("the first group_seq is 0")]
     FirstSeq,
+    /// Another capture mode than the journal's header names: the handler
+    /// would get answers that a replay of the journal contradicts.
+    #[error("capture mode {given:?} over a journal of mode {journal:?}")]
+    Capture {
+        /// The journal's mode.
+        journal: Capture,
+        /// The mode given.
+        given: Capture,
+    },
 }
 
 /// Encodes an event's first record for its `group_seq` into the buffer,
@@ -227,8 +240,8 @@ impl<P: Port, C: FnMut() -> u64> Gateway<P, C> {
     ///
     /// # Errors
     ///
-    /// [`ConfigError`] for a buffer too small for an event, or a first
-    /// `group_seq` of 0.
+    /// [`ConfigError`] for a buffer too small for an event, a first
+    /// `group_seq` of 0, or a `capture` that is not the journal's.
     pub fn new(
         port: P,
         clock: C,
@@ -240,6 +253,12 @@ impl<P: Port, C: FnMut() -> u64> Gateway<P, C> {
     ) -> Result<Self, ConfigError> {
         if next_seq == 0 {
             return Err(ConfigError::FirstSeq);
+        }
+        if capture != sender.capture() {
+            return Err(ConfigError::Capture {
+                journal: sender.capture(),
+                given: capture,
+            });
         }
         // The largest event head with no payload, and its end: a message
         // with an empty payload and a trace extension (above a loss, a
@@ -510,6 +529,7 @@ impl<P: Port, C: FnMut() -> u64> Gateway<P, C> {
             strict: self.capture == Capture::Strict,
             deadlines: &mut self.deadlines,
             budget: self.observation_budget,
+            contract: self.sender.contract_version(),
         };
         self.delivered = true;
         handler.on_event(event, &mut effects);
@@ -546,7 +566,10 @@ impl<P: Port, C: FnMut() -> u64> Gateway<P, C> {
             .map_err(|_| GatewayError::Ended)?;
         // A strict journal ends at an incomplete event: nothing follows it.
         self.ended |= incomplete && self.capture == Capture::Strict;
-        Ok(Dispatched::Event { group_seq: seq })
+        Ok(Dispatched::Event {
+            group_seq: seq,
+            complete: !incomplete,
+        })
     }
 
     /// An event that cannot be recorded: strict refuses it; best effort
@@ -611,6 +634,7 @@ impl<P: Port, C: FnMut() -> u64> Gateway<P, C> {
             strict: self.capture == Capture::Strict,
             deadlines: &mut self.deadlines,
             budget: self.observation_budget,
+            contract: self.sender.contract_version(),
         };
         self.delivered = true;
         handler.on_event(event, &mut effects);
@@ -703,6 +727,8 @@ struct Recording<'a, P: Port> {
     deadlines: &'a mut [Option<u64>],
     /// Observations recorded per event at most.
     budget: u32,
+    /// The journal's capture contract.
+    contract: u16,
 }
 
 impl<P: Port> Recording<'_, P> {
@@ -730,13 +756,14 @@ impl<P: Port> Recording<'_, P> {
         (self.recording && !self.incomplete).then_some(self.index)
     }
 
-    /// Appends `record` as the next observation; one that does not fit
-    /// ends the event incomplete.
+    /// Appends `record` as the next observation; one that does not fit, or
+    /// that the journal's capture contract does not hold (an aborted offer
+    /// under contract 1), ends the event incomplete.
     fn push(&mut self, record: &GroupRecord<'_>) {
         if !self.recording || self.incomplete {
             return;
         }
-        if self.index >= self.budget {
+        if self.index >= self.budget || !record.in_contract(self.contract) {
             self.incomplete = true;
             return;
         }
@@ -965,31 +992,47 @@ impl<P: Port> Effects for Recording<'_, P> {
         self.timer(timer, deadline, TimerAction::Cancel);
     }
 
-    fn external(&mut self, kind: u32, read: &mut dyn FnMut(&mut [u8]) -> usize) -> &[u8] {
-        let length = read(self.scratch).min(self.scratch.len());
-        if self.admit(EXTERNAL.checked_add(length))
-            && let Some(index) = self.next_index()
-        {
-            let value = self.scratch.get(..length).unwrap_or_default();
-            let record = GroupRecord::ExternalObservation(ExternalObservation {
+    fn external(
+        &mut self,
+        kind: u32,
+        max: u16,
+        read: &mut dyn FnMut(&mut [u8]) -> usize,
+    ) -> External<'_> {
+        let max = usize::from(max);
+        // Strict capture: room for the longest value first, so a value that
+        // was read is recorded.
+        if !self.admit(EXTERNAL.checked_add(max)) {
+            return External::Refused;
+        }
+        // Taken out for the call, so that `push` can borrow the rest; the
+        // scratch holds any `max` (`MAX_INLINE` bytes).
+        let scratch = core::mem::take(&mut self.scratch);
+        // Zeroed: an earlier call's bytes, recorded or not, are not this
+        // value's.
+        let length = scratch.get_mut(..max).map(|room| {
+            room.fill(0);
+            read(room)
+        });
+        let value = length
+            .filter(|length| *length <= max)
+            .and_then(|length| scratch.get(..length));
+        if let Some(value) = value {
+            self.push(&GroupRecord::ExternalObservation(ExternalObservation {
                 group_seq: self.seq,
-                index,
+                index: self.index,
                 kind,
                 value,
-            });
-            let encoded = self
-                .buffer
-                .get_mut(self.length..self.limit)
-                .and_then(|room| record.encode(room).ok());
-            let total = encoded.and_then(|written| self.length.checked_add(written));
-            match (total, index.checked_add(1)) {
-                (Some(total), Some(next)) => {
-                    self.length = total;
-                    self.index = next;
-                }
-                _ => self.incomplete = true,
-            }
+            }));
+        } else {
+            self.incomplete = true;
         }
-        self.scratch.get(..length).unwrap_or_default()
+        let admitted = self.recording && !self.incomplete;
+        let length = value.map(<[u8]>::len);
+        self.scratch = scratch;
+        match length.and_then(|length| self.scratch.get(..length)) {
+            Some(value) if admitted => External::Admitted(value),
+            Some(value) if !self.strict => External::Unrecorded(value),
+            _ => External::Refused,
+        }
     }
 }

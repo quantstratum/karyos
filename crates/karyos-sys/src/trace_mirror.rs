@@ -32,14 +32,23 @@
 //! - **The record ring**: a [`crate::diag_ring`] of observation records
 //!   (journal number, journal sequence, payload), with the error log's
 //!   seqlock, boundary and overwrite rules.
+//! - **The realtime evidence** (ADR-0153, `trace-clocks.md`): a second
+//!   [`crate::diag_ring`] with a sequence and a boundary of its own, whose
+//!   records of [`EVIDENCE_WORDS`] words this module does not interpret,
+//!   and in the header the state of their collection.
 //!
 //! Layout (structure words): a header stride (table entries, words per
 //! entry, words per ring record, ring capacity, log entries, words per log
 //! entry, in word 6 the highest mirror sequence assigned so far, T7, and in
-//! word 7 the count of network journals refused, `trace-network.md` §5),
-//! then the log entries of [`LOG_ENTRY_WORDS`] words, then the
+//! word 7 the count of network journals refused, `trace-network.md` §5; in
+//! words 8 and 9 the capacity of the evidence ring and the words per record
+//! of it, in word 10 the [`EvidenceState`] code, in word 11 the hash of the
+//! host's boot and time namespace of ADR-0117, or 0), then the log entries of [`LOG_ENTRY_WORDS`] words, then the
 //! table entries of [`ENTRY_WORDS`] words, then the ring (its own header
-//! stride and records of [`MIRROR_RECORD_WORDS`] words).
+//! stride and records of [`MIRROR_RECORD_WORDS`] words), then the evidence
+//! ring (its own header stride and records of [`EVIDENCE_RECORD_WORDS`]
+//! words) and zero words up to a whole stride. Layout version 2 added the
+//! evidence.
 //!
 //! | Entry word | Field |
 //! | --- | --- |
@@ -82,7 +91,7 @@
 //! | 7 to 30 | Noted pairs: publisher journal number, its attempted count when the subscriber journal ended |
 //! | 31 | Lane of its publication, below 4 |
 //!
-//! The wire ids of word 4 leave the layout version at 1: a reader that does
+//! The wire ids of word 4 did not change the layout version: a reader that does
 //! not know their flag reads the entry as before, with no join, because
 //! word 4 counts only under the join flag, which a publisher journal never
 //! sets. That matters between builds of one admission version: tools of
@@ -118,8 +127,13 @@ pub const MIRROR_RANGES: usize = 8;
 /// Payload words a ring record holds; a mirrored journal's records have at
 /// most this many.
 pub const MAX_MIRROR_PAYLOAD: usize = MIRROR_RECORD_WORDS - FIELDS - 3;
-/// Layout version of the trace mirror's structure.
-pub const MIRROR_LAYOUT_VERSION: u64 = 1;
+/// Words of one realtime evidence record, without its ring words.
+pub const EVIDENCE_WORDS: usize = 19;
+/// Words of one evidence ring record.
+pub const EVIDENCE_RECORD_WORDS: usize = FIELDS + EVIDENCE_WORDS;
+/// Layout version of the trace mirror's structure: 2 since the realtime
+/// evidence (ADR-0153).
+pub const MIRROR_LAYOUT_VERSION: u64 = 2;
 
 /// Header words.
 const HEADER_ENTRIES: usize = 0;
@@ -133,6 +147,13 @@ const HEADER_SEQUENCE: usize = 6;
 /// Header word of the count of network journals refused
 /// (`trace-network.md` §5).
 const HEADER_NETWORK_REFUSED: usize = 7;
+/// Header words of the evidence ring's capacity and words per record.
+const HEADER_EVIDENCE_CAPACITY: usize = 8;
+const HEADER_EVIDENCE_WORDS: usize = 9;
+/// Header word of the [`EvidenceState`] code.
+const HEADER_EVIDENCE_STATE: usize = 10;
+/// Header word of the boot and time namespace hash.
+const HEADER_EVIDENCE_HOST: usize = 11;
 /// Entry word of the drop ranges.
 const RANGES: usize = 20;
 /// Entry word of the mirror sequence.
@@ -176,7 +197,56 @@ const _: () = assert!(PAIRS + MAX_RECYCLE_PAIRS * 2 <= LOG_ENTRY_WORDS);
 const _: () = assert!(ENTRY_SEQUENCE >= RANGES + MIRROR_RANGES * RANGE_FIELDS);
 const _: () = assert!(ENTRY_SEQUENCE < ENTRY_WORDS && LOG_SEQUENCE < PAIRS);
 const _: () = assert!(ENTRY_LANE < ENTRY_NET_DRIVER && ENTRY_RESERVED < ENTRY_WORDS);
-const _: () = assert!(HEADER_NETWORK_REFUSED < STRIDE_WORDS);
+const _: () = assert!(HEADER_EVIDENCE_HOST < STRIDE_WORDS);
+
+/// The state of the realtime evidence's collection (ADR-0153), in header
+/// word 10.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EvidenceState {
+    /// Later records can come.
+    Running,
+    /// The driver ended in order: no later record comes, and every record
+    /// was written before this state.
+    Ended,
+    /// The driver's platform cannot give the evidence: there are no records.
+    Unsupported,
+    /// The driver could not learn of clock sets: there are no records.
+    NoDetector,
+}
+
+impl EvidenceState {
+    /// The word that states it.
+    #[must_use]
+    pub const fn code(self) -> u64 {
+        match self {
+            Self::Running => 1,
+            Self::Ended => 2,
+            Self::Unsupported => 3,
+            Self::NoDetector => 4,
+        }
+    }
+
+    /// The state of a word; `None` for one this build does not know.
+    #[must_use]
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::Running),
+            2 => Some(Self::Ended),
+            3 => Some(Self::Unsupported),
+            4 => Some(Self::NoDetector),
+            _ => None,
+        }
+    }
+}
+
+/// One record of the realtime evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvidenceRecord<'a> {
+    /// Its number: from 0, dense.
+    pub seq: u64,
+    /// Its words, whose meaning is in `karyos_protocol::realtime`.
+    pub words: &'a [u64; EVIDENCE_WORDS],
+}
 
 /// The state of a journal in the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -859,7 +929,7 @@ pub struct MirrorRecord<'a> {
 }
 
 /// The sizes of a mirror of `entries` table entries, `log` recycle log
-/// entries and a ring of `capacity` records.
+/// entries, a ring of `capacity` records and one of `evidence` records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Geometry {
     /// Structure words.
@@ -868,18 +938,31 @@ struct Geometry {
     table: usize,
     /// Word of the ring's header.
     ring: usize,
+    /// Word of the evidence ring's header.
+    evidence: usize,
+    /// The word after the evidence ring. Its records are no whole stride, and
+    /// a region is, so up to 15 words of zero follow it.
+    evidence_end: usize,
 }
 
 /// The [`Geometry`] of a mirror; `None` on overflow or a zero size.
-fn geometry(entries: usize, log: usize, capacity: usize) -> Option<Geometry> {
-    if entries == 0 || log == 0 || capacity == 0 {
+fn geometry(entries: usize, log: usize, capacity: usize, evidence: usize) -> Option<Geometry> {
+    if entries == 0 || log == 0 || capacity == 0 || evidence == 0 {
         return None;
     }
     let table = STRIDE_WORDS.checked_add(log.checked_mul(LOG_ENTRY_WORDS)?)?;
     let ring = table.checked_add(entries.checked_mul(ENTRY_WORDS)?)?;
-    let total = ring.checked_add(ring_words(capacity, MIRROR_RECORD_WORDS)?)?;
+    let after = ring.checked_add(ring_words(capacity, MIRROR_RECORD_WORDS)?)?;
+    let evidence_end = after.checked_add(ring_words(evidence, EVIDENCE_RECORD_WORDS)?)?;
+    let total = evidence_end.checked_next_multiple_of(STRIDE_WORDS)?;
     total.checked_mul(WORD_BYTES)?;
-    Some(Geometry { total, table, ring })
+    Some(Geometry {
+        total,
+        table,
+        ring,
+        evidence: after,
+        evidence_end,
+    })
 }
 
 /// The first word of slot `index` of `count` slots of `words` words from
@@ -901,19 +984,32 @@ pub struct TraceMirror {
 }
 
 impl TraceMirror {
-    fn new(store: Store, entries: usize, log: usize, capacity: usize) -> Result<Self, SysError> {
+    fn new(
+        store: Store,
+        entries: usize,
+        log: usize,
+        capacity: usize,
+        evidence: usize,
+    ) -> Result<Self, SysError> {
         let invalid = SysError::InvalidRegion { address: 0, len: 0 };
-        let geometry = geometry(entries, log, capacity).ok_or(invalid)?;
-        let ring = geometry.ring;
+        let geometry = geometry(entries, log, capacity, evidence).ok_or(invalid)?;
         let words = store.words();
         if words.len() != geometry.total {
             return Err(invalid);
         }
-        // The ring's header first, then the mirror's.
+        // The rings' headers first, then the mirror's.
         RingWriter::create(
-            words.get(ring..).ok_or(invalid)?,
+            words.get(geometry.ring..geometry.evidence).ok_or(invalid)?,
             capacity,
             MIRROR_RECORD_WORDS,
+        )
+        .ok_or(invalid)?;
+        RingWriter::create(
+            words
+                .get(geometry.evidence..geometry.evidence_end)
+                .ok_or(invalid)?,
+            evidence,
+            EVIDENCE_RECORD_WORDS,
         )
         .ok_or(invalid)?;
         for (index, value) in [
@@ -923,6 +1019,8 @@ impl TraceMirror {
             (HEADER_CAPACITY, capacity),
             (HEADER_LOG_ENTRIES, log),
             (HEADER_LOG_WORDS, LOG_ENTRY_WORDS),
+            (HEADER_EVIDENCE_CAPACITY, evidence),
+            (HEADER_EVIDENCE_WORDS, EVIDENCE_RECORD_WORDS),
         ] {
             words
                 .get(index)
@@ -939,9 +1037,42 @@ impl TraceMirror {
 
     fn ring(&self) -> Option<RingWriter<'_>> {
         RingWriter::resume(
-            self.store.words().get(self.geometry.ring..)?,
+            self.store
+                .words()
+                .get(self.geometry.ring..self.geometry.evidence)?,
             MIRROR_RECORD_WORDS,
         )
+    }
+
+    /// Appends one record of the realtime evidence; reports the record it
+    /// overwrote when that ring was full. `None` once its numbers are
+    /// exhausted.
+    pub fn append_evidence(&mut self, words: &[u64; EVIDENCE_WORDS]) -> Option<Appended> {
+        RingWriter::resume(
+            self.store
+                .words()
+                .get(self.geometry.evidence..self.geometry.evidence_end)?,
+            EVIDENCE_RECORD_WORDS,
+        )?
+        .append(words)
+    }
+
+    /// States the evidence's collection, with Release: a reader that loads
+    /// [`EvidenceState::Ended`] (Acquire) before it scans the evidence finds
+    /// every record appended before this call, or its loss.
+    pub fn set_evidence_state(&mut self, state: EvidenceState) {
+        if let Some(word) = self.store.words().get(HEADER_EVIDENCE_STATE) {
+            word.store(state.code(), Ordering::Release);
+        }
+    }
+
+    /// States the hash of the host's boot and time namespace (ADR-0117,
+    /// point 3), or 0 when it cannot be read: where the evidence comes from,
+    /// for people and logs. No conversion depends on it.
+    pub fn set_evidence_host(&mut self, hash: u64) {
+        if let Some(word) = self.store.words().get(HEADER_EVIDENCE_HOST) {
+            word.store(hash, Ordering::Release);
+        }
     }
 
     /// Table entries.
@@ -1138,29 +1269,42 @@ fn write_seqlocked(words: &[AtomicU64], values: &[u64]) {
 }
 
 /// Creates a trace mirror of `entries` table entries, `log` recycle log
-/// entries and `capacity` ring records on the heap.
+/// entries, `capacity` ring records and `evidence` realtime evidence records
+/// on the heap.
 ///
 /// # Errors
 ///
 /// [`SysError::InvalidRegion`] for a zero or oversized size.
-pub fn trace_mirror(entries: usize, log: usize, capacity: usize) -> Result<TraceMirror, SysError> {
-    let geometry =
-        geometry(entries, log, capacity).ok_or(SysError::InvalidRegion { address: 0, len: 0 })?;
+pub fn trace_mirror(
+    entries: usize,
+    log: usize,
+    capacity: usize,
+    evidence: usize,
+) -> Result<TraceMirror, SysError> {
+    let geometry = geometry(entries, log, capacity, evidence)
+        .ok_or(SysError::InvalidRegion { address: 0, len: 0 })?;
     TraceMirror::new(
         Store::Heap(HeapWords::zeroed(geometry.total)?),
         entries,
         log,
         capacity,
+        evidence,
     )
 }
 
 /// Bytes of a trace mirror region's structure for `entries` table entries,
-/// a recycle log of `log` entries and `capacity` records (R-CORE-34): the
-/// size it is created with, after the region header.
+/// a recycle log of `log` entries, `capacity` records and `evidence` realtime
+/// evidence records (R-CORE-34): the size it is created with, after the region
+/// header.
 #[cfg(target_os = "linux")]
 #[must_use]
-pub fn structure_length(entries: usize, log: usize, capacity: usize) -> Option<usize> {
-    geometry(entries, log, capacity)?
+pub fn structure_length(
+    entries: usize,
+    log: usize,
+    capacity: usize,
+    evidence: usize,
+) -> Option<usize> {
+    geometry(entries, log, capacity, evidence)?
         .total
         .checked_mul(WORD_BYTES)
 }
@@ -1179,6 +1323,7 @@ pub fn trace_mirror_in(
     entries: usize,
     log: usize,
     capacity: usize,
+    evidence: usize,
 ) -> Result<TraceMirror, SysError> {
     let invalid = SysError::InvalidRegion { address: 0, len: 0 };
     let mapped = crate::ipc::Region::create_driver_only(crate::ipc::RegionRecord {
@@ -1187,9 +1332,9 @@ pub fn trace_mirror_in(
         kind: crate::ipc::RegionKind::TraceMirror,
         generation: 0,
         layout: MIRROR_LAYOUT_VERSION,
-        structure_length: structure_length(entries, log, capacity).ok_or(invalid)?,
+        structure_length: structure_length(entries, log, capacity, evidence).ok_or(invalid)?,
     })?;
-    TraceMirror::new(Store::Mapped(mapped), entries, log, capacity)
+    TraceMirror::new(Store::Mapped(mapped), entries, log, capacity, evidence)
 }
 
 /// A reader of a trace mirror: the driver's own, or a tool's over a
@@ -1239,6 +1384,8 @@ impl TraceMirrorReader {
             Some(capacity),
             Some(log),
             Some(LOG_ENTRY_WORDS),
+            Some(evidence),
+            Some(EVIDENCE_RECORD_WORDS),
         ) = (
             header(HEADER_ENTRIES),
             header(HEADER_ENTRY_WORDS),
@@ -1246,14 +1393,16 @@ impl TraceMirrorReader {
             header(HEADER_CAPACITY),
             header(HEADER_LOG_ENTRIES),
             header(HEADER_LOG_WORDS),
+            header(HEADER_EVIDENCE_CAPACITY),
+            header(HEADER_EVIDENCE_WORDS),
         )
         else {
             return Err(invalid);
         };
-        if structure_length(entries, log, capacity) != Some(record.structure_length) {
+        if structure_length(entries, log, capacity, evidence) != Some(record.structure_length) {
             return Err(invalid);
         }
-        let geometry = geometry(entries, log, capacity).ok_or(invalid)?;
+        let geometry = geometry(entries, log, capacity, evidence).ok_or(invalid)?;
         Ok(Self {
             store: Arc::new(Store::ReadOnly(region)),
             entries,
@@ -1294,6 +1443,65 @@ impl TraceMirrorReader {
         let value = self.store.load(HEADER_NETWORK_REFUSED).unwrap_or(0);
         fence(Ordering::Acquire);
         value
+    }
+
+    /// The state of the realtime evidence's collection, loaded with Acquire;
+    /// `None` before the driver stated one and for a code this build does not
+    /// know. A reader that loads it before it scans the evidence and finds
+    /// [`EvidenceState::Ended`] then has every record there will be, or its
+    /// loss. Loaded after the scan it can say so of a record not yet read.
+    #[must_use]
+    pub fn evidence_state(&self) -> Option<EvidenceState> {
+        let code = self.store.load(HEADER_EVIDENCE_STATE)?;
+        fence(Ordering::Acquire);
+        EvidenceState::from_code(code)
+    }
+
+    /// The hash of the host's boot and time namespace that the driver
+    /// stated, or 0 when it could not read them.
+    #[must_use]
+    pub fn evidence_host(&self) -> u64 {
+        let value = self.store.load(HEADER_EVIDENCE_HOST).unwrap_or(0);
+        fence(Ordering::Acquire);
+        value
+    }
+
+    fn evidence_ring(&self) -> Option<RingReader<impl Fn(usize) -> Option<u64> + '_>> {
+        let offset = self.geometry.evidence;
+        RingReader::new(
+            move |index| self.store.load(offset.checked_add(index)?),
+            EVIDENCE_RECORD_WORDS,
+        )
+    }
+
+    /// The evidence ring's retained range.
+    #[must_use]
+    pub fn evidence_bounds(&self) -> Option<Bounds> {
+        self.evidence_ring()?.bounds()
+    }
+
+    /// Scans the realtime evidence from `cursor`, delivering at most `max`
+    /// records in order (see [`crate::diag_ring::scan_at_most`]). Its cursor
+    /// is not that of [`Self::scan`].
+    pub fn scan_evidence(
+        &self,
+        cursor: &mut u64,
+        max: u64,
+        mut deliver: impl FnMut(EvidenceRecord<'_>),
+    ) -> Scan {
+        let Some(reader) = self.evidence_ring() else {
+            return Scan {
+                overwritten: 0,
+                delivered: 0,
+                stopped: Some(crate::diag_ring::ScanStop::Busy),
+            };
+        };
+        let mut buffer = [0u64; EVIDENCE_WORDS];
+        scan_at_most(&reader, cursor, &mut buffer, max, |seq, fields| {
+            if let Some(words) = fields.first_chunk() {
+                deliver(EvidenceRecord { seq, words });
+            }
+        })
     }
 
     /// Reads table entry `index` under its seqlock, with a bounded number
@@ -1485,7 +1693,7 @@ mod tests {
 
     #[test]
     fn entries_round_trip_and_free_entries_read_free() {
-        let mut mirror = trace_mirror(3, 1, 4).unwrap();
+        let mut mirror = trace_mirror(3, 1, 4, 4).unwrap();
         let reader = mirror.reader();
         assert_eq!(reader.entries(), 3);
         assert_eq!(reader.entry(0), EntryRead::Free);
@@ -1535,7 +1743,7 @@ mod tests {
     #[test]
     fn the_mirror_sequence_has_its_own_words() {
         assert_eq!(MAX_RECYCLE_PAIRS, 12);
-        let mut mirror = trace_mirror(1, 1, 4).unwrap();
+        let mut mirror = trace_mirror(1, 1, 4, 4).unwrap();
         assert!(mirror.write_entry(0, Some(&entry(5))));
         let full = recycled(9, MAX_RECYCLE_PAIRS);
         assert!(mirror.write_log(0, Some(&full)));
@@ -1590,7 +1798,7 @@ mod tests {
     /// by its flag (`trace-network.md` §5).
     #[test]
     fn network_entries_round_trip_with_their_facts() {
-        let mut mirror = trace_mirror(2, 1, 4).unwrap();
+        let mut mirror = trace_mirror(2, 1, 4, 4).unwrap();
         let reader = mirror.reader();
         let sender = network(5, JournalKind::NetworkSender);
         assert!(mirror.write_entry(0, Some(&sender)));
@@ -1633,7 +1841,7 @@ mod tests {
     /// and read as free by the reader.
     #[test]
     fn entries_that_break_their_kind_are_refused_on_both_sides() {
-        let mut mirror = trace_mirror(1, 1, 4).unwrap();
+        let mut mirror = trace_mirror(1, 1, 4, 4).unwrap();
         let reader = mirror.reader();
         let mut facts = entry(1);
         facts.network = network(1, JournalKind::NetworkSender).network;
@@ -1695,7 +1903,7 @@ mod tests {
     /// wraps.
     #[test]
     fn refused_network_journals_are_counted_in_header_word_7() {
-        let mut mirror = trace_mirror(1, 1, 4).unwrap();
+        let mut mirror = trace_mirror(1, 1, 4, 4).unwrap();
         let reader = mirror.reader();
         assert_eq!(reader.network_journals_refused(), 0);
         for _ in 0..3 {
@@ -1714,7 +1922,7 @@ mod tests {
     /// lane of 4 or more) read as free, never as a value.
     #[test]
     fn unknown_codes_read_free() {
-        let mut mirror = trace_mirror(1, 1, 4).unwrap();
+        let mut mirror = trace_mirror(1, 1, 4, 4).unwrap();
         let table = mirror.geometry.table;
         for (word, value) in [(16, 5), (16, 0), (18, 3), (69, 4), (69, 1 << 8)] {
             mirror.write_entry(0, Some(&entry(1)));
@@ -1728,7 +1936,7 @@ mod tests {
     /// is never read as a value, and the log sits apart from the table.
     #[test]
     fn recycle_log_entries_round_trip() {
-        let mut mirror = trace_mirror(2, 2, 4).unwrap();
+        let mut mirror = trace_mirror(2, 2, 4, 4).unwrap();
         let reader = mirror.reader();
         assert_eq!(reader.log_entries(), 2);
         assert_eq!(mirror.log_entries(), 2);
@@ -1787,7 +1995,7 @@ mod tests {
 
     #[test]
     fn a_busy_entry_is_never_read_as_a_value() {
-        let mut mirror = trace_mirror(1, 1, 4).unwrap();
+        let mut mirror = trace_mirror(1, 1, 4, 4).unwrap();
         mirror.write_entry(0, Some(&entry(1)));
         let version = &mirror.store.words()[mirror.geometry.table];
         let even = version.load(Ordering::Relaxed);
@@ -1799,7 +2007,7 @@ mod tests {
 
     #[test]
     fn records_are_scanned_with_their_journal_and_overwrites_proven() {
-        let mut mirror = trace_mirror(1, 1, 2).unwrap();
+        let mut mirror = trace_mirror(1, 1, 2, 4).unwrap();
         let reader = mirror.reader();
         assert_eq!(mirror.append(4, 0, &[1, 2, 3]).unwrap().seq, 0);
         assert!(mirror.append(4, 1, &[0; MAX_MIRROR_PAYLOAD + 1]).is_none());
@@ -1851,7 +2059,7 @@ mod tests {
         let words = publisher(11, Some(WIRE)).encode();
         assert_eq!(words[4], 0x0000_0007_FFFF_FC17);
         assert_eq!(words[3] >> 8 & 0xFF, 0b1_1110, "wire ids, and no join");
-        let mut mirror = trace_mirror(1, 1, 2).unwrap();
+        let mut mirror = trace_mirror(1, 1, 2, 4).unwrap();
         let reader = mirror.reader();
         let zero = WireIds {
             stream_id: 0,
@@ -1879,7 +2087,7 @@ mod tests {
     /// journal's whole.
     #[test]
     fn wire_ids_are_a_publisher_journals_only() {
-        let mut mirror = trace_mirror(1, 1, 2).unwrap();
+        let mut mirror = trace_mirror(1, 1, 2, 4).unwrap();
         let subscriber = JournalEntry {
             join: None,
             wire: Some(WIRE),
@@ -1942,8 +2150,8 @@ mod tests {
         );
     }
 
-    /// The layout version stays 1 because a decoder built before the wire
-    /// ids reads an entry with them as the entry without them. This checks
+    /// The wire ids did not change the layout version, because a decoder built
+    /// before them reads an entry with them as the entry without them. This checks
     /// the words only, not such a decoder, whose rules for the words the ids
     /// touch are: a join only under the join flag, unknown flags ignored,
     /// words 70 to 79 zero for a client journal.
@@ -1962,23 +2170,137 @@ mod tests {
         assert_eq!(with[3] >> 8 & 1, 0);
         // The words that reader refuses when nonzero stay zero.
         assert!(with[70..].iter().all(|word| *word == 0));
-        assert_eq!(MIRROR_LAYOUT_VERSION, 1);
+    }
+
+    /// ADR-0153: the evidence section changed the layout.
+    #[test]
+    fn the_layout_version_is_two() {
+        assert_eq!(MIRROR_LAYOUT_VERSION, 2);
+    }
+
+    /// The evidence of `mirror` from `cursor`: numbers and first words.
+    fn evidence(reader: &TraceMirrorReader, cursor: &mut u64) -> (Vec<(u64, u64)>, Scan) {
+        let mut found = Vec::new();
+        let scan = reader.scan_evidence(cursor, u64::MAX, |record| {
+            assert!(record.words.iter().all(|word| *word == record.words[0]));
+            found.push((record.seq, record.words[0]));
+        });
+        (found, scan)
+    }
+
+    /// The two rings share neither a record, a number nor a cursor, at the
+    /// smallest sizes, where they are next to each other.
+    #[test]
+    fn the_evidence_and_the_records_are_apart() {
+        let mut mirror = trace_mirror(1, 1, 1, 2).unwrap();
+        let reader = mirror.reader();
+        assert_eq!(evidence(&reader, &mut 0).0, []);
+        mirror.append(11, 0, &[42]).unwrap();
+        for value in [7, 8] {
+            let appended = mirror.append_evidence(&[value; EVIDENCE_WORDS]).unwrap();
+            assert_eq!(appended.overwrote, None);
+        }
+        assert_eq!(reader.bounds(), Some(Bounds { first: 0, next: 1 }));
+        assert_eq!(reader.evidence_bounds(), Some(Bounds { first: 0, next: 2 }));
+        assert_eq!(evidence(&reader, &mut 0).0, [(0, 7), (1, 8)]);
+        for sequence in 1..9 {
+            mirror
+                .append(11, sequence, &[u64::MAX; MAX_MIRROR_PAYLOAD])
+                .unwrap();
+        }
+        assert_eq!(evidence(&reader, &mut 0).0, [(0, 7), (1, 8)]);
+        mirror.append_evidence(&[u64::MAX; EVIDENCE_WORDS]).unwrap();
+        let mut records = Vec::new();
+        reader.scan(&mut 0, |record| {
+            records.push((record.seq, record.payload.len()))
+        });
+        assert_eq!(records, [(8, MAX_MIRROR_PAYLOAD)]);
+    }
+
+    /// A slow reader is told how many records it lost, and reads on with the
+    /// numbers they have.
+    #[test]
+    fn a_slow_reader_of_the_evidence_is_told_its_loss() {
+        let mut mirror = trace_mirror(1, 1, 1, 3).unwrap();
+        let reader = mirror.reader();
+        let mut cursor = 0;
+        mirror.append_evidence(&[0; EVIDENCE_WORDS]).unwrap();
+        assert_eq!(evidence(&reader, &mut cursor).0, [(0, 0)]);
+        for value in 1..=6 {
+            mirror.append_evidence(&[value; EVIDENCE_WORDS]).unwrap();
+        }
+        let (found, scan) = evidence(&reader, &mut cursor);
+        assert_eq!(scan.overwritten, 3);
+        assert_eq!(found, [(4, 4), (5, 5), (6, 6)]);
+        assert_eq!(cursor, 7);
+        // At most `max` records, from the one left.
+        let mut cursor = 4;
+        let scan = reader.scan_evidence(&mut cursor, 2, |_| {});
+        assert_eq!((scan.delivered, cursor), (2, 6));
+    }
+
+    #[test]
+    fn the_evidence_states_its_collection_and_its_host() {
+        let mut mirror = trace_mirror(1, 1, 1, 1).unwrap();
+        let reader = mirror.reader();
+        // Before the driver states one, and a code of a later build.
+        assert_eq!(reader.evidence_state(), None);
+        assert_eq!(EvidenceState::from_code(5), None);
+        for (state, code) in [
+            (EvidenceState::Running, 1),
+            (EvidenceState::Ended, 2),
+            (EvidenceState::Unsupported, 3),
+            (EvidenceState::NoDetector, 4),
+        ] {
+            mirror.set_evidence_state(state);
+            assert_eq!(reader.evidence_state(), Some(state));
+            assert_eq!(state.code(), code);
+        }
+        assert_eq!(reader.evidence_host(), 0);
+        mirror.set_evidence_host(99);
+        assert_eq!(reader.evidence_host(), 99);
+        assert_eq!(reader.assigned_sequence(), 0);
+        assert_eq!(reader.network_journals_refused(), 0);
     }
 
     #[test]
     fn sizes_are_checked() {
-        assert!(trace_mirror(0, 1, 4).is_err());
-        assert!(trace_mirror(4, 0, 4).is_err());
-        assert!(trace_mirror(4, 1, 0).is_err());
-        assert!(trace_mirror(usize::MAX / 2, 1, 4).is_err());
-        assert!(trace_mirror(1, usize::MAX / 2, 4).is_err());
+        assert!(trace_mirror(0, 1, 4, 4).is_err());
+        assert!(trace_mirror(4, 0, 4, 4).is_err());
+        assert!(trace_mirror(4, 1, 0, 4).is_err());
+        assert!(trace_mirror(usize::MAX / 2, 1, 4, 4).is_err());
+        assert!(trace_mirror(1, usize::MAX / 2, 4, 4).is_err());
+        assert!(trace_mirror(4, 1, 4, 0).is_err());
+        assert!(trace_mirror(4, 1, 4, usize::MAX / 2).is_err());
         // The log comes first, then the table, then the ring.
-        let geometry = geometry(3, 2, 4).unwrap();
+        let geometry = geometry(3, 2, 4, 5).unwrap();
         assert_eq!(geometry.table, STRIDE_WORDS + 2 * LOG_ENTRY_WORDS);
         assert_eq!(geometry.ring, geometry.table + 3 * ENTRY_WORDS);
         assert_eq!(
-            geometry.total,
+            geometry.evidence,
             geometry.ring + ring_words(4, MIRROR_RECORD_WORDS).unwrap()
+        );
+        assert_eq!(
+            geometry.evidence_end,
+            geometry.evidence + ring_words(5, EVIDENCE_RECORD_WORDS).unwrap()
+        );
+        assert_eq!(geometry.total, geometry.evidence_end + 7);
+        for (entries, log, capacity, evidence) in
+            [(0, 1, 1, 1), (1, 0, 1, 1), (1, 1, 0, 1), (1, 1, 1, 0)]
+        {
+            assert_eq!(super::geometry(entries, log, capacity, evidence), None);
+        }
+        // A shared region is whole strides, whatever the capacity.
+        for evidence in 1..40 {
+            let geometry = super::geometry(1, 1, 1, evidence).unwrap();
+            assert!(geometry.total.is_multiple_of(STRIDE_WORDS), "{evidence}");
+            assert!(geometry.total - geometry.evidence_end < STRIDE_WORDS);
+            assert!(trace_mirror(1, 1, 1, evidence).is_ok(), "{evidence}");
+        }
+        // What the default of 4096 records takes.
+        assert_eq!(
+            ring_words(4096, EVIDENCE_RECORD_WORDS).unwrap() * WORD_BYTES,
+            688_256
         );
     }
 
@@ -1988,10 +2310,13 @@ mod tests {
     fn a_tool_reads_the_mirror_read_only() {
         use crate::ipc::{ReadOnlyRegion, RegionKind, SealProfile};
 
-        let mut mirror = trace_mirror_in(5, 3, 2, 2, 8).unwrap();
+        let mut mirror = trace_mirror_in(5, 3, 2, 2, 8, 4).unwrap();
         mirror.write_entry(0, Some(&entry(11)));
         mirror.write_log(1, Some(&recycled(12, 2)));
         mirror.append(11, 0, &[42]).unwrap();
+        mirror.append_evidence(&[7; EVIDENCE_WORDS]).unwrap();
+        mirror.set_evidence_state(EvidenceState::Ended);
+        mirror.set_evidence_host(99);
         let region = mirror.region().unwrap();
         let fd = region.read_only_descriptor().unwrap();
         let read_only =
@@ -2003,6 +2328,18 @@ mod tests {
         let mut payloads = Vec::new();
         reader.scan(&mut 0, |record| payloads.push(record.payload.to_vec()));
         assert_eq!(payloads, vec![vec![42]]);
+        assert_eq!(reader.evidence_state(), Some(EvidenceState::Ended));
+        assert_eq!(reader.evidence_host(), 99);
+        assert_eq!(evidence(&reader, &mut 0).0, [(0, 7)]);
+        // The layout before the evidence is refused, whatever its size.
+        let fd = region.read_only_descriptor().unwrap();
+        let mut record = region.record();
+        record.layout = 1;
+        assert!(
+            ReadOnlyRegion::attach(fd, record, SealProfile::DriverOnly)
+                .and_then(TraceMirrorReader::attach_read_only)
+                .is_err()
+        );
         // Another kind's reader refuses it.
         let fd = region.read_only_descriptor().unwrap();
         let mut record = region.record();

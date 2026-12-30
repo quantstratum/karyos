@@ -439,3 +439,35 @@ fn a_proposal_is_not_accepted_on_the_entry_of_a_write_with_its_bytes() {
 fn an_empty_proposal_is_not_accepted_on_another_empty_writes_entry() {
     let _ = the_second_of_two_writes_at_the_budget(b"", b"");
 }
+
+/// A write refused undecided can be appended in the call of the next one.
+/// `received` then still names the next one's own entry, also when both
+/// carry the same bytes, as a client's retry does (karyos#1722).
+#[test]
+fn an_accepted_proposal_is_told_its_index_after_an_undecided_one() {
+    for (first, second) in [(b"first", b"after"), (b"retry", b"retry")] {
+        let mut mini = Mini::new();
+        mini.run(100);
+        let leader = mini.leader(None).unwrap();
+        let index = usize::try_from(leader).unwrap();
+        assert_eq!(mini.propose(leader, b"settled"), Ok(()));
+        mini.run(20);
+        let before = mini.core(leader).received().unwrap();
+
+        mini.cores[index].set_pump_budget(1);
+        assert_eq!(mini.propose(leader, first), NO_LEADER);
+        assert_eq!(mini.core(leader).undecided(), 1);
+        mini.cores[index].set_pump_budget(PUMP_BUDGET);
+        assert_eq!(mini.propose(leader, second), Ok(()));
+        let told = mini.core(leader).received().unwrap();
+        assert_eq!(told, before + 2);
+        mini.drive(leader);
+        let held = mini.logs[index]
+            .entries(before + 1..before + 3, u64::MAX)
+            .unwrap();
+        let payloads: Vec<&[u8]> = held.iter().map(|entry| &entry.payload[..]).collect();
+        assert_eq!(payloads, [&first[..], &second[..]]);
+        mini.run(100);
+        assert_eq!(mini.applied(second).0, 3);
+    }
+}

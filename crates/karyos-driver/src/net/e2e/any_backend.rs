@@ -5,6 +5,7 @@
 //! own, and the halves are not `Send`.
 
 use super::*;
+use crate::agents::control::CONTROL_QUEUE_DEPTH;
 use crate::agents::tests::any_backend::{Call, Device, Local, RepairFault, SlotFault};
 use crate::agents::{AgentCommand, AgentEvent, AgentKind, EndpointId};
 use crate::clock::SystemClock;
@@ -133,6 +134,91 @@ fn a_stream_goes_on_after_its_repair_queue_is_lost() {
             .map(|(value, _)| *value)
             .collect();
         assert_eq!(lost, [1], "{fault:?}");
+    }
+}
+
+/// karyos#1758: the publisher's backend is still at the reset of an endpoint on which a
+/// datagram is of unknown exposure. The sender has no half by then, and the close of
+/// the guard is not effective. It is once the reset ended, also if the endpoint then
+/// fails for good and never comes back.
+#[test]
+fn a_close_waits_for_the_reset_that_the_backend_has_not_finished() {
+    use karyos_sys::guard::Closed;
+
+    for mode in MODES {
+        for reopens in [true, false] {
+            let what = format!("{mode:?} {reopens}");
+            let backend = OsLocal::os();
+            let device = Arc::clone(&backend.device);
+            let mut a = over(backend, config(mode)).unwrap();
+            let mut b = over(OsLocal::os(), config(mode)).unwrap();
+            let _ = b
+                .add_network_subscription(10, &channel(ANY_PORT, true))
+                .unwrap();
+            let there = channel(bound(&b, 10), true);
+            let guard = a.add_guard("net").unwrap();
+            let _ = a.reopen_guard(guard, 1, 1).unwrap();
+            let mut lanes = aggregate(10, 3, 1);
+            lanes.stream.buffer.spare_slots = 4;
+            let guarded = crate::net::NetworkGuard {
+                guard,
+                messages: 2,
+                rate: None,
+            };
+            let publication = a
+                .add_guarded_network_publication(lanes, &there, guarded)
+                .unwrap();
+            // The queue of the lane opens with the session. The others are for controls.
+            let lanes = || {
+                let device = device.lock().unwrap();
+                let lanes = device
+                    .rooms
+                    .iter()
+                    .filter(|room| room.1 != CONTROL_QUEUE_DEPTH);
+                lanes.map(|room| room.0).collect::<Vec<_>>()
+            };
+            pump(&mut [&mut a, &mut b], |drivers| {
+                drivers[1].network_image(10, 3).is_some() && !lanes().is_empty()
+            });
+            let lane_queues = lanes();
+            assert_eq!(lane_queues.len(), 1, "{what}");
+            {
+                let mut device = device.lock().unwrap();
+                device.repairs = lane_queues;
+                device.repair_fault = Some(RepairFault::Unknown);
+                device.busy = Some((Call::Reset, Ok(())));
+            }
+            let mut lane = a
+                .publication(publication.lane(Lane::ZERO).unwrap())
+                .unwrap();
+            assert!(matches!(
+                lane.offer(&[1; 100]).unwrap(),
+                OfferOutcome::Accepted { .. }
+            ));
+            // Its publication asks for the reset, and the backend does not end it.
+            pump(&mut [&mut a, &mut b], |_| Device::asked(&device) > 0);
+            assert_eq!(device.lock().unwrap().faulted.len(), 1, "{what}");
+            let Closed::Now { epoch } = a.close_guard(guard, 2).unwrap() else {
+                panic!("{what}: not closed");
+            };
+            let state = |a: &mut LocalDriver| {
+                let ack = a.close_guard_ack(guard, epoch).unwrap();
+                assert_eq!(ack.senders.len(), 1, "{what}");
+                ack.effective()
+            };
+            let asked = Device::asked(&device);
+            pump(&mut [&mut a, &mut b], |drivers| {
+                assert_ne!(state(drivers[0]), Some(true), "{what}");
+                Device::asked(&device) > asked + 50
+            });
+            device.lock().unwrap().busy =
+                (!reopens).then_some((Call::Reopen, Err(OpenError::NoCapacity)));
+            pump(&mut [&mut a, &mut b], |drivers| {
+                state(drivers[0]) == Some(true)
+            });
+            let net = a.net.as_ref().unwrap();
+            assert_eq!(net.endpoints_failed(), u64::from(!reopens), "{what}");
+        }
     }
 }
 

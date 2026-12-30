@@ -407,6 +407,14 @@ fn tool_hellos_that_break_the_profile_are_refused() {
         raw_hello(&mut driver, &dir, &alpha8, None),
         refused(refusal::INCOMPATIBLE_VERSION)
     );
+    // An alpha.9 or alpha.10 tool (admission version 8) is refused before it
+    // maps the trace mirror, whose layout it does not know (karyos#1726:
+    // protocol 9).
+    let alpha10 = encode(&Message::ToolHello { version: 8 });
+    assert_eq!(
+        raw_hello(&mut driver, &dir, &alpha10, None),
+        refused(refusal::INCOMPATIBLE_VERSION)
+    );
     let hello = encode(&Message::ToolHello { version: VERSION });
     let pidfd = PidFd::of_self().unwrap();
     assert_eq!(
@@ -420,7 +428,7 @@ fn tool_hellos_that_break_the_profile_are_refused() {
         refused(refusal::PROFILE)
     );
     assert_eq!(driver.tools(), 0);
-    assert_eq!(hello_rejections(&driver, refusal::INCOMPATIBLE_VERSION), 3);
+    assert_eq!(hello_rejections(&driver, refusal::INCOMPATIBLE_VERSION), 4);
     assert_eq!(hello_rejections(&driver, refusal::PROFILE), 2);
 }
 
@@ -442,6 +450,58 @@ fn a_tool_notices_the_driver_exit() {
     }
     assert!(tool.driver_closed().unwrap());
     assert_eq!(tool.counters().capacity(), capacity);
+}
+
+/// A tool reads the driver's realtime evidence over its read-only mapping
+/// (karyos#1726, ADR-0153): the segments are of the instance it attached to,
+/// and its own reading of the clocks, taken in the time of one, agrees with it.
+#[test]
+fn a_tool_reads_the_realtime_evidence() {
+    use karyos_sys::trace_mirror::EvidenceState;
+    use karyos_trace::clocks::realtime::{RealtimeRecord, driver_monotonic, driver_realtime};
+
+    let _serial = serial();
+    let dir = dir("realtime");
+    let mut driver = driver(&dir, 4);
+    let tool = attach_serving(&mut driver, &dir).unwrap();
+    let mirror = tool.trace_mirror();
+    assert_eq!(mirror.evidence_state(), Some(EvidenceState::Running));
+    let mut own = Vec::new();
+    let start = Instant::now();
+    while mirror.evidence_bounds().unwrap().next < 2 {
+        assert!(start.elapsed() < Duration::from_secs(30), "no evidence");
+        let _ = driver.do_work().unwrap();
+        own.extend(karyos_sys::host_clock::monotonic_realtime_paired_read());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(driver);
+    assert_eq!(mirror.evidence_state(), Some(EvidenceState::Ended));
+    let id = tool.instance();
+    let instance = [(id >> 64) as u64, id as u64];
+    let mut segments = Vec::new();
+    let scan = mirror.scan_evidence(&mut 0, u64::MAX, |record| {
+        // Nobody sets the clock of a test host, but nothing forbids it: a gap
+        // is no error here.
+        if let Some(RealtimeRecord::Segment(segment)) = RealtimeRecord::decode(record.words) {
+            segments.push(segment);
+        }
+    });
+    assert_eq!((scan.overwritten, scan.stopped), (0, None));
+    let mut compared = 0;
+    for segment in &segments {
+        assert_eq!(segment.from, driver_monotonic(instance));
+        assert_eq!(segment.to, driver_realtime(instance, segment.to.epoch));
+        for (before, realtime, after) in &own {
+            if segment.valid_from <= *before && *after <= segment.valid_to {
+                let (low, high) = segment
+                    .convert(i128::from(*before), i128::from(*after))
+                    .unwrap();
+                assert!(low - 1 <= i128::from(*realtime) && i128::from(*realtime) <= high + 1);
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 0, "{segments:?}");
 }
 
 /// The read-only counters name the driver's process and show its liveness
@@ -549,7 +609,7 @@ impl Fake {
             client: karyos_sys::counters::client_counters_in(instance, 3, 4).unwrap(),
             errors: karyos_sys::diag::error_log_in(instance, 4, 8, 1).unwrap(),
             losses: karyos_sys::diag::loss_report_in(instance, 5, 8).unwrap(),
-            mirror: karyos_sys::trace_mirror::trace_mirror_in(instance, 6, 2, 1, 4).unwrap(),
+            mirror: karyos_sys::trace_mirror::trace_mirror_in(instance, 6, 2, 1, 4, 4).unwrap(),
             guards: karyos_sys::diag::guard_audit_in(instance, 7, 4).unwrap(),
         }
     }
@@ -920,6 +980,22 @@ fn a_bad_tool_bootstrap_rolls_back_with_every_descriptor_closed() {
                 );
             }),
             |error| matches!(error, AttachError::IncompatibleVersion { driver: Some(7) }),
+        ),
+        (
+            "version 8 ToolAdmitted (karyos#1726)",
+            Box::new(move |socket, fake| {
+                offer(
+                    socket.as_fd(),
+                    &Message::ToolAdmitted {
+                        instance: fake.instance,
+                        version: 8,
+                        records: fake.records(),
+                    },
+                    None,
+                );
+                full(socket, fake, 6);
+            }),
+            |error| matches!(error, AttachError::IncompatibleVersion { driver: Some(8) }),
         ),
         (
             "a client's Admitted",

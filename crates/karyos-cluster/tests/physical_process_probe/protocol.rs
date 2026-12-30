@@ -476,6 +476,8 @@ impl From<&Answer> for WireAnswer {
             Answer::WindowFull => Self::WindowFull,
             Answer::PayloadMismatch => Self::PayloadMismatch,
             Answer::Unknown => Self::Unknown,
+            // The probe activates no version and stops no cluster.
+            Answer::Refused(refusal) => Self::Other(refusal.to_string()),
             Answer::Other(s) => Self::Other(s.clone()),
         }
     }

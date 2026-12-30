@@ -169,7 +169,13 @@ fn an_external_port_delivers_every_kind_of_outcome_into_a_session() {
             poll_twice(&mut live, effects);
         },
     );
-    assert_eq!(dispatched, Ok(Dispatched::Event { group_seq: 1 }));
+    assert_eq!(
+        dispatched,
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: true
+        })
+    );
     while job.duty(0, 64, &Nothing).unwrap() {}
     let _ = job.close().unwrap();
 
@@ -205,7 +211,10 @@ fn an_external_port_delivers_every_kind_of_outcome_into_a_session() {
     };
     assert_eq!(
         replay.dispatch(&mut handler),
-        Ok(Dispatched::Event { group_seq: 1 })
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: true
+        })
     );
     assert_eq!(replay.dispatch(&mut handler), Ok(Dispatched::End));
     assert_eq!(replayed, live, "the replay gives what the session recorded");

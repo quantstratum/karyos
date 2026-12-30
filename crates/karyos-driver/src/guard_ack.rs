@@ -20,8 +20,8 @@
 //!
 //! For a sender with several destinations the acknowledgement also says what is
 //! provably handed over for each membership (ADR-0151): [`SenderRows`], from
-//! the same publication of its cell. No sender of the driver has rows
-//! yet: it refuses a guard with a list of destinations (karyos#1702).
+//! the same publication of its cell. No publication has rows yet: the public
+//! calls refuse a guard with a list of destinations (karyos#1702).
 
 use std::sync::Arc;
 
@@ -270,7 +270,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// destinations comes from its [`Memberships`].
     ///
     /// [`Memberships`]: karyos_sys::applied_epoch::Memberships
-    fn register_guard_cell(
+    pub(crate) fn register_guard_cell(
         &mut self,
         guard: GuardHandle,
         cell: Arc<AppliedEpoch>,

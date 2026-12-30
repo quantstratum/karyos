@@ -35,11 +35,13 @@
 //!   the core read: the pending entries, or C4's log through the duty's
 //!   metered [`LogView`]. An append whose entries the budget refuses is
 //!   not sent, as if the network lost it, and the core's window recovers
-//!   it as it recovers a loss (a heartbeat's rejection rewinds it).
+//!   it as it recovers a loss (a heartbeat's rejection rewinds it). A
+//!   core that encodes sends the append's head in its place.
 //! - Committed entries are handed to apply in order, each once, as many
 //!   per Ready as the duty's read budget covers; the rest follow in the
 //!   next. After a restart they are applied again from the log's start,
-//!   as the node rebuilds its state.
+//!   as the node rebuilds its state. A host's core hands out none: its node
+//!   reads them from the log ([`crate::node`]).
 //! - Limits: [`Limits`] map to the core's: `log_read_bytes` is
 //!   [`CoreLimits::read_bytes`], charged in frame bytes, and a proposal
 //!   whose frame is larger is refused with [`Limit::LogRead`]; the core's
@@ -47,8 +49,9 @@
 //!   Every entry of a harness log is admitted by `propose` under the same
 //!   limits or is a new leader's empty no-op, so the core's send-alone
 //!   exception for an entry larger than the byte window never applies.
-//! - Time: the first tick sets the clock's baseline; each later tick runs
-//!   the core once per unit of time passed, at most
+//! - Time under the harness (a host's two clocks are in
+//!   [`crate::timed`]): the first tick sets the clock's baseline; each
+//!   later tick runs the core once per unit of time passed, at most
 //!   [`MAX_TICKS_PER_CALL`] per call, and the rest in the next calls.
 //!   Its entries, proposals and a new leader's no-op alike, are stamped
 //!   with [`crate::stamp`]: the latest reading clamped to the
@@ -63,6 +66,17 @@
 //! transport that hands a sent buffer back, so after the warm-up nothing
 //! on the replication path allocates (ADR-0105, decision 3). The pool is
 //! bounded, and prefilled once, from the declared limits ([`Bounds`]).
+//!
+//! A host's core has none of that (karyos#1717). It owns its buffers, so they
+//! move with the node to another thread and are freed with the core
+//! (`Own`): [`MAX_ENTRIES`] of the longest payload for what one call
+//! receives, and short ones for what a leader proposes for itself. A
+//! message's entries are copied into them, and each comes back when the call
+//! ends. What it sends is encoded in the output that a
+//! [`crate::persistent::PersistentNode`] lends it for the time of a call,
+//! from a row of entries of its own ([`crate::output`]). In a bare
+//! [`crate::node::TimedNode`] it is a value, whose memory comes from the
+//! allocator.
 //!
 //! **Snapshots** (W5, #682): the node's compactions go to
 //! [`Core::compacted`]; a leader's [`Effects::send_snapshot`] asks the
@@ -92,17 +106,28 @@
 //! leader by a crash, which needs no handover.
 
 use std::cell::RefCell;
+use std::ops::RangeBounds;
 
+use crate::backlog::reserved;
 use crate::consensus::{
-    Backpressure, ChangeError, Config, Core, Effects, Limits as CoreLimits, LogTerms,
-    Message as CoreMessage, ProposeError, Role, TermVote,
+    AppendLimits, AppendOutcome, Backpressure, ChangeError, Config, ConfigError, Core, Effects,
+    Exhausted, Limits as CoreLimits, LogTerms, Message as CoreMessage, ProposeError, Role,
+    TermVote, TimeoutProfile,
 };
 use crate::membership::{MEMBERSHIP, Membership, MembershipChange, MembershipEntry};
+use crate::output::Wire;
+use crate::peer_codec::{
+    AppendHead, LARGEST_FRAME, LEAST_LARGEST_FRAME, MAX_ENTRIES, MAX_ENTRY_PAYLOAD, MAX_TAIL,
+    PeerMessage, ServerId, append_frame_length,
+};
+use crate::service::{REGISTER, SESSION_BOUNDS, TIMER_FIRED};
+use crate::timed::TimedCore;
 use crate::{Entry, HardState, stamp};
 
 use crate::driver::{
     Change, ChangeRefused, Configuration, ConsensusCore, InstallRefused, Limit, Limits, LogView,
     NodeId, NotLeader, Persisted, Ready, ReadyBuf, Refused, SnapshotBase, Unsupported,
+    max_event_time,
 };
 
 /// The shortest election timeout, in ticks: the C5 manifest's timing
@@ -117,7 +142,16 @@ pub const ELECTION_MAX: u32 = 30;
 pub const PROMOTION_LAG: u64 = 4;
 /// Ticks between a leader's heartbeats.
 pub const HEARTBEAT: u32 = 5;
-/// Entries per append at most: W1's primary batch limit.
+/// The harness's timing: one tick for each unit of its clock.
+const HARNESS: TimeoutProfile = TimeoutProfile {
+    name: "harness",
+    tick_us: 1,
+    election_min: ELECTION_MIN,
+    election_max: ELECTION_MAX,
+    heartbeat: HEARTBEAT,
+};
+/// Entries per append at most under the harness: W1's primary batch limit. A
+/// host's node takes as many as a frame holds ([`MAX_ENTRIES`]).
 pub const BATCH: u64 = 16;
 /// Ticks one [`ConsensusCore::tick`] call runs at most.
 pub const MAX_TICKS_PER_CALL: u64 = 64;
@@ -133,8 +167,25 @@ pub const READY_MESSAGES: usize = 256;
 /// bound to be preallocated from.
 pub const DEFAULT_LIMITS: Limits = Limits::W2;
 /// The most bytes of entry buffers a thread's pool preallocates; a
-/// configuration whose bound passes it is refused ([`Unsupported`]).
+/// configuration whose bound passes it is refused ([`Unsupported`]). The most
+/// that a host's node reserves for its entries too ([`StartError::Limits`]).
 pub const MAX_POOL_BYTES: usize = 256 * 1024 * 1024;
+/// The entries that a host's node applies at once, read from its log.
+pub(crate) const REPLAY: usize = MAX_ENTRIES;
+/// The entries of an append that a host's node is encoding, the row of its
+/// `Wire`. A bare [`crate::node::TimedNode`] has no such row and takes the
+/// memory of an append from the allocator. Counted for both, so one limit
+/// holds for both.
+const OUTBOUND: usize = MAX_ENTRIES;
+/// The payload of a host's short entries: the longest that a leader proposes
+/// for itself, and a change of membership.
+const SHORT_PAYLOAD: usize = 72;
+const _: () = assert!(
+    SHORT_PAYLOAD >= MEMBERSHIP.max_length as usize
+        && SHORT_PAYLOAD >= SESSION_BOUNDS.max_length as usize
+        && SHORT_PAYLOAD >= REGISTER.max_length as usize
+        && SHORT_PAYLOAD >= TIMER_FIRED.max_length as usize
+);
 
 /// What the replication path holds at once, from the declared limits
 /// (`limits`) and the voters: the sizes the adapter reserves, so nothing
@@ -192,6 +243,59 @@ impl Bounds {
             payload,
             vectors: followers.checked_mul(window)?.checked_add(voters)?,
         })
+    }
+}
+
+impl Bounds {
+    /// What a host's node holds at once: one call brings an append or a
+    /// request, and all else that a leader proposes is short. `None` when
+    /// it would pass [`MAX_POOL_BYTES`].
+    pub(crate) fn host(limits: &Limits, voters: usize) -> Option<Self> {
+        let short = usize::try_from(limits.queue).ok()?.checked_add(1)?;
+        if Self::host_bytes(short, voters)? > MAX_POOL_BYTES {
+            return None;
+        }
+        Some(Self {
+            ready_entries: short.checked_add(MAX_ENTRIES)?,
+            committed: 0,
+            pool_entries: short.checked_add(MAX_ENTRIES)?,
+            payload: MAX_ENTRY_PAYLOAD,
+            vectors: 0,
+        })
+    }
+
+    /// The bytes of a host's node with `short` short entries:
+    ///
+    /// - the longest payloads: received, replayed and outbound;
+    /// - the short payloads;
+    /// - the entries themselves, in the four vectors that can hold a whole
+    ///   Ready (pending, the Ready's and the two on the way back), in the two
+    ///   lists of free ones, and in the vectors of one append or one run;
+    /// - the two read windows and the encoded request;
+    /// - the messages, those that a node with a directory of its own holds
+    ///   until the output is back among them, their terms and the followers
+    ///   that need a snapshot.
+    fn host_bytes(short: usize, voters: usize) -> Option<usize> {
+        let long = MAX_ENTRIES.checked_add(REPLAY)?.checked_add(OUTBOUND)?;
+        let ready = short.checked_add(MAX_ENTRIES)?;
+        let entries = ready
+            .checked_mul(4)?
+            .checked_add(short)?
+            // The free long ones, those of a message, the run and its spare,
+            // and those of an append.
+            .checked_add(2 * MAX_ENTRIES + 2 * REPLAY + OUTBOUND)?;
+        let messages = 5 * size_of::<(NodeId, Message)>() + 2 * size_of::<(u64, CoreMessage)>();
+        [
+            long.checked_mul(MAX_ENTRY_PAYLOAD)?,
+            short.checked_mul(SHORT_PAYLOAD)?,
+            entries.checked_mul(size_of::<Entry>())?,
+            2 * READ_WINDOW + MAX_ENTRY_PAYLOAD,
+            READY_MESSAGES * messages,
+            MAX_ENTRIES * size_of::<u64>(),
+            voters.checked_mul(2 * size_of::<NodeId>())?,
+        ]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
     }
 }
 
@@ -349,12 +453,195 @@ fn pooled(index: u64, term: u64, event_time: u64, payload: &[u8]) -> Entry {
 
 /// Gives `entries` back to the pool, leaving it empty.
 fn release(entries: &mut Vec<Entry>) {
+    give_back(&mut None, entries, ..);
+}
+
+/// Gives the entries of `range` back to `own`, or to the thread's pool, and
+/// takes them out of `entries`.
+fn give_back(own: &mut Option<Own>, entries: &mut Vec<Entry>, range: impl RangeBounds<usize>) {
+    if let Some(own) = own {
+        for entry in entries.drain(range) {
+            own.give(entry);
+        }
+        return;
+    }
     POOL.with_borrow_mut(|pool| {
         let room = pool.keep.0.saturating_sub(pool.entries.len());
-        let keep = entries.len().min(room);
-        pool.entries.extend(entries.drain(..keep));
+        let mut back = entries.drain(range);
+        pool.entries.extend(back.by_ref().take(room));
     });
-    entries.clear();
+}
+
+/// The buffers of a host's core, its own (see the module).
+#[derive(Debug)]
+struct Own {
+    /// Free entries for the longest payload: at most [`MAX_ENTRIES`].
+    long: Vec<Entry>,
+    /// Free entries for [`SHORT_PAYLOAD`] bytes: at most `shorts`.
+    short: Vec<Entry>,
+    shorts: usize,
+    /// The entries of the message that arrives.
+    received: Vec<Entry>,
+    /// The entries that came from the allocator.
+    #[cfg(test)]
+    missed: usize,
+}
+
+impl Own {
+    fn try_new(shorts: usize) -> Result<Self, StartError> {
+        Ok(Self {
+            long: free_entries(MAX_ENTRIES, MAX_ENTRY_PAYLOAD)?,
+            short: free_entries(shorts, SHORT_PAYLOAD)?,
+            shorts,
+            received: reserved(MAX_ENTRIES).map_err(|_| StartError::Memory)?,
+            #[cfg(test)]
+            missed: 0,
+        })
+    }
+
+    /// An entry with these fields. There is a free one for all that one call
+    /// can bring; a proposal that is neither a request nor short takes the
+    /// allocator's when the long ones are out.
+    fn entry(&mut self, index: u64, term: u64, event_time: u64, payload: &[u8]) -> Entry {
+        let short = (payload.len() <= SHORT_PAYLOAD)
+            .then(|| self.short.pop())
+            .flatten();
+        let free = short.or_else(|| self.long.pop());
+        #[cfg(test)]
+        {
+            self.missed += usize::from(free.is_none());
+        }
+        let mut entry = free.unwrap_or_else(empty);
+        entry.index = index;
+        entry.term = term;
+        entry.event_time = event_time;
+        entry.payload.clear();
+        entry.payload.extend_from_slice(payload);
+        entry
+    }
+
+    fn give(&mut self, entry: Entry) {
+        let room = entry.payload.capacity();
+        if room >= MAX_ENTRY_PAYLOAD {
+            if self.long.len() < MAX_ENTRIES {
+                self.long.push(entry);
+            }
+        } else if room >= SHORT_PAYLOAD && self.short.len() < self.shorts {
+            self.short.push(entry);
+        }
+    }
+
+    /// Copies a message's entries. `false`, with none taken, for a message
+    /// that no server may send.
+    fn receive(&mut self, entries: &[Entry], into: &mut Vec<Entry>) -> bool {
+        let legal = within_append(entries);
+        if legal {
+            for entry in entries {
+                into.push(self.entry(entry.index, entry.term, entry.event_time, &entry.payload));
+            }
+        }
+        legal
+    }
+}
+
+/// Whether one append may carry `entries` (ADR-0152 section 7): their count,
+/// the length of each and their bytes in all. The count first, so that more
+/// entries than that are not gone through.
+pub(crate) fn within_append(entries: &[Entry]) -> bool {
+    let lengths = || entries.iter().map(|entry| entry.payload.len());
+    entries.len() <= MAX_ENTRIES
+        && lengths().all(|length| length <= MAX_ENTRY_PAYLOAD)
+        && lengths()
+            .try_fold(0, usize::checked_add)
+            .and_then(|payload| append_frame_length(entries.len(), payload))
+            .is_some()
+}
+
+/// An entry without a buffer.
+const fn empty() -> Entry {
+    Entry {
+        index: 0,
+        term: 0,
+        event_time: 0,
+        payload: Vec::new(),
+    }
+}
+
+/// `count` entries, each with room for `payload` bytes.
+pub(crate) fn free_entries(count: usize, payload: usize) -> Result<Vec<Entry>, StartError> {
+    let mut entries = reserved(count).map_err(|_| StartError::Memory)?;
+    for _ in 0..count {
+        entries.push(Entry {
+            payload: reserved(payload).map_err(|_| StartError::Memory)?,
+            ..empty()
+        });
+    }
+    Ok(entries)
+}
+
+/// The memory of a core, reserved at once: nothing of it grows afterwards but
+/// the messages, past [`READY_MESSAGES`].
+#[derive(Debug)]
+pub(crate) struct CoreRoom {
+    bounds: Bounds,
+    /// A host's own buffers. `None` under the harness, which has the
+    /// thread's.
+    own: Option<Own>,
+    pending: Vec<Entry>,
+    outgoing: Vec<(NodeId, Message)>,
+    after: Vec<(NodeId, Message)>,
+    sent: Vec<(u64, CoreMessage)>,
+    sent_after: Vec<(u64, CoreMessage)>,
+    snapshot_to: Vec<NodeId>,
+    terms: Vec<u64>,
+    window: Vec<u8>,
+    spare: Vec<Entry>,
+    reserved: Ready<Message>,
+    returned: Vec<Message>,
+}
+
+impl CoreRoom {
+    fn try_new(
+        bounds: Bounds,
+        own: Option<Own>,
+        (voters, batch, returned): (usize, usize, usize),
+    ) -> Result<Self, StartError> {
+        fn room<T>(more: usize) -> Result<Vec<T>, StartError> {
+            reserved(more).map_err(|_| StartError::Memory)
+        }
+        Ok(Self {
+            own,
+            pending: room(bounds.ready_entries)?,
+            outgoing: room(READY_MESSAGES)?,
+            after: room(READY_MESSAGES)?,
+            sent: room(READY_MESSAGES)?,
+            sent_after: room(READY_MESSAGES)?,
+            snapshot_to: room(voters)?,
+            terms: room(batch)?,
+            // The log's largest read window (1 MiB), so its first read
+            // after the warm-up does not allocate.
+            window: room(READ_WINDOW)?,
+            spare: room(bounds.ready_entries.saturating_add(bounds.committed))?,
+            reserved: Ready {
+                messages: room(READY_MESSAGES)?,
+                entries: room(bounds.ready_entries)?,
+                after_persist: room(READY_MESSAGES)?,
+                committed: room(bounds.committed)?,
+                snapshot_to: room(voters)?,
+                ..Ready::default()
+            },
+            returned: room(returned)?,
+            bounds,
+        })
+    }
+
+    /// The memory of a host's core under `limits`.
+    pub(crate) fn host(limits: &Limits, voters: usize) -> Result<Self, StartError> {
+        let bounds = Bounds::host(limits, voters).ok_or(StartError::Limits)?;
+        let own = Own::try_new(bounds.ready_entries.saturating_sub(MAX_ENTRIES))?;
+        // What another server sends is not held to this one's window.
+        Self::try_new(bounds, Some(own), (voters, MAX_ENTRIES, 0))
+    }
 }
 
 /// An empty vector from the pool, holding `entries` without growing.
@@ -382,6 +669,104 @@ fn recycle(mut entries: Vec<Entry>) {
     }
 }
 
+/// Why the core refuses to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StartError {
+    /// The declared limits need more buffers than [`MAX_POOL_BYTES`], or
+    /// more than can be counted.
+    #[error("the core's limits cannot be held")]
+    Limits,
+    /// A limit under which an entry of the longest payload could never be
+    /// sent.
+    #[error("the limit {limit:?} is below {least}")]
+    Below {
+        /// The limit.
+        limit: Limit,
+        /// Its least value.
+        least: u64,
+    },
+    /// The largest frame is not one from [`LEAST_LARGEST_FRAME`] to
+    /// [`LARGEST_FRAME`].
+    #[error("the largest frame cannot be {0} bytes")]
+    Frame(usize),
+    /// The membership, the timeouts or a flow limit.
+    #[error("the core's configuration: {0:?}")]
+    Config(ConfigError),
+    /// An entry of the log could not be read back, so its configuration
+    /// or its watermark (ADR-0111) is not known.
+    #[error("the core cannot read its log back")]
+    Unread,
+    /// The memory for its entries and messages cannot be reserved.
+    #[error("the core's memory cannot be reserved")]
+    Memory,
+}
+
+impl From<ConfigError> for StartError {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error)
+    }
+}
+
+/// Why the core gets no message of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameRefused {
+    /// An append's reply accepts `index`, and the leader's last is `last`.
+    Beyond { index: u64, last: u64 },
+    /// No message of the core.
+    Unserved,
+}
+
+/// What a host's node starts its core with, beside the membership.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CoreSettings {
+    /// The election timeouts and the heartbeat.
+    pub profile: TimeoutProfile,
+    /// The flow limits.
+    pub limits: Limits,
+    /// The largest frame it sends to another server.
+    pub largest_frame: usize,
+}
+
+impl CoreSettings {
+    /// What an append may hold, once the largest entry can be sent and read
+    /// under these settings.
+    fn append(&self) -> Result<AppendLimits, StartError> {
+        if !(LEAST_LARGEST_FRAME..=LARGEST_FRAME).contains(&self.largest_frame) {
+            return Err(StartError::Frame(self.largest_frame));
+        }
+        let frame = |entries| append_frame_length(entries, 0).and_then(|len| len.try_into().ok());
+        let number = |bytes: usize| u64::try_from(bytes).map_err(|_| StartError::Limits);
+        let head: u64 = frame(0).ok_or(StartError::Limits)?;
+        let one: u64 = frame(1).ok_or(StartError::Limits)?;
+        let append = AppendLimits {
+            entries: number(MAX_ENTRIES)?,
+            payload: number(MAX_ENTRY_PAYLOAD)?,
+            payloads: number(MAX_TAIL)?,
+            head,
+            entry_head: one.checked_sub(head).ok_or(StartError::Limits)?,
+            frame: number(self.largest_frame)?,
+        };
+        // An entry is read from the log in its frame there.
+        let read = frame_len(MAX_ENTRY_PAYLOAD).ok_or(StartError::Limits)?;
+        for (limit, value, least) in [
+            (Limit::InFlightEntries, self.limits.in_flight_entries, 1),
+            (
+                Limit::InFlightBytes,
+                self.limits.in_flight_bytes,
+                append.payload,
+            ),
+            (Limit::Queue, self.limits.queue, 1),
+            (Limit::LogRead, self.limits.log_read_bytes, read),
+        ] {
+            if value < least {
+                return Err(StartError::Below { limit, least });
+            }
+        }
+        Ok(append)
+    }
+}
+
 /// The custom core under the harness (see the module).
 #[derive(Debug)]
 pub struct Custom {
@@ -399,6 +784,8 @@ pub struct Custom {
     dirty: bool,
     /// The last index handed out to apply.
     handed: u64,
+    /// Whether it hands them out: a host's node reads them from its log.
+    hands_out: bool,
     /// Messages to send at once, and after persistence, filled.
     outgoing: Vec<(NodeId, Message)>,
     /// Followers the core asked a snapshot for, for the next Ready.
@@ -407,7 +794,8 @@ pub struct Custom {
     /// What one core call sent, before it is filled.
     sent: Vec<(u64, CoreMessage)>,
     sent_after: Vec<(u64, CoreMessage)>,
-    /// The latest clock reading: the raw event time of its entries.
+    /// The raw event time of its entries: the harness's highest clock
+    /// reading, or a host's last sample.
     now: u64,
     /// The C-TIME watermark (ADR-0111): the event time of its log's last
     /// entry, written or not, or its snapshot's log time.
@@ -423,6 +811,11 @@ pub struct Custom {
     spare: Vec<Entry>,
     /// What the replication path holds at once, from the limits.
     bounds: Bounds,
+    /// A host's own buffers. `None` under the harness.
+    own: Option<Own>,
+    /// How it encodes what it sends, lent by a node with a directory of its
+    /// own for the time of a call ([`crate::persistent`]).
+    wire: Option<Wire>,
     /// Vectors reserved at start, swapped into the node's Ready when its
     /// own are smaller (see [`Bounds`] and [`READY_MESSAGES`]).
     reserved: Ready<Message>,
@@ -551,7 +944,7 @@ impl LogTerms for View<'_, '_> {
     }
 }
 
-const fn core_id(id: NodeId) -> u64 {
+pub(crate) const fn core_id(id: NodeId) -> u64 {
     // NodeId is u32: + 1 never overflows a u64.
     id as u64 + 1
 }
@@ -565,48 +958,50 @@ fn membership_of(payload: &[u8]) -> Option<Membership> {
     MembershipEntry::decode(payload).ok().map(|entry| entry.0)
 }
 
-/// Reports every configuration entry `log` holds to `core`, in order: a
-/// restart's (karyos#711). Recovery reads the whole log once.
-fn replay_configurations(core: &mut Core, log: &mut LogView<'_>) {
+/// Reads the whole log once, at a restart: reports every configuration entry
+/// that it holds to `core`, in order (karyos#711), and gives its watermark
+/// ([`LogView::watermark`]). `None` when it cannot be read back.
+///
+/// At most [`REPLAY`] entries at once, in `run`, with the buffers of `free`,
+/// which gets them back: a log is as long as its cluster is old.
+fn replay_log(
+    core: &mut Core,
+    log: &mut LogView<'_>,
+    (run, free, window): (&mut Vec<Entry>, &mut Vec<Entry>, &mut Vec<u8>),
+) -> Option<u64> {
     let Some(last) = log.last_index() else {
-        return;
+        // Without entries it is known at once.
+        return log.watermark();
     };
-    let first = log.first_index();
-    let mut entries = Vec::new();
-    let mut window = Vec::new();
-    let mut found = Vec::new();
-    let mut next = first;
-    while next <= last {
-        if log
-            .entries_into(
-                next..last.saturating_add(1),
-                u64::MAX,
-                &mut entries,
-                &mut window,
-            )
-            .is_err()
-            || entries.is_empty()
-        {
-            break;
+    let end = last.saturating_add(1);
+    let mut watermark = log.base_time();
+    let mut next = log.first_index();
+    while next < end {
+        let to = end.min(next.saturating_add(REPLAY as u64));
+        let wanted = usize::try_from(to - next).ok()?;
+        while run.len() < wanted {
+            let Some(entry) = free.pop() else { break };
+            run.push(entry);
         }
-        for entry in &entries {
+        log.entries_into(next..to, u64::MAX, run, window).ok()?;
+        if run.len() != wanted {
+            return None;
+        }
+        watermark = Some(max_event_time(run, watermark));
+        let view = View {
+            log,
+            pending: &[],
+            truncate: None,
+        };
+        for entry in run.iter() {
             if let Some(membership) = membership_of(&entry.payload) {
-                found.push((entry.index, membership));
+                core.configured(entry.index, membership, &view);
             }
         }
-        next = entries
-            .last()
-            .map_or(last, |entry| entry.index)
-            .saturating_add(1);
+        free.append(run);
+        next = to;
     }
-    let view = View {
-        log,
-        pending: &[],
-        truncate: None,
-    };
-    for (index, membership) in found {
-        core.configured(index, membership, &view);
-    }
+    Some(watermark.unwrap_or(0))
 }
 
 /// A harness change in the core's ids.
@@ -645,46 +1040,72 @@ impl Custom {
         self.core.commit_old_terms();
     }
 
-    fn start(
+    /// The core's configuration for server `id` of `peers` under
+    /// `profile`'s timeouts: all that a start can refuse but for the memory,
+    /// before anything is written.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`].
+    pub(crate) fn configure(
         id: NodeId,
         peers: &[NodeId],
-        limits: Option<&Limits>,
-        log: &mut LogView<'_>,
-    ) -> Result<Self, Unsupported> {
+        settings: &CoreSettings,
+    ) -> Result<Config, StartError> {
+        let append = settings.append()?;
+        let _ = Bounds::host(&settings.limits, peers.len()).ok_or(StartError::Limits)?;
+        let config = Self::configure_with(
+            (id, peers),
+            &settings.limits,
+            &settings.profile,
+            append.entries,
+        )?;
+        Ok(config.with_append_limits(append)?)
+    }
+
+    /// As [`Custom::configure`], with at most `batch` entries per append and
+    /// no limit of a frame: the harness's.
+    fn configure_with(
+        (id, peers): (NodeId, &[NodeId]),
+        limits: &Limits,
+        profile: &TimeoutProfile,
+        batch: u64,
+    ) -> Result<Config, StartError> {
         let voters: Vec<u64> = peers.iter().map(|&peer| core_id(peer)).collect();
-        let limits = Some(limits.unwrap_or(&DEFAULT_LIMITS));
-        let bounds = limits
-            .and_then(|limits| Bounds::of(limits, peers.len()))
-            .ok_or(Unsupported)?;
         // A batch never larger than the entries a follower may have in
         // flight.
-        let batch = limits.map_or(BATCH, |limits| BATCH.min(limits.in_flight_entries));
+        let batch = batch.min(limits.in_flight_entries);
         // Seeded by the run and the node: the same run reproduces the same
         // timeouts, and another seed draws others (`core::run_seed`).
         // A server that is not a bootstrap voter joins.
         let config = Config::joining(
             core_id(id),
             &voters,
-            ELECTION_MIN,
-            ELECTION_MAX,
-            HEARTBEAT,
+            profile.election_min,
+            profile.election_max,
+            profile.heartbeat,
             batch,
             crate::driver::node_seed(crate::driver::run_seed(), u64::from(id)),
-        )
-        .map_err(|_| Unsupported)?;
-        let config = match limits {
-            Some(limits) => config
-                .with_limits(CoreLimits {
-                    in_flight_entries: limits.in_flight_entries,
-                    in_flight_bytes: limits.in_flight_bytes,
-                    queue: limits.queue,
-                    reads: u64::MAX,
-                    read_bytes: limits.log_read_bytes,
-                })
-                .map_err(|_| Unsupported)?,
-            None => config,
-        };
-        prefill(&bounds);
+        )?
+        .with_limits(CoreLimits {
+            in_flight_entries: limits.in_flight_entries,
+            in_flight_bytes: limits.in_flight_bytes,
+            queue: limits.queue,
+            reads: u64::MAX,
+            read_bytes: limits.log_read_bytes,
+        })?;
+        Ok(config)
+    }
+
+    /// The core over `log`, and whether it could read the whole log back:
+    /// if not, it may have an earlier configuration or a watermark too low.
+    fn start(
+        id: NodeId,
+        read_bytes: u64,
+        config: Config,
+        room: CoreRoom,
+        log: &mut LogView<'_>,
+    ) -> (Self, bool) {
         let stored = log.hard_state();
         let term_vote = stored.map_or_else(TermVote::default, |state| TermVote {
             term: state.current_term,
@@ -708,48 +1129,89 @@ impl Custom {
             }
             None => Core::new(config, term_vote, commit),
         };
-        replay_configurations(&mut core, log);
-        Ok(Self {
+        let CoreRoom {
+            bounds,
+            mut own,
+            pending,
+            outgoing,
+            after,
+            sent,
+            sent_after,
+            snapshot_to,
+            terms,
+            mut window,
+            spare,
+            reserved,
+            returned,
+        } = room;
+        let watermark = match own.as_mut() {
+            Some(own) => {
+                let buffers = (&mut own.received, &mut own.long, &mut window);
+                replay_log(&mut core, log, buffers)
+            }
+            None => {
+                let buffers = (&mut Vec::new(), &mut Vec::new(), &mut window);
+                replay_log(&mut core, log, buffers)
+            }
+        };
+        let started = Self {
             id,
             core,
-            read_bytes: limits.map_or(u64::MAX, |limits| limits.log_read_bytes),
-            pending: Vec::with_capacity(bounds.ready_entries),
+            read_bytes,
+            pending,
             truncate: None,
             term_vote,
             dirty: false,
-            // The node applies from its log's start after a restart.
             // The node applies from its log's start after a restart: below
             // it, its snapshot holds the state.
             handed: log.first_index().saturating_sub(1),
-            outgoing: Vec::with_capacity(READY_MESSAGES),
-            snapshot_to: Vec::with_capacity(voters.len()),
-            after: Vec::with_capacity(READY_MESSAGES),
-            sent: Vec::with_capacity(READY_MESSAGES),
-            sent_after: Vec::with_capacity(READY_MESSAGES),
+            hands_out: true,
+            outgoing,
+            snapshot_to,
+            after,
+            sent,
+            sent_after,
             now: 0,
             // The largest event time of the recovered log's entries and
             // the snapshot's log time.
-            watermark: log.watermark().unwrap_or(0),
+            watermark: watermark.unwrap_or(0),
             ticked: None,
             received: log
                 .last_index()
                 .or_else(|| log.base().map(|base| base.index)),
-            terms: Vec::with_capacity(usize::try_from(batch).unwrap_or(0)),
-            // The log's largest read window (1 MiB), so its first read
-            // after the warm-up does not allocate.
-            window: Vec::with_capacity(READ_WINDOW),
-            spare: Vec::with_capacity(bounds.ready_entries.saturating_add(bounds.committed)),
+            terms,
+            window,
+            spare,
             bounds,
-            reserved: Ready {
-                messages: Vec::with_capacity(READY_MESSAGES),
-                entries: Vec::with_capacity(bounds.ready_entries),
-                after_persist: Vec::with_capacity(READY_MESSAGES),
-                committed: Vec::with_capacity(bounds.committed),
-                snapshot_to: Vec::with_capacity(voters.len()),
-                ..Ready::default()
-            },
-            returned: Vec::with_capacity(READY_MESSAGES.saturating_mul(2)),
-        })
+            own,
+            wire: None,
+            reserved,
+            returned,
+        };
+        (started, watermark.is_some())
+    }
+
+    /// [`Custom::start`] with the harness's timing and batch.
+    fn start_harness(
+        id: NodeId,
+        peers: &[NodeId],
+        limits: &Limits,
+        log: &mut LogView<'_>,
+    ) -> Result<(Self, bool), StartError> {
+        let bounds = Bounds::of(limits, peers.len()).ok_or(StartError::Limits)?;
+        let config = Self::configure_with((id, peers), limits, &HARNESS, BATCH)?;
+        prefill(&bounds);
+        let batch = usize::try_from(BATCH.min(limits.in_flight_entries)).unwrap_or(0);
+        let sizes = (peers.len(), batch, READY_MESSAGES.saturating_mul(2));
+        let room = CoreRoom::try_new(bounds, None, sizes)?;
+        Ok(Self::start(id, limits.log_read_bytes, config, room, log))
+    }
+
+    fn advance_ticks(&mut self, ticks: u64, log: &mut LogView<'_>) {
+        let mut none = Vec::new();
+        for _ in 0..ticks {
+            self.call(log, &mut none, |core, view, sink| core.tick(view, sink));
+        }
     }
 
     /// Runs one core call over the node's view, applies what it asked
@@ -797,8 +1259,7 @@ impl Custom {
                 .iter()
                 .position(|entry| entry.index >= index)
                 .unwrap_or(self.pending.len());
-            let mut dropped = self.pending.split_off(keep);
-            release(&mut dropped);
+            give_back(&mut self.own, &mut self.pending, keep..);
             if index <= written && self.pending.is_empty() {
                 self.truncate = Some(self.truncate.map_or(index, |from| from.min(index)));
             }
@@ -824,7 +1285,7 @@ impl Custom {
         }
         if let Some((index, term)) = append {
             self.watermark = stamp(self.now, self.watermark);
-            self.pending.push(pooled(index, term, self.watermark, &[]));
+            self.push_pending(index, term, &[]);
         }
         // Each append filled now, from the view the core just read.
         let mut sent = std::mem::take(&mut self.sent);
@@ -832,6 +1293,10 @@ impl Custom {
             let Some(to) = node_id(to) else {
                 continue;
             };
+            if self.wire.is_some() {
+                self.encode(log, to, &message);
+                continue;
+            }
             // Only an append with entries takes a vector: a heartbeat or a
             // reply carries an empty one, which allocates nothing.
             let mut entries = Vec::new();
@@ -842,13 +1307,12 @@ impl Custom {
             } = message
                 && count > 0
             {
-                entries = vector(usize::try_from(count).unwrap_or(usize::MAX));
                 let first = prev_index.saturating_add(1);
-                if self.fill(log, (first, count), &mut entries) != count {
+                let Some(filled) = self.append_entries(log, (first, count)) else {
                     // Refused by the duty's budget or the log: lost.
-                    recycle(entries);
                     continue;
-                }
+                };
+                entries = filled;
             }
             self.outgoing.push((
                 to,
@@ -861,6 +1325,15 @@ impl Custom {
         self.sent = sent;
         for (to, message) in self.sent_after.drain(..) {
             if let Some(to) = node_id(to) {
+                // No call sends as many. A host's does not grow.
+                if let Some(wire) = self.wire.as_mut()
+                    && self.after.len() >= READY_MESSAGES
+                {
+                    if let Some(to) = ServerId::new(to) {
+                        wire.lose_message(to);
+                    }
+                    continue;
+                }
                 self.after.push((
                     to,
                     Message {
@@ -883,6 +1356,283 @@ impl Custom {
         result
     }
 
+    /// The `count` entries from `first` for an append, as the core emits it:
+    /// the one place where an append gets them. The view that the core read
+    /// is still there, and only later calls decide when the message leaves.
+    /// `None` when the budget or the log refuses one.
+    ///
+    /// The harness takes them from the thread's pool, where the message's end
+    /// brings them back. A host's message is a value that need not come back,
+    /// so its entries are not the node's own.
+    fn append_entries(
+        &mut self,
+        log: &mut LogView<'_>,
+        (first, count): (u64, u64),
+    ) -> Option<Vec<Entry>> {
+        let wanted = usize::try_from(count).unwrap_or(usize::MAX);
+        let mut entries = if self.own.is_none() {
+            vector(wanted)
+        } else {
+            Vec::with_capacity(wanted.min(MAX_ENTRIES))
+        };
+        if self.fill(log, (first, count), &mut entries) == count {
+            return Some(entries);
+        }
+        if self.own.is_none() {
+            recycle(entries);
+        }
+        None
+    }
+
+    /// Encodes `message` for `to` into the output that the node lent, from
+    /// the view that the core read. An append whose entries have no room, or
+    /// cannot be read, leaves as its head ([`crate::output`]).
+    fn encode(&mut self, log: &mut LogView<'_>, to: NodeId, message: &CoreMessage) {
+        let (Some(wire), Some(to)) = (self.wire.as_mut(), ServerId::new(to)) else {
+            return;
+        };
+        let CoreMessage::Append {
+            term,
+            prev_index,
+            prev_term,
+            entries: count @ 1..,
+            commit,
+            epoch,
+        } = *message
+        else {
+            wire.send(to, message);
+            return;
+        };
+        let head = AppendHead {
+            term,
+            prev_index,
+            prev_term,
+            commit,
+            epoch,
+        };
+        let first = prev_index.saturating_add(1);
+        let end = first.saturating_add(count);
+        let view = View {
+            log,
+            pending: &self.pending,
+            truncate: self.truncate,
+        };
+        // Its room is asked before anything is read for it.
+        let length = (first..end)
+            .try_fold(0_u64, |sum, index| sum.checked_add(view.size(index)?))
+            .and_then(|payloads| {
+                append_frame_length(usize::try_from(count).ok()?, payloads.try_into().ok()?)
+            });
+        let sent = length.is_some_and(|length| {
+            if !wire.admits(to, &head, length) {
+                return false;
+            }
+            let pending_first = self.pending.first().map_or(u64::MAX, |entry| entry.index);
+            let written_end = end.min(pending_first).max(first);
+            let Ok(written) = usize::try_from(written_end - first) else {
+                return false;
+            };
+            // The read removes no entry of the row, whatever it finds.
+            let read = first == written_end
+                || log
+                    .read_into(
+                        first..written_end,
+                        u64::MAX,
+                        &mut wire.row,
+                        &mut self.window,
+                    )
+                    .is_ok_and(|read| read == written);
+            let from = usize::try_from(written_end - pending_first.min(written_end));
+            let pending = from.ok().and_then(|from| {
+                let to = from.checked_add(usize::try_from(end - written_end).ok()?)?;
+                self.pending.get(from..to)
+            });
+            read && pending
+                .is_some_and(|pending| wire.append(to, &head, (written, pending), length))
+        });
+        if !sent {
+            wire.lose(to, &head, end - 1);
+        }
+    }
+
+    /// Takes the wire for the time of a call.
+    pub(crate) fn lend(&mut self, wire: Wire) {
+        self.wire = Some(wire);
+    }
+
+    /// Gives it back.
+    pub(crate) fn take_wire(&mut self) -> Option<Wire> {
+        self.wire.take()
+    }
+
+    /// What it has no number left for (ADR-0152 section 2).
+    #[must_use]
+    pub fn exhausted(&self) -> Option<Exhausted> {
+        self.core.exhausted_after(self.received.unwrap_or(0))
+    }
+
+    /// The core steps a message that came in a frame. The entries of an
+    /// append are copied once, from the frame into the core's own.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameRefused`], and the core has none of it.
+    pub(crate) fn step_frame(
+        &mut self,
+        from: NodeId,
+        message: &PeerMessage<'_>,
+        log: &mut LogView<'_>,
+    ) -> Result<(), FrameRefused> {
+        let mut entries = Vec::new();
+        let core = match *message {
+            PeerMessage::PreVote(message) => CoreMessage::PreVote {
+                term: message.term,
+                last_index: message.last_index,
+                last_term: message.last_term,
+                round: message.round,
+            },
+            PeerMessage::PreVoteReply(message) => CoreMessage::PreVoteReply {
+                term: message.term,
+                granted: message.granted,
+                round: message.round,
+            },
+            PeerMessage::Vote(message) => CoreMessage::Vote {
+                term: message.term,
+                last_index: message.last_index,
+                last_term: message.last_term,
+            },
+            PeerMessage::VoteReply(message) => CoreMessage::VoteReply {
+                term: message.term,
+                granted: message.granted,
+            },
+            PeerMessage::AppendReply(message) => {
+                self.check_reply(from, message.term, message.outcome)?;
+                CoreMessage::AppendReply {
+                    term: message.term,
+                    outcome: message.outcome,
+                    epoch: message.epoch,
+                }
+            }
+            PeerMessage::Append(message) => {
+                let head = message.head;
+                if let Some(own) = self.own.as_mut() {
+                    entries = std::mem::take(&mut own.received);
+                    for (index, entry) in
+                        (head.prev_index.saturating_add(1)..).zip(message.entries.iter())
+                    {
+                        entries.push(own.entry(index, entry.term, entry.event_time, entry.payload));
+                    }
+                }
+                CoreMessage::Append {
+                    term: head.term,
+                    prev_index: head.prev_index,
+                    prev_term: head.prev_term,
+                    entries: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+                    commit: head.commit,
+                    epoch: head.epoch,
+                }
+            }
+            _ => return Err(FrameRefused::Unserved),
+        };
+        self.step_with(from, core, &mut entries, log);
+        if matches!(message, PeerMessage::Append(_)) {
+            give_back(&mut self.own, &mut entries, ..);
+            if let Some(own) = self.own.as_mut() {
+                own.received = entries;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a reply of the current term that accepts more than this
+    /// leader has: the core would record it as contact and as progress.
+    /// And ends the gap that a true one covers, before the core sends more.
+    fn check_reply(
+        &mut self,
+        from: NodeId,
+        term: u64,
+        outcome: AppendOutcome,
+    ) -> Result<(), FrameRefused> {
+        let AppendOutcome::Accepted { index } = outcome else {
+            return Ok(());
+        };
+        if !self.leading() || term != self.core.term_vote().term {
+            return Ok(());
+        }
+        let last = self.received.unwrap_or(0);
+        if index > last {
+            return Err(FrameRefused::Beyond { index, last });
+        }
+        if let (Some(wire), Some(from)) = (self.wire.as_mut(), ServerId::new(from)) {
+            wire.reached(from, term, index);
+        }
+        Ok(())
+    }
+
+    /// Adds an entry of this server to the pending ones, stamped with the
+    /// watermark.
+    fn push_pending(&mut self, index: u64, term: u64, payload: &[u8]) {
+        let entry = match self.own.as_mut() {
+            Some(own) => own.entry(index, term, self.watermark, payload),
+            None => pooled(index, term, self.watermark, payload),
+        };
+        self.pending.push(entry);
+    }
+
+    /// The core steps `message`, whose entries are in `entries`: it takes
+    /// what it keeps.
+    fn step_with(
+        &mut self,
+        from: NodeId,
+        message: CoreMessage,
+        entries: &mut Vec<Entry>,
+        log: &mut LogView<'_>,
+    ) {
+        self.terms.clear();
+        self.terms.extend(entries.iter().map(|entry| entry.term));
+        let terms = std::mem::take(&mut self.terms);
+        // A refused message changes nothing: the harness's checks catch
+        // what a faulty leader sent.
+        let _ = self.call(log, entries, |state, view, sink| {
+            state.step(core_id(from), message, &terms, view, sink)
+        });
+        self.terms = terms;
+    }
+
+    /// `message` reaches a host's core, which copies its entries into its
+    /// own. One that no server may send is not taken, as if it were lost.
+    /// `false` under the harness, with nothing done.
+    fn receive(&mut self, from: NodeId, message: &Message, log: &mut LogView<'_>) -> bool {
+        let Some(own) = self.own.as_mut() else {
+            return false;
+        };
+        let mut entries = std::mem::take(&mut own.received);
+        if own.receive(&message.entries, &mut entries) {
+            self.step_with(from, message.core, &mut entries, log);
+        }
+        give_back(&mut self.own, &mut entries, ..);
+        if let Some(own) = self.own.as_mut() {
+            own.received = entries;
+        }
+        true
+    }
+
+    /// The room for the entries of a Ready on their way back.
+    #[cfg(test)]
+    pub(crate) const fn spare_room(&self) -> usize {
+        self.spare.capacity()
+    }
+
+    /// The free entries of a host's core, long and short, and how many came
+    /// from the allocator.
+    #[cfg(test)]
+    pub(crate) fn free(&self) -> (usize, usize, usize) {
+        let own = self.own.as_ref();
+        own.map_or((0, 0, 0), |own| {
+            (own.long.len(), own.short.len(), own.missed)
+        })
+    }
+
     /// Fills `out` with the entries from `first`, at most `count`, in
     /// order: written ones read through the duty's metered log, pending
     /// ones copied; how many it holds. A read the budget or the log
@@ -893,7 +1643,28 @@ impl Custom {
         (first, count): (u64, u64),
         out: &mut Vec<Entry>,
     ) -> u64 {
+        let hosted = self.own.is_some();
+        let release = |out: &mut Vec<Entry>| {
+            if hosted {
+                out.clear();
+            } else {
+                release(out);
+            }
+        };
         release(out);
+        // Of a host, only for what it sends.
+        let entry = |index, term, event_time, payload: &[u8]| {
+            if hosted {
+                Entry {
+                    index,
+                    term,
+                    event_time,
+                    payload: payload.to_vec(),
+                }
+            } else {
+                pooled(index, term, event_time, payload)
+            }
+        };
         let end = first.saturating_add(count);
         let pending_first = self.pending.first().map_or(u64::MAX, |entry| entry.index);
         let written_end = end.min(pending_first);
@@ -901,7 +1672,7 @@ impl Custom {
             // Entries from the pool, for the read to reuse.
             let wanted = usize::try_from(written_end - first).unwrap_or(0);
             while out.len() < wanted {
-                out.push(pooled(0, 0, 0, &[]));
+                out.push(entry(0, 0, 0, &[]));
             }
             if log
                 .entries_into(first..written_end, u64::MAX, out, &mut self.window)
@@ -916,15 +1687,10 @@ impl Custom {
         }
         for index in first.max(pending_first)..end {
             let at = usize::try_from(index - pending_first).unwrap_or(usize::MAX);
-            let Some(entry) = self.pending.get(at) else {
+            let Some(held) = self.pending.get(at) else {
                 break;
             };
-            out.push(pooled(
-                entry.index,
-                entry.term,
-                entry.event_time,
-                &entry.payload,
-            ));
+            out.push(entry(held.index, held.term, held.event_time, &held.payload));
         }
         u64::try_from(out.len()).unwrap_or(0)
     }
@@ -950,6 +1716,38 @@ impl Custom {
             Role::PreCandidate | Role::Candidate => None,
         };
         NotLeader { leader }
+    }
+}
+
+impl TimedCore for Custom {
+    fn recover_timed(
+        id: NodeId,
+        peers: &[NodeId],
+        settings: &CoreSettings,
+        room: Option<CoreRoom>,
+        log: &mut LogView<'_>,
+    ) -> Result<Self, StartError> {
+        let config = Self::configure(id, peers, settings)?;
+        let room = match room {
+            Some(room) => room,
+            None => CoreRoom::host(&settings.limits, peers.len())?,
+        };
+        match Self::start(id, settings.limits.log_read_bytes, config, room, log) {
+            (mut core, true) => {
+                core.hands_out = false;
+                Ok(core)
+            }
+            (_, false) => Err(StartError::Unread),
+        }
+    }
+
+    fn run_ticks(&mut self, ticks: u64, event_time_ns: u64, log: &mut LogView<'_>) {
+        self.now = event_time_ns;
+        self.advance_ticks(ticks, log);
+    }
+
+    fn event_time(&self) -> u64 {
+        stamp(self.now, self.watermark)
     }
 }
 
@@ -997,8 +1795,7 @@ impl ConsensusCore for Custom {
         })?;
         self.watermark = stamp(self.now, self.watermark);
         let payload = MembershipEntry(membership).to_vec();
-        self.pending
-            .push(pooled(index, term, self.watermark, &payload));
+        self.push_pending(index, term, &payload);
         self.call(log, &mut none, |core, view, sink| {
             core.replicate(view, sink)
         });
@@ -1011,13 +1808,17 @@ impl ConsensusCore for Custom {
         // there, so it never leads and the harness reports no progress,
         // never a pass.
         let inert = [id, id.wrapping_add(1), id.wrapping_add(2)];
-        let mut core = Self::start(id, peers, None, log);
+        let mut core = Self::start_harness(id, peers, &DEFAULT_LIMITS, log);
         if core.is_err() {
-            core = Self::start(id, &inert, None, log);
+            core = Self::start_harness(id, &inert, &DEFAULT_LIMITS, log);
         }
         // Three distinct voters, one of them the node: always valid.
         #[allow(clippy::expect_used)]
-        core.expect("a 3-voter configuration is valid")
+        // A log it could not read back whole is not told here: this
+        // signature has no error. A disk that fails one read once leaves
+        // the harness with the configurations read so far and a watermark
+        // of zero. A host recovers with `recover_timed`, which refuses it.
+        core.expect("a 3-voter configuration is valid").0
     }
 
     fn recover_with(
@@ -1026,7 +1827,9 @@ impl ConsensusCore for Custom {
         limits: &Limits,
         log: &mut LogView<'_>,
     ) -> Result<Self, Unsupported> {
-        Self::start(id, peers, Some(limits), log)
+        Self::start_harness(id, peers, limits, log)
+            .map(|(core, _)| core)
+            .map_err(|_| Unsupported)
     }
 
     fn propose(&mut self, command: Vec<u8>, log: &mut LogView<'_>) -> Result<(), Refused> {
@@ -1040,10 +1843,14 @@ impl ConsensusCore for Custom {
         let proposed = self.call(log, &mut none, |core, view, _| core.propose(size, view));
         let (index, term) = proposed.map_err(|error| match error {
             ProposeError::NotLeader(_) => Refused::NotLeader(self.not_leader()),
+            ProposeError::TooLarge => Refused::TooLarge,
             ProposeError::Backpressure(Backpressure::InFlightBytes) => {
                 Refused::Backpressure(Limit::InFlightBytes)
             }
-            ProposeError::Backpressure(Backpressure::Queue) => Refused::Backpressure(Limit::Queue),
+            // Nor will there be room later: `Custom::exhausted` tells why.
+            ProposeError::Backpressure(Backpressure::Queue) | ProposeError::Exhausted => {
+                Refused::Backpressure(Limit::Queue)
+            }
             ProposeError::Backpressure(Backpressure::LogRead) => {
                 Refused::Backpressure(Limit::LogRead)
             }
@@ -1053,8 +1860,7 @@ impl ConsensusCore for Custom {
             return Err(Refused::Backpressure(Limit::LogRead));
         }
         self.watermark = stamp(self.now, self.watermark);
-        self.pending
-            .push(pooled(index, term, self.watermark, command));
+        self.push_pending(index, term, command);
         self.call(log, &mut none, |core, view, sink| {
             core.replicate(view, sink)
         });
@@ -1062,16 +1868,11 @@ impl ConsensusCore for Custom {
     }
 
     fn step(&mut self, from: NodeId, message: Message, log: &mut LogView<'_>) {
+        if self.receive(from, &message, log) {
+            return;
+        }
         let Message { core, mut entries } = message;
-        self.terms.clear();
-        self.terms.extend(entries.iter().map(|entry| entry.term));
-        let terms = std::mem::take(&mut self.terms);
-        // A refused message changes nothing: the harness's checks catch
-        // what a faulty leader sent.
-        let _ = self.call(log, &mut entries, |state, view, sink| {
-            state.step(core_id(from), core, &terms, view, sink)
-        });
-        self.terms = terms;
+        self.step_with(from, core, &mut entries, log);
         recycle(entries);
     }
 
@@ -1079,6 +1880,9 @@ impl ConsensusCore for Custom {
     /// which the core keeps; the node takes the lent message back whole
     /// (C5 v3): nothing of it is freed here.
     fn step_lent(&mut self, from: NodeId, message: &mut Message, log: &mut LogView<'_>) {
+        if self.receive(from, message, log) {
+            return;
+        }
         let mut entries = vector(message.entries.len());
         for entry in &message.entries {
             entries.push(pooled(
@@ -1107,10 +1911,7 @@ impl ConsensusCore for Custom {
         };
         let ticks = now.saturating_sub(ticked).min(MAX_TICKS_PER_CALL);
         self.ticked = Some(ticked.saturating_add(ticks));
-        let mut none = Vec::new();
-        for _ in 0..ticks {
-            self.call(log, &mut none, |core, view, sink| core.tick(view, sink));
-        }
+        self.advance_ticks(ticks, log);
     }
 
     fn ready(&mut self, log: &mut LogView<'_>) -> Option<Ready<Message>> {
@@ -1124,7 +1925,7 @@ impl ConsensusCore for Custom {
         // entries it persisted and applied, and the messages it sent, whose
         // entries and vectors the pool gave out (C5 v3).
         out.take_spare(&mut self.spare);
-        release(&mut self.spare);
+        give_back(&mut self.own, &mut self.spare, ..);
         // Room for a Ready's entries going back once it is done, at the
         // first call: the recycling is the Ready stage's (C5 v3 coverage).
         out.reserve_spare(
@@ -1134,7 +1935,9 @@ impl ConsensusCore for Custom {
         );
         out.take_sent(&mut self.returned);
         for message in self.returned.drain(..) {
-            recycle(message.entries);
+            if self.own.is_none() {
+                recycle(message.entries);
+            }
         }
         // The node's vectors, grown to the reserved ones' size once.
         let (ready, reserved) = (&mut out.ready, &mut self.reserved);
@@ -1160,7 +1963,7 @@ impl ConsensusCore for Custom {
         // handed out, as many as the duty's reads cover: `drive` applies
         // them once this Ready is durable.
         let commit = self.core.commit();
-        if commit > self.handed {
+        if self.hands_out && commit > self.handed {
             let first = self.handed.saturating_add(1);
             let mut committed = std::mem::take(&mut out.ready.committed);
             // At most a Ready's bound: the rest in the next.
@@ -1180,6 +1983,10 @@ impl ConsensusCore for Custom {
                 voted_for: self.term_vote.voted_for.and_then(node_id).map(u64::from),
                 commit: (commit > 0).then_some(commit),
             });
+        }
+        // The thread's record is the harness's.
+        if self.own.is_some() {
+            return !out.is_empty();
         }
         let ready = &out.ready;
         let sizes = [
@@ -1261,8 +2068,7 @@ impl ConsensusCore for Custom {
             .iter()
             .position(|entry| entry.index > base.index)
             .unwrap_or(self.pending.len());
-        let mut dropped: Vec<Entry> = self.pending.drain(..keep).collect();
-        release(&mut dropped);
+        give_back(&mut self.own, &mut self.pending, ..keep);
         self.truncate = None;
         self.handed = self.handed.max(base.index);
         // What is left pending follows the base; with nothing, the
@@ -1276,5 +2082,117 @@ impl ConsensusCore for Custom {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The spare place, past what the queue lets a leader propose: a short
+    /// entry without a short buffer takes a long one, and then the
+    /// allocator's, which is not kept.
+    #[test]
+    fn a_hosts_buffers_are_short_then_long_then_the_allocators() {
+        let mut own = Own::try_new(3).unwrap();
+        let mut out: Vec<Entry> = (0..3 + MAX_ENTRIES as u64)
+            .map(|index| own.entry(index, 1, 2, &[7; SHORT_PAYLOAD]))
+            .collect();
+        assert_eq!((own.long.len(), own.short.len(), own.missed), (0, 0, 0));
+        for length in [0, SHORT_PAYLOAD, MAX_ENTRY_PAYLOAD] {
+            out.push(own.entry(9, 1, 2, &vec![7; length]));
+        }
+        assert_eq!(own.missed, 3);
+        let mut own = Some(own);
+        give_back(&mut own, &mut out, ..);
+        let own = own.unwrap();
+        assert!(out.is_empty());
+        assert_eq!((own.long.len(), own.short.len()), (MAX_ENTRIES, 3));
+        for (free, room) in [(&own.long, MAX_ENTRY_PAYLOAD), (&own.short, SHORT_PAYLOAD)] {
+            assert!(free.iter().all(|entry| entry.payload.capacity() >= room));
+        }
+    }
+
+    /// The longest queue that a host takes: 312 bytes for each place in it.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn the_cap_of_a_host_has_an_exact_edge() {
+        let bytes = |queue: usize| Bounds::host_bytes(queue + 1, 3).unwrap();
+        let place = SHORT_PAYLOAD + 5 * size_of::<Entry>();
+        assert_eq!(bytes(1_025) - bytes(1_024), place);
+        let edge = (MAX_POOL_BYTES - bytes(0)) / place;
+        let bounds = |queue: usize| {
+            let limits = Limits {
+                queue: queue as u64,
+                ..Limits::W2
+            };
+            Bounds::host(&limits, 3)
+        };
+        assert!(bytes(edge) <= MAX_POOL_BYTES && bytes(edge + 1) > MAX_POOL_BYTES);
+        assert_eq!(bounds(edge).unwrap().ready_entries, edge + 1 + MAX_ENTRIES);
+        assert_eq!(bounds(edge + 1), None);
+        assert_eq!(edge, 812_523);
+        let limits = Limits {
+            queue: u64::MAX,
+            ..Limits::W2
+        };
+        assert_eq!(Bounds::host(&limits, 3), None);
+    }
+
+    /// Recovery takes the latest membership and the largest event time,
+    /// whichever of the reads holds them, and gives every buffer back.
+    #[test]
+    fn recovery_reads_a_log_of_several_runs() {
+        use crate::RaftLog;
+        use crate::consensus::SAME_HOST;
+        use karyos_archive::disk::StdDisk;
+        use karyos_archive::segment::Geometry;
+
+        let dir = std::env::temp_dir().join(format!("karyos-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let geometry = Geometry::new(1 << 20, 1 << 24).unwrap();
+        let mut log = RaftLog::create(StdDisk, &dir, geometry, 1).unwrap();
+        let settings = CoreSettings {
+            profile: SAME_HOST,
+            limits: Limits::W2,
+            largest_frame: LARGEST_FRAME,
+        };
+        let changes = [(10, 4), (100, 5), (190, 6)];
+        let mut written = 0;
+        // None, less than a run, exactly one, one more, and several.
+        for length in [0, 9, 64, 65, 150, 200] {
+            let entries: Vec<Entry> = (written + 1..=length)
+                .map(|index| Entry {
+                    index,
+                    term: 1,
+                    event_time: if index == 70 { 900 } else { index },
+                    payload: changes.iter().find(|(at, _)| *at == index).map_or_else(
+                        Vec::new,
+                        |(_, learner)| {
+                            let membership = Membership::new(&[1, 2, 3], &[*learner]).unwrap();
+                            MembershipEntry(membership).to_vec()
+                        },
+                    ),
+                })
+                .collect();
+            if !entries.is_empty() {
+                let _ = log.append(&entries).unwrap();
+            }
+            written = length;
+            let learner = changes.iter().rev().find(|(at, _)| *at <= length);
+            let time = if length >= 70 { 900 } else { length };
+            let view = &mut LogView::new(&mut log);
+            let host = Custom::recover_timed(0, &[0, 1, 2], &settings, None, view).unwrap();
+            assert_eq!(host.free(), (MAX_ENTRIES, 1_025, 0), "{length}");
+            let harness = Custom::recover(0, &[0, 1, 2], view);
+            for core in [&host, &harness] {
+                let learners: Vec<u64> = core.core.membership().learners().collect();
+                let expected: Vec<u64> = learner.iter().map(|(_, id)| *id).collect();
+                assert_eq!((learners, core.watermark), (expected, time), "{length}");
+            }
+        }
+        drop(log);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

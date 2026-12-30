@@ -137,9 +137,16 @@ fn refusal(error: &DriverError) -> ErrorCode {
 /// (its stream id), except for `StreamTooLarge`, whose detail is the
 /// lane's bytes, as the C driver path carries them (karyos#824).
 /// `NetworkBusy` marks the stream id with `4 << 56` in the top byte
-/// (karyos#1578): a caller that checks the top byte can tell a transient
-/// busy from a port that another program holds, while a caller that only
-/// reads the code sees no change.
+/// (karyos#1578): a caller that checks the top byte learns that the driver takes
+/// the refusal for one that can pass, while a caller that only reads the code
+/// sees no change. A port that another program took while an endpoint of this
+/// driver closed there or was reset can have the mark too for a short time: after
+/// a removal for up to
+/// [`REOPEN_BOUND`](crate::agents::endpoints::REOPEN_BOUND). Once the driver has
+/// forgotten that closing, the address collision alone no longer earns the mark.
+/// A closing endpoint is only one example
+/// of a cause: a full command ring, an alias conflict on overlapping paths and a
+/// count that would overflow are `NetworkBusy` too.
 fn refusal_detail(error: &DriverError, detail: u64) -> u64 {
     match error {
         DriverError::StreamTooLarge { bytes, .. } => *bytes,

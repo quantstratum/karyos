@@ -31,10 +31,15 @@ pub fn host_monotonic_ns() -> u64 {
 ///
 /// # Errors
 ///
-/// Either file unreadable, or a boot id that is not 36 characters.
+/// Either file unreadable, or a boot id that is not 36 characters. Always
+/// [`std::io::ErrorKind::Unsupported`] under Miri, whose isolation ends the
+/// process at the `open` instead of failing it.
 #[cfg(target_os = "linux")]
 pub fn time_identity() -> std::io::Result<([u8; 36], u64)> {
     use std::os::unix::fs::MetadataExt as _;
+    if cfg!(miri) {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
     let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     let boot: [u8; 36] = text
         .trim_end_matches('\n')

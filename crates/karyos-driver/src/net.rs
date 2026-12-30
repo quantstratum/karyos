@@ -394,7 +394,9 @@ pub enum NetworkPublicationState {
     /// Between incarnations after a guard reopen
     /// ([`EmbeddedDriver::publication`](crate::EmbeddedDriver::publication)):
     /// the old incarnation's session is being removed, or its alias waits
-    /// out the quarantine before the next one is added.
+    /// out the quarantine before the next one is added. On an authenticated
+    /// channel it reads so from the end of the old session, soon after the
+    /// close of its guard, for as long as the guard stays closed.
     Reincarnating,
     /// The endpoint of every path it has failed for good (karyos#1567): it
     /// sends nothing more, and its offers answer `BackPressured` once its
@@ -451,9 +453,6 @@ struct NetPublication {
     /// The run-time destination additions posted and not answered yet:
     /// each holds `per_destination` in `demand` until its answer.
     adds_pending: Vec<std::net::SocketAddr>,
-    /// `max_destinations` (MD-6): the most destination changes and
-    /// removals kept, and additions in flight.
-    max_destinations: usize,
     /// The endpoint limit its sender reported, until it opened.
     limited: Option<EndpointLimit>,
     /// Its open sender journals to close before `RemovePublication`, in the
@@ -467,19 +466,77 @@ struct NetPublication {
     /// The channel's `linger` in ns; `None` for the network's.
     linger: Option<u64>,
     reincarnating: bool,
-    /// The destinations its sender removed, with why, the newest
-    /// `max_destinations`, oldest first (karyos#630), and how many older
-    /// ones were overwritten: a destination can be removed again after it
-    /// is added back.
-    removed_destinations: std::collections::VecDeque<crate::agents::data::DestinationRemoval>,
-    removals_overwritten: u64,
-    /// The answers to its run-time destination changes, oldest first, at
-    /// most `max_destinations` (karyos#630).
-    destination_changes:
-        std::collections::VecDeque<(std::net::SocketAddr, crate::agents::data::DestinationChange)>,
+    /// What the host reads of its destination changes and removals.
+    history: DestinationHistory,
     /// The slot its sender stores its admission state's code in each cycle
     /// (karyos#637; 0 before the first).
     admission: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// Set once the endpoint of every path failed for good, for its sender,
+    /// which shows it in the `network admission` cell (karyos#1761).
+    endpoints_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// What the host reads of the run-time destination changes of a publication
+/// and of the destinations that its sender removed. It goes on over a reopen of
+/// its guard (karyos#1753).
+#[derive(Debug)]
+struct DestinationHistory {
+    /// `max_destinations`: the most answers and the most removals kept.
+    max: usize,
+    /// The guard sender of the current incarnation, named in its removals.
+    sender: Option<crate::guard_ack::GuardSenderId>,
+    /// The destinations its senders removed, with why, the newest `max`,
+    /// oldest first (karyos#630), and how many older ones were overwritten: a
+    /// destination can be removed again after it is added back.
+    removed: std::collections::VecDeque<crate::agents::data::DestinationRemoval>,
+    overwritten: u64,
+    /// The answers to its run-time destination changes, oldest first, at
+    /// most `max` (karyos#630), and how many older ones were overwritten
+    /// before the host took them.
+    changes:
+        std::collections::VecDeque<(std::net::SocketAddr, crate::agents::data::DestinationChange)>,
+    changes_overwritten: u64,
+}
+
+impl DestinationHistory {
+    fn new(max: usize, sender: Option<crate::guard_ack::GuardSenderId>) -> Self {
+        Self {
+            max,
+            sender,
+            removed: std::collections::VecDeque::with_capacity(max),
+            overwritten: 0,
+            changes: std::collections::VecDeque::with_capacity(max),
+            changes_overwritten: 0,
+        }
+    }
+
+    /// Keeps the answer to a change, the newest `max`; an older one is
+    /// overwritten and counted.
+    fn answered(
+        &mut self,
+        destination: std::net::SocketAddr,
+        outcome: crate::agents::data::DestinationChange,
+    ) {
+        if self.changes.len() >= self.max {
+            let _ = self.changes.pop_front();
+            self.changes_overwritten = self.changes_overwritten.saturating_add(1);
+        }
+        self.changes.push_back((destination, outcome));
+    }
+
+    /// Keeps a removal of the current incarnation, the newest `max`; an older
+    /// one is overwritten and counted.
+    fn removed(&mut self, removal: crate::agents::data::DestinationRemoval) {
+        if self.removed.len() >= self.max {
+            let _ = self.removed.pop_front();
+            self.overwritten = self.overwritten.saturating_add(1);
+        }
+        self.removed
+            .push_back(crate::agents::data::DestinationRemoval {
+                sender: self.sender,
+                ..removal
+            });
+    }
 }
 
 /// What a network publication's sender is added with, kept for the next
@@ -488,10 +545,10 @@ struct NetPublication {
 pub(crate) struct SenderChannel {
     /// Where it sends.
     pub(crate) destination: SocketAddr,
-    /// A multi-destination channel's destinations (empty otherwise).
-    pub(crate) destinations: Vec<SocketAddr>,
-    /// The required ones among them, by endpoint (MD-11).
-    pub(crate) required_destinations: Vec<SocketAddr>,
+    /// The destinations of a manual list, `None` for another channel: at
+    /// first the channel's, then what the sender of each incarnation served
+    /// last (ADR-0151). It can be empty.
+    pub(crate) destinations: Option<crate::agents::data::DestinationTable>,
     /// The local address of each path's endpoint and where that path
     /// sends, the founding path first: every path of a multicast channel
     /// sends to its group, path `i` of a paired unicast paths channel to
@@ -547,13 +604,42 @@ struct Reincarnation {
     /// reincarnation starts, so the endpoints stay open for the next
     /// incarnation; released once its sender is posted.
     held: Vec<EndpointId>,
-    /// When the old session's removal ended (`PublicationRemoved`), on the
-    /// network clock.
-    removed: Option<u64>,
+    old: OldSender,
     /// Whether the conductor already swapped in the next incarnation's
     /// lanes, so a later call only posts its sender.
     swapped: bool,
     channel: SenderChannel,
+    /// The history of its destinations, once the entry of the old incarnation
+    /// is gone and until there is one of the next.
+    history: Option<DestinationHistory>,
+}
+
+impl Reincarnation {
+    /// The sender of the old incarnation ended at `now` and gave `table` back.
+    fn ended(&mut self, now: u64, table: Option<crate::agents::data::DestinationTable>) {
+        self.old = if self.channel.destinations.is_some() && table.is_none() {
+            OldSender::EndedWithoutTable
+        } else {
+            OldSender::Ended(now)
+        };
+        if table.is_some() {
+            self.channel.destinations = table;
+        }
+    }
+}
+
+/// The sender of the incarnation before.
+#[derive(Debug, Clone, Copy)]
+enum OldSender {
+    /// It is being removed.
+    Leaving,
+    /// Its session ended at this time of the network clock. If it served a
+    /// list, the channel has the table that it gave back.
+    Ended(u64),
+    /// It ended and gave back no table of the list that it served: what it
+    /// served last is not known, so there is no next incarnation (ADR-0151,
+    /// 5.5).
+    EndedWithoutTable,
 }
 
 /// Where a reincarnating network publication stands.
@@ -564,6 +650,8 @@ pub(crate) enum ReincarnationPhase {
     Waiting { until_ns: u64 },
     /// The next incarnation can be added; `swapped` once its lanes are.
     Ready { swapped: bool },
+    /// None can be added: the old sender did not give its destinations back.
+    DestinationsLost,
 }
 
 /// An endpoint shared by the publications and subscriptions bound to one
@@ -1494,6 +1582,10 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// Publications between incarnations, at most one per tracked
     /// publication (allocated at start).
     reincarnations: Vec<Reincarnation>,
+    /// The publications whose incarnation ended by the close of a guard of this
+    /// driver since the last cycle: the conductor starts their reincarnation
+    /// (`EmbeddedDriver::keep_closed_publications`).
+    closed_sessions: Vec<u64>,
     /// Stale aliases that found the queue full: never, by construction;
     /// counted if it happens.
     stale_overflows: u64,
@@ -1703,6 +1795,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             alias_quarantine: config.agents.sessions.alias_quarantine,
             auth_challenge_ceilings: config.agents.sessions.within_auth_ceilings(),
             reincarnations: Vec::with_capacity(config.agents.publications),
+            closed_sessions: Vec::with_capacity(config.agents.publications),
             stale_overflows: 0,
             clock: karyos_sys::host_clock::host_monotonic_ns,
             released_guards: ReleasedGuards {
@@ -2073,6 +2166,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// ([`crate::agents::endpoints::Endpoints::allow_move`]).
     pub(crate) fn allow_endpoint_move(&mut self, endpoint: EndpointId) {
         self.endpoints.allow_move(endpoint);
+    }
+
+    /// What `endpoint` proves of the work exposed on it
+    /// ([`crate::agents::endpoints::Endpoints::ended_before`]).
+    pub(crate) fn ended_before(
+        &self,
+        endpoint: EndpointId,
+    ) -> Option<crate::agents::ended::EndedBefore> {
+        self.endpoints.ended_before(endpoint)
     }
 
     /// Whether the opened `paths` of one channel to a group are on interfaces of
@@ -4518,6 +4620,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.stale_aliases.retain(|key| !mine(key));
         let admission = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         outbound.set_admission_slot(std::sync::Arc::clone(&admission));
+        // Its endpoints are held, so none has failed yet.
+        let endpoints_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        outbound.set_endpoints_failed(std::sync::Arc::clone(&endpoints_failed));
         // Its remote guard is followed first, on the receiver; its keys
         // and abort authority reach the sender in the same command as the
         // publication, one ring slot (H8 R3-5).
@@ -4603,16 +4708,14 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             per_destination,
             adds_pending: Vec::with_capacity(self.max_destinations),
             etf_late_drop_reports: 0,
-            max_destinations: self.max_destinations,
             limited: None,
             trace_closes: Vec::new(),
             linger: channel.linger,
             channel: Some(channel),
             reincarnating: false,
-            removed_destinations: std::collections::VecDeque::with_capacity(self.max_destinations),
-            removals_overwritten: 0,
-            destination_changes: std::collections::VecDeque::new(),
+            history: DestinationHistory::new(self.max_destinations, guard_sender),
             admission,
+            endpoints_failed,
         });
         Ok(())
     }
@@ -4895,8 +4998,14 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.clock = clock;
     }
 
+    /// A publication whose incarnation ended by a guard close, each once.
+    pub(crate) fn pop_closed_session(&mut self) -> Option<u64> {
+        self.closed_sessions.pop()
+    }
+
     /// Starts the reincarnation of the network publication `registration`
-    /// after a guard reopen (control path): one extra hold on each of its
+    /// after a guard reopen, or once its guard's close ended its session
+    /// (control path): one extra hold on each of its
     /// send endpoints, then its old session's removal, with no linger.
     /// Returns the estimated end of its alias's quarantine.
     ///
@@ -4962,9 +5071,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             registration,
             alias,
             held,
-            removed: None,
+            old: OldSender::Leaving,
             swapped: false,
             channel,
+            history: None,
         });
         let mut stale = Stale {
             queue: &mut self.stale_aliases,
@@ -5000,12 +5110,18 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             return Ok(None);
         };
         let now = self.now();
-        let until_ns = entry
-            .removed
+        let ended = match entry.old {
+            OldSender::Leaving => None,
+            OldSender::Ended(at) => Some(at),
+            OldSender::EndedWithoutTable => {
+                return Ok(Some(ReincarnationPhase::DestinationsLost));
+            }
+        };
+        let until_ns = ended
             .unwrap_or(now)
             .checked_add(self.alias_quarantine)
             .ok_or(DriverError::InvalidConfig)?;
-        Ok(Some(if entry.removed.is_some() && now >= until_ns {
+        Ok(Some(if ended.is_some() && now >= until_ns {
             ReincarnationPhase::Ready {
                 swapped: entry.swapped,
             }
@@ -5026,8 +5142,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     }
 
     /// Ends the reincarnation of `registration`: its sender was posted, or
-    /// its publication is removed. Releases the extra endpoint holds;
-    /// `false` when it was not reincarnating.
+    /// its publication is removed. Releases the extra endpoint holds, and gives
+    /// the next incarnation the history of the destinations; `false` when it
+    /// was not reincarnating.
     pub(crate) fn end_reincarnation(&mut self, registration: u64) -> bool {
         let Some(index) = self
             .reincarnations
@@ -5039,6 +5156,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let entry = self.reincarnations.swap_remove(index);
         for path in entry.held {
             release(&mut self.send_endpoints, path);
+        }
+        if let Some(history) = entry.history
+            && let Some(next) = self
+                .publications
+                .iter_mut()
+                .find(|next| next.registration == registration)
+        {
+            next.history = DestinationHistory {
+                sender: next.history.sender,
+                ..history
+            };
         }
         true
     }
@@ -5111,6 +5239,19 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 entry.registration == registration && entry.state == NetworkPublicationState::Active
             })
             .ok_or(DriverError::InvalidConfig)?;
+        // Its sender knows the key of a receiver by its id alone: it would take
+        // the address and send nothing there (karyos#1752).
+        let unkeyed = self
+            .publications
+            .get(index)
+            .and_then(|entry| entry.channel.as_ref())
+            .is_some_and(|channel| {
+                channel.auth.is_some()
+                    && (channel.destinations.is_some() || channel.registration.is_some())
+            });
+        if add && unkeyed {
+            return Err(DriverError::DestinationReceiverRequired);
+        }
         let (endpoint, alias, per_destination, waiting) = self
             .publications
             .get(index)
@@ -5157,20 +5298,50 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         &mut self,
         registration: u64,
     ) -> Vec<(std::net::SocketAddr, crate::agents::data::DestinationChange)> {
-        self.publications
+        let history = match self
+            .publications
             .iter_mut()
             .find(|entry| entry.registration == registration)
-            .map(|entry| entry.destination_changes.drain(..).collect())
+        {
+            Some(entry) => Some(&mut entry.history),
+            None => self
+                .reincarnations
+                .iter_mut()
+                .find(|entry| entry.registration == registration)
+                .and_then(|entry| entry.history.as_mut()),
+        };
+        history
+            .map(|history| history.changes.drain(..).collect())
             .unwrap_or_default()
+    }
+
+    /// The history of the destinations of `registration`, also while no
+    /// incarnation of it has an entry.
+    fn destination_history(&self, registration: u64) -> Option<&DestinationHistory> {
+        self.publications
+            .iter()
+            .find(|entry| entry.registration == registration)
+            .map(|entry| &entry.history)
+            .or_else(|| {
+                self.reincarnations
+                    .iter()
+                    .find(|entry| entry.registration == registration)
+                    .and_then(|entry| entry.history.as_ref())
+            })
+    }
+
+    /// How many answers to the changes of the network publication
+    /// `registration` were overwritten before they were taken (karyos#1753).
+    pub(crate) fn changes_overwritten(&self, registration: u64) -> u64 {
+        self.destination_history(registration)
+            .map_or(0, |history| history.changes_overwritten)
     }
 
     /// How many removals of the network publication `registration` were
     /// overwritten by newer ones in its history (karyos#630).
     pub(crate) fn removals_overwritten(&self, registration: u64) -> u64 {
-        self.publications
-            .iter()
-            .find(|entry| entry.registration == registration)
-            .map_or(0, |entry| entry.removals_overwritten)
+        self.destination_history(registration)
+            .map_or(0, |history| history.overwritten)
     }
 
     /// The destinations the sender of the network publication
@@ -5180,10 +5351,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         &self,
         registration: u64,
     ) -> Vec<crate::agents::data::DestinationRemoval> {
-        self.publications
-            .iter()
-            .find(|entry| entry.registration == registration)
-            .map(|entry| entry.removed_destinations.iter().copied().collect())
+        self.destination_history(registration)
+            .map(|history| history.removed.iter().copied().collect())
             .unwrap_or_default()
     }
 
@@ -5210,6 +5379,43 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             },
             interrupted: true,
             lanes: None,
+        })
+    }
+
+    /// Posts, as the sender, the end of the publication `registration` without
+    /// its data path: removed, or `refused` (tests). Returns whether the ring
+    /// took it.
+    #[cfg(test)]
+    pub(crate) fn post_ended_without_table(&self, registration: u64, refused: bool) -> bool {
+        let Some((endpoint, alias)) = self.key_of(registration) else {
+            return false;
+        };
+        self.links.sender.post_event(if refused {
+            AgentEvent::PublicationRefused {
+                agent: AgentKind::Sender,
+                endpoint,
+                alias,
+                registration,
+            }
+        } else {
+            AgentEvent::PublicationRemoved {
+                endpoint,
+                alias,
+                registration,
+                outbound: None,
+            }
+        })
+    }
+
+    /// Posts, as the sender, a request to reset the endpoint of the publication
+    /// `registration` (tests). Returns whether the ring took it.
+    #[cfg(test)]
+    pub(crate) fn post_reset_request(&self, registration: u64) -> bool {
+        self.key_of(registration).is_some_and(|(endpoint, _)| {
+            self.links.sender.post_event(AgentEvent::ResetRequested {
+                endpoint,
+                standing: None,
+            })
         })
     }
 
@@ -5367,6 +5573,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let overdue_halves = &mut self.overdue_halves;
         let moved_endpoints = &mut self.moved_endpoints;
         let compare_paths = &mut self.compare_paths;
+        let closed_sessions = &mut self.closed_sessions;
         let (publications, send_endpoints, released, trace_events, reincarnations, cells) = (
             &mut self.publications,
             &mut self.send_endpoints,
@@ -5465,7 +5672,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     send_endpoints,
                     &mut stale,
                     (released, cells, &mut *violations),
-                    (reincarnations, clock),
+                    (reincarnations, closed_sessions, clock),
                     event,
                 );
                 if let Some(registration) = added
@@ -5508,6 +5715,18 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 }
                 !gone
             });
+            // In every state: one that its sender has not taken yet shows it from
+            // the first cycle there.
+            for entry in &self.publications {
+                if entry
+                    .paths()
+                    .all(|path| self.endpoints.local_address(path).is_none())
+                {
+                    entry
+                        .endpoints_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             self.note_failed_controls(now);
         }
         self.reopen_controls(now);
@@ -6083,7 +6302,8 @@ fn release(table: &mut [SendEndpoint], endpoint: EndpointId) {
     }
 }
 
-/// Retires an active publication whose incarnation's SESSION_ABORT ended:
+/// Retires an active publication whose incarnation's SESSION_ABORT ended and
+/// that no guard of this driver can open again:
 /// it is removed with no linger (its gate sends nothing more, no EOS is
 /// due), and its alias goes to quarantine with the removal. Returns
 /// whether it was active.
@@ -6272,7 +6492,7 @@ fn publication_answer<T: StreamTerms, B: Backend>(
         &mut Vec<Counter>,
         &mut ScheduleViolations,
     ),
-    (reincarnations, clock): (&mut [Reincarnation], fn() -> u64),
+    (reincarnations, closed_sessions, clock): (&mut [Reincarnation], &mut Vec<u64>, fn() -> u64),
     event: AgentEvent<B, T>,
 ) {
     // Each tracked publication releases its guard sender once, and the
@@ -6323,7 +6543,16 @@ fn publication_answer<T: StreamTerms, B: Backend>(
                 match publications.get_mut(index) {
                     // Removed before the answer: nothing is left to remove.
                     Some(entry) if entry.state == NetworkPublicationState::Removing => {
-                        publications.swap_remove(index);
+                        if entry.reincarnating
+                            && let Some(next) = reincarnations
+                                .iter_mut()
+                                .find(|next| next.registration == registration)
+                        {
+                            next.ended(clock(), None);
+                            next.history = Some(publications.swap_remove(index).history);
+                        } else {
+                            publications.swap_remove(index);
+                        }
                     }
                     Some(entry) => entry.state = NetworkPublicationState::Refused,
                     None => {}
@@ -6363,8 +6592,10 @@ fn publication_answer<T: StreamTerms, B: Backend>(
         // or interrupted): the incarnation is retired through its removal,
         // with no linger since its gate sends nothing more, and its alias
         // goes to quarantine as for any retired session (guards-and-abort.md,
-        // Session abort, sender step 5). A publication already being removed
-        // or reincarnated keeps that course.
+        // Session abort, sender step 5). The publication goes with it only
+        // under a remote guard: a guard of this driver can open again, and
+        // its publication then has a next incarnation. A publication already
+        // being removed or reincarnated keeps that course.
         // Only its exact incarnation: a report delayed across a
         // replacement retires nothing else (H8).
         AgentEvent::SenderAbortEnded {
@@ -6377,7 +6608,17 @@ fn publication_answer<T: StreamTerms, B: Backend>(
                 .and_then(|index| publications.get_mut(index))
                 && entry.traced.incarnation == identity.incarnation
             {
-                retire_aborted(entry);
+                let reopens = entry
+                    .channel
+                    .as_ref()
+                    .is_some_and(|channel| channel.guard.is_some());
+                if !reopens {
+                    retire_aborted(entry);
+                } else if entry.state == NetworkPublicationState::Active
+                    && !closed_sessions.contains(&entry.registration)
+                {
+                    closed_sessions.push(entry.registration);
+                }
             }
         }
         // A late etf drop report: counted for the publication it names,
@@ -6497,10 +6738,7 @@ fn publication_answer<T: StreamTerms, B: Backend>(
                         entry.hold(endpoint, need, false);
                     }
                 }
-                if entry.destination_changes.len() >= entry.max_destinations {
-                    let _ = entry.destination_changes.pop_front();
-                }
-                entry.destination_changes.push_back((destination, outcome));
+                entry.history.answered(destination, outcome);
             }
         }
         // Its sender's endpoint limit, until it opens (karyos#859).
@@ -6532,22 +6770,18 @@ fn publication_answer<T: StreamTerms, B: Backend>(
                 if let Some(need) = entry.per_destination {
                     entry.hold(endpoint, need, false);
                 }
-                if entry.removed_destinations.len() >= entry.max_destinations {
-                    let _ = entry.removed_destinations.pop_front();
-                    entry.removals_overwritten = entry.removals_overwritten.saturating_add(1);
-                }
-                entry.removed_destinations.push_back(removal);
+                entry.history.removed(removal);
             }
         }
         AgentEvent::PublicationRemoved {
             endpoint,
             alias,
             registration,
-            outbound,
+            mut outbound,
         } => {
             // Its cells (M2b) go to the conductor to free; the lane readers
             // drop here, on the control path.
-            if let Some(mut taken) = outbound.and_then(|mut outbound| outbound.take_cells()) {
+            if let Some(mut taken) = outbound.as_mut().and_then(|outbound| outbound.take_cells()) {
                 cells.extend(taken.take());
             }
             if let Some(index) = find(publications, endpoint, alias, registration) {
@@ -6563,7 +6797,19 @@ fn publication_answer<T: StreamTerms, B: Backend>(
                         .iter_mut()
                         .find(|next| next.registration == registration)
                 {
-                    next.removed = Some(clock());
+                    let now = clock();
+                    // What the sender removed and could not report any more.
+                    if let Some(outbound) = outbound.as_mut() {
+                        while let Some(removal) = outbound.removal_unreported() {
+                            entry.history.removed(removal);
+                            outbound.removal_reported(removal.destination, now);
+                        }
+                    }
+                    next.history = Some(entry.history);
+                    next.ended(
+                        now,
+                        outbound.and_then(|mut outbound| outbound.take_table(now)),
+                    );
                 }
             }
         }

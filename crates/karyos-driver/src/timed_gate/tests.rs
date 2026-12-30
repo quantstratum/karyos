@@ -575,6 +575,25 @@ impl LaneGate for Heard {
     }
 }
 
+/// karyos#1746: the inner guard gate hears of a head that it denied and whose
+/// reports contradict that.
+#[test]
+fn the_inner_gate_hears_of_a_contradicted_head() {
+    let mut f = Fixture::with_policy(1, None, cancel());
+    let token = f.stage(0, Some(NOW));
+    close_guard(&f);
+    assert_eq!(check(&mut f.gate, 0, &[token]), GateDecision::Deny);
+    assert_eq!(f.gate.inner().in_flight(), Some(0));
+    let staged = Staged {
+        ticket: f.last_ticket.unwrap(),
+        charge: u64::from(FRAME),
+        len: FRAME,
+    };
+    f.gate.contradicted(0, staged);
+    assert_eq!(f.gate.inner().in_flight(), Some(1));
+    assert_eq!(f.gate.inner().counts().faults, 1);
+}
+
 /// ACS 15455: the inner guard gate is not told of a deadline abort; its
 /// work in flight, which the close acknowledgement reads, is unchanged.
 #[test]
