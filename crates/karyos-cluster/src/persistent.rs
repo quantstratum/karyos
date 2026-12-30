@@ -861,8 +861,9 @@ fn snapshots_dir<D: Disk>(disk: &mut D, dir: &Path) -> Result<PathBuf, Persisten
 /// A node over a directory of its own (see the module).
 ///
 /// It goes down for good when its storage fails, when a snapshot cannot be
-/// written and when another membership reaches it
-/// ([`PersistentNode::stopped`]). It then takes no message and no time, and
+/// written, when another membership reaches it, and before an entry that it
+/// cannot apply: one of the replicated guards, or session bounds that it cannot
+/// hold ([`PersistentNode::stopped`]). It then takes no message and no time, and
 /// only a new [`PersistentNode::open`] goes on. A service whose snapshot
 /// does not fit does not stop it ([`ClusterNode::snapshot_refused`]).
 pub struct PersistentNode<S, D: Disk + Clone> {

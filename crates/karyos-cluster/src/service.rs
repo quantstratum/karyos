@@ -1168,6 +1168,13 @@ impl<S: ClusteredService> ServiceContainer<S> {
         self.bounds_logged
     }
 
+    /// Whether the next `SessionBounds` entry replaces the session table when
+    /// its bounds are others. Later ones change nothing, and a table with a
+    /// registration refuses them.
+    pub(crate) const fn takes_bounds(&self) -> bool {
+        self.fresh && !self.bounds_logged
+    }
+
     /// The guard table.
     #[must_use]
     pub fn guards(&self) -> &GuardTable {

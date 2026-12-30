@@ -105,7 +105,7 @@ use crate::fixed::{
     LogRefused, MembershipFault, SectionFault, SectionProblem, WholeLog, check_payload,
     check_sections,
 };
-use crate::guards::{GuardEffect, GuardEntry, GuardTable};
+use crate::guards::{GUARD_SCHEMA_ID, GuardEffect, GuardEntry, GuardTable};
 use crate::log::{DEFAULT_SEAL_INTERVAL_NS, HoldSource};
 use crate::membership::{Membership, MembershipEntry};
 use crate::outcomes::{
@@ -211,6 +211,13 @@ pub enum NodeError {
         /// What is wrong with it.
         problem: SectionProblem,
     },
+    /// The snapshot has a section of the replicated guards, which a node with
+    /// a fixed membership does not run.
+    #[error("the snapshot at {index} has guards, which this node does not run")]
+    Guards {
+        /// The snapshot's index.
+        index: u64,
+    },
     /// The log lost its beginning, which a node that keeps the whole log
     /// never removes.
     #[error("the log starts at {first_index} and is not whole")]
@@ -242,6 +249,15 @@ pub enum NodeFault {
     /// they allow a snapshot above its limit.
     #[error(transparent)]
     LargestSnapshot(SnapshotTooLarge),
+    /// The log has an entry of the replicated guards, which a node with a
+    /// fixed membership does not run: its snapshots have no section for them,
+    /// and its largest snapshot does not count one (ADR-0152 section 2). The
+    /// entry has not applied.
+    #[error("entry {index} is one of the guards, which this node does not run")]
+    Guards {
+        /// The entry's index.
+        index: u64,
+    },
     /// The core did not give back the output that the caller lent it for a
     /// call: a fault of this crate. What the output had for other servers is
     /// lost, as messages can be. The caller goes on with another output, for
@@ -254,6 +270,7 @@ pub enum NodeFault {
 /// largest that this server is configured for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("a snapshot may have {bytes:?} bytes, and the largest of this server has {most}")]
+#[non_exhaustive]
 pub struct SnapshotTooLarge {
     /// The longest one ([`largest_stream`]), or `None` above `u64::MAX`.
     pub bytes: Option<u64>,
@@ -2193,25 +2210,44 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         waiter.is_none_or(|waiter| self.kept.admits(waiter, reply, out))
     }
 
-    /// Whether the session bounds of the log allow only replies that a node
-    /// with a fixed membership can pass on.
-    fn check_replies(&self) -> Result<(), RepliesTooLong> {
-        match (&self.start, self.fixed) {
-            (Start::Timed { settings, .. }, Some(_)) => {
-                let reply = self.container.sessions().config().response_bytes;
-                RepliesTooLong::check(reply, settings.largest_frame)
+    /// Why a node with a fixed membership cannot apply `entry`, found before
+    /// anything of it is installed: an entry of the guards, also one that does
+    /// not decode, or session bounds that it cannot hold.
+    fn refuses(&self, entry: &Entry) -> Result<(), NodeFault> {
+        if self.fixed.is_none() {
+            return Ok(());
+        }
+        let schema = karyos_codec::Envelope::read(&entry.payload).map(|read| read.schema_id);
+        if schema == Ok(GUARD_SCHEMA_ID) {
+            return Err(NodeFault::Guards { index: entry.index });
+        }
+        match SessionBounds::decode(&entry.payload) {
+            Ok(bounds) if self.container.takes_bounds() => {
+                self.check_replies(&bounds.config)
+                    .map_err(NodeFault::Replies)?;
+                self.check_snapshot(&bounds.config)
+                    .map_err(NodeFault::LargestSnapshot)
             }
             _ => Ok(()),
         }
     }
 
-    /// Whether the session bounds of the log allow only snapshots within the
-    /// limit of a node that has one.
-    fn check_snapshot(&self) -> Result<(), SnapshotTooLarge> {
-        match self.snapshot_limit {
-            Some((most, parts)) => {
-                SnapshotTooLarge::check(&self.container.sessions().config(), parts, most)
+    /// Whether session bounds allow only replies that a node with a fixed
+    /// membership can pass on.
+    fn check_replies(&self, sessions: &DedupConfig) -> Result<(), RepliesTooLong> {
+        match (&self.start, self.fixed) {
+            (Start::Timed { settings, .. }, Some(_)) => {
+                RepliesTooLong::check(sessions.response_bytes, settings.largest_frame)
             }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether session bounds allow only snapshots within the limit of a node
+    /// that has one.
+    fn check_snapshot(&self, sessions: &DedupConfig) -> Result<(), SnapshotTooLarge> {
+        match self.snapshot_limit {
+            Some((most, parts)) => SnapshotTooLarge::check(sessions, parts, most),
             None => Ok(()),
         }
     }
@@ -2507,6 +2543,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if self.halted.is_some() || self.base.is_some_and(|base| entry.index <= base.index) {
             return;
         }
+        if let Err(fault) = self.refuses(entry) {
+            self.stopped = Some(fault);
+            return;
+        }
         if let Some(gate) = self.gate.as_mut() {
             gate.applied(entry.index);
         }
@@ -2621,15 +2661,6 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             (Some(waiter), None) => self.unknown(waiter, out),
             (None, _) => {}
         }
-        if kind == "bounds" {
-            let checked = self
-                .check_replies()
-                .map_err(NodeFault::Replies)
-                .and_then(|()| self.check_snapshot().map_err(NodeFault::LargestSnapshot));
-            if let Err(fault) = checked {
-                self.stopped = Some(fault);
-            }
-        }
     }
 
     /// Stops at once, as a crash does: the core and the open log are
@@ -2735,6 +2766,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                     },
                     SectionFault::Membership(fault) => fault.into(),
                 })?;
+                if sections
+                    .iter()
+                    .any(|section| section.kind == SectionKind::Guards)
+                {
+                    return Err(NodeError::Guards { index: info.index });
+                }
             }
             container.restore(info.index, &sections)?;
             base = Some(SnapshotBase {
@@ -3328,7 +3365,8 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
 
     /// Whether the node passes on every reply that its log allows.
     pub(crate) fn check_replies(&self) -> Result<(), RepliesTooLong> {
-        self.node.check_replies()
+        self.node
+            .check_replies(&self.node.container.sessions().config())
     }
 
     /// Limits its snapshots to `most` bytes, with the number and the bytes
@@ -3344,7 +3382,8 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         parts: (usize, usize),
     ) -> Result<(), SnapshotTooLarge> {
         self.node.snapshot_limit = Some((most, parts));
-        self.node.check_snapshot()
+        self.node
+            .check_snapshot(&self.node.container.sessions().config())
     }
 
     /// Closes the log, and gives back what the node owes.
