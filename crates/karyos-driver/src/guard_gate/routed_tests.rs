@@ -631,3 +631,116 @@ fn the_rate_answers_for_the_head_to_send_not_for_a_lagging_copy() {
     assert_eq!(report.drr.lanes[0].credits, 0, "the same visit");
     assert_eq!(f.gate.last_submitted(Lane::ZERO), end);
 }
+
+/// How the copy on route 0 may have left, with no proof.
+#[derive(Debug, Clone, Copy)]
+enum Unproven {
+    /// The backend reported an unknown exposure.
+    Reported,
+    /// It was exposed and had no result when its endpoint was reset.
+    Reset,
+    /// It was exposed and had no result when its half went away for good.
+    Away,
+}
+
+/// karyos#1730: a guard closes after a copy that may have left on route 0 and
+/// before the copy on route 1. The lane is final while route 1 still holds its
+/// copy, and the message is `Unknown` from then on, also after that copy is
+/// taken back. The next message, no copy of which was exposed, is `Aborted`.
+#[test]
+fn a_copy_that_may_have_left_is_never_aborted_while_another_route_holds_one() {
+    use crate::guard_streams::recorded;
+    use karyos_sys::outcome_ring::Kind;
+    use karyos_sys::submission_frontier::{Final, SubmissionFrontier};
+
+    for how in [Unproven::Reported, Unproven::Reset, Unproven::Away] {
+        let mut f = Fixture::new(None);
+        let frontier = Arc::new(SubmissionFrontier::new());
+        f.gate.set_frontier(Arc::clone(&frontier));
+        let first = f.stage(&[0, 1]);
+        let second = f.stage(&[0, 1]);
+        if matches!(how, Unproven::Reported) {
+            // A send that proves nothing: the exposure is unknown.
+            f.routes[0].socket.push_send(SendResult::Sent {
+                sent: 0,
+                error: None,
+            });
+        }
+        // Otherwise it would block: the copy stays, exposed.
+        let word = Arc::clone(&f.word);
+        f.routes[0].socket.set_send_hook(Box::new(move |_, _| {
+            let _ = guard::close(&word.words()[0]);
+        }));
+        let _ = f.serve();
+        assert_eq!(f.routes[1].socket.send_calls(), 0, "{how:?}");
+        match how {
+            Unproven::Reported => {}
+            Unproven::Reset => {
+                let queue = f.routes[0].queue;
+                let mut report = TxReport::new();
+                while let Ok(outcome) = f.routes[0].tx.cancel_pending(queue, &mut report) {
+                    while report.pop_front().is_some() {}
+                    if !outcome.more {
+                        break;
+                    }
+                }
+                f.gate.reopen_route(&mut f.sender, 0, 0, queue, false);
+            }
+            Unproven::Away => {
+                f.gate.route_away(0, 0);
+                let _ = f.sender.forget(0, 0, &mut f.gate);
+            }
+        }
+        f.gate.between_gates();
+        assert_eq!(f.sender.pending(0, 1), Some(2), "{how:?}: held on route 1");
+        for taken_back in [false, true] {
+            if taken_back {
+                f.cancel();
+                f.gate.between_gates();
+                assert_eq!(f.sender.pending(0, 1), Some(0), "{how:?}");
+            }
+            let case = format!("{how:?}, taken back {taken_back}");
+            let (state, at) = frontier.read(Lane::ZERO);
+            assert!(matches!(state, Final::Finished { .. }), "{case}");
+            assert_eq!(
+                recorded(&frontier, 0, first),
+                Some(Kind::Unknown),
+                "{case}: {at:?}"
+            );
+            assert_eq!(
+                recorded(&frontier, first, second),
+                Some(Kind::Aborted),
+                "{case}: {at:?}"
+            );
+        }
+    }
+}
+
+/// karyos#1730: while the guard is open, a copy that may have left on route 0
+/// decides nothing yet. Once route 1 submits its copy the message is
+/// `Submitted`, as before.
+#[test]
+fn a_message_that_another_route_submits_is_no_doubt() {
+    use crate::guard_streams::recorded;
+    use karyos_sys::outcome_ring::Kind;
+    use karyos_sys::submission_frontier::SubmissionFrontier;
+
+    let mut f = Fixture::new(None);
+    let frontier = Arc::new(SubmissionFrontier::new());
+    f.gate.set_frontier(Arc::clone(&frontier));
+    let end = f.stage(&[0, 1]);
+    f.routes[0].socket.push_send(SendResult::Sent {
+        sent: 0,
+        error: None,
+    });
+    // Route 1 would block: its copy lags.
+    let _ = f.serve();
+    f.gate.between_gates();
+    assert_eq!(f.sender.pending(0, 1), Some(1));
+    assert_eq!(recorded(&frontier, 0, end), None, "it waits");
+    f.routes[1].accept(1);
+    let _ = f.serve();
+    f.gate.between_gates();
+    assert_eq!(f.gate.last_submitted(Lane::ZERO), end, "on route 1");
+    assert_eq!(recorded(&frontier, 0, end), Some(Kind::Submitted));
+}

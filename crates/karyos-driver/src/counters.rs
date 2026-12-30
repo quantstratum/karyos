@@ -126,7 +126,8 @@
 //! refused` and `network duplicate receiver`. The bytes include the envelope of
 //! a protected channel (karyos#1724). With a list of destinations the
 //! retransmits and the NAKs are sums over them, those that left included
-//! (karyos#1720), and a frame and its bytes count once. Then its sender
+//! (karyos#1720), and a frame and its bytes count once. With redundant paths
+//! too: once, not for each path that took a copy (karyos#1738). Then its sender
 //! gate's rate limiters (R-CORE-40, karyos#741; all 0 without a guard's
 //! gate): `network rate limiters`, a gauge of
 //! which buckets exist (bit 1 the publication's, 2 its byte limit, 4 the

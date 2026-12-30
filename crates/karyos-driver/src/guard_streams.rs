@@ -858,6 +858,9 @@ pub(crate) fn new_ring(
 }
 
 #[cfg(test)]
+pub(crate) use tests::recorded;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use karyos_sys::log_buffer::{LogBufferConfig, PublicationMode, Role};
@@ -961,6 +964,20 @@ mod tests {
 
     fn message(position: u64, end: u64) -> Block {
         Block::Message { position, end }
+    }
+
+    /// The kind the walker records now for the message from `position` to
+    /// `end` of a network lane 0 that `frontier` decides; `None`: it waits.
+    pub(crate) fn recorded(
+        frontier: &Arc<SubmissionFrontier>,
+        position: u64,
+        end: u64,
+    ) -> Option<Kind> {
+        let mut network = guarded();
+        network.submit_through(Arc::clone(frontier), Lane::ZERO);
+        network
+            .decide(message(position, end))
+            .map(|(_, _, kind, _)| kind)
     }
 
     /// Records plan v2: a network lane's message is `Submitted` only below
