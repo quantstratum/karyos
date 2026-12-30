@@ -1931,17 +1931,14 @@ fn never_back_after_a_move(answers: bool) {
     // The member of the one that is gone expires, not the other's: the clock
     // passes the liveness in steps, each after a status message of the live
     // one, so that a pause of the host expires neither early.
-    let (mut steps, mut accepted) = (0, None);
+    let (mut steps, mut accepted) = (0, super::shared(&mut a).sender.counters().sm_accepted);
     // Several terms.
     pump(&mut [&mut a, &mut first], |drivers| {
         let sender = &super::shared(drivers[0]).sender;
         let now = sender.counters().sm_accepted;
-        if steps < 3
-            && accepted.is_none_or(|accepted| now > accepted)
-            && !sender.destinations_not_live(0).contains(&addresses[0])
-        {
+        if steps < 3 && now > accepted && !sender.destinations_not_live(0).contains(&addresses[0]) {
             stepped_clock::pass(4_000 * super::MS);
-            accepted = Some(now);
+            accepted = now;
             steps += 1;
         }
         while sent < 512 {

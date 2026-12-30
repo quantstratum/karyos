@@ -32,15 +32,10 @@ const MS: u64 = 1_000_000;
 
 /// A driver whose removed publications linger for `linger` ns.
 fn lingering(linger: u64) -> EmbeddedDriver {
-    lingering_with(linger, AgentConfig::default())
-}
-
-/// [`lingering`] with these agent settings.
-fn lingering_with(linger: u64, agents: AgentConfig) -> EmbeddedDriver {
     EmbeddedDriver::with_config(DriverConfig {
         network: Some(NetworkConfig {
             threading: ThreadingMode::Shared,
-            agents,
+            agents: AgentConfig::default(),
             stream_defaults: NetworkStreamDefaults {
                 publication_linger: linger,
                 ..NetworkStreamDefaults::default()
@@ -63,20 +58,7 @@ fn pair(
     AggregateHandle,
     AggregateSubscription<HeapTerms>,
 ) {
-    pair_of(lingering(linger), lingering(linger), lanes)
-}
-
-/// [`pair`] of these drivers.
-fn pair_of(
-    mut a: EmbeddedDriver,
-    mut b: EmbeddedDriver,
-    lanes: usize,
-) -> (
-    EmbeddedDriver,
-    EmbeddedDriver,
-    AggregateHandle,
-    AggregateSubscription<HeapTerms>,
-) {
+    let (mut a, mut b) = (lingering(linger), lingering(linger));
     let _ = b
         .add_network_subscription(10, &channel(ANY_PORT, true))
         .unwrap();
@@ -224,19 +206,18 @@ fn the_stream_is_freed_only_after_the_linger() {
 /// once after it.
 #[test]
 fn a_zero_linger_sends_eos_once_then_frees() {
-    // The tail has one path heartbeat interval to drain before the EOS: a
-    // long one, so that a pause of the host does not end it.
-    let agents = AgentConfig {
-        path_heartbeat_interval: 5_000 * MS,
-        ..AgentConfig::default()
-    };
-    let (mut a, mut b, publication, mut reader) =
-        pair_of(lingering_with(0, agents), lingering(0), 1);
+    let (mut a, mut b, publication, mut reader) = pair(0, 1);
     offer_all(&mut a, &publication, 1, 2);
+    // The sender's clock stands still from the removal on: a pause of the host
+    // does not end the drain, and a stream that waited for any time after its
+    // EOS would never be freed.
+    a.net.as_mut().unwrap().set_clock(stepped_clock::now);
+    stepped_clock::hold();
     a.remove_aggregate(&publication).unwrap();
     pump(&mut [&mut a, &mut b], |drivers| {
         stream_state(drivers[0], &publication, 0) == StreamState::Freed
     });
+    stepped_clock::release();
     assert_eq!(eos_sent(&a), 1);
     let (terminal, ends, _) = read_to_end(&mut a, &mut b, &mut reader);
     assert!(terminal.clean && closed_at_eos(ends[0]), "{ends:?}");
