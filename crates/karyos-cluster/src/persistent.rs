@@ -1079,14 +1079,19 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
     /// membership is taken and stops the node before its core has any of it.
     ///
     /// What a client of `seen` asked is taken as [`Self::register`] takes it:
-    /// one outcome or refusal for it goes to `seen`. An answer to a client of
-    /// this server goes to [`NodeOutput::clients`] as it came.
+    /// one outcome or refusal for it goes to `seen`. Only a refusal can be
+    /// lost: without room among the clients' messages to other servers it is
+    /// counted in [`Self::unanswered`], and nothing was proposed. An answer
+    /// to a client of this server goes to [`NodeOutput::clients`] as it came.
     ///
     /// # Errors
     ///
-    /// [`ReceiveError`]: the frame was not taken, and nothing changed but its
-    /// count. Only [`ReceiveError::Full`] asks for it again. A node that is
-    /// down still hands out the outcomes that it owes.
+    /// [`ReceiveError`]: the frame was not taken. **The output can still have
+    /// new answers** in two cases. With [`ReceiveError::Full`] the frame stays
+    /// with the host, which gives it again, while the node goes on: it can
+    /// apply entries and hand out outcomes in this call. With
+    /// [`ReceiveError::Down`] it hands out the outcomes that it owes. Any
+    /// other error changes nothing but its count.
     pub fn receive(
         &mut self,
         seen: ServerId,

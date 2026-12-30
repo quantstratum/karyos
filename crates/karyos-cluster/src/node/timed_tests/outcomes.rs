@@ -16,6 +16,7 @@ use super::*;
 use crate::backlog::Pressure;
 use crate::cluster_identity::ClusterId;
 use crate::consensus::AppendOutcome;
+use crate::membership::{Membership, MembershipEntry};
 use crate::node::{NodeFault, fnv1a};
 use crate::output::{LEAST_CLIENTS, NodeOutput, OutputSizes};
 use crate::peer_codec::{
@@ -998,6 +999,11 @@ fn a_log_with_session_bounds_keeps_nobody_waiting() {
 /// Three real servers over their frames. The first is no one.
 struct Replicas {
     nodes: Vec<Option<(Echoes, NodeOutput)>>,
+    /// Its frames and those to it are lost. No server has the number 0.
+    apart: NodeId,
+    /// The frames that were not taken for want of room, with their sender
+    /// and their receiver.
+    parked: Vec<(NodeId, NodeId, Vec<u8>)>,
     now: u64,
     root: Root,
 }
@@ -1024,6 +1030,8 @@ impl Replicas {
             .collect();
         Self {
             nodes,
+            apart: 0,
+            parked: Vec::new(),
             now: 0,
             root,
         }
@@ -1057,37 +1065,91 @@ impl Replicas {
                 output.clear_peers();
             }
         }
-        for (from, to, frame) in &frames {
+        let some = !frames.is_empty();
+        for (from, to, frame) in frames {
+            let to = to.get();
+            if self.apart == from || self.apart == to {
+                continue;
+            }
             // Lost on the way to a server that is down.
-            if let Some((node, output)) = &mut self.nodes[to.get() as usize] {
-                let _ = node.receive(server(*from), frame, output).unwrap();
+            if let Some((node, output)) = &mut self.nodes[to as usize] {
+                match node.receive(server(from), &frame, output) {
+                    Ok(_) => {}
+                    Err(ReceiveError::Full) => self.parked.push((from, to, frame)),
+                    Err(error) => panic!("{error}"),
+                }
             }
         }
-        !frames.is_empty()
+        some
+    }
+
+    fn leads(&self, id: NodeId) -> bool {
+        let server = self.nodes[id as usize].as_ref();
+        server.is_some_and(|(node, _)| node.node().core().unwrap().leads())
+    }
+
+    /// Ticks until server `to` leads: any other leader is apart from the rest
+    /// until there is a new one.
+    fn hand_over(&mut self, to: NodeId) {
+        for _ in 0..50_000 {
+            let leader = (1..=3).find(|&id| id != self.apart && self.leads(id));
+            if leader == Some(to) {
+                self.apart = 0;
+                self.run(50);
+                assert!(self.leads(to));
+                return;
+            }
+            self.apart = leader.unwrap_or(self.apart);
+            self.run(1);
+        }
+        panic!("{to} does not lead");
     }
 
     /// The leader, once it has settled.
     fn elect(&mut self) -> NodeId {
         for _ in 0..5_000 {
             self.run(1);
-            let leads = |server: &Option<(Echoes, NodeOutput)>| {
-                let node = server.as_ref().map(|(node, _)| node.node());
-                node.is_some_and(|node| node.core().unwrap().leads())
-            };
-            if let Some(leader) = self.nodes.iter().position(leads) {
+            if let Some(leader) = (1..=3).find(|&id| self.leads(id)) {
                 self.run(50);
-                return NodeId::try_from(leader).unwrap();
+                return leader;
             }
         }
         panic!("none leads");
     }
 
     fn request(&mut self, id: NodeId, epoch: u64, sequence: u64) {
+        self.request_of(id, epoch, sequence, 5);
+    }
+
+    fn request_of(&mut self, id: NodeId, epoch: u64, sequence: u64, reply: usize) {
         let request = Request::new(OWN, epoch, sequence, 0);
+        let command = u32::try_from(reply).unwrap().to_le_bytes();
         let (node, output) = self.at(id);
         let _ = node
-            .request(request, token(sequence), &[5, 0, 0, 0], output)
+            .request(request, token(sequence), &command, output)
             .unwrap();
+    }
+
+    /// The host of server `id` takes its clients' answers, and gives the
+    /// node the frame that waits for the room, if there is one: whether it was
+    /// taken.
+    fn clear(&mut self, id: NodeId, taken: &mut Vec<ClientMessage>) -> bool {
+        let at = self.parked.iter().position(|&(_, to, _)| to == id);
+        let parked = at.map(|at| self.parked.remove(at));
+        let (node, output) = self.at(id);
+        taken.extend(clients(output));
+        output.clear_clients();
+        let Some((from, _, frame)) = parked else {
+            return false;
+        };
+        match node.receive(server(from), &frame, output) {
+            Ok(_) => true,
+            Err(ReceiveError::Full) => {
+                self.parked.push((from, id, frame));
+                false
+            }
+            Err(error) => panic!("{error}"),
+        }
     }
 
     /// The entries applied, and the digest of all that a snapshot after them
@@ -1157,11 +1219,135 @@ fn servers_that_wait_for_room_at_other_entries_end_the_same() {
             all.at(id).1.clear_clients();
         }
     }
+    assert!(all.parked.is_empty());
     let states = [1, 2, 3].map(|id| all.state(id));
     assert!(states[0].0 >= end);
     assert_eq!(states, [states[0]; 3]);
     for id in 1..=3 {
         assert_eq!(all.at(id).0.node().container().service().commands, 8);
+    }
+}
+
+/// Two servers without room, each with an answer of the other that waits and
+/// an outcome of its own: neither needs the other's host. Each ends with two
+/// clears of its own clients' part, while the other one stays full.
+#[test]
+fn two_full_servers_with_answers_of_each_other_both_end() {
+    let mut all = Replicas::new();
+    let first = all.elect();
+    let second = first % 3 + 1;
+    let (node, output) = all.at(first);
+    let _ = node.register(OWN, token(0), output).unwrap();
+    all.run(50);
+    let mut got = [Vec::new(), Vec::new()];
+    assert!(!all.clear(first, &mut got[0]));
+    let Delivery::Registered { epoch } = got[0].remove(0).message else {
+        panic!("not registered");
+    };
+    // Each answer fills a part. The first one leads: 0 fills its own, 1 the
+    // other's, 2 is parked there, and 3 waits here.
+    for (id, sequence) in [(first, 0), (second, 1), (second, 2), (first, 3)] {
+        all.request_of(id, epoch, sequence, LONGEST);
+        all.run(50);
+    }
+    // Then the second one leads: 4 is parked at the first, and 5 waits.
+    all.hand_over(second);
+    for (id, sequence) in [(first, 4), (second, 5)] {
+        all.request_of(id, epoch, sequence, LONGEST);
+        all.run(50);
+    }
+    let parked: Vec<_> = all.parked.iter().map(|&(from, to, _)| (from, to)).collect();
+    assert_eq!(parked, [(first, second), (second, first)]);
+    let left = |all: &mut Replicas| {
+        [first, second].map(|id| {
+            let left = all.at(id).0.left();
+            (left.entries, left.outcomes, left.clients_full)
+        })
+    };
+    // The leadership of the first one was lost before 3 applied there.
+    assert_eq!(left(&mut all), [(0, 1, true), (1, 0, true)]);
+
+    assert!(all.clear(first, &mut got[0]));
+    all.run(50);
+    assert!(!all.clear(first, &mut got[0]));
+    all.run(50);
+    assert_eq!(left(&mut all), [(0, 0, false), (1, 0, true)]);
+    assert!(all.clear(second, &mut got[1]));
+    all.run(50);
+    assert!(!all.clear(second, &mut got[1]));
+    all.run(50);
+    assert_eq!(left(&mut all), [(0, 0, false); 2]);
+    assert!(all.parked.is_empty());
+    for (id, got) in [first, second].into_iter().zip(&mut got) {
+        assert!(!all.clear(id, got));
+    }
+    let long = Some(LONGEST);
+    assert_eq!(told(&got[0]), [(0, long), (4, long), (3, None)]);
+    assert_eq!(told(&got[1]), [(1, long), (2, long), (5, long)]);
+}
+
+/// Every message of `output`: the clients', then those to other servers.
+fn whole(output: &NodeOutput) -> [Vec<(u64, Vec<u8>)>; 2] {
+    let own = output
+        .clients()
+        .map(|(client, bytes)| (client, bytes.to_vec()));
+    let others = output
+        .peers()
+        .map(|(to, frame)| (u64::from(to.get()), frame.to_vec()));
+    [own.collect(), others.collect()]
+}
+
+/// A write that fails, a periodic seal that fails and another membership each
+/// stop the node. What its caller has for clients, its own and other
+/// servers', stays there byte for byte, and nothing comes after it.
+#[test]
+fn a_node_that_stops_leaves_the_clients_bytes_as_they_were() {
+    #[derive(Debug, Clone, Copy)]
+    enum Stop {
+        Drive,
+        Seal,
+        Membership,
+    }
+    for stop in [Stop::Drive, Stop::Seal, Stop::Membership] {
+        let (mut one, epoch) = One::leader();
+        let _ = one.request(epoch, 0, 100).unwrap();
+        let _ = one.forwarded(epoch, 1, 200);
+        one.exchange();
+        // It follows, and its committed tail waits for a seal.
+        let last = one.last_index();
+        one.deposed(last, &[], last);
+        assert_eq!(one.tick(), Left::default());
+        assert_eq!(told(&clients(&one.output)), [(0, Some(100))]);
+        assert_eq!(through_three(&shared(&one.output)), [(1, Some(200))]);
+        let (before, extent) = (whole(&one.output), one.node.log_extent());
+
+        match stop {
+            Stop::Drive => {
+                one.disk.full.store(true, Ordering::Relaxed);
+                one.deposed(last, &[&[]], last);
+            }
+            Stop::Seal => {
+                one.disk.full.store(true, Ordering::Relaxed);
+                // Less than an election timeout runs in one call.
+                one.now += 2_000 * MS;
+                let _ = one.tick();
+            }
+            Stop::Membership => {
+                let other = Membership::new(&[2, 3, 5], &[]).unwrap();
+                one.deposed(last, &[&MembershipEntry(other).to_vec()], last);
+            }
+        }
+        let fault = format!("{:?}", one.node.stopped());
+        let expected = match stop {
+            Stop::Drive => "Some(Storage(Log(Store(",
+            Stop::Seal => "Some(Storage(Log(Integrity(",
+            Stop::Membership => "Some(Membership(Other",
+        };
+        assert!(fault.starts_with(expected), "{stop:?}: {fault}");
+        assert_eq!(one.node.log_extent(), extent, "{stop:?}");
+        assert_eq!(whole(&one.output), before, "{stop:?}");
+        assert_eq!(one.tick(), Left::default());
+        assert_eq!(whole(&one.output), before, "{stop:?}");
     }
 }
 
