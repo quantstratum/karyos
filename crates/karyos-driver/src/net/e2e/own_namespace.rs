@@ -157,8 +157,14 @@ fn on(interface: Option<Ipv4Addr>, port: u16) -> UdpConfig {
 
 /// Publishes over `interfaces` to one image that two subscriptions made, runs
 /// `lose`, and says what the image kept. The subscriptions name an interface each,
-/// or, if `mixed`, one names none and the other declares both as its paths.
-fn kept_after(interfaces: [Ipv4Addr; 2], control: bool, mixed: bool, lose: impl FnOnce()) -> Kept {
+/// or, if `mixed`, one names none and the other declares both as its paths. The line
+/// it writes begins with `case`.
+fn kept_after(
+    case: &str,
+    interfaces: [Ipv4Addr; 2],
+    (control, mixed): (bool, bool),
+    lose: impl FnOnce(),
+) -> Kept {
     let agents = AgentConfig {
         image_liveness_timeout: LIVENESS,
         ..AgentConfig::default()
@@ -253,7 +259,7 @@ fn kept_after(interfaces: [Ipv4Addr; 2], control: bool, mixed: bool, lose: impl 
     };
     let publisher = shared(&mut a).sender.counters();
     say(&format!(
-        "control {control}, mixed {mixed}: {kept:?}; sent {sent} read {read}, adopted {}, \
+        "case {case}: {kept:?}; sent {sent} read {read}, adopted {}, \
          expired {}, sm_unbound {}, failed endpoints {} and {}, recoveries {:?}",
         publisher.bindings_adopted,
         publisher.bindings_expired,
@@ -279,9 +285,10 @@ fn an_image_keeps_what_it_kept_when_an_interface_is_lost() {
         for (lost, _) in LINKS {
             let [before, now] = [false, true].map(|control| {
                 links_up();
-                say(&format!("{lost} goes down"));
+                let case = format!("{lost} lost, mixed {mixed}, control {control}");
                 let down = || ip(&format!("link set {lost} down"));
-                let kept = kept_after(LINKS.map(|(_, address)| address), control, mixed, down);
+                let interfaces = LINKS.map(|(_, address)| address);
+                let kept = kept_after(&case, interfaces, (control, mixed), down);
                 links_gone();
                 kept
             });
@@ -337,9 +344,44 @@ impl Network {
     }
 }
 
-/// What a receiver got: an image, a round trip sample, and the answer to a NAK for
-/// data that the publisher has no longer, which closes the image.
-type Got = [bool; 3];
+/// What a receiver got, and what its publisher sent for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Got {
+    /// An image.
+    image: bool,
+    /// A round trip sample.
+    sample: bool,
+    /// The answer to a NAK for data that the publisher has no longer: it closes the
+    /// image.
+    answer: bool,
+    /// The publisher sent replies to its round trip requests and to its NAK.
+    replies: bool,
+    /// The image was still the first one at the end, if no answer closed it.
+    kept: bool,
+}
+
+impl Got {
+    const NO_IMAGE: Self = Self {
+        image: false,
+        sample: false,
+        answer: false,
+        replies: false,
+        kept: false,
+    };
+    const ALL: Self = Self {
+        image: true,
+        sample: true,
+        answer: true,
+        replies: true,
+        kept: true,
+    };
+    /// The image lives, and only what the publisher sends to it is stopped.
+    const NO_REPLY: Self = Self {
+        sample: false,
+        answer: false,
+        ..Self::ALL
+    };
+}
 
 fn got_in(interface: Ipv4Addr, network: Network, control: bool) -> Got {
     const EXTENT: u32 = 1056;
@@ -387,11 +429,15 @@ fn got_in(interface: Ipv4Addr, network: Network, control: bool) -> Got {
         false
     };
     let bound = within(&mut a, &mut b, &|b| b.network_image(STREAM, 12).is_some());
-    let mut got = [bound, false, false];
+    let mut got = Got {
+        image: bound,
+        ..Got::NO_IMAGE
+    };
     if bound {
+        let replied = shared(&mut a).sender.counters();
         let image = b.network_image(STREAM, 12).unwrap();
         let _reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
-        got[1] = within(&mut a, &mut b, &|b| {
+        got.sample = within(&mut a, &mut b, &|b| {
             let samples = shared(b).receiver.path_samples();
             samples.iter().any(|samples| *samples > 0)
         });
@@ -411,19 +457,25 @@ fn got_in(interface: Ipv4Addr, network: Network, control: bool) -> Got {
             std::thread::sleep(Duration::from_micros(100));
         }
         shared(&mut a).sender.heed_naks();
-        got[2] = within(&mut a, &mut b, &|b| {
+        got.answer = within(&mut a, &mut b, &|b| {
             let counters = b.net.as_ref().unwrap().receiver_counters().unwrap();
             counters.images_closed_unrecoverable > 0
         });
+        let now = shared(&mut a).sender.counters();
+        got.replies =
+            now.rttm_replied > replied.rttm_replied && now.nak_replies > replied.nak_replies;
+        let held = b.network_image(STREAM, 12);
+        got.kept =
+            got.answer || held.is_some_and(|held| held.registration() == image.registration());
     }
     network.ends();
-    say(&format!("{network:?}, control {control}: {got:?}"));
+    say(&format!("case {network:?}, control {control}: {got:?}"));
     got
 }
 
 /// The replies to the control endpoint come through a filter that keeps state. One
-/// that lets only the port of the group in stops them, and the image stays without
-/// samples and answers. Where only that port has a route there is no image. In both
+/// that lets only the port of the group in stops them: the publisher sends them, and
+/// the image lives on without samples and answers. Where only that port has a route there is no image. In both
 /// `control_endpoint = false` brings everything back.
 #[test]
 fn ports_that_a_network_treats_apart_do_what_the_notes_say() {
@@ -436,12 +488,12 @@ fn ports_that_a_network_treats_apart_do_what_the_notes_say() {
     ip("rule del pref 0");
     let mut other = Vec::new();
     for (network, with_control) in [
-        (Network::Open, [true, true, true]),
-        (Network::Stateful, [true, true, true]),
-        (Network::GroupPortOnly, [true, false, false]),
-        (Network::RoutedByPort, [false, false, false]),
+        (Network::Open, Got::ALL),
+        (Network::Stateful, Got::ALL),
+        (Network::GroupPortOnly, Got::NO_REPLY),
+        (Network::RoutedByPort, Got::NO_IMAGE),
     ] {
-        for (control, expected) in [(true, with_control), (false, [true, true, true])] {
+        for (control, expected) in [(true, with_control), (false, Got::ALL)] {
             let got = got_in(LINKS[0].1, network, control);
             if got != expected {
                 other.push((network, control, got, expected));

@@ -659,3 +659,160 @@ fn an_embedded_awaiting_subscription_reads_from_the_join_what_came_before() {
         Err(crate::error::DriverError::NoAwaitingCell)
     ));
 }
+
+/// A removal that the full ring refuses leaves the awaiting reader of the subscription
+/// where it is, and one that is accepted withdraws it.
+#[test]
+fn a_refused_removal_keeps_the_awaiting_reader() {
+    let mut a = driver(ThreadingMode::Shared);
+    let mut b = driver(ThreadingMode::Shared);
+    let address = SocketAddr::new(LOOPBACK, free_port());
+    let subscription = b.add_network_subscription(10, &channel(address)).unwrap();
+    b.await_network_images(subscription, Role::Required)
+        .unwrap();
+    let _ = a
+        .add_network_publication(aggregate(10, 3, 1), &channel(address))
+        .unwrap();
+    let awaiting = |b: &EmbeddedDriver| {
+        let cells: usize = b.streams.iter().map(|stream| stream.awaiting.len()).sum();
+        (b.embedded_awaiting.len(), cells)
+    };
+    pump(&mut a, &mut b, |_, b| awaiting(b) == (1, 1));
+
+    assert!(b.net.as_ref().unwrap().fill_receiver_ring() > 0);
+    let refused = b.remove_network_subscription(subscription);
+    assert_eq!(refused, Err(crate::error::DriverError::NetworkBusy));
+    assert_eq!(awaiting(&b), (1, 1));
+    let _ = b.do_work().unwrap();
+    assert_eq!(b.remove_network_subscription(subscription), Ok(true));
+    assert_eq!(awaiting(&b), (0, 0));
+}
+
+/// What the embedded API awaits in `driver`: its entries, and its cells that nobody
+/// has taken.
+fn embedded_awaiting(driver: &EmbeddedDriver) -> (usize, usize) {
+    let parents = |parent| {
+        let mut entries = driver.embedded_awaiting.iter();
+        entries.any(|(_, entry)| entry.parent == parent)
+    };
+    let cells = driver.streams.iter().flat_map(|stream| &stream.awaiting);
+    let cells = cells.filter(|cell| parents(cell.parent)).count();
+    (driver.embedded_awaiting.len(), cells)
+}
+
+/// karyos#1788: the handles of a key are equal, and what one of them awaits stays until
+/// the last one is removed: an image that joined before the first removal, or after it,
+/// is read from its join.
+#[test]
+fn awaiting_readers_stay_until_the_last_handle_of_their_key() {
+    for image_first in [true, false] {
+        let mut a = driver(ThreadingMode::Shared);
+        let mut b = driver(ThreadingMode::Shared);
+        let address = SocketAddr::new(LOOPBACK, free_port());
+        let first = b.add_network_subscription(10, &channel(address)).unwrap();
+        let second = b.add_network_subscription(10, &channel(address)).unwrap();
+        assert_eq!(first, second);
+        b.await_network_images(second, Role::Required).unwrap();
+        if !image_first {
+            assert_eq!(b.remove_network_subscription(first), Ok(true));
+            assert_eq!(embedded_awaiting(&b), (1, 0));
+        }
+        let _ = a
+            .add_network_publication(aggregate(10, 3, 1), &channel(address))
+            .unwrap();
+        pump(&mut a, &mut b, |_, b| embedded_awaiting(b) == (1, 1));
+        if image_first {
+            assert_eq!(b.remove_network_subscription(first), Ok(true));
+            assert_eq!(embedded_awaiting(&b), (1, 1));
+        }
+        let lane = b.network_images(10)[0].0.lane(Lane::ZERO).unwrap();
+        let reader = b.subscribe_image_of(second, lane).unwrap();
+        assert_eq!(reader.position(), 0);
+        assert_eq!(embedded_awaiting(&b), (1, 0));
+
+        assert_eq!(b.remove_network_subscription(second), Ok(true));
+        assert_eq!(embedded_awaiting(&b), (0, 0));
+        assert_eq!(b.remove_network_subscription(second), Ok(false));
+    }
+}
+
+/// A client of the driver can hold the same key. Its handle does not keep what the
+/// embedded API awaits, whose last handle is gone, and its end does not take it.
+#[test]
+fn a_clients_handle_is_not_one_of_the_embedded_api() {
+    for client_first in [true, false] {
+        let mut rig = Rig::new(SubscriberRole::Required, 1_000_000_000);
+        let (parent, client) = (rig.parent, rig.b.net_owned[0].client);
+        let crate::net::client::Owned::Subscription { handle, .. } = rig.b.net_owned[0].owned
+        else {
+            unreachable!()
+        };
+        let address = rig.b.network_subscription_address(10).unwrap();
+        let embedded = rig
+            .b
+            .add_network_subscription(10, &channel(address))
+            .unwrap();
+        assert_eq!(embedded, handle);
+        rig.b
+            .await_network_images(embedded, Role::Required)
+            .unwrap();
+        assert_eq!(rig.b.awaiting_entries.len(), 2);
+        if client_first {
+            assert!(rig.b.remove_owned_subscription(client, parent));
+            assert_eq!(rig.b.embedded_awaiting.len(), 1);
+            assert_eq!(rig.b.remove_network_subscription(embedded), Ok(true));
+            assert!(rig.b.awaiting_entries.is_empty());
+        } else {
+            assert_eq!(rig.b.remove_network_subscription(embedded), Ok(true));
+            assert!(rig.b.embedded_awaiting.is_empty());
+            let left: Vec<u64> = rig.b.awaiting_entries.iter().map(|it| it.parent).collect();
+            assert_eq!(left, [parent]);
+        }
+    }
+}
+
+/// Nor is one whose removal still waits for room in the ring of the receiver.
+#[test]
+fn a_handle_that_waits_to_be_removed_keeps_no_awaiting_reader() {
+    let mut rig = Rig::new(SubscriberRole::Required, 1_000_000_000);
+    let (parent, client) = (rig.parent, rig.b.net_owned[0].client);
+    let address = rig.b.network_subscription_address(10).unwrap();
+    assert!(rig.b.net.as_ref().unwrap().fill_receiver_ring() > 0);
+    assert!(rig.b.remove_owned_subscription(client, parent));
+    assert_eq!(rig.b.net.as_ref().unwrap().pending_unsubscribes(), 1);
+    let embedded = rig
+        .b
+        .add_network_subscription(10, &channel(address))
+        .unwrap();
+    rig.b
+        .await_network_images(embedded, Role::Required)
+        .unwrap();
+    assert_eq!(rig.b.remove_network_subscription(embedded), Ok(true));
+    assert!(rig.b.awaiting_entries.is_empty());
+}
+
+/// A spent handle awaits nothing, also while a client holds the same key, and nothing
+/// is kept for it: a new handle of the key starts without an entry.
+#[test]
+fn a_spent_handle_awaits_nothing() {
+    let mut rig = Rig::new(SubscriberRole::Required, 1_000_000_000);
+    let (parent, client) = (rig.parent, rig.b.net_owned[0].client);
+    let address = rig.b.network_subscription_address(10).unwrap();
+    for by_client in [true, false] {
+        if !by_client {
+            assert!(rig.b.remove_owned_subscription(client, parent));
+        }
+        let handle = rig
+            .b
+            .add_network_subscription(10, &channel(address))
+            .unwrap();
+        rig.b.await_network_images(handle, Role::Required).unwrap();
+        assert_eq!(rig.b.remove_network_subscription(handle), Ok(true));
+        assert_eq!(
+            rig.b.await_network_images(handle, Role::Required),
+            Err(crate::error::DriverError::UnknownNetworkSubscription)
+        );
+        assert!(rig.b.embedded_awaiting.is_empty());
+        assert_eq!(rig.b.awaiting_entries.len(), usize::from(by_client));
+    }
+}

@@ -443,4 +443,11 @@ jobs:
           cargo test -p karyos-driver --all-features --locked --lib -- --nocapture \
             --test-threads=1 net::e2e::own_namespace:: | tee "$RUNNER_TEMP/netns.log"
           grep -q '^test result: ok. 2 passed' "$RUNNER_TEMP/netns.log"
-          test "$(grep -cE 'control (true|false)[,:]' "$RUNNER_TEMP/netns.log")" = 16
+          # Each case wrote its line, and wrote it once.
+          once() { test "$(grep -cF "case $1: " "$RUNNER_TEMP/netns.log")" = 1 || { echo "not once: $1"; exit 1; }; }
+          for control in true false; do
+            for lost in k0 k1; do
+              for mixed in true false; do once "$lost lost, mixed $mixed, control $control"; done
+            done
+            for network in Open Stateful GroupPortOnly RoutedByPort; do once "$network, control $control"; done
+          done

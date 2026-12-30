@@ -191,6 +191,10 @@ pub enum DriverError {
     /// was taken or expired. A join at the head is the fallback.
     #[error("no awaiting cell for an attach at the image's join")]
     NoAwaitingCell,
+    /// The network subscription a call names is not held: its last handle was
+    /// removed, or it is another driver's.
+    #[error("the network subscription is not held")]
+    UnknownNetworkSubscription,
     /// The channel uses a feature this driver does not wire yet (multi
     /// destination, redundant paths, an interface name), or `fc=tagged:0`
     /// on a publication: a tagged group is never 0.

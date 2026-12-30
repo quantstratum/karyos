@@ -560,6 +560,11 @@ impl<T: StreamTerms> SenderRole<T> {
 
 #[cfg(test)]
 impl<T: StreamTerms> ReceiverRole<T> {
+    /// The control endpoint of each subscription key that has one (tests).
+    pub(crate) fn solicit_from(&self) -> &[(EndpointId, i32, EndpointId)] {
+        &self.solicit_from
+    }
+
     /// The local authenticated publication aliases bound (tests).
     pub(crate) fn published_bound(&self) -> usize {
         self.published_auth.len()

@@ -48,7 +48,10 @@ pub(super) fn plain() -> UdpConfig {
 }
 
 pub(super) fn scripted(config: DriverConfig) -> (Scripted, Knobs) {
-    let backend = Local::new();
+    scripted_on(Local::new(), config)
+}
+
+pub(super) fn scripted_on(backend: Local, config: DriverConfig) -> (Scripted, Knobs) {
     let device = Arc::clone(&backend.device);
     let clock = Box::new(SystemClock::new());
     let driver = EmbeddedDriver::with_backend(config, clock, backend).unwrap();
@@ -64,7 +67,7 @@ fn subscribed(mode: ThreadingMode) -> (Scripted, Knobs, NetworkSubscription, End
 }
 
 /// The control endpoint of a path of `stream` now.
-fn control_of<B: Backend>(
+pub(super) fn control_of<B: Backend>(
     driver: &EmbeddedDriver<HeapTerms, B>,
     stream: i32,
     path: usize,

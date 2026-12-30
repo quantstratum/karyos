@@ -554,7 +554,7 @@ fn paths_are_told_apart_by_the_interface_they_report() {
     assert!(endpoints.isolates_paths());
     let apart = |paths: &[EndpointId]| {
         let paths: Vec<_> = paths.iter().map(|path| (*path, true)).collect();
-        endpoints.paths_apart(&paths)
+        endpoints.paths_apart(paths)
     };
     assert!(apart(&[first, second]));
     assert!(apart(&[first, first]), "one endpoint is one path");
@@ -562,8 +562,18 @@ fn paths_are_told_apart_by_the_interface_they_report() {
     assert!(!apart(&[second, first, beside_first]));
     assert!(!apart(&[first, silent]) && !apart(&[silent, first]));
     // On the unspecified address a missing interface is allowed, a shared one not.
-    assert!(endpoints.paths_apart(&[(first, true), (silent, false)]));
-    assert!(!endpoints.paths_apart(&[(first, true), (beside_first, false)]));
+    assert!(endpoints.paths_apart([(first, true), (silent, false)]));
+    assert!(!endpoints.paths_apart([(first, true), (beside_first, false)]));
+
+    // A new path is compared with each held one. Two held ones that share an
+    // interface do not refuse it, one that says nothing of its interface does.
+    let joins = |new: EndpointId, held: &[EndpointId]| {
+        endpoints.path_apart((new, true), held.iter().map(|path| (*path, true)))
+    };
+    assert!(joins(second, &[first]) && joins(second, &[first, beside_first]));
+    assert!(!joins(beside_first, &[first]) && !joins(beside_first, &[second, first]));
+    assert!(!joins(silent, &[first]) && !joins(first, &[silent]));
+    assert!(endpoints.path_apart((silent, false), [(first, true)]));
 }
 
 /// The table tells once that an endpoint became active, stopped being so, was reset
