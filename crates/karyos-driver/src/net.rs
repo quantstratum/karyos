@@ -128,10 +128,24 @@ pub struct NetworkConfig {
     pub require: CapabilitySet,
     /// Whether an eligible multicast key sends its CHALLENGEs and
     /// SOLICITs from the driver's unicast control endpoint (ADR-0096,
-    /// ADR-0097). `false` sends them from the key's arrival socket, for a
-    /// network whose multipath routing must keep the flow's own source
-    /// port; the drivers of one host then share the group port's
-    /// `setup_answer_rate` bucket at the publisher. Default `true`.
+    /// ADR-0097), and its images their SMs, their NAKs to the publisher and
+    /// their RTTM REQUESTs (ADR-0154). Default `true`.
+    ///
+    /// - A key is eligible if it names no interface. A channel with two or more
+    ///   entries in `paths` sends the frames of its images from the receive
+    ///   endpoint of each path, whatever this says.
+    /// - The control endpoint has an ephemeral UDP port of its own, on the
+    ///   unspecified address. The publisher's replies come to it, so a firewall
+    ///   has to let them through.
+    /// - The images need it for as long as they live. If it fails for good, the
+    ///   driver opens it again at its address for half of
+    ///   `image_liveness_timeout`. Then it gives up, and an image without another
+    ///   path ends (`EmbeddedDriver::network_control_recoveries`).
+    /// - `false` sends all of them from the key's arrival socket, for a network
+    ///   whose multipath routing must keep the flow's own source port. Drivers
+    ///   of one host with groups on one port then share the group port's
+    ///   `setup_answer_rate` bucket at the publisher, and on Linux only one of
+    ///   them gets the replies to NAKs and RTTM REQUESTs.
     pub control_endpoint: bool,
     /// Whether what this driver sends to multicast groups can also reach
     /// receivers on its own host (karyos#1709). Default `true`.

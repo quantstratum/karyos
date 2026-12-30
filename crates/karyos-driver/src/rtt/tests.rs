@@ -115,6 +115,10 @@ fn the_configuration_is_validated() {
             rttm_reply_sources: 0,
             ..base
         },
+        RttConfig {
+            rttm_request_rate: 0,
+            ..base
+        },
     ] {
         assert_eq!(config.validate(), Err(RttConfigError::Zero));
         assert_eq!(RttReplies::new(&config).err(), Some(RttConfigError::Zero));
@@ -447,4 +451,23 @@ fn a_nak_before_the_first_sample_probes_early_once_per_generation() {
     );
     assert_eq!(probes.counts().early_probes, 2);
     assert!(probes.due(1, timeout + 4 * MS).is_some());
+}
+
+/// A probe that waits for its turn keeps the time at which it became due, and
+/// has no id. Its interval starts when it is handed out.
+#[test]
+fn a_due_probe_keeps_its_place_until_it_is_taken() {
+    let mut probes = probes(1);
+    assert_eq!(probes.due_since(0, MS), Some(MS));
+    assert_eq!(probes.due_since(0, 5 * MS), Some(MS));
+    assert_eq!(probes.counts().probes, 0);
+    let probe = probes.due(0, 9 * MS).unwrap();
+    probes.submitted(probe, 9 * MS);
+    assert_eq!(probes.due_since(0, 10 * MS), None);
+    assert!(probes.take_reply(0, 0, probe.probe_id, 10 * MS).is_some());
+    let next = 9 * MS + RttConfig::default().rtt_probe_interval;
+    assert_eq!(probes.due_since(0, next - 1), None);
+    assert_eq!(probes.due_since(0, next), Some(next));
+    probes.rebind(0);
+    assert_eq!(probes.due_since(0, next + MS), Some(next + MS));
 }

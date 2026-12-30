@@ -234,6 +234,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// uncertain NAKs were the failed endpoint's.
     fn control_replaced(&mut self, failed: EndpointId, new: EndpointId) {
         self.failed_controls.retain(|(at, _)| *at != failed);
+        self.probe_turns.replaced(failed, new);
         for (.., from) in &mut self.solicit_from {
             if *from == failed {
                 *from = new;

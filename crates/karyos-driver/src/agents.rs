@@ -2674,6 +2674,12 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
         self.role.drop_data(nth);
     }
 
+    /// The samples that each image has taken, by its session (tests).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn samples_taken(&self) -> Vec<(i32, u64)> {
+        self.role.samples_taken()
+    }
+
     /// How many round trips each path of the first image has measured (tests).
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn path_samples(&self) -> Vec<usize> {

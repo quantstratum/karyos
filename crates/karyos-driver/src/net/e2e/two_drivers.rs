@@ -353,3 +353,34 @@ fn a_failed_control_endpoint_comes_back_or_its_image_ends() {
         drop(held);
     }
 }
+
+/// More images of one publisher than it answers probes for in a second: each has
+/// its turn, again and again, and the publisher refuses none.
+#[test]
+fn the_images_of_a_publisher_take_turns_with_their_probes() {
+    const IMAGES: i32 = 24;
+    if let Err(why) = multicast_probe() {
+        crate::test_ports::skipped("host", why);
+        return;
+    }
+    let channel = UdpConfig {
+        interface: None,
+        ..to(7, free_port())
+    };
+    let mut a = driver(ThreadingMode::Shared);
+    let mut b = driver(ThreadingMode::Shared);
+    let _ = b.add_network_subscription(STREAM, &channel).unwrap();
+    for session in 1..=IMAGES {
+        let _ = a
+            .add_network_publication(aggregate(STREAM, session, 1), &channel)
+            .unwrap();
+    }
+    pump(&mut [&mut a, &mut b], |drivers| {
+        let taken = shared(drivers[1]).receiver.samples_taken();
+        taken.len() == 24 && taken.iter().all(|(_, samples)| *samples >= 3)
+    });
+    let counters = b.net.as_ref().unwrap().receiver_counters().unwrap();
+    assert!(counters.rttm_waited > 0, "{counters:?}");
+    let replies = shared(&mut a).sender.counters();
+    assert_eq!(replies.rttm_refused, 0, "{replies:?}");
+}

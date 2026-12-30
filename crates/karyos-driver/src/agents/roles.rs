@@ -417,6 +417,9 @@ pub struct ReceiverCounters {
     pub paths_bound: u64,
     /// RTTM REQUESTs handed to the sender (RC-1).
     pub rttm_requests: u64,
+    /// Those that left later than they were due: the probes of a control
+    /// endpoint take turns (`rttm_request_rate`; ADR-0154 decision 12).
+    pub rttm_waited: u64,
     /// RTTM REQUESTs dropped with the control ring full: not submitted.
     pub ring_full_rttm: u64,
     /// RTTM REPLYs that gave a sample.
@@ -1136,6 +1139,8 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// The endpoints of `solicit_from` that failed for good and are not
     /// replaced yet (ADR-0154 decision 6): at most one for each address family.
     failed_controls: Vec<(EndpointId, control_source::Waiting)>,
+    /// Whose probe leaves next from the control endpoints.
+    probe_turns: probe_turns::ProbeTurns,
     /// The subscription keys whose channel has two or more entries in
     /// `paths`: their paths send from their receive endpoints (ADR-0154
     /// decision 2). Allocated at creation.
@@ -2743,6 +2748,11 @@ pub(super) fn roles<T: StreamTerms>(
             identities: Vec::with_capacity(config.subscriptions),
             solicit_from: Vec::with_capacity(config.subscriptions),
             failed_controls: Vec::with_capacity(2),
+            probe_turns: probe_turns::ProbeTurns::new(
+                config.rtt.rttm_request_rate,
+                config.sessions.max_images,
+                usize::from(config.sessions.max_paths),
+            ),
             declared: Vec::with_capacity(config.subscriptions),
             skews: Vec::with_capacity(config.subscriptions),
             registering: Vec::with_capacity(config.subscriptions),
@@ -4933,6 +4943,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 .ok_or(overflow.clone())?;
             index = index.checked_add(1).ok_or(overflow.clone())?;
         }
+        work = work
+            .checked_add(self.probe_in_turn(now)?)
+            .ok_or(overflow.clone())?;
         // This step's draws from an empty pool, reported in this step.
         let (empty, overflowed) = self.delays.take_empty();
         match self.counters.nak_delay_empty.checked_add(empty) {
@@ -5373,53 +5386,27 @@ impl<T: StreamTerms> ReceiverRole<T> {
         if image.rtt.refill_ids() {
             tally(counters, |c| &mut c.rttm_id_draws);
         }
-        let receiver = Receiver {
-            receiver_boot_id: sessions.boot_id(),
-            receiver_id: image.receiver_id,
-        };
+        let boot_id = sessions.boot_id();
         let mut sent = 0u32;
-        for (path, probe) in image.probes.iter_mut().enumerate() {
+        for path in 0..image.probes.len() {
+            let Some(probe) = image.probes.get_mut(path) else {
+                break;
+            };
             collect_probe(&mut image.rtt, probe, false);
+            let busy = probe.slot.busy();
             let Some(key) = sessions.paths().key(image.slot, path) else {
                 continue;
             };
-            let endpoint = route_of(image.control, &image.own_route, &image.key, &key, path);
-            let silent =
-                image.source != control_source::Source::Up && image.control == Some(endpoint);
-            if probe.slot.busy() || silent {
+            let endpoint = image.route(&key, path);
+            if busy || image.control == Some(endpoint) {
                 continue;
             }
-            let Some(due) = image.rtt.due(path, now) else {
+            let Some(item) = probe_turns::request(image, (&key, path), endpoint, boot_id, now)
+            else {
                 continue;
             };
-            probe.pending = Some(due);
-            let item = ControlItem::Outgoing {
-                endpoint,
-                destination: key.source,
-                control: Control::Rttm(Rttm {
-                    alias: image.key.alias,
-                    identity: image.identity,
-                    receiver,
-                    probe_id: due.probe_id,
-                    kind: RttmKind::Request,
-                }),
-                guard: Some(ItemGuard::Report(ReportGuard::take(&probe.slot))),
-                seal: image
-                    .auth
-                    .as_deref()
-                    .map(ImageAuth::sealer)
-                    .or_else(|| image.enc_seal.clone()),
-            };
-            // A dropped item drops its guard: reported not submitted.
-            match to_sender.try_post(item) {
-                Ok(()) => {
-                    tally(counters, |c| &mut c.rttm_requests);
-                    sent = sent
-                        .checked_add(1)
-                        .ok_or(AgentError::CountOverflow(AgentKind::Receiver))?;
-                }
-                Err(_) => tally(counters, |c| &mut c.ring_full_rttm),
-            }
+            let posted = to_sender.try_post(item).is_ok();
+            sent = probe_turns::count_request(counters, posted, sent)?;
         }
         Ok(sent)
     }
@@ -14314,6 +14301,7 @@ mod bind_auth;
 mod control_source;
 mod ending;
 mod path_intake;
+mod probe_turns;
 pub(crate) mod publish_auth;
 pub(crate) mod publish_enc;
 pub(crate) mod receive_auth;
