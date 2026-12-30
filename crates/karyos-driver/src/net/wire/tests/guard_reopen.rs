@@ -16,6 +16,7 @@ use karyos_sys::log_buffer::{Role, SealReason};
 
 use crate::agents::AgentConfig;
 use crate::embedded::{AggregateHandle, StreamHandle};
+use crate::guard_ack::SenderAck;
 use crate::guards::GuardHandle;
 use crate::net::{NetworkGuard, NetworkPublicationState};
 use crate::sessions::receive::SessionConfig;
@@ -349,6 +350,34 @@ fn an_authenticated_publication_comes_back_when_its_guard_opens() {
         }
         pair.deliver(&mut publication);
         assert_eq!(pair.state(), Some(NetworkPublicationState::Active));
+    }
+}
+
+/// The host reads the acknowledgement for the first time long after the old
+/// session ended: the sender that applied the close is still in it (karyos#1758).
+#[test]
+fn a_late_reader_finds_the_sender_that_applied_the_close() {
+    let mut pair = Pair::new(false);
+    let lane = pair.lane();
+    let mut publication = pair.publisher.publication(lane).unwrap();
+    pair.deliver(&mut publication);
+    drop(publication);
+    let epoch = pair.close();
+    pair.gone();
+    pair.wait(QUARANTINE * 2);
+    for reopened in [false, true] {
+        if reopened {
+            let publisher = &mut pair.publisher;
+            let _ = publisher.reopen_guard(pair.guard, epoch, epoch).unwrap();
+            drop(pair.next());
+        }
+        let ack = pair.publisher.close_guard_ack(pair.guard, epoch).unwrap();
+        assert_eq!(ack.effective(), Some(true), "{ack:?}");
+        assert_eq!(ack.senders.len(), 1);
+        let SenderAck::Applied { positions, .. } = ack.senders[0].1 else {
+            panic!("{ack:?}");
+        };
+        assert!(positions[0] > 0, "{ack:?}");
     }
 }
 

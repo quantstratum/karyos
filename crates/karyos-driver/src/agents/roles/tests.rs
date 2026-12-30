@@ -5281,6 +5281,8 @@ fn a_retired_destinations_pending_items_return_queue_closed() {
         epoch: tx.capabilities().epoch,
         route,
         queues,
+        sender: None,
+        since: None,
     });
     sender.close_removed(&mut halves, 0);
     let counters = sender.counters();
@@ -5412,6 +5414,8 @@ fn a_close_without_its_tx_half_is_dropped_once() {
         epoch: tx.capabilities().epoch,
         route,
         queues,
+        sender: None,
+        since: None,
     });
     // A duty that does not hold endpoint 1's half.
     let mut none: Halves = Vec::new();
@@ -6280,6 +6284,8 @@ fn a_route_in_use_counts_once_and_resets_nothing() {
         epoch: tx.capabilities().epoch,
         route,
         queues,
+        sender: None,
+        since: None,
     };
     sender.closing.push(entry);
     sender.closing.push(entry);
@@ -6328,6 +6334,8 @@ fn a_close_of_handles_already_gone_asks_no_reset() {
         epoch: tx.capabilities().epoch,
         route,
         queues,
+        sender: None,
+        since: None,
     });
     sender.close_removed(&mut halves, 0);
     let counters = sender.counters();
@@ -6375,6 +6383,8 @@ fn an_entry_of_another_epoch_is_dropped_and_counted() {
         epoch: older,
         route,
         queues: [None; super::super::data::OPENED_QUEUES],
+        sender: None,
+        since: None,
     });
     sender.close_removed(&mut halves, 0);
     let counters = sender.counters();
@@ -6445,6 +6455,8 @@ fn limit_after(case: LimitCase) -> (usize, bool) {
             epoch,
             route,
             queues: [None; super::super::data::OPENED_QUEUES],
+            sender: None,
+            since: None,
         });
     }
     let receiver: SocketAddr = "10.0.0.9:5000".parse().unwrap();
@@ -6639,6 +6651,8 @@ fn a_close_in_flight_fails_only_past_the_bound() {
             epoch,
             route,
             queues: [None; super::super::data::OPENED_QUEUES],
+            sender: None,
+            since: None,
         });
         sender.close_in_flight = in_flight;
         // Duties within the bound: in flight, never failed.
@@ -6685,6 +6699,8 @@ fn a_full_closing_again_fails_nothing() {
         epoch,
         route,
         queues: [None; super::super::data::OPENED_QUEUES],
+        sender: None,
+        since: None,
     };
     let room = sender.closing_again.capacity();
     sender.close_in_flight = u32::MAX;
@@ -6742,6 +6758,8 @@ fn a_real_error_at_the_re_close_fails_at_once() {
         epoch,
         route,
         queues: [None; super::super::data::OPENED_QUEUES],
+        sender: None,
+        since: None,
     });
     sender.close_in_flight = 1;
     let _ = sender.duty(&mut halves, 0).unwrap();
@@ -7346,6 +7364,8 @@ fn the_close_list_has_room_past_a_full_wait_list() {
         epoch,
         route,
         queues: [None; super::super::data::OPENED_QUEUES],
+        sender: None,
+        since: None,
     };
     let share = sender.closing_again.capacity();
     sender.close_in_flight = u32::MAX;

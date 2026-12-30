@@ -1661,9 +1661,31 @@ impl GuardGate {
         })
     }
 
+    /// Whether DATA, a repair or a header-only frame is in flight on `path`; those of
+    /// every destination, also a removed one, are on the first.
+    pub(crate) fn data_in_flight(&self, path: usize) -> bool {
+        let seated = self.seats.is_some();
+        let departed = self.seats.as_ref().map_or(Some(0), seats::Seats::departed);
+        (path == 0 && departed != Some(0))
+            || self.lanes.iter().any(|state| {
+                let routes = state.heads.iter().zip(&state.unknown).enumerate();
+                routes
+                    .filter(|(route, _)| if seated { path == 0 } else { *route == path })
+                    .any(|(_, (ring, unknown))| {
+                        *unknown > 0 || ring.iter().any(|head| head.exposed)
+                    })
+            })
+    }
+
+    /// The epoch of the controls in flight on `path`.
+    pub(crate) fn controls_epoch(&self, path: usize) -> Option<BackendEpoch> {
+        let controls = self.controls.get(path).copied().flatten();
+        controls.map(|(_, epoch)| epoch)
+    }
+
     /// Publishes the applied epoch, the submitted positions and the work in
     /// flight, whole (the cell's sequence lock).
-    fn publish(&mut self) {
+    pub(crate) fn publish(&mut self) {
         self.unpublished = false;
         // An unreachable overflow reports the most work in flight, which
         // never reads as drained.
