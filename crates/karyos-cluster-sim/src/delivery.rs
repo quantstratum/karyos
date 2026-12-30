@@ -86,7 +86,16 @@ impl<C: ConsensusCore, S: ClusteredService + Clone> DeliveryServer<C, S> {
             Ok(node) => node,
             Err(NodeError::Log(error)) => return Err(error),
             Err(
-                error @ (NodeError::Config(_) | NodeError::Snapshot(_) | NodeError::Restore(_)),
+                error @ (NodeError::Config(_)
+                | NodeError::Snapshot(_)
+                | NodeError::Restore(_)
+                | NodeError::Core(_)
+                | NodeError::Clock(_)
+                | NodeError::Backlog(_)
+                | NodeError::Membership(_)
+                | NodeError::Section { .. }
+                | NodeError::Guards { .. }
+                | NodeError::NotWhole { .. }),
             ) => {
                 panic!("a session table the harness can hold: {error:?}")
             }
@@ -155,7 +164,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone> DeliveryServer<C, S> {
 
     /// As [`ClusterNode::with_hold`].
     #[must_use]
-    pub fn with_hold(mut self, hold: Box<dyn HoldSource>) -> Self {
+    pub fn with_hold(mut self, hold: Box<dyn HoldSource + Send>) -> Self {
         self.node = self.node.with_hold(hold);
         self
     }
@@ -445,6 +454,10 @@ impl<M> Node<Delivery<M>> for DeliveryClient {
                         self.unknowns = self.unknowns.saturating_add(1);
                         self.sent_at = None;
                     }
+                    // That entry ran nothing, but another of the same
+                    // request may still apply: it is sent again after
+                    // `RETRY_AFTER`.
+                    Answer::Refused(_) => self.retries = self.retries.saturating_add(1),
                     // A session gone after an earlier attempt: that attempt
                     // may have applied, so it is not known.
                     Answer::SessionExpired if self.attempts > 1 => self.resolve(Answer::Unknown),

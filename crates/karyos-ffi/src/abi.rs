@@ -553,7 +553,19 @@ pub extern "C" fn karyos_client_close(client: u64) -> i32 {
 /// needed: limit 1 for TX slots, 2 for queues, 3 for routes; capacity the
 /// endpoint's (24 bits, saturated); needed what it would take with this
 /// publication. A retry can succeed once a removal on that endpoint has
-/// ended, which frees its room. A channel
+/// ended, which frees its room. A refusal that the driver takes for one that
+/// can pass (karyos#1578) is also KARYOS_E_REFUSED, detail code 4, with
+/// detail.value >> 56 == 4 and the low 32 bits holding stream_id as
+/// uint32_t: the top byte 4 distinguishes it from an endpoint limit (top
+/// bytes 1-3); a retry can succeed a little later. The driver's network is
+/// busy then: for example, the endpoint at the address closes after a removal
+/// or a failure, or opens again after a reset, or a command ring is full, or
+/// an earlier publication with the same stream and session id has a path in
+/// common with this one. The mark does not say that no other program holds
+/// the port: one that took it while the endpoint closed or was reset can have
+/// the mark too for a short time, after a removal for up to one second. Once
+/// the driver has forgotten that closing, the address collision alone no
+/// longer earns the mark. A channel
 /// the driver does not serve (CnC code 13) is
 /// KARYOS_E_UNSUPPORTED_CHANNEL, with 0 in detail.code and the driver's
 /// detail in detail.value, the stream id.
@@ -1469,7 +1481,11 @@ fn message_info(info: &karyos_client::MessageInfo) -> MessageInfo {
 /// control call: it
 /// waits for the driver up to the client's timeout and holds the client
 /// handle meanwhile. A failure opens nothing and fills detail (may be
-/// null).
+/// null). A refusal that the driver takes for one that can pass
+/// (karyos#1578) is KARYOS_E_REFUSED, detail code 4, with
+/// detail.value >> 56 == 4 and the low 32 bits holding stream_id as
+/// uint32_t; see karyos_client_add_publication for when that is and what it
+/// does not say.
 ///
 /// # Safety
 ///
@@ -2065,8 +2081,9 @@ pub unsafe extern "C" fn karyos_client_add_subscription_as(
     })
 }
 
-/// `KARYOS_ADMISSION_UNKNOWN`: no admission state reported yet, or a
-/// publication that is not a network one (karyos#637).
+/// `KARYOS_ADMISSION_UNKNOWN`: no admission state reported yet, a
+/// publication that is not a network one (karyos#637), or one after a lap
+/// until the driver reports again.
 pub(crate) const ADMISSION_UNKNOWN: u32 = 0;
 /// `KARYOS_ADMISSION_OPEN`.
 pub(crate) const ADMISSION_OPEN: u32 = 1;
@@ -2074,6 +2091,9 @@ pub(crate) const ADMISSION_OPEN: u32 = 1;
 pub(crate) const ADMISSION_NOT_JOINED: u32 = 2;
 /// `KARYOS_ADMISSION_LOST_REQUIRED`.
 pub(crate) const ADMISSION_LOST_REQUIRED: u32 = 3;
+/// `KARYOS_ADMISSION_ENDPOINT_FAILED` (karyos#1571): every send endpoint
+/// the publication used failed for good; remove and add it again.
+pub(crate) const ADMISSION_ENDPOINT_FAILED: u32 = 4;
 
 /// Writes the admission state of a network publication through admission,
 /// a KARYOS_ADMISSION_* (ABI 0.1.2): the last state its sender observed, as
@@ -2102,11 +2122,48 @@ pub unsafe extern "C" fn karyos_publication_network_admission(
                     Some(karyos_client::NetworkAdmission::Open) => ADMISSION_OPEN,
                     Some(karyos_client::NetworkAdmission::NotJoined) => ADMISSION_NOT_JOINED,
                     Some(karyos_client::NetworkAdmission::LostRequired) => ADMISSION_LOST_REQUIRED,
+                    Some(karyos_client::NetworkAdmission::EndpointFailed) => {
+                        ADMISSION_ENDPOINT_FAILED
+                    }
                     Some(_) => ADMISSION_UNKNOWN,
                 };
                 // SAFETY: `admission` is non-null and aligned, and the
                 // caller's contract makes it a writable `uint32_t`.
                 unsafe { admission.write(code) };
+                Status::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+/// Writes whether the network subscription's endpoint failed for good
+/// (ABI 0.1.11, karyos#1571) through `failed` (a writable `uint8_t`,
+/// 1 = true, 0 = false): once the driver reports it, it stays 1, except
+/// after a lap until the driver answers again (a lap also closes the
+/// subscription with `KARYOS_E_EVENTS_LOST`). `false` while not yet
+/// reported, with a driver of ABI 0.1.10 or earlier, or when the
+/// subscription is not a network one.
+/// A null `failed` returns `KARYOS_E_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `failed` points to a writable `uint8_t`; a null one returns
+/// `KARYOS_E_INVALID_ARGUMENT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_subscription_network_endpoint_failed(
+    subscription: u64,
+    failed: *mut u8,
+) -> i32 {
+    guard(|| {
+        if !writable(failed) {
+            return Status::InvalidArgument;
+        }
+        match api::subscription::network_endpoint_failed(Handle::from_raw(subscription)) {
+            Ok(result) => {
+                // SAFETY: `failed` is non-null and aligned, and the
+                // caller's contract makes it a writable `uint8_t`.
+                unsafe { failed.write(u8::from(result)) };
                 Status::Ok
             }
             Err(status) => status,

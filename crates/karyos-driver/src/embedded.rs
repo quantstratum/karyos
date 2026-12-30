@@ -313,6 +313,10 @@ pub struct DriverConfig {
     pub trace_drain_budget: usize,
     /// Records of the trace mirror's ring.
     pub trace_mirror_records: usize,
+    /// Records of the realtime evidence in the trace mirror's region
+    /// (ADR-0153): about one each second, more with clock sets. A reader that
+    /// is slower than the ring is told what it lost.
+    pub trace_evidence_records: usize,
     /// Guards configured at once (`quantstratum-docs:
     /// karyos/design/guards-and-abort.md`).
     pub max_guards: usize,
@@ -322,7 +326,10 @@ pub struct DriverConfig {
     /// its oldest record and counts it. Zero keeps only the count.
     pub guard_audit_records: usize,
     /// Sender gates registered with their guards' owner at once
-    /// (`EmbeddedDriver::register_guard_sender`).
+    /// (`EmbeddedDriver::register_guard_sender`). As many again can have ended
+    /// with work that is not settled; past that no new one is registered. The driver
+    /// reserves room at its start for twice as many, and as much again for each of
+    /// `max_guards`.
     pub max_guard_senders: usize,
     /// How long, in the driver clock's unit, a sender may take to apply a
     /// close before the effective-close acknowledgement reports it overdue;
@@ -333,7 +340,13 @@ pub struct DriverConfig {
     /// the clock reading of the guard's last check to the return of the send:
     /// a handoff that takes longer, or returns at or past its batch's
     /// cutoff, is a late exposure, and the driver latches. The time for which
-    /// the host stops the sender in between counts. Nonzero.
+    /// the host stops the sender in between counts. Every frame of the
+    /// publication is judged: DATA, repairs, heartbeats, and controls such as an
+    /// ANNOUNCE or an ERR (karyos#1735). Its SESSION_ABORT is not,
+    /// nor is what a receiver sends. One late handoff latches **every** managed guard
+    /// of the driver, however long their leases still are. Each has to be
+    /// recovered, and a publication that its guard stopped does not start again.
+    /// Nonzero.
     pub managed_handoff_bound: u64,
     /// Late exposures within [`DriverConfig::managed_breach_window`] at
     /// which a managed guard is disabled: its reopens are refused until the
@@ -420,6 +433,7 @@ impl DriverConfig {
             && self.network_journal_records.is_power_of_two()
             && self.trace_drain_budget > 0
             && self.trace_mirror_records > 0
+            && self.trace_evidence_records > 0
             && self.cutover_deadline > 0
             && self.startup_timeout > 0
             && self.max_stream_bytes != Some(0)
@@ -510,6 +524,7 @@ impl Default for DriverConfig {
             network_journal_records: 4096,
             trace_drain_budget: 1024,
             trace_mirror_records: 4096,
+            trace_evidence_records: 4096,
             max_guards: 16,
             guard_walker_budget: 1024,
             guard_audit_records: 1024,
@@ -1564,6 +1579,10 @@ pub struct EmbeddedDriver<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// fails, as a walker short of a spare slot does.
     #[cfg(test)]
     pub(crate) guard_lane_fault: Option<usize>,
+    /// Tests: takes a guard with a manual list of destinations, which no call
+    /// takes yet (karyos#1702).
+    #[cfg(test)]
+    pub(crate) guarded_destinations: bool,
     /// Test only (karyos#1479): probe invoked right after
     /// `announce_image(..., false)` in `ImageEvent::Retiring`, after the
     /// image's lanes are sealed and before retirement completion.
@@ -1938,6 +1957,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                         config.max_trace_journals,
                         config.trace_recycle_log_entries,
                         config.trace_mirror_records,
+                        config.trace_evidence_records,
                     )
                     .map_err(|_| DriverError::InvalidConfig)?;
                     (
@@ -2117,6 +2137,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             diagnostics,
             trace_journals: crate::trace_journals::TraceJournals::new(
                 mirror,
+                driver_id,
                 config.max_trace_journal_bytes,
                 config.max_network_journal_bytes,
                 config.trace_drain_budget,
@@ -2141,9 +2162,14 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             guard_ack_cells: crate::guard_ack::GuardAckCells::default(),
             spin_word,
             spin_taken: false,
-            guard_senders: crate::guard_ack::GuardSenders::new(config.max_guard_senders),
+            guard_senders: crate::guard_ack::GuardSenders::new(
+                config.max_guard_senders,
+                config.max_guards,
+            )?,
             #[cfg(test)]
             guard_lane_fault: None,
+            #[cfg(test)]
+            guarded_destinations: false,
             #[cfg(test)]
             after_retire_announce: None,
             binding_exports: Vec::new(),
@@ -2163,7 +2189,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             // Last: a driver that fails to build starts no agent.
             net: network
                 .map(|(network, cells, backend, own)| {
-                    crate::net::Network::start(network, cells, backend, own)
+                    // As many senders as the driver keeps: `GuardSenders::new`, which
+                    // checked the product.
+                    let senders = config.max_guard_senders.saturating_mul(2);
+                    crate::net::Network::start((network, senders), cells, backend, own)
                 })
                 .transpose()?,
         })
@@ -2338,8 +2367,17 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             Event::NetworkTraceJournalsOpen,
             gauge(self.trace_journals.network_open()),
         );
+        self.counters.set(
+            Event::NetworkPathsMissing,
+            gauge(
+                self.net
+                    .as_ref()
+                    .map_or(0, crate::net::Network::missing_paths),
+            ),
+        );
     }
 
+    /// Measures the realtime evidence when it is time to (ADR-0153).
     /// Runs a positions sampling pass when `position_sample_interval` has
     /// elapsed (`quantstratum-docs: karyos/design/observability-and-tools.md`),
     /// with a read of the network backend's own counters before it, outside
@@ -2347,6 +2385,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     fn sample_positions(&mut self) {
         let now = karyos_sys::host_clock::host_monotonic_ns();
         self.counters.set(Event::ConductorDutyAt, now);
+        self.trace_journals.measure_realtime(now);
         if self
             .positions
             .due(now, self.config.position_sample_interval)
@@ -2894,7 +2933,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// A managed guard's word closed (karyos#683): its streams are sealed,
     /// and its outstanding close records every sender registered before
-    /// it, pending until each acknowledges it (design §7).
+    /// it and not settled, pending until each acknowledges it or is settled
+    /// (design §7).
     pub(crate) fn managed_closed(&mut self, guard: GuardHandle) {
         self.seal_guarded_reporting(guard);
         let Ok(state) = self.guards.state(guard) else {
@@ -2903,15 +2943,21 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let epoch = state.epoch;
         let time = self.guards.closed_since(guard, epoch).ok().flatten();
         let time = time.unwrap_or_else(|| self.clock.now());
+        self.guard_senders.refresh(&self.guards);
         let senders = self.guard_senders.registered_before(guard, epoch);
         if let Some(managed) = self.guards.managed_of(guard) {
-            managed.open_outstanding(epoch, time, &senders);
+            let ids: Vec<u64> = senders.iter().map(|(id, _)| *id).collect();
+            managed.open_outstanding(epoch, time, &ids);
+            for (id, _) in senders.iter().filter(|(_, ended)| *ended) {
+                managed.deregistered(*id);
+            }
         }
     }
 
     /// Resolves the outstanding closes whose senders acknowledged them,
-    /// applied with nothing in flight (design §7).
-    fn resolve_outstanding(&mut self) {
+    /// applied with nothing in flight, or ended and are settled (design §7).
+    pub(crate) fn resolve_outstanding(&mut self) {
+        self.guard_senders.refresh(&self.guards);
         let senders = &self.guard_senders;
         for (_, _, managed) in self.guards.managed_entries() {
             managed.resolve_outstanding(|sender, epoch| senders.effective(sender, epoch));
@@ -4266,9 +4312,15 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`DriverError::PositionsExhausted`] and, for a lane of a network
     /// publication between incarnations after a guard reopen,
     /// [`DriverError::QuarantinedAlias`]: retryable, at its `until_ns`. The
-    /// first call after the reopen removes the old incarnation's session;
-    /// the call past the alias's quarantine adds the next one, every lane
-    /// at once (see [`EmbeddedDriver::reopen_guard`]). Nothing is taken on
+    /// first call after the reopen removes the old incarnation's session,
+    /// unless the close has ended it already (an authenticated channel); the
+    /// call past the alias's quarantine adds the next one, every lane
+    /// at once (see [`EmbeddedDriver::reopen_guard`]). An add that this call
+    /// refuses, for a full command ring or an endpoint without room, say, is
+    /// tried again by the next call, with the same destinations and
+    /// quarantines. One that the sender refuses later is not: the publication
+    /// is then `Refused`, as after a first add. [`DriverError::DestinationsLost`]
+    /// is final: the publication can only be removed. Nothing is taken on
     /// error.
     pub fn publication(
         &mut self,
@@ -4625,6 +4677,24 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.swap_incarnation(handle, plan, fresh)
     }
 
+    /// Starts the reincarnation of each publication whose session its guard's
+    /// close has ended: the old session is removed, and the rest waits for the
+    /// guard to open, however long, or for the removal of the publication.
+    fn keep_closed_publications(&mut self) {
+        while let Some(registration) = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::pop_closed_session)
+        {
+            let closes = self.publication_journal_closes(registration);
+            if let Some(net) = self.net.as_mut() {
+                // Refused only once the network ended, and nothing changes
+                // then: `publication()` says so.
+                let _ = net.start_reincarnation(registration, registration, closes);
+            }
+        }
+    }
+
     /// The next incarnation of a guarded stream a guard close sealed, once
     /// its guard is open again, with every check of
     /// `reincarnate_if_reopened` done; `None` for a stream left as it is.
@@ -4813,6 +4883,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                     });
                 }
                 return Err(DriverError::QuarantinedAlias { stream, until_ns });
+            }
+            Some(crate::net::ReincarnationPhase::DestinationsLost) => {
+                return Err(DriverError::DestinationsLost { stream });
             }
             Some(crate::net::ReincarnationPhase::Ready { swapped }) => Some(swapped),
             None => None,
@@ -5410,8 +5483,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // What ended registrations owned goes with them (W5b).
         self.reconcile_network_owned();
         // Their publications' admission states, when they changed
-        // (karyos#637).
+        // (karyos#637), and subscription endpoint failures (karyos#1571).
         self.send_network_admissions();
+        self.send_subscription_endpoint_failures();
         self.free_retired_streams();
         let mut work = self.serve_commands();
         let mut first_error = None;
@@ -5496,15 +5570,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // (karyos#683).
         self.managed_duty();
         self.guard_cells.sync(&self.guards, &mut self.counters);
-        // The close acknowledgements of closed guards (M4b).
-        let clock = &mut self.clock;
-        self.guard_ack_cells.sync(
-            &self.guards,
-            &self.guard_senders,
-            &mut self.counters,
-            &mut || clock.now(),
-            self.config.guard_ack_timeout,
-        );
+        self.sync_guard_acks();
         // The conductor loop's spin time, stored by its meter on this thread.
         self.counters
             .set_conductor_spin(self.spin_word.load(std::sync::atomic::Ordering::Relaxed));
@@ -5513,6 +5579,18 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             Some(error) => Err(error),
             None => Ok(work),
         }
+    }
+
+    /// Brings the gauges of the close acknowledgements in line (M4b).
+    fn sync_guard_acks(&mut self) {
+        let clock = &mut self.clock;
+        self.guard_ack_cells.sync(
+            &self.guards,
+            &mut self.guard_senders,
+            &mut self.counters,
+            &mut || clock.now(),
+            self.config.guard_ack_timeout,
+        );
     }
 
     /// One walk per guarded stream (guards-and-abort.md, Local streams):
@@ -6205,6 +6283,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         );
         let not_apart = net.channels_not_apart();
         self.capabilities.set_not_apart(not_apart);
+        self.keep_closed_publications();
         // Subscriptions created since the last cycle learn of the images
         // already there first; the cycle's image events then go to every
         // announced subscription, so none is told twice.
@@ -6214,8 +6293,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // The network journals' answers, after the images they name.
         self.serve_network_trace();
         // The guarded publications the sender refused or returned: their
-        // gates are gone, so their senders leave the close acknowledgement.
-        self.deregister_released_guards();
+        // gates are gone, so their senders ended.
+        self.end_released_guards();
         self.apply_schedule_violations();
         self.record_etf_late_reports();
         self.record_failed_halves();
@@ -6922,9 +7001,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.record_failed_halves();
         self.record_failed_endpoints();
         self.capabilities.close(&mut self.counters);
-        // The closed network released every tracked guard sender: none of
-        // them stays in a close acknowledgement.
-        shutdown.guard_senders_released = self.deregister_released_guards();
+        // The closed network released the guard senders whose gates stopped. The
+        // endpoints were reclaimed by now, so what they prove is final. It settles
+        // also those released before, by a failed agent: no later duty looks.
+        shutdown.guard_senders_released = self.end_released_guards();
+        self.resolve_outstanding();
+        self.store_managed();
+        self.sync_guard_acks();
         self.net = None;
         // The agents stopped with their hooks: no network journal stays open.
         self.close_network_tracing();
@@ -7094,11 +7177,17 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         {
             let (endpoint, error) = (failed.endpoint.0, &failed.error);
             let message = match failed.held {
-                Some((bind, users)) => format!(
-                    "network endpoint {endpoint} failed for good: {error}; opened for {bind}, users \
-                     {users}: remove and add them again"
+                Some((local, users)) if failed.replaced => format!(
+                    "network endpoint {endpoint} failed for good: {error}; opened for {local}, \
+                     users {users}: the driver opens another for them"
                 ),
-                None => format!("network endpoint {endpoint} failed while it retired: {error}"),
+                Some((local, users)) => format!(
+                    "network endpoint {endpoint} failed for good: {error}; opened for {local}, \
+                     users {users}: remove and add them again"
+                ),
+                // Failed while retiring (no held row in send_endpoints),
+                // or at open (never entered send_endpoints).
+                None => format!("network endpoint {endpoint} failed for good: {error}"),
             };
             self.diagnostics.error(
                 &mut self.counters,
@@ -7200,25 +7289,31 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         sealed
     }
 
-    /// Deregisters the guard senders the network released (their
+    /// Ends the guard senders the network released (their
     /// publication was refused, returned or stopped with the agents);
-    /// a failure is counted. Returns how many it deregistered.
-    fn deregister_released_guards(&mut self) -> usize {
-        let mut deregistered = 0usize;
-        while let Some(id) = self
+    /// a failure is counted. All of them end before the managed closes are resolved, so
+    /// that no close is resolved by the last count of a gate that stopped. Returns how
+    /// many it ended.
+    fn end_released_guards(&mut self) -> usize {
+        let mut ended = 0usize;
+        while let Some((id, ran)) = self
             .net
             .as_mut()
             .and_then(crate::net::Network::pop_released_guard)
         {
-            if self.deregister_guard_sender(id).is_ok() {
-                if let Some(count) = deregistered.checked_add(1) {
-                    deregistered = count;
+            if self.end_guard_sender(id, true, ran).is_ok() {
+                if let Some(count) = ended.checked_add(1) {
+                    ended = count;
                 }
             } else if let Some(net) = &mut self.net {
                 net.count_guard_deregister_failure();
             }
         }
-        deregistered
+        if ended > 0 {
+            self.resolve_outstanding();
+            self.store_managed();
+        }
+        ended
     }
 
     pub(crate) fn clock_now(&mut self) -> u64 {
@@ -7245,6 +7340,7 @@ fn heap_mirror(
         config.max_trace_journals,
         config.trace_recycle_log_entries,
         config.trace_mirror_records,
+        config.trace_evidence_records,
     )
     .map_err(|_| DriverError::InvalidConfig)
 }

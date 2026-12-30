@@ -122,11 +122,15 @@
 //! keyed by its stream's registration (key0; lane, kind and participant
 //! 0) and written the same way by its agent. Publication: `network frames
 //! sent`, `network bytes sent`, `network retransmits`, `network naks
-//! received`, `network admission` (a gauge), `network rate policies
-//! refused` and `network duplicate receiver`. The bytes include the envelope of
+//! received`, `network admission`, `network rate policies
+//! refused` and `network duplicate receiver`. The admission is a gauge: 0
+//! before the sender's first cycle, then 1 open, 2 not joined, 3 lost required
+//! (karyos#637), and 4 once the endpoint of every path failed for good, until
+//! the publication is removed (karyos#1761). The bytes include the envelope of
 //! a protected channel (karyos#1724). With a list of destinations the
 //! retransmits and the NAKs are sums over them, those that left included
-//! (karyos#1720), and a frame and its bytes count once. Then its sender
+//! (karyos#1720), and a frame and its bytes count once. With redundant paths
+//! too: once, not for each path that took a copy (karyos#1738). Then its sender
 //! gate's rate limiters (R-CORE-40, karyos#741; all 0 without a guard's
 //! gate): `network rate limiters`, a gauge of
 //! which buckets exist (bit 1 the publication's, 2 its byte limit, 4 the
@@ -206,7 +210,7 @@ pub const TYPE_SPIN_TIME: u64 = 3;
 pub const TYPE_TIMESTAMP: u64 = karyos_sys::counters::TYPE_TIMESTAMP;
 
 /// Counters the driver allocates, in cell order.
-const LABELS: [(u64, &str); 83] = [
+const LABELS: [(u64, &str); 84] = [
     (TYPE_EVENTS, "clients admitted"),
     (TYPE_EVENTS, "clients retired"),
     (TYPE_EVENTS, "clients faulty"),
@@ -262,6 +266,7 @@ const LABELS: [(u64, &str); 83] = [
     (TYPE_EVENTS, "guard outcomes lost"),
     (TYPE_EVENTS, "guard walker budget exhausted"),
     (TYPE_GAUGE, "network trace journals open"),
+    (TYPE_GAUGE, "network paths missing"),
     (TYPE_EVENTS, "network trace journals refused"),
     (TYPE_EVENTS, "network trace journals unhooked"),
     (TYPE_EVENTS, "replay targets not retired"),
@@ -431,6 +436,10 @@ pub(crate) enum Event {
     /// Network trace journals whose agent may still append
     /// (`trace-network.md`, NT-3).
     NetworkTraceJournalsOpen,
+    /// Driver-wide count of configured later paths of active subscriptions
+    /// that have not yet opened (excludes later paths whose endpoint fails
+    /// after opening and missing control groups) (karyos#1606).
+    NetworkPathsMissing,
     /// Network trace journals refused: over `max_network_journal_bytes`,
     /// no free table entry (`trace-network.md` §4), or not taken by their
     /// agent (no hook there, or its publication or image is gone).
@@ -875,6 +884,7 @@ mod tests {
                 Event::NetworkTraceJournalsOpen,
                 "network trace journals open",
             ),
+            (Event::NetworkPathsMissing, "network paths missing"),
             (
                 Event::NetworkTraceJournalsRefused,
                 "network trace journals refused",

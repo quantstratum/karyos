@@ -1415,12 +1415,13 @@ pub(in crate::net) fn entry(
         auth_installation: 0,
         endpoint: crate::agents::EndpointId(first),
         stream_id,
+        max_term_length: 65536,
         reliable: true,
         control: None,
         solicit: None,
         solicit_v6: false,
-        solicit_retry: None,
-        solicit_backoff: None,
+        solicit_reopen: crate::net::Reopen::default(),
+        control_reopens: Default::default(),
         later: paths,
         watch: crate::agents::endpoints::paths::PathWatch::default(),
         later_routes: [None; crate::net::LATER_PATHS],
@@ -1434,6 +1435,10 @@ pub(in crate::net) fn entry(
         ttl: 1,
         registration: None,
         users: 1,
+        pending_later: [None; crate::net::LATER_PATHS],
+        pending_controls: [None; crate::net::LATER_PATHS + 1],
+        removing: false,
+        first_names_address: false,
     }
 }
 
@@ -3288,4 +3293,609 @@ fn an_images_handle_removes_nothing_and_a_client_attaching_its_lanes_gets_them_a
     drop(reading);
     drop(publications);
     let _ = (a.close_network(), b.close_network());
+}
+
+fn missing_paths_gauge(driver: &EmbeddedDriver) -> u64 {
+    crate::net::e2e::cells(driver, "network paths missing")
+        .into_iter()
+        .next()
+        .map_or(0, |(value, _)| value)
+}
+
+/// #1606: a later path refused with `NetworkBusy` (retiring endpoint at
+/// that address) is retried from `Network::duty` once the address is
+/// free, drops `network paths missing` from 1 to 0, and receives data
+/// when the first path is not used.
+#[test]
+fn later_path_busy_at_add_retries_in_duty_and_receives() {
+    let s1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let s2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let p1 = s1.local_addr().unwrap();
+    let p2 = s2.local_addr().unwrap();
+    drop((s1, s2));
+
+    let mut b = driver(ThreadingMode::Shared);
+    b.net.as_mut().unwrap().assume_isolated_paths();
+    // Put `p2` into retiring state on `b`.
+    let temp = b.add_network_subscription(99, &channel(p2)).unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(temp).unwrap();
+    // One duty cycle moves `p2` from `send_endpoints` into `retiring`.
+    let _ = b.do_work().unwrap();
+
+    // Add paired 2-path subscription while `p2` is retiring: path 2 hits
+    // `NetworkBusy`, is kept as pending, and `network paths missing` == 1.
+    // Push the retry deadline far into the future so the first do_work()
+    // cannot fire it; read the gauge, then make the retry due.
+    let paired = paired_channel(&format!("eth1@{p1};eth2@{p2}"));
+    let sub = b.add_network_subscription(10, &paired).unwrap();
+    b.net.as_mut().unwrap().set_pending_next_try(0, u64::MAX);
+    assert_eq!(b.network_path_counters().1, 0);
+    let _ = b.do_work().unwrap();
+    assert_eq!(missing_paths_gauge(&b), 1);
+    b.net.as_mut().unwrap().set_pending_next_try(0, 0);
+
+    // Wait past the retry interval while `b.do_work()` retires `temp` and
+    // opens `p2`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while missing_paths_gauge(&b) != 0 && std::time::Instant::now() < deadline {
+        let _ = b.do_work().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(missing_paths_gauge(&b), 0);
+    assert_eq!(b.network_path_counters().1, 0);
+
+    // Send only to `p2` (first path `p1` is never sent to) and verify `b`
+    // receives over the retried second path.
+    let mut a = driver(ThreadingMode::Shared);
+    let pub_handle = a
+        .add_network_publication(aggregate(10, 3, 1), &channel(p2))
+        .unwrap();
+    let wait_img = std::time::Instant::now() + Duration::from_secs(5);
+    let mut image = None;
+    while image.is_none() && std::time::Instant::now() < wait_img {
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+        image = b.network_image(10, 3);
+    }
+    let image = image.expect("image should install over retried second path");
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    let mut lane = a.publication(pub_handle.lane(Lane::ZERO).unwrap()).unwrap();
+    let mut sent = 0u32;
+    let mut seen = 0u32;
+    let wait_msg = std::time::Instant::now() + Duration::from_secs(5);
+    while seen < 4 && std::time::Instant::now() < wait_msg {
+        if sent < 4
+            && matches!(
+                lane.offer(&sent.to_le_bytes()).unwrap(),
+                OfferOutcome::Accepted { .. }
+            )
+        {
+            sent += 1;
+        }
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+        let _ = reader.poll(
+            |bytes, _, _| {
+                assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), seen);
+                seen += 1;
+            },
+            BUDGET,
+        );
+    }
+    assert_eq!(seen, 4);
+    drop(reader);
+    drop(lane);
+    b.remove_network_subscription(sub).unwrap();
+    let _ = (a.close_network(), b.close_network());
+}
+
+/// #1606: a NAK control group refused with `NetworkBusy` at add is
+/// retried in `Network::duty` and attached via `ReplaceControlGroup` once the
+/// endpoint finishes retiring.
+#[test]
+fn control_group_busy_at_add_retries_in_duty() {
+    if !multicast_joins() {
+        return;
+    }
+    let data_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ctrl_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let data_port = data_sock.local_addr().unwrap().port();
+    let ctrl_port = ctrl_sock.local_addr().unwrap().port();
+    drop((data_sock, ctrl_sock));
+
+    let group: SocketAddr = format!("239.1.2.3:{data_port}").parse().unwrap();
+    let control_group: SocketAddr = format!("239.1.2.4:{ctrl_port}").parse().unwrap();
+    let mut b = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(NetworkConfig {
+            threading: ThreadingMode::Shared,
+            nak_control_groups: [
+                Some(crate::net::ControlGroup {
+                    data_group: group,
+                    control_group,
+                    interface: Some(LOOPBACK),
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            ..NetworkConfig::default()
+        }),
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    let multicast = |group_addr, reliable| UdpConfig {
+        destination: Destination::Multicast {
+            group: group_addr,
+            ttl: None,
+        },
+        interface: Some(Interface::Address(LOOPBACK)),
+        reliable,
+        ..channel(group_addr)
+    };
+    let temp = b
+        .add_network_subscription(98, &multicast(control_group, false))
+        .unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(temp).unwrap();
+    let _ = b.do_work().unwrap();
+
+    let sub = b
+        .add_network_subscription(10, &multicast(group, true))
+        .unwrap();
+    assert_eq!(
+        b.network_control_join_failures(),
+        0,
+        "last_open_failure={:?}",
+        b.net.as_ref().and_then(|n| n.last_open_failure.as_ref())
+    );
+    // Pump past the retry interval so the control group retires and
+    // attaches via `ReplaceControlGroup`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut attached = false;
+    while std::time::Instant::now() < deadline {
+        let _ = b.do_work().unwrap();
+        if b.net
+            .as_ref()
+            .is_some_and(|n| n.subscriptions[0].control.is_some())
+        {
+            attached = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(attached, "control group did not attach after retiring");
+    assert_eq!(
+        b.network_control_join_failures(),
+        0,
+        "last_open_failure={:?}",
+        b.net.as_ref().and_then(|n| n.last_open_failure.as_ref())
+    );
+    b.remove_network_subscription(sub).unwrap();
+    let _ = b.close_network();
+}
+
+/// #1606: a pending later path reserves capacity in `entries()` so another
+/// subscription cannot overfill `subscription_capacity` before the retry
+/// succeeds.
+#[test]
+fn pending_later_path_reserves_subscription_capacity() {
+    let p1 = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let p2 = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let p3 = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+
+    let mut b = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(NetworkConfig {
+            threading: ThreadingMode::Shared,
+            agents: crate::agents::AgentConfig {
+                subscriptions: 2,
+                ..crate::agents::AgentConfig::default()
+            },
+            ..NetworkConfig::default()
+        }),
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    b.net.as_mut().unwrap().assume_isolated_paths();
+
+    // Hold `p2` then remove it so `p2` is retiring (`NetworkBusy`) when
+    // `p1` + `p2` paired subscription is added.
+    let temp = b.add_network_subscription(99, &channel(p2)).unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(temp).unwrap();
+    let _ = b.do_work().unwrap();
+
+    let paired = paired_channel(&format!("eth1@{p1};eth2@{p2}"));
+    let sub = b.add_network_subscription(10, &paired).unwrap();
+    assert!(
+        b.net.as_ref().unwrap().subscriptions[0].pending_later[0].is_some(),
+        "p2 should be pending retry"
+    );
+
+    // Capacity is 2 (1 for p1 + 1 reserved for pending p2), so a third
+    // subscription must be rejected with NetworkSubscriptionsFull.
+    assert_eq!(
+        b.add_network_subscription(11, &channel(p3)),
+        Err(crate::DriverError::NetworkSubscriptionsFull)
+    );
+
+    b.remove_network_subscription(sub).unwrap();
+    let _ = b.close_network();
+}
+
+/// #1606: a second handle naming `nak-control` while the first handle's
+/// control group join is still pending returns `NetworkBusy` instead of
+/// `ControlGroupConflict`.
+#[test]
+fn second_handle_with_nak_control_while_pending_returns_busy() {
+    if !multicast_joins() {
+        return;
+    }
+    let data_port = free_port();
+    let ctrl_port = free_port();
+    let group: SocketAddr = format!("239.1.2.5:{data_port}").parse().unwrap();
+    let control_group: SocketAddr = format!("239.1.2.6:{ctrl_port}").parse().unwrap();
+
+    let mut b = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(NetworkConfig {
+            threading: ThreadingMode::Shared,
+            nak_control_groups: [
+                Some(crate::net::ControlGroup {
+                    data_group: group,
+                    control_group,
+                    interface: Some(LOOPBACK),
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            ..NetworkConfig::default()
+        }),
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    let multicast = |group_addr, reliable| UdpConfig {
+        destination: Destination::Multicast {
+            group: group_addr,
+            ttl: None,
+        },
+        interface: Some(Interface::Address(LOOPBACK)),
+        reliable,
+        ..channel(group_addr)
+    };
+
+    let temp = b
+        .add_network_subscription(98, &multicast(control_group, false))
+        .unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(temp).unwrap();
+    let _ = b.do_work().unwrap();
+
+    let sub = b
+        .add_network_subscription(10, &multicast(group, true))
+        .unwrap();
+    assert!(
+        b.net.as_ref().unwrap().subscriptions[0].pending_controls[0].is_some(),
+        "control group should be pending retry"
+    );
+    let mut second = multicast(group, true);
+    second.nak_control = vec![control_group];
+    assert_eq!(
+        b.add_network_subscription(10, &second),
+        Err(crate::DriverError::NetworkBusy)
+    );
+
+    b.remove_network_subscription(sub).unwrap();
+    let _ = b.close_network();
+}
+
+/// #1606: removing a subscription ends pending later-path retries and
+/// clears `network paths missing` back to 0.
+#[test]
+fn removing_subscription_stops_pending_later_retries() {
+    let s1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let s2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let p1 = s1.local_addr().unwrap();
+    let p2 = s2.local_addr().unwrap();
+    drop((s1, s2));
+
+    let mut b = driver(ThreadingMode::Shared);
+    b.net.as_mut().unwrap().assume_isolated_paths();
+    let temp = b.add_network_subscription(97, &channel(p2)).unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(temp).unwrap();
+    let _ = b.do_work().unwrap();
+
+    // Push the retry deadline far into the future so the first do_work()
+    // cannot fire it; read the gauge, then remove the subscription.
+    let paired = paired_channel(&format!("eth1@{p1};eth2@{p2}"));
+    let sub = b.add_network_subscription(10, &paired).unwrap();
+    b.net.as_mut().unwrap().set_pending_next_try(0, u64::MAX);
+    let _ = b.do_work().unwrap();
+    assert_eq!(missing_paths_gauge(&b), 1);
+    b.remove_network_subscription(sub).unwrap();
+    let _ = b.do_work().unwrap();
+    assert_eq!(missing_paths_gauge(&b), 0);
+    assert_eq!(b.network_path_counters().1, 0);
+    let _ = b.close_network();
+}
+
+/// #1606: a later path that never opens reaches the bounded retry limit,
+/// counts one failure, stops retrying, and leaves the first path intact.
+#[test]
+fn exhausted_later_path_retries_stop_and_count_failure() {
+    let s1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let s2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let p1 = s1.local_addr().unwrap();
+    let p2 = s2.local_addr().unwrap();
+    drop((s1, s2));
+
+    let mut b = driver(ThreadingMode::Shared);
+    let net = b.net.as_mut().unwrap();
+    net.assume_isolated_paths();
+
+    // Hold `p2` in retiring state via a temporary subscription, then add
+    // the 2-path subscription so path 2 is pending.
+    let temp = b.add_network_subscription(96, &channel(p2)).unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(temp).unwrap();
+    let _ = b.do_work().unwrap();
+
+    let paired = paired_channel(&format!("eth1@{p1};eth2@{p2}"));
+    let sub = b.add_network_subscription(10, &paired).unwrap();
+    // Advance the pending attempt counter to one before the bound and keep
+    // `p2` unopenable by binding an external UDP socket to `p2` once the
+    // retiring endpoint closes, or forcing `attempts` at the bound.
+    let net = b.net.as_mut().unwrap();
+    let pending = net.subscriptions[0].pending_later[0].as_mut().unwrap();
+    pending.attempts = crate::net::LATER_RETRY_MAX_ATTEMPTS - 1;
+    pending.next_try_ns = 0;
+    // Keep `p2` returning `NetworkBusy` by still having `temp` retiring
+    // (don't poll `endpoints` to completion yet; call `retry_later_subscriptions`
+    // directly with `now = 1`).
+    net.retry_later_subscriptions(1);
+    assert!(net.subscriptions[0].pending_later[0].is_none());
+    assert_eq!(net.path_counters().1, 1);
+    // Subsequent retries do not increment `path_failures` further, and the
+    // first path remains open.
+    net.retry_later_subscriptions(1_000_000_000);
+    assert_eq!(net.path_counters().1, 1);
+    assert!(net.subscriptions[0].later[0].is_none());
+    b.remove_network_subscription(sub).unwrap();
+    let _ = b.close_network();
+}
+
+/// #1606 R2: when a second `AddSubscription` on the same channel is refused
+/// because the receiver's ring is full (`NetworkBusy`), it must not leak a
+/// reference in the control group table; removing the first subscription drops
+/// `network_control_groups_in_use()` back to 0.
+#[test]
+fn refused_add_after_control_hold_releases_control_group_slot() {
+    if !multicast_joins() {
+        return;
+    }
+    let data_port = free_port();
+    let ctrl_port = free_port();
+    let group: SocketAddr = format!("239.1.2.7:{data_port}").parse().unwrap();
+    let control_group: SocketAddr = format!("239.1.2.8:{ctrl_port}").parse().unwrap();
+
+    let mut b = driver(ThreadingMode::Shared);
+    let mut cfg = UdpConfig {
+        destination: Destination::Multicast { group, ttl: None },
+        interface: Some(Interface::Address(LOOPBACK)),
+        reliable: true,
+        ..channel(group)
+    };
+    cfg.nak_control = vec![control_group];
+
+    let sub1 = b.add_network_subscription(10, &cfg).unwrap();
+    assert_eq!(b.network_control_groups_in_use(), 1);
+
+    assert!(b.net.as_ref().unwrap().fill_receiver_ring() > 0);
+    assert_eq!(
+        b.add_network_subscription(11, &cfg),
+        Err(crate::DriverError::NetworkBusy)
+    );
+
+    // Drain the full receiver ring before removing `sub1`.
+    for _ in 0..50 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(sub1).unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    assert_eq!(b.network_control_groups_in_use(), 0);
+    let _ = b.close_network();
+}
+
+/// #1606 R2: a pending later path retains its `later_controls` configuration
+/// so its NAK control group can still be joined when the later path retries.
+#[test]
+fn later_path_control_group_is_retained_for_retry() {
+    if !multicast_joins() {
+        return;
+    }
+    let data_port = free_port();
+    let ctrl_port1 = free_port();
+    let ctrl_port2 = free_port();
+    let g1: SocketAddr = format!("239.1.2.9:{data_port}").parse().unwrap();
+    let first_control: SocketAddr = format!("239.1.2.10:{ctrl_port1}").parse().unwrap();
+    let second_control: SocketAddr = format!("239.1.2.11:{ctrl_port2}").parse().unwrap();
+
+    let mut b = driver(ThreadingMode::Shared);
+    b.net.as_mut().unwrap().assume_isolated_paths();
+
+    // Let `second_control` retire so the later path's control group opens
+    // into a pending retry.
+    let ctrl_only = UdpConfig {
+        destination: Destination::Multicast {
+            group: second_control,
+            ttl: None,
+        },
+        interface: Some(Interface::Address(LOOPBACK)),
+        reliable: false,
+        ..channel(second_control)
+    };
+    let temp = b.add_network_subscription(95, &ctrl_only).unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(temp).unwrap();
+    let _ = b.do_work().unwrap();
+
+    let paired = UdpConfig {
+        destination: Destination::Multicast {
+            group: g1,
+            ttl: None,
+        },
+        interface: None,
+        paths: vec![
+            Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            Interface::Address(LOOPBACK),
+        ],
+        reliable: true,
+        nak_control: vec![first_control, second_control],
+        ..channel(g1)
+    };
+    let sub = b.add_network_subscription(10, &paired).unwrap();
+    if b.network_path_counters().1 > 0 {
+        // macOS std sockets bind no two sockets to one port for the same
+        // multicast group; on Linux both paths open.
+        crate::test_ports::skipped(
+            "host",
+            "later_path_control_group_is_retained_for_retry: later path failed on this host",
+        );
+        b.remove_network_subscription(sub).unwrap();
+        let _ = b.close_network();
+        return;
+    }
+    let entry = &b.net.as_ref().unwrap().subscriptions[0];
+    assert!(entry.later[0].is_some(), "later path must be open");
+    assert!(
+        entry.pending_controls[1].is_some(),
+        "later path control group must be pending retry"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let _ = b.do_work().unwrap();
+        if b.net.as_ref().unwrap().subscriptions[0].later_controls[0].is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        b.net.as_ref().unwrap().subscriptions[0].later_controls[0].is_some(),
+        "later path control group must join on retry"
+    );
+    b.remove_network_subscription(sub).unwrap();
+    let _ = b.close_network();
+}
+
+/// #1606 R2: when the receiver ring is full during `Endpoints::open`,
+/// `add_network_subscription` returns `NetworkBusy` (not `NetworkEndpoint`).
+#[test]
+fn full_receiver_ring_on_endpoint_open_returns_network_busy() {
+    let s1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let p1 = s1.local_addr().unwrap();
+    drop(s1);
+
+    let mut b = driver(ThreadingMode::Shared);
+    assert!(b.net.as_ref().unwrap().fill_receiver_ring() > 0);
+    assert_eq!(
+        b.add_network_subscription(10, &channel(p1)),
+        Err(crate::DriverError::NetworkBusy)
+    );
+    assert_eq!(b.network_path_counters().1, 0);
+    let _ = b.close_network();
+}
+
+/// #1606 R2: a pending control group join holds its table slot while waiting
+/// so removing an earlier key does not drop the slot for another pending key.
+#[test]
+fn pending_control_group_holds_table_slot_until_removed() {
+    if !multicast_joins() {
+        return;
+    }
+    let data_port = free_port();
+    let ctrl_port = free_port();
+    let group: SocketAddr = format!("239.1.2.12:{data_port}").parse().unwrap();
+    let control_group: SocketAddr = format!("239.1.2.13:{ctrl_port}").parse().unwrap();
+
+    let mut b = driver(ThreadingMode::Shared);
+    let multicast = |group_addr, reliable, with_ctrl: bool| {
+        let mut cfg = UdpConfig {
+            destination: Destination::Multicast {
+                group: group_addr,
+                ttl: None,
+            },
+            interface: Some(Interface::Address(LOOPBACK)),
+            reliable,
+            ..channel(group_addr)
+        };
+        if with_ctrl {
+            cfg.nak_control = vec![control_group];
+        }
+        cfg
+    };
+
+    let temp = b
+        .add_network_subscription(94, &multicast(control_group, false, false))
+        .unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(temp).unwrap();
+    let _ = b.do_work().unwrap();
+
+    let sub1 = b
+        .add_network_subscription(10, &multicast(group, true, true))
+        .unwrap();
+    assert_eq!(b.network_control_groups_in_use(), 1);
+    let sub2 = b
+        .add_network_subscription(11, &multicast(group, true, false))
+        .unwrap();
+    assert_eq!(b.network_control_groups_in_use(), 1);
+
+    b.remove_network_subscription(sub1).unwrap();
+    for _ in 0..10 {
+        let _ = b.do_work().unwrap();
+    }
+    assert_eq!(b.network_control_groups_in_use(), 1);
+
+    b.remove_network_subscription(sub2).unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    assert_eq!(b.network_control_groups_in_use(), 0);
+    let _ = b.close_network();
 }

@@ -176,7 +176,11 @@
 
 use thiserror::Error;
 
-/// The protocol version a client announces in `Hello`: 8 since
+/// The protocol version a client announces in `Hello`: 9 since karyos#1726
+/// (ADR-0153) put the realtime evidence into the trace mirror's region, whose
+/// layout is then 2: a tool of another layout is refused before it maps the
+/// region (SPEC.md §10.2), and clients, which never map it, are upgraded with
+/// the driver too. Version 8 (published by alpha.9 and alpha.10) since
 /// karyos#1497 changed shared guarded outcome slot synchronization so
 /// alpha.5 through alpha.8 clients and drivers (protocol 7) cannot mix
 /// with corrected builds and are refused at initial admission before
@@ -196,8 +200,17 @@ use thiserror::Error;
 /// `ImageJoinLoss`) was published by alpha.4. Version 4
 /// (karyos#740's `RateChange` and `RateState`) was never released; alpha.3
 /// published version 3 (karyos#637's `AddNetworkPublicationWithRoles` and
-/// `AddNetworkSubscriptionAs`).
-pub const VERSION: u64 = 8;
+/// `AddNetworkSubscriptionAs`). Version 8 covers the karyos#1571 additions
+/// (`NetworkAdmission::EndpointFailed` and `SubscriptionEndpointFailed`
+/// 0xCA): an older client's decoder refuses code 4, so it counts the
+/// `EndpointFailed` event as undecoded and keeps its last known state
+/// (e.g. `Open`); it also counts 0xCA from a new driver as undecoded.
+/// A new client against a v0.1.0-alpha.9 driver (which predates these
+/// additions) always reads `false` for a subscription's endpoint failure
+/// because the older driver never sends 0xCA; callers must treat `false`
+/// as "not yet reported" in that case too. No version bump is needed
+/// because neither side refuses `Hello` over these additions.
+pub const VERSION: u64 = 9;
 /// Most records in one manifest.
 pub const MAX_RECORDS: usize = 16;
 /// The bit of a record's word 6 that says its stream allows offers with
@@ -1541,8 +1554,9 @@ mod tests {
         assert_eq!(RegionKind::from_code(15), None);
     }
 
-    /// The protocol version is 8 (karyos#1497: shared guarded outcome
-    /// slot synchronization); 7 was the managed guard commands'
+    /// The protocol version is 9 (karyos#1726, ADR-0153: the realtime
+    /// evidence in the trace mirror); 8 was that of the shared guarded outcome
+    /// slot synchronization (karyos#1497), published by alpha.9 and alpha.10; 7 was the managed guard commands'
     /// (karyos#683), published by alpha.5 through alpha.8; 6 was the
     /// close at an epoch's (karyos#738); 5 was the parent-aware image
     /// attach's (karyos#844, ADR-0100), published by alpha.4; 4 the rate
@@ -1550,12 +1564,12 @@ mod tests {
     /// identity commands' (karyos#637), published by alpha.3, and 2 the
     /// trace journal kinds' (ACS 13677), published by alpha.2.
     #[test]
-    fn the_version_is_eight() {
+    fn the_version_is_nine() {
         let mut out = [0u8; MAX_MESSAGE_LENGTH];
         let length = Message::Hello { version: VERSION }
             .encode(&mut out)
             .unwrap();
-        assert_eq!(words_of(&out[..length]), [HELLO, 8, PROFILE_FLAGS]);
+        assert_eq!(words_of(&out[..length]), [HELLO, 9, PROFILE_FLAGS]);
     }
 
     /// The manifest's words, literally: the stream registration, the

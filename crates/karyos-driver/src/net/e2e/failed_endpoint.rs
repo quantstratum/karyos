@@ -161,12 +161,24 @@ fn a_publication_after_a_final_failure_opens_a_new_endpoint_and_is_received() {
         for part in [
             "cannot open the endpoint again",
             "tried for 1",
-            "opened for 127.0.0.1:0",
+            "opened for 127.0.0.1:",
             "users 1",
             "add them again",
         ] {
             assert!(records[0].1.contains(part), "{part}: {records:?}");
         }
+        // The port in the "opened for" address must be the fixed port, not 0.
+        let opened_port: u16 = records[0]
+            .1
+            .split_once("opened for ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|addr| addr.trim_end_matches(',').rsplit_once(':'))
+            .and_then(|(_, p)| p.parse().ok())
+            .unwrap_or(0);
+        assert_ne!(
+            opened_port, 0,
+            "opened-for port must be nonzero: {records:?}"
+        );
 
         let (second, image) = connected(&mut a, &mut b, true, 11);
         assert_ne!(route(&a, &second), failed, "{mode:?}");
@@ -671,6 +683,8 @@ fn a_publication_that_lost_one_of_two_paths_goes_on_with_the_other() {
         assert_eq!(records[0].0, [u64::from(paths[lost].0), 0]);
         assert_eq!(a.net.as_ref().unwrap().send_endpoints(), 1, "{mode:?}");
         delivers_on(&mut a, &mut b, &mut lane, &image);
+        // The sender has run since the failure: it has one path left.
+        assert_eq!(admission_gauge(&a, &first), Some(1), "{mode:?}");
 
         let next = a
             .add_network_publication(aggregate(11, 3, 1), &paired)
@@ -825,4 +839,100 @@ fn a_failed_solicit_endpoint_spaces_its_reopen_tries() {
         (1..=6).contains(&tries) && tries < cycles / 4,
         "expected spaced retries (10ms doubling), got {tries} tries in {cycles} cycles"
     );
+}
+
+/// A publication whose endpoint failed for good reports
+/// `NetworkAdmission::EndpointFailed` from `network_publication_admission`
+/// (karyos#1571): every path's local address is `None` once the endpoint
+/// fails, so the check sees no live path.
+#[test]
+fn a_publication_with_a_failed_endpoint_reports_endpoint_failed_admission() {
+    use karyos_protocol::cnc::NetworkAdmission;
+
+    // One mode: the admission check is a straight data-path read with no
+    // threading-mode-specific behaviour.
+    let (a, _b, publication, _lane) = publisher_with_a_failed_endpoint(ThreadingMode::Shared);
+    assert_eq!(
+        a.network_publication_admission(&publication),
+        Some(NetworkAdmission::EndpointFailed),
+    );
+}
+
+/// The gauge `network admission` of `publication`: `None` once its cells are
+/// freed.
+fn admission_gauge(driver: &EmbeddedDriver, publication: &AggregateHandle) -> Option<u64> {
+    let mut found = cells(driver, "network admission")
+        .into_iter()
+        .filter(|(_, keys)| keys.stream == publication.registration());
+    let value = found.next().map(|(value, _)| value);
+    assert!(found.next().is_none(), "one cell for a publication");
+    value
+}
+
+/// The gauge `network admission` goes from open to 4 once the endpoint of a
+/// publication failed for good (karyos#1761). Its sender owns the cell and goes on
+/// writing it, so it stays 4 while that runs, until the publication is removed.
+#[test]
+fn the_admission_gauge_shows_a_failed_endpoint_until_the_publication_is_removed() {
+    for mode in MODES {
+        let (mut a, mut b) = (fixed_port_driver(mode), driver(mode));
+        let (publication, image) = connected(&mut a, &mut b, true, 10);
+        let _lane = delivers(&mut a, &mut b, &publication, &image);
+        pump(&mut [&mut a, &mut b], |drivers| {
+            admission_gauge(drivers[0], &publication) == Some(1)
+        });
+        a.net.as_mut().unwrap().occupy_ports_on_reset();
+        force_reset(&a, &publication);
+        wait_failed(&mut [&mut a, &mut b]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while admission_gauge(&a, &publication) != Some(4) {
+            let read = admission_gauge(&a, &publication);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{mode:?}: it reads {read:?}"
+            );
+            let _ = a.do_work().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..50 {
+            let _ = a.do_work().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+            assert_eq!(admission_gauge(&a, &publication), Some(4), "{mode:?}");
+        }
+        // The removal lingers, so one mode is enough for it.
+        if mode != ThreadingMode::Shared {
+            continue;
+        }
+        a.remove_aggregate(&publication).unwrap();
+        pump(&mut [&mut a, &mut b], |drivers| {
+            let gauge = admission_gauge(drivers[0], &publication);
+            assert!(matches!(gauge, None | Some(4)), "{mode:?}: {gauge:?}");
+            gauge.is_none()
+        });
+    }
+}
+
+/// A subscription whose endpoint failed for good is flagged by
+/// `network_subscription_endpoint_failed` (karyos#1571): once every path's
+/// local address is `None` the check returns `true`.
+#[test]
+fn a_subscription_with_a_failed_endpoint_is_reported_by_subscription_endpoint_failed() {
+    // One mode: the check is a straight data-path read with no
+    // threading-mode-specific behaviour.
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
+    let address = SocketAddr::new(LOOPBACK, free_port());
+    let subscription = b
+        .add_network_subscription(30, &channel(address, true))
+        .unwrap();
+    let _ = a
+        .add_network_publication(aggregate(30, 3, 1), &channel(address, true))
+        .unwrap();
+    pump(&mut [&mut a, &mut b], |drivers| {
+        drivers[1].network_image(30, 3).is_some()
+    });
+    assert!(!b.network_subscription_endpoint_failed(&subscription));
+    b.net.as_mut().unwrap().occupy_ports_on_reset();
+    reset(&mut b, &subscription);
+    wait_failed(&mut [&mut b, &mut a]);
+    assert!(b.network_subscription_endpoint_failed(&subscription));
 }

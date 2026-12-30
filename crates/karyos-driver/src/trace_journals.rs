@@ -233,6 +233,8 @@ impl Reserved {
 #[derive(Debug)]
 pub(crate) struct TraceJournals {
     mirror: TraceMirror,
+    /// Writes the realtime evidence of the mirror.
+    realtime: crate::realtime_evidence::RealtimeEvidence,
     slots: Vec<Option<Held>>,
     /// The notes of each recycle log entry the mirror shows, which decide
     /// when it is dropped.
@@ -269,9 +271,11 @@ pub(crate) fn journal_bytes(layout: &JournalLayout) -> Option<u64> {
 }
 
 impl TraceJournals {
-    /// The table over `mirror`, with the driver's limits.
+    /// The table over `mirror`, with the driver's limits. The realtime
+    /// evidence of driver `driver` starts here.
     pub(crate) fn new(
-        mirror: TraceMirror,
+        mut mirror: TraceMirror,
+        driver: [u64; 2],
         max_bytes: u64,
         max_net_bytes: u64,
         budget: usize,
@@ -282,8 +286,15 @@ impl TraceJournals {
         log.resize_with(mirror.log_entries(), || None);
         let spares = Vec::with_capacity(mirror.log_entries());
         let progress = Vec::with_capacity(mirror.entries());
+        mirror.set_evidence_host(crate::realtime_evidence::host_hash());
+        let realtime = crate::realtime_evidence::RealtimeEvidence::start(
+            crate::realtime_evidence::SystemHost,
+            driver,
+            &mut mirror,
+        );
         Self {
             mirror,
+            realtime,
             slots,
             log,
             spares,
@@ -301,6 +312,20 @@ impl TraceJournals {
     /// A reader of the trace mirror.
     pub(crate) fn reader(&self) -> TraceMirrorReader {
         self.mirror.reader()
+    }
+
+    /// Reads the clocks for the realtime evidence, if it is time to at `now`,
+    /// the host's monotonic time.
+    pub(crate) fn measure_realtime(&mut self, now: u64) {
+        self.realtime.measure(now, &mut self.mirror);
+    }
+
+    /// Ends the realtime evidence, with the driver.
+    pub(crate) fn end_realtime(&mut self) {
+        self.realtime.end(
+            karyos_sys::host_clock::host_monotonic_ns(),
+            &mut self.mirror,
+        );
     }
 
     /// The mirror's region, to grant it to tools; `None` on the heap.

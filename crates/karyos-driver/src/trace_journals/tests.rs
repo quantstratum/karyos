@@ -275,6 +275,94 @@ fn a_journal_is_drained_into_the_mirror_with_its_drops() {
     assert_eq!(seen, [(5, 1, 7, 10)]);
 }
 
+/// karyos#1460 (ADR-0138, decision 10): the drain copies a record's words
+/// and reads none of them. A layout version 5 `Publish`, the same record
+/// with a declaration no decoder accepts, words of a layout that does not
+/// exist and words of zero reach the mirror exactly as the writer stored
+/// them, in the writer's order.
+#[test]
+fn the_drain_copies_a_records_words_whatever_their_layout() {
+    use karyos_trace::{RECORD_VERSION_5, RECORD_WORDS, decode_record_with_sampling};
+
+    const TRACE_LAYOUT: JournalLayout = JournalLayout {
+        capacity: 8,
+        payload_words: RECORD_WORDS,
+        drop_ranges: 2,
+    };
+    let declared = declared_publish();
+    assert_eq!(declared[0] & 0xFF, u64::from(RECORD_VERSION_5));
+    let mut malformed = declared;
+    malformed[16] = u64::MAX;
+    assert!(decode_record_with_sampling(&malformed).is_err());
+    let mut unknown: [u64; RECORD_WORDS] =
+        std::array::from_fn(|index| !(index as u64).wrapping_mul(0x0123_4567_89ab_cdef));
+    unknown[0] = 0xFF;
+    assert!(decode_record_with_sampling(&unknown).is_err());
+    let written = [declared, malformed, unknown, [0; RECORD_WORDS], declared];
+
+    let mut driver = driver(4, 64, 64);
+    let (mut conductor, _publication, publication) = publisher(&mut driver);
+    let outcome = request(&mut driver, &mut conductor, TRACE_LAYOUT, publication);
+    let Outcome::Journal(mut journal) = outcome else {
+        panic!("expected a journal, got {outcome:?}");
+    };
+    for (time, words) in written.iter().enumerate() {
+        let _ = journal.writer().append(words, stamp(time as u64)).unwrap();
+    }
+    let _ = driver.do_work().unwrap();
+
+    let mut mirrored = Vec::new();
+    let scan = driver.trace_mirror().scan(&mut 0, |record| {
+        assert!(!record.truncated);
+        mirrored.push((record.journal, record.sequence, record.payload.to_vec()));
+    });
+    assert_eq!((scan.overwritten, scan.stopped), (0, None));
+    let expected: Vec<_> = (0u64..)
+        .zip(written)
+        .map(|(sequence, words)| (journal.journal(), sequence, words.to_vec()))
+        .collect();
+    assert_eq!(mirrored, expected);
+}
+
+/// The words of a valid layout version 5 `Publish`, no two of its
+/// identity words equal.
+fn declared_publish() -> [u64; karyos_trace::RECORD_WORDS] {
+    use karyos_trace::{
+        ObservedTime, Point, PublicationId, PublishSampling, Sampling, SamplingClass, TraceIds,
+        TraceRecord, encode_publish_record_with_sampling,
+    };
+    let record = TraceRecord {
+        point: Point::Publish,
+        publication: PublicationId {
+            driver: [0x0123_4567_89ab_cdef, 0x0011_2233_4455_6677],
+            registration: 41,
+            stream_id: -5,
+            session_id: 9,
+            incarnation: 2,
+        },
+        lane: 1,
+        position: 4096,
+        ids: TraceIds {
+            trace_id: [0x51, 0x62],
+            span_id: 0x73,
+            parent_span_id: 0,
+            message_id: 6,
+        },
+        observed: ObservedTime {
+            time: 1000,
+            clock: 1,
+            epoch: 1,
+            uncertainty: 5,
+        },
+        subscriber: None,
+        packet: None,
+        network: None,
+        root: true,
+    };
+    let sampling = PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap();
+    encode_publish_record_with_sampling(&record, sampling, stamp(1000)).unwrap()
+}
+
 /// A mirror overwrite is mirror loss, proven by the ring's boundary and
 /// counted as such; the journal's own accounting shows no loss.
 #[test]
@@ -531,6 +619,10 @@ fn the_budget_and_the_sizes_refuse_without_creating() {
             ..DriverConfig::default()
         },
         DriverConfig {
+            trace_evidence_records: 0,
+            ..DriverConfig::default()
+        },
+        DriverConfig {
             trace_recycle_log_entries: 0,
             ..DriverConfig::default()
         },
@@ -540,6 +632,41 @@ fn the_budget_and_the_sizes_refuse_without_creating() {
             Err(DriverError::InvalidConfig)
         ));
     }
+}
+
+/// The driver states its realtime evidence from its start, and its end when it
+/// is dropped, to a reader that has the mirror still (karyos#1726). Off Linux
+/// it states that it has none.
+#[test]
+fn the_realtime_evidence_ends_with_the_driver() {
+    use karyos_sys::trace_mirror::EvidenceState;
+
+    let mut driver = driver(4, 64, 64);
+    let reader = driver.trace_mirror();
+    let supported = cfg!(target_os = "linux");
+    let running = if supported {
+        EvidenceState::Running
+    } else {
+        EvidenceState::Unsupported
+    };
+    assert_eq!(reader.evidence_state(), Some(running));
+    assert_eq!(
+        reader.evidence_host(),
+        crate::realtime_evidence::host_hash()
+    );
+    for _ in 0..2 {
+        let _ = driver.do_work().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(101));
+    }
+    assert_eq!(reader.evidence_bounds().unwrap().next, 0);
+    drop(driver);
+    let ended = if supported {
+        EvidenceState::Ended
+    } else {
+        EvidenceState::Unsupported
+    };
+    assert_eq!(reader.evidence_state(), Some(ended));
+    assert_eq!(reader.evidence_bounds().unwrap().next, u64::from(supported));
 }
 
 /// `CloseJournal` sets the boundary of the client's own open journal once;

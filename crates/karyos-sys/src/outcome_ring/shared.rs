@@ -10,7 +10,7 @@
 //!   the handle slot count `H` and word 15 is zero. The ring holds
 //!   `H * C_m + C_r + H` records. Version 3 had the same words without the
 //!   slot reuse protocol below, so neither side of it may share a ring
-//!   with this one (ADR-0141): admission protocol 8 refuses such a peer
+//!   with this one (ADR-0141): admission protocol 8 and later refuse such a peer
 //!   before anything is mapped, and the version word is the second check.
 //! - **One client.** Every handle of the incarnation belongs to one client
 //!   (ADR-0092 decision 2); the driver enforces that at admission, not here.

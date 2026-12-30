@@ -171,6 +171,16 @@ fn an_authenticated_dynamic_publication_registers_its_roster_and_serves_each_reg
         "{counters:?}"
     );
     assert!(registrations(&publisher).registered >= 2);
+    // Only a registration adds a receiver (karyos#1752).
+    let address = SocketAddr::new(LOOPBACK, 40_001);
+    assert_eq!(
+        publisher.add_network_destination(&handle, address),
+        Err(DriverError::DestinationReceiverRequired)
+    );
+    assert_eq!(
+        super::multi_destination::posted_addition(&mut publisher, &handle, address),
+        crate::agents::data::DestinationChange::ReceiverRequired
+    );
 }
 
 /// A `profile_id=16` channel key file of `stream_id` under `key_id`.
@@ -308,6 +318,16 @@ fn an_encrypted_dynamic_publication_registers_its_roster_and_serves_each_registr
         "{counters:?}"
     );
     assert!(registrations(&publisher).registered >= 2);
+    // Only a registration adds a receiver (karyos#1752).
+    let address = SocketAddr::new(LOOPBACK, 40_001);
+    assert_eq!(
+        publisher.add_network_destination(&handle, address),
+        Err(DriverError::DestinationReceiverRequired)
+    );
+    assert_eq!(
+        super::multi_destination::posted_addition(&mut publisher, &handle, address),
+        crate::agents::data::DestinationChange::ReceiverRequired
+    );
 }
 
 /// `file`'s REGISTER of `receiver` sealed in domain 7 with sequence `seq`,
@@ -1096,12 +1116,13 @@ fn an_encrypted_resubscribe_in_the_same_boot_never_repeats_a_sequence() {
 /// epoch) is refused before it takes a pending entry, never after. A
 /// receiver restarting through ten boots in one file epoch: each new boot
 /// is accepted and retires the one before until eight are retired; the
-/// next is refused as `reg_full` and registers nothing.
+/// next is refused as `reg_full` and registers nothing, until its key has
+/// the next file epoch.
 #[test]
 fn a_register_that_cannot_retire_its_old_boot_takes_no_entry() {
     let control = SocketAddr::new(LOOPBACK, crate::test_ports::test_port());
     let files = publisher_roster();
-    let (mut publisher, _keys) = keyed(&borrowed(&files));
+    let (mut publisher, keys) = keyed(&borrowed(&files));
     let _handle = publisher
         .add_dynamic_network_publication(
             aggregate(STREAM),
@@ -1138,6 +1159,32 @@ fn a_register_that_cannot_retire_its_old_boot_takes_no_entry() {
     // Boots 1 to 9 registered, retiring 1 to 8; boot 10 could not retire
     // boot 9 and took nothing.
     assert_eq!(registrations(&publisher).registered, retired + 1);
+    assert_eq!(sender(&publisher).reg_full, 1);
+
+    // Under the next file epoch of its key it registers.
+    let next = PAIRWISE
+        .replace("file_epoch=1", "file_epoch=2")
+        .replace(&"22".repeat(32), &"66".repeat(32));
+    keys.put("9-2.key", &next);
+    let applied = |driver: &EmbeddedDriver| driver.wire_key_counters().unwrap().applied;
+    let before = applied(&publisher);
+    advance(RELOAD_INTERVAL_S);
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        applied(drivers[0]) > before
+    }));
+    let datagram = sealed_register(
+        &parse("9-2.key", next.as_bytes()).unwrap(),
+        Receiver {
+            receiver_boot_id: [retired + 2; 2],
+            receiver_id: RECEIVER,
+        },
+        0,
+    );
+    socket.send_to(&datagram, control).unwrap();
+    let registered = pump(&mut [&mut publisher], |drivers| {
+        registrations(drivers[0]).registered == retired + 2
+    });
+    assert!(registered, "{:?}", sender(&publisher));
     assert_eq!(sender(&publisher).reg_full, 1);
 }
 

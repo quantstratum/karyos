@@ -44,6 +44,7 @@ pub mod atomic_view;
 pub mod broadcast;
 #[cfg(target_os = "linux")]
 pub mod child;
+pub mod clock_notice;
 #[cfg(not(loom))]
 mod cnc_store;
 pub mod command_ring;
@@ -90,6 +91,7 @@ pub mod xsk_map;
 pub mod receive;
 pub mod record_journal;
 pub mod registration;
+pub mod sender_end;
 pub mod sizing;
 pub mod slot;
 pub mod submission_frontier;

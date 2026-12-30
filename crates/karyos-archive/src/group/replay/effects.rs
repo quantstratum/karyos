@@ -17,13 +17,16 @@
 //! a commit's claimed bytes; section 5); a claim's length against the
 //! scratch claim; a delivery poll's `max` (template 15), after which
 //! exactly its recorded `count` deliveries are presented; a timer's id,
-//! action and deadline; an external value's kind.
+//! action and deadline; an external value's kind
+//! and its length against the call's longest.
 
 use super::{ReplayError, ReplayEvent};
 use crate::crc32c::crc32c;
-use crate::group::gateway::{self, ClaimCommit, DeliveryOutcome, Effects, PublicationId, TimerId};
+use crate::group::gateway::{
+    self, ClaimCommit, DeliveryOutcome, Effects, External, PublicationId, TimerId,
+};
 use crate::group::record::{
-    CHECKPOINT, DeliveryObservation, DeliveryPoll, GroupRecord, Operation, Outcome,
+    CHECKPOINT, Capture, DeliveryObservation, DeliveryPoll, GroupRecord, Operation, Outcome,
     OutcomeObservation, TimerAction, TimerObservation,
 };
 
@@ -84,6 +87,8 @@ pub enum Call {
     External {
         /// The application's kind.
         kind: u32,
+        /// The call's longest value.
+        max: u16,
     },
 }
 
@@ -126,6 +131,8 @@ pub enum Recorded {
     External {
         /// The application's kind.
         kind: u32,
+        /// The value's length.
+        length: usize,
     },
     /// A delivery outcome (template 14).
     Delivery {
@@ -493,6 +500,7 @@ fn recorded(record: &GroupRecord<'_>) -> Recorded {
         },
         GroupRecord::ExternalObservation(observation) => Recorded::External {
             kind: observation.kind,
+            length: observation.value.len(),
         },
         GroupRecord::Delivery(observation) => Recorded::Delivery {
             stream_id: observation.stream_id,
@@ -636,12 +644,26 @@ impl Effects for ReplayEffects<'_, '_> {
         self.timer(Call::Cancel { timer }, TimerAction::Cancel, timer, None);
     }
 
-    fn external(&mut self, kind: u32, _read: &mut dyn FnMut(&mut [u8]) -> usize) -> &[u8] {
-        match self.take(Call::External { kind }, |record| {
-            matches!(record, GroupRecord::ExternalObservation(observation) if observation.kind == kind)
+    fn external(
+        &mut self,
+        kind: u32,
+        max: u16,
+        _read: &mut dyn FnMut(&mut [u8]) -> usize,
+    ) -> External<'_> {
+        match self.take(Call::External { kind, max }, |record| {
+            matches!(record, GroupRecord::ExternalObservation(observation)
+                if observation.kind == kind && observation.value.len() <= usize::from(max))
         }) {
-            Some(GroupRecord::ExternalObservation(observation)) => observation.value,
-            _ => &[],
+            Some(GroupRecord::ExternalObservation(observation)) => {
+                External::Admitted(observation.value)
+            }
+            // Past the recorded part of an incomplete event. Strict capture
+            // answers so to every call there; best effort may have read a
+            // value that no recording has.
+            _ if self.diverged.is_none() && self.event.capture() == Capture::Strict => {
+                External::Refused
+            }
+            _ => External::Unknown,
         }
     }
 }

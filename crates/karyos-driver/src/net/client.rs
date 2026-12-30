@@ -85,6 +85,9 @@ pub(crate) struct OwnedNetwork {
     /// The admission state's code last sent for a publication
     /// (`PublicationAdmission`, karyos#637); 0 before the first.
     pub(crate) admission_sent: u64,
+    /// Whether `SubscriptionEndpointFailed` was sent for a subscription
+    /// whose endpoint failed (karyos#1571); false before it is sent.
+    pub(crate) endpoint_failed_sent: bool,
 }
 
 /// One word of the system's random source; `None` when it fails.
@@ -133,6 +136,17 @@ fn refusal(error: &DriverError) -> ErrorCode {
 /// The detail word of a network operation's refusal: the request's own
 /// (its stream id), except for `StreamTooLarge`, whose detail is the
 /// lane's bytes, as the C driver path carries them (karyos#824).
+/// `NetworkBusy` marks the stream id with `4 << 56` in the top byte
+/// (karyos#1578): a caller that checks the top byte learns that the driver takes
+/// the refusal for one that can pass, while a caller that only reads the code
+/// sees no change. A port that another program took while an endpoint of this
+/// driver closed there or was reset can have the mark too for a short time: after
+/// a removal for up to
+/// [`REOPEN_BOUND`](crate::agents::endpoints::REOPEN_BOUND). Once the driver has
+/// forgotten that closing, the address collision alone no longer earns the mark.
+/// A closing endpoint is only one example
+/// of a cause: a full command ring, an alias conflict on overlapping paths and a
+/// count that would overflow are `NetworkBusy` too.
 fn refusal_detail(error: &DriverError, detail: u64) -> u64 {
     match error {
         DriverError::StreamTooLarge { bytes, .. } => *bytes,
@@ -141,6 +155,7 @@ fn refusal_detail(error: &DriverError, detail: u64) -> u64 {
             capacity,
             needed,
         } => limit.detail(*capacity, *needed),
+        DriverError::NetworkBusy => (4u64 << 56) | detail,
         _ => detail,
     }
 }
@@ -403,6 +418,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                     client,
                     owned: Owned::Publication(handle),
                     admission_sent: 0,
+                    endpoint_failed_sent: false,
                 });
             }
             // Nothing was granted: nothing may stay.
@@ -575,6 +591,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 role,
             },
             admission_sent: 0,
+            endpoint_failed_sent: false,
         });
         self.refresh_awaiting();
         Ok(Response::NetworkSubscriptionReady {
@@ -582,6 +599,43 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             registration,
             bound,
         })
+    }
+
+    /// Sends a `SubscriptionEndpointFailed` event once to each IPC client
+    /// that owns a network subscription whose endpoint has failed for good
+    /// (karyos#1571). Run every cycle alongside `send_network_admissions`.
+    pub(crate) fn send_subscription_endpoint_failures(&mut self) {
+        for index in 0..self.net_owned.len() {
+            let Some(owned) = self.net_owned.get(index).copied() else {
+                continue;
+            };
+            let Owned::Subscription { handle, .. } = owned.owned else {
+                continue;
+            };
+            if owned.endpoint_failed_sent {
+                continue;
+            }
+            let failed = self
+                .net
+                .as_ref()
+                .is_some_and(|net| net.subscription_endpoint_failed(&handle));
+            if !failed {
+                continue;
+            }
+            let stream = karyos_protocol::cnc::StreamKey {
+                stream_id: handle.stream_id(),
+                session_id: 0,
+            };
+            let event = karyos_protocol::cnc::Event::SubscriptionEndpointFailed {
+                stream,
+                registration: owned.registration,
+            };
+            if self.try_emit(&event)
+                && let Some(owned) = self.net_owned.get_mut(index)
+            {
+                owned.endpoint_failed_sent = true;
+            }
+        }
     }
 
     /// Sends the admission state of each network publication a client
@@ -599,6 +653,34 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 self.send_admission(index, handle, owned.registration, false);
             }
         }
+    }
+
+    /// Re-sends a `SubscriptionEndpointFailed` event for `client`'s
+    /// subscription `registration` before the answer to a `QueryCutover`,
+    /// so a client that lapped the broadcast buffer re-learns the failure
+    /// (karyos#1571).
+    pub(crate) fn resend_subscription_endpoint_failure(&mut self, client: u64, registration: u64) {
+        let found = self.net_owned.iter().position(|owned| {
+            owned.client == client
+                && owned.registration == registration
+                && owned.endpoint_failed_sent
+                && matches!(owned.owned, Owned::Subscription { .. })
+        });
+        let Some(index) = found else { return };
+        let Some(Owned::Subscription { handle, .. }) =
+            self.net_owned.get(index).map(|owned| owned.owned)
+        else {
+            return;
+        };
+        let stream = karyos_protocol::cnc::StreamKey {
+            stream_id: handle.stream_id(),
+            session_id: 0,
+        };
+        let event = karyos_protocol::cnc::Event::SubscriptionEndpointFailed {
+            stream,
+            registration,
+        };
+        let _ = self.try_emit(&event);
     }
 
     /// Sends again the admission state of `client`'s network publication

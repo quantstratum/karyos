@@ -16,9 +16,9 @@ use karyos_io::backend::driver::{
 use karyos_io::backend::{
     BackendEpoch, Budget, CancelOutcome, ClaimError, CompletionHandler, CompletionOutcome,
     Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, Handoff, InstanceId, OpenError,
-    QueueError, ReturnReason, RouteError, RouteId, RxBackend, RxHandler, RxOutcome, SenderGate,
-    SenderToken, Spent, SubmissionId, TxBackend, TxEntry, TxEvent, TxItemOutcome, TxQueueConfig,
-    TxQueueId, TxReport, TxTicket,
+    PendingCause, QueueError, ReturnReason, RouteError, RouteId, RxBackend, RxHandler, RxOutcome,
+    SenderGate, SenderToken, Spent, SubmissionId, TxBackend, TxEntry, TxEvent, TxItemOutcome,
+    TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::backend::{Sockets, SocketsHeld};
@@ -34,6 +34,7 @@ use super::*;
 use crate::agents::test_backend::{OnDrop, scripted};
 
 mod completions;
+mod ended;
 
 /// A call that the backend, a seat or a half got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,8 +83,7 @@ const REFUSED: OpenError = OpenError::Os {
     errno: 5,
 };
 
-/// What happens to the next repair, on a queue of one frame. Every fault but
-/// `Busy` is one that only a reset clears.
+/// What happens to the next repair, on a queue of one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RepairFault {
     /// It does not leave, and its exposure is unknown.
@@ -94,6 +94,53 @@ pub(crate) enum RepairFault {
     LaterHeld,
     /// It leaves, and its frame stays in flight: the queue is only full.
     Busy,
+    /// It leaves, and the flush reports nothing.
+    Missing,
+    /// It leaves, and the flush reports another datagram, as returned.
+    Stray,
+    /// It leaves, and the flush reports it twice, last as returned.
+    Twice,
+    /// The gate is asked, and then the socket would block, from now on.
+    Blocked,
+    /// The guard closes before the gate is asked, so it denies: the flush reports
+    /// that and says no more.
+    Denied,
+    /// The same, and the frame is reported as submitted, once or after the denial.
+    DeniedSent,
+    DeniedTwice,
+    /// The same, and the only report is of another datagram.
+    DeniedStray,
+}
+
+impl RepairFault {
+    /// Its queue takes no frame from then on. The others look healthy, and
+    /// their faults are not the backend's to tell.
+    fn takes_none(self) -> bool {
+        matches!(self, Self::Unknown | Self::LaterHeld | Self::Busy)
+    }
+
+    /// The guard closes at the flush, after everything that looks at it before.
+    fn closes(self) -> bool {
+        matches!(
+            self,
+            Self::Denied | Self::DeniedSent | Self::DeniedTwice | Self::DeniedStray
+        )
+    }
+
+    /// The backend says that only a reset clears it.
+    fn needs_reset(self) -> bool {
+        matches!(self, Self::Unknown | Self::Later | Self::LaterHeld)
+    }
+}
+
+/// Asks its gate and exposes nothing.
+struct Asks<'a, G>(&'a mut G);
+
+impl<G: SenderGate> SenderGate for Asks<'_, G> {
+    fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
+        let _ = self.0.check(candidate);
+        GateDecision::Deny
+    }
 }
 
 /// What happens to the frames that a queue of more than one submits, from its
@@ -122,6 +169,14 @@ pub(crate) struct KeptSlots {
 pub(crate) struct Device {
     /// What happens to the next repair.
     pub(crate) repair_fault: Option<RepairFault>,
+    /// So does each one after it.
+    pub(crate) again: bool,
+    /// The word of the guard that a [`RepairFault::Denied`] closes.
+    pub(crate) closes: Option<Arc<karyos_client::HeapWords>>,
+    /// The cell of its gate, and what it says once the gate has denied and before the
+    /// flush returns its report.
+    pub(crate) cell: Option<Arc<karyos_sys::applied_epoch::AppliedEpoch>>,
+    pub(crate) applied: Vec<karyos_sys::applied_epoch::Applied>,
     /// The repair queues, and those that a fault met.
     pub(crate) repairs: Vec<(InstanceId, TxQueueId)>,
     pub(crate) faulted: Vec<(InstanceId, TxQueueId, RepairFault)>,
@@ -142,6 +197,11 @@ pub(crate) struct Device {
     pub(crate) asked: usize,
     /// The port of the endpoint for groups on this address is in use at each reopen.
     pub(crate) taken: Option<IpAddr>,
+    /// An open at the address of a group is refused, as by a backend that binds
+    /// only to addresses of the host.
+    pub(crate) no_group_bind: bool,
+    /// The port of each open that was asked.
+    pub(crate) opens: Vec<u16>,
     /// The interface of the endpoints for groups on each address, from their next
     /// open or reopen on.
     pub(crate) interfaces: Vec<(IpAddr, u32)>,
@@ -312,13 +372,18 @@ impl Device {
 }
 
 /// An item that a reset or a retirement returns.
-fn unsent(token: u64) -> TxEntry {
+pub(crate) fn unsent(token: u64) -> TxEntry {
+    unsent_of(NonZeroU64::MIN, token)
+}
+
+/// The same of the submission `sequence`.
+pub(crate) fn unsent_of(sequence: NonZeroU64, token: u64) -> TxEntry {
     TxEntry {
         ticket: TxTicket::new(SubmissionId::new(
             InstanceId::FIRST,
             BackendEpoch::FIRST,
             0,
-            NonZeroU64::MIN,
+            sequence,
         )),
         token: SenderToken::new(token),
         len: 1,
@@ -490,9 +555,18 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         instance: InstanceId,
     ) -> Result<(Self::Endpoint, Seats<Self>), OpenError> {
         self.calls.note(Call::Open);
-        let busy = self.device.lock().unwrap().busy;
+        let mut device = self.device.lock().unwrap();
+        device.opens.push(request.local.port());
+        let (busy, no_group_bind) = (device.busy, device.no_group_bind);
+        drop(device);
         if let Some((Call::Open, Err(error))) = busy {
             return Err(error);
+        }
+        if no_group_bind && request.local.ip().is_multicast() {
+            return Err(OpenError::InvalidConfig {
+                field: "local",
+                value: 0,
+            });
         }
         let (held, seats) = self.sockets.open(request, instance)?;
         let endpoint = LocalEndpoint {
@@ -696,11 +770,29 @@ impl<O: SocketOps + Send + 'static> LocalHalf<SocketsTx<O>> {
 
     /// Only a reset clears what `queue` met.
     fn needs_reset(&self, queue: TxQueueId) -> bool {
-        self.fault_of(queue)
-            .is_some_and(|fault| fault != RepairFault::Busy)
+        self.fault_of(queue).is_some_and(RepairFault::needs_reset)
             || self
                 .full_of(queue)
                 .is_some_and(|(fault, _)| fault == SlotFault::Held)
+    }
+
+    /// A flush whose socket would block once the gate was asked.
+    fn blocked<G: SenderGate>(
+        &mut self,
+        request: FlushRequest,
+        gate: &mut G,
+        report: &mut TxReport,
+    ) -> FlushOutcome {
+        let outcome = self.used().flush(request, &mut Asks(gate), report);
+        let denied = report.pop_front().unwrap();
+        let entry = TxEntry {
+            outcome: TxItemOutcome::Pending {
+                cause: PendingCause::WouldBlock,
+            },
+            ..denied
+        };
+        report.writer().unwrap().push(entry).unwrap();
+        outcome
     }
 
     fn full_of(&self, queue: TxQueueId) -> Option<(SlotFault, u16)> {
@@ -715,7 +807,10 @@ impl<O: SocketOps + Send + 'static> LocalHalf<SocketsTx<O>> {
         if !device.repairs.contains(&(instance, queue)) {
             return None;
         }
-        let fault = device.repair_fault.take()?;
+        let fault = device.repair_fault?;
+        if !device.again {
+            device.repair_fault = None;
+        }
         device.faulted.push((instance, queue, fault));
         Some(fault)
     }
@@ -732,10 +827,7 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
     type Frame<'a> = <SocketsTx<O> as TxBackend>::Frame<'a>;
 
     fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Self::Frame<'_>, ClaimError> {
-        if self
-            .fault_of(queue)
-            .is_some_and(|fault| fault != RepairFault::Later)
-        {
+        if self.fault_of(queue).is_some_and(RepairFault::takes_none) {
             return Err(ClaimError::QueueFull { max_pending: 1 });
         }
         if let Some((_, max_pending)) = self.full_of(queue) {
@@ -760,19 +852,35 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
         if self.needs_reset(request.queue) {
             return outcome;
         }
-        if self.next_fault(request.queue) == Some(RepairFault::Unknown) {
+        if self.fault_of(request.queue) == Some(RepairFault::Blocked) {
+            return self.blocked(request, gate, report);
+        }
+        let fault = self.next_fault(request.queue);
+        if fault == Some(RepairFault::Blocked) {
+            return self.blocked(request, gate, report);
+        }
+        if fault == Some(RepairFault::Unknown) {
+            let _ = self.used().flush(request, &mut Asks(gate), report);
+            let entry = TxEntry {
+                outcome: TxItemOutcome::Unknown,
+                ..report.pop_front().unwrap()
+            };
             let mut taken = TxReport::new();
             let _ = self
                 .used()
                 .cancel_pending(request.queue, &mut taken)
                 .unwrap();
-            let entry = TxEntry {
-                outcome: TxItemOutcome::Unknown,
-                ..taken.pop_front().unwrap()
-            };
             report.writer().unwrap().push(entry).unwrap();
             outcome.stop = FlushStop::Exposed;
             return outcome;
+        }
+        if fault.is_some_and(RepairFault::closes) {
+            let mut device = self.device.lock().unwrap();
+            let word = device.closes.take();
+            assert!(word.is_some() || device.again, "{fault:?}: no guard");
+            if let Some(word) = word {
+                let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
+            }
         }
         let queue = (self.half.capabilities().instance, request.queue);
         if self.device.lock().unwrap().refuses(queue) {
@@ -791,6 +899,48 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
         } else {
             (self.used().flush(request, gate, report), Vec::new())
         };
+        if fault.is_some_and(RepairFault::closes) {
+            let mut device = self.device.lock().unwrap();
+            let applied = device.cell.as_ref().map(|cell| cell.try_read().unwrap());
+            device.applied.extend(applied);
+        }
+        if let Some(fault @ (RepairFault::Missing | RepairFault::Stray | RepairFault::Twice)) =
+            fault
+        {
+            let sent = report.pop_front().unwrap();
+            let returned = unsent(0);
+            let mut writer = report.writer().unwrap();
+            match fault {
+                RepairFault::Stray => writer.push(returned).unwrap(),
+                RepairFault::Twice => {
+                    writer.push(sent).unwrap();
+                    let outcome = returned.outcome;
+                    writer.push(TxEntry { outcome, ..sent }).unwrap();
+                }
+                _ => {}
+            }
+        }
+        if let Some(
+            fault @ (RepairFault::DeniedSent | RepairFault::DeniedTwice | RepairFault::DeniedStray),
+        ) = fault
+        {
+            let denied = report.pop_front().unwrap();
+            let sent = TxEntry {
+                outcome: TxItemOutcome::Submitted {
+                    release: karyos_io::backend::Release::AtSubmission,
+                },
+                ..denied
+            };
+            let mut writer = report.writer().unwrap();
+            match fault {
+                RepairFault::DeniedStray => writer.push(unsent(0)).unwrap(),
+                RepairFault::DeniedTwice => {
+                    writer.push(denied).unwrap();
+                    writer.push(sent).unwrap();
+                }
+                _ => writer.push(sent).unwrap(),
+            }
+        }
         let mut device = self.device.lock().unwrap();
         device.withheld.extend(withheld);
         device.submitted(queue, usize::from(flushed.submitted));
@@ -2668,6 +2818,7 @@ fn a_seat_of_the_other_agent_is_not_opened() {
             reply,
             endpoint,
             seat: HalfSeat::Rx(seats.rx),
+            control_group: false,
         })
         .unwrap();
     agents.do_work(&mut halves, 0).unwrap();

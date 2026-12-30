@@ -444,6 +444,20 @@ impl Guards {
             .map(|&(_, time)| time))
     }
 
+    /// Each guard, in the order they were added, with the epoch of its newest close,
+    /// 0 before any, and whether it is closed now.
+    pub(crate) fn last_closes(&self) -> impl Iterator<Item = (GuardHandle, u64, bool)> {
+        self.entries.iter().map(|entry| {
+            let guard = GuardHandle {
+                driver: self.driver,
+                guard: entry.id,
+            };
+            let last = entry.closes.back().map_or(0, |(epoch, _)| *epoch);
+            let open = guard::load_in(&*self.words, entry.index).is_ok_and(|state| state.open);
+            (guard, last, !open)
+        })
+    }
+
     fn check(&self, handle: GuardHandle) -> Result<&Entry, DriverError> {
         if handle.driver != self.driver {
             return Err(DriverError::UnknownGuard);
@@ -741,8 +755,9 @@ impl Guards {
         self.entries.iter().any(|entry| entry.managed.is_some())
     }
 
-    /// Keeps a close's epoch and time for the acknowledgement's overdue
-    /// check.
+    /// Keeps a close's epoch and time for the acknowledgement: for its overdue
+    /// check, and to replace the answer of the close before. Every close that takes
+    /// effect comes here.
     fn note_close(&mut self, handle: GuardHandle, epoch: u64, time: u64) {
         if let Some(entry) = self
             .entries
@@ -871,16 +886,8 @@ impl Guards {
                 return Err(error);
             }
         };
-        if let Ok(Closed::Now { epoch }) = result
-            && let Some(entry) = self
-                .entries
-                .iter_mut()
-                .find(|entry| entry.id == handle.guard)
-        {
-            if entry.closes.len() >= CLOSE_HISTORY {
-                let _ = entry.closes.pop_front();
-            }
-            entry.closes.push_back((epoch, time));
+        if let Ok(Closed::Now { epoch }) = result {
+            self.note_close(handle, epoch, time);
         }
         let outcome = match &result {
             Ok(Closed::Now { .. }) => AuditOutcome::Closed,

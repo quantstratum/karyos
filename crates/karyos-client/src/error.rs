@@ -179,3 +179,92 @@ impl From<SysError> for ClientError {
         }
     }
 }
+
+impl ClientError {
+    /// Whether the driver takes this refusal for one that can pass: its network
+    /// is busy, and a retry can succeed a little later (karyos#1578).
+    ///
+    /// So it is, for example, while the endpoint at the address closes after a
+    /// removal or a failure, or opens again after a reset, and while a command ring
+    /// of a network agent is full. There are other causes, such as an earlier
+    /// publication with the same stream and session id on an overlapping path.
+    ///
+    /// `true` does not say that no other program holds the port. One that took it
+    /// while the endpoint closed or was reset can look for a short time like the
+    /// driver's own socket, and the refusal can have the mark: after a removal for
+    /// up to one second. Once the driver has forgotten that closing, the
+    /// address collision alone no longer earns the mark.
+    ///
+    /// `false` says only that the refusal is not this one: with
+    /// `ResourcesUnavailable` it can be a port that another program holds, but
+    /// also a full table or a removed publication that still lingers.
+    #[must_use]
+    pub fn is_network_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused {
+                code: karyos_protocol::cnc::ErrorCode::ResourcesUnavailable,
+                detail,
+            } if detail >> 56 == 4
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::panic,
+        reason = "tests, as ADR-0007 allows"
+    )]
+
+    use karyos_protocol::cnc::ErrorCode;
+
+    use super::ClientError;
+
+    /// karyos#1578: `is_network_busy` returns true only when code is
+    /// `ResourcesUnavailable` and the detail's top byte is 4.
+    #[test]
+    fn is_network_busy_checks_code_and_top_byte() {
+        let stream_id = 42u64;
+
+        // Top byte 4 + ResourcesUnavailable → busy.
+        assert!(
+            ClientError::Refused {
+                code: ErrorCode::ResourcesUnavailable,
+                detail: (4u64 << 56) | stream_id,
+            }
+            .is_network_busy()
+        );
+
+        // Top byte 0 + ResourcesUnavailable → not busy (another program holds the port).
+        assert!(
+            !ClientError::Refused {
+                code: ErrorCode::ResourcesUnavailable,
+                detail: stream_id,
+            }
+            .is_network_busy()
+        );
+
+        // Top byte 1 is an endpoint-capacity discriminant, not NetworkBusy.
+        assert!(
+            !ClientError::Refused {
+                code: ErrorCode::ResourcesUnavailable,
+                detail: (1u64 << 56) | stream_id,
+            }
+            .is_network_busy()
+        );
+
+        // Wrong code even with top byte 4.
+        assert!(
+            !ClientError::Refused {
+                code: ErrorCode::LaneMismatch,
+                detail: (4u64 << 56) | stream_id,
+            }
+            .is_network_busy()
+        );
+
+        // Non-Refused variants are never busy.
+        assert!(!ClientError::InvalidSchedule { reason: "test" }.is_network_busy());
+    }
+}

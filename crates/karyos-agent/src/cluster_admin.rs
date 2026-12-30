@@ -368,6 +368,14 @@ pub trait ClusterGateway: Send + core::fmt::Debug {
     fn view(&mut self) -> Option<crate::cluster_view::ClusterView> {
         None
     }
+
+    /// The node's snapshot, standby, version and upgrade state
+    /// (karyos#1767; see [`crate::cluster_state`]), read after
+    /// [`ClusterGateway::view`] at every refresh; `None`, the default, when
+    /// the product reports none. It must not block either.
+    fn state(&mut self) -> Option<crate::cluster_state::ClusterState> {
+        None
+    }
 }
 
 /// A gateway shared with the worker that calls it.
@@ -468,6 +476,9 @@ pub enum ViewRefusal {
     /// Its gateway reported no view, or none was read yet.
     #[error("view unavailable")]
     Unavailable,
+    /// Its gateway reported no state, or none was read yet (karyos#1767).
+    #[error("state unavailable")]
+    StateUnavailable,
 }
 
 /// The Clusters attached to an agent.
@@ -477,6 +488,9 @@ pub struct Clusters {
     /// Each attached Cluster's view and lag alerts, by attach instance
     /// (karyos#703).
     watches: BTreeMap<u64, crate::cluster_view::ClusterWatch>,
+    /// Each attached Cluster's last state and the host time it was read, by
+    /// attach instance (karyos#1767).
+    states: BTreeMap<u64, (crate::cluster_state::ClusterState, u64)>,
     /// The attach instances given so far (karyos#739).
     attaches: u64,
 }
@@ -533,6 +547,7 @@ impl Clusters {
             .map(|cluster| cluster.instance)
             .collect();
         self.watches.retain(|instance, _| live.contains(instance));
+        self.states.retain(|instance, _| live.contains(instance));
         self.attached.len() != before
     }
 
@@ -541,17 +556,39 @@ impl Clusters {
     /// not waited for: its Cluster keeps its last view and alerts.
     pub fn refresh(&mut self, rules: &crate::alerts::AlertRules, now: u64) {
         for cluster in &self.attached {
-            let view = match cluster.gateway.try_lock() {
-                Ok(mut gateway) => gateway.view(),
+            let (view, state) = match cluster.gateway.try_lock() {
+                Ok(mut gateway) => (gateway.view(), gateway.state()),
                 // A gateway that panicked reports nothing more.
-                Err(std::sync::TryLockError::Poisoned(_)) => None,
+                Err(std::sync::TryLockError::Poisoned(_)) => (None, None),
                 Err(std::sync::TryLockError::WouldBlock) => continue,
             };
             self.watches
                 .entry(cluster.instance)
                 .or_default()
                 .update(rules, view, now);
+            let _ = match state {
+                Some(state) => self.states.insert(cluster.instance, (state.bounded(), now)),
+                None => self.states.remove(&cluster.instance),
+            };
         }
+    }
+
+    /// The state of the Cluster attached as `name` and the host time it was
+    /// read (karyos#1767).
+    ///
+    /// # Errors
+    ///
+    /// [`ViewRefusal`]; a gateway that reports no state is
+    /// [`ViewRefusal::StateUnavailable`], whatever its view.
+    pub fn state(
+        &self,
+        name: &str,
+    ) -> Result<(&crate::cluster_state::ClusterState, u64), ViewRefusal> {
+        let cluster = self.find(name).ok_or(ViewRefusal::UnknownCluster)?;
+        self.states
+            .get(&cluster.instance)
+            .map(|(state, at)| (state, *at))
+            .ok_or(ViewRefusal::StateUnavailable)
     }
 
     /// The view of the Cluster attached as `name`, the host time it was

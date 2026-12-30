@@ -4213,3 +4213,101 @@ fn a_network_publication_its_endpoint_cannot_hold_is_refused_with_its_limit() {
     assert_eq!((value >> 32) & 0x00FF_FFFF, 1024, "the endpoint's capacity");
     assert!(value & 0xFFFF_FFFF > 1024, "what it would take: {value:#x}");
 }
+
+/// Takes `port` as another program does, once the driver has closed its socket
+/// there. `None` when it stays taken: another program was first.
+fn taken_after_the_driver(port: u16) -> Option<std::net::UdpSocket> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(5) {
+        if let Ok(socket) = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+            return Some(socket);
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    None
+}
+
+/// karyos#1578: a C caller receives `KARYOS_E_REFUSED` with `detail.code == 4`
+/// and `detail.value >> 56 != 4` when another program holds the port, and
+/// `detail.value >> 56 == 4` with `(uint32_t)stream_id` in the low 32 bits
+/// just after the caller's own subscription there was closed.
+///
+/// The mark is seen after the closing: the test takes the port as soon as the
+/// driver has closed its socket, and for one second the driver cannot tell that
+/// from its own socket. So it does not matter how fast the driver closes. On a
+/// host that stops for longer than that second, or when another program takes the
+/// port, the test tries another port.
+#[test]
+#[cfg_attr(miri, ignore = "driver integration; covered natively")]
+fn c_caller_marks_network_busy_when_closing_and_omits_mark_for_other_program() {
+    let _drivers = crate::test_drivers::drivers(1);
+    const STREAM: i32 = 10;
+    let (status, driver, client) = network_driver(api::driver::NETWORK_ON);
+    assert_eq!(status, Status::Ok.code());
+    let _opened = Opened {
+        driver,
+        client,
+        ..Opened::default()
+    };
+
+    // 1. Another program holds the port → no top-byte 4 mark.
+    let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let held_port = held.local_addr().unwrap().port();
+    let held_uri =
+        std::ffi::CString::new(format!("karyos:udp?endpoint=127.0.0.1:{held_port}")).unwrap();
+    let mut sub = 0u64;
+    let mut detail = Detail {
+        size: size_of_u32::<Detail>(),
+        reserved: 0,
+        code: 0,
+        value: 0,
+    };
+    // SAFETY: live C string, live `u64`, sized `Detail`.
+    let status = unsafe {
+        karyos_client_add_subscription(client, held_uri.as_ptr(), STREAM, &mut sub, &mut detail)
+    };
+    assert_eq!(status, Status::Refused.code());
+    assert_eq!(detail.code, 4, "resources unavailable");
+    assert_ne!(
+        detail.value >> 56,
+        4,
+        "external port must not be marked busy"
+    );
+    drop(held);
+
+    // 2. The port that its own subscription had a moment ago → top byte 4 and
+    // stream_id in the low 32 bits.
+    let mut add = |uri: &std::ffi::CStr| {
+        detail.code = 0;
+        detail.value = 0;
+        // SAFETY: live C string, live `u64`, sized `Detail`.
+        let status = unsafe {
+            karyos_client_add_subscription(client, uri.as_ptr(), STREAM, &mut sub, &mut detail)
+        };
+        (status, sub, detail.code, detail.value)
+    };
+    let mut saw_busy = false;
+    for _ in 0..20 {
+        let port = test_port();
+        let uri = std::ffi::CString::new(format!("karyos:udp?endpoint=127.0.0.1:{port}")).unwrap();
+        let (status, sub, code, _) = add(&uri);
+        if status != Status::Ok.code() {
+            // Another program took the port first.
+            assert_eq!((status, code), (Status::Refused.code(), 4));
+            continue;
+        }
+        assert_eq!(karyos_subscription_close(sub), Status::Ok.code());
+        let Some(_taken) = taken_after_the_driver(port) else {
+            continue;
+        };
+        let (status, _, code, value) = add(&uri);
+        assert_eq!((status, code), (Status::Refused.code(), 4));
+        // Without the mark the second has passed.
+        if value >> 56 == 4 {
+            assert_eq!(value & u64::from(u32::MAX), u64::from(STREAM as u32));
+            saw_busy = true;
+            break;
+        }
+    }
+    assert!(saw_busy, "never observed NetworkBusy mark on C caller");
+}

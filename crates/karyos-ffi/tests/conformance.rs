@@ -4391,9 +4391,12 @@ mod incompatible_host {
 
     #[cfg(target_os = "linux")]
     mod linux {
+        use std::io::ErrorKind;
         use std::path::{Path, PathBuf};
         use std::process::{Child, Command, Stdio};
         use std::time::Duration;
+
+        use karyos_sys::error::SysError;
 
         use super::super::{GaveUp, PROVISIONING_BOUND, await_step};
 
@@ -4419,6 +4422,18 @@ mod incompatible_host {
                 .clone()
         }
 
+        /// Whether `error` says that nobody listens yet: the socket is
+        /// absent, or bound and not listening (karyos#1719).
+        fn not_listening_yet(error: &SysError) -> bool {
+            let SysError::Os { errno, .. } = error else {
+                return false;
+            };
+            matches!(
+                std::io::Error::from_raw_os_error(*errno).kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            )
+        }
+
         impl Stub {
             pub(crate) fn start(root: &Path, mode: &str) -> Self {
                 let dir = root.join(mode);
@@ -4431,24 +4446,30 @@ mod incompatible_host {
                         .stderr(Stdio::inherit()),
                 )
                 .unwrap();
-                // Listening once its socket exists; a stub that exited
-                // never will (karyos#1351). Its output is the test's own
+                // Listening once its socket accepts a connection: the file
+                // is there from the bind, before the listen (karyos#1719).
+                // An absent socket and a refusal say "not yet"; any other
+                // error ends the wait. The connection is closed at once:
+                // the stub serves any number of them. A stub that exited
+                // never listens (karyos#1351). Its output is the test's own
                 // standard error.
-                let socket = dir.join(karyos_sys::ipc::SOCKET_NAME);
                 let listening = await_step(
                     PROVISIONING_BOUND,
                     Duration::from_millis(10),
                     || child.try_wait().ok().flatten(),
-                    || {
-                        if socket.exists() {
-                            Ok(())
-                        } else {
-                            Err(format!("no {}", socket.display()))
-                        }
+                    || match karyos_sys::ipc::connect(&dir, Duration::from_secs(1)) {
+                        Ok(_) => Ok(Ok(())),
+                        Err(error) if not_listening_yet(&error) => Err(error.to_string()),
+                        Err(error) => Ok(Err(error)),
                     },
                 );
                 match listening {
-                    Ok(_) => Self { child, dir },
+                    Ok((Ok(()), _)) => Self { child, dir },
+                    Ok((Err(error), _)) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("karyos-admission-stub --mode {mode}: its admission socket: {error}")
+                    }
                     Err(GaveUp::Exited { status, last }) => panic!(
                         "karyos-admission-stub --mode {mode} exited ({status}) without listening: {last}"
                     ),

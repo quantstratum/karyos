@@ -108,6 +108,11 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
             retired_for_good,
         ),
         case(
+            "halves_send_nothing_once_their_endpoint_is_gone",
+            &[PEER, TWO],
+            gone_for_good,
+        ),
+        case(
             "halves_go_on_while_another_endpoint_ends",
             &[PEER, TWO],
             others_go_on,
@@ -1930,6 +1935,133 @@ fn retired_for_good<H: Harness>(harness: &mut H) -> Done {
         sent: Vec::new(),
     };
     greet(&mut here, &mut there)
+}
+
+/// How the driver gives up an endpoint.
+#[derive(Clone, Copy)]
+enum GivenUp {
+    /// Its halves are dropped on their threads, and nothing comes back.
+    HalvesDropped,
+    /// The endpoint is dropped while its halves are out, and these close later.
+    First,
+    /// Its halves closed and never joined, as when the join failed.
+    Closed,
+    Joined,
+    /// After one step of its reset. That is not done if more items wait than a report
+    /// can hold, for which the backend can lack the room.
+    InReset,
+    /// As in its reset.
+    InRetirement,
+}
+
+const GIVEN_UP: [GivenUp; 6] = [
+    GivenUp::HalvesDropped,
+    GivenUp::First,
+    GivenUp::Closed,
+    GivenUp::Joined,
+    GivenUp::InReset,
+    GivenUp::InRetirement,
+];
+
+/// What waited in an endpoint does not leave once that is dropped with its halves.
+/// The first endpoint of the backend sends the last datagrams, before a new endpoint
+/// has the address and after it.
+fn gone_for_good<H: Harness>(harness: &mut H) -> Done {
+    let (mut here, mut there) = both(harness)?;
+    let time = (here.began, here.limit);
+    let mut other = second(&mut here.backend, here.local)?;
+    let local = other.local;
+    let mut when = "";
+    for (instance, how) in (3..).zip(GIVEN_UP) {
+        let (_, queue) = open_queue(&mut other.tx, there.local)?;
+        let mut queued = false;
+        until(&mut here, &mut there, "an item waits in its queue", |_| {
+            other.drive(&mut Seen::default());
+            queued = queued || try_send(&mut other.tx, queue, 0, GREETING)?.is_some();
+            let mut report = TxReport::new();
+            let _ = flush(&mut other.tx, queue, 0, &mut report);
+            let entries = drain(&mut report);
+            let waits = |entry: &TxEntry| matches!(entry.outcome, TxItemOutcome::Pending { .. });
+            if entries.iter().any(waits) {
+                return Ok(Some(()));
+            }
+            // It can come back.
+            queued = queued && entries.is_empty();
+            Ok(None)
+        })?;
+        // A new endpoint can have room for one item alone.
+        for _ in 1..MANY {
+            if try_send(&mut other.tx, queue, 0, GREETING)?.is_none() {
+                break;
+            }
+        }
+        when = give_up(&mut here.backend, other, how)?;
+        nothing_of(&mut here, &mut there, when)?;
+        let (tx, rx) = (&mut here.tx, &mut here.rx);
+        let calls = || {
+            let _ = tx.poll_completions(PLENTY, &mut Unheard);
+            let _ = rx.poll_rx(PLENTY, &mut here.came);
+        };
+        other = Opened::of(opens_again(
+            &mut here.backend,
+            calls,
+            local,
+            instance,
+            time,
+        )?)?;
+    }
+    nothing_of(&mut here, &mut there, when)
+}
+
+/// Nothing arrives before a last datagram, nor before another one, in case the items
+/// of the endpoint that is gone leave with the flush of the first.
+fn nothing_of<S: Backend, R: Backend>(here: &mut Side<S>, there: &mut Side<R>, when: &str) -> Done {
+    for _ in 0..2 {
+        only(here, there, &[]).map_err(|error| format!("an endpoint dropped {when}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Drops `opened` and all that its halves gave back. Says in which state it was.
+fn give_up<B: Backend>(
+    backend: &mut B,
+    opened: Opened<B>,
+    how: GivenUp,
+) -> Result<&'static str, String> {
+    let failed = |error| format!("a reset or a retirement fails: {error}");
+    if let GivenUp::HalvesDropped | GivenUp::First = how {
+        let Opened {
+            tx, rx, endpoint, ..
+        } = opened;
+        if let GivenUp::First = how {
+            drop(endpoint);
+            drop((B::TxSeat::close(tx), B::RxSeat::close(rx)));
+            return Ok("before its halves");
+        }
+        drop((tx, rx));
+        drop(endpoint);
+        return Ok("with halves that were not closed");
+    }
+    let (mut endpoint, backs) = opened.close();
+    if let GivenUp::Closed = how {
+        drop(backs);
+        return Ok("with halves that did not join");
+    }
+    join(backend, &mut endpoint, backs)?;
+    let mut report = TxReport::new();
+    Ok(match how {
+        GivenUp::InReset => match backend.reset(&mut endpoint, &mut report).map_err(failed)? {
+            Progress::Done => "after its reset",
+            _ => "in its reset",
+        },
+        GivenUp::InRetirement => {
+            match backend.retire(&mut endpoint, &mut report).map_err(failed)? {
+                Progress::Done => "after its retirement",
+                _ => "in its retirement",
+            }
+        }
+        _ => "with its halves joined",
+    })
 }
 
 /// More items than one report can hold, in a queue to `destination`, for a

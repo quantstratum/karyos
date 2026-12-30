@@ -24,12 +24,17 @@ use crate::api::{
     GuardEntry, JournalView, Lane, LaneLatency, LossEntry, Sample, Subscriber, TraceCounts,
 };
 use crate::api::{BucketLane, BucketRead, BucketRefusal, TraceBucket};
+use crate::api::{CalibrationEntry, CalibrationPage};
 use crate::api::{
     CalibrationState, CalibrationView, ClockState, ClocksRead, Limiter, PublicationRates,
     RateLimitsRead,
 };
-use crate::api::{ExportJournal, ExportPage, ExportRefusal};
+use crate::api::{ExportJournal, ExportLoss, ExportPage, ExportRefusal};
 use crate::api::{RecordingRetention, RetentionView};
+
+mod state;
+
+pub use state::{archive_state, archive_state_refusal, cluster_state};
 
 /// A JSON value being written into a string.
 struct Out<'a>(&'a mut String);
@@ -1364,19 +1369,7 @@ pub fn trace_export(page: &ExportPage) -> String {
     Out(&mut text).object(|fields| {
         fields.string("epoch", &format!("{:032x}", page.epoch));
         fields.number("from", page.from);
-        fields.key("lost").array(&page.lost, |out, loss| {
-            out.object(|fields| {
-                fields.number("first", loss.first);
-                fields.number("last", loss.last);
-                fields.string(
-                    "reason",
-                    match loss.reason {
-                        crate::api::LossReason::Overwritten => "overwritten",
-                        crate::api::LossReason::Malformed => "malformed",
-                    },
-                );
-            });
-        });
+        fields.key("lost").array(&page.lost, export_loss);
         fields
             .key("records")
             .array(&page.records, |out, record| export_record(out, record));
@@ -1409,6 +1402,77 @@ pub fn trace_export(page: &ExportPage) -> String {
     });
     text
 }
+
+fn export_loss(out: &mut Out<'_>, loss: &ExportLoss) {
+    out.object(|fields| {
+        fields.number("first", loss.first);
+        fields.number("last", loss.last);
+        fields.string(
+            "reason",
+            match loss.reason {
+                crate::api::LossReason::Overwritten => "overwritten",
+                crate::api::LossReason::Malformed => "malformed",
+            },
+        );
+    });
+}
+
+/// A `trace-calibrations` page (karyos#1726, ADR-0153): the realtime evidence
+/// of a driver, bounded by the read
+/// ([`crate::trace_calibrations::calibrations`]). Its refusals are
+/// [`export_refusal`]'s.
+#[must_use]
+pub fn trace_calibrations(page: &CalibrationPage) -> String {
+    let mut text = String::new();
+    Out(&mut text).object(|fields| {
+        fields.string("epoch", &format!("{:032x}", page.epoch));
+        fields.number("version", page.version);
+        fields.number("from", page.from);
+        fields.key("lost").array(&page.lost, export_loss);
+        fields
+            .key("records")
+            .array(&page.records, |out, record| calibration_entry(out, record));
+        fields.number("next", page.next);
+        fields.number("head", page.head);
+        fields
+            .key("covered_to")
+            .option(page.covered_to, |out, at| out.number(at));
+        fields.string("collection", page.collection.name());
+        fields
+            .key("host_epoch")
+            .option(page.host_epoch, |out, hash| out.number(hash));
+    });
+    text
+}
+
+fn calibration_entry(out: &mut Out<'_>, record: &CalibrationEntry) {
+    out.object(|fields| match record {
+        CalibrationEntry::Segment { seq, words } => {
+            fields.number("seq", seq);
+            fields.string("kind", "segment");
+            fields
+                .key("words")
+                .array(words, |out, word| out.number(word));
+        }
+        CalibrationEntry::Gap {
+            seq,
+            first,
+            last,
+            reason,
+        } => {
+            fields.number("seq", seq);
+            fields.string("kind", "gap");
+            fields.number("first", first);
+            fields.number("last", last);
+            fields.string("reason", reason.name());
+        }
+    });
+}
+
+/// The bytes of a `trace-calibrations` reply besides its records: its fields,
+/// 384 bytes at most, and its overwritten ranges, as
+/// [`EXPORT_REPLY_OVERHEAD`]'s.
+pub(crate) const CALIBRATIONS_REPLY_OVERHEAD: usize = EXPORT_REPLY_OVERHEAD;
 
 /// The bytes of a `trace-export` reply besides its records and journals:
 /// its fields, 384 bytes at most (the three `network_journals_refused`
@@ -1777,7 +1841,8 @@ fn join_version(out: &mut Out<'_>, version: &crate::registry::Version) {
 /// "count":N}` or `{"state":"unavailable","reason":R}`, never a number a
 /// calibration does not justify. `calibrations_unavailable` says why the
 /// list is empty when the agent has no source of them (`"no_producer"`,
-/// today: the agent reads no calibration source).
+/// today: the agent reads no calibration source; the driver's realtime
+/// evidence is [`trace_calibrations`]'s, and no source of this list).
 #[must_use]
 pub fn clocks(read: &ClocksRead) -> String {
     let mut text = String::new();

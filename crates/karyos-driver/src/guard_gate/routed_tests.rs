@@ -289,6 +289,9 @@ fn a_close_between_routes_denies_the_later_route() {
     assert_eq!(f.routes[0].socket.send_calls(), 1);
     assert_eq!(f.routes[1].socket.send_calls(), 0);
     assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Guard));
+    // The step between gates publishes it.
+    assert_eq!(f.cell.try_read().unwrap().epoch, 0);
+    f.gate.between_gates();
     let applied = f.cell.try_read().unwrap();
     assert_eq!(applied.epoch, 3);
     assert_eq!(applied.positions[0], end);
@@ -298,6 +301,119 @@ fn a_close_between_routes_denies_the_later_route() {
     assert_eq!(f.gate.in_flight(), Some(0));
     assert_eq!(f.cell.try_read().unwrap().in_flight, 0);
     assert_eq!(f.sender.pending(0, 1), Some(0));
+}
+
+/// karyos#1746: both sockets had no room for a datagram that is paid for. Then the
+/// guard closes, and the report of route 1 contradicts its denial. That copy may
+/// have left, so the token stays when both come back, and it is in flight.
+#[test]
+fn a_contradicted_copy_keeps_the_token_of_its_datagram() {
+    for contradicted in [false, true] {
+        let mut f = Fixture::new(Some(rate(2)));
+        let _ = f.stage(&[0, 1]);
+        let _ = f.serve();
+        assert_eq!(f.gate.message_tokens(), Some(1));
+        f.close();
+        f.gate.flushing(0);
+        f.gate.between_gates();
+        if contradicted {
+            let staged = Staged {
+                ticket: f.gate.lanes[0].heads[1].front().unwrap().ticket,
+                charge: u64::from(FRAME),
+                len: FRAME,
+            };
+            f.gate.contradicted(0, staged);
+        }
+        // One for each copy, before they are taken back and after it.
+        assert_eq!(f.gate.in_flight(), Some(2), "{contradicted}");
+        f.cancel();
+        let left = u64::from(contradicted);
+        assert_eq!(f.gate.message_tokens(), Some(2 - left));
+        assert_eq!(f.gate.in_flight(), Some(left));
+    }
+}
+
+/// karyos#1734: a repair in doubt keeps what it holds from being `Aborted` only if
+/// it can have been the first to expose it. It is in flight either way.
+#[test]
+fn only_a_first_exposure_in_doubt_changes_what_may_have_left() {
+    for first in [true, false] {
+        let mut f = Fixture::new(None);
+        let frontier = Arc::new(SubmissionFrontier::new());
+        f.gate.set_frontier(Arc::clone(&frontier));
+        let end = f.stage(&[0, 1]);
+        f.gate.repair_uncertain(0, 1, end, first);
+        assert!(f.gate.in_doubt(0, 1) && !f.gate.in_doubt(0, 0));
+        assert_eq!(f.gate.in_flight(), Some(1));
+        f.close();
+        f.gate.between_gates();
+        let (_, at) = frontier.read(Lane::ZERO);
+        assert_eq!(at.sent_hi, if first { end } else { 0 });
+        assert_eq!(at.unknown_hi, 0);
+    }
+}
+
+/// A header-only frame that the gate had not let through and that is reported as
+/// sent is a fault too.
+#[test]
+fn a_defied_header_is_a_fault() {
+    for defied in [false, true] {
+        let mut f = Fixture::new(None);
+        f.gate.header_uncertain(0, 1, defied);
+        assert_eq!(f.gate.in_flight(), Some(1));
+        assert_eq!(f.gate.counts().faults, u64::from(defied));
+        assert_eq!(LaneGate::aborting(&f.gate, 0), defied);
+    }
+}
+
+/// Only the end of the epoch that a control left in tells that it is over. What
+/// happens to the DATA of its path says nothing, also when that is over.
+#[test]
+fn a_control_is_in_flight_as_long_as_its_own_epoch() {
+    let later = BackendEpoch::FIRST.next().unwrap();
+    for (over, left) in [(true, 2), (false, 4)] {
+        let mut f = Fixture::new(None);
+        assert!(!f.gate.controls_in_doubt());
+        for path in 0..2 {
+            f.gate.controls_uncertain(path, 2, later);
+        }
+        for path in 0..2 {
+            f.gate.route_away(0, path, true);
+        }
+        assert_eq!(f.gate.in_flight(), Some(4), "{over}");
+        f.gate.controls_reset(1, |sent| {
+            assert_eq!(sent, later);
+            over
+        });
+        assert_eq!(f.gate.in_flight(), Some(left), "{over}");
+        f.gate.controls_uncertain(0, 0, later);
+        assert_eq!(f.gate.in_flight(), Some(left - 2), "{over}");
+        assert_eq!(f.gate.controls_in_doubt(), left == 4, "{over}");
+    }
+}
+
+/// A header-only frame in doubt closes the queue of its lane on its path, until the
+/// reset of that one or until its endpoint ended the epoch without its half. An absent
+/// half ends neither it nor a repair, which keeps no queue closed.
+#[test]
+fn a_header_in_doubt_keeps_its_queue_closed_until_it_ends() {
+    let mut f = Fixture::new(None);
+    f.gate.repair_uncertain(0, 0, 1, false);
+    assert!(!f.gate.header_in_doubt(0, 0));
+    for path in 0..2 {
+        f.gate.header_uncertain(0, path, false);
+    }
+    assert_eq!(f.gate.in_flight(), Some(3));
+    for _ in 0..2 {
+        f.gate.route_away(0, 0, false);
+        assert!(f.gate.header_in_doubt(0, 0));
+        assert_eq!(f.gate.in_flight(), Some(3));
+    }
+    f.gate.route_away(0, 0, true);
+    assert_eq!(f.gate.in_flight(), Some(1));
+    assert!(!f.gate.header_in_doubt(0, 0) && f.gate.header_in_doubt(0, 1));
+    f.gate.drop_route(0, 1, false);
+    assert!(!f.gate.header_in_doubt(0, 1));
 }
 
 /// A close before any exposure stops both routes: nothing is sent.
@@ -630,4 +746,137 @@ fn the_rate_answers_for_the_head_to_send_not_for_a_lagging_copy() {
     assert_eq!(report.drr.lanes[0].served_bytes, u64::from(FRAME));
     assert_eq!(report.drr.lanes[0].credits, 0, "the same visit");
     assert_eq!(f.gate.last_submitted(Lane::ZERO), end);
+}
+
+/// How the copy on route 0 may have left, with no proof.
+#[derive(Debug, Clone, Copy)]
+enum Unproven {
+    /// The backend reported an unknown exposure.
+    Reported,
+    /// It was exposed and had no result when its endpoint was reset.
+    Reset,
+    /// It was exposed and had no result when its half went away for good.
+    Away,
+}
+
+impl Fixture {
+    /// Route 0's exposed copy ends as `how` says, after its flush.
+    fn lose_route_0(&mut self, how: Unproven) {
+        match how {
+            Unproven::Reported => {}
+            Unproven::Reset => {
+                let queue = self.routes[0].queue;
+                let mut report = TxReport::new();
+                while let Ok(outcome) = self.routes[0].tx.cancel_pending(queue, &mut report) {
+                    while report.pop_front().is_some() {}
+                    if !outcome.more {
+                        break;
+                    }
+                }
+                self.gate.reopen_route(&mut self.sender, 0, 0, queue, false);
+            }
+            Unproven::Away => {
+                self.gate.route_away(0, 0, true);
+                let _ = self.sender.forget(0, 0, &mut self.gate);
+            }
+        }
+    }
+}
+
+/// karyos#1730: a guard closes after a copy that may have left on route 0 and
+/// before the copy on route 1. The lane is final while route 1 still holds its
+/// copy, and the message is `Unknown` from then on, also after that copy is
+/// taken back. The next message, no copy of which was exposed, is `Aborted`.
+#[test]
+fn a_copy_that_may_have_left_is_never_aborted_while_another_route_holds_one() {
+    use crate::guard_streams::recorded;
+    use karyos_sys::outcome_ring::Kind;
+    use karyos_sys::submission_frontier::{Final, SubmissionFrontier};
+
+    for how in [Unproven::Reported, Unproven::Reset, Unproven::Away] {
+        let mut f = Fixture::new(None);
+        let frontier = Arc::new(SubmissionFrontier::new());
+        f.gate.set_frontier(Arc::clone(&frontier));
+        let first = f.stage(&[0, 1]);
+        let second = f.stage(&[0, 1]);
+        if matches!(how, Unproven::Reported) {
+            // A send that proves nothing: the exposure is unknown.
+            f.routes[0].socket.push_send(SendResult::Sent {
+                sent: 0,
+                error: None,
+            });
+        }
+        // Otherwise it would block: the copy stays, exposed.
+        let word = Arc::clone(&f.word);
+        f.routes[0].socket.set_send_hook(Box::new(move |_, _| {
+            let _ = guard::close(&word.words()[0]);
+        }));
+        let _ = f.serve();
+        assert_eq!(f.routes[1].socket.send_calls(), 0, "{how:?}");
+        f.lose_route_0(how);
+        f.gate.between_gates();
+        assert_eq!(f.sender.pending(0, 1), Some(2), "{how:?}: held on route 1");
+        for taken_back in [false, true] {
+            if taken_back {
+                f.cancel();
+                f.gate.between_gates();
+                assert_eq!(f.sender.pending(0, 1), Some(0), "{how:?}");
+            }
+            let case = format!("{how:?}, taken back {taken_back}");
+            let (state, at) = frontier.read(Lane::ZERO);
+            assert!(matches!(state, Final::Finished { .. }), "{case}");
+            assert_eq!(
+                recorded(&frontier, 0, first),
+                Some(Kind::Unknown),
+                "{case}: {at:?}"
+            );
+            assert_eq!(
+                recorded(&frontier, first, second),
+                Some(Kind::Aborted),
+                "{case}: {at:?}"
+            );
+        }
+    }
+}
+
+/// karyos#1730: while the guard is open, a copy that may have left on route 0
+/// decides nothing yet, however it was lost. Once route 1 submits its copy the
+/// message is `Submitted`, as before.
+#[test]
+fn a_message_that_another_route_submits_is_no_doubt() {
+    use crate::guard_streams::recorded;
+    use karyos_sys::outcome_ring::Kind;
+    use karyos_sys::submission_frontier::SubmissionFrontier;
+
+    for how in [Unproven::Reported, Unproven::Reset, Unproven::Away] {
+        let mut f = Fixture::new(None);
+        let frontier = Arc::new(SubmissionFrontier::new());
+        f.gate.set_frontier(Arc::clone(&frontier));
+        let end = f.stage(&[0, 1]);
+        if matches!(how, Unproven::Reported) {
+            f.routes[0].socket.push_send(SendResult::Sent {
+                sent: 0,
+                error: None,
+            });
+        }
+        // Route 1 would block: its copy lags.
+        let _ = f.serve();
+        f.lose_route_0(how);
+        f.gate.between_gates();
+        assert_eq!(f.sender.pending(0, 1), Some(1), "{how:?}");
+        assert_eq!(recorded(&frontier, 0, end), None, "{how:?}: it waits");
+        f.routes[1].accept(1);
+        let _ = f.serve();
+        f.gate.between_gates();
+        assert_eq!(
+            f.gate.last_submitted(Lane::ZERO),
+            end,
+            "{how:?}: on route 1"
+        );
+        assert_eq!(
+            recorded(&frontier, 0, end),
+            Some(Kind::Submitted),
+            "{how:?}"
+        );
+    }
 }

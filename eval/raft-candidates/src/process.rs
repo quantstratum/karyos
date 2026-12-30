@@ -2297,7 +2297,7 @@ impl<M> Serving<M> {
                     },
                 ));
             }
-            Err(Refused::NotLeader(_)) => {
+            Err(Refused::NotLeader(_) | Refused::TooLarge) => {
                 self.requests
                     .turn(noted.unwrap_or_else(|| Self::unsaid(core, false)));
                 self.replies.push((

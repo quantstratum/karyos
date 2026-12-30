@@ -32,6 +32,7 @@ use crate::embedded::StreamTerms;
 use karyos_io::backend::driver::Backend;
 use karyos_protocol::channel::{ControlMode, Destination, FlowControl, Interface, UdpConfig};
 use karyos_protocol::network::{Alias, Identity, Lanes, TermParams};
+use karyos_sys::applied_epoch::{AppliedEpoch, Memberships};
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::{DEFAULT_CORRUPT_RETRIES, Role, SenderRead};
 use karyos_sys::submission_frontier::SubmissionFrontier;
@@ -41,7 +42,7 @@ use karyos_io::lanes::routes::MAX_ROUTES;
 use karyos_io::sockets::endpoint::DEFAULT_MULTICAST_TTL;
 
 use crate::agents::EndpointId;
-use crate::agents::data::{GuardSpec, Outbound};
+use crate::agents::data::{DestinationTable, GuardSpec, Outbound};
 use crate::embedded::{AggregateConfig, AggregateHandle, EmbeddedDriver, FIRST_INCARNATION};
 use crate::error::DriverError;
 use crate::guards::{GuardHandle, GuardRate};
@@ -258,14 +259,15 @@ fn paired_route(
 fn destinations_of(
     channel: &UdpConfig,
     required: &[SocketAddr],
+    receivers: &[karyos_protocol::channel::ChannelReceiver],
     max_destinations: usize,
-) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), DriverError> {
+) -> Result<Option<DestinationTable>, DriverError> {
     let Destination::MultiDestination {
         destinations, mode, ..
     } = &channel.destination
     else {
         return if required.is_empty() {
-            Ok((Vec::new(), Vec::new()))
+            Ok(None)
         } else {
             Err(DriverError::InvalidConfig)
         };
@@ -276,7 +278,7 @@ fn destinations_of(
     // its registration policy.
     if *mode == ControlMode::Dynamic {
         return if required.is_empty() {
-            Ok((Vec::new(), Vec::new()))
+            Ok(None)
         } else {
             Err(DriverError::InvalidConfig)
         };
@@ -308,7 +310,11 @@ fn destinations_of(
     {
         return Err(DriverError::InvalidConfig);
     }
-    Ok((destinations.clone(), required.to_vec()))
+    Ok(Some(DestinationTable::listed(
+        destinations,
+        required,
+        receivers.iter().map(|receiver| receiver.receiver_id),
+    )))
 }
 
 /// The guard of a guarded network publication: every lane stream is
@@ -965,11 +971,23 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             (_, Some(_)) => return Err(DriverError::InvalidConfig),
             (_, None) => None,
         };
-        let destinations = destinations_of(channel, required_destinations, max_destinations)?;
+        // Each destination of a protected list is bound to its receiver, in
+        // order (karyos#649).
+        let receivers = match &auth {
+            Some(super::wire::Protected::Auth(auth)) => auth.receivers.as_slice(),
+            Some(super::wire::Protected::Enc(enc)) => enc.receivers.as_slice(),
+            None => &[],
+        };
+        let destinations =
+            destinations_of(channel, required_destinations, receivers, max_destinations)?;
         // Guards and timed lanes are not combined with destinations yet
         // (karyos#630).
-        if (!destinations.0.is_empty() || registration.is_some())
-            && (guard.is_some() || timed.is_some())
+        #[cfg(not(test))]
+        let guarded_list = false;
+        #[cfg(test)]
+        let guarded_list = self.guarded_destinations && registration.is_none();
+        if (destinations.is_some() || registration.is_some())
+            && (guard.is_some() && !guarded_list || timed.is_some())
         {
             return Err(DriverError::UnsupportedChannel);
         }
@@ -1029,8 +1047,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         }
         let channel = SenderChannel {
             destination,
-            destinations: destinations.0,
-            required_destinations: destinations.1,
+            destinations,
             binds,
             group_ttl: group_ttl(channel),
             paired: matches!(channel.destination, Destination::PairedPaths { .. }),
@@ -1091,13 +1108,15 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// The admission state of the network publication `aggregate`, as its
     /// sender last observed it (owner item 7, karyos#637): `Open`,
-    /// `NotJoined` while a configured required receiver has not joined, or
-    /// `LostRequired` once one is lost. `None` before the sender's first
-    /// cycle, and for an aggregate that is not a network publication. It is
-    /// the last state observed, not a list of transitions: the membership
-    /// counters count those. Offers keep the existing outcome mapping:
-    /// under `NotJoined` and `LostRequired` the sender stages nothing, so
-    /// the publication fills its window and offers answer `BackPressured`.
+    /// `NotJoined` while a configured required receiver has not joined,
+    /// `LostRequired` once one is lost, or `EndpointFailed` once every
+    /// path's endpoint has failed for good (karyos#1571). `None` before
+    /// the sender's first cycle, and for an aggregate that is not a network
+    /// publication. It is the last state observed, not a list of transitions:
+    /// the membership counters count those. Offers keep the existing outcome
+    /// mapping: under `NotJoined` and `LostRequired` the sender stages
+    /// nothing, so the publication fills its window and offers answer
+    /// `BackPressured`.
     #[must_use]
     pub fn network_publication_admission(
         &self,
@@ -1106,6 +1125,21 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.net
             .as_ref()?
             .publication_admission(aggregate.registration())
+    }
+
+    /// Whether the endpoint of every path of `subscription` has failed for
+    /// good (karyos#1571): if so it receives nothing more and must be removed
+    /// and added again to recover. `false` for an unknown subscription or
+    /// before the receiver's first cycle, and while a later path that could not
+    /// open yet is tried again (karyos#1606). The check runs on the control path.
+    #[must_use]
+    pub fn network_subscription_endpoint_failed(
+        &self,
+        subscription: &crate::net::NetworkSubscription,
+    ) -> bool {
+        self.net
+            .as_ref()
+            .is_some_and(|net| net.subscription_endpoint_failed(subscription))
     }
 
     /// Adds the optional destination `destination` to the multi-destination
@@ -1124,6 +1158,12 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`EmbeddedDriver::network_removed_destinations`] finds the slot
     /// free.
     ///
+    /// An authenticated or encrypted publication takes no addition: its sender
+    /// knows a receiver's key by the receiver id, and the address does not name
+    /// one. The call is refused at once for any unicast address, and no answer
+    /// follows. The receivers of a dynamic publication still join by their
+    /// registration.
+    ///
     /// Each destination must be a distinct receiver driver (karyos#1607):
     /// an optional destination pointing to an already-joined receiver
     /// driver adds no second receiver (only a duplicate copy of each
@@ -1134,6 +1174,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`DriverError::NetworkUnavailable`], [`DriverError::InvalidConfig`]
     /// for no such active network publication,
     /// [`DriverError::UnsupportedChannel`] for a multicast group,
+    /// [`DriverError::DestinationReceiverRequired`] for an authenticated or
+    /// encrypted publication (nothing changes),
     /// [`DriverError::EndpointCapacity`] when its endpoint cannot hold one
     /// more route with its queues, counting the additions not answered yet
     /// (karyos#859; retryable once room is freed),
@@ -1159,9 +1201,15 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// never removed (ADR-0082). Answered as
     /// [`EmbeddedDriver::add_network_destination`].
     ///
+    /// On an authenticated or encrypted list set by hand this is final: the
+    /// destination comes back only with a new publication, as does one that the
+    /// sender removed because it was slow or its sends kept failing. A receiver
+    /// of a dynamic publication can register again after its quarantine.
+    ///
     /// # Errors
     ///
-    /// As [`EmbeddedDriver::add_network_destination`].
+    /// As [`EmbeddedDriver::add_network_destination`], without
+    /// [`DriverError::DestinationReceiverRequired`].
     pub fn remove_network_destination(
         &mut self,
         aggregate: &AggregateHandle,
@@ -1174,7 +1222,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     }
 
     /// The sender's answers to the destination changes of `aggregate`,
-    /// oldest first (the latest `max_destinations`), taken.
+    /// oldest first (the latest `max_destinations`), taken. Those not taken yet
+    /// stay over a reopen of its guard. A newer answer overwrites the oldest one
+    /// when none was taken in time:
+    /// [`EmbeddedDriver::network_destination_changes_overwritten`] counts them.
     pub fn take_network_destination_changes(
         &mut self,
         aggregate: &AggregateHandle,
@@ -1185,11 +1236,27 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .unwrap_or_default()
     }
 
+    /// How many answers to the destination changes of `aggregate` newer ones
+    /// overwrote before [`Self::take_network_destination_changes`] took them
+    /// (karyos#1753). The count goes on over a reopen of the guard.
+    #[must_use]
+    pub fn network_destination_changes_overwritten(&self, aggregate: &AggregateHandle) -> u64 {
+        self.net
+            .as_ref()
+            .map_or(0, |net| net.changes_overwritten(aggregate.registration()))
+    }
+
     /// The destinations the multi-destination publication `aggregate` has
     /// removed, the newest `max_destinations` in order, each with its
     /// reason: an optional destination whose queue was full (MD-7), whose
     /// sends kept faulting (MD-12), or removed by command (MD-3)
     /// (karyos#630). Empty for another publication.
+    ///
+    /// They stay over a reopen of the guard, together with what the sender of
+    /// each later incarnation removes, and
+    /// [`DestinationRemoval::sender`](crate::agents::data::DestinationRemoval::sender)
+    /// tells the incarnations apart. One that the old sender had not reported
+    /// when it ended is among them.
     #[must_use]
     pub fn network_removed_destinations(
         &self,
@@ -1204,6 +1271,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// How many removals of `aggregate`'s destinations were overwritten in
     /// [`Self::network_removed_destinations`], which keeps the newest
     /// `max_destinations` (karyos#630).
+    ///
+    /// The count goes on over a reopen of the guard. The counters of the
+    /// publication in the `CnC` file (`network frames sent` and the others) are
+    /// of one incarnation: the next one has new cells, which start at 0.
     #[must_use]
     pub fn network_removals_overwritten(&self, aggregate: &AggregateHandle) -> u64 {
         self.net
@@ -1214,12 +1285,14 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Guards every lane stream of `handle` with `guard`, unless a
     /// reincarnation already did (`guarded`), and registers the
     /// publication's sender gate with the guard's owner: the spec the
-    /// sender's gate is built from. The streams' guard goes with the
+    /// sender's gate is built from. The gate writes `cell`, a new one if there
+    /// is none. The streams' guard goes with the
     /// aggregate when it is removed.
     fn guard_lanes(
         &mut self,
         handle: &AggregateHandle,
         guard: Option<NetworkGuard>,
+        cell: Option<Arc<AppliedEpoch>>,
         guarded: bool,
     ) -> Result<Option<(GuardSpec, crate::guard_ack::GuardSenderId)>, DriverError> {
         let Some(guard) = guard else {
@@ -1289,17 +1362,29 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let word = Arc::new(crate::shared_words::WordAt::new(words, index))
             as Arc<dyn karyos_client::SharedWords>;
         let epoch = self.guards.state(guard.guard)?.epoch;
+        // Before the frontier is installed: without room for the sender the publication
+        // is refused here, and a reincarnation can be tried again.
+        let cell = cell.unwrap_or_default();
+        let id = self.register_guard_cell(guard.guard, Arc::clone(&cell))?;
         // The walker records each lane's outcomes by its sender gate's
         // submissions, not at commit.
         let frontier = Arc::new(SubmissionFrontier::new());
-        for (index, stream) in handle.streams().enumerate() {
-            let lane = u8::try_from(index)
-                .ok()
-                .and_then(|index| Lane::try_new(index).ok())
-                .ok_or(DriverError::InvalidConfig)?;
-            if let Some(guarded) = self.stream(stream)?.guarded.as_mut() {
-                guarded.submit_through(Arc::clone(&frontier), lane);
-            }
+        let installed = handle
+            .streams()
+            .enumerate()
+            .try_for_each(|(index, stream)| {
+                let lane = u8::try_from(index)
+                    .ok()
+                    .and_then(|index| Lane::try_new(index).ok())
+                    .ok_or(DriverError::InvalidConfig)?;
+                if let Some(guarded) = self.stream(stream)?.guarded.as_mut() {
+                    guarded.submit_through(Arc::clone(&frontier), lane);
+                }
+                Ok(())
+            });
+        if let Err(error) = installed {
+            self.guard_senders.forget(id);
+            return Err(error);
         }
         // A reincarnation's gate starts empty when it began, the time its
         // handles' rings carry too (R-CORE-21); 0, unknown, is now. A
@@ -1317,7 +1402,6 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 .unwrap_or_else(karyos_sys::host_clock::host_monotonic_ns)
         });
         let lease = self.guards.lease(guard.guard);
-        let (id, cell) = self.register_guard_sender(guard.guard)?;
         Ok(Some((
             GuardSpec {
                 word,
@@ -1353,7 +1437,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         if posted.is_err()
             && let Some((id, frontier)) = guard_sender
         {
-            let _ = self.deregister_guard_sender(id);
+            self.guard_senders.forget(id);
             crate::net::supersede(&frontier, handle.lanes());
         }
         posted
@@ -1370,7 +1454,6 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let SenderChannel {
             destination,
             destinations,
-            required_destinations,
             binds,
             group_ttl,
             paired,
@@ -1437,7 +1520,16 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // Guarded after the sender's readers hold their reservations, so a
         // stream short of spare slots for its walker says so
         // (`GuardWalkerUnavailable`).
-        let guard = self.guard_lanes(handle, guard, guarded)?;
+        // The gate of a list writes the rows of its destinations too, in the
+        // cell that is registered.
+        let rows = match (&self.net, &guard, &destinations) {
+            (Some(net), Some(_), Some(_)) => Some(Memberships::new(
+                u8::try_from(net.max_destinations()).map_err(|_| DriverError::InvalidConfig)?,
+            )),
+            _ => None,
+        };
+        let cell = rows.as_ref().map(|rows| Arc::clone(rows.cell()));
+        let guard = self.guard_lanes(handle, guard, cell, guarded)?;
         *guard_sender = guard
             .as_ref()
             .map(|(spec, id)| (*id, Arc::clone(&spec.frontier)));
@@ -1530,7 +1622,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .zip(&binds)
             .map(|((endpoint, _), (bind, _))| (*endpoint, !bind.ip().is_unspecified()))
             .collect();
-        if paths.len() > 1 && !paired && !net.paths_apart(&paths) {
+        if paths.len() > 1 && !paired && !net.paths_apart(paths.iter().copied()) {
             for (endpoint, _) in paths {
                 net.release_send_endpoint(endpoint);
             }
@@ -1574,13 +1666,11 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .and_then(|mut outbound| {
                 if let Some(policy) = registration {
                     outbound.set_registration(max_destinations, policy)?;
-                } else if !destinations.is_empty() {
-                    outbound.set_destinations(
-                        max_destinations,
-                        &destinations,
-                        &required_destinations,
-                        ipv4,
-                    )?;
+                } else if let Some(table) = &destinations {
+                    outbound.set_table(max_destinations, table, ipv4)?;
+                    if let Some(rows) = rows {
+                        outbound.set_rows(rows);
+                    }
                 }
                 Ok(outbound)
             })
@@ -1599,6 +1689,18 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 // it is refused (a dropped cell is reused).
                 if let Some(cells) = cells {
                     outbound.set_cells(cells);
+                }
+                outbound.set_ended(|endpoint| net.ended_before(endpoint));
+                if let Some((_, id)) = &guard {
+                    let end = Arc::new(crate::agents::ended::SenderEnd::default());
+                    let endpoints = outbound.route_endpoints();
+                    let endpoints = endpoints.map(|endpoint| net.ended_before(endpoint));
+                    let proof = crate::guard_ack::Proof {
+                        end: Arc::clone(&end),
+                        endpoints: endpoints.collect(),
+                    };
+                    self.guard_senders.prove(*id, proof);
+                    outbound.set_guard_end(id.get(), end);
                 }
                 outbound.set_retransmit_window(retransmit_window);
                 outbound.set_path_skew(path_skew);
@@ -1620,19 +1722,11 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                             .map_err(|_| DriverError::AuthenticatedRefused {
                                 reason: crate::error::AuthRefusal::Ambiguous,
                             })?;
-                        // Each destination of a manual list is bound to
-                        // its receiver, in order (karyos#649).
-                        let keyed: Vec<(std::net::SocketAddr, u64)> = destinations
-                            .iter()
-                            .copied()
-                            .zip(
-                                enc.receivers
-                                    .as_slice()
-                                    .iter()
-                                    .map(|receiver| receiver.receiver_id),
-                            )
-                            .collect();
-                        outbound.key_destinations(&keyed);
+                        // Each destination of a manual list keeps the
+                        // receiver it is bound to (karyos#649).
+                        if let Some(table) = &destinations {
+                            outbound.key_destinations(&table.keyed());
+                        }
                         let wire =
                             net.wire_keys_mut()
                                 .ok_or(DriverError::AuthenticatedRefused {
@@ -1663,19 +1757,11 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                             .map_err(|_| DriverError::AuthenticatedRefused {
                                 reason: crate::error::AuthRefusal::Ambiguous,
                             })?;
-                        // Each destination of a manual list is bound to
-                        // its receiver, in order (karyos#649).
-                        let keyed: Vec<(std::net::SocketAddr, u64)> = destinations
-                            .iter()
-                            .copied()
-                            .zip(
-                                auth.receivers
-                                    .as_slice()
-                                    .iter()
-                                    .map(|receiver| receiver.receiver_id),
-                            )
-                            .collect();
-                        outbound.key_destinations(&keyed);
+                        // Each destination of a manual list keeps the
+                        // receiver it is bound to (karyos#649).
+                        if let Some(table) = &destinations {
+                            outbound.key_destinations(&table.keyed());
+                        }
                         let wire =
                             net.wire_keys_mut()
                                 .ok_or(DriverError::AuthenticatedRefused {

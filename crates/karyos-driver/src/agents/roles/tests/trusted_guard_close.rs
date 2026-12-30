@@ -132,7 +132,6 @@ impl GuardedHarness {
         let word = Arc::new(karyos_client::HeapWords::zeroed(1));
         word.words()[0].store(karyos_sys::guard::created(), Ordering::Release);
         assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
-        let cell = Arc::new(AppliedEpoch::new());
 
         let (replies, _keep) =
             super::super::ring::ring::<AgentEvent<Os>>(NonZeroUsize::new(8).unwrap());
@@ -147,6 +146,9 @@ impl GuardedHarness {
         if dynamic {
             path.set_registration(1, lan_policy()).unwrap();
         }
+        let cell = path
+            .destinations_cell()
+            .unwrap_or_else(|| Arc::new(AppliedEpoch::new()));
         let added = sender.command(AgentCommand::<Os>::AddPublication {
             reply: replies.reserve().unwrap(),
             publication: publication(ENDPOINT),
@@ -2351,6 +2353,7 @@ fn an_intervening_guard_close_purges_waiting_announces_on_send_with_send_raw_and
                     ENDPOINT,
                     unrelated_dest(5000),
                     &raw,
+                    None,
                 );
                 assert!(sent.submitted(), "send_raw trigger must transmit");
                 assert_eq!(

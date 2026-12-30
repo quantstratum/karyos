@@ -1480,6 +1480,31 @@ mod remote {
             .unwrap();
     }
 
+    /// A remote client reads the admission state of its network publication by
+    /// the handle, as an in-process one does: the handle keeps its grant's
+    /// registration (karyos#1783).
+    #[test]
+    fn a_remote_publication_has_its_admission_state() {
+        let (_driver, dir) = ipc_network_driver("admission", 500_000_000);
+        let mut client = connect(&dir);
+        let publication = client
+            .add_exclusive_publication(
+                &format!(
+                    "karyos:udp?endpoint=127.0.0.1:{}|interface=127.0.0.1",
+                    port()
+                ),
+                StreamId::new(8),
+            )
+            .unwrap();
+        assert!(publication.registration().is_some());
+        let start = Instant::now();
+        while client.network_admission(&publication).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no state");
+            let _ = client.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// `connect` needs the driver's directory.
     #[test]
     fn connect_needs_a_directory() {
@@ -1806,6 +1831,106 @@ mod remote {
                 Err(error) => panic!("{error}"),
             }
         }
+    }
+
+    /// Takes `port` as another program does, once the driver has closed its socket
+    /// there. `None` when it stays taken: another program was first.
+    fn taken_after_the_driver(port: u16) -> Option<std::net::UdpSocket> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Ok(socket) = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+                return Some(socket);
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        None
+    }
+
+    /// karyos#1578: a daemon client receives `is_network_busy() == false` when
+    /// another program holds the port, and `is_network_busy() == true` just after
+    /// its own subscription there was removed.
+    ///
+    /// The mark is seen after the closing: the test takes the port as soon as the
+    /// driver has closed its socket, and for one second the driver cannot tell that
+    /// from its own socket. So it does not matter how fast the driver closes. On a
+    /// host that stops for longer than that second, or when another program takes the
+    /// port, the test tries another port.
+    #[test]
+    fn daemon_client_marks_network_busy_when_closing_and_omits_mark_for_other_program() {
+        let mut network = NetworkConfig::default();
+        network.stream_defaults.term_length = 64 * 1024;
+        let config = DriverConfig {
+            network: Some(network),
+            ..DriverConfig::default()
+        };
+        let (_driver, dir, _paused) = ipc_driver_with("busy-mark", 16, config);
+        let mut client = Client::connect(
+            Context::builder()
+                .dir(&dir)
+                .idle_strategy(IdleStrategy::Sleep(Duration::from_micros(100)))
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Another program holds the port → ResourcesUnavailable without mark.
+        let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let held_port = held.local_addr().unwrap().port();
+        let held_uri = format!("karyos:udp?endpoint=127.0.0.1:{held_port}");
+        let err = client
+            .add_subscription(&held_uri, StreamId::new(10))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClientError::Refused {
+                    code: karyos_protocol::cnc::ErrorCode::ResourcesUnavailable,
+                    ..
+                }
+            ),
+            "expected ResourcesUnavailable, got {err:?}"
+        );
+        assert!(
+            !err.is_network_busy(),
+            "external port refusal must not be marked busy: {err:?}"
+        );
+        drop(held);
+
+        // 2. The port that its own subscription had a moment ago → with mark.
+        let mut saw_busy = false;
+        for _ in 0..20 {
+            let port = port();
+            let uri = format!("karyos:udp?endpoint=127.0.0.1:{port}");
+            match client.add_subscription(&uri, StreamId::new(10)) {
+                Ok(sub) => client.remove_subscription(sub),
+                // Another program took the port first.
+                Err(ClientError::Refused {
+                    code: karyos_protocol::cnc::ErrorCode::ResourcesUnavailable,
+                    ..
+                }) => continue,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+            let Some(_taken) = taken_after_the_driver(port) else {
+                continue;
+            };
+            let err = client
+                .add_subscription(&uri, StreamId::new(10))
+                .unwrap_err();
+            let ClientError::Refused {
+                code: karyos_protocol::cnc::ErrorCode::ResourcesUnavailable,
+                detail,
+            } = err
+            else {
+                panic!("unexpected error: {err:?}");
+            };
+            // Without the mark the second has passed.
+            if err.is_network_busy() {
+                assert_eq!(detail, 4 << 56 | 10);
+                saw_busy = true;
+                break;
+            }
+        }
+        assert!(saw_busy, "never observed is_network_busy on daemon client");
     }
 }
 

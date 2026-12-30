@@ -50,6 +50,11 @@
 //! written under a larger limit may hold: it is sent alone, into an empty
 //! window, so replication cannot stall on it.
 //!
+//! [`AppendLimits`], where they are declared, bound each append itself: it
+//! takes the longest prefix whose frame can be sent. They are checked before
+//! the send is recorded, and nothing waives them. An append received is not
+//! held to them, nor to this server's own window.
+//!
 //! A leader also bounds the entries clients may add while uncommitted
 //! (the request queue): a new leader's no-op and the entries it inherits
 //! are not refused, since refusing them would stall the very commits that
@@ -94,6 +99,25 @@
 //! driver's to keep with the snapshot and give back
 //! ([`Core::restore_membership`]); a restart replays the configuration
 //! entries its log holds through [`Core::configured`].
+//!
+//! **A server that no longer applies** (karyos#1748). After
+//! [`Core::withdraw`] the core never stands for election. It still votes,
+//! stores and acknowledges, so the quorum does not shrink. A leader goes on
+//! until every other voter that answers it holds its whole log, and then steps
+//! down in its term, without a message: the others elect one of them once
+//! their timeouts pass. If it left earlier, a server with a shorter log would
+//! need its vote and not get it. It waits for [`WITHDRAW_CHECKS`] quorum checks
+//! at most. While a quorum has not withdrawn, one of it can always be elected.
+//! Past that, a server that has not withdrawn can win if its log is at least as
+//! current as those of a quorum, itself counted. It then brings the ones that lag
+//! up to its log, and no withdrawn server has to be recovered for that. If no
+//! server that has not withdrawn has such a log, for example because each of them
+//! lacks entries that every withdrawn one holds, nobody can win until a withdrawn
+//! one is recovered again. A server can lack them because it did not answer, and
+//! also because it answered at every check and did not catch up in time. The bound
+//! is a trade: without it the leader could bring that one up to its log, and with a
+//! voter that never catches up it would lead for ever and take nothing.
+//!
 //! A node takes an append of at least its own term from any sender, in
 //! its configuration or not, as from that term's leader, so a leader
 //! elected without this node's uncommitted change can truncate it
@@ -317,6 +341,44 @@ pub struct Limits {
     pub read_bytes: u64,
 }
 
+/// What one append may hold, so that its frame can be sent and received
+/// (ADR-0152 section 7). The core knows no encoding: these are its numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppendLimits {
+    /// Its entries.
+    pub entries: u64,
+    /// The payload of one entry.
+    pub payload: u64,
+    /// The payloads of all.
+    pub payloads: u64,
+    /// The bytes of its frame before the first entry.
+    pub head: u64,
+    /// The bytes of its frame for each entry, beside the payload.
+    pub entry_head: u64,
+    /// Its frame.
+    pub frame: u64,
+}
+
+impl AppendLimits {
+    /// Whether an append of `entries` entries with `payloads` bytes in all
+    /// keeps the limits. Each payload is held to its own limit apart.
+    const fn admits(&self, entries: u64, payloads: u64) -> bool {
+        if entries > self.entries || payloads > self.payloads {
+            return false;
+        }
+        let Some(heads) = entries.checked_mul(self.entry_head) else {
+            return false;
+        };
+        let Some(before) = self.head.checked_add(heads) else {
+            return false;
+        };
+        match before.checked_add(payloads) {
+            Some(frame) => frame <= self.frame,
+            None => false,
+        }
+    }
+}
+
 /// Which limit refused a proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backpressure {
@@ -337,6 +399,31 @@ pub enum ProposeError {
     NotLeader(NotLeader),
     /// A flow limit is reached; retry after commits.
     Backpressure(Backpressure),
+    /// The entry is larger than an append can ever hold
+    /// ([`AppendLimits::payload`]): no retry and no other server takes it.
+    TooLarge,
+    /// The term or the log has no number left ([`Exhausted`]): no retry
+    /// helps.
+    Exhausted,
+}
+
+/// What a node has no number left for (ADR-0152 section 2): `u64::MAX` is no
+/// term and no index. It does not end by waiting, nor by another start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exhausted {
+    /// Its next term would be `u64::MAX`: it campaigns no more.
+    Term,
+    /// Its next index would be `u64::MAX`: as a leader it appends no more,
+    /// and refuses each request as backpressure of its queue, for good.
+    Index,
+}
+
+/// The term or index after `value`, if there is one.
+pub(crate) const fn following(value: u64) -> Option<u64> {
+    match value.checked_add(1) {
+        Some(u64::MAX) | None => None,
+        next => next,
+    }
 }
 
 /// Why a membership change is refused ([`Core::propose_change`]).
@@ -494,6 +581,7 @@ pub struct Config {
     batch: u64,
     seed: u64,
     limits: Limits,
+    append: Option<AppendLimits>,
 }
 
 impl Config {
@@ -589,6 +677,7 @@ impl Config {
                 reads: u64::MAX,
                 read_bytes: u64::MAX,
             },
+            append: None,
         })
     }
 
@@ -608,6 +697,27 @@ impl Config {
             return Err(ConfigError::Limits);
         }
         self.limits = limits;
+        Ok(self)
+    }
+
+    /// The same configuration with appends held to `append`, beside the flow
+    /// limits, which it is checked against: call it after
+    /// [`Config::with_limits`]. Without it an append has no limit of its own
+    /// but the batch.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Limits`] when an append of one entry with the largest
+    /// payload does not keep `append`, or could never be sent under the flow
+    /// limits.
+    pub const fn with_append_limits(mut self, append: AppendLimits) -> Result<Self, ConfigError> {
+        if !append.admits(1, append.payload)
+            || append.payload > self.limits.in_flight_bytes
+            || append.payload > self.limits.read_bytes
+        {
+            return Err(ConfigError::Limits);
+        }
+        self.append = Some(append);
         Ok(self)
     }
 
@@ -738,6 +848,11 @@ impl Sends {
     }
 }
 
+/// The most quorum checks, one in each minimum election timeout, that a
+/// withdrawn leader goes on for while a voter that answers it still lacks an
+/// entry of its log ([`Core::withdraw`]).
+pub const WITHDRAW_CHECKS: u32 = 16;
+
 /// The custom Raft core of one node.
 #[derive(Debug, Clone)]
 pub struct Core {
@@ -768,6 +883,8 @@ pub struct Core {
     round: u64,
     /// Ticks since a leader's last quorum check.
     quorum_elapsed: u32,
+    /// Withdrawn ([`Core::withdraw`]): the quorum checks it led through since.
+    withdrawn: Option<u32>,
     /// The last pipeline epoch given to a follower.
     epoch: u64,
     /// The latest snapshot's base: its last index and that entry's term.
@@ -808,6 +925,7 @@ impl Core {
             rng: config.seed ^ config.id.wrapping_mul(0x9E37_79B9_7F4A_7C15),
             round: 0,
             quorum_elapsed: 0,
+            withdrawn: None,
             epoch: 0,
             base: (0, 0),
             #[cfg(feature = "test-hooks")]
@@ -987,6 +1105,7 @@ impl Core {
         let (index, term) = self.propose(size, log).map_err(|error| match error {
             ProposeError::NotLeader(not_leader) => ChangeError::NotLeader(not_leader),
             ProposeError::Backpressure(limit) => ChangeError::Backpressure(limit),
+            ProposeError::TooLarge | ProposeError::Exhausted => ChangeError::Invalid,
         })?;
         let based = Based::new(log, self.base);
         // The errata: an entry of its own term committed first, and one
@@ -1182,10 +1301,50 @@ impl Core {
         self.timeout
     }
 
+    /// This server no longer leads nor stands for election, for the life of
+    /// this core: its container stopped (karyos#1748). A candidate gives up at
+    /// once, and a leader at a quorum check of [`Core::tick`], once every other
+    /// voter that answers it holds its whole log, or at the check number
+    /// [`WITHDRAW_CHECKS`], also if a voter that answers has not caught up by
+    /// then. Until then it replicates, and its driver proposes
+    /// nothing. It votes and acknowledges as before. Again, it changes nothing.
+    pub fn withdraw(&mut self) {
+        if self.withdrawn.is_some() {
+            return;
+        }
+        self.withdrawn = Some(0);
+        if matches!(self.role, Role::PreCandidate | Role::Candidate) {
+            self.role = Role::Follower { leader: None };
+            self.reset_timer();
+        }
+    }
+
+    /// Whether [`Core::withdraw`] was called.
+    #[must_use]
+    pub const fn is_withdrawn(&self) -> bool {
+        self.withdrawn.is_some()
+    }
+
+    /// At a quorum check, before the answers since the last one are
+    /// forgotten: whether a withdrawn leader steps down now.
+    fn leaves(&mut self, last: u64) -> bool {
+        let id = self.config.id;
+        let behind = self
+            .member_peers()
+            .any(|peer| peer.voter && peer.id != id && peer.recent && peer.matched < last);
+        let Some(checks) = self.withdrawn.as_mut() else {
+            return false;
+        };
+        *checks = checks.saturating_add(1);
+        !behind || *checks >= WITHDRAW_CHECKS
+    }
+
     /// One tick: a follower or candidate whose timeout passes asks for
     /// pre-votes; a leader heartbeats, and steps down when a quorum has
     /// not answered it within the minimum election timeout (check
     /// quorum), so followers it still reaches stop refusing pre-votes.
+    /// A withdrawn core asks for none, and forgets its leader instead
+    /// ([`Core::withdraw`]).
     pub fn tick(&mut self, log: &impl LogTerms, out: &mut impl Effects) {
         let log = &Based::new(log, self.base);
         self.elapsed = self.elapsed.saturating_add(1);
@@ -1198,10 +1357,11 @@ impl Core {
                     .member_peers()
                     .filter(|peer| peer.voter && (peer.recent || peer.id == id))
                     .count();
+                let leaves = self.leaves(log.last_index());
                 for peer in &mut self.peers {
                     peer.recent = false;
                 }
-                if heard < self.members.quorum() {
+                if heard < self.members.quorum() || leaves {
                     self.role = Role::Follower { leader: None };
                     self.reset_timer();
                     return;
@@ -1229,7 +1389,12 @@ impl Core {
             }
         } else if self.elapsed >= self.timeout && self.members.is_voter(self.config.id) {
             // A learner never stands for election.
-            self.pre_campaign(log, out);
+            if self.withdrawn.is_some() {
+                self.role = Role::Follower { leader: None };
+                self.reset_timer();
+            } else {
+                self.pre_campaign(log, out);
+            }
         }
     }
 
@@ -1256,6 +1421,13 @@ impl Core {
                 return Err(ProposeError::NotLeader(NotLeader { leader: None }));
             }
         }
+        if self
+            .config
+            .append
+            .is_some_and(|append| size > append.payload)
+        {
+            return Err(ProposeError::TooLarge);
+        }
         let limits = self.config.limits;
         if size > limits.in_flight_bytes {
             return Err(ProposeError::Backpressure(Backpressure::InFlightBytes));
@@ -1267,7 +1439,30 @@ impl Core {
         if last.saturating_sub(self.commit) >= limits.queue {
             return Err(ProposeError::Backpressure(Backpressure::Queue));
         }
-        Ok((last.saturating_add(1), self.term_vote.term))
+        let next = following(last).ok_or(ProposeError::Exhausted)?;
+        Ok((next, self.term_vote.term))
+    }
+
+    /// What it has no number left for when the last index of its log is
+    /// `last`: the term before the index.
+    #[must_use]
+    pub const fn exhausted_after(&self, last: u64) -> Option<Exhausted> {
+        match (following(self.term_vote.term), following(last)) {
+            (None, _) => Some(Exhausted::Term),
+            (_, None) => Some(Exhausted::Index),
+            _ => None,
+        }
+    }
+
+    /// The next term, or `None` without one: the node then waits as a
+    /// follower and asks again a timeout later, for the same answer.
+    fn next_term(&mut self) -> Option<u64> {
+        let next = following(self.term_vote.term);
+        if next.is_none() {
+            self.role = Role::Follower { leader: None };
+            self.reset_timer();
+        }
+        next
     }
 
     /// The leader's own log is durable up to `index`.
@@ -1407,11 +1602,13 @@ impl Core {
     }
 
     fn pre_campaign(&mut self, log: &impl LogTerms, out: &mut impl Effects) {
+        let Some(term) = self.next_term() else {
+            return;
+        };
         self.role = Role::PreCandidate;
         self.reset_timer();
         self.clear_grants();
         self.round = self.round.wrapping_add(1);
-        let term = self.term_vote.term.saturating_add(1);
         let (last_index, last_term) = last(log);
         let message = Message::PreVote {
             term,
@@ -1427,11 +1624,14 @@ impl Core {
     }
 
     fn campaign(&mut self, log: &impl LogTerms, out: &mut impl Effects) {
+        let Some(term) = self.next_term() else {
+            return;
+        };
         self.role = Role::Candidate;
         self.reset_timer();
         self.clear_grants();
         self.term_vote = TermVote {
-            term: self.term_vote.term.saturating_add(1),
+            term,
             voted_for: Some(self.config.id),
         };
         out.persist(self.term_vote);
@@ -1566,8 +1766,11 @@ impl Core {
             peer.recent = false;
             peer.snapshot = None;
         }
-        // A no-op of the new term, so earlier-term entries can commit.
-        out.append(next, self.term_vote.term);
+        // A no-op of the new term, so earlier-term entries can commit. A log
+        // without an index for it stays as it is.
+        if following(log.last_index()).is_some() {
+            out.append(next, self.term_vote.term);
+        }
     }
 
     fn on_append(
@@ -1767,6 +1970,16 @@ impl Core {
             let (Some(size), Some(read)) = (log.size(index), log.cost(index)) else {
                 break;
             };
+            // What no frame can hold, before the exception below: that one
+            // is for the window only.
+            if let Some(append) = self.config.append
+                && (size > append.payload
+                    || bytes
+                        .checked_add(size)
+                        .is_none_or(|payloads| !append.admits(entries + 1, payloads)))
+            {
+                break;
+            }
             let total = peer.bytes.saturating_add(bytes).saturating_add(size);
             // An entry larger than the whole window goes alone into an
             // empty one (see the module notes).

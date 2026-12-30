@@ -419,6 +419,12 @@ fn typed(reported: Event, bounds: Option<DedupConfig>, fault: Option<Fault>) -> 
             early.value = expected;
             early
         }
+        // The C ABI names no refusal of an entry: an unknown outcome.
+        Event::Refused { sequence, .. } => {
+            let mut refused = event("unknown", "outcome_unknown");
+            refused.sequence = sequence;
+            refused
+        }
         Event::NoLeader { sequence } => {
             let mut waiting = event("no_leader", "no_leader");
             waiting.sequence = sequence;

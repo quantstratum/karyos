@@ -398,3 +398,33 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: df -T / && docker info -f '{{.Driver}} {{.DockerRootDir}}'
       - run: KARYOS_LINUX_CAPS=LINUX_IMMUTABLE KARYOS_IMMUTABLE_REQUIRED=1 scripts/linux-test.sh -p karyos-sys -p karyos-archive -p karyos-tiering --all-features --locked --lib -- --include-ignored --skip measure_the_sync_cost
+
+  # The test of karyos-agent whose client runs in another time namespace
+  # (karyos#1726). It needs a user that may make a user and a time namespace,
+  # which Ubuntu's AppArmor setting denies. The setting is changed on this
+  # machine only: a hosted one, made for this job and deleted after it. So the
+  # label is fixed, and the first step refuses any other machine: never change
+  # that setting on a runner of the project. It is a job of its own because the
+  # jobs that build natively are about other things or have a leg on the
+  # project's Mac. KARYOS_TIMENS_REQUIRED makes the test fail instead of
+  # skipping, and the last line fails if no test of that name ran.
+  time-namespace:
+    name: Trace time of another time namespace
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Let this hosted machine's user make namespaces
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - name: Run the test
+        shell: bash
+        env:
+          KARYOS_TIMENS_REQUIRED: '1'
+        run: |
+          cargo test -p karyos-agent --all-features --locked --test realtime_evidence -- \
+            --exact a_client_in_another_time_namespace_gets_a_reason | tee "$RUNNER_TEMP/timens.log"
+          grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/timens.log"

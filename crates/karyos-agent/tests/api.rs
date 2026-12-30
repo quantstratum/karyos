@@ -189,7 +189,10 @@ fn capabilities_tell_unavailable_from_forbidden() {
             r#"{"name":"cluster-command","state":"unavailable","reason":"not_configured"},"#,
             r#"{"name":"journal-history","state":"unavailable","reason":"not_configured"},"#,
             r#"{"name":"journal-append","state":"unavailable","reason":"not_configured"},"#,
-            r#"{"name":"cluster-view","state":"unavailable","reason":"not_configured"}]}"#,
+            r#"{"name":"cluster-view","state":"unavailable","reason":"not_configured"},"#,
+            r#"{"name":"trace-calibrations","state":"served","reason":null},"#,
+            r#"{"name":"cluster-state","state":"unavailable","reason":"not_configured"},"#,
+            r#"{"name":"archive-state","state":"unavailable","reason":"not_configured"}]}"#,
             "\n"
         )
     );
@@ -972,6 +975,53 @@ fn trace_export_is_served_over_the_socket() {
     assert_eq!(served, [Served::Refused]);
 }
 
+/// karyos#1726: `trace-calibrations` over the socket: a page of the attached
+/// driver's own measurement, with its instance as the epoch, and the
+/// refusals of `trace-export`.
+#[test]
+fn trace_calibrations_are_served_over_the_socket() {
+    let _serial = serial();
+    let (driver, mut agent, dir) = attached("calibrations");
+    let mut server =
+        Server::bind(ApiConfig::new(dir.join("api"), vec![(own(), Role::Viewer)])).unwrap();
+    let mut request = |arguments: &str| {
+        ask(
+            &mut server,
+            &mut agent,
+            &format!("KARYOS-AGENT 1 trace-calibrations {arguments}\n"),
+        )
+    };
+    let driver_dir = dir.join("driver");
+    let driver_dir = driver_dir.display();
+    let epoch = format!("{:032x}", driver.instance().unwrap());
+    let (answer, served) = request(&format!("{driver_dir} 0 16 {epoch}"));
+    assert_eq!(served, [Served::TraceCalibrations]);
+    assert!(
+        answer.starts_with(&format!(
+            r#"{{"epoch":"{epoch}","version":1,"from":0,"lost":[],"records":["#
+        )),
+        "{answer}"
+    );
+    assert!(answer.contains(r#""collection":"running""#), "{answer}");
+    let other = format!("{:032x}", driver.instance().unwrap() ^ 1);
+    let (answer, served) = request(&format!("{driver_dir} 0 16 {other}"));
+    assert_eq!(served, [Served::Refused]);
+    assert_eq!(
+        answer,
+        format!("{{\"error\":\"epoch changed\",\"epoch\":\"{epoch}\"}}\n")
+    );
+    let (answer, served) = request(&format!("{driver_dir} 4000000000"));
+    assert_eq!(served, [Served::Refused]);
+    assert!(answer.starts_with(r#"{"error":"cursor ahead","next":"#));
+    let (answer, _) = request("/nowhere 0");
+    assert_eq!(answer, "{\"error\":\"unknown driver\"}\n");
+    let (answer, _) = request("/nowhere");
+    assert_eq!(
+        answer,
+        "{\"error\":\"bad arguments\",\"request\":\"trace-calibrations\"}\n"
+    );
+}
+
 /// QS-COORDINATOR, ACS 33663 (F2): a client that sends half a request
 /// and stops is dropped, unanswered and counted, and the poll comes back
 /// within the read deadline.
@@ -1307,4 +1357,211 @@ fn a_viewer_reads_a_clusters_replication_view() {
         view_after.0.split("\"agent\"").next(),
         "the view's drivers and journal are unchanged by an attached Cluster"
     );
+}
+
+/// A Cluster whose product reports a state, and no replication view.
+#[derive(Debug)]
+struct Stated {
+    state: Option<karyos_agent::cluster_state::ClusterState>,
+}
+
+impl karyos_agent::cluster_admin::ClusterGateway for Stated {
+    fn commands(&self) -> Vec<karyos_agent::cluster_admin::AdminCommand> {
+        Vec::new()
+    }
+
+    fn submit(
+        &mut self,
+        _: &karyos_agent::cluster_admin::Submission<'_>,
+    ) -> karyos_agent::cluster_admin::ClusterReply {
+        karyos_agent::cluster_admin::ClusterReply::NoAnswer
+    }
+
+    fn state(&mut self) -> Option<karyos_agent::cluster_state::ClusterState> {
+        self.state.clone()
+    }
+}
+
+/// karyos#1767: `cluster-state` over the socket, for a viewer: a recovery
+/// point the standby does not know is `null`, two members differ before the
+/// activation index, indices are whole; a Cluster without a state, an unknown
+/// one and bad arguments are refused, typed; `cluster-view` is unchanged.
+#[test]
+fn a_viewer_reads_a_clusters_state() {
+    use karyos_agent::cluster_state::{
+        ClusterState, MemberVersions, PendingActivation, StandbyState, Version, VersionState,
+    };
+    use karyos_agent::report::Report;
+
+    let _serial = serial();
+    let dir = dir("cluster-state");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut agent = Agent::new(AgentConfig::new(Vec::new()));
+    let mut server =
+        Server::bind(ApiConfig::new(dir.join("api"), vec![(own(), Role::Viewer)])).unwrap();
+    let mut state = ClusterState::new(1, Some(u64::MAX - 1));
+    state.standby = Report::Reported(StandbyState::new(None, None));
+    state.versions = Report::Reported(
+        VersionState::new(
+            Some(PendingActivation {
+                version: Version {
+                    service: 2,
+                    schema: 1,
+                },
+                index: u64::MAX,
+            }),
+            vec![
+                MemberVersions::new(1, None, Some(2)),
+                MemberVersions::new(2, None, Some(1)),
+            ],
+        )
+        .unwrap(),
+    );
+    agent
+        .attach_cluster("sequencer", Box::new(Stated { state: Some(state) }))
+        .unwrap();
+    agent
+        .attach_cluster("silent", Box::new(Stated { state: None }))
+        .unwrap();
+    let mut asked = |agent: &mut Agent, request: &str| {
+        ask(&mut server, agent, &format!("KARYOS-AGENT 1 {request}\n"))
+    };
+    let (answer, served) = asked(&mut agent, "cluster-state sequencer");
+    assert_eq!(served, [Served::Refused]);
+    assert_eq!(
+        answer, "{\"error\":\"state unavailable\"}\n",
+        "not read yet"
+    );
+    agent.refresh();
+    let (answer, served) = asked(&mut agent, "cluster-state sequencer");
+    assert_eq!(served, [Served::ClusterState]);
+    assert!(
+        answer.ends_with(concat!(
+            r#","node":1,"applied":18446744073709551614,"#,
+            r#""snapshot":{"state":"unavailable","reason":"not_reported"},"#,
+            r#""standby":{"state":"reported","verified":null,"recovery_point":null},"#,
+            r#""versions":{"state":"reported","pending":{"service":2,"schema":1,"index":18446744073709551615},"#,
+            r#""members":[{"id":1,"active":null,"supported":2},{"id":2,"active":null,"supported":1}]},"#,
+            r#""upgrade":{"state":"unavailable","reason":"not_reported"}}"#,
+            "\n"
+        )),
+        "{answer}"
+    );
+    for (request, error) in [
+        ("cluster-state silent", r#"{"error":"state unavailable"}"#),
+        ("cluster-state other", r#"{"error":"unknown cluster"}"#),
+        (
+            "cluster-state",
+            r#"{"error":"bad arguments","request":"cluster-state"}"#,
+        ),
+        // It reports a state and no view: each request says its own.
+        ("cluster-view sequencer", r#"{"error":"view unavailable"}"#),
+    ] {
+        let (answer, served) = asked(&mut agent, request);
+        assert_eq!(served, [Served::Refused], "{request}");
+        assert_eq!(answer, format!("{error}\n"), "{request}");
+    }
+    let (answer, _) = asked(&mut agent, "capabilities");
+    assert!(
+        answer.contains(r#"{"name":"cluster-state","state":"served","reason":null}"#),
+        "{answer}"
+    );
+}
+
+/// An Archive beside the agent, in the states given, one per refresh.
+#[derive(Debug)]
+struct Archived(Vec<Option<karyos_agent::archive_state::ArchiveState>>);
+
+impl karyos_agent::archive_state::ArchiveGateway for Archived {
+    fn state(&mut self) -> Option<karyos_agent::archive_state::ArchiveState> {
+        self.0.pop().flatten()
+    }
+}
+
+/// karyos#1768: `archive-state` over the socket, for a viewer: the state the
+/// last refresh read from an attached Archive, and none once its gateway
+/// reports none; a driver without an Archive, an unknown one and bad
+/// arguments are refused, typed.
+#[test]
+fn a_viewer_reads_an_archives_state() {
+    use karyos_agent::archive_state::{
+        ArchiveState, AttachArchiveError, RecordingReplication, SealState,
+    };
+    use karyos_agent::report::{Report, Rows};
+
+    let _serial = serial();
+    let dir = dir("archive-state");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Two drivers that do not run: an Archive's state needs no attach.
+    let (with, without) = (dir.join("with"), dir.join("without"));
+    let mut agent = Agent::new(
+        AgentConfig::new(vec![with.clone(), without.clone()])
+            .with_attach_timeout(Duration::from_millis(1)),
+    );
+    let mut server =
+        Server::bind(ApiConfig::new(dir.join("api"), vec![(own(), Role::Viewer)])).unwrap();
+    let mut asked = |agent: &mut Agent, request: &str| {
+        ask(&mut server, agent, &format!("KARYOS-AGENT 1 {request}\n"))
+    };
+    let mut replica = RecordingReplication::new(4, None);
+    replica.verified = Some(false);
+    replica.lag_bytes = Some(u64::MAX);
+    let mut seals = SealState::default();
+    seals.anchor_beyond_policy = Some(true);
+    let mut state = ArchiveState::new();
+    state.replication = Report::Reported(Rows::new(vec![replica]));
+    state.seals = Report::Reported(seals);
+    assert_eq!(
+        agent.attach_archive(&dir, Box::new(Archived(Vec::new()))),
+        Err(AttachArchiveError::UnknownDriver)
+    );
+    agent
+        .attach_archive(&with, Box::new(Archived(vec![None, Some(state)])))
+        .unwrap();
+    assert_eq!(
+        agent.attach_archive(&with, Box::new(Archived(Vec::new()))),
+        Err(AttachArchiveError::Duplicate)
+    );
+    let request = format!("archive-state {}", with.display());
+    let (answer, served) = asked(&mut agent, &request);
+    assert_eq!(served, [Served::Refused]);
+    assert_eq!(
+        answer, "{\"error\":\"state unavailable\"}\n",
+        "not read yet"
+    );
+    agent.refresh();
+    let (answer, served) = asked(&mut agent, &request);
+    assert_eq!(served, [Served::ArchiveState]);
+    for part in [
+        r#""source":"gateway","last_error":null,"recordings":{"state":"unavailable","reason":"not_reported"}"#,
+        r#"{"recording_id":4,"replica":null,"state":null,"verified":false,"sealed_end":null,"verified_end":null,"lag_bytes":18446744073709551615}"#,
+        r#""last_anchor_ns":null,"anchor_interval_ns":null,"anchor_beyond_policy":true"#,
+    ] {
+        assert!(answer.contains(part), "{part} in {answer}");
+    }
+    let (capabilities, _) = asked(&mut agent, "capabilities");
+    assert!(
+        capabilities.contains(r#"{"name":"archive-state","state":"served","reason":null}"#),
+        "{capabilities}"
+    );
+    agent.refresh();
+    for (request, error) in [
+        (request, r#"{"error":"state unavailable"}"#),
+        (
+            format!("archive-state {}", without.display()),
+            r#"{"error":"no archive"}"#,
+        ),
+        (
+            "archive-state /nowhere".to_owned(),
+            r#"{"error":"unknown driver"}"#,
+        ),
+        (
+            "archive-state".to_owned(),
+            r#"{"error":"bad arguments","request":"archive-state"}"#,
+        ),
+    ] {
+        let (answer, served) = asked(&mut agent, &request);
+        assert_eq!(served, [Served::Refused], "{request}");
+        assert_eq!(answer, format!("{error}\n"), "{request}");
+    }
 }

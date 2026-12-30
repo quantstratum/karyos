@@ -9,6 +9,10 @@
 //!   service's own bytes), each with a version (the schema's, or the
 //!   service's and its schema's, as the caller packs them). Each is framed
 //!   by a 24-byte header: magic `KRSN`, the kind, the version, the length.
+//! - **Order.** A node writes the sections by ascending kind, and the
+//!   service's parts by ascending id, so one state has one sequence of
+//!   bytes (karyos#1717). The store itself writes and reads any order: the
+//!   snapshots of earlier builds have another one.
 //! - **Store.** Each snapshot is its own segment store (A2) in the
 //!   snapshot directory, as a recording group's checkpoints are (A9),
 //!   recording `id`, so a purge removes its files whole; A2 checks every
@@ -109,7 +113,7 @@ pub const DEFAULT_EVERY_BYTES: u64 = 256 << 20;
 /// writes more than the log it lets go.
 pub const LARGE_EVERY_BYTES: u64 = 1 << 30;
 
-const SECTION_MAGIC: [u8; 4] = *b"KRSN";
+pub(crate) const SECTION_MAGIC: [u8; 4] = *b"KRSN";
 /// The largest single write of a section's bytes: what a scan of the
 /// snapshot (A2's recovery checks, [`SnapshotReader`]) holds at once.
 pub const WRITE_CHUNK: usize = 64 * 1024;
@@ -274,7 +278,7 @@ impl SnapshotConfig {
         high
     }
 
-    fn check(&self) -> Result<(), SnapshotError> {
+    pub(crate) fn check(&self) -> Result<(), SnapshotError> {
         if self.keep == 0 || self.keep > MAX_KEEP {
             return Err(SnapshotError::Keep { keep: self.keep });
         }
@@ -319,6 +323,14 @@ impl SectionKind {
             _ => return None,
         })
     }
+}
+
+/// Where a section of `kind` and `version` goes among a snapshot's
+/// sections: by kind, then by version. Only the service has more than one
+/// section, and its version starts with the part's id
+/// ([`crate::service::ServicePart::section_version`]).
+pub(crate) fn section_order(kind: SectionKind, version: u64) -> (u32, u64) {
+    (kind.code(), version)
 }
 
 /// A section to write.
@@ -1050,7 +1062,7 @@ impl SealedSnapshot {
 }
 
 /// A section's header, from its parts.
-fn header_of(kind: SectionKind, version: u64, length: u64) -> [u8; SECTION_HEADER] {
+pub(crate) fn header_of(kind: SectionKind, version: u64, length: u64) -> [u8; SECTION_HEADER] {
     let mut header = [0u8; SECTION_HEADER];
     let (magic, rest) = header.split_at_mut(4);
     magic.copy_from_slice(&SECTION_MAGIC);

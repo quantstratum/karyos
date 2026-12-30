@@ -560,6 +560,11 @@ impl<T: StreamTerms> SenderRole<T> {
 
 #[cfg(test)]
 impl<T: StreamTerms> ReceiverRole<T> {
+    /// What the receiver was told of SOLICIT endpoints, in order (tests).
+    pub(crate) fn solicit_heard(&self) -> &[(EndpointId, i32, Option<EndpointId>)] {
+        &self.solicit_heard
+    }
+
     /// The local authenticated publication aliases bound (tests).
     pub(crate) fn published_bound(&self) -> usize {
         self.published_auth.len()
@@ -583,6 +588,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             }
             self.retire(sessions, installed, false, now);
         }
+        self.group_identities.clear();
         if let Some(intake) = self.signed.as_deref_mut() {
             intake.forget(|_| true);
         }
@@ -591,7 +597,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
         while boot == [0, 0] || boot == old {
             let _ = karyos_sys::random::fill_u64s(&mut boot);
         }
-        self.sessions.set_boot_id(boot);
+        self.take_boot_id(old, boot, now);
     }
 
     /// The remote guards followed (tests).

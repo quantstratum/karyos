@@ -250,7 +250,10 @@ fn a_due_timer_goes_first_then_messages_in_order() {
     }
     assert_eq!(
         events,
-        [2, 3, 4].map(|group_seq| Dispatched::Event { group_seq })
+        [2, 3, 4].map(|group_seq| Dispatched::Event {
+            group_seq,
+            complete: true
+        })
     );
     assert!(seen[0].0.starts_with("Timer"), "{seen:?}");
     assert_eq!(seen[0].1, 900);
@@ -397,7 +400,14 @@ fn a_payload_that_cannot_be_recorded() {
                     });
             match (mode, length > MAX_INLINE) {
                 (Capture::BestEffort, false) => assert_eq!(result, Ok(Dispatched::Uncaptured)),
-                _ => assert_eq!(result, Ok(Dispatched::Event { group_seq: 1 }), "{length}"),
+                _ => assert_eq!(
+                    result,
+                    Ok(Dispatched::Event {
+                        group_seq: 1,
+                        complete: mode == Capture::BestEffort
+                    }),
+                    "{length}"
+                ),
             }
             let stats = *rig.gateway.stats();
             let counted = match (mode, length > MAX_INLINE) {
@@ -481,7 +491,10 @@ fn a_strict_incomplete_event_is_latched() {
     };
     assert_eq!(
         rig.gateway.dispatch(&mut handler),
-        Ok(Dispatched::Event { group_seq: 1 })
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: false
+        })
     );
     assert_eq!(rig.gateway.dispatch(&mut handler), Err(GatewayError::Ended));
     let mut job = rig.job;
@@ -1142,12 +1155,18 @@ fn placement_bounds_are_exact() {
     let noop = &mut |_: &Event<'_>, _: &mut dyn Effects| {};
     assert_eq!(
         rig.gateway.dispatch(noop),
-        Ok(Dispatched::Event { group_seq: 1 })
+        Ok(Dispatched::Event {
+            group_seq: 1,
+            complete: true
+        })
     );
     rig.word.clear();
     assert_eq!(
         rig.gateway.dispatch(noop),
-        Ok(Dispatched::Event { group_seq: 2 })
+        Ok(Dispatched::Event {
+            group_seq: 2,
+            complete: true
+        })
     );
     let bytes = records(rig.job, &rig.disk);
     let lengths: Vec<Option<usize>> = decoded(&bytes)
@@ -2002,7 +2021,10 @@ fn a_message_that_exactly_fills_the_buffer_fits() {
             });
         assert_eq!(
             result,
-            Ok(Dispatched::Event { group_seq: 1 }),
+            Ok(Dispatched::Event {
+                group_seq: 1,
+                complete: delivered
+            }),
             "{max_event}"
         );
         assert_eq!(message, Some(delivered), "{max_event}");
@@ -2303,8 +2325,14 @@ fn the_event_budget_of_a_max_inline_message_is_exact() {
                 assert_eq!(
                     dispatched,
                     [
-                        Ok(Dispatched::Event { group_seq: 1 }),
-                        Ok(Dispatched::Event { group_seq: 2 })
+                        Ok(Dispatched::Event {
+                            group_seq: 1,
+                            complete: true
+                        }),
+                        Ok(Dispatched::Event {
+                            group_seq: 2,
+                            complete: true
+                        })
                     ]
                 );
                 assert_eq!(messages, [(1, MAX_INLINE, extension), (2, 16, None)]);
@@ -2314,7 +2342,10 @@ fn the_event_budget_of_a_max_inline_message_is_exact() {
                     dispatched,
                     [
                         Ok(Dispatched::Uncaptured),
-                        Ok(Dispatched::Event { group_seq: 2 })
+                        Ok(Dispatched::Event {
+                            group_seq: 2,
+                            complete: true
+                        })
                     ]
                 );
                 assert_eq!(messages, [(2, 16, None)]);

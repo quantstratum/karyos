@@ -38,10 +38,20 @@
 //!   calibrations it can see, each without a valid calibration unavailable
 //!   with its reason; `rate-limits DIR` reads each network publication's
 //!   rate limiters, policy, version and refusals from the driver's counter
-//!   cells. The agent reads no calibration source yet (`karyos-tools
+//!   cells. `clocks` reads no calibration source yet (`karyos-tools
 //!   calibrate` produces calibrations, karyos#749, and the agent does not
 //!   read them), so a clocks view legitimately shows no cross-host
-//!   calibration.
+//!   calibration. It does not look at the realtime evidence of the driver
+//!   either.
+//! - **Realtime evidence** (karyos#1726, ADR-0153): [`trace_calibrations`]
+//!   passes on what the driver measured of its host clock against Unix time,
+//!   in pages, as [`trace_export`] does its trace records.
+//! - **Cluster and Archive state** (karyos#1767, karyos#1768):
+//!   [`cluster_state`] and [`archive_state`] report what a product's
+//!   gateways or an Archive's control streams tell of snapshots, standbys,
+//!   versions, replication, seals and policy, in the one shape of
+//!   [`report`]: a group that nobody reports is unavailable with its
+//!   reason, and an unknown value is `null`, never 0.
 //! - **Not yet.** An endpoint's capability gauges read as one group in
 //!   the view (M6b's `karyos_client::capabilities` reads them).
 //! - **Operations journal** (M10b): [`journal`] keeps the agent's guard
@@ -73,9 +83,11 @@
 )]
 pub mod alerts;
 pub mod api;
+pub mod archive_state;
 pub mod catalog;
 pub mod cli;
 pub mod cluster_admin;
+pub mod cluster_state;
 pub mod cluster_view;
 pub mod exporter;
 #[cfg_attr(
@@ -93,12 +105,14 @@ mod model;
 pub mod registry;
 #[cfg(feature = "replicated-guards")]
 pub mod replicated_guards;
+pub mod report;
 #[cfg_attr(
     not(target_os = "linux"),
     allow(dead_code, reason = "the attach that uses it is Linux only")
 )]
 mod resources;
 pub mod retention;
+pub mod trace_calibrations;
 pub mod trace_export;
 #[cfg_attr(
     not(target_os = "linux"),

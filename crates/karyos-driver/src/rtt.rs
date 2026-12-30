@@ -316,6 +316,10 @@ pub enum ReplyOutcome {
     Ignored,
 }
 
+/// Two paths have an outstanding probe of one id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TwoProbes;
+
 /// The receiver's RTT probes of one image.
 #[derive(Debug)]
 pub struct RttProbes<I: ProbeIds = OsProbeIds> {
@@ -459,6 +463,31 @@ impl<I: ProbeIds> RttProbes<I> {
             .outstanding
             .as_mut()
             .filter(|outstanding| outstanding.probe_id == probe.probe_id)
+    }
+
+    /// The path whose outstanding probe is `probe_id`, if one has it. Reads
+    /// only.
+    ///
+    /// # Errors
+    ///
+    /// [`TwoProbes`] when two paths have it.
+    pub(crate) fn probing(&self, probe_id: u64) -> Result<Option<usize>, TwoProbes> {
+        let mut open = self.paths.iter().enumerate().filter(|(_, state)| {
+            state
+                .outstanding
+                .is_some_and(|outstanding| outstanding.probe_id == probe_id)
+        });
+        let first = open.next().map(|(path, _)| path);
+        match open.next() {
+            Some(_) => Err(TwoProbes),
+            None => Ok(first),
+        }
+    }
+
+    /// Gives the outstanding probe of `path` the id `probe_id` (tests).
+    #[cfg(test)]
+    pub(crate) fn rename_probe(&mut self, path: usize, probe_id: u64) {
+        self.paths[path].outstanding.as_mut().unwrap().probe_id = probe_id;
     }
 
     /// A validated RTTM REPLY with `probe_id` from `path` at binding
@@ -620,6 +649,12 @@ impl<I: ProbeIds> RttProbes<I> {
             bump(&mut self.counts.early_probes, &mut self.counts.overflows);
         }
         moved
+    }
+
+    /// How many samples each path holds (tests).
+    #[cfg(test)]
+    pub(crate) fn sampled(&self) -> Vec<usize> {
+        self.paths.iter().map(|path| path.samples.len()).collect()
     }
 
     /// `path`'s estimate: the largest of its last accepted samples, or

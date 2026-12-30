@@ -92,7 +92,7 @@ fn open_reset_and_retire() {
         settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
         [EndpointEvent::Reopened {
             endpoint: id,
-            returned: 0
+            returned: 0,
         }]
     );
     assert!(endpoints.is_active(id));
@@ -228,6 +228,7 @@ fn an_agent_refuses_the_wrong_half() {
             reply,
             endpoint: EndpointId(9),
             seat: HalfSeat::Rx(Box::new(rx)),
+            control_group: false,
         })
         .unwrap();
     links
@@ -236,6 +237,7 @@ fn an_agent_refuses_the_wrong_half() {
             reply,
             endpoint: EndpointId(9),
             seat: HalfSeat::Tx(Box::new(tx)),
+            control_group: false,
         })
         .unwrap();
     agents.do_work(&mut halves, 0).unwrap();
@@ -442,7 +444,7 @@ fn a_loopback_endpoint_opens_resets_and_retires() {
             settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
             [EndpointEvent::Reopened {
                 endpoint: id,
-                returned: 0
+                returned: 0,
             }]
         );
         assert_eq!(endpoints.local_address(id), Some(bound));
@@ -552,7 +554,7 @@ fn paths_are_told_apart_by_the_interface_they_report() {
     assert!(endpoints.isolates_paths());
     let apart = |paths: &[EndpointId]| {
         let paths: Vec<_> = paths.iter().map(|path| (*path, true)).collect();
-        endpoints.paths_apart(&paths)
+        endpoints.paths_apart(paths)
     };
     assert!(apart(&[first, second]));
     assert!(apart(&[first, first]), "one endpoint is one path");
@@ -560,8 +562,18 @@ fn paths_are_told_apart_by_the_interface_they_report() {
     assert!(!apart(&[second, first, beside_first]));
     assert!(!apart(&[first, silent]) && !apart(&[silent, first]));
     // On the unspecified address a missing interface is allowed, a shared one not.
-    assert!(endpoints.paths_apart(&[(first, true), (silent, false)]));
-    assert!(!endpoints.paths_apart(&[(first, true), (beside_first, false)]));
+    assert!(endpoints.paths_apart([(first, true), (silent, false)]));
+    assert!(!endpoints.paths_apart([(first, true), (beside_first, false)]));
+
+    // A new path is compared with each held one. Two held ones that share an
+    // interface do not refuse it, one that says nothing of its interface does.
+    let joins = |new: EndpointId, held: &[EndpointId]| {
+        endpoints.path_apart((new, true), held.iter().map(|path| (*path, true)))
+    };
+    assert!(joins(second, &[first]) && joins(second, &[first, beside_first]));
+    assert!(!joins(beside_first, &[first]) && !joins(beside_first, &[second, first]));
+    assert!(!joins(silent, &[first]) && !joins(first, &[silent]));
+    assert!(endpoints.path_apart((silent, false), [(first, true)]));
 }
 
 /// The table tells once that an endpoint became active, stopped being so, was reset
@@ -972,7 +984,7 @@ fn a_reset_waits_for_its_address_and_counts_once() {
         events,
         [EndpointEvent::Reopened {
             endpoint: id,
-            returned: 0
+            returned: 0,
         }]
     );
     assert_eq!(now, 10 * SEC + SEC / 5, "20 tries in vain, 10 ms apart");
@@ -1102,6 +1114,40 @@ fn a_retired_address_is_vacated_for_the_bound() {
         .open_over(&links, EndpointRequest::new(at(42)), ScriptedSocket::new())
         .unwrap();
     assert!(!endpoints.vacated(at(42), 43));
+}
+
+/// An endpoint that its caller bound to a group is reserved and vacated at that
+/// address, and not at the unspecified one: only for the endpoint of a NAK control
+/// group does the driver choose the bind itself (karyos#1695).
+#[test]
+fn an_endpoint_bound_to_a_group_by_its_caller_keeps_that_address() {
+    let agent_config = AgentConfig::default();
+    let (mut agents, links, mut endpoints) = table(&agent_config);
+    let mut halves = NetworkHalves::for_agents(&agents);
+    let group = SocketAddr::from(([239, 1, 1, 1], 4002));
+    let unspecified = SocketAddr::from(([0, 0, 0, 0], 4002));
+    let mut request = EndpointRequest::new(group);
+    request.multicast = Some(MulticastConfig::new(
+        group.ip(),
+        InterfaceSel::Address(std::net::Ipv4Addr::UNSPECIFIED),
+    ));
+    let id = endpoints.open(&links, request).unwrap();
+    poll_at(&mut endpoints, &mut agents, &mut halves, &links, 1);
+    assert_eq!(endpoints.local_address(id), Some(group));
+
+    endpoints.reset(&links, id).unwrap();
+    assert!(endpoints.reserved(group, request.multicast));
+    assert!(!endpoints.reserved(unspecified, request.multicast));
+    for _ in 0..3 {
+        poll_at(&mut endpoints, &mut agents, &mut halves, &links, 1);
+    }
+    assert!(endpoints.is_active(id));
+
+    endpoints.retire(&links, id).unwrap();
+    poll_at(&mut endpoints, &mut agents, &mut halves, &links, 1);
+    assert!(endpoints.is_empty());
+    assert!(endpoints.vacated(group, 1));
+    assert!(!endpoints.vacated(unspecified, 1));
 }
 
 /// A step back of the clock ends every note of a retired address: it does

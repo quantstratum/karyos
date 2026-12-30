@@ -72,6 +72,7 @@ use karyos_io::backend::{BackendFailure, InstanceId, OpenError, TxEntry, TxRepor
 use karyos_io::sockets::endpoint::MulticastConfig;
 use karyos_sys::host_clock::age_ns;
 
+use super::ended::EndedBefore;
 use super::{
     AgentCommand, AgentConfig, AgentError, AgentEvent, AgentKind, AgentLink, AgentLinks,
     EndpointId, HalfBack, HalfSeat, NetworkAgents,
@@ -377,6 +378,8 @@ enum State<B: Backend> {
         sender: Fate,
         receiver: Fate,
         called: Called,
+        /// A half did not come back though it was called: it can still be open.
+        lost: bool,
     },
 }
 
@@ -386,6 +389,8 @@ struct Entry<B: Backend> {
     endpoint: B::Endpoint,
     /// What it was opened for.
     request: EndpointRequest,
+    /// It is joined to a NAK control group ([`Endpoints::open_control_group`]).
+    control_group: bool,
     /// A publisher's endpoint on port 0 ([`Endpoints::allow_move`]): a
     /// reset whose rebind of its port is refused (`EADDRINUSE`) binds a
     /// new ephemeral port instead of failing.
@@ -395,9 +400,14 @@ struct Entry<B: Backend> {
     pinned: bool,
     /// The bound local address of the current epoch.
     local: std::net::SocketAddr,
+    /// The unspecified address that it was asked for, if the driver bound it to
+    /// its group instead ([`group_bind`]).
+    asked: Option<std::net::SocketAddr>,
     /// The effective capabilities of the current epoch.
     capabilities: CapabilitySnapshot,
     state: State<B>,
+    /// What it has proven of the work exposed on it.
+    ended: EndedBefore,
     /// The epoch in which [`Endpoints::activity_changed`] last saw it active.
     noted: Option<karyos_io::backend::BackendEpoch>,
     /// The least interval between two requested resets (ns).
@@ -426,6 +436,15 @@ struct Entry<B: Backend> {
     /// How long the sender and the receiver agent have each kept it from the
     /// reset or the retirement that it waits for.
     wanted: [Called; 2],
+}
+
+impl<B: Backend> Entry<B> {
+    /// The address that it keeps from others, for an add there. One that the
+    /// driver bound to its group has the port as one at the address it was asked
+    /// for.
+    fn keeps(&self) -> std::net::SocketAddr {
+        self.asked.unwrap_or(self.local)
+    }
 }
 
 /// The first interval between two requested resets of an endpoint (ns).
@@ -656,23 +675,51 @@ impl<B: Backend> Endpoints<B> {
     /// gives its address, are on interfaces of their own, as their backend reports
     /// them ([`CapabilitySnapshot::interface`]); by the rules of [`paths`]. It asks
     /// the endpoints and not the system, since one that is shared can be on an
-    /// interface which its address has left.
+    /// interface which its address has left. One that failed for good, or is about
+    /// to, is not compared: it takes no other path's place. It allocates nothing. At
+    /// most [`paths::MAX_PATHS`].
     #[must_use]
-    pub(crate) fn paths_apart(&self, paths: &[(EndpointId, bool)]) -> bool {
-        let paths: Vec<Option<PathAt>> = paths
-            .iter()
-            .map(|&(endpoint, addressed)| {
-                let entry = self.entries.iter().find(|entry| entry.id == endpoint);
-                Some(PathAt {
+    pub(crate) fn paths_apart(&self, paths: impl IntoIterator<Item = (EndpointId, bool)>) -> bool {
+        let at = self.places(paths);
+        paths::findings(&at, self.isolates_paths).next().is_none()
+    }
+
+    /// Whether the path `new` is on another interface than each path of `held`, the
+    /// ones that its channel has, by the rules of [`Self::paths_apart`]. Two held
+    /// paths that share an interface by now do not refuse it: that is found and
+    /// reported for them ([`paths::PathWatch`]), and they say where they are. One
+    /// that cannot say it does refuse it. It allocates nothing: a retry in the duty
+    /// cycle asks it (karyos#1606).
+    #[must_use]
+    pub(crate) fn path_apart(
+        &self,
+        new: (EndpointId, bool),
+        held: impl IntoIterator<Item = (EndpointId, bool)>,
+    ) -> bool {
+        let at = self.places(std::iter::once(new).chain(held));
+        paths::findings(&at, self.isolates_paths).all(|finding| match finding.places() {
+            (one, Some(_)) => one != 0,
+            (_, None) => false,
+        })
+    }
+
+    /// The `paths`, at most [`paths::MAX_PATHS`], as the comparison takes them.
+    fn places(
+        &self,
+        paths: impl IntoIterator<Item = (EndpointId, bool)>,
+    ) -> [Option<PathAt>; paths::MAX_PATHS] {
+        let mut at = [None; paths::MAX_PATHS];
+        for (at, (endpoint, addressed)) in at.iter_mut().zip(paths) {
+            let entry = self.entries.iter().find(|entry| entry.id == endpoint);
+            *at = entry
+                .filter(|entry| !matches!(entry.state, State::Failing { .. }))
+                .map(|entry| PathAt {
                     endpoint,
                     addressed,
-                    interface: entry.and_then(|entry| entry.capabilities.interface),
-                })
-            })
-            .collect();
-        paths::findings(&paths, self.isolates_paths)
-            .next()
-            .is_none()
+                    interface: entry.capabilities.interface,
+                });
+        }
+        at
     }
 
     /// `endpoint` as a path to a group, if it is one and is active: only then does
@@ -806,6 +853,14 @@ impl<B: Backend> Endpoints<B> {
             .map(|entry| entry.local)
     }
 
+    /// What `endpoint` has proven of the work exposed on it, now and later.
+    pub(crate) fn ended_before(&self, endpoint: EndpointId) -> Option<EndedBefore> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == endpoint)
+            .map(|entry| entry.ended.clone())
+    }
+
     /// Whether `bind`, a fixed port, belongs for a moment to an endpoint that
     /// is retiring, being reset or waiting to reopen, so that a new one there
     /// must wait. A retiring one keeps the address until both halves come back
@@ -827,7 +882,7 @@ impl<B: Backend> Endpoints<B> {
     pub fn reserved(&self, bind: std::net::SocketAddr, multicast: Option<MulticastConfig>) -> bool {
         bind.port() != 0
             && self.entries.iter().any(|entry| {
-                entry.local == bind
+                entry.keeps() == bind
                     && !(self.isolates_paths
                         && on_two_interfaces(entry.request.multicast, multicast))
                     && matches!(
@@ -900,6 +955,44 @@ impl<B: Backend> Endpoints<B> {
         links: &AgentLinks<B, T>,
         request: EndpointRequest,
     ) -> Result<EndpointId, EndpointError> {
+        self.open_for(links, request, false)
+    }
+
+    /// [`Endpoints::open`] for the endpoint of a NAK control group: the receiver
+    /// knows it as one from its attachment on, also after a reset, and takes
+    /// only NAKs from it (karyos#1695). On Linux it is bound to its group, so
+    /// that the unicast datagrams of the port are left to the endpoints which
+    /// read them ([`group_bind`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Endpoints::open`].
+    pub(crate) fn open_control_group<T: StreamTerms>(
+        &mut self,
+        links: &AgentLinks<B, T>,
+        request: EndpointRequest,
+    ) -> Result<EndpointId, EndpointError> {
+        self.open_for(links, request, true)
+    }
+
+    /// One open of `request`. Whatever the backend did with an identity, it never
+    /// gets it again.
+    fn open_one(
+        &mut self,
+        request: &EndpointRequest,
+    ) -> Result<(EndpointId, Opened<B>), EndpointError> {
+        let instance = self.next.ok_or(EndpointError::Exhausted)?;
+        self.next = instance.next().ok();
+        let id = EndpointId(instance.get().get());
+        Ok((id, self.backend.open(request, instance)))
+    }
+
+    fn open_for<T: StreamTerms>(
+        &mut self,
+        links: &AgentLinks<B, T>,
+        mut request: EndpointRequest,
+        control_group: bool,
+    ) -> Result<EndpointId, EndpointError> {
         if self.entries.len() >= self.max {
             return Err(EndpointError::TableFull);
         }
@@ -909,10 +1002,21 @@ impl<B: Backend> Endpoints<B> {
         }
         let to_sender = links.sender.prepare().map_err(EndpointError::Agent)?;
         let to_receiver = links.receiver.prepare().map_err(EndpointError::Agent)?;
-        let instance = self.next.ok_or(EndpointError::Exhausted)?;
-        // Whatever the backend did with an identity, it never gets it again.
-        self.next = instance.next().ok();
-        let (endpoint, seats) = self.backend.open(&request, instance).map_err(|error| {
+        let at_group = if control_group {
+            group_bind(&request)
+        } else {
+            None
+        };
+        let mut asked = None;
+        let (mut id, mut opened) = self.open_one(&at_group.unwrap_or(request))?;
+        if at_group.is_some() && matches!(opened, Err(OpenError::InvalidConfig { .. })) {
+            // The backend takes no such address: as any other endpoint then.
+            (id, opened) = self.open_one(&request)?;
+        } else if let Some(at_group) = at_group {
+            asked = Some(request.local);
+            request = at_group;
+        }
+        let (endpoint, seats) = opened.map_err(|error| {
             self.count_missing(&error);
             EndpointError::Open(error)
         })?;
@@ -923,8 +1027,8 @@ impl<B: Backend> Endpoints<B> {
         } = seats;
         let local = capabilities.local;
         // Whoever finds the address in use from here on finds this one.
-        self.vacated.retain(|(held, _)| *held != local);
-        let id = EndpointId(instance.get().get());
+        let keeps = asked.unwrap_or(local);
+        self.vacated.retain(|(held, _)| *held != keeps);
         // A failed sender commit drops the endpoint and both seats: nothing was
         // posted.
         links
@@ -933,6 +1037,7 @@ impl<B: Backend> Endpoints<B> {
                 reply,
                 endpoint: id,
                 seat: HalfSeat::Tx(tx),
+                control_group,
             })
             .map_err(EndpointError::Agent)?;
         let state = match links
@@ -941,6 +1046,7 @@ impl<B: Backend> Endpoints<B> {
                 reply,
                 endpoint: id,
                 seat: HalfSeat::Rx(rx),
+                control_group,
             }) {
             Ok(()) => State::Attaching {
                 sender: Answer::Pending,
@@ -952,9 +1058,11 @@ impl<B: Backend> Endpoints<B> {
                     id,
                     endpoint,
                     request,
+                    control_group,
                     movable: false,
                     pinned: false,
                     local,
+                    asked,
                     capabilities,
                     noted: None,
                     backoff: RESET_BACKOFF_MIN,
@@ -965,11 +1073,13 @@ impl<B: Backend> Endpoints<B> {
                     retire_refused: false,
                     reset_refused: false,
                     wanted: [Called::default(); 2],
+                    ended: EndedBefore::default(),
                     state: State::Failing {
                         error: EndpointError::Agent(error.clone()),
                         sender: Fate::Out,
                         receiver: Fate::Done,
                         called: Called::default(),
+                        lost: false,
                     },
                 });
                 return Err(EndpointError::Agent(error));
@@ -979,11 +1089,14 @@ impl<B: Backend> Endpoints<B> {
             id,
             endpoint,
             request,
+            control_group,
             movable: false,
             pinned: false,
             local,
+            asked,
             capabilities,
             state,
+            ended: EndedBefore::default(),
             noted: None,
             backoff: RESET_BACKOFF_MIN,
             last_reset: None,
@@ -1047,18 +1160,15 @@ impl<B: Backend> Endpoints<B> {
         endpoint: EndpointId,
     ) -> Result<(), EndpointError> {
         let index = self.index(endpoint)?;
-        if let Some(Entry {
-            local,
-            state: State::Reopening { wait, .. },
-            ..
-        }) = self.entries.get(index)
+        if let Some(entry) = self.entries.get(index)
+            && let State::Reopening { wait, .. } = &entry.state
         {
-            let (local, tried) = (*local, wait.tried);
+            let (keeps, tried) = (entry.keeps(), wait.tried);
             self.entries.swap_remove(index);
             // The last try found the address in use, so it can be a copy of
             // the endpoint's own socket that holds it. A clock that stepped
             // back since then does not date the note ahead of itself.
-            self.vacate(local, tried.min(self.polled));
+            self.vacate(keeps, tried.min(self.polled));
             return Ok(());
         }
         let begun = self.detach(links, endpoint, Purpose::Retire);
@@ -1220,6 +1330,12 @@ impl<B: Backend> Endpoints<B> {
     /// clock on this host.
     pub(crate) const fn supports_managed_guards(&self) -> bool {
         self.supports_managed_guards
+    }
+
+    /// Tests: the backend, to change what it does next.
+    #[cfg(test)]
+    pub(crate) fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
     }
 
     /// The backend's own work at `now` ([`Backend::poll`]), after
@@ -1500,6 +1616,7 @@ impl<B: Backend> Endpoints<B> {
                     sender,
                     receiver,
                     called: Called::default(),
+                    lost: false,
                 };
             }
             (
@@ -1508,6 +1625,7 @@ impl<B: Backend> Endpoints<B> {
                     sender,
                     receiver,
                     called,
+                    lost,
                     ..
                 },
             ) => {
@@ -1521,10 +1639,13 @@ impl<B: Backend> Endpoints<B> {
                     event,
                     AgentEvent::Refused { .. } | AgentEvent::Detached { .. }
                 ) {
-                    *match agent {
+                    let fate = match agent {
                         AgentKind::Sender => sender,
                         AgentKind::Receiver => receiver,
-                    } = Fate::Done;
+                    };
+                    let missing = matches!(event, AgentEvent::Detached { half: None, .. });
+                    *lost |= missing && *fate != Fate::Done;
+                    *fate = Fate::Done;
                 }
             }
             (
@@ -1639,6 +1760,7 @@ impl<B: Backend> Endpoints<B> {
                 sender,
                 receiver,
                 called,
+                lost,
             } => {
                 for (agent, fate) in [
                     (AgentKind::Sender, &mut *sender),
@@ -1665,13 +1787,20 @@ impl<B: Backend> Endpoints<B> {
                             Fate::Detaching
                         }
                         // The agent is gone: its half comes back at reclaim.
-                        Err(_) => Fate::Done,
+                        Err(_) => {
+                            *lost = true;
+                            Fate::Done
+                        }
                     };
                 }
                 let fates = [*sender, *receiver];
                 if fates == [Fate::Done; 2] {
-                    let error = error.clone();
-                    self.fail(index, id, error, on_event);
+                    let (error, lost) = (error.clone(), *lost);
+                    if lost {
+                        self.fail(index, id, error, on_event);
+                    } else {
+                        self.fail_whole(index, id, error, on_event);
+                    }
                 } else if let Some(bound) = self.detach_bound
                     && called.expired(now, bound)
                 {
@@ -1795,16 +1924,13 @@ impl<B: Backend> Endpoints<B> {
             return;
         };
         let id = entry.id;
-        let joined = match (tx, rx) {
-            (Some(tx), Some(rx)) => self
-                .backend
-                .join(&mut entry.endpoint, tx, rx)
-                .map_err(EndpointError::Join),
+        let (Some(tx), Some(rx)) = (tx, rx) else {
             // What came back is dropped, closing it.
-            _ => Err(EndpointError::HalfMissing),
+            self.fail(index, id, EndpointError::HalfMissing, on_event);
+            return;
         };
-        if let Err(error) = joined {
-            self.fail(index, id, error, on_event);
+        if let Err(error) = self.backend.join(&mut entry.endpoint, tx, rx) {
+            self.fail_whole(index, id, EndpointError::Join(error), on_event);
             return;
         }
         entry.state = State::Draining {
@@ -1820,10 +1946,13 @@ impl<B: Backend> Endpoints<B> {
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
+        let keeps = entry.keeps();
         let State::Draining { purpose, returned } = &mut entry.state else {
             return;
         };
-        let (id, bound, purpose) = (entry.id, entry.local, *purpose);
+        let (id, purpose) = (entry.id, *purpose);
+        #[cfg(test)]
+        let bound = entry.local;
         let drained = drain(&mut self.report, id, returned, on_event, |report| {
             step(&mut self.backend, &mut entry.endpoint, purpose, report)
         });
@@ -1831,15 +1960,19 @@ impl<B: Backend> Endpoints<B> {
         match (purpose, drained) {
             (_, Ok(false)) => {}
             (Purpose::Reset, Ok(true)) => {
+                // Before the reopen, which can wait or fail.
+                entry.ended.reset(entry.capabilities.epoch);
                 #[cfg(test)]
                 self.occupy(bound);
                 self.reopen(index, returned, None, now, on_event);
             }
-            (Purpose::Reset, Err(error)) => self.fail(index, id, error, on_event),
+            (Purpose::Reset, Err(error)) => self.fail_whole(index, id, error, on_event),
             (Purpose::Retire, drained) => {
+                let ended = entry.ended.clone();
                 // Its socket closes here, whatever the drain answered.
                 drop(self.entries.swap_remove(index));
-                self.vacate(bound, now);
+                ended.gone();
+                self.vacate(keeps, now);
                 on_event(match drained {
                     Ok(_) => EndpointEvent::Retired {
                         endpoint: id,
@@ -1958,9 +2091,9 @@ impl<B: Backend> Endpoints<B> {
         let Some(entry) = self.entries.get(index) else {
             return;
         };
-        let (id, local) = (entry.id, entry.local);
+        let (id, keeps) = (entry.id, entry.keeps());
         self.fail(index, id, error, on_event);
-        self.vacate(local, now);
+        self.vacate(keeps, now);
     }
 
     /// Removes the entry at `index`, which waits for no half, as failed.
@@ -1976,6 +2109,24 @@ impl<B: Backend> Endpoints<B> {
             endpoint: id,
             error,
         });
+    }
+
+    /// [`Endpoints::fail`] for an entry both of whose halves came back or were never
+    /// opened: with the endpoint dropped as well, the backend submits nothing of it
+    /// any more ([`Backend`]). A half that is still out can go on, so an entry with
+    /// one proves nothing.
+    fn fail_whole(
+        &mut self,
+        index: usize,
+        id: EndpointId,
+        error: EndpointError,
+        on_event: &mut impl FnMut(EndpointEvent),
+    ) {
+        let ended = self.entries.get(index).map(|entry| entry.ended.clone());
+        self.fail(index, id, error, on_event);
+        if let Some(ended) = ended {
+            ended.gone();
+        }
     }
 
     /// Tests: takes the address `bound` of an endpoint just closed, with
@@ -2021,13 +2172,14 @@ impl<B: Backend> Endpoints<B> {
         };
         // Both agents made room, so the wait for their answers is a new one.
         entry.wanted = [Called::default(); 2];
-        let id = entry.id;
+        let (id, control_group) = (entry.id, entry.control_group);
         if let Err(error) = links
             .sender
             .commit(to_sender, |reply| AgentCommand::Attach {
                 reply,
                 endpoint: id,
                 seat: HalfSeat::Tx(tx),
+                control_group,
             })
         {
             // Nothing posted: the seats are dropped, closing them.
@@ -2045,6 +2197,7 @@ impl<B: Backend> Endpoints<B> {
                 reply,
                 endpoint: id,
                 seat: HalfSeat::Rx(rx),
+                control_group,
             }) {
             Ok(()) => State::Attaching {
                 sender: Answer::Pending,
@@ -2056,6 +2209,7 @@ impl<B: Backend> Endpoints<B> {
                 sender: Fate::Out,
                 receiver: Fate::Done,
                 called: Called::default(),
+                lost: false,
             },
         };
     }
@@ -2126,21 +2280,29 @@ impl<B: Backend> Endpoints<B> {
                 id,
                 mut endpoint,
                 state,
+                ended,
+                capabilities,
                 ..
             } = entry;
-            // One waiting to reopen has no socket and nothing pending, and the
-            // seats of a reopened one were never opened.
+            let proof = (ended, capabilities.epoch);
+            // One waiting to reopen has no socket and nothing pending.
             let (tx, rx) = match state {
                 State::Detaching { tx, rx, .. } => (tx, rx),
                 State::Draining { purpose, .. } => {
-                    open.push((id, endpoint, purpose));
+                    open.push((id, endpoint, purpose, proof));
                     continue;
                 }
+                // Nobody else had its seats, and nobody opened them.
+                State::Reopened { tx, rx, .. } => {
+                    drop((tx, rx, endpoint));
+                    proof.0.gone();
+                    continue;
+                }
+                // A posted seat can have been opened, so its absence proves nothing.
                 State::Attaching { .. }
                 | State::Active
                 | State::Failing { .. }
-                | State::Reopening { .. }
-                | State::Reopened { .. } => (None, None),
+                | State::Reopening { .. } => (None, None),
             };
             let (Some(tx), Some(rx)) = (
                 tx.or_else(|| take_of(&mut txs, id)),
@@ -2149,8 +2311,10 @@ impl<B: Backend> Endpoints<B> {
                 continue;
             };
             match self.backend.join(&mut endpoint, tx, rx) {
-                Ok(()) => open.push((id, endpoint, Purpose::Retire)),
+                Ok(()) => open.push((id, endpoint, Purpose::Retire, proof)),
                 Err(error) => {
+                    drop(endpoint);
+                    proof.0.gone();
                     self.counters.bump(|c| &mut c.failed);
                     on_event(EndpointEvent::Failed {
                         endpoint: id,
@@ -2164,21 +2328,29 @@ impl<B: Backend> Endpoints<B> {
         drop((txs, rxs));
         // At most one per entry: no overflow.
         let mut retired = 0usize;
+        // Those that did not finish. They are joined, so their drop ends them.
+        let mut failed = Vec::with_capacity(open.len());
         while !open.is_empty() {
             // The answer no longer counts.
             let _ = self.backend.poll(clock());
-            open.retain_mut(|(id, endpoint, purpose)| {
+            open.retain_mut(|(id, endpoint, purpose, (ended, epoch))| {
                 let drained = drain(&mut self.report, *id, &mut 0, &mut on_event, |report| {
                     step(&mut self.backend, endpoint, *purpose, report)
                 });
                 match drained {
                     Ok(done) => {
-                        if done && *purpose == Purpose::Retire {
-                            retired += 1;
+                        match purpose {
+                            Purpose::Retire if done => {
+                                ended.gone();
+                                retired += 1;
+                            }
+                            Purpose::Reset if done => ended.reset(*epoch),
+                            _ => {}
                         }
                         !done
                     }
                     Err(error) => {
+                        failed.push(ended.clone());
                         self.counters.bump(|c| &mut c.failed);
                         on_event(EndpointEvent::Failed {
                             endpoint: *id,
@@ -2188,6 +2360,7 @@ impl<B: Backend> Endpoints<B> {
                     }
                 }
             });
+            failed.drain(..).for_each(|ended: EndedBefore| ended.gone());
             if !open.is_empty() {
                 std::thread::sleep(STOP_PAUSE);
             }
@@ -2259,6 +2432,24 @@ fn on_two_interfaces(one: Option<MulticastConfig>, other: Option<MulticastConfig
         }
         _ => false,
     }
+}
+
+/// What an open of the backend returns.
+type Opened<B> = Result<(<B as Backend>::Endpoint, Seats<B>), OpenError>;
+
+/// `request`, of the endpoint of a NAK control group, bound to its group instead
+/// of the unspecified address. Linux gives a unicast datagram to only one of the
+/// sockets that share a port. A control group endpoint reads only NAKs to its
+/// group, so the replies to an image of the same port would be lost there. Bound
+/// to the group it gets none. `None` where the bind stays as it is.
+fn group_bind(request: &EndpointRequest) -> Option<EndpointRequest> {
+    let group = request.multicast?.group;
+    let plain = cfg!(target_os = "linux") && request.local.ip().is_unspecified();
+    (plain && group.is_ipv4() && request.local.is_ipv4()).then(|| {
+        let mut at_group = *request;
+        at_group.local.set_ip(group);
+        at_group
+    })
 }
 
 /// `bound` with the scope ID of `asked`, also if that is 0: the scope names the

@@ -22,7 +22,8 @@
 //! source that endpoint serves share its queue, in arrival order. A control
 //! that arrives on an endpoint whose queue holds datagrams is handled only
 //! once that queue is drained, so a reply such as an ERR never overtakes
-//! that path's earlier DATA.
+//! that path's earlier DATA. One that belongs to an image on another endpoint
+//! waits for the queues there instead (karyos#1728).
 //!
 //! **Memory.** The queues hold copies in one slab of `max_paths ×
 //! path_queue_datagrams` slots of `MAX_DATAGRAM` bytes (8 KiB, the largest

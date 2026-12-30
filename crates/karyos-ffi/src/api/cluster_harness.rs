@@ -467,8 +467,10 @@ fn answered_with(answer: &node::Answer) -> Result<Delivered, Status> {
         node::Answer::SessionExpired => (ReplyKind::SessionExpired, Vec::new()),
         node::Answer::WindowFull => (ReplyKind::WindowFull, Vec::new()),
         node::Answer::PayloadMismatch => (ReplyKind::PayloadMismatch, Vec::new()),
-        node::Answer::Unknown => (ReplyKind::Unknown, Vec::new()),
-        node::Answer::Other(_) => return Err(Status::Unknown),
+        // The C ABI has no code for a refused entry yet: the request stays
+        // open, so it is fed as an unknown outcome (karyos#1722).
+        node::Answer::Refused(_) | node::Answer::Unknown => (ReplyKind::Unknown, Vec::new()),
+        node::Answer::OutOfOrder { .. } => return Err(Status::Unknown),
     };
     Ok(Delivered {
         reply,
@@ -555,4 +557,18 @@ pub(crate) fn promote(harness: Handle) -> Result<Announced, Status> {
             Ok((cluster.leader_of(STANDBY).map(u64::from), cluster.stamp()))
         })
     })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A refused entry has no code in the C ABI: it is fed as an unknown
+    /// outcome, which leaves the request open (karyos#1722).
+    #[test]
+    fn a_refused_entry_is_fed_as_an_unknown_outcome() {
+        let refused = node::Answer::Refused(karyos_cluster::service::CoreRefusal::PastStop);
+        let delivered = answered_with(&refused).map(|fed| (fed.reply, fed.bytes));
+        assert_eq!(delivered, Ok((ReplyKind::Unknown, Vec::new())));
+    }
 }

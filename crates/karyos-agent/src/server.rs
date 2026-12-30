@@ -112,7 +112,9 @@
 //!   calibrate` produces calibrations, karyos#749, and the agent does not
 //!   read them): every clock reads `no_calibration` and `calibrations` is
 //!   empty with `"calibrations_unavailable":"no_producer"`, so a clocks
-//!   view legitimately shows no cross-host calibration. `rate-limits DIR`
+//!   view legitimately shows no cross-host calibration. That says nothing of
+//!   the driver's realtime evidence, which `trace-calibrations` serves and
+//!   `clocks` does not look at. `rate-limits DIR`
 //!   answers [`json::rate_limits`]: per network publication, the rate
 //!   policy version in force and its two limiters (the publication's
 //!   bucket and the control reserve's), each limited with its policy and
@@ -123,6 +125,16 @@
 //!   O(journals) and O(counter cells) a request. An unknown `DIR` is
 //!   `{"error":"unknown driver"}`, one not attached yet `{"error":"driver
 //!   unavailable"}`.
+//! - **The state of a Cluster and of an Archive (karyos#1767,
+//!   karyos#1768).** `cluster-state CLUSTER` answers
+//!   [`json::cluster_state`] and `archive-state DIR`
+//!   [`json::archive_state`], for every role: what the last refresh or
+//!   listing read, each group `{"state":"reported",...}` or
+//!   `{"state":"unavailable","reason":R}` and an unknown value `null`,
+//!   never 0. They change no other answer. A Cluster whose gateway reports
+//!   no state and an Archive not read yet are `{"error":"state
+//!   unavailable"}`; a driver without an Archive is `{"error":"no
+//!   archive"}`.
 //! - **A product service's records (R-CORE-42, karyos#773).**
 //!   `journal-append request|outcome durable|ordinary OPID SERVICE COMMAND
 //!   VALUE CORRELATION [REASON]` and `journal-import RECORDING INTERVAL TIME
@@ -667,6 +679,8 @@ pub enum Served {
     TraceBuckets,
     /// Raw trace records, or the export's refusal (R-CORE-13).
     TraceExport,
+    /// A driver's realtime evidence, or the refusal (karyos#1726).
+    TraceCalibrations,
     /// A driver's clocks and calibrations (R-CORE-40, karyos#741).
     Clocks,
     /// A page of the journal's history, or its refusal (R-CORE-14,
@@ -676,6 +690,11 @@ pub enum Served {
     RateLimits,
     /// A Cluster's replication view (karyos#703).
     ClusterView,
+    /// A Cluster's snapshot, standby, version and upgrade state
+    /// (karyos#1767).
+    ClusterState,
+    /// An Archive's state (karyos#1768).
+    ArchiveState,
     /// A join registry entry written: put or retired (karyos#736).
     Registered,
     /// A join registry read: an entry or a page.
@@ -1140,6 +1159,19 @@ impl Server {
                 Ok(Err(refusal)) => (json::export_refusal(&refusal), Served::Refused),
                 Err(answer) => (json::guard_answer(&answer), Served::Refused),
             },
+            (
+                Some(_),
+                Request::TraceCalibrations {
+                    dir,
+                    from,
+                    count,
+                    epoch,
+                },
+            ) => match agent.trace_calibrations(Path::new(dir), from, count, epoch) {
+                Ok(Ok(page)) => (json::trace_calibrations(&page), Served::TraceCalibrations),
+                Ok(Err(refusal)) => (json::export_refusal(&refusal), Served::Refused),
+                Err(answer) => (json::guard_answer(&answer), Served::Refused),
+            },
             // Every role reads the history (R-CORE-14).
             // A product service's records (R-CORE-42, karyos#773).
             (Some((requester, role)), Request::JournalAppend(append)) => {
@@ -1171,6 +1203,22 @@ impl Server {
                     Served::ClusterView,
                 ),
                 Err(refusal) => (json::view_refusal(refusal), Served::Refused),
+            },
+            // Every role reads the state of a Cluster and of an Archive
+            // (karyos#1767, karyos#1768).
+            (Some(_), Request::ClusterState { cluster }) => match agent.cluster_state(cluster) {
+                Ok((state, read_ns)) => (
+                    json::cluster_state(cluster, state, read_ns),
+                    Served::ClusterState,
+                ),
+                Err(refusal) => (json::view_refusal(refusal), Served::Refused),
+            },
+            (Some(_), Request::ArchiveState { dir }) => match agent.archive_state(Path::new(dir)) {
+                Ok((state, read_ns)) => (
+                    json::archive_state(Path::new(dir), &state, read_ns),
+                    Served::ArchiveState,
+                ),
+                Err(refusal) => (json::archive_state_refusal(refusal), Served::Refused),
             },
             (Some(_), Request::RateLimits { dir }) => match agent.rate_limits(Path::new(dir)) {
                 Ok(read) => (json::rate_limits(&read), Served::RateLimits),
@@ -1445,6 +1493,13 @@ enum Request<'a> {
         count: usize,
         epoch: Option<u128>,
     },
+    /// `trace-calibrations DIR FROM [COUNT [EPOCH]]` (karyos#1726).
+    TraceCalibrations {
+        dir: &'a str,
+        from: u64,
+        count: usize,
+        epoch: Option<u128>,
+    },
     /// `clocks DIR` (R-CORE-40, karyos#741).
     Clocks {
         dir: &'a str,
@@ -1452,6 +1507,14 @@ enum Request<'a> {
     /// `cluster-view CLUSTER` (karyos#703).
     ClusterView {
         cluster: &'a str,
+    },
+    /// `cluster-state CLUSTER` (karyos#1767).
+    ClusterState {
+        cluster: &'a str,
+    },
+    /// `archive-state DIR` (karyos#1768).
+    ArchiveState {
+        dir: &'a str,
     },
     /// `journal-append ...` and `journal-import ...` (R-CORE-42,
     /// karyos#773; [`crate::product`]).
@@ -1804,6 +1867,15 @@ fn request(rest: &str) -> Option<Request<'_>> {
             Some(Request::ClusterView { cluster: arguments })
         }
         "cluster-view" => Some(Request::BadArguments("cluster-view")),
+        "cluster-state" if crate::cluster_admin::valid_name(arguments) => {
+            Some(Request::ClusterState { cluster: arguments })
+        }
+        "cluster-state" => Some(Request::BadArguments("cluster-state")),
+        // One directory, which holds no space (karyos#1768).
+        "archive-state" if arguments.is_empty() || arguments.contains(' ') => {
+            Some(Request::BadArguments("archive-state"))
+        }
+        "archive-state" => Some(Request::ArchiveState { dir: arguments }),
         // `journal-history [RECORDING POSITION [COUNT]]` (R-CORE-14): a
         // count of 0 or above HISTORY_MAX is a bad argument.
         // A product service's records (R-CORE-42, karyos#773): the
@@ -1954,40 +2026,68 @@ fn request(rest: &str) -> Option<Request<'_>> {
             })();
             Some(parsed.unwrap_or(Request::BadArguments("trace-buckets")))
         }
-        // `trace-export DIR FROM [COUNT [EPOCH]]` (R-CORE-13): EPOCH is
-        // the driver instance, 32 hex digits; a count of 0 or above
-        // EXPORT_MAX is a bad argument.
-        "trace-export" => {
-            let mut fields = arguments.split(' ');
-            let parsed = (|| {
-                let dir = fields.next().filter(|dir| !dir.is_empty())?;
-                let from = number(fields.next()?)?;
-                let count = match fields.next() {
-                    None => crate::api::EXPORT_DEFAULT,
-                    Some(word) => usize::try_from(number(word)?)
-                        .ok()
-                        .filter(|count| (1..=crate::api::EXPORT_MAX).contains(count))?,
-                };
-                let epoch = match fields.next() {
-                    None => None,
-                    Some(word)
-                        if word.len() == 32 && word.bytes().all(|b| b.is_ascii_hexdigit()) =>
-                    {
-                        Some(u128::from_str_radix(word, 16).ok()?)
-                    }
-                    Some(_) => return None,
-                };
-                fields.next().is_none().then_some(Request::TraceExport {
+        "trace-export" => Some(
+            page_arguments(
+                arguments,
+                crate::api::EXPORT_DEFAULT,
+                crate::api::EXPORT_MAX,
+            )
+            .map_or(
+                Request::BadArguments("trace-export"),
+                |(dir, from, count, epoch)| Request::TraceExport {
                     dir,
                     from,
                     count,
                     epoch,
-                })
-            })();
-            Some(parsed.unwrap_or(Request::BadArguments("trace-export")))
-        }
+                },
+            ),
+        ),
+        "trace-calibrations" => Some(
+            page_arguments(
+                arguments,
+                crate::api::CALIBRATIONS_DEFAULT,
+                crate::api::CALIBRATIONS_MAX,
+            )
+            .map_or(
+                Request::BadArguments("trace-calibrations"),
+                |(dir, from, count, epoch)| Request::TraceCalibrations {
+                    dir,
+                    from,
+                    count,
+                    epoch,
+                },
+            ),
+        ),
         _ => None,
     }
+}
+
+/// `DIR FROM [COUNT [EPOCH]]`, of `trace-export` (R-CORE-13) and of
+/// `trace-calibrations` (karyos#1726): EPOCH is the driver instance, 32 hex
+/// digits; a count of 0 or above `max` is a bad argument.
+fn page_arguments(
+    arguments: &str,
+    default: usize,
+    max: usize,
+) -> Option<(&str, u64, usize, Option<u128>)> {
+    let number = |word: &str| word.parse::<u64>().ok();
+    let mut fields = arguments.split(' ');
+    let dir = fields.next().filter(|dir| !dir.is_empty())?;
+    let from = number(fields.next()?)?;
+    let count = match fields.next() {
+        None => default,
+        Some(word) => usize::try_from(number(word)?)
+            .ok()
+            .filter(|count| (1..=max).contains(count))?,
+    };
+    let epoch = match fields.next() {
+        None => None,
+        Some(word) if word.len() == 32 && word.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(u128::from_str_radix(word, 16).ok()?)
+        }
+        Some(_) => return None,
+    };
+    fields.next().is_none().then_some((dir, from, count, epoch))
 }
 
 #[cfg(test)]
@@ -2186,6 +2286,42 @@ mod tests {
         }
     }
 
+    /// karyos#1726: `trace-calibrations` takes the arguments of
+    /// `trace-export`, with a maximum of its own.
+    #[test]
+    fn trace_calibrations_parses_with_its_bounds() {
+        let ask = |from, count, epoch| Request::TraceCalibrations {
+            dir: "/run/k",
+            from,
+            count,
+            epoch,
+        };
+        let epoch = "000000000000000000000000000000ff";
+        assert_eq!(
+            parse("KARYOS-AGENT 1 trace-calibrations /run/k 4\n"),
+            ask(4, 1024, None)
+        );
+        assert_eq!(
+            parse(&format!(
+                "KARYOS-AGENT 1 trace-calibrations /run/k 4 4096 {epoch}\n"
+            )),
+            ask(4, 4096, Some(0xff))
+        );
+        for bad in [
+            "",
+            " /run/k",
+            " /run/k 4 0",
+            " /run/k 4 4097",
+            " /run/k 4 6 ff",
+        ] {
+            assert_eq!(
+                parse(&format!("KARYOS-AGENT 1 trace-calibrations{bad}\n")),
+                Request::BadArguments("trace-calibrations"),
+                "{bad}"
+            );
+        }
+    }
+
     /// A reply that a client reads too slowly is cut short at the write
     /// deadline, never holding the polling thread for longer, and the
     /// connection closed: the client reads part of it with no final
@@ -2198,7 +2334,7 @@ mod tests {
             crate::WindowConfig::default().with_window(60, 6),
             [1, 2],
         );
-        let mirror = karyos_sys::trace_mirror::trace_mirror(4, 4, 4).unwrap();
+        let mirror = karyos_sys::trace_mirror::trace_mirror(4, 4, 4, 4).unwrap();
         window.scan(&mirror.reader(), 1);
         window.scan(&mirror.reader(), 25);
         let cursor = crate::api::BucketCursor::new(0, 0);
@@ -2549,6 +2685,29 @@ mod tests {
             ("KARYOS-AGENT 1 clocks /run/a 1\n", "clocks"),
             ("KARYOS-AGENT 1 rate-limits\n", "rate-limits"),
             ("KARYOS-AGENT 1 rate-limits  /run/a\n", "rate-limits"),
+        ] {
+            assert_eq!(parse(line), Request::BadArguments(name), "{line}");
+        }
+    }
+
+    /// karyos#1767 and karyos#1768: one Cluster name, one directory;
+    /// anything else is the request's own typed error.
+    #[test]
+    fn state_requests_take_one_name_or_one_directory() {
+        assert_eq!(
+            parse("KARYOS-AGENT 1 cluster-state seq\n"),
+            Request::ClusterState { cluster: "seq" }
+        );
+        assert_eq!(
+            parse("KARYOS-AGENT 1 archive-state /run/a\n"),
+            Request::ArchiveState { dir: "/run/a" }
+        );
+        for (line, name) in [
+            ("KARYOS-AGENT 1 cluster-state\n", "cluster-state"),
+            ("KARYOS-AGENT 1 cluster-state a b\n", "cluster-state"),
+            ("KARYOS-AGENT 1 cluster-state SEQ\n", "cluster-state"),
+            ("KARYOS-AGENT 1 archive-state\n", "archive-state"),
+            ("KARYOS-AGENT 1 archive-state /run/a 1\n", "archive-state"),
         ] {
             assert_eq!(parse(line), Request::BadArguments(name), "{line}");
         }

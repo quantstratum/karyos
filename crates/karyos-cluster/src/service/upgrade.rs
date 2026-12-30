@@ -299,6 +299,10 @@ pub(super) struct Versions {
     pub(super) stop: Option<Stop>,
 }
 
+/// The bytes of the longest version state ([`Versions::encode`]): 7, a
+/// pending activation with the longest configuration, and a stop.
+pub(crate) const LARGEST_VERSION_STATE: u64 = 7 + 16 + MAX_CONFIGURATION as u64 + 12;
+
 const CONFIGURED: u8 = 1;
 const PENDING: u8 = 2;
 const STOPPED: u8 = 4;

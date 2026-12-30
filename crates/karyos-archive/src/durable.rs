@@ -445,6 +445,21 @@ impl<Q: ControlRequests, R: ControlResponses> DurableQuery<Q, R> {
         }
     }
 
+    /// Goes on from `sequence`, the [`DurableQuery::sequence`] of an earlier
+    /// requester with this `client_id`: a late answer to one of its queries then
+    /// matches none of this one's. A `sequence` of 0 is 1.
+    #[must_use]
+    pub const fn with_sequence(mut self, sequence: u32) -> Self {
+        self.next = if sequence == 0 { 1 } else { sequence };
+        self
+    }
+
+    /// The low 32 bits of the next query's correlation id, never 0.
+    #[must_use]
+    pub const fn sequence(&self) -> u32 {
+        self.next
+    }
+
     /// The transports back, dropping a query under way.
     #[must_use]
     pub fn into_transports(self) -> (Q, R) {

@@ -191,6 +191,10 @@ pub enum DriverError {
     /// was taken or expired. A join at the head is the fallback.
     #[error("no awaiting cell for an attach at the image's join")]
     NoAwaitingCell,
+    /// The network subscription a call names is not held: its last handle was
+    /// removed, or it is another driver's.
+    #[error("the network subscription is not held")]
+    UnknownNetworkSubscription,
     /// The channel uses a feature this driver does not wire yet (multi
     /// destination, redundant paths, an interface name), or `fc=tagged:0`
     /// on a publication: a tagged group is never 0.
@@ -297,6 +301,12 @@ pub enum DriverError {
         /// What it would take with this publication.
         needed: u32,
     },
+    /// An address alone does not add a destination to an authenticated or
+    /// encrypted publication with a list: each of its destinations is a
+    /// receiver with a key of its own, and the address does not say which one
+    /// it is (karyos#1752). Nothing changed.
+    #[error("a protected list takes no destination without its receiver")]
+    DestinationReceiverRequired,
     /// `AgentConfig::subscriptions` distinct network subscriptions are
     /// held: the receiver's table is full.
     #[error("too many network subscriptions")]
@@ -538,6 +548,17 @@ pub enum DriverError {
         /// The earliest retry, in ns on the network clock.
         until_ns: u64,
     },
+    /// A guarded network publication with a list of destinations cannot be
+    /// reopened: the sender of its last incarnation ended without giving back
+    /// the destinations that it served. The list of the channel can be out of
+    /// date by then, so it is not used (`quantstratum-docs:
+    /// karyos/adr/0151-a-guard-over-several-destinations.md`, 5.5). Every call
+    /// answers this until the publication is removed.
+    #[error("the destinations of stream {stream}'s last incarnation are lost")]
+    DestinationsLost {
+        /// The stream id.
+        stream: u64,
+    },
     /// `guard_stream` could not admit the stream's walker, a reader that
     /// holds one spare-slot credit for the stream's life
     /// (`quantstratum-docs: karyos/design/guards-and-abort.md`, The
@@ -602,7 +623,8 @@ pub enum DriverError {
         refusal: crate::guards::LaneRefusal,
     },
     /// Every sender slot of the guards' owner is taken
-    /// (`DriverConfig::max_guard_senders`).
+    /// (`DriverConfig::max_guard_senders`), by live senders or, twice as many, by
+    /// those and the ones that ended with work that is not settled.
     #[error("too many guard senders")]
     TooManyGuardSenders,
     /// Guard sender ids are exhausted; they are never reused.

@@ -1807,6 +1807,7 @@ fn installed_image_with(
             generation: 1,
         }),
         group_tag: 0,
+        boot_id: [0; 2],
         nonce: [0; 2],
         auth: None,
         enc_seal: None,
@@ -2065,7 +2066,8 @@ fn rttm_probes_measure_bound_paths() {
     let config = AgentConfig::default();
     let (mut sender, mut role) = receiver_with(config);
     role.clock = rtt_clock;
-    let (image, _) = installed_image();
+    let (mut image, _) = installed_image();
+    image.boot_id = role.sessions.boot_id();
     let (slot, key, identity) = (image.slot, image.key, image.identity);
     role.images.push(image);
     role.sessions
@@ -2182,7 +2184,9 @@ fn rttm_probes_measure_bound_paths() {
     assert_eq!(role.probe_paths(0, 6_000_000_000).unwrap(), 1);
     let (request, guard) = take(&mut sender);
     role.images[0].evidence = 20_000_000_000;
-    let _ = role.duty::<Os>(&mut [], &events, 20_000_000_000).unwrap();
+    let _ = role
+        .duty::<Os>(&mut [], &[], &events, 20_000_000_000)
+        .unwrap();
     assert_eq!(role.sessions.paths().live(slot), 0, "the path is lost");
     let mut guard = guard;
     guard.sending(6_000_000_000);
@@ -3210,6 +3214,50 @@ fn a_rate_limited_solicit_leaves_no_entry() {
     assert_eq!((counters.solicits, counters.solicits_withdrawn), (2, 0));
 }
 
+/// The open SOLICIT of a removed subscription ends with it (karyos#1776):
+/// nothing is retried. A new subscription asks at once.
+#[test]
+fn a_removed_subscription_ends_its_solicit() {
+    use super::super::AgentCommand;
+
+    let (sender, mut receiver) = super::roles(&AgentConfig::default()).unwrap();
+    let (sessions, _link) = event_ring();
+    let subscription = (EndpointId(1), 6, 1 << 20, true, false);
+    receiver.subscriptions.push(subscription);
+    let source: SocketAddr = "10.0.0.9:5000".parse().unwrap();
+    let sent = || {
+        let mut count = 0;
+        while let Ok(Some(_)) = sender.from_receiver.try_take() {
+            count += 1;
+        }
+        count
+    };
+    let bytes = [0u8; 32];
+    receiver.inject_data(&sessions, EndpointId(1), source, alias(), &bytes, 1);
+    assert_eq!(sent(), 1);
+    let (replies, _keep) =
+        super::super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
+    let _ = receiver.command(AgentCommand::<Os>::RemoveSubscription {
+        reply: replies.reserve().unwrap(),
+        endpoint: EndpointId(1),
+        stream_id: 6,
+    });
+    for at in 1..8 {
+        assert_eq!(receiver.retry_solicits(&sessions, at * 500_000_000), 0);
+    }
+    assert_eq!(sent(), 0);
+    receiver.subscriptions.push(subscription);
+    receiver.inject_data(
+        &sessions,
+        EndpointId(1),
+        source,
+        alias(),
+        &bytes,
+        4_000_000_000,
+    );
+    assert_eq!(sent(), 1);
+}
+
 /// Mutants of the #275 review: DATA solicits only on a subscribed stream
 /// and from an answerable source (no entry at all otherwise), and a
 /// solicited answer cannot size an image above the subscription's term
@@ -3634,6 +3682,8 @@ fn a_route_fault_asks_for_a_reset_at_its_cadence() {
     receiver.repair(0, 1).unwrap();
     let nak = receiver.posted_naks()[0];
     let slot = receiver.images[0].slot;
+    let local = "127.0.0.1:5000".parse().unwrap();
+    receiver.rx_epoch(EndpointId(1), BackendEpoch::FIRST, local);
     receiver.fault_naks(slot, &nak);
     let mut asked = Vec::new();
     let mut ask = |receiver: &mut super::ReceiverRole, cycle| {
@@ -3654,11 +3704,15 @@ fn a_route_fault_asks_for_a_reset_at_its_cadence() {
         ]
     );
     // The reset: a new epoch of the endpoint's RX half resolves the fault.
-    receiver.rx_epoch(EndpointId(1), BackendEpoch::FIRST);
-    receiver.rx_epoch(
-        EndpointId(1),
-        BackendEpoch::new(std::num::NonZeroU32::new(2).unwrap()),
-    );
+    receiver.rx_epoch(EndpointId(1), BackendEpoch::FIRST, local);
+    assert!(receiver.images[0].loss.is_faulted());
+    let epoch = |number| BackendEpoch::new(std::num::NonZeroU32::new(number).unwrap());
+    receiver.rx_epoch(EndpointId(1), epoch(2), local);
+    assert!(!receiver.images[0].loss.is_faulted());
+    // So does the next one when the endpoint lost its entry meanwhile.
+    receiver.fault_naks(slot, &nak);
+    receiver.rx_epochs.clear();
+    receiver.rx_epoch(EndpointId(1), epoch(3), local);
     assert!(!receiver.images[0].loss.is_faulted());
     // A later fault asks again at once.
     receiver.fault_naks(slot, &nak);
@@ -5273,6 +5327,8 @@ fn a_retired_destinations_pending_items_return_queue_closed() {
         epoch: tx.capabilities().epoch,
         route,
         queues,
+        sender: None,
+        since: None,
     });
     sender.close_removed(&mut halves, 0);
     let counters = sender.counters();
@@ -5404,6 +5460,8 @@ fn a_close_without_its_tx_half_is_dropped_once() {
         epoch: tx.capabilities().epoch,
         route,
         queues,
+        sender: None,
+        since: None,
     });
     // A duty that does not hold endpoint 1's half.
     let mut none: Halves = Vec::new();
@@ -6215,17 +6273,23 @@ fn the_receiver_duty_retries_an_unanswered_solicit() {
     let first = take();
     assert_eq!(first.len(), 1);
     receiver.inject_data(&sessions, EndpointId(1), source, alias(), &bytes, 10 * MS);
-    let _ = receiver.duty::<Os>(&mut [], &sessions, 49 * MS).unwrap();
+    let _ = receiver
+        .duty::<Os>(&mut [], &[], &sessions, 49 * MS)
+        .unwrap();
     assert!(take().is_empty(), "not before 50 ms, DATA sends none");
     let _ = receiver
-        .duty::<Os>(&mut [], &sessions, 50 * MS + 1)
+        .duty::<Os>(&mut [], &[], &sessions, 50 * MS + 1)
         .unwrap();
     let second = take();
     assert_eq!(second.len(), 1, "the first retry");
     assert_eq!(second, first, "the entry's nonce");
-    let _ = receiver.duty::<Os>(&mut [], &sessions, 149 * MS).unwrap();
+    let _ = receiver
+        .duty::<Os>(&mut [], &[], &sessions, 149 * MS)
+        .unwrap();
     assert!(take().is_empty());
-    let _ = receiver.duty::<Os>(&mut [], &sessions, 151 * MS).unwrap();
+    let _ = receiver
+        .duty::<Os>(&mut [], &[], &sessions, 151 * MS)
+        .unwrap();
     assert_eq!(take().len(), 1, "the second, 100 ms on");
     assert_eq!(receiver.session_counters().solicit_retries, 2);
 }
@@ -6266,6 +6330,8 @@ fn a_route_in_use_counts_once_and_resets_nothing() {
         epoch: tx.capabilities().epoch,
         route,
         queues,
+        sender: None,
+        since: None,
     };
     sender.closing.push(entry);
     sender.closing.push(entry);
@@ -6314,6 +6380,8 @@ fn a_close_of_handles_already_gone_asks_no_reset() {
         epoch: tx.capabilities().epoch,
         route,
         queues,
+        sender: None,
+        since: None,
     });
     sender.close_removed(&mut halves, 0);
     let counters = sender.counters();
@@ -6361,6 +6429,8 @@ fn an_entry_of_another_epoch_is_dropped_and_counted() {
         epoch: older,
         route,
         queues: [None; super::super::data::OPENED_QUEUES],
+        sender: None,
+        since: None,
     });
     sender.close_removed(&mut halves, 0);
     let counters = sender.counters();
@@ -6431,6 +6501,8 @@ fn limit_after(case: LimitCase) -> (usize, bool) {
             epoch,
             route,
             queues: [None; super::super::data::OPENED_QUEUES],
+            sender: None,
+            since: None,
         });
     }
     let receiver: SocketAddr = "10.0.0.9:5000".parse().unwrap();
@@ -6625,6 +6697,8 @@ fn a_close_in_flight_fails_only_past_the_bound() {
             epoch,
             route,
             queues: [None; super::super::data::OPENED_QUEUES],
+            sender: None,
+            since: None,
         });
         sender.close_in_flight = in_flight;
         // Duties within the bound: in flight, never failed.
@@ -6671,6 +6745,8 @@ fn a_full_closing_again_fails_nothing() {
         epoch,
         route,
         queues: [None; super::super::data::OPENED_QUEUES],
+        sender: None,
+        since: None,
     };
     let room = sender.closing_again.capacity();
     sender.close_in_flight = u32::MAX;
@@ -6728,6 +6804,8 @@ fn a_real_error_at_the_re_close_fails_at_once() {
         epoch,
         route,
         queues: [None; super::super::data::OPENED_QUEUES],
+        sender: None,
+        since: None,
     });
     sender.close_in_flight = 1;
     let _ = sender.duty(&mut halves, 0).unwrap();
@@ -6794,7 +6872,8 @@ fn control_routes_report_limits_and_failed_closes() {
                 epoch,
                 ControlRefusal {
                     limited: true,
-                    close_failed: 0
+                    close_failed: 0,
+                    in_doubt: false,
                 }
             )),
             "queue limit {queue_limit}"
@@ -6860,6 +6939,7 @@ fn a_control_close_failure_counts_for_the_limit() {
                 ControlRefusal {
                     limited: false,
                     close_failed: 1,
+                    in_doubt: false,
                 },
             );
         }
@@ -6874,6 +6954,7 @@ fn a_control_close_failure_counts_for_the_limit() {
             ControlRefusal {
                 limited: true,
                 close_failed: 0,
+                in_doubt: false,
             },
         );
         let mut asked = 0usize;
@@ -7329,6 +7410,8 @@ fn the_close_list_has_room_past_a_full_wait_list() {
         epoch,
         route,
         queues: [None; super::super::data::OPENED_QUEUES],
+        sender: None,
+        since: None,
     };
     let share = sender.closing_again.capacity();
     sender.close_in_flight = u32::MAX;
@@ -7527,7 +7610,7 @@ fn solicits_leave_from_the_control_endpoint() {
     receiver.inject_data(&sessions, EndpointId(1), source, alias(), &bytes, 1);
     assert_eq!(from(), [EndpointId(9)], "the first");
     let _ = receiver
-        .duty::<Os>(&mut [], &sessions, 50 * MS + 1)
+        .duty::<Os>(&mut [], &[], &sessions, 50 * MS + 1)
         .unwrap();
     assert_eq!(from(), [EndpointId(9)], "the retry");
     // Unmapped: from the DATA's endpoint, as before.
@@ -8225,6 +8308,13 @@ mod invariants;
 /// Trusted guarded publications emit no control frames after effective guard
 /// close (karyos#1483).
 mod trusted_guard_close;
+
+/// One gate for everything that leaves a guarded publication over several
+/// destinations (karyos#1702).
+mod guarded_destinations;
+
+/// A reset that comes once a publication lost its session (karyos#1731).
+mod reset_after_session;
 
 /// The completions come before everything that closes or sends (karyos#1588).
 mod completion_order;

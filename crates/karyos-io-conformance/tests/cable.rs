@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use karyos_driver::agents::AgentKind;
-use karyos_io_conformance::cable::{Cable, Defect, End, Fall, Handle, Untrue};
+use karyos_io_conformance::cable::{Cable, Defect, End, Fall, Gone, Handle, Untrue};
 use karyos_io_conformance::{Fault, Harness, Need, Outcome, Report, Suite, UnknownCase};
 
 /// Long enough for an agent to fail meanwhile, on a loaded host too.
@@ -43,6 +43,8 @@ struct Bench {
     often_full: bool,
     /// The backend under test offers one datagram for each flush.
     one_by_one: bool,
+    /// Later endpoints of the backend under test begin with one free slot.
+    narrow: bool,
     /// The ring and the link of the backend under test fail for a moment.
     faltering: bool,
     /// The backend under test loses the evidence of some datagrams.
@@ -75,6 +77,7 @@ impl Bench {
             losing_groups: false,
             often_full: false,
             one_by_one: false,
+            narrow: false,
             faltering: false,
             unsure: false,
             idle: false,
@@ -115,6 +118,9 @@ impl Harness for Bench {
         }
         if self.one_by_one {
             cable = cable.one_by_one();
+        }
+        if self.narrow {
+            cable = cable.narrow();
         }
         if self.faltering {
             cable = cable.faltering();
@@ -289,6 +295,27 @@ fn a_device_that_is_unsure_tells_the_gate_of_what_it_exposes() {
     });
 }
 
+/// An endpoint that begins with room for one item is dropped with that one.
+#[test]
+fn a_device_with_one_free_slot_drops_its_endpoints() {
+    let name = "halves_send_nothing_once_their_endpoint_is_gone";
+    for (defect, passes) in [
+        (None, true),
+        (Some(Defect::SendsWhenGone(Gone::Half)), false),
+        (Some(Defect::SendsWhenGone(Gone::Back)), false),
+        (Some(Defect::SendsWhenGone(Gone::Joined)), false),
+    ] {
+        let mut suite = Suite::new(|| Bench {
+            narrow: true,
+            defect,
+            ..Bench::new()
+        });
+        let outcome = suite.run_one(name).unwrap().outcome;
+        let found = matches!(outcome, Outcome::Passed);
+        assert_eq!(found, passes, "{defect:?}: {outcome:?}");
+    }
+}
+
 /// The other cases ask these devices for more than the contract has them give.
 fn learns_of_each_handoff(make: impl FnMut() -> Bench) {
     let name = "managed_guards_learn_of_each_handoff";
@@ -381,7 +408,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 105] = [
+const DEFECTS: [(Defect, &[&str]); 108] = [
     (
         Defect::TakesAnyGroup,
         &["halves_refuse_a_group_without_its_settings"],
@@ -433,6 +460,7 @@ const DEFECTS: [(Defect, &[&str]); 105] = [
             // The second endpoint takes the address of the peer.
             "halves_do_not_send_what_a_retirement_returned",
             "halves_go_on_while_another_endpoint_waits",
+            "halves_send_nothing_once_their_endpoint_is_gone",
         ],
     ),
     (Defect::SlotLost, &["halves_refuse_bad_claims_and_commits"]),
@@ -490,6 +518,7 @@ const DEFECTS: [(Defect, &[&str]); 105] = [
         &[
             "halves_expose_what_the_gate_permits",
             "managed_guards_learn_of_each_handoff",
+            "halves_send_nothing_once_their_endpoint_is_gone",
         ],
     ),
     (
@@ -570,6 +599,7 @@ const DEFECTS: [(Defect, &[&str]); 105] = [
         &[
             "halves_open_again_after_a_reset",
             "halves_do_not_send_what_a_retirement_returned",
+            "halves_send_nothing_once_their_endpoint_is_gone",
         ],
     ),
     (
@@ -601,7 +631,22 @@ const DEFECTS: [(Defect, &[&str]); 105] = [
     ),
     (
         Defect::RetireSends,
-        &["halves_do_not_send_what_a_retirement_returned"],
+        &[
+            "halves_do_not_send_what_a_retirement_returned",
+            "halves_send_nothing_once_their_endpoint_is_gone",
+        ],
+    ),
+    (
+        Defect::SendsWhenGone(Gone::Half),
+        &["halves_send_nothing_once_their_endpoint_is_gone"],
+    ),
+    (
+        Defect::SendsWhenGone(Gone::Back),
+        &["halves_send_nothing_once_their_endpoint_is_gone"],
+    ),
+    (
+        Defect::SendsWhenGone(Gone::Joined),
+        &["halves_send_nothing_once_their_endpoint_is_gone"],
     ),
     (
         Defect::StopsOthers(End::Reset),
@@ -686,7 +731,10 @@ const DEFECTS: [(Defect, &[&str]); 105] = [
     ),
     (
         Defect::AbandonStops,
-        &["halves_go_on_while_another_endpoint_ends"],
+        &[
+            "halves_go_on_while_another_endpoint_ends",
+            "halves_send_nothing_once_their_endpoint_is_gone",
+        ],
     ),
     (
         Defect::ReopenTakesEpoch,

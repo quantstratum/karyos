@@ -294,6 +294,11 @@ impl SubscriptionAuth {
         })
     }
 
+    /// The receiver id and the `key_id` of its pairwise key.
+    pub(crate) fn pairwise(&self) -> (u64, u32) {
+        (self.receiver_id, self.receiver.key_ref().0)
+    }
+
     /// The `group` key of the one multicast sender these keys serve
     /// (ADR-0129); `None` on every other channel.
     pub(crate) fn group_key(&self) -> Option<u32> {
@@ -393,16 +398,42 @@ impl SubscriptionAuth {
         sender: Party,
         receiver: Party,
     ) -> Result<ImageAuth, KeyError> {
+        let sealer = SharedSealer::new(self.image_sealer(alias, receiver)?);
+        self.image_sealed_by(alias, sender, sealer)
+    }
+
+    /// A new sealer of the controls of the `receiver` party on `alias`.
+    ///
+    /// # Errors
+    ///
+    /// As [`SubscriptionAuth::image`].
+    pub(crate) fn image_sealer(&self, alias: Alias, receiver: Party) -> Result<Sealer, KeyError> {
         if !self.receiver.can_seal() {
             return Err(KeyError::NoKey);
         }
-        let prototype = &self.receiver;
+        self.receiver.with_party(receiver, alias)
+    }
+
+    /// [`SubscriptionAuth::image`] with the `sealer` of its controls, of
+    /// this subscription's pairwise key.
+    ///
+    /// # Errors
+    ///
+    /// As [`SubscriptionAuth::image`].
+    pub(crate) fn image_sealed_by(
+        &self,
+        alias: Alias,
+        sender: Party,
+        sealer: SharedSealer,
+    ) -> Result<ImageAuth, KeyError> {
+        if !self.receiver.can_seal() {
+            return Err(KeyError::NoKey);
+        }
         let verifier = self.sender.with_party(sender, alias)?;
-        let sealer = prototype.with_party(receiver, alias)?;
         Ok(ImageAuth {
             verifier,
-            sealer_key: sealer.key_ref(),
-            sealer: SharedSealer::new(sealer),
+            sealer_key: self.receiver.key_ref(),
+            sealer,
             withdrawn: false,
             rejections: AuthRejections::default(),
             clock: monotonic_ns,
@@ -456,6 +487,11 @@ impl ImageAuth {
     /// that established this multicast image (ADR-0129 decision 4).
     pub(crate) fn set_floor(&mut self, floor: SeqFloor) {
         self.floor = Some(floor);
+    }
+
+    /// The `group` key of a multicast image's sender.
+    pub(crate) fn group_key(&self) -> Option<u32> {
+        self.floor.map(|floor| floor.key_id)
     }
 
     /// The floor of a multicast image, if it has one (tests).
@@ -535,7 +571,8 @@ impl ImageAuth {
         match key_move(self.sealer_key, keys) {
             KeyMove::Keep => {}
             KeyMove::Rekey(file) => {
-                self.sealer.rekey(file);
+                // Applied once, however many images share the sealer.
+                self.sealer.apply_keys(keys);
                 self.sealer_key = (file.key_id, file.file_epoch);
             }
             KeyMove::Withdraw => {
@@ -801,6 +838,21 @@ pub(crate) fn envelope_alias(bytes: &[u8]) -> Option<Alias> {
         session_id,
         stream_id,
     })
+}
+
+/// The inner frame of an envelope that can hold a reply to a receiver, by its
+/// length and frame type; `None` for any other datagram.
+pub(crate) fn envelope_reply(bytes: &[u8]) -> Option<&[u8]> {
+    use karyos_protocol::frame::FrameType;
+    use karyos_protocol::protection::hmac_sha256::{HEADER_LEN, TAG_LEN};
+
+    let end = bytes.len().checked_sub(TAG_LEN)?;
+    let frame = bytes
+        .get(HEADER_LEN..end)
+        .filter(|frame| frame.len() <= karyos_protocol::network::MAX_CONTROL_LENGTH)?;
+    let frame_type = u16::from_le_bytes(frame.get(6..8)?.try_into().ok()?);
+    let reply = [FrameType::Err.code(), FrameType::Rttm.code()].contains(&frame_type);
+    reply.then_some(frame)
 }
 
 /// The process's monotonic clock in nanoseconds, for the in-band epoch

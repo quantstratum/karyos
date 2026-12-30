@@ -35,11 +35,13 @@
 //!   resources can be released. The conductor treats it as fatal for the
 //!   driver.
 
+mod alone;
 pub mod chain;
 pub(crate) mod conflated_gate;
 pub use conflated_gate::BarrierAckBound;
 pub mod control;
 pub mod data;
+pub(crate) mod ended;
 pub mod endpoints;
 pub mod images;
 pub mod net_trace;
@@ -760,6 +762,9 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         endpoint: EndpointId,
         /// The seat of its half for this agent.
         seat: HalfSeat<B>,
+        /// The endpoint is joined to a NAK control group: the receiver takes
+        /// only NAKs from it, from its first poll on (karyos#1695).
+        control_group: bool,
     },
     /// Close the half of `endpoint` and hand back what it gives: answer
     /// [`AgentEvent::Detached`].
@@ -973,6 +978,21 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// The new control endpoint, or `None` to fall back to `endpoint`.
         solicit_from: Option<EndpointId>,
     },
+    /// Receiver only: replace or clear the endpoint joined to the NAK control
+    /// group of `(endpoint, stream_id)`, for the images that exist too, after
+    /// the one before it failed for good (karyos#1695). No reply: the unit is
+    /// released. A subscription that is gone gets none.
+    ReplaceControlGroup {
+        /// The reply's slot, unused.
+        reply: Reservation,
+        /// The subscription's endpoint.
+        endpoint: EndpointId,
+        /// The subscribed stream.
+        stream_id: i32,
+        /// The new endpoint and the group's address, or `None` while there is
+        /// none: no copies of the NAKs and no peer suppression input.
+        control_group: Option<(EndpointId, std::net::SocketAddr)>,
+    },
     /// Close journal `number`, of `lane` of `publication`. Answer
     /// [`AgentEvent::NetworkJournalClosed`]. The number, not the
     /// publication and lane, names the journal, so a stale close never
@@ -1044,7 +1064,9 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
     /// Sender only: add (`add`) or remove the optional destination
     /// `destination` of the multi-destination publication `alias` on
     /// `endpoint` (MD-3; karyos#630). Answer
-    /// [`AgentEvent::DestinationChanged`].
+    /// [`AgentEvent::DestinationChanged`]. An authenticated or encrypted
+    /// publication refuses an addition
+    /// ([`DestinationChange::ReceiverRequired`](data::DestinationChange::ReceiverRequired)).
     ChangeDestination {
         /// The reply's slot.
         reply: Reservation,
@@ -1448,6 +1470,9 @@ type HalfRecord = Arc<std::sync::Mutex<Vec<(AgentKind, HalfStep, std::thread::Th
 #[derive(Debug)]
 pub struct AgentHalves<B: Backend> {
     halves: Vec<(EndpointId, Half<B>)>,
+    /// The held endpoints that are joined to a NAK control group; at most
+    /// `max_endpoints` (allocated at creation).
+    control_groups: Vec<EndpointId>,
     /// The held halves whose failure was reported, each until it is handed
     /// back; at most `max_endpoints` (allocated at creation).
     failures_reported: Vec<EndpointId>,
@@ -1463,6 +1488,7 @@ impl<B: Backend> AgentHalves<B> {
     pub fn new(max_endpoints: usize) -> Self {
         Self {
             halves: Vec::with_capacity(max_endpoints),
+            control_groups: Vec::with_capacity(max_endpoints),
             failures_reported: Vec::with_capacity(max_endpoints),
             max_endpoints,
             #[cfg(test)]
@@ -1492,6 +1518,7 @@ impl<B: Backend> AgentHalves<B> {
         agent: AgentKind,
         endpoint: EndpointId,
         seat: HalfSeat<B>,
+        control_group: bool,
     ) -> Result<(), Option<OpenError>> {
         if seat.agent() != agent
             || self.halves.len() >= self.max_endpoints
@@ -1500,6 +1527,9 @@ impl<B: Backend> AgentHalves<B> {
             return Err(None);
         }
         self.halves.push((endpoint, seat.open().map_err(Some)?));
+        if control_group {
+            self.control_groups.push(endpoint);
+        }
         #[cfg(test)]
         self.note(HalfStep::Opened);
         Ok(())
@@ -1508,6 +1538,7 @@ impl<B: Backend> AgentHalves<B> {
     /// Closes the half of `endpoint`, if it is held.
     fn detach(&mut self, endpoint: EndpointId) -> Option<HalfBack<B>> {
         self.failures_reported.retain(|held| *held != endpoint);
+        self.control_groups.retain(|held| *held != endpoint);
         let index = self.halves.iter().position(|(held, _)| *held == endpoint)?;
         #[cfg(test)]
         self.note(HalfStep::Closed);
@@ -1519,6 +1550,7 @@ impl<B: Backend> AgentHalves<B> {
     /// closes too, but gives nothing back.
     pub fn take_halves(&mut self) -> impl Iterator<Item = (EndpointId, HalfBack<B>)> + '_ {
         self.failures_reported.clear();
+        self.control_groups.clear();
         #[cfg(test)]
         for _ in &self.halves {
             self.note(HalfStep::Closed);
@@ -1690,8 +1722,9 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
                     reply,
                     endpoint,
                     seat,
+                    control_group,
                 } => {
-                    let event = match halves.attach(self.kind, endpoint, seat) {
+                    let event = match halves.attach(self.kind, endpoint, seat, control_group) {
                         Ok(()) => AgentEvent::Attached {
                             agent: self.kind,
                             endpoint,
@@ -1733,7 +1766,8 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
                 | AgentCommand::CloseNetworkJournal { .. }
                 | AgentCommand::AttachImageCells { .. }
                 | AgentCommand::RelinkView { .. }
-                | AgentCommand::SetSolicitEndpoint { .. }) => {
+                | AgentCommand::SetSolicitEndpoint { .. }
+                | AgentCommand::ReplaceControlGroup { .. }) => {
                     if let Some((reply, event)) = role(command)
                         && self.reply(reply, event)?
                     {
@@ -1889,7 +1923,8 @@ pub(crate) const PUBLICATION_CELLS: [&str; 19] = [
     "network naks received",
     // A gauge, not a count: the admission state's code, 0 before the
     // sender's first cycle, then 1 open, 2 not joined, 3 lost required
-    // (karyos#637).
+    // (karyos#637), or 4 once the endpoint of every path failed for good
+    // (karyos#1761).
     "network admission",
     // Rate policies its guard's sender gate refused (R-CORE-21): never
     // reached while the driver validates first, so a non-zero value is a
@@ -2132,6 +2167,10 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
 
     pub(crate) fn published_bound(&self) -> usize {
         self.receiver.role.published_bound()
+    }
+
+    pub(crate) fn solicit_heard(&self) -> &[(EndpointId, i32, Option<EndpointId>)] {
+        self.receiver.role.solicit_heard()
     }
 
     pub(crate) fn registered_sessions(&self) -> (usize, usize) {
@@ -2478,6 +2517,12 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
             .and_then(data::Outbound::timed_counts)
     }
 
+    /// The parts of ended guard senders that it has room for (tests).
+    #[cfg(test)]
+    pub(crate) fn room_for_ends(&self) -> usize {
+        self.role.room_for_ends()
+    }
+
     /// Reads NAKs again after [`SenderAgent::ignore_naks`] (tests).
     #[cfg(test)]
     #[cfg_attr(
@@ -2571,6 +2616,12 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
         self.role.counters()
     }
 
+    /// The sender role (tests).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn role_mut(&mut self) -> &mut roles::SenderRole<T> {
+        &mut self.role
+    }
+
     /// The driver's dynamic registration counters (tests).
     #[cfg(test)]
     pub(crate) fn registration_counters(&self) -> crate::sessions::register::RegistrationCounters {
@@ -2603,6 +2654,18 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
     #[cfg(test)]
     pub(crate) fn drop_data(&mut self, nth: &[u64]) {
         self.role.drop_data(nth);
+    }
+
+    /// How many round trips each path of the first image has measured (tests).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn path_samples(&self) -> Vec<usize> {
+        self.role.path_samples(None)
+    }
+
+    /// The receiver role (tests).
+    #[cfg(test)]
+    pub(crate) fn role_mut(&mut self) -> &mut roles::ReceiverRole<T> {
+        &mut self.role
     }
 
     /// Loses the first arrival of the DATA at each first term offset of
@@ -2689,7 +2752,7 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
             role.enc_shutdown(sessions, now);
             return Ok(served);
         }
-        let work = role.duty(&mut halves.halves, sessions, now)?;
+        let work = role.duty(&mut halves.halves, &halves.control_groups, sessions, now)?;
         halves.report_failures(core.kind, &core.events);
         // A route fault asks for the endpoint's reset (RC-6); a full ring
         // drops the request and a later cycle asks again.
@@ -2766,6 +2829,16 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
     pub(crate) fn attach_cells(&mut self, sender: AgentCells, receiver: AgentCells) {
         self.sender.cells = sender;
         self.receiver.cells = receiver;
+    }
+
+    /// Makes room at the sender for the ends of `senders` guard senders (control path,
+    /// before the agents start).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::InvalidConfig`] when there is no memory for them.
+    pub(crate) fn reserve_ends(&mut self, senders: usize) -> Result<(), AgentError> {
+        self.sender.role.reserve_ends(senders)
     }
 
     /// Takes both agents' cells back (after a stop), for the conductor to
@@ -3454,6 +3527,13 @@ impl<B: Backend, T: StreamTerms> AgentRunner<B, T> {
             .filter(|thread| thread.state.load(Ordering::Acquire) == FAILED)
             .flat_map(|thread| thread.kinds.iter().copied())
             .collect()
+    }
+
+    /// Whether the thread of `agent` failed so far; without allocating, for every cycle.
+    pub(crate) fn has_failed(&self, agent: AgentKind) -> bool {
+        self.threads.iter().any(|thread| {
+            thread.state.load(Ordering::Acquire) == FAILED && thread.kinds.contains(&agent)
+        })
     }
 
     /// Stops both agents (DN-8): sets their stop flags, which no full ring

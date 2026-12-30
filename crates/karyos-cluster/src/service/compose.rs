@@ -36,6 +36,9 @@
 //!   container's configured ones restores them, as the log's bounds entry
 //!   would, within the container's session budget; bounds the log never
 //!   carried must match.
+//! - **Order.** A service may write its parts in any order. It gets them
+//!   back by ascending id, from a snapshot of any build and from its own
+//!   disk or a leader alike (karyos#1717).
 //! - **Versions.** A part carries its own id and version. A service meets
 //!   a part id it does not know, or a version newer than it reads, with a
 //!   typed refusal ([`RestoreRefused`]), never a guess; the snapshot is
@@ -69,6 +72,9 @@ pub const PART_METADATA: u64 = 24 + crate::snapshot::SECTION_HEADER as u64;
 /// flags (bit 0: the log's session bounds applied; bit 1: no registration
 /// applied yet), then the timers.
 pub const TIMERS_VERSION: u64 = 1;
+/// The bytes of the longest timers section with the default capacity: its
+/// flags, the count, and 16 for each timer.
+pub(crate) const LARGEST_TIMERS: u64 = 1 + 4 + 16 * super::DEFAULT_TIMERS as u64;
 const BOUNDS_LOGGED: u8 = 1;
 const FRESH: u8 = 2;
 /// The version of the sessions section this build writes: 2 since
@@ -187,6 +193,8 @@ pub struct ServiceSnapshot {
     /// Id, version, start, length.
     parts: Vec<(u16, u32, usize, usize)>,
     slots: usize,
+    /// The bytes of the parts so far, a refused one included.
+    asked: usize,
 }
 
 impl ServiceSnapshot {
@@ -200,7 +208,23 @@ impl ServiceSnapshot {
             budget,
             parts: Vec::with_capacity(slots),
             slots,
+            asked: 0,
         }
+    }
+
+    /// As [`ServiceSnapshot::new`], for a budget that may be too large.
+    ///
+    /// # Errors
+    ///
+    /// The memory cannot be reserved.
+    pub(crate) fn try_new(
+        budget: usize,
+        slots: usize,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        let mut sink = Self::new(0, slots);
+        sink.bytes.try_reserve_exact(budget)?;
+        sink.budget = budget;
+        Ok(sink)
     }
 
     /// The memory and disk a snapshot of `budget` bytes in `slots` parts
@@ -220,13 +244,15 @@ impl ServiceSnapshot {
     ///
     /// [`SnapshotFull`]: nothing is written.
     pub fn part(&mut self, id: u16, version: u32, bytes: &[u8]) -> Result<(), SnapshotFull> {
+        let start = self.bytes.len();
+        // Before any refusal: what the service asked for.
+        self.asked = start.saturating_add(bytes.len());
         if self.parts.iter().any(|(held, ..)| *held == id) {
             return Err(SnapshotFull::Repeated { id });
         }
         if self.parts.len() >= self.slots {
             return Err(SnapshotFull::Parts { slots: self.slots });
         }
-        let start = self.bytes.len();
         if start
             .checked_add(bytes.len())
             .is_none_or(|end| end > self.budget)
@@ -254,6 +280,14 @@ impl ServiceSnapshot {
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.parts.clear();
+        self.asked = 0;
+    }
+
+    /// The bytes the parts asked for since the last clear, the one that did
+    /// not fit included.
+    #[must_use]
+    pub fn asked(&self) -> u64 {
+        u64::try_from(self.asked).unwrap_or(u64::MAX)
     }
 }
 
@@ -277,7 +311,8 @@ impl<'a> ComposedSnapshot<'a> {
     /// Every section, for [`crate::snapshot::SnapshotStore::write`] at
     /// [`Self::index`]: sessions, timers, guards (once the log's guard
     /// bounds applied), then the service's parts in the order written.
-    /// The caller adds its own consensus section.
+    /// The caller adds its own consensus section and puts them in the
+    /// order of a snapshot (see [`crate::snapshot`]).
     #[must_use]
     pub fn sections(&self) -> Vec<Section<'_>> {
         let mut sections = Vec::with_capacity(3_usize.saturating_add(self.service.parts.len()));
@@ -456,8 +491,9 @@ impl<S: ClusteredService> ServiceContainer<S> {
     /// (its consensus section, if any, is the caller's and is skipped):
     /// every container section is checked first, then the service's
     /// parts go to [`ClusteredService::restore`], and only once it
-    /// accepts them are the container's tables replaced. The next entry
-    /// to apply is `index + 1`.
+    /// accepts them are the container's tables replaced. The sections may
+    /// come in any order; the service gets its parts by ascending id. The
+    /// next entry to apply is `index + 1`.
     ///
     /// # Errors
     ///
@@ -550,7 +586,9 @@ impl<S: ClusteredService> ServiceContainer<S> {
             None => GuardTable::new(self.guards.bounds()),
         };
         // Every container section holds: the service's parts last, so a
-        // refusal leaves everything as it was.
+        // refusal leaves everything as it was. By id: a snapshot of an
+        // earlier build has them in the order the service wrote them.
+        parts.sort_unstable_by_key(|part| part.id);
         self.service.restore(&parts)?;
         // A table holding a live session is never fresh, whatever the
         // flags say: different logged bounds must then stop the container

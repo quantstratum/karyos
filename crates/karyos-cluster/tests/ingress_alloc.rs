@@ -13,7 +13,7 @@ use karyos_cluster::ingress::{
     Admitted, Candidate, Ingress, IngressConfig, Leader, Publication, Role, Route, Verdict,
 };
 use karyos_cluster::service::{
-    ClusteredService, ContainerConfig, Context, NotLeader, Propose, REQUEST, ServiceContainer,
+    ClusteredService, ContainerConfig, Context, CoreRefused, Propose, REQUEST, ServiceContainer,
 };
 use karyos_sys::alloc_count::{CountingAllocator, count};
 
@@ -34,11 +34,11 @@ impl ClusteredService for Quiet {
 struct Reserved(Vec<u8>);
 
 impl Propose for Reserved {
-    fn propose(&mut self, payload: Vec<u8>) -> Result<(), NotLeader> {
+    fn propose(&mut self, payload: Vec<u8>) -> Result<(), CoreRefused> {
         self.propose_slice(&payload)
     }
 
-    fn propose_slice(&mut self, payload: &[u8]) -> Result<(), NotLeader> {
+    fn propose_slice(&mut self, payload: &[u8]) -> Result<(), CoreRefused> {
         self.0.clear();
         self.0.extend_from_slice(payload);
         Ok(())

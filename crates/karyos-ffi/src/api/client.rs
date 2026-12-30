@@ -148,6 +148,16 @@ impl AnyClient {
         }
     }
 
+    /// Whether the network subscription `registration` had its endpoint fail
+    /// for good (karyos#1571).
+    pub(crate) fn network_subscription_endpoint_failed(&self, registration: u64) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Remote(client) => client.network_subscription_endpoint_failed_of(registration),
+            Self::Embedded(client) => client.network_subscription_endpoint_failed_of(registration),
+        }
+    }
+
     /// The subscription of `stream_id` on `uri` with `options` (a control
     /// call: it waits for the driver up to the context's timeout).
     pub(crate) fn add_subscription_with(

@@ -209,7 +209,7 @@ fn an_external_conflated_source_feeds_the_live_gateway() {
     let mut events = Vec::new();
     for _ in 0..6 {
         match gateway.dispatch(&mut handler).unwrap() {
-            Dispatched::Event { group_seq } => events.push(group_seq),
+            Dispatched::Event { group_seq, .. } => events.push(group_seq),
             Dispatched::Idle => {}
             other => panic!("unexpected dispatch: {other:?}"),
         }

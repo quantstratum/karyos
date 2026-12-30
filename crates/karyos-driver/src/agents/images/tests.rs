@@ -280,9 +280,11 @@ impl Rig {
         } else {
             open_at(setup.two_host.map(|split| split.receiver))
         };
-        let control = setup
-            .control_group
-            .then(|| rig.endpoints.open(&rig.links, loopback).unwrap());
+        let control = setup.control_group.then(|| {
+            rig.endpoints
+                .open_control_group(&rig.links, loopback)
+                .unwrap()
+        });
         let solicit = setup
             .solicit
             .then(|| rig.endpoints.open(&rig.links, loopback).unwrap());
@@ -673,10 +675,26 @@ impl Rig {
             }
         }
         assert!(opened);
+        self.path_on(b2, setup, announce, joins);
+        b2
+    }
+
+    /// The path of [`Rig::second_path`] on the open endpoint `b2`.
+    fn path_on(
+        &mut self,
+        b2: EndpointId,
+        setup: &Setup,
+        announce: SetupAnnounce,
+        joins: Option<Lanes<u64>>,
+    ) {
+        let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
         // Its own control group (karyos#1064), sending to itself as the
         // first path's does.
         let control_group = setup.control_group.then(|| {
-            let control = self.endpoints.open(&self.links, loopback).unwrap();
+            let control = self
+                .endpoints
+                .open_control_group(&self.links, loopback)
+                .unwrap();
             let mut opened = false;
             for _ in 0..100 {
                 self.agents.do_work(&mut self.halves, self.now).unwrap();
@@ -753,7 +771,6 @@ impl Rig {
                 self.now,
             );
         }
-        b2
     }
 
     /// Delivers the publication's ANNOUNCE again on `endpoint` and answers
@@ -3375,6 +3392,117 @@ fn each_paths_control_group_gets_the_nak_copy() {
     assert_eq!(counters.group_nak_unbound, 0, "{counters:?}");
 }
 
+/// karyos#1695: the control group endpoint of one path is replaced, on an image
+/// that exists. While there is none the NAKs are copied to the other path's
+/// group only; then to both again. What still names the endpoint that failed
+/// finds no image, and a command for a stream without a subscription does
+/// nothing.
+#[test]
+fn a_replaced_control_group_reaches_the_images_of_its_path() {
+    let setup = Setup {
+        reliable: true,
+        repairs: false,
+        control_group: true,
+        ..Setup::default()
+    };
+    // The first path's group, then the later path's.
+    for later in [false, true] {
+        let (mut rig, b) = Rig::new(setup.again());
+        let slot = established(&mut rig);
+        let b2 = rig.second_path(&setup, announce(setup.term_length), None);
+        rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+        let endpoint = if later { b2 } else { b };
+        let replace = |rig: &mut Rig, stream_id, control_group| {
+            rig.links
+                .receiver
+                .post(|reply| AgentCommand::ReplaceControlGroup {
+                    reply,
+                    endpoint,
+                    stream_id,
+                    control_group,
+                })
+                .unwrap();
+            rig.round(true);
+        };
+        let groups = |rig: &Rig| rig.agents.receiver.role.control_groups_of(slot);
+        let before = groups(&rig);
+        assert_eq!(before.len(), 2, "{before:?}");
+        let (old, group) = rig.agents.receiver.role.control_group_at(endpoint).unwrap();
+        let new = EndpointId(1000);
+
+        replace(&mut rig, alias().stream_id, None);
+        let left: Vec<_> = before
+            .iter()
+            .copied()
+            .filter(|held| held.0 != old)
+            .collect();
+        assert_eq!(groups(&rig), left, "later {later}");
+        replace(&mut rig, alias().stream_id + 1, Some((new, group)));
+        assert_eq!(groups(&rig), left, "another stream");
+        replace(&mut rig, alias().stream_id, Some((new, group)));
+        let mut now = groups(&rig);
+        now.sort_unstable();
+        let mut expected = left;
+        expected.push((new, group));
+        expected.sort_unstable();
+        assert_eq!(now, expected, "later {later}");
+
+        let bytes = encoded(karyos_protocol::network::Control::Nak(peer_nak(HOLE)));
+        for (from, unbound, taken) in [(old, 1, 0), (new, 1, 1)] {
+            let role = &mut rig.agents.receiver.role;
+            role.inject_group(from, &bytes, rig.now);
+            let counters = rig.agents.receiver.counters();
+            assert_eq!(counters.group_nak_unbound, unbound, "{counters:?}");
+            assert_eq!(counters.group_naks, taken, "{counters:?}");
+        }
+    }
+}
+
+/// karyos#1695: the receiver knows a control group endpoint from its attachment
+/// on, before a subscription names it, and also after a reset. All that comes
+/// meanwhile is read there, within the group's budget, and never as the
+/// announcements and the data of a stream.
+#[test]
+fn a_control_group_endpoint_is_known_from_its_attachment_on() {
+    use karyos_protocol::network::Control;
+
+    let (mut rig, _b) = Rig::new(Setup {
+        group_nak_budget: Some(1),
+        ..Setup::default()
+    });
+    let slot = established(&mut rig);
+    let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let control = rig
+        .endpoints
+        .open_control_group(&rig.links, loopback)
+        .unwrap();
+    let to = rig.endpoints.local_address(control).unwrap();
+    let mut other = announce(65_536);
+    other.alias.stream_id += 1;
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let not_published = rig.agents.receiver.counters().not_published;
+    for round in 1..=2u64 {
+        // Both are there before the receiver polls the endpoint at all.
+        for control in [Control::Nak(peer_nak(HOLE)), Control::SetupAnnounce(other)] {
+            let _ = peer.send_to(&encoded(control), to).unwrap();
+        }
+        rig.until(true, |rig| {
+            let counters = rig.agents.receiver.counters();
+            counters.group_nak_unbound >= round && counters.group_nak_not_nak >= round
+        });
+        let counters = rig.agents.receiver.counters();
+        assert_eq!(counters.group_nak_unbound, round, "{counters:?}");
+        assert_eq!(counters.group_nak_not_nak, round, "{counters:?}");
+        assert_eq!(counters.not_published, not_published, "{counters:?}");
+        assert!(counters.group_nak_budget_full >= 2 * round, "{counters:?}");
+        if round == 1 {
+            rig.endpoints.reset(&rig.links, control).unwrap();
+            rig.until(true, |rig| rig.endpoints.is_active(control));
+        }
+    }
+    assert!(rig.agents.receiver.role.live_paths(slot) > 0);
+}
+
 /// The setup of the control group tests: a reliable multicast image with
 /// a control group (C), whose sender does not repair, so holes persist.
 fn control_setup(nak_delay: u64) -> Setup {
@@ -3882,6 +4010,86 @@ fn a_later_path_binds_and_keeps_the_image() {
     // The last path's subscription goes: the image retires.
     rig.unsubscribe(b2);
     rig.until(true, |rig| !rig.agents.receiver.role.has_image(slot));
+}
+
+/// An authenticated image is of one receiver id (karyos#1776): the
+/// publication's announcement at an endpoint subscribed as another receiver,
+/// and its answer there, bind no path, though there is room for one. Each is
+/// counted. The same receiver has its path there.
+#[test]
+fn an_image_is_not_shared_with_another_receiver_id() {
+    use crate::agents::roles::receive_auth::SubscriptionAuth;
+    use crate::wire_auth::Sealer;
+    use karyos_protocol::network::{ChallengeBlock, Control, SetupAnswer};
+
+    for (receiver_id, paths) in [(78, 1), (77, 2)] {
+        let (mut rig, b, channel) = authenticated_rig();
+        let slot = established(&mut rig);
+        let b2 = rig.second_path(
+            &Setup {
+                identity: Some(crate::membership::ReceiverIdentity {
+                    receiver_id: core::num::NonZeroU64::new(receiver_id).unwrap(),
+                    group_tag: 0,
+                }),
+                reliable: true,
+                ..Setup::default()
+            },
+            announce(65_536),
+            None,
+        );
+        let (_, pairwise) = auth_keys(receiver_id);
+        let auth = SubscriptionAuth::new(b2, alias(), &channel, &pairwise, receiver_id).unwrap();
+        rig.agents.receiver.role.authenticate_subscription(auth);
+        let source = rig.endpoints.local_address(rig.publisher).unwrap();
+        let verified = |rig: &mut Rig, control: Control| {
+            let (receiver, now) = (&mut rig.agents.receiver, rig.now);
+            receiver
+                .role
+                .inject_verified(&receiver.sessions, b2, source, control, now);
+        };
+        let refused = |rig: &Rig| rig.agents.receiver.counters().setup_other_receiver;
+        verified(&mut rig, Control::SetupAnnounce(announce(65_536)));
+        assert_eq!(refused(&rig), u64::from(paths == 1), "the announcement");
+        let asked = rig.agents.receiver.role.posted_challenges().iter();
+        let challenge = asked.rev().find_map(|(at, control)| match control {
+            Control::Challenge(challenge) if *at == b2 => Some(challenge.challenge),
+            _ => None,
+        });
+        assert_eq!(challenge.is_some(), paths == 2);
+        let answer = SetupAnswer {
+            alias: alias(),
+            identity: identity(),
+            term: term(65_536),
+            challenge: challenge.unwrap_or(ChallengeBlock {
+                receiver_boot_id: [1, 2],
+                nonce: [3, 4],
+            }),
+            joins: Lanes::new(&[0, 0]).unwrap(),
+        };
+        verified(&mut rig, Control::SetupAnswer(answer));
+        assert_eq!(refused(&rig), 2 * u64::from(paths == 1), "the answer");
+        assert_eq!(rig.agents.receiver.role.live_paths(slot), paths);
+        if paths == 2 {
+            continue;
+        }
+        // Its data there has no binding, and asks for no setup on unicast.
+        let party = rig.agents.sender.role.outbound(0).unwrap().sealer_party();
+        let mut sealer = Sealer::new(&channel, party.unwrap(), alias()).unwrap();
+        let data = sealed(&mut sealer, &stale_frame(9, 0, 32));
+        let before = rig.agents.receiver.counters();
+        let (receiver, now) = (&mut rig.agents.receiver, rig.now);
+        receiver
+            .role
+            .inject_datagram(&receiver.sessions, b2, source, &data, now);
+        only_changed(
+            before,
+            rig.agents.receiver.counters(),
+            |c| &mut c.auth_unbound,
+            1,
+        );
+        let asked = rig.agents.receiver.role.posted_challenges();
+        assert!(asked.iter().all(|(at, _)| *at == b), "{asked:?}");
+    }
 }
 
 /// rp-w1, RP-1: a later path whose announcement does not match the
@@ -8297,6 +8505,154 @@ fn data_after_an_applied_abort_is_dropped() {
     assert_eq!(after.data_after_abort, before.data_after_abort + 1);
 }
 
+/// A change of the VM generation gives the incarnation another `driver_id` while
+/// its signed abort waits for an ACK: its close stays the one that was handled.
+/// The abort is sent again to the receiver it had, takes no second place, and
+/// ends once, at its expiry or with its session.
+#[test]
+fn a_generation_change_ends_a_pending_abort_once() {
+    use crate::wire_enc::VmGenerationWatch;
+    use crate::wire_enc::vm_generation::InjectedSignal;
+
+    fn one(config: &mut AgentConfig) {
+        config.publications = 1;
+    }
+    fn several(config: &mut AgentConfig) {
+        config.publications = 4;
+    }
+    for (tune, expires) in [
+        (one as fn(&mut AgentConfig), false),
+        (one, true),
+        (several, false),
+    ] {
+        let (mut rig, word, _b) = guarded_abort_rig_tuned(false, true, Some(tune));
+        let (signal, injector) = InjectedSignal::new();
+        let (quiet, _quiet) = InjectedSignal::new();
+        let role = &mut rig.agents.sender.role;
+        role.auth_watch(VmGenerationWatch::new(Box::new(signal)));
+        let receiver = &mut rig.agents.receiver.role;
+        receiver.enc_watch(VmGenerationWatch::new(Box::new(quiet)));
+        let expiry = if expires { 2_000 * MS } else { u64::MAX / 4 };
+        rig.agents.sender.role.set_abort_expiry(expiry);
+        close_guard(&mut rig, &word);
+        rig.until(true, |rig| {
+            rig.agents.sender.role.counters().aborts_sent == 1
+        });
+        let a = rig.publisher;
+        let held = |rig: &Rig| rig.agents.sender.role.session_identity(a, alias());
+        let before = held(&rig).unwrap();
+        injector.change();
+        rig.until(true, |rig| held(rig) != Some(before));
+        let resent = rig.agents.sender.role.counters().aborts_resent;
+        rig.until(true, |rig| {
+            rig.agents.sender.role.counters().aborts_resent > resent
+        });
+        let role = &rig.agents.sender.role;
+        assert_eq!(role.pending_aborts(), 1);
+        assert_eq!(role.counters().aborts_interrupted, 0);
+
+        if expires {
+            rig.until(true, |rig| !abort_reports(rig).is_empty());
+            for _ in 0..20 {
+                rig.round(true);
+            }
+            assert_eq!(abort_reports(&rig), vec![(before, true, None)]);
+        }
+        let registration = before.registration_id;
+        rig.links
+            .sender
+            .post(|reply| AgentCommand::RemoveSenderSession {
+                reply,
+                endpoint: a,
+                alias: alias(),
+                registration,
+            })
+            .unwrap();
+        rig.until(true, |rig| rig.agents.sender.role.outbound(0).is_none());
+        let role = &rig.agents.sender.role;
+        assert_eq!(role.pending_aborts(), 0);
+        let sender = role.counters();
+        assert_eq!(
+            (
+                sender.aborts_sent,
+                sender.aborts_completed,
+                sender.aborts_interrupted,
+                sender.aborts_unrequested
+            ),
+            (1, 0, 1, 0),
+            "{sender:?}"
+        );
+    }
+}
+
+/// The same for a close that nobody could sign: it counted at once, and a new
+/// `driver_id` does not make it a second one.
+#[test]
+fn a_generation_change_counts_an_unsigned_close_once() {
+    use crate::wire_enc::VmGenerationWatch;
+    use crate::wire_enc::vm_generation::InjectedSignal;
+
+    let (mut rig, word, _b) = guarded_abort_rig_tuned(false, false, None);
+    let (signal, injector) = InjectedSignal::new();
+    let (quiet, _quiet) = InjectedSignal::new();
+    let role = &mut rig.agents.sender.role;
+    role.auth_watch(VmGenerationWatch::new(Box::new(signal)));
+    let receiver = &mut rig.agents.receiver.role;
+    receiver.enc_watch(VmGenerationWatch::new(Box::new(quiet)));
+    close_guard(&mut rig, &word);
+    rig.until(true, |rig| !abort_reports(rig).is_empty());
+    let a = rig.publisher;
+    let before = rig.agents.sender.role.session_identity(a, alias()).unwrap();
+    injector.change();
+    rig.until(true, |rig| {
+        rig.agents.sender.role.session_identity(a, alias()) != Some(before)
+    });
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    let sender = rig.agents.sender.role.counters();
+    assert_eq!(
+        (sender.aborts_unrequested, sender.aborts_interrupted),
+        (1, 1),
+        "{sender:?}"
+    );
+    assert_eq!(abort_reports(&rig), vec![(before, true, None)]);
+}
+
+/// An abort whose binding holds another incarnation touches nothing of that
+/// one: it is not sent to its receiver, and its expiry writes no retirement
+/// into its record.
+#[test]
+fn an_abort_of_another_incarnation_leaves_the_binding_alone() {
+    use crate::agents::roles::publish_auth::AbortAuthority;
+    use crate::authority::Ed25519Signer;
+    use karyos_protocol::network::authenticated::GUARD_CLOSED;
+
+    let (mut rig, _b, _channel) = authenticated_rig();
+    let a = rig.publisher;
+    let authority = AbortAuthority::new(Ed25519Signer::from_seed(&[9; 32]), 10, 10);
+    rig.agents
+        .sender
+        .role
+        .set_abort_authority(a, alias(), authority);
+    let _slot = established(&mut rig);
+    let role = &mut rig.agents.sender.role;
+    role.set_abort_expiry(200 * MS);
+    assert!(role.request_abort(a, alias(), GUARD_CLOSED, 11, 3, rig.now));
+    role.misplace_aborts();
+    rig.until(true, |rig| rig.agents.sender.role.pending_aborts() == 0);
+    let role = &rig.agents.sender.role;
+    assert_eq!(role.last_abort_bytes(), None);
+    let sender = role.counters();
+    assert_eq!(
+        (sender.aborts_sent, sender.aborts_interrupted),
+        (0, 1),
+        "{sender:?}"
+    );
+    rig.round(true);
+    assert_eq!(abort_reports(&rig), vec![]);
+}
+
 /// H8 finding 5: an unacknowledged abort is resent identically on the
 /// backoff, an ACK that does not match it is dropped, and at its expiry
 /// the session is reported interrupted and the record retired.
@@ -10119,6 +10475,55 @@ fn a_generation_change_reestablishes_the_authenticated_class_and_refuses_what_ca
     assert!(rig.agents.sender.role.open_sealed_for(a, &bytes).is_none());
 }
 
+/// The machine's generation changes while an answered image waits for its
+/// installation (karyos#1776): it is not installed under the boot id it was
+/// asked with, and the next one has another.
+#[test]
+fn a_generation_change_ends_an_image_that_waits_for_its_installation() {
+    use crate::wire_enc::VmGenerationWatch;
+    use crate::wire_enc::vm_generation::InjectedSignal;
+
+    let (mut rig, _, _) = authenticated_rig();
+    let (signal, injector) = InjectedSignal::new();
+    rig.agents
+        .receiver
+        .role
+        .enc_watch(VmGenerationWatch::new(Box::new(signal)));
+    let (quiet, _quiet) = InjectedSignal::new();
+    rig.agents
+        .sender
+        .role
+        .auth_watch(VmGenerationWatch::new(Box::new(quiet)));
+    rig.until(false, |rig| rig.agents.receiver.role.installing() == 1);
+    let asked = rig.agents.receiver.role.pairs_sent();
+    injector.change();
+    rig.round(false);
+    assert_eq!(rig.agents.receiver.role.installing(), 1);
+    let refused = |rig: &Rig| rig.agents.receiver.counters().auth_install_refused;
+    assert_eq!(refused(&rig), 0);
+    rig.until(true, |rig| {
+        !rig.agents.receiver.role.image_boot_ids().is_empty()
+    });
+    assert_eq!(refused(&rig), 1);
+    // The one it was asked with before is no image, not for a moment.
+    let sessions = rig.agents.receiver.role.session_counters();
+    assert_eq!((sessions.installed, sessions.retired), (1, 0));
+    assert_eq!(rig.images.counters().installed, 1);
+    assert!(
+        matches!(
+            rig.events.as_slice(),
+            [ImageEvent::Released { .. }, ImageEvent::Installed { .. }]
+        ),
+        "{:?}",
+        rig.events
+    );
+    let images = rig.agents.receiver.role.image_boot_ids();
+    assert!(
+        asked.iter().all(|(_, boot_id, _)| *boot_id != images[0].1),
+        "{asked:?} {images:?}"
+    );
+}
+
 /// The H8 invariants of the authenticated class (karyos#648).
 mod invariants;
 
@@ -10774,8 +11179,9 @@ fn open_guard_spec() -> (
 /// H8 GRD-17, ABT-15, RNG-6 with real guarded publications: the sender
 /// holds one publication, so its abort table holds one abort. Publication
 /// A's guard closes; its signed abort is pending (no receiver trusts the
-/// authority, so no ACK comes) and stays so after A is removed: the table
-/// is exhausted by a real abort. Publication B's guard then closes. B is
+/// authority, so no ACK comes) until A's session is removed, which settles
+/// it as interrupted and frees its room. The table is then filled again,
+/// and publication B's guard closes. B is
 /// terminal at once all the same (`auth.aborted`), with no room taken:
 /// its interruption is recorded on its own record and counted, its end is
 /// reported for retirement naming its incarnation, and it cannot
@@ -10792,7 +11198,7 @@ fn an_exhausted_abort_table_still_makes_the_close_terminal() {
     let (mut rig, word_a, b) = guarded_abort_rig_tuned(false, true, Some(one_publication));
     rig.agents.sender.role.set_abort_expiry(u64::MAX / 4);
     assert_eq!(rig.agents.sender.role.abort_capacity(), 1);
-    // A's abort fills the table, and outlives A's removal.
+    // A's abort fills the table, and goes with A's session.
     close_guard(&mut rig, &word_a);
     rig.until(true, |rig| rig.agents.sender.role.pending_aborts() == 1);
     let a = rig.publisher;
@@ -10822,9 +11228,11 @@ fn an_exhausted_abort_table_still_makes_the_close_terminal() {
     rig.until(true, |rig| rig.agents.sender.role.outbound(0).is_none());
     assert_eq!(
         rig.agents.sender.role.pending_aborts(),
-        1,
-        "A's abort stays"
+        0,
+        "A's abort goes with its session"
     );
+    assert_eq!(rig.agents.sender.role.counters().aborts_interrupted, 1);
+    rig.agents.sender.role.fill_aborts();
     // Publication B, guarded and signing, on its own endpoint.
     let other = Identity {
         driver_id: [8, 9],
@@ -11861,6 +12269,8 @@ mod multicast_auth;
 /// H10 R4 evidence for the encrypted class: timed, ignored (manifest 7).
 mod r4_flood;
 #[cfg(test)]
+mod replies;
+#[cfg(test)]
 mod shard_receive;
 #[cfg(test)]
 mod verify_workers;
@@ -12288,8 +12698,8 @@ fn a_next_epoch_sender_control_its_handler_would_refuse_marks_nothing() {
             receiver,
             range: NakRange {
                 lane,
-                length: 64,
-                start: 0,
+                length: ENC_HOLE_LENGTH,
+                start: u64::from(ENC_HOLE),
             },
             reason: NakReplyReason::RangeUnavailable { lowest_retained: 0 },
         })
@@ -12318,13 +12728,8 @@ fn a_next_epoch_sender_control_its_handler_would_refuse_marks_nothing() {
     VIRTUAL_NOW.with(|now| now.set(rig.now));
     // A NAK_REPLY takes effect only as the exact echo of an outstanding
     // NAK (H8-34): the genuine one answers this one.
-    let outstanding = rig
-        .agents
-        .receiver
-        .role
-        .awaited_nak(slot, 0, 64, rig.now)
-        .unwrap();
-    assert_eq!(outstanding.range.length, 64);
+    let outstanding = enc_hole(&mut rig, b, slot, &data);
+    assert_eq!(outstanding.range.length, ENC_HOLE_LENGTH);
     let cases = [
         (vec![heartbeat(other)], heartbeat(identity)),
         (
@@ -13035,6 +13440,117 @@ fn quiet_encrypted_image(
     (rig, b, slot, last, receiver, subscriber)
 }
 
+/// A hole of `ENC_HOLE_LENGTH` bytes after what [`quiet_encrypted_image`]
+/// took: the DATA after it comes on `b`, sealed after `last`, and the NAK for
+/// it is outstanding. Returns that NAK.
+fn enc_hole(
+    rig: &mut Rig,
+    b: EndpointId,
+    slot: SlotRef,
+    last: &crate::wire_enc::SealedRecord,
+) -> karyos_protocol::network::Nak {
+    let committed = rig.agents.receiver.counters().data_committed;
+    let after = sealed_after(last, 2, stale_frame(9, ENC_HOLE + ENC_HOLE_LENGTH, 32));
+    enc_inject(rig, b, &after);
+    let role = &mut rig.agents.receiver.role;
+    if role.counters().data_committed == committed {
+        // Queued on its path: the next duty takes it.
+        rig.round(true);
+    }
+    assert_eq!(rig.agents.receiver.counters().data_committed, committed + 1);
+    let role = &mut rig.agents.receiver.role;
+    role.awaited_nak(slot, u64::from(ENC_HOLE), ENC_HOLE_LENGTH, rig.now)
+        .unwrap()
+}
+
+/// Where the hole of [`enc_hole`] starts, after three frames of 160 bytes.
+const ENC_HOLE: u32 = 480;
+const ENC_HOLE_LENGTH: u32 = 128;
+
+/// `frames` sealed as `record` was, `after` sequences later.
+fn sealed_after(record: &crate::wire_enc::SealedRecord, after: u64, frames: Vec<u8>) -> Vec<u8> {
+    let mut record = record.clone();
+    record.seq += after;
+    record.frames = frames;
+    replayed(&record)
+}
+
+/// `bytes` from the publisher, at `endpoint`.
+fn enc_inject(rig: &mut Rig, endpoint: EndpointId, bytes: &[u8]) {
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let receiver = &mut rig.agents.receiver;
+    receiver
+        .role
+        .inject_datagram(&receiver.sessions, endpoint, source, bytes, rig.now);
+}
+
+/// karyos#1750: a repair that was handled, or waits in the queue of any path
+/// of the image, before the refusal of its range keeps the image, and the refusal is
+/// not committed. Without the repair, or with a part of it, the refusal closes
+/// the image and is.
+#[test]
+fn an_encrypted_repair_wins_over_a_later_nak_reply() {
+    use crate::agents::roles::receive_enc::SubscriptionEnc;
+    use karyos_protocol::network::{Control, NakReply, NakReplyReason};
+
+    for (queued, elsewhere) in [(false, false), (true, false), (true, true)] {
+        for repair in [None, Some(32), Some(96)] {
+            let case = format!("queued {queued}, elsewhere {elsewhere}, repair {repair:?}");
+            let (mut rig, b, slot, data, _receiver, _subscriber) = quiet_encrypted_image(0);
+            let mut at = b;
+            if queued {
+                let setup = Setup {
+                    reliable: true,
+                    ..Setup::default()
+                };
+                let b2 = rig.second_path(&setup, announce(setup.term_length), None);
+                rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+                let (channel, pairwise) = enc_keys(77);
+                let stream = alias().stream_id;
+                rig.agents.receiver.role.encrypt_subscription(
+                    SubscriptionEnc::new(b2, stream, &[&channel], &[&pairwise], 77).unwrap(),
+                );
+                if elsewhere {
+                    at = b2;
+                }
+            }
+            let nak = enc_hole(&mut rig, b, slot, &data);
+            let epochs = rig.agents.receiver.role.enc_epochs(slot).unwrap();
+            let before = rig.agents.receiver.counters();
+            if let Some(payload) = repair {
+                enc_inject(
+                    &mut rig,
+                    at,
+                    &sealed_after(&data, 3, stale_frame(9, ENC_HOLE, payload)),
+                );
+            }
+            let waits = u64::from(queued && repair.is_some());
+            let after = rig.agents.receiver.counters();
+            assert_eq!(after.path_queued, before.path_queued + waits, "{case}");
+            let refusal = control_frames(&Control::NakReply(NakReply::answering(
+                &nak,
+                NakReplyReason::RangeUnavailable {
+                    lowest_retained: u64::from(ENC_HOLE + ENC_HOLE_LENGTH),
+                },
+            )));
+            enc_inject(&mut rig, b, &next_epoch(&data, refusal, 0));
+            let whole = repair == Some(96);
+            let promoted = (epochs.0, epochs.1 + 1);
+            assert_eq!(
+                rig.agents.receiver.role.enc_epochs(slot),
+                Some(if whole { epochs } else { promoted }),
+                "{case}"
+            );
+            for _ in 0..5 {
+                rig.round(true);
+            }
+            let closed = rig.agents.receiver.counters().images_closed_unrecoverable;
+            assert_eq!(closed, u64::from(!whole), "{case}");
+            assert_eq!(rig.agents.receiver.role.has_image(slot), whole, "{case}");
+        }
+    }
+}
+
 /// `frames` sealed as `record` was, under its context's next `party_epoch`
 /// at `seq`.
 fn next_epoch(record: &crate::wire_enc::SealedRecord, frames: Vec<u8>, seq: u64) -> Vec<u8> {
@@ -13189,19 +13705,18 @@ fn a_next_epoch_nak_reply_echoing_no_outstanding_nak_marks_nothing() {
     let epochs = rig.agents.receiver.role.enc_epochs(slot);
     let before = refused(&rig);
     let unmatched_before = unmatched(&rig);
-    inject(&mut rig, &next_epoch(&data, reply(0, 64), 0));
+    let start = u64::from(ENC_HOLE);
+    inject(
+        &mut rig,
+        &next_epoch(&data, reply(start, ENC_HOLE_LENGTH), 0),
+    );
     assert_eq!(
         rig.agents.receiver.role.enc_epochs(slot),
         epochs,
         "none outstanding"
     );
-    let nak = rig
-        .agents
-        .receiver
-        .role
-        .awaited_nak(slot, 0, 64, rig.now)
-        .unwrap();
-    inject(&mut rig, &next_epoch(&data, reply(0, 32), 0));
+    let nak = enc_hole(&mut rig, b, slot, &data);
+    inject(&mut rig, &next_epoch(&data, reply(start, 32), 0));
     assert_eq!(
         rig.agents.receiver.role.enc_epochs(slot),
         epochs,
@@ -13218,7 +13733,10 @@ fn a_next_epoch_nak_reply_echoing_no_outstanding_nak_marks_nothing() {
         promoted,
         "the echo opens: its sequence was never marked"
     );
-    inject(&mut rig, &next_epoch(&data, reply(0, 64), 1));
+    inject(
+        &mut rig,
+        &next_epoch(&data, reply(start, ENC_HOLE_LENGTH), 1),
+    );
     assert_eq!(refused(&rig), before + 3, "answered: no longer outstanding");
     // Each refusal is an unmatched reply of the repair state too: the
     // genuine late echo of a NAK a repair already answered (R4 under

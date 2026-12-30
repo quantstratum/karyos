@@ -723,7 +723,8 @@ mod tests {
     /// Whether process `pid` has ended: it is gone, or a zombie nobody has
     /// reaped yet, which a host with no reaper for orphans keeps. A check
     /// only, which signals nothing; a state it cannot read fails the test.
-    /// On Linux only a stat that is not there is a process gone.
+    /// On Linux only a stat that is not there, or whose process goes while it
+    /// is read, is a process gone.
     fn ended(pid: &str) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -735,6 +736,8 @@ mod tests {
                     rest.starts_with('Z')
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                // Reaped between the open and the read (ESRCH).
+                Err(error) if error.raw_os_error() == Some(3) => true,
                 Err(error) => panic!("the state of process {pid} cannot be read: {error}"),
             }
         }
@@ -863,15 +866,51 @@ mod tests {
         let past = format!("{at_limit} ");
         assert_eq!(answer(past.as_bytes()), None);
     }
-    /// Waits for `reaper` to finish, at most ten seconds.
-    fn finished(reaper: std::thread::JoinHandle<()>) {
-        let start = Instant::now();
-        while !reaper.is_finished() && start.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(20));
+    /// The seconds the helpers of a replaced request live: far above
+    /// [`CLEANUP_BOUND`], so a cleanup that waits for one to end by itself is
+    /// past that bound.
+    const HOLDER_SECONDS: u32 = 60;
+
+    /// The most a cleanup may take, from the replacement of its request until
+    /// the group is gone: far above a busy host's delays.
+    const CLEANUP_BOUND: Duration = Duration::from_secs(10);
+
+    /// Waits until the request that `signer` replaced at `asked` has been
+    /// cleaned up and process `member` of its group has ended, all within
+    /// [`CLEANUP_BOUND`] of `asked`. On a busy host its reaper can have finished before `sign` looked at
+    /// it: `sign` has then dropped the reaper and started the replacement
+    /// (karyos#1771). A reaper that could not start is asked for again.
+    fn cleaned_up(signer: &mut CommandSigner, asked: Instant, member: &str) {
+        let within = |done: &mut dyn FnMut() -> bool| {
+            loop {
+                // Read before the check: what is done late does not count.
+                let late = asked.elapsed() >= CLEANUP_BOUND;
+                if late || done() {
+                    return !late;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let taken = within(&mut || {
+            signer.retry_retire();
+            signer.retiring.is_none()
+        });
+        assert!(taken, "no reaper took the request");
+        if let Some(reaper) = signer.reaper.take() {
+            let finished = within(&mut || reaper.is_finished());
+            assert!(finished, "the cleanup did not finish");
+            reaper.join().unwrap();
         }
-        assert!(reaper.is_finished(), "the cleanup did not finish");
-        reaper.join().unwrap();
+        assert!(
+            within(&mut || ended(member)),
+            "a member of the group still runs"
+        );
     }
+
+    /// The most the asking thread may take to replace a request: far above a
+    /// busy host's delays, and far below what a helper still has to live,
+    /// which is how long an asker that waited for it would take.
+    const ASKER_BOUND: Duration = Duration::from_secs(5);
 
     /// A wrapper that signs `other`'s bytes at once and, for any other
     /// head, writes its pid to `pid` and runs `hold` holding its output.
@@ -906,8 +945,7 @@ mod tests {
     /// own child keeps its output open is ended with its whole process
     /// group, off the asking thread, within a bound, and a replacement
     /// request then signs. Nothing here depends on the host reaping
-    /// orphans: the test asserts the cleanup finished and the next request
-    /// ran, not that no zombie of the group remains.
+    /// orphans: a member of the group left as a zombie counts as ended.
     #[test]
     fn a_wrapper_whose_child_holds_the_output_is_ended_with_its_group() {
         let dir = dir("group");
@@ -916,20 +954,22 @@ mod tests {
             counter: 4,
             ..head()
         };
-        let hold = format!("sleep {HELPER_SECONDS} &\nsleep {HELPER_SECONDS}");
+        let member = dir.join("member");
+        let hold = format!(
+            "sleep {HOLDER_SECONDS} &\necho $! > {}\nsleep {HOLDER_SECONDS}",
+            member.display()
+        );
         let program = wrapper(&dir, &pid, &other, &hold);
         let mut signer = CommandSigner::new(program, &[3; 32]);
         assert_eq!(signer.sign(&head()), Err(SignerUnavailable));
         let _ = wait_for(&pid);
+        let member = wait_for(&member);
         // Another head replaces the request: the asking thread returns at
         // once, and the reaper ends the group.
         let asked = Instant::now();
         assert_eq!(signer.sign(&other), Err(SignerUnavailable));
-        assert!(
-            asked.elapsed() < Duration::from_secs(1),
-            "the asker blocked"
-        );
-        finished(signer.reaper.take().unwrap());
+        assert!(asked.elapsed() < ASKER_BOUND, "the asker blocked");
+        cleaned_up(&mut signer, asked, &member);
         // The replacement starts and signs.
         let start = Instant::now();
         let signed = loop {
@@ -957,6 +997,7 @@ mod tests {
         let dir = dir("escaped");
         let pid = dir.join("pid");
         let escaped = dir.join("escaped");
+        let member = dir.join("member");
         let other = ChainHead {
             counter: 4,
             ..head()
@@ -964,16 +1005,22 @@ mod tests {
         // The escaped descendant is outside every group the test or the
         // signer holds, so nothing signals it: it ends by its own bound.
         let hold = format!(
-            "perl -e 'use POSIX; POSIX::setsid(); open(my $f, \">\", \"{}\"); print $f \"$$\\n\"; close $f; exec \"sleep\", \"{HELPER_SECONDS}\"' &\nsleep {HELPER_SECONDS}",
-            escaped.display()
+            "perl -e 'use POSIX; POSIX::setsid(); open(my $f, \">\", \"{}\"); print $f \"$$\\n\"; close $f; exec \"sleep\", \"{HOLDER_SECONDS}\"' &\nsleep {HOLDER_SECONDS} &\necho $! > {}\nwait",
+            escaped.display(),
+            member.display()
         );
         let program = wrapper(&dir, &pid, &other, &hold);
         let mut signer = CommandSigner::new(program, &[3; 32]);
         assert_eq!(signer.sign(&head()), Err(SignerUnavailable));
         let _ = wait_for(&pid);
-        let _ = wait_for(&escaped);
+        let escaped = wait_for(&escaped);
+        let member = wait_for(&member);
+        let asked = Instant::now();
         assert_eq!(signer.sign(&other), Err(SignerUnavailable));
-        finished(signer.reaper.take().unwrap());
+        assert!(asked.elapsed() < ASKER_BOUND, "the asker blocked");
+        cleaned_up(&mut signer, asked, &member);
+        // The cleanup did not wait for it: it still holds the output.
+        assert!(!ended(&escaped), "the escaped process ended first");
         let start = Instant::now();
         let signed = loop {
             match signer.sign(&other) {

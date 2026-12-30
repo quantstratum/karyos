@@ -819,10 +819,12 @@ karyos-admission-stub --dir <directory> --mode refuse
 karyos-admission-stub --dir <directory> --mode version
 ```
 
-It waits until each directory's admission socket exists, and stops the
-stubs after the scenarios. Linux only, as the admission socket is; a
-runner elsewhere, or one without the provisioning, declares the feature
-absent.
+It waits until each directory's admission socket accepts a connection,
+which it closes at once, and stops the stubs after the scenarios. That
+the socket's file exists is not enough: the stub binds the socket before
+it listens, and refuses a connection in between. Linux only, as the
+admission socket is; a runner elsewhere, or one without the provisioning,
+declares the feature absent.
 
 ### Fault hook
 
