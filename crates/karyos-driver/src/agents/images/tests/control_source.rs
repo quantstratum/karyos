@@ -427,6 +427,42 @@ fn a_declared_path_keeps_the_image_of_a_lost_control_endpoint() {
     assert!(sources(&mut rig).contains(&at(&rig, b2)));
 }
 
+/// Once the subscription of that declared path is gone too, before the loss or after
+/// it, the image ends at once, and the subscription that stays gets a new one.
+#[test]
+fn an_unsubscribed_declared_path_keeps_no_image_of_a_lost_control_endpoint() {
+    for goes_first in [true, false] {
+        let (mut rig, _b) = Rig::new(Setup {
+            alias_quarantine: Some(50 * MS),
+            ..plain()
+        });
+        let slot = established(&mut rig);
+        let b2 = rig.second_path(&declared(), announce(65_536), None);
+        rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+        let _ = sources(&mut rig);
+        let _ = fail_control(&mut rig);
+        let failed = rig.solicit.unwrap();
+        if goes_first {
+            rig.unsubscribe(b2);
+            rig.round(true);
+            assert!(rig.agents.receiver.role.has_image(slot), "it can recover");
+            tell(&mut rig, failed, ControlNews::Lost);
+        } else {
+            tell(&mut rig, failed, ControlNews::Lost);
+            assert!(rig.agents.receiver.role.has_image(slot), "it has a path");
+            rig.unsubscribe(b2);
+        }
+        for _ in 0..3 {
+            rig.round(true);
+        }
+        let counters = rig.agents.receiver.counters();
+        assert_eq!(counters.images_closed_control_lost, 1, "{goes_first}");
+        let before = installed(&rig);
+        let _ = replace_control(&mut rig, SocketAddr::from(([127, 0, 0, 1], 0)));
+        rig.until(true, |rig| installed(rig) > before);
+    }
+}
+
 /// DATA names no publication, so the SOLICIT it causes goes out, and the ANSWER
 /// decides: that of the image whose control endpoint is lost is refused, once per
 /// holdoff, and that of another publisher on the alias gets its image.

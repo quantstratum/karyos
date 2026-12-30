@@ -336,15 +336,32 @@ impl<T: StreamTerms> ReceiverRole<T> {
                     Self::mark_path_lost(&mut self.images, slot, path);
                 }
             }
-            if self.sessions.paths().live(slot) == 0
-                && let Some(image) = self.images.get_mut(index)
-                && image.closing.is_none()
-            {
-                image.closing = Some(CloseReason::ControlLost);
-                ended = ended.saturating_add(1);
-            }
+            ended = ended.saturating_add(u32::from(self.end_without_path(index)));
         }
         ended
+    }
+
+    /// Ends the image at `index` if its control endpoint is lost and no path that
+    /// a subscription still holds is left. Returns whether it ends now.
+    fn end_without_path(&mut self, index: usize) -> bool {
+        let Some(image) = self.images.get_mut(index) else {
+            return false;
+        };
+        if image.source != Source::Lost || image.closing.is_some() {
+            return false;
+        }
+        let paths = self.sessions.paths();
+        let held = (0..image.own_route.len()).any(|path| {
+            paths.key(image.slot, path).is_some_and(|key| {
+                let of = (key.endpoint, key.alias.stream_id);
+                let mut subscribed = self.subscriptions.iter();
+                subscribed.any(|(endpoint, stream, ..)| (*endpoint, *stream) == of)
+            })
+        });
+        if !held {
+            image.closing = Some(CloseReason::ControlLost);
+        }
+        !held
     }
 
     /// After a subscription went: a control endpoint that no other names is
@@ -366,6 +383,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
             {
                 let _ = self.control_lost(control);
             }
+            // The subscription that went can have held the last path.
+            let _ = self.end_without_path(index);
         }
     }
 }
