@@ -468,7 +468,9 @@ fn capability_names_are_closed_in_v1_and_extensible() {
             "journal-history",
             "journal-append",
             "cluster-view",
-            "trace-calibrations"
+            "trace-calibrations",
+            "cluster-state",
+            "archive-state"
         ]
     );
     let known = Capability {

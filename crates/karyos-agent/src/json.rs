@@ -32,6 +32,10 @@ use crate::api::{
 use crate::api::{ExportJournal, ExportLoss, ExportPage, ExportRefusal};
 use crate::api::{RecordingRetention, RetentionView};
 
+mod state;
+
+pub use state::{archive_state, archive_state_refusal, cluster_state};
+
 /// A JSON value being written into a string.
 struct Out<'a>(&'a mut String);
 

@@ -502,8 +502,8 @@ fn an_outstanding_close_survives_recovery_and_deregistration() {
     assert_eq!(pending, [(1, 3, 100), (2, 5, 100), (3, 5, 200)]);
     managed.deregistered(3);
     let _ = recovered(&word, &mut managed, 9, 1_000);
-    // Sender 1 acknowledged; 2 did not; 3 is gone and stays pending.
-    managed.resolve_outstanding(|sender, _| sender != 2);
+    // Sender 1 acknowledged; 2 did not; 3 is gone, and its work is not settled.
+    managed.resolve_outstanding(|sender, _| sender == 1);
     let report = managed.report(2, 250, Overruns::default());
     let left: Vec<_> = report
         .pending
@@ -526,6 +526,10 @@ fn an_outstanding_close_survives_recovery_and_deregistration() {
         })
     );
     assert_eq!(report.token, Some(9));
+    // Settled since: its mark does not keep it.
+    managed.resolve_outstanding(|sender, _| sender == 3);
+    let left: Vec<_> = managed.outstanding().iter().map(|p| p.sender).collect();
+    assert_eq!(left, [2]);
 }
 
 /// #1322 review: two breaches noted between two records leave the first

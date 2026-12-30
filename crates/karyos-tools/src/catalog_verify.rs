@@ -24,7 +24,17 @@
 //! `untrusted_evidence`. Each `--anchors LOCATION=DIR` adds the operator
 //! export store in DIR, which the operator identifies by its location
 //! digest outside the export: an anchor counts only if it names that
-//! location. Exit status: 0 when nothing is inconsistent, 1 when a range,
+//! location.
+//!
+//! A sealed range is shown with the counter of its seal record (`seal`) and
+//! the digest of that record (`seal_digest`): 64 lower case hex digits, the
+//! value the next record of the journal carries as its previous digest. It is
+//! the digest of the record, not that of the bytes it seals. A range with no
+//! seal has `null` for both in JSON and neither in the text. The digest is
+//! that of the record as read, and no verdict: an `inconsistent` range has one
+//! too, and only the outcome says what it is worth.
+//!
+//! Exit status: 0 when nothing is inconsistent, 1 when a range,
 //! the journal or the copy catalog is, 2 for an error, including a report
 //! that could not be written.
 
@@ -78,7 +88,12 @@ Usage: karyos-catalog verify <dir> [--trust FILE] [--anchors HEX=DIR]...
                  unverifiable (C-EXTRACT). A range with no surviving
                  seal is unsealed, or inconsistent when a trusted signed
                  head, an anchor or a break in the chain proves that the
-                 journal lost records
+                 journal lost records. A sealed range shows its seal
+                 record: seal, its counter, and seal_digest, the
+                 SHA-256 digest of the record in 64 lower case hex
+                 digits, which the next record carries as its previous
+                 digest. It is not the digest of the sealed bytes, and
+                 no verdict: an inconsistent range has one too
   --trust FILE   the trust supplied outside the export: lines
                  `archive HEX`, `authority HEX`, `journal N`,
                  `time-journal N`, `local HEX`, `anchors HEX`; without
@@ -1898,6 +1913,9 @@ pub fn text(verification: &Verification, annotations: &Annotations) -> String {
         if let Some(counter) = range.counter {
             let _ = write!(out, " seal={counter}");
         }
+        if let Some(digest) = &range.seal_digest {
+            let _ = write!(out, " seal_digest={}", digest_hex(digest));
+        }
         if annotations.at_recovery(range) {
             out.push_str(" sealed_at_recovery");
         }
@@ -1979,11 +1997,15 @@ pub fn json(verification: &Verification, annotations: &Annotations) -> String {
             .map_or_else(|| "null".to_owned(), |text| format!("\"{text}\""));
         let _ = write!(
             out,
-            "{{\"recording\":{},\"start\":{},\"end\":{},\"seal\":{},\"outcome\":\"{}\",\"reasons\":[{}],\"first_inconsistent\":{},\"unverifiable\":{},\"statement\":{},\"residency\":\"{}\",\"offload_record\":{},\"sealed_at_recovery\":{}}}",
+            "{{\"recording\":{},\"start\":{},\"end\":{},\"seal\":{},\"seal_digest\":{},\"outcome\":\"{}\",\"reasons\":[{}],\"first_inconsistent\":{},\"unverifiable\":{},\"statement\":{},\"residency\":\"{}\",\"offload_record\":{},\"sealed_at_recovery\":{}}}",
             range.recording,
             range.start,
             range.end,
             option(range.counter),
+            range.seal_digest.as_ref().map_or_else(
+                || "null".to_owned(),
+                |digest| format!("\"{}\"", digest_hex(digest))
+            ),
             range.outcome.name(),
             reasons.join(","),
             option(range.first_inconsistent),
@@ -2190,8 +2212,9 @@ const fn enforcement_name(enforcement: Enforcement) -> &'static str {
     }
 }
 
-fn location_hex(location: &[u8; 32]) -> String {
-    location
+/// A digest as 64 lower case hex digits.
+fn digest_hex(digest: &[u8; 32]) -> String {
+    digest
         .iter()
         .fold(String::with_capacity(64), |mut out, byte| {
             let _ = write!(out, "{byte:02x}");
@@ -2210,7 +2233,7 @@ pub fn copies_text(report: &CopyReport) -> String {
             copy.recording,
             copy.start,
             copy.end,
-            location_hex(&copy.location),
+            digest_hex(&copy.location),
             state_name(copy.state),
             enforcement_name(copy.enforcement),
             observed.name()
@@ -2242,7 +2265,7 @@ pub fn copies_json(report: &CopyReport) -> String {
                 copy.recording,
                 copy.start,
                 copy.end,
-                location_hex(&copy.location),
+                digest_hex(&copy.location),
                 state_name(copy.state),
                 enforcement_name(copy.enforcement),
                 observed.name(),

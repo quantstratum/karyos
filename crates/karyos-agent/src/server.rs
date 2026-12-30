@@ -125,6 +125,16 @@
 //!   O(journals) and O(counter cells) a request. An unknown `DIR` is
 //!   `{"error":"unknown driver"}`, one not attached yet `{"error":"driver
 //!   unavailable"}`.
+//! - **The state of a Cluster and of an Archive (karyos#1767,
+//!   karyos#1768).** `cluster-state CLUSTER` answers
+//!   [`json::cluster_state`] and `archive-state DIR`
+//!   [`json::archive_state`], for every role: what the last refresh or
+//!   listing read, each group `{"state":"reported",...}` or
+//!   `{"state":"unavailable","reason":R}` and an unknown value `null`,
+//!   never 0. They change no other answer. A Cluster whose gateway reports
+//!   no state and an Archive not read yet are `{"error":"state
+//!   unavailable"}`; a driver without an Archive is `{"error":"no
+//!   archive"}`.
 //! - **A product service's records (R-CORE-42, karyos#773).**
 //!   `journal-append request|outcome durable|ordinary OPID SERVICE COMMAND
 //!   VALUE CORRELATION [REASON]` and `journal-import RECORDING INTERVAL TIME
@@ -680,6 +690,11 @@ pub enum Served {
     RateLimits,
     /// A Cluster's replication view (karyos#703).
     ClusterView,
+    /// A Cluster's snapshot, standby, version and upgrade state
+    /// (karyos#1767).
+    ClusterState,
+    /// An Archive's state (karyos#1768).
+    ArchiveState,
     /// A join registry entry written: put or retired (karyos#736).
     Registered,
     /// A join registry read: an entry or a page.
@@ -1189,6 +1204,22 @@ impl Server {
                 ),
                 Err(refusal) => (json::view_refusal(refusal), Served::Refused),
             },
+            // Every role reads the state of a Cluster and of an Archive
+            // (karyos#1767, karyos#1768).
+            (Some(_), Request::ClusterState { cluster }) => match agent.cluster_state(cluster) {
+                Ok((state, read_ns)) => (
+                    json::cluster_state(cluster, state, read_ns),
+                    Served::ClusterState,
+                ),
+                Err(refusal) => (json::view_refusal(refusal), Served::Refused),
+            },
+            (Some(_), Request::ArchiveState { dir }) => match agent.archive_state(Path::new(dir)) {
+                Ok((state, read_ns)) => (
+                    json::archive_state(Path::new(dir), &state, read_ns),
+                    Served::ArchiveState,
+                ),
+                Err(refusal) => (json::archive_state_refusal(refusal), Served::Refused),
+            },
             (Some(_), Request::RateLimits { dir }) => match agent.rate_limits(Path::new(dir)) {
                 Ok(read) => (json::rate_limits(&read), Served::RateLimits),
                 Err(answer) => (json::guard_answer(&answer), Served::Refused),
@@ -1476,6 +1507,14 @@ enum Request<'a> {
     /// `cluster-view CLUSTER` (karyos#703).
     ClusterView {
         cluster: &'a str,
+    },
+    /// `cluster-state CLUSTER` (karyos#1767).
+    ClusterState {
+        cluster: &'a str,
+    },
+    /// `archive-state DIR` (karyos#1768).
+    ArchiveState {
+        dir: &'a str,
     },
     /// `journal-append ...` and `journal-import ...` (R-CORE-42,
     /// karyos#773; [`crate::product`]).
@@ -1828,6 +1867,15 @@ fn request(rest: &str) -> Option<Request<'_>> {
             Some(Request::ClusterView { cluster: arguments })
         }
         "cluster-view" => Some(Request::BadArguments("cluster-view")),
+        "cluster-state" if crate::cluster_admin::valid_name(arguments) => {
+            Some(Request::ClusterState { cluster: arguments })
+        }
+        "cluster-state" => Some(Request::BadArguments("cluster-state")),
+        // One directory, which holds no space (karyos#1768).
+        "archive-state" if arguments.is_empty() || arguments.contains(' ') => {
+            Some(Request::BadArguments("archive-state"))
+        }
+        "archive-state" => Some(Request::ArchiveState { dir: arguments }),
         // `journal-history [RECORDING POSITION [COUNT]]` (R-CORE-14): a
         // count of 0 or above HISTORY_MAX is a bad argument.
         // A product service's records (R-CORE-42, karyos#773): the
@@ -2637,6 +2685,29 @@ mod tests {
             ("KARYOS-AGENT 1 clocks /run/a 1\n", "clocks"),
             ("KARYOS-AGENT 1 rate-limits\n", "rate-limits"),
             ("KARYOS-AGENT 1 rate-limits  /run/a\n", "rate-limits"),
+        ] {
+            assert_eq!(parse(line), Request::BadArguments(name), "{line}");
+        }
+    }
+
+    /// karyos#1767 and karyos#1768: one Cluster name, one directory;
+    /// anything else is the request's own typed error.
+    #[test]
+    fn state_requests_take_one_name_or_one_directory() {
+        assert_eq!(
+            parse("KARYOS-AGENT 1 cluster-state seq\n"),
+            Request::ClusterState { cluster: "seq" }
+        );
+        assert_eq!(
+            parse("KARYOS-AGENT 1 archive-state /run/a\n"),
+            Request::ArchiveState { dir: "/run/a" }
+        );
+        for (line, name) in [
+            ("KARYOS-AGENT 1 cluster-state\n", "cluster-state"),
+            ("KARYOS-AGENT 1 cluster-state a b\n", "cluster-state"),
+            ("KARYOS-AGENT 1 cluster-state SEQ\n", "cluster-state"),
+            ("KARYOS-AGENT 1 archive-state\n", "archive-state"),
+            ("KARYOS-AGENT 1 archive-state /run/a 1\n", "archive-state"),
         ] {
             assert_eq!(parse(line), Request::BadArguments(name), "{line}");
         }

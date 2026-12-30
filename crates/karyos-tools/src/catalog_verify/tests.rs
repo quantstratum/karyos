@@ -200,6 +200,50 @@ fn full(archive: &Archive, json: bool) -> (u8, String, String) {
     )
 }
 
+/// What the text says of a range under the seal `counter` of the journal in `dir`.
+fn seal(dir: &Path, counter: u64) -> String {
+    let records = open_journal(dir).records().unwrap();
+    let record = &records[usize::try_from(counter).unwrap()];
+    format!("seal={counter} seal_digest={}", hex(&record.digest()))
+}
+
+#[test]
+fn verify_shows_the_digest_of_each_seal_as_the_next_record_carries_it() {
+    let archive = archive("seal-digest");
+    let records = open_journal(&archive.dir()).records().unwrap();
+    let (_, out, _) = full(&archive, false);
+    let (_, json_out, _) = full(&archive, true);
+    let lines: Vec<&str> = out.lines().collect();
+    for index in 0..6 {
+        let record = &records[index + 1];
+        let shown = hex(&record.digest());
+        assert_eq!(shown.len(), 64);
+        assert_ne!(record.digest(), record.content);
+        if let Some(next) = records.get(index + 2) {
+            assert_eq!(shown, hex(&next.previous));
+        }
+        let counter = record.counter;
+        assert!(
+            lines[index].contains(&format!(" seal={counter} seal_digest={shown}")),
+            "{out}"
+        );
+        let object = format!(
+            "{{\"recording\":3,\"start\":{},\"end\":{},\"seal\":{counter},\
+             \"seal_digest\":\"{shown}\",\"outcome\":",
+            record.start, record.end
+        );
+        assert!(json_out.contains(&object), "{object}:\n{json_out}");
+    }
+    // A range with no seal: nothing in the text, `null` in JSON.
+    assert_eq!(lines[6], "recording 3 [48, 52) unsealed unverifiable");
+    assert!(
+        json_out.contains(
+            "\"start\":48,\"end\":52,\"seal\":null,\"seal_digest\":null,\"outcome\":\"unsealed\""
+        ),
+        "{json_out}"
+    );
+}
+
 #[test]
 fn verify_reports_verified_beyond_anchor_and_unsealed_ranges() {
     let archive = archive("outcomes");
@@ -207,7 +251,10 @@ fn verify_reports_verified_beyond_anchor_and_unsealed_ranges() {
     assert_eq!((status, err.as_str()), (0, ""), "{out}");
     let lines: Vec<&str> = out.lines().collect();
     assert!(
-        lines[0].starts_with("recording 3 [0, 8) verified seal=1: tamper evident"),
+        lines[0].starts_with(&format!(
+            "recording 3 [0, 8) verified {}: tamper evident",
+            seal(&archive.dir(), 1)
+        )),
         "{out}"
     );
     assert!(
@@ -216,7 +263,10 @@ fn verify_reports_verified_beyond_anchor_and_unsealed_ranges() {
     );
     assert_eq!(
         lines[4],
-        "recording 3 [32, 40) beyond_anchor seal=5 reasons=no_anchor unverifiable"
+        format!(
+            "recording 3 [32, 40) beyond_anchor {} reasons=no_anchor unverifiable",
+            seal(&archive.dir(), 5)
+        )
     );
     assert_eq!(lines[6], "recording 3 [48, 52) unsealed unverifiable");
     assert_eq!(
@@ -272,9 +322,10 @@ fn verify_finds_an_altered_byte_on_disk() {
     // from that range on, while the ranges before it still verify.
     assert!(out.contains("recording 3 [8, 16) verified seal=2"), "{out}");
     assert!(
-        out.contains(
-            "recording 3 [16, 24) inconsistent seal=3 reasons=shortened_index first_inconsistent=3 unverifiable"
-        ),
+        out.contains(&format!(
+            "recording 3 [16, 24) inconsistent {} reasons=shortened_index first_inconsistent=3 unverifiable",
+            seal(&archive.dir(), 3)
+        )),
         "{out}"
     );
 }
@@ -326,12 +377,14 @@ fn verify_reports_a_seal_larger_than_its_recording_without_reading_it() {
             [0; 32],
         )
         .unwrap();
+    drop(journal);
     let (status, out, _) = full(&archive, false);
     assert_eq!(status, EXIT_INCONSISTENT);
     assert!(
         out.contains(&format!(
-            "recording 3 [48, {}) inconsistent seal=7 reasons=shortened_index",
-            u64::MAX / 2
+            "recording 3 [48, {}) inconsistent {} reasons=shortened_index",
+            u64::MAX / 2,
+            seal(&archive.dir(), 7)
         )),
         "{out}"
     );
@@ -888,7 +941,7 @@ fn verify_names_the_recorded_loss_that_left_a_range_unsealed() {
         assert_eq!(status, EXIT_INCONSISTENT, "{pass}: {json_out}{err}");
         let unsealed = |recording: u64, start: u64, end: u64, statement: &str| {
             format!(
-                "{{\"recording\":{recording},\"start\":{start},\"end\":{end},\"seal\":null,\
+                "{{\"recording\":{recording},\"start\":{start},\"end\":{end},\"seal\":null,\"seal_digest\":null,\
                  \"outcome\":\"unsealed\",\"reasons\":[],\"first_inconsistent\":null,\
                  \"unverifiable\":true,\"statement\":{statement},"
             )
@@ -1469,7 +1522,7 @@ fn verify_names_the_bytes_between_what_it_could_read_and_the_recorded_stop() {
         let (json_status, json_out, err) = run(&[&dir], &["--json"]);
         assert_eq!(json_status, status, "{name}: {err}");
         let object = format!(
-            "{{\"recording\":{id},\"start\":{from},\"end\":12288,\"seal\":null,\
+            "{{\"recording\":{id},\"start\":{from},\"end\":12288,\"seal\":null,\"seal_digest\":null,\
              \"outcome\":\"unsealed\",\"reasons\":[],\"first_inconsistent\":null,\
              \"unverifiable\":true,\"statement\":\"{statement}\",\"residency\":\"local\",\
              \"offload_record\":null,\"sealed_at_recovery\":false}}"
@@ -1743,7 +1796,7 @@ fn verify_keeps_the_notes_on_ranges_whose_seals_were_cut_off() {
             )]
         );
         let object = format!(
-            "{{\"recording\":{recording},\"start\":0,\"end\":{end},\"seal\":null,\
+            "{{\"recording\":{recording},\"start\":0,\"end\":{end},\"seal\":null,\"seal_digest\":null,\
              \"outcome\":\"inconsistent\",\"reasons\":[\"corruption\",\"missing_evidence\"],\
              \"first_inconsistent\":1,\"unverifiable\":true,\"statement\":\"{note}\","
         );
@@ -1823,7 +1876,8 @@ fn verify_reports_recovery_seals_verified_and_beyond_anchor_under_trust() {
     // The run's seal: verified, unmarked.
     assert!(
         of_first[0].starts_with(&format!(
-            "recording {first} [0, 4096) verified seal=1: tamper"
+            "recording {first} [0, 4096) verified {}: tamper",
+            seal(&dir, 1)
         )),
         "{out}"
     );
@@ -1834,7 +1888,8 @@ fn verify_reports_recovery_seals_verified_and_beyond_anchor_under_trust() {
         assert_eq!(
             *line,
             format!(
-                "recording {first} {range} verified seal={counter} sealed_at_recovery: {}",
+                "recording {first} {range} verified {} sealed_at_recovery: {}",
+                seal(&dir, counter),
                 karyos_archive::integrity::verify::VERIFIED_STATEMENT
             )
         );
@@ -1842,9 +1897,9 @@ fn verify_reports_recovery_seals_verified_and_beyond_anchor_under_trust() {
     assert_eq!(
         lines_of(&out, second),
         [format!(
-            "recording {second} [0, 8192) beyond_anchor seal={} sealed_at_recovery \
+            "recording {second} [0, 8192) beyond_anchor {} sealed_at_recovery \
              reasons=no_anchor unverifiable",
-            recovery[2]
+            seal(&dir, recovery[2])
         )]
     );
     drop(archive);

@@ -25,14 +25,14 @@ use karyos_cluster::consensus::{AppendOutcome, Exhausted, LAN_DEDICATED, Message
 use karyos_cluster::custom::Message;
 use karyos_cluster::driver::{ConsensusCore as _, Limits, NodeId};
 use karyos_cluster::node::{Delivery, Outbox, TimedConfig, TimedMessage, TimedNode};
-use karyos_cluster::output::{ClientMessage, Lost, NodeOutput, OutputSizes};
-use karyos_cluster::peer_codec::{ForwardRegister, PeerMessage, encode_frame};
+use karyos_cluster::output::{Lost, NodeOutput, OutputSizes};
 use karyos_cluster::peer_codec::{
     FrameError, LARGEST_FRAME, LEAST_LARGEST_FRAME, MAX_ENTRIES, MAX_TAIL, Token,
 };
+use karyos_cluster::peer_codec::{PeerMessage, SnapshotStatus, TransferState, encode_frame};
 use karyos_cluster::persistent::{
-    ClientError, DeliverError, OutputPart, OutputTooSmall, PersistentConfig, PersistentNode,
-    ReceiveError, Refused,
+    ClientError, OutputPart, OutputTooSmall, PersistentConfig, PersistentNode, ReceiveError,
+    Refused,
 };
 use karyos_cluster::service::{ClusteredService, ContainerConfig, Context};
 use karyos_cluster::snapshot::SnapshotConfig;
@@ -123,6 +123,7 @@ fn config(id: NodeId, largest_frame: usize) -> PersistentConfig {
         snapshots: SnapshotConfig::default().with_every_entries(1 << 40),
         part_bytes: 64,
         parts: 1,
+        largest_snapshot: 1 << 30,
         output: OutputSizes::least(3, largest_frame).unwrap(),
     }
 }
@@ -466,11 +467,9 @@ fn an_output_that_is_never_cleared_forgets_nothing() {
 #[test]
 fn an_output_that_is_too_small_is_refused_by_each_call() {
     let least = OutputSizes::least(3, LEAST_LARGEST_FRAME).unwrap();
-    assert_eq!(least.peers, 199_199);
-    assert_eq!(
-        OutputSizes::least(5, LEAST_LARGEST_FRAME).unwrap().peers,
-        332_681
-    );
+    assert_eq!((least.peers, least.shared), (133_482, 65_717));
+    let of_five = OutputSizes::least(5, LEAST_LARGEST_FRAME).unwrap();
+    assert_eq!((of_five.peers, of_five.shared), (266_964, 65_717));
     assert_eq!(OutputSizes::least(5, usize::MAX / 5), None);
     let root = Root::new();
     let mut node = create(&root.dir("1"), &config(1, LEAST_LARGEST_FRAME));
@@ -495,8 +494,22 @@ fn an_output_that_is_too_small_is_refused_by_each_call() {
         node.register(u64::from(CLIENT), Token([1; 16]), &mut small),
         Err(ClientError::Output(refused))
     );
+    // The shared room is looked at too.
+    let mut shared = NodeOutput::try_new(OutputSizes {
+        shared: least.shared - 1,
+        ..least
+    })
+    .unwrap();
+    assert_eq!(
+        node.tick(sample(100 * MS), &mut shared),
+        Err(OutputTooSmall {
+            part: OutputPart::Shared,
+            bytes: least.shared - 1,
+            least: least.shared,
+        })
+    );
     assert_eq!(node.refused(), Refused::default());
-    assert!(small.peers().next().is_none() && small.clients().is_empty());
+    assert!(small.peers().next().is_none() && small.clients().next().is_none());
     // No time has passed: the next sample is the first.
     let mut output = NodeOutput::try_new(least).unwrap();
     let _ = node.tick(sample(100 * MS), &mut output).unwrap();
@@ -552,7 +565,7 @@ fn the_frames_are_the_messages_of_a_bare_node() {
         let mut inputs = std::mem::take(&mut waiting);
         inputs.push((0, 1, Delivery::Register));
         if step % 3 == 0 {
-            let request = Request::new(u64::from(CLIENT), 1, step, 0);
+            let request = Request::new(u64::from(CLIENT), 1, step, step);
             let command = vec![1; (step as usize * 37) % 3_000];
             inputs.push((CLIENT, 1, Delivery::Request { request, command }));
         }
@@ -675,18 +688,21 @@ fn a_refused_frame_changes_nothing_and_the_next_is_taken() {
         frame[at] ^= 2;
         frame
     };
-    let mut register = vec![0; 200];
+    let mut status = vec![0; 200];
     let length = encode_frame(
         CLUSTER,
         server(2),
-        &PeerMessage::ForwardRegister(ForwardRegister {
-            client: 9,
-            token: Token([1; 16]),
+        &PeerMessage::SnapshotStatus(SnapshotStatus {
+            transfer: 1,
+            term: 1,
+            base_index: 1,
+            base_term: 1,
+            state: TransferState::Receiving { next_offset: 0 },
         }),
-        &mut register,
+        &mut status,
     )
     .unwrap();
-    register.truncate(length);
+    status.truncate(length);
     let mut seen = Refused::default();
     let mut receive = |seen_at: NodeId, frame: &[u8], expect: Refused| {
         let result = node.receive(server(seen_at), frame, &mut output);
@@ -723,8 +739,8 @@ fn a_refused_frame_changes_nothing_and_the_next_is_taken() {
     seen.malformed += 1;
     let _ = receive(2, &good[..20], seen);
     seen.unserved += 1;
-    assert_eq!(receive(2, &register, seen), ReceiveError::Unserved);
-    assert!(output.peers().next().is_none() && output.clients().is_empty());
+    assert_eq!(receive(2, &status, seen), ReceiveError::Unserved);
+    assert!(output.peers().next().is_none() && output.clients().next().is_none());
     assert_eq!(node.node().core().unwrap().term(), 0);
 
     let _ = node.receive(server(2), &good, &mut output).unwrap();
@@ -740,16 +756,6 @@ fn a_refused_frame_changes_nothing_and_the_next_is_taken() {
     );
     assert!(answers.next().is_none());
     assert_eq!(node.refused(), seen);
-    // A core's message as a value is not taken any more.
-    let value = ClientMessage {
-        client: u64::from(CLIENT),
-        token: Token([1; 16]),
-        message: Delivery::Core(vote(2)),
-    };
-    assert_eq!(
-        node.deliver(server(2), &value, &mut output),
-        Err(DeliverError::Unserved)
-    );
     assert_eq!(node.node().core().unwrap().term(), 1);
 }
 

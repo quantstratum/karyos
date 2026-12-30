@@ -2513,6 +2513,12 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
             .and_then(data::Outbound::timed_counts)
     }
 
+    /// The parts of ended guard senders that it has room for (tests).
+    #[cfg(test)]
+    pub(crate) fn room_for_ends(&self) -> usize {
+        self.role.room_for_ends()
+    }
+
     /// Reads NAKs again after [`SenderAgent::ignore_naks`] (tests).
     #[cfg(test)]
     #[cfg_attr(
@@ -2807,6 +2813,16 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
     pub(crate) fn attach_cells(&mut self, sender: AgentCells, receiver: AgentCells) {
         self.sender.cells = sender;
         self.receiver.cells = receiver;
+    }
+
+    /// Makes room at the sender for the ends of `senders` guard senders (control path,
+    /// before the agents start).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::InvalidConfig`] when there is no memory for them.
+    pub(crate) fn reserve_ends(&mut self, senders: usize) -> Result<(), AgentError> {
+        self.sender.role.reserve_ends(senders)
     }
 
     /// Takes both agents' cells back (after a stop), for the conductor to
@@ -3495,6 +3511,13 @@ impl<B: Backend, T: StreamTerms> AgentRunner<B, T> {
             .filter(|thread| thread.state.load(Ordering::Acquire) == FAILED)
             .flat_map(|thread| thread.kinds.iter().copied())
             .collect()
+    }
+
+    /// Whether the thread of `agent` failed so far; without allocating, for every cycle.
+    pub(crate) fn has_failed(&self, agent: AgentKind) -> bool {
+        self.threads.iter().any(|thread| {
+            thread.state.load(Ordering::Acquire) == FAILED && thread.kinds.contains(&agent)
+        })
     }
 
     /// Stops both agents (DN-8): sets their stop flags, which no full ring

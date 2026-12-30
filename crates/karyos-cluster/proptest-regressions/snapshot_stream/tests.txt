@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e1bcd57bfd1b61e9770061108dbb9b05d69f2cbd95ac0188be083dbbb35bee7b # shrinks to mut sections = [], valid = true, change = Some((Index(0), 0)), piece = 1

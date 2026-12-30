@@ -37,6 +37,8 @@ use super::super::SenderRole;
 use super::{Halves, Rxs, alias, loopback, publication, sm_answer, sm_status};
 use crate::agents::test_backend::Os;
 
+mod ended;
+
 /// One message's aligned frame: its 32 byte header and 1000 bytes.
 const FRAME: u64 = 1056;
 

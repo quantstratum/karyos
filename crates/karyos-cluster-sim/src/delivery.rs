@@ -94,6 +94,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone> DeliveryServer<C, S> {
                 | NodeError::Backlog(_)
                 | NodeError::Membership(_)
                 | NodeError::Section { .. }
+                | NodeError::Guards { .. }
                 | NodeError::NotWhole { .. }),
             ) => {
                 panic!("a session table the harness can hold: {error:?}")

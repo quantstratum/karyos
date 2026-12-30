@@ -113,7 +113,7 @@ pub const DEFAULT_EVERY_BYTES: u64 = 256 << 20;
 /// writes more than the log it lets go.
 pub const LARGE_EVERY_BYTES: u64 = 1 << 30;
 
-const SECTION_MAGIC: [u8; 4] = *b"KRSN";
+pub(crate) const SECTION_MAGIC: [u8; 4] = *b"KRSN";
 /// The largest single write of a section's bytes: what a scan of the
 /// snapshot (A2's recovery checks, [`SnapshotReader`]) holds at once.
 pub const WRITE_CHUNK: usize = 64 * 1024;
@@ -1062,7 +1062,7 @@ impl SealedSnapshot {
 }
 
 /// A section's header, from its parts.
-fn header_of(kind: SectionKind, version: u64, length: u64) -> [u8; SECTION_HEADER] {
+pub(crate) fn header_of(kind: SectionKind, version: u64, length: u64) -> [u8; SECTION_HEADER] {
     let mut header = [0u8; SECTION_HEADER];
     let (magic, rest) = header.split_at_mut(4);
     magic.copy_from_slice(&SECTION_MAGIC);

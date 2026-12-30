@@ -619,7 +619,8 @@ pub enum DriverError {
         refusal: crate::guards::LaneRefusal,
     },
     /// Every sender slot of the guards' owner is taken
-    /// (`DriverConfig::max_guard_senders`).
+    /// (`DriverConfig::max_guard_senders`), by live senders or, twice as many, by
+    /// those and the ones that ended with work that is not settled.
     #[error("too many guard senders")]
     TooManyGuardSenders,
     /// Guard sender ids are exhausted; they are never reused.

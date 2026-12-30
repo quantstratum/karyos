@@ -364,6 +364,7 @@ fn the_agent_lists_the_archive_catalog_of_a_driver() {
     use karyos_archive::control::{
         ControlMessage, ControlResponse, RecordingDescriptor, RecordingState, ResponseCode,
     };
+    use karyos_archive::durable::DurabilityMessage;
     use karyos_archive::segment::Geometry;
     use karyos_archive::server::MAX_ANSWER;
     use karyos_client::{MessageLimit, OfferOutcome};
@@ -451,25 +452,45 @@ fn the_agent_lists_the_archive_catalog_of_a_driver() {
         channel: "karyos:ipc",
     };
     let mut out = vec![0u8; MAX_ANSWER];
-    let mut answer = |message: &ControlMessage<'_>, driver: &mut IpcDriver| {
-        let length = message.encode(&mut out).unwrap();
-        while !matches!(
-            answering.offer(&out[..length]),
-            Ok(OfferOutcome::Accepted { .. })
-        ) {
+    let mut offer = |bytes: &[u8], driver: &mut IpcDriver| {
+        while !matches!(answering.offer(bytes), Ok(OfferOutcome::Accepted { .. })) {
             let _ = driver.do_work().unwrap();
         }
+    };
+    let mut encoded = |message: &ControlMessage<'_>| {
+        let length = message.encode(&mut out).unwrap();
+        out[..length].to_vec()
     };
     let mut refused = false;
     let mut seen_refusal = false;
     let mut after_refusal = None;
+    // karyos#1768: the recording that still records is asked for its durable
+    // position after each listing; a stopped one is not.
+    let mut durable_asked: Vec<u64> = Vec::new();
+    let mut first = None;
+    let mut whole = None;
+    // The time of the state, its positions and its error.
+    let read = || {
+        let (state, read_ns) = agent.archive_state(&dir).ok()?;
+        let rows = state.recordings.reported().unwrap().rows();
+        let positions: Vec<_> = rows
+            .iter()
+            .map(|row| (row.recording_id, row.mode, row.written, row.durable))
+            .collect();
+        Some((read_ns, positions, state.last_error.clone()))
+    };
     let start = Instant::now();
-    let catalog = loop {
+    let failed = loop {
         assert!(start.elapsed() < Duration::from_secs(30), "no listing");
         let _ = driver.do_work().unwrap();
         let mut pages = Vec::new();
+        let mut queries = Vec::new();
         let _ = reading.poll(
             |bytes, _| {
+                if let Ok(DurabilityMessage::QueryDurable(query)) = DurabilityMessage::decode(bytes)
+                {
+                    queries.push(query);
+                }
                 if let Ok(ControlMessage::ListRecordings(list)) = ControlMessage::decode(bytes) {
                     pages.push((list.correlation_id, list.from_id, list.max_count));
                 }
@@ -478,15 +499,20 @@ fn the_agent_lists_the_archive_catalog_of_a_driver() {
         );
         for (correlation_id, from_id, max_count) in pages {
             // REVIEWER-02's P3-1 on #488: the first page is refused.
-            if !refused {
+            // So is each one once a whole state was seen.
+            if !refused || whole.is_some() {
                 refused = true;
-                answer(
-                    &ControlMessage::ControlResponse(ControlResponse {
+                // The last collection has ended before the agent lists again.
+                if whole.is_some() {
+                    whole = read();
+                }
+                offer(
+                    &encoded(&ControlMessage::ControlResponse(ControlResponse {
                         correlation_id,
                         id: 0,
                         code: ResponseCode::Error,
                         message: "catalog busy",
-                    }),
+                    })),
                     &mut driver,
                 );
                 continue;
@@ -497,31 +523,103 @@ fn the_agent_lists_the_archive_catalog_of_a_driver() {
                 .take(max_count.min(2) as usize)
                 .collect();
             for &id in &ids {
-                answer(
-                    &ControlMessage::RecordingDescriptor(descriptor(correlation_id, id)),
+                offer(
+                    &encoded(&ControlMessage::RecordingDescriptor(descriptor(
+                        correlation_id,
+                        id,
+                    ))),
                     &mut driver,
                 );
             }
-            answer(
-                &ControlMessage::ControlResponse(ControlResponse {
+            offer(
+                &encoded(&ControlMessage::ControlResponse(ControlResponse {
                     correlation_id,
                     id: ids.len() as u64,
                     code: ResponseCode::Ok,
                     message: "",
-                }),
+                })),
+                &mut driver,
+            );
+        }
+        for query in queries {
+            assert_eq!(query.recording_id, 3);
+            // Schema 4's answer (template 2, 54 bytes): it records, synced by
+            // segment.
+            let answer = |correlation_id: u64, written: u64, durable: u64| {
+                let mut message: Vec<u8> = [4u16, 2, 1, 42]
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .chain(54u32.to_le_bytes())
+                    .collect();
+                for field in [correlation_id, query.recording_id, 0, written, durable] {
+                    message.extend(field.to_le_bytes());
+                }
+                message.extend([1, 1]);
+                assert!(DurabilityMessage::decode(&message).is_ok());
+                message
+            };
+            if let Some(earlier) = durable_asked.last() {
+                // The sequence goes on, and a late answer to the last query is
+                // not taken for this one's.
+                assert!(query.correlation_id > *earlier, "{durable_asked:?}");
+                offer(&answer(*earlier, 1, 1), &mut driver);
+            } else {
+                // The listing is there and its state is not: the collection has
+                // not ended.
+                let view = agent.view();
+                assert_eq!(view.drivers[0].catalog.as_ref().unwrap().listings, 1);
+                assert_eq!(
+                    agent.archive_state(&dir),
+                    Err(karyos_agent::archive_state::StateRefusal::Unavailable)
+                );
+            }
+            // More was written since the listing, which says 4096.
+            let more = durable_asked.len() as u64;
+            durable_asked.push(query.correlation_id);
+            offer(
+                &answer(query.correlation_id, 5000 + more, 1024 + more),
                 &mut driver,
             );
         }
         let catalog = agent.view().drivers[0].catalog.clone().unwrap();
-        seen_refusal |= catalog
-            .last_error
-            .as_deref()
-            .is_some_and(|error| error.starts_with("refused"));
-        if catalog.listings > 0 {
-            break catalog;
+        if first.is_none() {
+            seen_refusal |= catalog
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("refused"));
+            if catalog.listings > 0 {
+                first = Some(catalog);
+            }
+        }
+        if let Some((read_ns, positions, error)) = read() {
+            assert!(read_ns > 0);
+            assert_eq!(
+                positions[..2],
+                [(1, None, 100, Some(100)), (2, None, 100, Some(100))]
+            );
+            let (id, mode, written, durable) = positions[2];
+            assert_eq!((id, mode), (3, None));
+            match durable {
+                // The pair of one answer.
+                Some(durable) => assert_eq!(written - 5000, durable - 1024, "{positions:?}"),
+                // A loaded host answered past the deadline.
+                None => assert_eq!(written, 4096),
+            }
+            if let Some(error) = error {
+                break (read_ns, positions, error);
+            }
+            if durable.is_some() && durable_asked.len() > 1 && whole.is_none() {
+                whole = Some((read_ns, positions, None));
+            }
         }
         std::thread::sleep(Duration::from_millis(1));
     };
+    // The listing after it was refused: the state stays the last one, at its
+    // time, and says so.
+    let (read_ns, positions, error) = failed;
+    assert!(error.starts_with("refused"), "{error}");
+    assert_eq!(whole, Some((read_ns, positions, None)));
+    let catalog = first.unwrap();
     let ids: Vec<u64> = catalog.recordings.iter().map(|r| r.recording_id).collect();
     assert_eq!(ids, [1, 2, 3], "{catalog:?}");
     assert_eq!(catalog.left_out, 0);

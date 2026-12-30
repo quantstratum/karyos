@@ -24,19 +24,22 @@
 //! has gone.
 
 use std::collections::VecDeque;
+use std::num::{NonZeroU16, NonZeroU32};
 
 use karyos_codec::{ENVELOPE_LENGTH, Template, VAR_HEADER_LENGTH};
 
-use crate::Request;
 use crate::backlog::Pressure;
+use crate::dedup::{Outcome, RegisterError};
 use crate::driver::NodeId;
 use crate::node::{Answer, Delivery, Outbox};
 use crate::peer_codec::{
-    FORWARD_REGISTER, FORWARD_REQUEST, MAX_TAIL, RELAY_ANSWER, RELAY_NOT_PROPOSED,
-    RELAY_REGISTER_REFUSED, RELAY_REGISTERED, Token,
+    AnswerCode, FORWARD_REGISTER, FORWARD_REQUEST, MAX_TAIL, NotProposed, PeerMessage,
+    RELAY_ANSWER, RELAY_NOT_PROPOSED, RELAY_REGISTER_REFUSED, RELAY_REGISTERED, RegisterRefusal,
+    RelayAnswer, RelayNotProposed, RelayRegisterRefused, RelayRegistered, ServerId, Token,
 };
 use crate::peer_frame::PEER_HEADER_LEN;
-use crate::service::{ActiveVersion, Envelope};
+use crate::service::{ActiveVersion, CoreRefusal, Envelope};
+use crate::{DedupConfig, Request};
 
 /// Why a server did not take a client's request or registration. Nothing was
 /// proposed.
@@ -76,18 +79,192 @@ pub enum NotTaken {
 }
 
 impl NotTaken {
-    /// The answer of server `own`, which answers with a message. `None`
-    /// where it says nothing.
-    pub(crate) const fn message<M>(self, own: NodeId) -> Option<Delivery<M>> {
-        match self {
-            Self::Down | Self::Malformed => None,
-            Self::NotLeader { leader } => Some(Delivery::NotLeader { leader }),
-            Self::Backpressure(pressure) => Some(Delivery::Backpressure(pressure)),
-            // It leads: the client tries again there.
-            Self::BoundsPending => Some(Delivery::NotLeader { leader: Some(own) }),
-            Self::VersionInactive { .. } | Self::Stopping => {
-                Some(Delivery::NotLeader { leader: None })
+    /// What the answer to a client says. `None` where a server says nothing.
+    fn reason(self) -> Option<NotProposed> {
+        Some(match self {
+            Self::Down | Self::Malformed => return None,
+            Self::NotLeader { leader } => NotProposed::NotLeader {
+                leader: leader.and_then(ServerId::new),
+            },
+            Self::Backpressure(_) => NotProposed::Backpressure,
+            Self::BoundsPending => NotProposed::BoundsPending,
+            Self::VersionInactive { required, active } => {
+                let (active_service, active_schema) = versions(active)?;
+                NotProposed::VersionInactive {
+                    required_service: required.unwrap_or(0),
+                    active_service,
+                    active_schema,
+                }
             }
+            Self::Stopping => NotProposed::Stopping,
+        })
+    }
+
+    /// Whether a client that asked with a message gets an answer.
+    pub(crate) const fn is_said(self) -> bool {
+        !matches!(self, Self::Down | Self::Malformed)
+    }
+}
+
+/// The active versions as schema 7 has them: neither is ever 0.
+fn versions(active: ActiveVersion) -> Option<(NonZeroU32, NonZeroU16)> {
+    Some((
+        NonZeroU32::new(active.service)?,
+        NonZeroU16::new(active.schema)?,
+    ))
+}
+
+/// What a server tells a client. A reply is still the session table's.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Told<'a> {
+    /// Its session opened, under the bounds of the table.
+    Registered { epoch: u64, bounds: DedupConfig },
+    /// No session opened, or nobody knows.
+    NotRegistered(RegisterRefusal),
+    /// What became of its request.
+    Became {
+        request: Request,
+        outcome: Became<'a>,
+    },
+    /// Server `own` proposed nothing for it.
+    NotProposed { why: NotTaken, own: NodeId },
+}
+
+/// What became of a request that was proposed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Became<'a> {
+    /// The session table's outcome.
+    Applied(Outcome<'a>),
+    /// The container refused its entry.
+    Refused(CoreRefusal),
+    /// Nobody knows.
+    Unknown,
+}
+
+impl Became<'_> {
+    fn code(&self) -> AnswerCode {
+        match self {
+            Self::Applied(outcome) => match *outcome {
+                Outcome::Applied(_) => AnswerCode::Applied,
+                Outcome::Retained(_) => AnswerCode::AppliedBefore,
+                Outcome::Duplicate => AnswerCode::ReplyGone,
+                Outcome::ReplyTooLarge => AnswerCode::ReplyTooLarge,
+                Outcome::SessionExpired => AnswerCode::SessionExpired,
+                Outcome::WindowFull => AnswerCode::WindowFull,
+                Outcome::PayloadMismatch => AnswerCode::OtherCommand,
+                Outcome::OutOfOrder { expected } => AnswerCode::OutOfOrder { expected },
+            },
+            Self::Refused(refusal) => match *refusal {
+                CoreRefusal::VersionInactive { active } => versions(active).map_or(
+                    AnswerCode::Unknown,
+                    |(active_service, active_schema)| AnswerCode::VersionInactive {
+                        active_service,
+                        active_schema,
+                    },
+                ),
+                CoreRefusal::PastStop => AnswerCode::PastStop,
+                // Refusals of an operator's entry, never of a client's.
+                CoreRefusal::Falls
+                | CoreRefusal::NoChange
+                | CoreRefusal::Pending
+                | CoreRefusal::Overflow => AnswerCode::Unknown,
+            },
+            Self::Unknown => AnswerCode::Unknown,
+        }
+    }
+
+    const fn reply(&self) -> &[u8] {
+        match self {
+            Self::Applied(Outcome::Applied(reply) | Outcome::Retained(reply)) => reply,
+            _ => &[],
+        }
+    }
+}
+
+impl From<RegisterError> for RegisterRefusal {
+    fn from(error: RegisterError) -> Self {
+        match error {
+            RegisterError::SessionsExhausted => Self::SessionsFull,
+            RegisterError::NotAfter { .. } => Self::OutOfOrder,
+        }
+    }
+}
+
+/// The generation of a server that no promotion has raised. A node has none
+/// yet.
+const GENERATION: u64 = 0;
+
+impl Told<'_> {
+    /// Its length in schema 7.
+    pub(crate) const fn length(&self) -> usize {
+        match self {
+            Self::Registered { .. } => fixed(&RELAY_REGISTERED),
+            Self::NotRegistered(_) => fixed(&RELAY_REGISTER_REFUSED),
+            Self::Became { outcome, .. } => answer_length(outcome.reply().len()),
+            Self::NotProposed { .. } => fixed(&RELAY_NOT_PROPOSED),
+        }
+    }
+
+    /// The message of schema 7 for `taker`. `None` for what a server never
+    /// says.
+    pub(crate) fn message(&self, taker: Taker) -> Option<PeerMessage<'_>> {
+        let Taker { client, token, .. } = taker;
+        let generation = GENERATION;
+        Some(match self {
+            Self::Registered { epoch, bounds } => PeerMessage::RelayRegistered(RelayRegistered {
+                client,
+                token,
+                generation,
+                epoch: *epoch,
+                ttl: bounds.ttl,
+                sessions: bounds.sessions,
+                window: bounds.window,
+                response_bytes: bounds.response_bytes,
+            }),
+            Self::NotRegistered(reason) => {
+                PeerMessage::RelayRegisterRefused(RelayRegisterRefused {
+                    client,
+                    token,
+                    generation,
+                    reason: *reason,
+                })
+            }
+            Self::Became { request, outcome } => PeerMessage::RelayAnswer(RelayAnswer {
+                client,
+                token,
+                generation,
+                epoch: request.epoch,
+                sequence: request.sequence,
+                code: outcome.code(),
+                reply: outcome.reply(),
+            }),
+            Self::NotProposed { why, .. } => PeerMessage::RelayNotProposed(RelayNotProposed {
+                client,
+                token,
+                generation,
+                reason: why.reason()?,
+            }),
+        })
+    }
+
+    /// The value that a harness's client gets, a reply in one of `buffers`
+    /// when there is one.
+    fn value<M>(&self, buffers: &mut Vec<Vec<u8>>) -> Delivery<M> {
+        match *self {
+            Self::Registered { epoch, .. } => Delivery::Registered { epoch },
+            Self::NotRegistered(RegisterRefusal::Unknown) => Delivery::RegisterUnknown,
+            Self::NotRegistered(_) => Delivery::RegisterRefused,
+            Self::Became { request, outcome } => Delivery::Answer {
+                request,
+                answer: Answer::of(outcome, buffers),
+            },
+            Self::NotProposed { why, own } => match why {
+                NotTaken::NotLeader { leader } => Delivery::NotLeader { leader },
+                NotTaken::Backpressure(pressure) => Delivery::Backpressure(pressure),
+                // It leads: the client tries again there.
+                NotTaken::BoundsPending => Delivery::NotLeader { leader: Some(own) },
+                _ => Delivery::NotLeader { leader: None },
+            },
         }
     }
 }
@@ -141,7 +318,8 @@ pub(crate) enum Destination {
 pub(crate) const RECORD: usize = 8;
 
 impl Destination {
-    /// The room that a message of schema 7 with `length` bytes takes.
+    /// The room that a message of schema 7 with `length` bytes takes. A sum
+    /// that saturates has no room anywhere: no part has `usize::MAX` bytes.
     pub(crate) const fn room(self, length: usize) -> usize {
         let header = match self {
             Self::Clients => 0,
@@ -167,16 +345,6 @@ pub(crate) const fn answer_length(reply: usize) -> usize {
 pub(crate) const fn longest_reply(largest_frame: usize) -> usize {
     let room = largest_frame.saturating_sub(PEER_HEADER_LEN + answer_length(0));
     if room < MAX_TAIL { room } else { MAX_TAIL }
-}
-
-/// The length in schema 7 of `message`, an answer to a client.
-pub(crate) fn length<M>(message: &Delivery<M>) -> usize {
-    match message {
-        Delivery::Registered { .. } => fixed(&RELAY_REGISTERED),
-        Delivery::RegisterRefused | Delivery::RegisterUnknown => fixed(&RELAY_REGISTER_REFUSED),
-        Delivery::Answer { answer, .. } => answer_length(answer.reply().len()),
-        _ => fixed(&RELAY_NOT_PROPOSED),
-    }
 }
 
 /// The length in schema 7 of `envelope`, a client's, when it is forwarded.
@@ -222,12 +390,12 @@ impl Pending {
     }
 
     /// That what becomes of it is unknown.
-    fn unknown<M>(self) -> Delivery<M> {
+    fn unknown(self) -> Told<'static> {
         match self {
-            Self::Register(_) => Delivery::RegisterUnknown,
-            Self::Request(client, epoch, sequence) => Delivery::Answer {
+            Self::Register(_) => Told::NotRegistered(RegisterRefusal::Unknown),
+            Self::Request(client, epoch, sequence) => Told::Became {
                 request: Request::new(client, epoch, sequence, sequence),
-                answer: Answer::Unknown,
+                outcome: Became::Unknown,
             },
         }
     }
@@ -261,22 +429,29 @@ impl Waiter {
 
 /// Where a node puts what it sends and answers.
 pub(crate) trait Sink<M> {
-    /// `message` for server `to`, of a node that sends values.
-    fn send(&mut self, to: NodeId, message: Delivery<M>);
+    /// `message` for server `to`, of a node that sends values. `false` when
+    /// it does not go: to the core it is a lost one.
+    #[must_use]
+    fn send(&mut self, to: NodeId, message: Delivery<M>) -> bool;
 
     /// Whether a message of schema 7 with `length` bytes has room.
     fn fits(&self, destination: Destination, length: usize) -> bool;
 
-    /// `message` for `taker`. One that must not be lost has asked for its
-    /// room before.
-    fn answer(&mut self, taker: Taker, message: Delivery<M>);
+    /// `told` for `taker`. One that must not be lost has asked for its room
+    /// before. `false`, with nothing added, when it does not go in all the
+    /// same: it is still owed. A sink of values takes a reply's buffer from
+    /// `buffers`.
+    #[must_use]
+    fn answer(&mut self, taker: Taker, told: &Told<'_>, buffers: &mut Vec<Vec<u8>>) -> bool;
 
     /// `envelope` of this server's own client `taker`, for the leader.
-    fn forward(&mut self, leader: NodeId, taker: Taker, envelope: &Envelope<'_>);
+    /// `false`, with nothing added, when it does not go in.
+    #[must_use]
+    fn forward(&mut self, leader: NodeId, taker: Taker, envelope: &Envelope<'_>) -> bool;
 }
 
 /// `envelope` as its client sent it.
-pub(crate) fn message_of<M>(envelope: &Envelope<'_>) -> Delivery<M> {
+fn message_of<M>(envelope: &Envelope<'_>) -> Delivery<M> {
     match *envelope {
         Envelope::Request { request, command } => Delivery::Request {
             request,
@@ -287,21 +462,23 @@ pub(crate) fn message_of<M>(envelope: &Envelope<'_>) -> Delivery<M> {
     }
 }
 
-/// A harness's outbox has room for everything.
+/// A harness's outbox has room for everything. What is for a client whose
+/// number no node has is for nobody, so it is not owed.
 impl<M> Sink<M> for Outbox<Delivery<M>> {
-    fn send(&mut self, to: NodeId, message: Delivery<M>) {
+    fn send(&mut self, to: NodeId, message: Delivery<M>) -> bool {
         self.push((to, message));
+        true
     }
 
     fn fits(&self, _: Destination, _: usize) -> bool {
         true
     }
 
-    fn answer(&mut self, taker: Taker, message: Delivery<M>) {
-        // A harness's client has a node's number.
+    fn answer(&mut self, taker: Taker, told: &Told<'_>, buffers: &mut Vec<Vec<u8>>) -> bool {
         let Ok(client) = NodeId::try_from(taker.client) else {
-            return;
+            return true;
         };
+        let message = told.value(buffers);
         self.push(match taker.route {
             Route::Direct => (client, message),
             Route::Through(server) => (
@@ -312,9 +489,10 @@ impl<M> Sink<M> for Outbox<Delivery<M>> {
                 },
             ),
         });
+        true
     }
 
-    fn forward(&mut self, leader: NodeId, taker: Taker, envelope: &Envelope<'_>) {
+    fn forward(&mut self, leader: NodeId, taker: Taker, envelope: &Envelope<'_>) -> bool {
         if let Ok(client) = NodeId::try_from(taker.client) {
             self.push((
                 leader,
@@ -324,6 +502,7 @@ impl<M> Sink<M> for Outbox<Delivery<M>> {
                 },
             ));
         }
+        true
     }
 }
 
@@ -331,15 +510,21 @@ impl<M> Sink<M> for Outbox<Delivery<M>> {
 pub(crate) struct NoRoom;
 
 impl<M> Sink<M> for NoRoom {
-    fn send(&mut self, _: NodeId, _: Delivery<M>) {}
+    fn send(&mut self, _: NodeId, _: Delivery<M>) -> bool {
+        false
+    }
 
     fn fits(&self, _: Destination, _: usize) -> bool {
         false
     }
 
-    fn answer(&mut self, _: Taker, _: Delivery<M>) {}
+    fn answer(&mut self, _: Taker, _: &Told<'_>, _: &mut Vec<Vec<u8>>) -> bool {
+        false
+    }
 
-    fn forward(&mut self, _: NodeId, _: Taker, _: &Envelope<'_>) {}
+    fn forward(&mut self, _: NodeId, _: Taker, _: &Envelope<'_>) -> bool {
+        false
+    }
 }
 
 /// What a node owes and has had no room for (see the module).
@@ -407,10 +592,12 @@ impl Kept {
                 Destination::Clients => clients,
                 Destination::Servers => servers,
             };
-            let message = waiter.key.unknown();
-            *full = *full || !out.fits(destination, length(&message));
+            let told = waiter.key.unknown();
+            // It has no reply. One that does not go in stays.
+            *full = *full
+                || !out.fits(destination, told.length())
+                || !out.answer(waiter.taker, &told, &mut Vec::new());
             if !*full {
-                out.answer(waiter.taker, message);
                 *relayed &= destination != Destination::Clients;
             }
             *full
@@ -439,13 +626,16 @@ impl Kept {
         self.relayed &= destination != Destination::Clients;
     }
 
-    /// Whether another server's answer of `length` bytes goes to this
-    /// server's clients now, and that it does.
-    pub(crate) fn relays<M>(&mut self, length: usize, out: &dyn Sink<M>) -> bool {
-        let waits = self.waits(Destination::Clients);
-        let goes = !(waits && self.relayed) && out.fits(Destination::Clients, length);
-        self.relayed |= goes && waits;
-        goes
+    /// Whether another server's answer of `length` bytes may go to this
+    /// server's clients now.
+    pub(crate) fn relays<M>(&self, length: usize, out: &dyn Sink<M>) -> bool {
+        !(self.relayed && self.waits(Destination::Clients))
+            && out.fits(Destination::Clients, length)
+    }
+
+    /// Another server's answer went to this server's clients.
+    pub(crate) fn passed(&mut self) {
+        self.relayed |= self.waits(Destination::Clients);
     }
 
     /// Whether a message that may be lost, or refused, has room with the
@@ -463,116 +653,113 @@ mod tests {
     )]
 
     use super::*;
-    use crate::cluster_identity::ClusterId;
-    use crate::custom::Message;
-    use crate::peer_codec::{
-        AnswerCode, ForwardRegister, ForwardRequest, LARGEST_FRAME, NotProposed, PeerMessage,
-        RegisterRefusal, RelayAnswer, RelayNotProposed, RelayRegisterRefused, RelayRegistered,
-        ServerId, encode_frame,
-    };
 
-    /// Each value takes the room of the frame that will have it.
-    #[test]
-    fn a_value_takes_the_room_of_its_frame() {
-        let (client, token, generation) = (9, Token([1; 16]), 1);
-        let request = Request::new(client, 1, 1, 1);
-        let bytes = &[7; 300][..];
-        let answer = |code, reply| {
-            PeerMessage::RelayAnswer(RelayAnswer {
-                client,
-                token,
-                generation,
-                epoch: 1,
-                sequence: 1,
-                code,
-                reply,
-            })
-        };
-        let refusal = |reason| {
-            PeerMessage::RelayRegisterRefused(RelayRegisterRefused {
-                client,
-                token,
-                generation,
-                reason,
-            })
-        };
-        let value = |answer| length::<Message>(&Delivery::Answer { request, answer });
-        let registered = PeerMessage::RelayRegistered(RelayRegistered {
-            client,
-            token,
-            generation,
-            epoch: 1,
-            ttl: 1,
-            sessions: 1,
-            window: 1,
-            response_bytes: 1,
-        });
-        let not_proposed = PeerMessage::RelayNotProposed(RelayNotProposed {
-            client,
-            token,
-            generation,
-            reason: NotProposed::Backpressure,
-        });
-        let forwarded = PeerMessage::ForwardRequest(ForwardRequest {
-            client,
-            token,
-            epoch: 1,
-            sequence: 1,
-            lowest_unanswered: 1,
-            command: bytes,
-        });
-        let register = PeerMessage::ForwardRegister(ForwardRegister { client, token });
-        let command = bytes;
-        let pressure = Pressure::Output;
-        for (at, (length, frame)) in [
-            (
-                value(Answer::Applied(bytes.to_vec())),
-                answer(AnswerCode::Applied, bytes),
-            ),
-            (value(Answer::Unknown), answer(AnswerCode::Unknown, &[])),
-            (
-                Pending::Request(client, 1, 1).largest_answer(300),
-                answer(AnswerCode::Applied, bytes),
-            ),
-            (Pending::Register(client).largest_answer(300), registered),
-            (
-                length::<Message>(&Delivery::Registered { epoch: 1 }),
-                registered,
-            ),
-            (
-                length::<Message>(&Delivery::RegisterUnknown),
-                refusal(RegisterRefusal::Unknown),
-            ),
-            (
-                length::<Message>(&Delivery::RegisterRefused),
-                refusal(RegisterRefusal::SessionsFull),
-            ),
-            (
-                length::<Message>(&Delivery::Backpressure(pressure)),
-                not_proposed,
-            ),
-            (
-                length::<Message>(&Delivery::NotLeader { leader: None }),
-                not_proposed,
-            ),
-            (
-                length_of(&Envelope::Request { request, command }),
-                forwarded,
-            ),
-            (length_of(&Envelope::Register { client }), register),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut out = vec![0; LARGEST_FRAME];
-            let server = ServerId::new(1).unwrap();
-            let encoded = encode_frame(ClusterId([7; 32]), server, &frame, &mut out).unwrap();
-            assert_eq!(Destination::Servers.room(length), RECORD + encoded, "{at}");
-            assert_eq!(
-                Destination::Clients.room(length),
-                RECORD + encoded - PEER_HEADER_LEN,
-                "{at}"
-            );
+    fn taker(route: Route) -> Taker {
+        Taker {
+            route,
+            client: 9,
+            token: Token([1; 16]),
         }
+    }
+
+    /// The length that a node asks room for is the one of the message, for
+    /// each kind, and none is longer than the largest of its entry.
+    #[test]
+    fn an_answer_has_the_length_that_was_asked_for() {
+        let request = Request::new(9, 1, 1, 1);
+        let bounds = DedupConfig::default();
+        let reply = &[7; 300][..];
+        let request_largest = Pending::Request(9, 1, 1).largest_answer(300);
+        let register_largest = Pending::Register(9).largest_answer(300);
+        let became = |outcome| (Told::Became { request, outcome }, request_largest);
+        let refused = |why| (Told::NotProposed { why, own: 1 }, usize::MAX);
+        let not = |reason| (Told::NotRegistered(reason), register_largest);
+        for (told, largest) in [
+            became(Became::Applied(Outcome::Applied(reply))),
+            became(Became::Applied(Outcome::Retained(reply))),
+            became(Became::Applied(Outcome::OutOfOrder { expected: 4 })),
+            became(Became::Refused(CoreRefusal::PastStop)),
+            became(Became::Unknown),
+            (Told::Registered { epoch: 1, bounds }, register_largest),
+            not(RegisterRefusal::SessionsFull),
+            not(RegisterRefusal::Unknown),
+            refused(NotTaken::Backpressure(Pressure::Output)),
+            refused(NotTaken::NotLeader { leader: Some(2) }),
+            refused(NotTaken::BoundsPending),
+        ] {
+            let mut out = vec![0; 1_024];
+            let message = told.message(taker(Route::Direct)).unwrap();
+            assert_eq!(message.encode(&mut out), Ok(told.length()), "{told:?}");
+            assert!(told.length() <= largest, "{told:?}");
+        }
+    }
+
+    /// Every outcome of the session table and of the container has its code.
+    #[test]
+    fn every_outcome_has_its_own_code() {
+        let active = ActiveVersion::new(3, 2);
+        let (active_service, active_schema) = versions(active).unwrap();
+        let applied = Became::Applied;
+        for (outcome, code) in [
+            (applied(Outcome::Applied(b"a")), AnswerCode::Applied),
+            (applied(Outcome::Retained(b"a")), AnswerCode::AppliedBefore),
+            (applied(Outcome::Duplicate), AnswerCode::ReplyGone),
+            (applied(Outcome::ReplyTooLarge), AnswerCode::ReplyTooLarge),
+            (applied(Outcome::SessionExpired), AnswerCode::SessionExpired),
+            (applied(Outcome::WindowFull), AnswerCode::WindowFull),
+            (applied(Outcome::PayloadMismatch), AnswerCode::OtherCommand),
+            (
+                applied(Outcome::OutOfOrder { expected: 4 }),
+                AnswerCode::OutOfOrder { expected: 4 },
+            ),
+            (
+                Became::Refused(CoreRefusal::VersionInactive { active }),
+                AnswerCode::VersionInactive {
+                    active_service,
+                    active_schema,
+                },
+            ),
+            (Became::Refused(CoreRefusal::PastStop), AnswerCode::PastStop),
+            (Became::Unknown, AnswerCode::Unknown),
+        ] {
+            assert_eq!(outcome.code(), code);
+            assert_eq!(outcome.reply().is_empty(), !code.has_reply());
+        }
+        for (why, reason) in [
+            (
+                NotTaken::NotLeader { leader: Some(2) },
+                NotProposed::NotLeader {
+                    leader: ServerId::new(2),
+                },
+            ),
+            (
+                NotTaken::Backpressure(Pressure::Output),
+                NotProposed::Backpressure,
+            ),
+            (
+                NotTaken::VersionInactive {
+                    required: None,
+                    active,
+                },
+                NotProposed::VersionInactive {
+                    required_service: 0,
+                    active_service,
+                    active_schema,
+                },
+            ),
+            (NotTaken::Stopping, NotProposed::Stopping),
+            (NotTaken::BoundsPending, NotProposed::BoundsPending),
+        ] {
+            assert_eq!(why.reason(), Some(reason));
+            assert!(why.is_said());
+        }
+        for why in [NotTaken::Down, NotTaken::Malformed] {
+            assert_eq!(why.reason(), None);
+            assert!(!why.is_said());
+        }
+        let full = RegisterError::SessionsExhausted;
+        let late = RegisterError::NotAfter { index: 1, last: 1 };
+        assert_eq!(RegisterRefusal::from(full), RegisterRefusal::SessionsFull);
+        assert_eq!(RegisterRefusal::from(late), RegisterRefusal::OutOfOrder);
     }
 }

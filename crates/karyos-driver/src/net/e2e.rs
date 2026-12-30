@@ -4999,6 +4999,120 @@ fn a_receiver_failure_on_a_dedicated_runner_leaves_the_gates_deciding() {
     }
     assert_eq!((sent, seen), (4, 4), "sent after the failure");
     assert_eq!(kinds, [Kind::Submitted; 4]);
+    // Its guard sender is live as well, and only it says that a close is applied.
+    assert_eq!(a.guard_senders.registered_before(guard, 3).len(), 1);
+    let closed = a.close_guard(guard, 2).unwrap();
+    assert_eq!(closed, karyos_sys::guard::Closed::Now { epoch: 3 });
+    let mut effective = None;
+    for _ in 0..40_000 {
+        let ack = a.close_guard_ack(guard, 3).unwrap();
+        assert_eq!(ack.senders.len(), 1, "{ack:?}");
+        effective = ack.effective();
+        if effective == Some(true) {
+            break;
+        }
+        let _ = a.do_work();
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    assert_eq!(effective, Some(true));
+    let [(sender, ended)] = a.guard_senders.registered_before(guard, 3)[..] else {
+        panic!("not one sender");
+    };
+    assert!(!ended, "{sender}");
+
+    // The sender fails as well, later. Its 0 is not trusted any more, and it is
+    // released once: the stop finds nothing to release (karyos#1758).
+    let links = a.net.as_ref().unwrap().links();
+    let panics = |_reply| crate::agents::AgentCommand::Panic;
+    links.sender.post(panics).unwrap();
+    let released = (0..40_000).any(|_| {
+        std::thread::sleep(Duration::from_micros(100));
+        assert!(a.do_work().is_err());
+        a.guard_senders.registered_before(guard, 3) == [(sender, true)]
+    });
+    assert!(released, "the second failure was not seen");
+    for _ in 0..3 {
+        assert!(a.do_work().is_err());
+        assert_eq!(
+            a.close_guard_ack(guard, 3).unwrap().effective(),
+            Some(false)
+        );
+    }
+    assert_eq!(a.net.as_ref().unwrap().guard_release_counts(), (0, 0));
+    let shutdown = a.close_network().unwrap();
+    assert_eq!(shutdown.guard_senders_released, 0, "it was released before");
+    assert_eq!(a.close_guard_ack(guard, 3).unwrap().effective(), Some(true));
+}
+
+/// The receiver failed, so no event of the sender is read any more, and its thread
+/// still ends a removed publication. The end that it told settles its guard sender
+/// without the event of the removal, and the stop ends that sender once (karyos#1758).
+#[test]
+fn a_told_end_settles_the_close_without_the_event_of_the_removal() {
+    use crate::agents::AgentCommand;
+    use crate::net::NetworkGuard;
+
+    let mut a = driver(ThreadingMode::Dedicated);
+    let guard = a.add_guard("told").unwrap();
+    assert_eq!(a.reopen_guard(guard, 1, 1).unwrap(), 2);
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut config = aggregate(10, 3, 1);
+    config.stream.buffer.spare_slots = 4;
+    let publication = a
+        .add_guarded_network_publication(
+            config,
+            &channel(socket.local_addr().unwrap(), true),
+            NetworkGuard {
+                guard,
+                messages: 4,
+                rate: None,
+            },
+        )
+        .unwrap();
+    pump(&mut [&mut a], |drivers| {
+        drivers[0].network_publication_state(&publication)
+            == Some(crate::net::NetworkPublicationState::Active)
+    });
+    let net = a.net.as_ref().unwrap();
+    let panics = |_reply| AgentCommand::Panic;
+    net.links().receiver.post(panics).unwrap();
+    let failed = (0..40_000).any(|_| {
+        std::thread::sleep(Duration::from_micros(100));
+        a.do_work().is_err()
+    });
+    assert!(failed, "the receiver failed");
+    let [(sender, _)] = a.guard_senders.registered_before(guard, 3)[..] else {
+        panic!("not one sender");
+    };
+    // As a removal that was queued before the failure.
+    let net = a.net.as_ref().unwrap();
+    let entry = &net.publications[0];
+    let (endpoint, alias, registration) = (entry.endpoint, entry.alias, entry.registration);
+    net.links()
+        .sender
+        .post(|reply| AgentCommand::RemoveSenderSession {
+            reply,
+            endpoint,
+            alias,
+            registration,
+        })
+        .unwrap();
+    let told = (0..40_000).any(|_| {
+        std::thread::sleep(Duration::from_micros(100));
+        a.guard_senders.end_told(sender)
+    });
+    assert!(told, "the sender's thread ended the publication");
+    let closed = a.close_guard(guard, 2).unwrap();
+    assert_eq!(closed, karyos_sys::guard::Closed::Now { epoch: 3 });
+    let ack = a.close_guard_ack(guard, 3).unwrap();
+    assert_eq!(ack.senders.len(), 1, "{ack:?}");
+    assert_eq!(ack.effective(), Some(true), "{ack:?}");
+    assert!(a.do_work().is_err());
+    assert_eq!(a.net.as_ref().unwrap().guard_release_counts(), (0, 0));
+    let shutdown = a.close_network().unwrap();
+    assert_eq!(shutdown.guard_senders_released, 1);
+    let ack = a.close_guard_ack(guard, 3).unwrap();
+    assert_eq!((ack.senders.len(), ack.effective()), (1, Some(true)));
 }
 
 /// SPEC §6 (G1): a tail lost on the wire is revealed only by the idle

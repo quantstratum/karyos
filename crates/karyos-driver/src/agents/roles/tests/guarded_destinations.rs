@@ -57,6 +57,7 @@ std::thread_local! {
 }
 
 mod apart;
+mod ended;
 mod proof;
 
 fn lease_clock() -> u64 {
