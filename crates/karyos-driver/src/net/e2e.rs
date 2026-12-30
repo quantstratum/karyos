@@ -4999,6 +4999,26 @@ fn a_receiver_failure_on_a_dedicated_runner_leaves_the_gates_deciding() {
     }
     assert_eq!((sent, seen), (4, 4), "sent after the failure");
     assert_eq!(kinds, [Kind::Submitted; 4]);
+    // Its guard sender is live as well, and only it says that a close is applied.
+    assert_eq!(a.guard_senders.registered_before(guard, 3).len(), 1);
+    let closed = a.close_guard(guard, 2).unwrap();
+    assert_eq!(closed, karyos_sys::guard::Closed::Now { epoch: 3 });
+    let mut effective = None;
+    for _ in 0..40_000 {
+        let ack = a.close_guard_ack(guard, 3).unwrap();
+        assert_eq!(ack.senders.len(), 1, "{ack:?}");
+        effective = ack.effective();
+        if effective == Some(true) {
+            break;
+        }
+        let _ = a.do_work();
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    assert_eq!(effective, Some(true));
+    let [(sender, ended)] = a.guard_senders.registered_before(guard, 3)[..] else {
+        panic!("not one sender");
+    };
+    assert!(!ended, "{sender}");
 }
 
 /// SPEC §6 (G1): a tail lost on the wire is revealed only by the idle

@@ -78,7 +78,7 @@ use karyos_sys::log_buffer::{
 use karyos_sys::sizing::align_frame;
 use karyos_sys::term_bytes::HeapTerms;
 
-use super::ended::EndedBefore;
+use super::ended::{EndedBefore, SenderEnd};
 use super::net_trace::{TracedLane, traced_frames, traced_frames_per_datagram};
 use super::repair::{NakOutcome, RepairConfig, RepairConfigError, RepairPath};
 use super::{AgentError, AgentKind, EndpointId, Half};
@@ -529,6 +529,9 @@ pub struct Outbound<T: StreamTerms = HeapTerms> {
     /// What the endpoint of each path has proven, once told
     /// ([`Outbound::set_ended`]).
     ended: [Option<EndedBefore>; MAX_ROUTES],
+    /// The id of its guard sender, and where its end is told
+    /// ([`Outbound::set_guard_end`]).
+    guard_end: Option<(u64, Arc<SenderEnd>)>,
     /// The endpoint epoch its queues were opened in.
     opened: Option<BackendEpoch>,
     /// The route its queues were opened on, in that epoch.
@@ -908,6 +911,7 @@ impl<T: StreamTerms> Outbound<T> {
             queues,
             tracks,
             ended: [const { None }; MAX_ROUTES],
+            guard_end: None,
             opened: None,
             needs_reset: false,
             epoch_over: false,
@@ -1244,6 +1248,13 @@ impl<T: StreamTerms> Outbound<T> {
         }
     }
 
+    /// The last publication of its guard's gate, once nothing is exposed any more.
+    pub(crate) fn publish_end(&mut self) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.publish();
+        }
+    }
+
     /// Returns, through the gate, the staged items of every lane its guard
     /// aborted: such a lane is never flushed again, so an item the kernel
     /// refused before the close (would block) would stay in flight and the
@@ -1459,6 +1470,21 @@ impl<T: StreamTerms> Outbound<T> {
         for (slot, endpoint) in self.ended.iter_mut().zip(endpoints) {
             *slot = endpoint.and_then(&mut ended);
         }
+    }
+
+    /// Its guard's gate is the guard sender `sender`, whose end is told in `end`.
+    pub(crate) fn set_guard_end(&mut self, sender: u64, end: Arc<SenderEnd>) {
+        self.guard_end = Some((sender, end));
+    }
+
+    /// What [`Outbound::set_guard_end`] set.
+    pub(crate) fn guard_end(&self) -> Option<(u64, Arc<SenderEnd>)> {
+        self.guard_end.clone()
+    }
+
+    /// Its id as a guard sender.
+    pub(crate) fn guard_sender(&self) -> Option<u64> {
+        self.guard_end.as_ref().map(|(sender, _)| *sender)
     }
 
     /// Whether nothing exposed in `epoch` of the endpoint of `path` is left to
@@ -2150,6 +2176,8 @@ impl<T: StreamTerms> Outbound<T> {
             epoch,
             route,
             queues,
+            sender: None,
+            since: None,
         });
     }
 
@@ -3780,6 +3808,10 @@ pub(crate) struct Opened {
     pub(crate) route: RouteId,
     /// The lane queues, then the repair queue.
     pub(crate) queues: [Option<TxQueueId>; OPENED_QUEUES],
+    /// The guard sender whose they were, once they are to be closed.
+    pub(crate) sender: Option<u64>,
+    /// The first duty that found them in flight, while they wait in the close list.
+    pub(crate) since: Option<u64>,
 }
 
 pub(super) mod fanout;

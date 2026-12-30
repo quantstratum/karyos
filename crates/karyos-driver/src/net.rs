@@ -343,8 +343,8 @@ pub struct NetworkShutdown<T: StreamTerms = HeapTerms, B: Backend = DefaultBacke
     pub late: Vec<LateAgent<B, T>>,
     /// Whether every agent that was handed back saw its stop flag.
     pub agents_stopped: bool,
-    /// Guard senders of network publications deregistered with the close,
-    /// so no guard close waits on them.
+    /// Guard senders of network publications that ended with the close. A guard
+    /// close waits only for those whose endpoints were not retired whole.
     pub guard_senders_released: usize,
 }
 
@@ -1258,19 +1258,20 @@ impl ScheduleViolations {
     }
 }
 
-/// Guard senders released for the conductor to deregister: at most one
+/// Guard senders released for the conductor to end: at most one
 /// per tracked publication (allocated at start). One past that is dropped
 /// and counted, which the allocation makes unreachable.
 #[derive(Debug)]
 struct ReleasedGuards {
-    ids: Vec<crate::guard_ack::GuardSenderId>,
+    /// Each with whether its gate ever ran.
+    ids: Vec<(crate::guard_ack::GuardSenderId, bool)>,
     dropped: u64,
 }
 
 impl ReleasedGuards {
-    fn push(&mut self, id: crate::guard_ack::GuardSenderId) {
+    fn push(&mut self, id: crate::guard_ack::GuardSenderId, ran: bool) {
         if self.ids.len() < self.ids.capacity() {
-            self.ids.push(id);
+            self.ids.push((id, ran));
         } else {
             if let Some(count) = self.dropped.checked_add(1) {
                 self.dropped = count;
@@ -4389,8 +4390,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.schedule_violations.drop_one();
     }
 
-    /// A released guard sender to deregister, each once.
-    pub(crate) fn pop_released_guard(&mut self) -> Option<crate::guard_ack::GuardSenderId> {
+    /// A released guard sender to end, each once, and whether its gate ever ran.
+    pub(crate) fn pop_released_guard(&mut self) -> Option<(crate::guard_ack::GuardSenderId, bool)> {
         self.released_guards.ids.pop()
     }
 
@@ -4999,8 +5000,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let (received, sent) = match work {
             Ok(work) => work,
             Err(agent) => {
-                // A failed agent never answers again (DN-9): every tracked
-                // guard sender is released, so no close waits on it. The
+                // A failed agent never answers again (DN-9). Every tracked
+                // guard sender ends if the gates stopped, and a close waits
+                // for it until its endpoints are gone (karyos#1758). The
                 // gates stopped only with the sender: a shared thread runs
                 // neither agent again, while a dedicated sender thread runs
                 // on after a receiver failure (#381 review P1). A thread
@@ -5388,13 +5390,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     }
 
     /// Moves the guard sender of every tracked publication to the released
-    /// list (agents stopped or failed): the conductor deregisters them.
-    /// With `gates_stopped`, no sender gate runs again, so each lane a gate
-    /// did not finish is superseded.
+    /// list (agents stopped or failed) with `gates_stopped`: no sender gate runs
+    /// again, so the conductor ends them, and each lane a gate did not finish is
+    /// superseded. Without it they stay live.
     fn release_guard_senders(&mut self, gates_stopped: bool) {
         for entry in &mut self.publications {
             if let Some(id) = entry.release_guard(gates_stopped) {
-                self.released_guards.push(id);
+                self.released_guards.push(id, true);
             }
         }
     }
@@ -5905,9 +5907,12 @@ impl NetPublication {
     /// or the agents stopped or failed. With `gate_stopped` its gate never
     /// runs again, so each lane it did not finish is superseded, once; a
     /// gate still running (a receiver failure on a dedicated runner) keeps
-    /// its frontier until the agents stop.
+    /// its frontier and its guard sender until the agents stop.
     fn release_guard(&mut self, gate_stopped: bool) -> Option<crate::guard_ack::GuardSenderId> {
-        if gate_stopped && let Some(SharedFrontier(frontier)) = self.frontier.take() {
+        if !gate_stopped {
+            return None;
+        }
+        if let Some(SharedFrontier(frontier)) = self.frontier.take() {
             supersede(&frontier, self.lanes);
         }
         self.guard_sender.take()
@@ -5955,9 +5960,9 @@ fn publication_answer<T: StreamTerms, B: Backend>(
     // list holds one per tracked publication: it never grows past it.
     // The sender refused it (its gate never ran) or returned it (its gate
     // came back with the data path, through the event ring).
-    let mut release_guard = |entry: &mut NetPublication| {
+    let mut release_guard = |entry: &mut NetPublication, ran| {
         if let Some(id) = entry.release_guard(true) {
-            released.push(id);
+            released.push(id, ran);
         }
     };
     // Answers name the publication's registration (#279 P1), never only
@@ -5988,7 +5993,7 @@ fn publication_answer<T: StreamTerms, B: Backend>(
         } => {
             if let Some(index) = find(publications, endpoint, alias, registration) {
                 if let Some(entry) = publications.get_mut(index) {
-                    release_guard(entry);
+                    release_guard(entry, false);
                     // Every path: its send endpoint, and the alias the
                     // receiver learned before the refusal.
                     for path in entry.paths() {
@@ -6242,7 +6247,7 @@ fn publication_answer<T: StreamTerms, B: Backend>(
             }
             if let Some(index) = find(publications, endpoint, alias, registration) {
                 let mut entry = publications.swap_remove(index);
-                release_guard(&mut entry);
+                release_guard(&mut entry, true);
                 for path in entry.paths() {
                     release(send_endpoints, path);
                 }

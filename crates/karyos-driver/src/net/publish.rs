@@ -1351,17 +1351,29 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let word = Arc::new(crate::shared_words::WordAt::new(words, index))
             as Arc<dyn karyos_client::SharedWords>;
         let epoch = self.guards.state(guard.guard)?.epoch;
+        // Before the frontier: without room for the sender nothing changes, and a
+        // reincarnation can be tried again.
+        let cell = cell.unwrap_or_default();
+        let id = self.register_guard_cell(guard.guard, Arc::clone(&cell))?;
         // The walker records each lane's outcomes by its sender gate's
         // submissions, not at commit.
         let frontier = Arc::new(SubmissionFrontier::new());
-        for (index, stream) in handle.streams().enumerate() {
-            let lane = u8::try_from(index)
-                .ok()
-                .and_then(|index| Lane::try_new(index).ok())
-                .ok_or(DriverError::InvalidConfig)?;
-            if let Some(guarded) = self.stream(stream)?.guarded.as_mut() {
-                guarded.submit_through(Arc::clone(&frontier), lane);
-            }
+        let installed = handle
+            .streams()
+            .enumerate()
+            .try_for_each(|(index, stream)| {
+                let lane = u8::try_from(index)
+                    .ok()
+                    .and_then(|index| Lane::try_new(index).ok())
+                    .ok_or(DriverError::InvalidConfig)?;
+                if let Some(guarded) = self.stream(stream)?.guarded.as_mut() {
+                    guarded.submit_through(Arc::clone(&frontier), lane);
+                }
+                Ok(())
+            });
+        if let Err(error) = installed {
+            self.guard_senders.forget(id);
+            return Err(error);
         }
         // A reincarnation's gate starts empty when it began, the time its
         // handles' rings carry too (R-CORE-21); 0, unknown, is now. A
@@ -1379,8 +1391,6 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 .unwrap_or_else(karyos_sys::host_clock::host_monotonic_ns)
         });
         let lease = self.guards.lease(guard.guard);
-        let cell = cell.unwrap_or_default();
-        let id = self.register_guard_cell(guard.guard, Arc::clone(&cell))?;
         Ok(Some((
             GuardSpec {
                 word,
@@ -1416,7 +1426,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         if posted.is_err()
             && let Some((id, frontier)) = guard_sender
         {
-            let _ = self.deregister_guard_sender(id);
+            self.guard_senders.forget(id);
             crate::net::supersede(&frontier, handle.lanes());
         }
         posted
@@ -1670,6 +1680,17 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                     outbound.set_cells(cells);
                 }
                 outbound.set_ended(|endpoint| net.ended_before(endpoint));
+                if let Some((_, id)) = &guard {
+                    let end = Arc::new(crate::agents::ended::SenderEnd::default());
+                    let endpoints = outbound.route_endpoints();
+                    let endpoints = endpoints.map(|endpoint| net.ended_before(endpoint));
+                    let proof = crate::guard_ack::Proof {
+                        end: Arc::clone(&end),
+                        endpoints: endpoints.collect(),
+                    };
+                    self.guard_senders.prove(*id, proof);
+                    outbound.set_guard_end(id.get(), end);
+                }
                 outbound.set_retransmit_window(retransmit_window);
                 outbound.set_path_skew(path_skew);
                 Ok(outbound)

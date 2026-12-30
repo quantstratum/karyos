@@ -7427,6 +7427,56 @@ mod tests {
         );
     }
 
+    /// A client's `GuardClose` replaces the answer of the close before it, as the
+    /// embedded API does: a sender that ended settled is not in the new one, and
+    /// one that is not settled is (karyos#1758).
+    #[test]
+    fn a_client_guard_close_replaces_the_answer_of_the_one_before() {
+        use karyos_sys::applied_epoch::Applied;
+
+        let (mut driver, _stream) = driver_with_stream();
+        let guard = driver.add_guard("orders").unwrap();
+        assert_eq!(driver.reopen_guard(guard, 1, 1), Ok(2));
+        let (_client, mut producer) = remote_client(&mut driver, 4);
+        let mut close = |driver: &mut EmbeddedDriver, sequence| {
+            write(
+                &mut producer,
+                Command::GuardClose {
+                    sequence,
+                    guard: guard.id(),
+                    operation: 9,
+                    operator: karyos_protocol::cnc::NO_OPERATOR,
+                    parameters: 0,
+                },
+            );
+            for _ in 0..3 {
+                let _ = driver.do_work().unwrap();
+            }
+        };
+        let mut senders = Vec::new();
+        for in_flight in [0, 1] {
+            let (sender, cell) = driver.register_guard_sender(guard).unwrap();
+            senders.push((sender, cell, in_flight));
+        }
+        close(&mut driver, 1);
+        for (sender, cell, in_flight) in &senders {
+            cell.publish(Applied {
+                epoch: 3,
+                positions: [0; 4],
+                in_flight: *in_flight,
+            });
+            driver.deregister_guard_sender(*sender).unwrap();
+        }
+        let ids = |driver: &mut EmbeddedDriver, epoch| -> Vec<_> {
+            let ack = driver.close_guard_ack(guard, epoch).unwrap();
+            ack.senders.into_iter().map(|(id, _)| id).collect()
+        };
+        assert_eq!(ids(&mut driver, 3), [senders[0].0, senders[1].0]);
+        assert_eq!(driver.reopen_guard(guard, 3, 3), Ok(4));
+        close(&mut driver, 2);
+        assert_eq!(ids(&mut driver, 5), [senders[1].0]);
+    }
+
     /// Review of #207, P1-1: the control path issues no publication on a
     /// guarded stream (its binding exists only in process), for an
     /// in-process client and a remote one alike.

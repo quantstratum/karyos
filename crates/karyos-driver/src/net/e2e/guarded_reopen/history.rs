@@ -334,3 +334,34 @@ fn a_close_in_the_wait_and_a_failed_reopen_keep_the_history() {
     assert_eq!(fan.served(), [a]);
     fan.deliver(&mut receivers, &mut lane, 8);
 }
+
+/// The publication is removed after the close, and the host reads the
+/// acknowledgement for the first time once it is gone: the sender and the rows of
+/// its destinations are still there (karyos#1758).
+#[test]
+fn a_late_reader_finds_the_rows_of_a_publication_that_is_gone() {
+    let mut receivers = [receiver(), receiver()];
+    let [a, b] = [receivers[0].address, receivers[1].address];
+    let mut fan = Fan::new(&[a, b], &[]);
+    let mut lane = fan.a.publication(fan.lane()).unwrap();
+    fan.deliver(&mut receivers, &mut lane, 4);
+    drop(lane);
+    let handle = fan.lane();
+    let Closed::Now { epoch } = fan.a.close_guard(fan.guard, 2).unwrap() else {
+        panic!("not closed");
+    };
+    run(&mut fan.a, &mut receivers, |a| {
+        a.seal_reason(handle) == Ok(Some(SealReason::GuardClosed))
+    });
+    let publication = fan.publication;
+    fan.a.remove_aggregate(&publication).unwrap();
+    fan.gone(&mut receivers);
+    wait(&mut fan, &mut receivers, Duration::from_millis(50));
+    let ack = fan.a.close_guard_ack(fan.guard, epoch).unwrap();
+    assert_eq!(ack.effective(), Some(true), "{ack:?}");
+    let (_, rows) = rows(&ack);
+    let addresses: Vec<_> = rows.into_iter().map(|(address, _)| address).collect();
+    let mut expected = vec![a, b];
+    expected.sort_unstable();
+    assert_eq!(addresses, expected);
+}

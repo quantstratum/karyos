@@ -100,6 +100,49 @@ fn a_malformed_or_oversized_state_is_unreadable_never_empty() {
     );
 }
 
+/// The widest state that a guard keeps, every number with all its digits, is
+/// stored and reads back. A close can concern twice the default live senders.
+#[test]
+fn the_widest_state_fits_its_file() {
+    use crate::managed::{HISTORY_KEPT, PENDING_KEPT};
+
+    let durable = Durable {
+        disabled: true,
+        breaches: vec![(u128::MAX, u64::MAX); HISTORY_KEPT],
+        pending: vec![(u64::MAX, u64::MAX, u64::MAX); PENDING_KEPT],
+        pending_dropped: u64::MAX,
+    };
+    assert_eq!(PENDING_KEPT, 128);
+    assert_eq!(render(&durable).len(), 24_768);
+    let mut store = ManagedFiles::new(Mem::default());
+    store.store("g", &durable).unwrap();
+    assert_eq!(store.load("g").unwrap(), Some(durable));
+}
+
+/// The files of earlier builds are read: the first format has no count of the
+/// senders dropped, and the second one does.
+#[test]
+fn the_files_of_earlier_builds_are_read() {
+    let mem = Mem::default();
+    let boot = "000000000000000000000000000000ab";
+    for (format, dropped, pending_dropped) in [("v1", "", 0), ("v2", "dropped=6\n", 6)] {
+        let text = format!(
+            "karyos-managed-guard-{format}\ndisabled=1\n{dropped}\
+             breach={boot}:10\npending=4:3:77\npending=5:3:78\n"
+        );
+        let name = file_name("g").unwrap();
+        mem.files.lock().unwrap().insert(name, text.into_bytes());
+        let read = ManagedFiles::new(mem.clone()).load("g").unwrap();
+        let expected = Durable {
+            disabled: true,
+            breaches: vec![(0xab, 10)],
+            pending: vec![(4, 3, 77), (5, 3, 78)],
+            pending_dropped,
+        };
+        assert_eq!(read, Some(expected), "{format}");
+    }
+}
+
 static HOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn host() -> u64 {
     HOST.load(std::sync::atomic::Ordering::Relaxed)
