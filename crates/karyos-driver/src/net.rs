@@ -1353,8 +1353,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     failed: Option<AgentKind>,
     /// It is not in the error log yet ([`Self::take_agent_failure`]).
     failure_unlogged: bool,
-    /// The gates stopped and every guard sender was released. No publication is added
-    /// after a failure, so there is nothing more to look for.
+    /// The gates stopped and the guard sender of every publication was released. One
+    /// that is added clears it: the rings of a shared runner still take an add after a
+    /// failure.
     guards_released: bool,
     /// The backend said that nothing is left to serve, reported once.
     ended: bool,
@@ -4182,6 +4183,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             return Err(DriverError::NetworkBusy);
         }
         self.compare_paths = true;
+        self.guards_released = false;
         self.publications.push(NetPublication {
             registration,
             endpoint,
