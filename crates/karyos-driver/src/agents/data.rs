@@ -62,7 +62,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use karyos_io::backend::driver::TxHalf;
+use karyos_io::backend::driver::{Backend, TxHalf};
 use karyos_io::backend::{
     Authority, BackendEpoch, Commit, Exposure, GateDecision, RouteId, SenderGate, SenderToken,
     TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
@@ -79,7 +79,7 @@ use karyos_sys::term_bytes::HeapTerms;
 
 use super::net_trace::{TracedLane, traced_frames, traced_frames_per_datagram};
 use super::repair::{NakOutcome, RepairConfig, RepairConfigError, RepairPath};
-use super::{AgentError, AgentKind, EndpointId};
+use super::{AgentError, AgentKind, EndpointId, Half};
 use crate::embedded::StreamTerms;
 use crate::guard_gate::{GateError, GateHead, GateLane, GuardGate};
 use crate::membership::{Admission, Limit, Membership};
@@ -390,7 +390,9 @@ pub struct OutboundCounters {
     pub records: u64,
     /// Bytes of the datagrams and records staged (M2b), each with the
     /// envelope of a protected channel. With a list of destinations a
-    /// datagram counts once, when it is read for them (karyos#1724).
+    /// datagram counts once, when it is read for them (karyos#1724), and with
+    /// redundant paths once, when at least one of them took a copy
+    /// (karyos#1738).
     pub bytes: u64,
     /// Datagrams the backend submitted.
     pub submitted: u64,
@@ -2286,8 +2288,12 @@ impl<T: StreamTerms> Outbound<T> {
         }
         let overflow = AgentError::CountOverflow(AgentKind::Sender);
         if !self.open(tx, now) {
-            // No queues this cycle, but a guard close still applies.
+            // No queues this cycle, but a guard close still applies, and waits
+            // for none of the queues that a reset closed.
             self.guard_tick(now);
+            if self.settle_reset(tx.capabilities().epoch) {
+                self.guard_tick(now);
+            }
             return Ok(0);
         }
         let (limits, held) = self.limits(now);
@@ -2676,6 +2682,56 @@ impl<T: StreamTerms> Outbound<T> {
             self.needs_reset = false;
             self.reset_requested = None;
         }
+    }
+
+    /// For a publication not served at `now`: what a reset of the endpoints of
+    /// `halves` ended. A need of that reset ends ([`Outbound::reset_done`]).
+    /// So does what a lane that its guard aborted had in flight in the old
+    /// queues: nothing may open them again, and its close waits for it
+    /// (karyos#1731). A lane still open keeps its copies until it is served.
+    pub(crate) fn resets_seen<B: Backend>(&mut self, halves: &[(EndpointId, Half<B>)], now: u64) {
+        let aborted = self.guard.as_deref().is_some_and(|guard| {
+            (0..self.readers.len()).any(|lane| LaneGate::aborting(guard, lane))
+        });
+        if !aborted && !self.needs_reset() {
+            return;
+        }
+        let mut settled = false;
+        for (held, half) in halves {
+            let Half::Tx(tx) = half else {
+                continue;
+            };
+            let epoch = tx.capabilities().epoch;
+            self.reset_done(*held, epoch);
+            settled |= *held == self.endpoint && self.settle_reset(epoch);
+        }
+        settled |= self.settle_away_aborted(halves);
+        if settled {
+            self.guard_tick(now);
+        }
+    }
+
+    /// On one path, whose endpoint is held in `epoch`: drops what the lanes
+    /// that the guard aborted hold in queues of an earlier epoch. The reset
+    /// returned it, and such a lane sends nothing again. Returns whether any
+    /// lane held something.
+    fn settle_reset(&mut self, epoch: BackendEpoch) -> bool {
+        if self.routed.is_some() || self.opened.is_none_or(|opened| opened == epoch) {
+            return false;
+        }
+        let Some(guard) = self.guard.as_deref_mut() else {
+            return false;
+        };
+        let before = guard.in_flight();
+        let mut held = false;
+        for (lane, queue) in self.queues.iter().enumerate() {
+            if LaneGate::aborting(&*guard, lane) {
+                held |= self.sender.pending(lane).is_some_and(|pending| pending > 0);
+                // The queue is gone: the next open gives the lane another.
+                guard.reopen(&mut self.sender, lane, *queue, false);
+            }
+        }
+        held || guard.in_flight() != before
     }
 
     /// Posts, through `post` (which says whether the request was posted),
