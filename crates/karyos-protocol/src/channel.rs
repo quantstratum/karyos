@@ -491,6 +491,16 @@ pub struct EncryptedChannel {
 /// admission (karyos#648; ADR-0086 sections 4, 6 and 7, ADR-0118): the
 /// key ids each side must find valid in its driver's key store, and the
 /// one unicast receiver the channel serves.
+///
+/// A receiver whose image ended, for example after a silence longer than
+/// the image liveness, is established again while both processes run, once
+/// the ended image's quarantine is over. On unicast, and on a manual or
+/// registered list, each establishment has a boot id of its own, and a
+/// publication holds at most eight ended ones of a receiver for each file
+/// of its pairwise key. After that it refuses that receiver, and counts it,
+/// until the pairwise key has a new file epoch or the publication is added
+/// again. A member of a group keeps its boot id and has no such bound. A
+/// required receiver that was lost is not taken back in its place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthenticatedChannel {
     /// The channel key (`purpose=channel`): SETUP proofs and the session's

@@ -528,6 +528,7 @@ fn inject(
         identity: identity(incarnation),
         term: term(),
         lane_count: 2,
+        boot_id: BOOT,
         nonce,
         created_at: 0,
         last_sent: 0,
@@ -2102,7 +2103,14 @@ fn a_silent_path_is_renewed_when_the_paths_are_full() {
 fn a_silent_path_keeps_the_other_refusals() {
     let (mut sessions, mut nonces, _) = with_a_silent_path(SessionConfig::default());
     let at = 2 * SECOND;
-    let encrypted = sessions.announce_with(key(1), &announce(1), at, &mut nonces, false);
+    let encrypted = sessions.announce_with(
+        key(1),
+        &announce(1),
+        at,
+        &mut nonces,
+        false,
+        BootId::Process,
+    );
     assert_eq!(
         encrypted,
         AnnounceOutcome::Dropped(Ignored::BoundSameIdentity)
@@ -2152,4 +2160,285 @@ fn the_silence_of_a_path_is_its_own_publications() {
     let _ = sessions.answer(key(1), &answer(1, nonce), at + MS, || true);
     assert_eq!(sessions.paths().last_fresh(key(1)), Some(at + MS));
     assert_eq!(sessions.paths().last_fresh(second), Some(at));
+}
+
+/// An establishment with a boot id of its own: its resends repeat it, its
+/// image keeps it, only an answer that names it is taken, and the next one has
+/// another (karyos#1776). While the last image is quarantined, DATA asks for
+/// no setup.
+#[test]
+fn an_establishment_keeps_its_own_boot_id() {
+    let mut sessions = table(SessionConfig::default());
+    let mut nonces = Counter::default();
+    let first = challenged(sessions.announce_with(
+        key(1),
+        &announce(1),
+        0,
+        &mut nonces,
+        false,
+        BootId::Window,
+    ));
+    let own = first.challenge.receiver_boot_id;
+    assert_ne!(own, BOOT);
+    let resent = challenged(sessions.announce_with(
+        key(1),
+        &announce(1),
+        500 * MS,
+        &mut nonces,
+        false,
+        BootId::Window,
+    ));
+    assert_eq!(first, resent);
+    let of = |challenge: ChallengeBlock| SetupAnswer {
+        challenge,
+        ..answer(1, challenge.nonce)
+    };
+    let process = ChallengeBlock {
+        receiver_boot_id: BOOT,
+        ..first.challenge
+    };
+    assert_eq!(
+        sessions.answer(key(1), &of(process), 501 * MS, || true),
+        AnswerOutcome::Dropped(Ignored::Mismatch)
+    );
+    let outcome = sessions.answer(key(1), &of(first.challenge), 502 * MS, || true);
+    assert!(
+        matches!(outcome, AnswerOutcome::CreateImage { boot_id, .. } if boot_id == own),
+        "{outcome:?}"
+    );
+    let ReadyOutcome::Installed(image) = sessions.image_ready(accepted(outcome), 503 * MS) else {
+        panic!("not installed");
+    };
+    assert_eq!(
+        sessions.image_pair(image),
+        Some((own, first.challenge.nonce))
+    );
+    assert_eq!(sessions.boot_id(), BOOT, "the process keeps its own");
+
+    let quarantine = sessions.config.alias_quarantine;
+    assert!(sessions.retire(image, SECOND));
+    sessions.storage_reclaimed(image);
+    let drawn = nonces.next;
+    assert_eq!(
+        sessions.solicit_with(key(1), SECOND + quarantine - 1, &mut nonces, BootId::Window),
+        SolicitOutcome::Dropped(Ignored::Quarantined)
+    );
+    assert_eq!(nonces.next, drawn);
+    let outcome = sessions.solicit_with(key(1), SECOND + quarantine, &mut nonces, BootId::Window);
+    let next = sent(&mut sessions, outcome);
+    assert_ne!(next.challenge.receiver_boot_id, own);
+    assert_ne!(next.challenge.receiver_boot_id, BOOT);
+    assert_eq!(sessions.retry_solicit(&key(1)), Some(next));
+}
+
+fn asked(
+    sessions: &mut ReceiveSessions,
+    port: u16,
+    now: u64,
+    nonces: &mut Counter,
+    own: BootId,
+) -> ChallengeBlock {
+    let outcome = sessions.solicit_with(key(port), now, nonces, own);
+    sent(sessions, outcome).challenge
+}
+
+/// The publication's announcement keeps the boot id and the nonce of the
+/// SOLICIT it answers to, on every path; the next window has others.
+#[test]
+fn a_window_has_one_boot_id_and_nonce() {
+    let mut sessions = table(SessionConfig::default());
+    let mut nonces = Counter::default();
+    let own = BootId::Window;
+    let first = asked(&mut sessions, 1, 0, &mut nonces, own);
+    assert_ne!(first.receiver_boot_id, first.nonce);
+    let other = asked(&mut sessions, 2, MS, &mut nonces, own);
+    assert_eq!(first, other, "another path");
+    let announced =
+        challenged(sessions.announce_with(key(1), &announce(1), MS, &mut nonces, false, own));
+    assert_eq!(announced.challenge, first);
+    let ended = 3 * SECOND;
+    let next =
+        challenged(sessions.announce_with(key(1), &announce(1), ended, &mut nonces, false, own));
+    assert_ne!(next.challenge.receiver_boot_id, first.receiver_boot_id);
+    assert_ne!(next.challenge.nonce, first.nonce);
+    assert!(!sessions.holds(first.receiver_boot_id, ended));
+    let late = SetupAnswer {
+        challenge: first,
+        ..answer(1, first.nonce)
+    };
+    assert_eq!(
+        sessions.answer(key(1), &late, ended, || true),
+        AnswerOutcome::Dropped(Ignored::Mismatch)
+    );
+    let reply = SetupAnswer {
+        challenge: next.challenge,
+        ..late
+    };
+    accepted(sessions.answer(key(1), &reply, ended, || true));
+}
+
+/// A given boot id stays over windows, each with a nonce of its own; the
+/// announcement a SOLICIT is answered with keeps both.
+#[test]
+fn a_kept_boot_id_has_a_nonce_for_each_window() {
+    const KEPT: [u64; 2] = [40, 41];
+    let own = BootId::Kept(KEPT);
+    let mut sessions = table(SessionConfig::default());
+    let mut nonces = Counter::default();
+    let first = asked(&mut sessions, 1, 0, &mut nonces, own);
+    let announced =
+        challenged(sessions.announce_with(key(1), &announce(1), MS, &mut nonces, false, own));
+    assert_eq!(announced.challenge, first);
+    let next = challenged(sessions.announce_with(
+        key(1),
+        &announce(1),
+        SECOND + MS,
+        &mut nonces,
+        false,
+        own,
+    ));
+    assert_eq!(first.receiver_boot_id, KEPT);
+    assert_eq!(next.challenge.receiver_boot_id, KEPT);
+    assert_ne!(next.challenge.nonce, first.nonce);
+
+    // Asked under the boot id of one publication, announced by another.
+    let mut sessions = table(SessionConfig::default());
+    let asked = asked(&mut sessions, 1, 0, &mut nonces, own);
+    let other = challenged(sessions.announce_with(
+        key(1),
+        &announce(2),
+        MS,
+        &mut nonces,
+        false,
+        BootId::Fresh,
+    ));
+    assert_ne!(other.challenge.receiver_boot_id, KEPT);
+    assert_ne!(other.challenge.nonce, asked.nonce);
+}
+
+/// A later path of an image is asked for with the boot id and the nonce of
+/// the image, whether the publication announced itself there or not.
+#[test]
+fn a_later_path_has_the_boot_id_and_nonce_of_its_image() {
+    let mut sessions = table(SessionConfig::default());
+    let mut nonces = Counter::default();
+    let own = BootId::Window;
+    let first =
+        challenged(sessions.announce_with(key(1), &announce(1), 0, &mut nonces, false, own));
+    let reply = SetupAnswer {
+        challenge: first.challenge,
+        ..answer(1, first.challenge.nonce)
+    };
+    let pending = accepted(sessions.answer(key(1), &reply, MS, || true));
+    let ReadyOutcome::Installed(image) = sessions.image_ready(pending, 2 * MS) else {
+        panic!("not installed");
+    };
+    let announced =
+        challenged(sessions.announce_with(key(2), &announce(1), 3 * MS, &mut nonces, false, own));
+    assert_eq!(announced.challenge, first.challenge);
+    assert_eq!(
+        asked(&mut sessions, 3, 3 * MS, &mut nonces, own),
+        first.challenge
+    );
+    assert!(matches!(
+        sessions.answer(key(2), &reply, 4 * MS, || true),
+        AnswerOutcome::PathBound { .. }
+    ));
+    assert!(sessions.is_active(image));
+}
+
+/// With either number missing nothing is sent and nothing is held; it is
+/// counted, and an image goes on.
+#[test]
+fn a_window_without_random_numbers_sends_nothing() {
+    /// Gives `left` numbers.
+    struct Dry(u64);
+    impl NonceSource for Dry {
+        fn nonce(&mut self) -> Option<[u64; 2]> {
+            self.0 = self.0.checked_sub(1)?;
+            Some([90 + self.0, 1])
+        }
+    }
+    let mut sessions = table(SessionConfig::default());
+    let own = BootId::Window;
+    for left in [0, 1] {
+        let refused = sessions.solicit_with(key(1), 0, &mut Dry(left), own);
+        assert_eq!(refused, SolicitOutcome::Dropped(Ignored::NoNonce));
+        let refused = sessions.announce_with(key(1), &announce(1), 0, &mut Dry(left), false, own);
+        assert_eq!(refused, AnnounceOutcome::Dropped(Ignored::NoNonce));
+    }
+    assert_eq!(sessions.draw_boot_id(&mut Dry(0)), None);
+    assert_eq!(sessions.counters().no_random, 5);
+    assert_eq!(sessions.timers(u64::MAX), 0, "nothing is held");
+    // A registered boot id needs only its nonce, and stays.
+    let given = BootId::Given([50, 51]);
+    let refused = sessions.announce_with(key(1), &announce(1), 0, &mut Dry(0), false, given);
+    assert_eq!(refused, AnnounceOutcome::Dropped(Ignored::NoNonce));
+    let sent =
+        challenged(sessions.announce_with(key(1), &announce(1), 0, &mut Dry(1), false, given));
+    assert_eq!(sent.challenge.receiver_boot_id, [50, 51]);
+}
+
+/// A new boot id of the process ends the windows with one of their own, and
+/// their answers find nothing; an answered one keeps its own until it is
+/// installed. The windows of the process go on under the new one.
+#[test]
+fn a_new_process_boot_id_ends_the_other_windows() {
+    let mut sessions = table(SessionConfig::default());
+    let mut nonces = Counter::default();
+    let own = asked(&mut sessions, 1, 0, &mut nonces, BootId::Window);
+    let mut trusted = key(2);
+    trusted.alias.stream_id = 7;
+    let outcome = sessions.solicit(trusted, 0, &mut nonces);
+    let process = sent(&mut sessions, outcome).challenge;
+    sessions.set_boot_id([60, 61]);
+    assert!(!sessions.names(own.receiver_boot_id));
+    let reply = SetupAnswer {
+        challenge: own,
+        ..answer(1, own.nonce)
+    };
+    assert_eq!(
+        sessions.answer(key(1), &reply, MS, || true),
+        AnswerOutcome::Dropped(Ignored::NoChallenge)
+    );
+    let retried = sessions.retry_solicit(&trusted).unwrap().challenge;
+    assert_eq!(retried.receiver_boot_id, [60, 61]);
+    assert_eq!(retried.nonce, process.nonce);
+}
+
+/// Until the publication is known an association is its endpoint, stream and
+/// alias: the same alias on another endpoint has a window of its own, and so
+/// has its image. A registered boot id is left for neither.
+#[test]
+fn an_association_is_of_its_endpoint() {
+    let elsewhere = |port: u16| BindingKey {
+        endpoint: EndpointId(2),
+        ..key(port)
+    };
+    let mut sessions = table(SessionConfig::default());
+    let mut nonces = Counter::default();
+    let first = asked(&mut sessions, 1, 0, &mut nonces, BootId::Window);
+    let outcome = sessions.solicit_with(elsewhere(1), 0, &mut nonces, BootId::Window);
+    let other = sent(&mut sessions, outcome).challenge;
+    assert_ne!(first.receiver_boot_id, other.receiver_boot_id);
+    assert_ne!(first.nonce, other.nonce);
+    let reply = SetupAnswer {
+        challenge: first,
+        ..answer(1, first.nonce)
+    };
+    let pending = accepted(sessions.answer(key(1), &reply, MS, || true));
+    let ReadyOutcome::Installed(_) = sessions.image_ready(pending, 2 * MS) else {
+        panic!("not installed");
+    };
+    let outcome = sessions.solicit_with(elsewhere(2), 2 * MS, &mut nonces, BootId::Window);
+    let other = sent(&mut sessions, outcome).challenge;
+    assert_ne!(first.receiver_boot_id, other.receiver_boot_id);
+
+    let mut sessions = table(SessionConfig::default());
+    let first = asked(&mut sessions, 1, 0, &mut nonces, BootId::Window);
+    let given = BootId::Given([50, 51]);
+    let registered = asked(&mut sessions, 2, 0, &mut nonces, given);
+    assert_eq!(registered.receiver_boot_id, [50, 51]);
+    assert_ne!(registered.nonce, first.nonce);
+    assert_eq!(asked(&mut sessions, 3, 0, &mut nonces, given), registered);
 }

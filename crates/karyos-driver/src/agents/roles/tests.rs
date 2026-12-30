@@ -1807,6 +1807,7 @@ fn installed_image_with(
             generation: 1,
         }),
         group_tag: 0,
+        boot_id: [0; 2],
         nonce: [0; 2],
         auth: None,
         enc_seal: None,
@@ -2065,7 +2066,8 @@ fn rttm_probes_measure_bound_paths() {
     let config = AgentConfig::default();
     let (mut sender, mut role) = receiver_with(config);
     role.clock = rtt_clock;
-    let (image, _) = installed_image();
+    let (mut image, _) = installed_image();
+    image.boot_id = role.sessions.boot_id();
     let (slot, key, identity) = (image.slot, image.key, image.identity);
     role.images.push(image);
     role.sessions

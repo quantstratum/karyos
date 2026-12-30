@@ -132,14 +132,11 @@ impl<T: StreamTerms> Intake<'_, T> {
         asked: &Asked,
         port: Option<(u16, bool)>,
     ) -> Named {
-        let receiver_boot_id = self.role.sessions.boot_id();
-        let Some(image) = self.role.images.get(index).filter(|image| {
-            let receiver = Receiver {
-                receiver_boot_id,
-                receiver_id: image.receiver_id,
-            };
-            image.identity == asked.identity && receiver == asked.receiver
-        }) else {
+        let Some(image) =
+            self.role.images.get(index).filter(|image| {
+                image.identity == asked.identity && image.receiver() == asked.receiver
+            })
+        else {
             return Named::Nothing;
         };
         let paths = self.role.sessions.paths();

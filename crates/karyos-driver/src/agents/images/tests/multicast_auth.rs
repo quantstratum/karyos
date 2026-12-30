@@ -12,6 +12,7 @@
 use super::*;
 use crate::agents::roles::publish_auth::PublicationAuth;
 use crate::agents::roles::receive_auth::SubscriptionAuth;
+use crate::sessions::receive::SessionConfig;
 use crate::wire_auth::{ENVELOPE_LEN, Party, Proof, ProofKind, Sealer};
 use crate::wire_keys::KeyFile;
 use karyos_protocol::network::auth_multicast::{AuthMcAnswer, MAX_AUTH_MC_ANSWER_LENGTH};
@@ -526,4 +527,74 @@ fn a_reply_on_another_endpoint_meets_the_floor_of_its_image() {
     let before = rig.agents.receiver.counters().rttm_samples;
     inject(&mut rig, third, source, &under(&group(21, 5), next));
     assert_eq!(rig.agents.receiver.counters().rttm_samples, before + 1);
+}
+
+/// DATA that is not verified asks for a setup within bounds, however much
+/// of it comes: one SOLICIT for a channel, and as many open ones for a
+/// source and for the driver as the configuration allows. None goes out
+/// unsealed, nothing is delivered, no image is made and no state is kept.
+#[test]
+fn unverified_data_asks_for_a_setup_within_bounds() {
+    use crate::agents::control::ControlItem;
+
+    let (mut rig, b) = group_rig();
+    rig.sender_stopped = true;
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    let limits = SessionConfig::default();
+    let mut forged = Sealer::new(
+        &group(21, 5),
+        Party::GroupSender {
+            identity: identity(),
+            lane_count: 2,
+        },
+        alias(),
+    )
+    .unwrap();
+    let data = sealed(&mut forged, &stale_frame(9, 0, 32));
+    let on_session = |session: i32| {
+        let mut bytes = data.clone();
+        bytes[12..16].copy_from_slice(&session.to_le_bytes());
+        assert_eq!(
+            crate::agents::roles::receive_auth::envelope_alias(&bytes),
+            Some(Alias {
+                session_id: session,
+                ..alias()
+            })
+        );
+        bytes
+    };
+    let asked = |rig: &Rig| rig.agents.receiver.role.pairs_sent().len();
+    let from = |host: u8, port: u16| SocketAddr::from(([127, 0, 1, host], port));
+    for _ in 0..100 {
+        inject(&mut rig, b, from(1, 4_000), &on_session(1));
+    }
+    assert_eq!(asked(&rig), 1, "one for a channel");
+    for session in 2..100 {
+        inject(&mut rig, b, from(1, 4_000), &on_session(session));
+    }
+    let one = asked(&rig);
+    assert!(one <= limits.max_pending_per_source, "{one}");
+    for host in 2..100 {
+        inject(&mut rig, b, from(host, 4_000), &on_session(1));
+    }
+    let all = asked(&rig);
+    assert!(all > one, "another source may ask");
+    assert!(all <= limits.max_pending_challenges, "{all}");
+    let counters = rig.agents.receiver.counters();
+    assert_eq!(counters.data_committed, 0);
+    assert_eq!(counters.create_image, 0);
+    assert!(rig.agents.receiver.role.groups_kept().is_empty());
+    // The retries go to sources whose key may be forgotten by now.
+    for _ in 0..200 {
+        rig.now += 10_000_000;
+        let receiver = &mut rig.agents.receiver;
+        receiver.role.retry_solicits(&receiver.sessions, rig.now);
+    }
+    while let Ok(Some(item)) = rig.agents.sender.role.from_receiver.try_take() {
+        if let ControlItem::Outgoing { control, seal, .. } = item {
+            assert!(seal.is_some(), "{control:?}");
+        }
+    }
 }

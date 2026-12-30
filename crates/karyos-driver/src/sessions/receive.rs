@@ -237,6 +237,8 @@ pub enum AnswerOutcome {
         term: TermParams,
         /// Each lane's join position.
         joins: karyos_protocol::network::Lanes<u64>,
+        /// The boot id of its challenge, that of the image's controls.
+        boot_id: [u64; 2],
         /// The establishment's challenge nonce: with the boot id it salts
         /// the unicast session keys (ADR-0086 section 4).
         nonce: [u64; 2],
@@ -418,6 +420,9 @@ pub struct SessionCounters {
     /// Conductor replies naming a slot at another generation or state,
     /// ignored.
     pub stale_commands: u64,
+    /// CHALLENGEs and SOLICITs not sent because the host gave no random
+    /// numbers for them; the next datagram tries again.
+    pub no_random: u64,
     /// An increment did not apply.
     pub overflowed: bool,
 }
@@ -432,6 +437,25 @@ impl SessionCounters {
     }
 }
 
+/// Where the boot id of a new CHALLENGE or SOLICIT comes from (ADR-0118).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BootId {
+    /// This receiver process's: the trusted and encrypted profiles.
+    Process,
+    /// One drawn with the nonce, for one association from its first
+    /// request to the end of its image: authenticated unicast.
+    Window,
+    /// As `Window`, shared with no other entry: for a multicast publication
+    /// nothing is kept of, and for one that another receiver of this process
+    /// has an image of.
+    Fresh,
+    /// As `Window`, with the id the subscription already registered.
+    Given([u64; 2]),
+    /// The one kept for the publication, with a nonce of the window's own:
+    /// authenticated multicast.
+    Kept([u64; 2]),
+}
+
 /// A slot's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -443,6 +467,8 @@ enum State {
         identity: Identity,
         term: TermParams,
         lane_count: u8,
+        /// The boot id of every CHALLENGE of the entry, and of its image.
+        boot_id: [u64; 2],
         nonce: [u64; 2],
         created_at: u64,
         /// When this challenge was last handed out for sending.
@@ -461,6 +487,11 @@ enum State {
     /// and, accepted, makes it an answered challenge.
     Solicited {
         key: BindingKey,
+        /// The boot id of every SOLICIT of the entry, and of its image.
+        boot_id: [u64; 2],
+        /// It is one of multicast, kept for its publication: no other
+        /// establishment takes it over.
+        kept: bool,
         /// The nonce of every SOLICIT of the entry, its retries included.
         nonce: [u64; 2],
         /// The first SOLICIT: `solicit_retry_window` runs from here.
@@ -475,9 +506,14 @@ enum State {
     Active {
         key: BindingKey,
         identity: Identity,
+        /// The boot id it was established with, that of its controls.
+        boot_id: [u64; 2],
+        /// The nonce it was established with.
+        nonce: [u64; 2],
     },
     /// Retired: the identity is quarantined; the storage may still be held.
     Retired {
+        alias: Alias,
         identity: Identity,
         retired_at: u64,
         reclaimed: bool,
@@ -645,7 +681,7 @@ impl ReceiveSessions {
     #[must_use]
     pub fn binding(&self, slot: SlotRef) -> Option<(BindingKey, Identity)> {
         match self.get(slot)?.state {
-            State::Active { key, identity } => Some((key, identity)),
+            State::Active { key, identity, .. } => Some((key, identity)),
             _ => None,
         }
     }
@@ -658,12 +694,261 @@ impl ReceiveSessions {
 
     /// Replaces the boot id after a VM generation change (ADR-0114
     /// section 10 step 3): every later CHALLENGE and SOLICIT names
-    /// `boot_id`, so an answer to an earlier one no longer matches. A zero
-    /// id is refused, as at creation.
+    /// `boot_id`, so an answer to an earlier one no longer matches. An
+    /// unanswered entry with a boot id of its own ends, and its answer
+    /// finds nothing. A zero id is refused, as at creation.
     pub(crate) fn set_boot_id(&mut self, boot_id: [u64; 2]) {
-        if boot_id != [0, 0] {
-            self.boot_id = boot_id;
+        if boot_id == [0, 0] {
+            return;
         }
+        let process = self.boot_id;
+        self.boot_id = boot_id;
+        for slot in &mut self.slots {
+            let ended = match &mut slot.state {
+                State::Challenged {
+                    boot_id: held,
+                    answered,
+                    ..
+                } => {
+                    if *held == process {
+                        *held = boot_id;
+                        false
+                    } else {
+                        !*answered
+                    }
+                }
+                State::Solicited { boot_id: held, .. } => {
+                    if *held == process {
+                        *held = boot_id;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                State::Active { boot_id: held, .. } => {
+                    if *held == process {
+                        *held = boot_id;
+                    }
+                    false
+                }
+                _ => false,
+            };
+            if ended {
+                slot.state = State::Free;
+            }
+        }
+    }
+
+    /// Whether a pending entry or an active image has `boot_id`.
+    pub(crate) fn names(&self, boot_id: [u64; 2]) -> bool {
+        self.slots.iter().any(|slot| match slot.state {
+            State::Challenged { boot_id: held, .. }
+            | State::Solicited { boot_id: held, .. }
+            | State::Active { boot_id: held, .. } => held == boot_id,
+            _ => false,
+        })
+    }
+
+    /// Whether `key` waits for the answer to a SOLICIT with `challenge`.
+    pub(crate) fn asked(&self, key: &BindingKey, challenge: &ChallengeBlock) -> bool {
+        self.slots.iter().any(|slot| match slot.state {
+            State::Solicited {
+                key: held,
+                boot_id,
+                nonce,
+                ..
+            } => held == *key && (boot_id, nonce) == (challenge.receiver_boot_id, challenge.nonce),
+            _ => false,
+        })
+    }
+
+    /// Whether an open window or an active image has `boot_id` at `now`.
+    pub(crate) fn holds(&self, boot_id: [u64; 2], now: u64) -> bool {
+        let timeout = self.config.setup_challenge_timeout;
+        self.slots.iter().any(|slot| match slot.state {
+            State::Challenged {
+                boot_id: held,
+                created_at,
+                answered,
+                ..
+            } => held == boot_id && (answered || age_ns(now, created_at) < timeout),
+            State::Solicited {
+                boot_id: held,
+                created_at,
+                last_sent,
+                wait,
+                attempts,
+                ..
+            } => {
+                held == boot_id && !self.solicit_over((created_at, last_sent, wait, attempts), now)
+            }
+            State::Active { boot_id: held, .. } => held == boot_id,
+            _ => false,
+        })
+    }
+
+    /// The keys of the active images and of the answered challenges whose
+    /// image is not installed yet.
+    pub(crate) fn established(&self) -> impl Iterator<Item = BindingKey> + '_ {
+        self.slots.iter().filter_map(|slot| match slot.state {
+            State::Active { key, .. }
+            | State::Challenged {
+                key,
+                answered: true,
+                ..
+            } => Some(key),
+            _ => None,
+        })
+    }
+
+    /// Draws the boot id of a registration. `None`, counted, when the host
+    /// gave no random numbers.
+    pub(crate) fn draw_boot_id(&mut self, nonces: &mut impl NonceSource) -> Option<[u64; 2]> {
+        let drawn = nonces.nonce();
+        if drawn.is_none() {
+            self.counters.bump(|c| &mut c.no_random);
+        }
+        drawn
+    }
+
+    /// The boot id and nonce the active image at `slot` was established
+    /// with.
+    fn image_pair(&self, slot: SlotRef) -> Option<([u64; 2], [u64; 2])> {
+        match self.get(slot)?.state {
+            State::Active { boot_id, nonce, .. } => Some((boot_id, nonce)),
+            _ => None,
+        }
+    }
+
+    /// The boot id and nonce of a new entry of `key`, for the publication
+    /// `identity` if it is known; a path of the image `path_of`, if any.
+    /// `None` when a number could not be drawn: nothing is then sent.
+    fn pair(
+        &self,
+        key: &BindingKey,
+        identity: Option<&Identity>,
+        path_of: Option<SlotRef>,
+        own: BootId,
+        now: u64,
+        nonces: &mut impl NonceSource,
+    ) -> Option<([u64; 2], [u64; 2])> {
+        let id = match own {
+            BootId::Process => return Some((self.boot_id, nonces.nonce()?)),
+            // The announcement of the publication that `key` asked keeps
+            // the window and its nonce; another window has another.
+            BootId::Kept(id) => {
+                let asked = self.slots.iter().find_map(|slot| match slot.state {
+                    State::Solicited {
+                        key: held,
+                        boot_id,
+                        nonce,
+                        created_at,
+                        last_sent,
+                        wait,
+                        attempts,
+                        ..
+                    } if held == *key
+                        && boot_id == id
+                        && !self.solicit_over((created_at, last_sent, wait, attempts), now) =>
+                    {
+                        Some(nonce)
+                    }
+                    _ => None,
+                });
+                let nonce = match asked {
+                    Some(nonce) => nonce,
+                    None => nonces.nonce()?,
+                };
+                return Some((id, nonce));
+            }
+            BootId::Fresh => return Some((nonces.nonce()?, nonces.nonce()?)),
+            BootId::Given(id) => Some(id),
+            BootId::Window => None,
+        };
+        // One association, one pair: that of its image, or of its open
+        // window, whatever path it began on. A registered boot id is never
+        // left for another one.
+        if let Some(held) = path_of
+            .and_then(|image| self.image_pair(image))
+            .filter(|(held, _)| id.is_none_or(|id| *held == id))
+        {
+            return Some(held);
+        }
+        if let Some(held) = self.open_pair(key, identity, id, now) {
+            return Some(held);
+        }
+        let id = match id {
+            Some(id) => id,
+            None => nonces.nonce()?,
+        };
+        Some((id, nonces.nonce()?))
+    }
+
+    /// The pair of the open window that a new entry of `key` belongs to:
+    /// that of an entry, or with no `identity` known of an image. Until the
+    /// publication is known an association is its endpoint, stream and alias
+    /// (ADR-0118), and an endpoint has one receiver id for a stream; one that
+    /// registered is the boot id `given`. An announcement that replaces
+    /// `key`'s own challenge begins another window.
+    fn open_pair(
+        &self,
+        key: &BindingKey,
+        identity: Option<&Identity>,
+        given: Option<[u64; 2]>,
+        now: u64,
+    ) -> Option<([u64; 2], [u64; 2])> {
+        let timeout = self.config.setup_challenge_timeout;
+        let same = |held: &BindingKey, boot_id: [u64; 2]| match given {
+            Some(given) => boot_id == given,
+            None => (held.endpoint, held.alias) == (key.endpoint, key.alias),
+        };
+        let found = self.slots.iter().find_map(|slot| match slot.state {
+            State::Active {
+                key: held,
+                boot_id,
+                nonce,
+                ..
+            } if identity.is_none() && same(&held, boot_id) => Some((boot_id, nonce)),
+            State::Challenged {
+                key: held,
+                identity: named,
+                boot_id,
+                nonce,
+                created_at,
+                answered,
+                ..
+            } if held != *key
+                && same(&held, boot_id)
+                && identity.is_none_or(|identity| *identity == named)
+                && (answered || age_ns(now, created_at) < timeout) =>
+            {
+                Some((boot_id, nonce))
+            }
+            State::Solicited {
+                key: held,
+                boot_id,
+                kept: false,
+                nonce,
+                created_at,
+                last_sent,
+                wait,
+                attempts,
+            } if same(&held, boot_id)
+                && !self.solicit_over((created_at, last_sent, wait, attempts), now) =>
+            {
+                Some((boot_id, nonce))
+            }
+            _ => None,
+        });
+        // An entry of another profile has this process's id: not shared.
+        found.filter(|(boot_id, _)| *boot_id != self.boot_id)
+    }
+
+    /// A number could not be drawn: nothing is sent, and the next
+    /// datagram tries again.
+    fn no_nonce(&mut self) -> Ignored {
+        self.counters.bump(|c| &mut c.no_random);
+        self.ignore(Ignored::NoNonce)
     }
 
     /// Whether `slot` still names an active image (the admission recheck).
@@ -723,6 +1008,10 @@ impl ReceiveSessions {
             .find(|slot| slot.state == State::Free)
             .expect("a free slot");
         slot.state = State::Retired {
+            alias: Alias {
+                session_id: 0,
+                stream_id: 0,
+            },
             identity,
             retired_at: now,
             reclaimed: false,
@@ -736,6 +1025,18 @@ impl ReceiveSessions {
                 retired_at,
                 ..
             } => retired == *identity && age_ns(now, retired_at) < self.config.alias_quarantine,
+            _ => false,
+        })
+    }
+
+    /// Whether an image of `alias` ended less than `alias_quarantine` ago.
+    fn alias_quarantined(&self, alias: Alias, now: u64) -> bool {
+        self.slots.iter().any(|slot| match slot.state {
+            State::Retired {
+                alias: held,
+                retired_at,
+                ..
+            } => held == alias && age_ns(now, retired_at) < self.config.alias_quarantine,
             _ => false,
         })
     }
@@ -997,16 +1298,19 @@ impl ReceiveSessions {
     /// ANSWER to any of its SOLICITs binds within the retry window, as for
     /// a resent CHALLENGE (§6.3). `None` with no such entry.
     pub fn retry_solicit(&self, key: &BindingKey) -> Option<RspSolicit> {
-        let nonce = self.slots.iter().find_map(|slot| match slot.state {
+        let (receiver_boot_id, nonce) = self.slots.iter().find_map(|slot| match slot.state {
             State::Solicited {
-                key: held, nonce, ..
-            } if held == *key => Some(nonce),
+                key: held,
+                boot_id,
+                nonce,
+                ..
+            } if held == *key => Some((boot_id, nonce)),
             _ => None,
         })?;
         Some(RspSolicit {
             alias: key.alias,
             challenge: ChallengeBlock {
-                receiver_boot_id: self.boot_id,
+                receiver_boot_id,
                 nonce,
             },
         })
@@ -1067,6 +1371,18 @@ impl ReceiveSessions {
         now: u64,
         nonces: &mut impl NonceSource,
     ) -> SolicitOutcome {
+        self.solicit_with(key, now, nonces, BootId::Process)
+    }
+
+    /// [`ReceiveSessions::solicit`], whose entry has the boot id
+    /// `own` says (see [`ReceiveSessions::announce_with`]).
+    pub(crate) fn solicit_with(
+        &mut self,
+        key: BindingKey,
+        now: u64,
+        nonces: &mut impl NonceSource,
+        own: BootId,
+    ) -> SolicitOutcome {
         if self.lookup(&key).is_some() || self.paths.lookup(key).is_some() {
             return SolicitOutcome::Dropped(self.ignore(Ignored::KeyBound));
         }
@@ -1077,6 +1393,11 @@ impl ReceiveSessions {
         });
         if pending {
             return SolicitOutcome::Dropped(self.ignore(Ignored::EntryPending));
+        }
+        // While the last image of its alias is quarantined the answer would
+        // be refused: nothing is asked until then.
+        if own != BootId::Process && self.alias_quarantined(key.alias, now) {
+            return SolicitOutcome::Dropped(self.ignore(Ignored::Quarantined));
         }
         match self.held_off(&key, now) {
             (true, _) => return SolicitOutcome::Dropped(self.ignore(Ignored::SolicitHoldoff)),
@@ -1093,12 +1414,14 @@ impl ReceiveSessions {
         let Some(index) = self.slots.iter().position(|slot| slot.state == State::Free) else {
             return SolicitOutcome::Dropped(self.ignore(Ignored::TableFull));
         };
-        let Some(nonce) = nonces.nonce() else {
-            return SolicitOutcome::Dropped(self.ignore(Ignored::NoNonce));
+        let Some((boot_id, nonce)) = self.pair(&key, None, None, own, now, nonces) else {
+            return SolicitOutcome::Dropped(self.no_nonce());
         };
         if let Some(slot) = self.slots.get_mut(index) {
             slot.state = State::Solicited {
                 key,
+                boot_id,
+                kept: matches!(own, BootId::Kept(_) | BootId::Fresh),
                 nonce,
                 created_at: now,
                 last_sent: now,
@@ -1109,7 +1432,7 @@ impl ReceiveSessions {
         SolicitOutcome::Solicit(RspSolicit {
             alias: key.alias,
             challenge: ChallengeBlock {
-                receiver_boot_id: self.boot_id,
+                receiver_boot_id: boot_id,
                 nonce,
             },
         })
@@ -1150,7 +1473,7 @@ impl ReceiveSessions {
         now: u64,
         nonces: &mut impl NonceSource,
     ) -> AnnounceOutcome {
-        self.announce_with(key, announce, now, nonces, true)
+        self.announce_with(key, announce, now, nonces, true, BootId::Process)
     }
 
     /// [`ReceiveSessions::announce`], where a bound path that is silent is
@@ -1161,6 +1484,9 @@ impl ReceiveSessions {
     /// (ADR-0086 section 7). The ANSWER of an encrypted image that is
     /// installed resynchronises its keys instead (ADR-0114) and never comes
     /// to [`ReceiveSessions::answer_with`].
+    ///
+    /// `own` says which boot id a new challenge names, and its image keeps
+    /// (ADR-0118). A resend repeats it, and the nonce.
     pub(crate) fn announce_with(
         &mut self,
         key: BindingKey,
@@ -1168,6 +1494,7 @@ impl ReceiveSessions {
         now: u64,
         nonces: &mut impl NonceSource,
         renews: bool,
+        own: BootId,
     ) -> AnnounceOutcome {
         if announce.alias != key.alias {
             return AnnounceOutcome::Dropped(self.ignore(Ignored::AliasMismatch));
@@ -1243,6 +1570,7 @@ impl ReceiveSessions {
                     identity,
                     term,
                     lane_count,
+                    boot_id,
                     nonce,
                     created_at,
                     last_sent,
@@ -1266,7 +1594,9 @@ impl ReceiveSessions {
                         }
                         // The same challenge, its expiry unchanged.
                         self.counters.bump(|c| &mut c.challenge_resends);
-                        return AnnounceOutcome::Challenge(self.challenge(key, identity, nonce));
+                        return AnnounceOutcome::Challenge(Self::challenge(
+                            key, identity, boot_id, nonce,
+                        ));
                     }
                     if answered {
                         return AnnounceOutcome::Dropped(
@@ -1274,8 +1604,10 @@ impl ReceiveSessions {
                         );
                     }
                     // Replace: a fresh nonce makes the old answer unusable.
-                    let Some(fresh) = nonces.nonce() else {
-                        return AnnounceOutcome::Dropped(self.ignore(Ignored::NoNonce));
+                    let Some((boot_id, fresh)) =
+                        self.pair(&key, Some(&announce.identity), path_of, own, now, nonces)
+                    else {
+                        return AnnounceOutcome::Dropped(self.no_nonce());
                     };
                     if let Some(slot) = self.slots.get_mut(index) {
                         slot.state = State::Challenged {
@@ -1283,6 +1615,7 @@ impl ReceiveSessions {
                             identity: announce.identity,
                             term: announce.term,
                             lane_count: announce.lane_count,
+                            boot_id,
                             nonce: fresh,
                             created_at: now,
                             last_sent: now,
@@ -1293,17 +1626,20 @@ impl ReceiveSessions {
                         };
                     }
                     self.counters.bump(|c| &mut c.challenges_replaced);
-                    return AnnounceOutcome::Challenge(self.challenge(
+                    return AnnounceOutcome::Challenge(Self::challenge(
                         key,
                         announce.identity,
+                        boot_id,
                         fresh,
                     ));
                 }
                 // An announcement names the identity a solicit lacks: it
                 // replaces the entry, whose nonce stops matching.
                 State::Solicited { .. } => {
-                    let Some(fresh) = nonces.nonce() else {
-                        return AnnounceOutcome::Dropped(self.ignore(Ignored::NoNonce));
+                    let Some((boot_id, fresh)) =
+                        self.pair(&key, Some(&announce.identity), path_of, own, now, nonces)
+                    else {
+                        return AnnounceOutcome::Dropped(self.no_nonce());
                     };
                     if let Some(slot) = self.slots.get_mut(index) {
                         slot.state = State::Challenged {
@@ -1311,6 +1647,7 @@ impl ReceiveSessions {
                             identity: announce.identity,
                             term: announce.term,
                             lane_count: announce.lane_count,
+                            boot_id,
                             nonce: fresh,
                             created_at: now,
                             last_sent: now,
@@ -1321,9 +1658,10 @@ impl ReceiveSessions {
                         };
                     }
                     self.counters.bump(|c| &mut c.challenges_replaced);
-                    return AnnounceOutcome::Challenge(self.challenge(
+                    return AnnounceOutcome::Challenge(Self::challenge(
                         key,
                         announce.identity,
+                        boot_id,
                         fresh,
                     ));
                 }
@@ -1347,8 +1685,10 @@ impl ReceiveSessions {
         let Some(index) = self.slots.iter().position(|slot| slot.state == State::Free) else {
             return AnnounceOutcome::Dropped(self.ignore(Ignored::TableFull));
         };
-        let Some(nonce) = nonces.nonce() else {
-            return AnnounceOutcome::Dropped(self.ignore(Ignored::NoNonce));
+        let Some((boot_id, nonce)) =
+            self.pair(&key, Some(&announce.identity), path_of, own, now, nonces)
+        else {
+            return AnnounceOutcome::Dropped(self.no_nonce());
         };
         if let Some(slot) = self.slots.get_mut(index) {
             slot.state = State::Challenged {
@@ -1356,6 +1696,7 @@ impl ReceiveSessions {
                 identity: announce.identity,
                 term: announce.term,
                 lane_count: announce.lane_count,
+                boot_id,
                 nonce,
                 created_at: now,
                 last_sent: now,
@@ -1366,15 +1707,20 @@ impl ReceiveSessions {
             };
         }
         self.counters.bump(|c| &mut c.challenges);
-        AnnounceOutcome::Challenge(self.challenge(key, announce.identity, nonce))
+        AnnounceOutcome::Challenge(Self::challenge(key, announce.identity, boot_id, nonce))
     }
 
-    fn challenge(&self, key: BindingKey, identity: Identity, nonce: [u64; 2]) -> RspChallenge {
+    fn challenge(
+        key: BindingKey,
+        identity: Identity,
+        receiver_boot_id: [u64; 2],
+        nonce: [u64; 2],
+    ) -> RspChallenge {
         RspChallenge {
             alias: key.alias,
             identity,
             challenge: ChallengeBlock {
-                receiver_boot_id: self.boot_id,
+                receiver_boot_id,
                 nonce,
             },
         }
@@ -1405,7 +1751,6 @@ impl ReceiveSessions {
         lost: impl FnMut(SlotRef, usize, super::paths::PathKey),
     ) -> AnswerOutcome {
         let timeout = self.config.setup_challenge_timeout;
-        let boot_id = self.boot_id;
         let found = self
             .slots
             .iter()
@@ -1425,6 +1770,7 @@ impl ReceiveSessions {
             return AnswerOutcome::Dropped(self.ignore(Ignored::NoChallenge));
         };
         if let State::Solicited {
+            boot_id,
             nonce,
             created_at,
             last_sent,
@@ -1439,7 +1785,7 @@ impl ReceiveSessions {
                 &slot,
                 key,
                 answer,
-                (nonce, created_at, over),
+                (boot_id, nonce, created_at, over),
                 now,
                 reserve,
                 lost,
@@ -1449,6 +1795,7 @@ impl ReceiveSessions {
             identity,
             term,
             lane_count,
+            boot_id,
             nonce,
             created_at,
             answered,
@@ -1505,6 +1852,7 @@ impl ReceiveSessions {
             identity,
             term,
             joins: answer.joins,
+            boot_id,
             nonce,
         }
     }
@@ -1526,14 +1874,14 @@ impl ReceiveSessions {
         slot: &Slot,
         key: BindingKey,
         answer: &SetupAnswer,
-        (nonce, created_at, over): ([u64; 2], u64, bool),
+        (boot_id, nonce, created_at, over): ([u64; 2], [u64; 2], u64, bool),
         now: u64,
         reserve: impl FnOnce() -> bool,
         lost: impl FnMut(SlotRef, usize, super::paths::PathKey),
     ) -> AnswerOutcome {
         // The caller builds the key from the answer's alias.
         debug_assert_eq!(answer.alias, key.alias);
-        if answer.challenge.receiver_boot_id != self.boot_id || answer.challenge.nonce != nonce {
+        if answer.challenge.receiver_boot_id != boot_id || answer.challenge.nonce != nonce {
             return AnswerOutcome::Dropped(self.ignore(Ignored::Mismatch));
         }
         if over {
@@ -1590,6 +1938,7 @@ impl ReceiveSessions {
                 identity,
                 term: answer.term,
                 lane_count: answer.joins.count(),
+                boot_id,
                 nonce,
                 created_at,
                 last_sent: created_at,
@@ -1605,6 +1954,7 @@ impl ReceiveSessions {
             identity,
             term: answer.term,
             joins: answer.joins,
+            boot_id,
             nonce,
         }
     }
@@ -1675,6 +2025,8 @@ impl ReceiveSessions {
             key,
             identity,
             term,
+            boot_id,
+            nonce,
             created_at,
             answered: true,
             joins,
@@ -1709,7 +2061,12 @@ impl ReceiveSessions {
             return ReadyOutcome::Release(slot);
         };
         entry.generation = generation;
-        entry.state = State::Active { key, identity };
+        entry.state = State::Active {
+            key,
+            identity,
+            boot_id,
+            nonce,
+        };
         self.counters.bump(|c| &mut c.installed);
         let installed = SlotRef {
             slot: slot.slot,
@@ -1750,10 +2107,11 @@ impl ReceiveSessions {
         let Some(entry) = self.get_mut(slot) else {
             return false;
         };
-        let State::Active { identity, .. } = entry.state else {
+        let State::Active { key, identity, .. } = entry.state else {
             return false;
         };
         entry.state = State::Retired {
+            alias: key.alias,
             identity,
             retired_at: now,
             reclaimed: false,

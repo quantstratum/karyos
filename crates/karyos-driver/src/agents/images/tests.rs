@@ -10395,6 +10395,43 @@ fn a_generation_change_reestablishes_the_authenticated_class_and_refuses_what_ca
     assert!(rig.agents.sender.role.open_sealed_for(a, &bytes).is_none());
 }
 
+/// The machine's generation changes while an answered image waits for its
+/// installation (karyos#1776): it is not installed under the boot id it was
+/// asked with, and the next one has another.
+#[test]
+fn a_generation_change_ends_an_image_that_waits_for_its_installation() {
+    use crate::wire_enc::VmGenerationWatch;
+    use crate::wire_enc::vm_generation::InjectedSignal;
+
+    let (mut rig, _, _) = authenticated_rig();
+    let (signal, injector) = InjectedSignal::new();
+    rig.agents
+        .receiver
+        .role
+        .enc_watch(VmGenerationWatch::new(Box::new(signal)));
+    let (quiet, _quiet) = InjectedSignal::new();
+    rig.agents
+        .sender
+        .role
+        .auth_watch(VmGenerationWatch::new(Box::new(quiet)));
+    rig.until(false, |rig| rig.agents.receiver.role.installing() == 1);
+    let asked = rig.agents.receiver.role.pairs_sent();
+    injector.change();
+    rig.round(false);
+    assert_eq!(rig.agents.receiver.role.installing(), 1);
+    let refused = |rig: &Rig| rig.agents.receiver.counters().auth_install_refused;
+    assert_eq!(refused(&rig), 0);
+    rig.until(true, |rig| {
+        !rig.agents.receiver.role.image_boot_ids().is_empty()
+    });
+    assert_eq!(refused(&rig), 1);
+    let images = rig.agents.receiver.role.image_boot_ids();
+    assert!(
+        asked.iter().all(|(_, boot_id, _)| *boot_id != images[0].1),
+        "{asked:?} {images:?}"
+    );
+}
+
 /// The H8 invariants of the authenticated class (karyos#648).
 mod invariants;
 

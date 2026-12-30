@@ -5581,6 +5581,24 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         }
     }
 
+    /// The Shared sender's role, for tests.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn sender_role(&mut self) -> Option<&mut crate::agents::roles::SenderRole<T>> {
+        match &mut self.agents {
+            Agents::Shared(agents) => Some(agents.sender.role_mut()),
+            _ => None,
+        }
+    }
+
+    /// The Shared receiver's role, for tests.
+    #[cfg(test)]
+    pub(crate) fn receiver_role(&mut self) -> Option<&mut crate::agents::roles::ReceiverRole<T>> {
+        match &mut self.agents {
+            Agents::Shared(agents) => Some(agents.receiver.role_mut()),
+            _ => None,
+        }
+    }
+
     /// The Shared receiver's retired images whose `StorageReclaimed` it
     /// handled, for tests.
     #[cfg(test)]

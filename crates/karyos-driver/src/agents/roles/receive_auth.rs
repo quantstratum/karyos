@@ -294,6 +294,11 @@ impl SubscriptionAuth {
         })
     }
 
+    /// The receiver id and the `key_id` of its pairwise key.
+    pub(crate) fn pairwise(&self) -> (u64, u32) {
+        (self.receiver_id, self.receiver.key_ref().0)
+    }
+
     /// The `group` key of the one multicast sender these keys serve
     /// (ADR-0129); `None` on every other channel.
     pub(crate) fn group_key(&self) -> Option<u32> {
@@ -393,16 +398,42 @@ impl SubscriptionAuth {
         sender: Party,
         receiver: Party,
     ) -> Result<ImageAuth, KeyError> {
+        let sealer = SharedSealer::new(self.image_sealer(alias, receiver)?);
+        self.image_sealed_by(alias, sender, sealer)
+    }
+
+    /// A new sealer of the controls of the `receiver` party on `alias`.
+    ///
+    /// # Errors
+    ///
+    /// As [`SubscriptionAuth::image`].
+    pub(crate) fn image_sealer(&self, alias: Alias, receiver: Party) -> Result<Sealer, KeyError> {
         if !self.receiver.can_seal() {
             return Err(KeyError::NoKey);
         }
-        let prototype = &self.receiver;
+        self.receiver.with_party(receiver, alias)
+    }
+
+    /// [`SubscriptionAuth::image`] with the `sealer` of its controls, of
+    /// this subscription's pairwise key.
+    ///
+    /// # Errors
+    ///
+    /// As [`SubscriptionAuth::image`].
+    pub(crate) fn image_sealed_by(
+        &self,
+        alias: Alias,
+        sender: Party,
+        sealer: SharedSealer,
+    ) -> Result<ImageAuth, KeyError> {
+        if !self.receiver.can_seal() {
+            return Err(KeyError::NoKey);
+        }
         let verifier = self.sender.with_party(sender, alias)?;
-        let sealer = prototype.with_party(receiver, alias)?;
         Ok(ImageAuth {
             verifier,
-            sealer_key: sealer.key_ref(),
-            sealer: SharedSealer::new(sealer),
+            sealer_key: self.receiver.key_ref(),
+            sealer,
             withdrawn: false,
             rejections: AuthRejections::default(),
             clock: monotonic_ns,
@@ -535,7 +566,8 @@ impl ImageAuth {
         match key_move(self.sealer_key, keys) {
             KeyMove::Keep => {}
             KeyMove::Rekey(file) => {
-                self.sealer.rekey(file);
+                // Applied once, however many images share the sealer.
+                self.sealer.apply_keys(keys);
                 self.sealer_key = (file.key_id, file.file_epoch);
             }
             KeyMove::Withdraw => {
