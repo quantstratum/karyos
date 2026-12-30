@@ -47,7 +47,9 @@ pub enum Pressure {
 /// they need one in the core's queue ([`Limits::queue`]) like any entry, and
 /// none is kept for them: clients that keep that queue full can hold up the
 /// firing of a timer for as long as they do. A place of its own for a firing
-/// would leave clients none in a queue of one.
+/// would leave clients none in a queue of one. Before the session bounds have
+/// applied, requests that keep that queue full also delay the bounds and the
+/// registrations that wait for them.
 ///
 /// [`Limits::queue`]: crate::driver::Limits::queue
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
