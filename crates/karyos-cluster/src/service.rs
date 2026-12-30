@@ -511,7 +511,8 @@ impl NotLeader {
 /// implements it (design decisions D1 and E2 of karyos#686). A proposal
 /// is not told its index: its answer is found when the entry applies, by
 /// the request's client, epoch and sequence, which a forward and a retry
-/// share.
+/// share, and by the entry's term, in which only this node proposes, in
+/// log order.
 pub trait Propose {
     /// Appends `payload` as a new entry, if this node leads.
     ///
@@ -1162,19 +1163,44 @@ impl<S: ClusteredService> ServiceContainer<S> {
     /// [`NotLeader`] when the core does not lead. A `now` of 0 proposes
     /// nothing.
     pub fn propose_renew<P: Propose>(&mut self, core: &mut P, now: u64) -> Result<bool, NotLeader> {
+        self.propose_renew_at(core, now, now)
+    }
+
+    /// [`ServiceContainer::propose_renew`] of a host with two clocks
+    /// (karyos#1723): the interval runs on `now`, its monotonic clock, and
+    /// the renewal is `issued` at the event time its entry is stamped
+    /// with, which is above the host's own reading when the log's
+    /// watermark is.
+    ///
+    /// It proposes nothing (`Ok(false)`) at an `issued` of 0, which does
+    /// not encode, or at one whose lease would end past `u64::MAX`: that
+    /// entry would stop every replica that applies it. The last lease then
+    /// ends at its own `until`: nothing extends it.
+    ///
+    /// # Errors
+    ///
+    /// As [`ServiceContainer::propose_renew`].
+    pub fn propose_renew_at<P: Propose>(
+        &mut self,
+        core: &mut P,
+        now: u64,
+        issued: u64,
+    ) -> Result<bool, NotLeader> {
         if !core.leads() {
             self.renewed_at = None;
             return Err(NotLeader::new(None));
         }
-        let every = self.guards.bounds().renew_every;
+        let bounds = self.guards.bounds();
+        let every = bounds.renew_every;
         if self.stop_appended
+            || issued.checked_add(bounds.lifetime).is_none()
             || self
                 .renewed_at
                 .is_some_and(|at| now.saturating_sub(at) < every)
         {
             return Ok(false);
         }
-        let Ok(payload) = (GuardEntry::Renew { issued: now }).to_vec() else {
+        let Ok(payload) = (GuardEntry::Renew { issued }).to_vec() else {
             return Ok(false);
         };
         core.propose(payload)

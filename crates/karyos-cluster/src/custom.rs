@@ -47,8 +47,9 @@
 //!   Every entry of a harness log is admitted by `propose` under the same
 //!   limits or is a new leader's empty no-op, so the core's send-alone
 //!   exception for an entry larger than the byte window never applies.
-//! - Time: the first tick sets the clock's baseline; each later tick runs
-//!   the core once per unit of time passed, at most
+//! - Time under the harness (a host's two clocks are in
+//!   [`crate::timed`]): the first tick sets the clock's baseline; each
+//!   later tick runs the core once per unit of time passed, at most
 //!   [`MAX_TICKS_PER_CALL`] per call, and the rest in the next calls.
 //!   Its entries, proposals and a new leader's no-op alike, are stamped
 //!   with [`crate::stamp`]: the latest reading clamped to the
@@ -94,10 +95,11 @@
 use std::cell::RefCell;
 
 use crate::consensus::{
-    Backpressure, ChangeError, Config, Core, Effects, Limits as CoreLimits, LogTerms,
-    Message as CoreMessage, ProposeError, Role, TermVote,
+    Backpressure, ChangeError, Config, ConfigError, Core, Effects, Limits as CoreLimits, LogTerms,
+    Message as CoreMessage, ProposeError, Role, TermVote, TimeoutProfile,
 };
 use crate::membership::{MEMBERSHIP, Membership, MembershipChange, MembershipEntry};
+use crate::timed::TimedCore;
 use crate::{Entry, HardState, stamp};
 
 use crate::driver::{
@@ -117,6 +119,14 @@ pub const ELECTION_MAX: u32 = 30;
 pub const PROMOTION_LAG: u64 = 4;
 /// Ticks between a leader's heartbeats.
 pub const HEARTBEAT: u32 = 5;
+/// The harness's timing: one tick for each unit of its clock.
+const HARNESS: TimeoutProfile = TimeoutProfile {
+    name: "harness",
+    tick_us: 1,
+    election_min: ELECTION_MIN,
+    election_max: ELECTION_MAX,
+    heartbeat: HEARTBEAT,
+};
 /// Entries per append at most: W1's primary batch limit.
 pub const BATCH: u64 = 16;
 /// Ticks one [`ConsensusCore::tick`] call runs at most.
@@ -382,6 +392,29 @@ fn recycle(mut entries: Vec<Entry>) {
     }
 }
 
+/// Why the core refuses to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StartError {
+    /// The declared limits need more buffers than [`MAX_POOL_BYTES`], or
+    /// more than can be counted.
+    #[error("the core's limits cannot be held")]
+    Limits,
+    /// The membership, the timeouts or a flow limit.
+    #[error("the core's configuration: {0:?}")]
+    Config(ConfigError),
+    /// An entry of the log could not be read back, so its configuration
+    /// or its watermark (ADR-0111) is not known.
+    #[error("the core cannot read its log back")]
+    Unread,
+}
+
+impl From<ConfigError> for StartError {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error)
+    }
+}
+
 /// The custom core under the harness (see the module).
 #[derive(Debug)]
 pub struct Custom {
@@ -407,7 +440,8 @@ pub struct Custom {
     /// What one core call sent, before it is filled.
     sent: Vec<(u64, CoreMessage)>,
     sent_after: Vec<(u64, CoreMessage)>,
-    /// The latest clock reading: the raw event time of its entries.
+    /// The raw event time of its entries: the harness's highest clock
+    /// reading, or a host's last sample.
     now: u64,
     /// The C-TIME watermark (ADR-0111): the event time of its log's last
     /// entry, written or not, or its snapshot's log time.
@@ -567,9 +601,9 @@ fn membership_of(payload: &[u8]) -> Option<Membership> {
 
 /// Reports every configuration entry `log` holds to `core`, in order: a
 /// restart's (karyos#711). Recovery reads the whole log once.
-fn replay_configurations(core: &mut Core, log: &mut LogView<'_>) {
+fn replay_configurations(core: &mut Core, log: &mut LogView<'_>) -> bool {
     let Some(last) = log.last_index() else {
-        return;
+        return true;
     };
     let first = log.first_index();
     let mut entries = Vec::new();
@@ -599,6 +633,7 @@ fn replay_configurations(core: &mut Core, log: &mut LogView<'_>) {
             .map_or(last, |entry| entry.index)
             .saturating_add(1);
     }
+    let whole = next > last;
     let view = View {
         log,
         pending: &[],
@@ -607,6 +642,7 @@ fn replay_configurations(core: &mut Core, log: &mut LogView<'_>) {
     for (index, membership) in found {
         core.configured(index, membership, &view);
     }
+    whole
 }
 
 /// A harness change in the core's ids.
@@ -645,45 +681,58 @@ impl Custom {
         self.core.commit_old_terms();
     }
 
-    fn start(
+    /// The core's configuration for server `id` of `peers` under
+    /// `profile`'s timeouts, and what it reserves: all that a start can
+    /// refuse, before anything is written.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`].
+    pub(crate) fn configure(
         id: NodeId,
         peers: &[NodeId],
-        limits: Option<&Limits>,
-        log: &mut LogView<'_>,
-    ) -> Result<Self, Unsupported> {
+        limits: &Limits,
+        profile: &TimeoutProfile,
+    ) -> Result<(Config, Bounds), StartError> {
         let voters: Vec<u64> = peers.iter().map(|&peer| core_id(peer)).collect();
-        let limits = Some(limits.unwrap_or(&DEFAULT_LIMITS));
-        let bounds = limits
-            .and_then(|limits| Bounds::of(limits, peers.len()))
-            .ok_or(Unsupported)?;
+        let bounds = Bounds::of(limits, peers.len()).ok_or(StartError::Limits)?;
         // A batch never larger than the entries a follower may have in
         // flight.
-        let batch = limits.map_or(BATCH, |limits| BATCH.min(limits.in_flight_entries));
+        let batch = BATCH.min(limits.in_flight_entries);
         // Seeded by the run and the node: the same run reproduces the same
         // timeouts, and another seed draws others (`core::run_seed`).
         // A server that is not a bootstrap voter joins.
         let config = Config::joining(
             core_id(id),
             &voters,
-            ELECTION_MIN,
-            ELECTION_MAX,
-            HEARTBEAT,
+            profile.election_min,
+            profile.election_max,
+            profile.heartbeat,
             batch,
             crate::driver::node_seed(crate::driver::run_seed(), u64::from(id)),
-        )
-        .map_err(|_| Unsupported)?;
-        let config = match limits {
-            Some(limits) => config
-                .with_limits(CoreLimits {
-                    in_flight_entries: limits.in_flight_entries,
-                    in_flight_bytes: limits.in_flight_bytes,
-                    queue: limits.queue,
-                    reads: u64::MAX,
-                    read_bytes: limits.log_read_bytes,
-                })
-                .map_err(|_| Unsupported)?,
-            None => config,
-        };
+        )?
+        .with_limits(CoreLimits {
+            in_flight_entries: limits.in_flight_entries,
+            in_flight_bytes: limits.in_flight_bytes,
+            queue: limits.queue,
+            reads: u64::MAX,
+            read_bytes: limits.log_read_bytes,
+        })?;
+        Ok((config, bounds))
+    }
+
+    /// The core over `log`, and whether it could read the whole log back:
+    /// if not, it may have an earlier configuration or a watermark too low.
+    fn start(
+        id: NodeId,
+        peers: &[NodeId],
+        limits: Option<&Limits>,
+        profile: &TimeoutProfile,
+        log: &mut LogView<'_>,
+    ) -> Result<(Self, bool), StartError> {
+        let limits = limits.unwrap_or(&DEFAULT_LIMITS);
+        let (config, bounds) = Self::configure(id, peers, limits, profile)?;
+        let batch = BATCH.min(limits.in_flight_entries);
         prefill(&bounds);
         let stored = log.hard_state();
         let term_vote = stored.map_or_else(TermVote::default, |state| TermVote {
@@ -708,11 +757,13 @@ impl Custom {
             }
             None => Core::new(config, term_vote, commit),
         };
-        replay_configurations(&mut core, log);
-        Ok(Self {
+        let configured = replay_configurations(&mut core, log);
+        let watermark = log.watermark();
+        let whole = configured && watermark.is_some();
+        let started = Self {
             id,
             core,
-            read_bytes: limits.map_or(u64::MAX, |limits| limits.log_read_bytes),
+            read_bytes: limits.log_read_bytes,
             pending: Vec::with_capacity(bounds.ready_entries),
             truncate: None,
             term_vote,
@@ -722,14 +773,14 @@ impl Custom {
             // it, its snapshot holds the state.
             handed: log.first_index().saturating_sub(1),
             outgoing: Vec::with_capacity(READY_MESSAGES),
-            snapshot_to: Vec::with_capacity(voters.len()),
+            snapshot_to: Vec::with_capacity(peers.len()),
             after: Vec::with_capacity(READY_MESSAGES),
             sent: Vec::with_capacity(READY_MESSAGES),
             sent_after: Vec::with_capacity(READY_MESSAGES),
             now: 0,
             // The largest event time of the recovered log's entries and
             // the snapshot's log time.
-            watermark: log.watermark().unwrap_or(0),
+            watermark: watermark.unwrap_or(0),
             ticked: None,
             received: log
                 .last_index()
@@ -745,11 +796,19 @@ impl Custom {
                 entries: Vec::with_capacity(bounds.ready_entries),
                 after_persist: Vec::with_capacity(READY_MESSAGES),
                 committed: Vec::with_capacity(bounds.committed),
-                snapshot_to: Vec::with_capacity(voters.len()),
+                snapshot_to: Vec::with_capacity(peers.len()),
                 ..Ready::default()
             },
             returned: Vec::with_capacity(READY_MESSAGES.saturating_mul(2)),
-        })
+        };
+        Ok((started, whole))
+    }
+
+    fn advance_ticks(&mut self, ticks: u64, log: &mut LogView<'_>) {
+        let mut none = Vec::new();
+        for _ in 0..ticks {
+            self.call(log, &mut none, |core, view, sink| core.tick(view, sink));
+        }
     }
 
     /// Runs one core call over the node's view, applies what it asked
@@ -953,6 +1012,29 @@ impl Custom {
     }
 }
 
+impl TimedCore for Custom {
+    fn recover_timed(
+        id: NodeId,
+        peers: &[NodeId],
+        (profile, limits): (&TimeoutProfile, &Limits),
+        log: &mut LogView<'_>,
+    ) -> Result<Self, StartError> {
+        match Self::start(id, peers, Some(limits), profile, log)? {
+            (core, true) => Ok(core),
+            (_, false) => Err(StartError::Unread),
+        }
+    }
+
+    fn run_ticks(&mut self, ticks: u64, event_time_ns: u64, log: &mut LogView<'_>) {
+        self.now = event_time_ns;
+        self.advance_ticks(ticks, log);
+    }
+
+    fn event_time(&self) -> u64 {
+        stamp(self.now, self.watermark)
+    }
+}
+
 impl ConsensusCore for Custom {
     type Message = Message;
 
@@ -1011,13 +1093,16 @@ impl ConsensusCore for Custom {
         // there, so it never leads and the harness reports no progress,
         // never a pass.
         let inert = [id, id.wrapping_add(1), id.wrapping_add(2)];
-        let mut core = Self::start(id, peers, None, log);
+        let mut core = Self::start(id, peers, None, &HARNESS, log);
         if core.is_err() {
-            core = Self::start(id, &inert, None, log);
+            core = Self::start(id, &inert, None, &HARNESS, log);
         }
         // Three distinct voters, one of them the node: always valid.
         #[allow(clippy::expect_used)]
-        core.expect("a 3-voter configuration is valid")
+        // A log it could not read back whole is not told here: this
+        // signature has no error, and the harness's faults keep their
+        // outcome. A host recovers with `recover_timed`.
+        core.expect("a 3-voter configuration is valid").0
     }
 
     fn recover_with(
@@ -1026,7 +1111,9 @@ impl ConsensusCore for Custom {
         limits: &Limits,
         log: &mut LogView<'_>,
     ) -> Result<Self, Unsupported> {
-        Self::start(id, peers, Some(limits), log)
+        Self::start(id, peers, Some(limits), &HARNESS, log)
+            .map(|(core, _)| core)
+            .map_err(|_| Unsupported)
     }
 
     fn propose(&mut self, command: Vec<u8>, log: &mut LogView<'_>) -> Result<(), Refused> {
@@ -1107,10 +1194,7 @@ impl ConsensusCore for Custom {
         };
         let ticks = now.saturating_sub(ticked).min(MAX_TICKS_PER_CALL);
         self.ticked = Some(ticked.saturating_add(ticks));
-        let mut none = Vec::new();
-        for _ in 0..ticks {
-            self.call(log, &mut none, |core, view, sink| core.tick(view, sink));
-        }
+        self.advance_ticks(ticks, log);
     }
 
     fn ready(&mut self, log: &mut LogView<'_>) -> Option<Ready<Message>> {

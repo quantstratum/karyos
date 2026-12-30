@@ -243,7 +243,10 @@ impl FailoverClient {
                         generation,
                     });
                 }
-                Event::Busy { .. } | Event::NoLeader { .. } | Event::OutOfOrder { .. } => {
+                Event::Busy { .. }
+                | Event::NoLeader { .. }
+                | Event::OutOfOrder { .. }
+                | Event::Refused { .. } => {
                     if let Some(open) = self.open.as_mut() {
                         open.busy = true;
                         open.sent = now;

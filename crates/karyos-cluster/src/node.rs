@@ -11,10 +11,18 @@
 //! ticks it (a process and socket host is not part of C6).
 //!
 //! - **Proposing.** The node proposes through [`Propose`], which
-//!   [`Proposer`] implements for any [`ConsensusCore`]. A proposal is not
-//!   told its index: the node that took a request answers it when an
-//!   entry with the request's client, epoch and sequence applies
-//!   (decision E2).
+//!   [`Proposer`] implements for any [`ConsensusCore`]. The node that took
+//!   a request answers it when the entry it proposed for it applies: the
+//!   one at the index the core names after the proposal
+//!   ([`ConsensusCore::received`]), of the same term, with the request's
+//!   client, epoch and sequence (decision E2, karyos#1722). Another
+//!   entry at that index makes the outcome [`Answer::Unknown`]. An entry
+//!   of an earlier leader answers nobody here.
+//! - **Refused when applied** (ADR-0122, decisions 3 and 6). A request the
+//!   container refuses as it applies is answered [`Answer::Refused`], and
+//!   a registration [`Delivery::RegisterRefused`]. The refusal is about
+//!   that one log entry: another entry of the same request may still
+//!   apply, and is answered on its own.
 //! - **Leader following** (decision D4). A follower that a client sends
 //!   to forwards the message to the leader its core names, once, with
 //!   the client's identity, epoch and sequence unchanged; the leader's
@@ -24,6 +32,12 @@
 //! - **Unknown outcomes** (decision D5). A server whose core stops
 //!   leading, or moves to another term, answers every request it took
 //!   [`Answer::Unknown`]: the entry may still commit.
+//! - **A stopped container** ([`ClusterNode::halted`]). A leader whose
+//!   container stopped answers every request still pending [`Answer::Unknown`],
+//!   once, and proposes nothing more, a change of membership included: a
+//!   client's message gets [`Delivery::NotLeader`] with no leader. A
+//!   registration it had proposed gets no answer, as when a leader stops
+//!   leading. A follower still forwards.
 //! - **Timers and configuration** (decision D6). A leader proposes a
 //!   [`Envelope::TimerFired`] for every scheduled timer due at its clock
 //!   that it has not proposed in its leadership; a new leadership proposes
@@ -39,6 +53,10 @@
 //! - **Restart.** [`ClusterNode::restart`] reopens the log, recovers the
 //!   core, and rebuilds the container from the committed entries the core
 //!   hands out again.
+//! - **Clocks** (karyos#1723). A host runs a [`TimedNode`]: a monotonic
+//!   clock for the elections and the local duties, and an event time for
+//!   the entries ([`crate::timed`]). [`ClusterNode::tick`] takes one
+//!   number for all of it, for a harness that counts steps.
 //! - **Replicated guards** (karyos#683, opt in with
 //!   [`ClusterNode::with_guards`]). A leader proposes the guard table's
 //!   bounds once per leadership while the log carries none
@@ -49,27 +67,33 @@
 //!   host as [`GuardChange`]s, in log order, for the agent's delivery loop
 //!   ([`crate::guard_delivery::GuardDelivery`]).
 
-use std::collections::BTreeSet;
+#[cfg(test)]
+mod timed_tests;
+
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use karyos_archive::control::HoldState;
 use karyos_archive::disk::Disk;
 use karyos_archive::segment::Geometry;
 
+use crate::consensus::TimeoutProfile;
+use crate::custom::{Custom, StartError};
 use crate::dedup::{ConfigError, Outcome, Request};
 use crate::driver::{
-    Change, ConsensusCore, Detail, DriveFault, LogView, NodeId, ReadyBuf, Refused, Release,
+    Change, ConsensusCore, Detail, DriveFault, Limits, LogView, NodeId, ReadyBuf, Refused, Release,
     SnapshotBase, Step, drive_inner,
 };
 use crate::guards::{GuardEffect, GuardEntry, GuardTable};
-use crate::log::HoldSource;
+use crate::log::{DEFAULT_SEAL_INTERVAL_NS, HoldSource};
 use crate::service::{
-    Applied, ApplyError, ClusteredService, ContainerConfig, Envelope, NotLeader, Propose,
-    ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot, SessionBounds,
+    Applied, ApplyError, ClusteredService, ContainerConfig, CoreRefusal, Envelope, NotLeader,
+    Propose, ProposeRefused, RestoreError, ServiceContainer, ServiceSnapshot, SessionBounds,
 };
 use crate::snapshot::{
     Section, SectionKind, SectionRead, SnapshotConfig, SnapshotError, SnapshotInfo, SnapshotStore,
 };
+use crate::timed::{ClockError, ClockSample, TickClock, TimedCore};
 use crate::{Entry, LogError, RaftLog};
 
 /// What a node sends: to whom, and the message.
@@ -132,6 +156,12 @@ pub enum NodeError {
     /// The container's refusal to restore the snapshot the log stands on.
     #[error("the node's snapshot restore: {0}")]
     Restore(#[from] RestoreError),
+    /// The core's refusal to start, of a node with two clocks.
+    #[error("the node's core: {0}")]
+    Core(#[from] StartError),
+    /// The timeout profile's tick, of a node with two clocks.
+    #[error("the node's clock: {0}")]
+    Clock(#[from] ClockError),
 }
 
 /// What [`ClusterNode::open`] reopens beside the log: the snapshot store
@@ -169,8 +199,8 @@ pub enum Delivery<M> {
         /// The epoch.
         epoch: u64,
     },
-    /// No session opened: every slot is live, or the registration came
-    /// out of log order.
+    /// No session opened: every slot is live, the registration came out
+    /// of log order, or its entry is past a coordinated stop.
     RegisterRefused,
     /// A client's command.
     Request {
@@ -238,6 +268,11 @@ pub enum Answer {
     WindowFull,
     /// The identity applied before with another command (karyos#750).
     PayloadMismatch,
+    /// The container refused the request's entry when it applied, the same
+    /// on every replica (ADR-0122): that entry ran nothing. It says
+    /// nothing of another entry of the same request, which may still
+    /// apply.
+    Refused(CoreRefusal),
     /// The request's fate cannot be determined: it may or may not have
     /// been applied (decision D5). A server gives it for the requests it
     /// took when it stops leading; a client gives it when it cannot
@@ -336,6 +371,21 @@ fn pending_of(envelope: &Envelope<'_>) -> Option<Pending> {
     }
 }
 
+/// A registration or request this server proposed and has not answered.
+///
+/// It waits for one log entry, by its index
+/// ([`ConsensusCore::received`] after the proposal). An entry of another
+/// term there replaced the one it waits for, and an entry of its term with
+/// another key means a broken core: either way its outcome is unknown.
+#[derive(Debug, Clone, Copy)]
+struct Waiter {
+    index: u64,
+    /// The term it was proposed in.
+    term: u64,
+    key: Pending,
+    taker: Taker,
+}
+
 /// Who a server answers for a pending request: the node it sends the
 /// answer to, and the client, who differ for a forwarded request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,6 +429,48 @@ impl HoldSource for Hold<'_> {
     }
 }
 
+/// How a node starts its core: the harness's one clock
+/// ([`ConsensusCore::recover`]), or a host's two ([`TimedCore`]). It lasts
+/// as long as the node, so a restart keeps it.
+enum Start<C> {
+    Harness,
+    Timed {
+        profile: TimeoutProfile,
+        limits: Limits,
+        recover: RecoverTimed<C>,
+    },
+}
+
+/// [`TimedCore::recover_timed`].
+type RecoverTimed<C> =
+    fn(NodeId, &[NodeId], (&TimeoutProfile, &Limits), &mut LogView<'_>) -> Result<C, StartError>;
+
+impl<C: ConsensusCore> Start<C> {
+    fn recover(
+        &self,
+        id: NodeId,
+        peers: &[NodeId],
+        log: &mut LogView<'_>,
+    ) -> Result<C, StartError> {
+        match self {
+            Self::Harness => Ok(C::recover(id, peers, log)),
+            Self::Timed {
+                profile,
+                limits,
+                recover,
+            } => recover(id, peers, (profile, limits), log),
+        }
+    }
+
+    /// The seal interval of the node's clock.
+    const fn seal_interval(&self) -> u64 {
+        match self {
+            Self::Harness => DEFAULT_SEAL_INTERVAL,
+            Self::Timed { .. } => DEFAULT_SEAL_INTERVAL_NS,
+        }
+    }
+}
+
 /// A Cluster node: a core over C4's log in its own directory on its own
 /// disk, and a service container.
 pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
@@ -388,7 +480,10 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     disk: D,
     /// The log's directory on `disk`.
     dir: PathBuf,
-    /// The longest a committed tail waits unsealed, in the node's ticks.
+    /// How its core starts.
+    start: Start<C>,
+    /// The longest a committed tail waits unsealed, on the clock its seal
+    /// duty reads.
     seal_interval: u64,
     running: Option<(C, RaftLog<D>)>,
     /// The Ready the core fills in place, reused across duties.
@@ -402,9 +497,10 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     fresh: S,
     config: ContainerConfig,
     container: ServiceContainer<S>,
-    /// Requests and registrations this server took, and who it answers.
-    /// Bounded by the session table: sessions times window.
-    pending: Vec<(Pending, Taker)>,
+    /// Requests and registrations this server proposed, and who it
+    /// answers, in the order of their entries: one for each entry not yet
+    /// applied, so a request sent twice waits twice.
+    pending: VecDeque<Waiter>,
     /// Whether the core led, and its term, at the end of the last duty.
     led: Option<u64>,
     /// The timer firings this server proposed while leading, by timer
@@ -498,16 +594,34 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         service: S,
         config: ContainerConfig,
     ) -> Result<Self, NodeError> {
+        Self::create_with(
+            (id, peers),
+            (disk, dir),
+            geometry,
+            service,
+            config,
+            Start::Harness,
+        )
+    }
+
+    fn create_with(
+        (id, peers): (NodeId, Vec<NodeId>),
+        (disk, dir): (D, &Path),
+        geometry: Geometry,
+        service: S,
+        config: ContainerConfig,
+        start: Start<C>,
+    ) -> Result<Self, NodeError> {
         let container = ServiceContainer::new(service.clone(), config)?;
         let mut log = RaftLog::create(disk.clone(), dir, geometry, 1)?;
-        let core = C::recover(id, &peers, &mut LogView::new(&mut log));
+        let core = start.recover(id, &peers, &mut LogView::new(&mut log))?;
         let mut node = Self::down(
-            id,
-            peers,
+            (id, peers),
             (disk, dir),
             geometry,
             (service, container),
             config,
+            start,
         );
         node.running = Some((core, log));
         Ok(node)
@@ -533,14 +647,34 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         config: ContainerConfig,
         storage: Storage<'_>,
     ) -> Result<Self, NodeError> {
+        Self::open_with(
+            (id, peers),
+            (disk, dir),
+            geometry,
+            service,
+            config,
+            storage,
+            Start::Harness,
+        )
+    }
+
+    fn open_with(
+        (id, peers): (NodeId, Vec<NodeId>),
+        (disk, dir): (D, &Path),
+        geometry: Geometry,
+        service: S,
+        config: ContainerConfig,
+        storage: Storage<'_>,
+        start: Start<C>,
+    ) -> Result<Self, NodeError> {
         let container = ServiceContainer::new(service.clone(), config)?;
         let mut node = Self::down(
-            id,
-            peers,
+            (id, peers),
             (disk, dir),
             geometry,
             (service, container),
             config,
+            start,
         );
         node.hold = storage.hold;
         if let Some((snapshots, config, parts)) = storage.snapshots {
@@ -552,12 +686,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
 
     /// A node that is not running yet.
     fn down(
-        id: NodeId,
-        peers: Vec<NodeId>,
+        (id, peers): (NodeId, Vec<NodeId>),
         (disk, dir): (D, &Path),
         geometry: Geometry,
         (service, container): (S, ServiceContainer<S>),
         config: ContainerConfig,
+        start: Start<C>,
     ) -> Self {
         Self {
             id,
@@ -565,12 +699,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             geometry,
             disk,
             dir: dir.to_path_buf(),
-            seal_interval: DEFAULT_SEAL_INTERVAL,
+            seal_interval: start.seal_interval(),
+            start,
             running: None,
             container,
             fresh: service,
             config,
-            pending: Vec::with_capacity(
+            pending: VecDeque::with_capacity(
                 usize::try_from(
                     u64::from(config.dedup.sessions).saturating_mul(u64::from(config.dedup.window)),
                 )
@@ -850,6 +985,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let Some((core, log)) = self.running.as_mut() else {
             return Err(GuardProposal::NotLeader(NotLeader::new(None)));
         };
+        // Its container stopped: it proposes nothing more.
+        if self.halted.is_some() && core.leads() {
+            return Err(GuardProposal::NotLeader(NotLeader::new(None)));
+        }
         Proposer::new(core, &mut LogView::new(log).with_base(base))
             .propose(payload)
             .map_err(GuardProposal::NotLeader)
@@ -945,7 +1084,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     pub fn pending_requests(&self) -> usize {
         self.pending
             .iter()
-            .filter(|(key, _)| matches!(key, Pending::Request(..)))
+            .filter(|waiter| matches!(waiter.key, Pending::Request(..)))
             .count()
     }
 
@@ -975,6 +1114,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let Some((core, log)) = self.running.as_mut() else {
             return;
         };
+        // Its container stopped, so nothing it proposed would apply here:
+        // no server it could name takes the message (karyos#1722).
+        if self.halted.is_some() && core.leads() {
+            out.push(taker.wrap(Delivery::NotLeader { leader: None }));
+            return;
+        }
         let mut view = LogView::new(log).with_base(base);
         let refused = match self.container.propose_with(
             &envelope,
@@ -982,11 +1127,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             &mut self.encoded,
         ) {
             Ok(()) => {
+                let (index, term) = (core.received(), core.term());
                 if let Some(key) = pending_of(&envelope) {
-                    match self.pending.iter_mut().find(|(held, _)| *held == key) {
-                        Some(held) => held.1 = taker,
-                        None => self.pending.push((key, taker)),
-                    }
+                    self.wait(index, term, (key, taker), out);
                 }
                 return;
             }
@@ -1026,6 +1169,66 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             )),
             leader => out.push(taker.wrap(Delivery::NotLeader { leader })),
         }
+    }
+
+    /// Has `taker` wait for the entry at `index`. The waiters' indexes rise
+    /// and are above what has applied, so there is at most one for each
+    /// entry left to apply, and their terms never fall. A core that names
+    /// another index or an earlier term is broken, and the outcome is
+    /// unknown at once.
+    fn wait(
+        &mut self,
+        index: Option<u64>,
+        term: u64,
+        (key, taker): (Pending, Taker),
+        out: &mut Outbox<Delivery<C::Message>>,
+    ) {
+        let last = self.pending.back();
+        let falls = last.is_some_and(|last| term < last.term);
+        let above = last.map(|waiter| waiter.index).max(self.applied());
+        let waiter = Waiter {
+            index: index.unwrap_or(0),
+            term,
+            key,
+            taker,
+        };
+        if !falls && Some(waiter.index) > above.or(Some(0)) {
+            self.pending.push_back(waiter);
+        } else {
+            Self::unknown(waiter, out);
+        }
+    }
+
+    /// Answers `waiter` [`Answer::Unknown`]. A registration is dropped: the
+    /// client registers again.
+    fn unknown(waiter: Waiter, out: &mut Outbox<Delivery<C::Message>>) {
+        if let Pending::Request(client, epoch, sequence) = waiter.key {
+            out.push(waiter.taker.wrap(Delivery::Answer {
+                request: Request::new(client, epoch, sequence, sequence),
+                answer: Answer::Unknown,
+            }));
+        }
+    }
+
+    /// The waiter of `entry`, about to apply, taken out. Those before it,
+    /// and one at its index that waits for another entry, get their
+    /// unknown outcome.
+    fn waiter_of(
+        &mut self,
+        entry: &Entry,
+        key: Option<Pending>,
+        out: &mut Outbox<Delivery<C::Message>>,
+    ) -> Option<Waiter> {
+        while let Some(waiter) = self
+            .pending
+            .pop_front_if(|waiter| waiter.index <= entry.index)
+        {
+            if waiter.index == entry.index && waiter.term == entry.term && Some(waiter.key) == key {
+                return Some(waiter);
+            }
+            Self::unknown(waiter, out);
+        }
+        None
     }
 
     /// Takes `message` from client `client`, answering `reply_to`.
@@ -1077,50 +1280,60 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     }
 
     /// A core that stopped leading, or moved to another term, cannot know
-    /// what becomes of the requests it took: each is answered
-    /// [`Answer::Unknown`] (decision D5). A registration is dropped; the
+    /// what becomes of the requests it took, and neither can a node that
+    /// went down: each is answered [`Answer::Unknown`] (decision D5),
+    /// whether or not a duty had seen it lead. A registration is dropped; the
     /// client registers again, and a session opened meanwhile expires
-    /// unused.
-    fn unknown_on_leadership_loss(&mut self, out: &mut Outbox<Delivery<C::Message>>) {
+    /// unused. A server whose container stopped applies none of them
+    /// either and gives them up the same way, once: it takes no more.
+    fn give_up(&mut self, out: &mut Outbox<Delivery<C::Message>>) {
         let now = self
             .running
             .as_ref()
             .and_then(|(core, _)| core.leads().then(|| core.term()));
-        if self.led.is_some() && self.led != now {
-            for (key, taker) in self.pending.drain(..) {
-                if let Pending::Request(client, epoch, sequence) = key {
-                    let request = Request::new(client, epoch, sequence, sequence);
-                    out.push(taker.wrap(Delivery::Answer {
-                        request,
-                        answer: Answer::Unknown,
-                    }));
+        let halted = self.halted.is_some();
+        let waits = |waiter: &Waiter| !halted && now == Some(waiter.term);
+        // The waiters' terms never fall, so if the first and the last wait
+        // on, all do: a duty of a steady leader reads two of them.
+        if !(self.pending.front().is_none_or(waits) && self.pending.back().is_none_or(waits)) {
+            self.pending.retain(|waiter| {
+                let waits = waits(waiter);
+                if !waits {
+                    Self::unknown(*waiter, out);
                 }
-            }
+                waits
+            });
         }
         if self.led != now {
             self.fired.clear();
             self.bounds_proposed = false;
             self.guard_bounds_proposed = false;
-            // A held registration is answered, never dropped silently:
-            // proposing it now forwards it to the leader this core knows,
-            // or answers NotLeader with that hint. A server that leads
-            // again keeps it held until the bounds apply.
-            if now.is_none() {
-                for taker in std::mem::take(&mut self.deferred) {
-                    let envelope = Envelope::Register {
-                        client: u64::from(taker.client),
-                    };
-                    self.propose(taker, envelope, &Delivery::Register, out);
+        }
+        // A held registration is answered, never dropped silently:
+        // proposing it now forwards it to the leader this core knows,
+        // or answers NotLeader with that hint. A server that leads
+        // again keeps it held until the bounds apply, which they never do
+        // once its container stopped. A node that went down names nobody.
+        if (halted || now.is_none()) && !self.deferred.is_empty() {
+            for taker in std::mem::take(&mut self.deferred) {
+                if self.running.is_none() {
+                    out.push(taker.wrap(Delivery::NotLeader { leader: None }));
+                    continue;
                 }
+                let envelope = Envelope::Register {
+                    client: u64::from(taker.client),
+                };
+                self.propose(taker, envelope, &Delivery::Register, out);
             }
         }
         self.led = now;
     }
 
-    /// A leader proposes a firing for every scheduled timer due at its
-    /// clock `now` that it has not proposed in its leadership. A firing
-    /// its predecessor proposed too applies once (decision D6).
-    fn propose_due(&mut self, now: u64) {
+    /// A leader proposes a firing for every scheduled timer due at
+    /// `event_time` that it has not proposed in its leadership. A firing
+    /// its predecessor proposed too applies once (decision D6). The lease
+    /// is renewed on `now`.
+    fn propose_due(&mut self, now: u64, event_time: u64) {
         let base = self.base;
         let Some((core, log)) = self.running.as_mut() else {
             return;
@@ -1131,8 +1344,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             }
             return;
         }
+        // A stopped container applies no firing, bounds or lease.
+        if self.halted.is_some() {
+            return;
+        }
         // The guard bounds once per leadership while the log carries none,
-        // then the lease renewed on the core's clock (karyos#683).
+        // then the lease renewed (karyos#683).
         if self.guards {
             let mut view = LogView::new(log).with_base(base);
             let mut proposer = Proposer::new(core, &mut view);
@@ -1142,7 +1359,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 self.guard_bounds_proposed = true;
             }
             if self.container.guards().bounds_logged() {
-                let _ = self.container.propose_renew(&mut proposer, now);
+                let _ = self
+                    .container
+                    .propose_renew_at(&mut proposer, now, event_time);
             }
         }
         // The session bounds, once per leadership while the log carries
@@ -1158,7 +1377,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         }
         let due: Vec<_> = self
             .container
-            .due(now)
+            .due(event_time)
             .filter(|envelope| match *envelope {
                 Envelope::TimerFired { timer, deadline } => {
                     !self.fired.contains(&(timer, deadline))
@@ -1181,6 +1400,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// server took.
     fn duty(&mut self, out: &mut Outbox<Delivery<C::Message>>) {
         let Some((mut core, mut log)) = self.running.take() else {
+            self.give_up(out);
             return;
         };
         let mut committed = std::mem::take(&mut self.committed);
@@ -1252,7 +1472,33 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         for to in snapshot_to {
             self.send_snapshot(to, out);
         }
-        self.unknown_on_leadership_loss(out);
+        self.give_up(out);
+        debug_assert!(
+            self.pending.len() <= self.unapplied(),
+            "a waiter without an entry left to apply"
+        );
+    }
+
+    /// The last index its container applied, or its snapshot covers.
+    fn applied(&self) -> Option<u64> {
+        self.container
+            .applied()
+            .max(self.base.map(|base| base.index))
+    }
+
+    /// The entries of its log that its container can still apply: the
+    /// most it has waiters for, since each waits for one of them.
+    fn unapplied(&self) -> usize {
+        if self.halted.is_some() {
+            return 0;
+        }
+        let applied = self.applied();
+        self.running
+            .as_ref()
+            .and_then(|(_, log)| log.last_index())
+            .map_or(0, |last| last.saturating_sub(applied.unwrap_or(0)))
+            .try_into()
+            .unwrap_or(usize::MAX)
     }
 
     /// Takes a snapshot of the container when the store's policy says one
@@ -1494,12 +1740,17 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             Ok(Envelope::Configuration(_)) => "configuration",
             _ => "unknown",
         };
-        let key = Envelope::decode(&entry.payload)
-            .ok()
-            .and_then(|envelope| pending_of(&envelope));
+        let envelope = Envelope::decode(&entry.payload).ok();
+        let key = envelope.as_ref().and_then(pending_of);
+        // The request, for the refusal of its entry: the container gives a
+        // refusal alone.
+        let requested = match envelope {
+            Some(Envelope::Request { request, .. }) => Some(request),
+            _ => None,
+        };
         // An answer is built for a taker waiting here, or a record: a
         // replica that took nothing answers nothing.
-        let waiting = key.and_then(|key| self.pending.iter().position(|(held, _)| *held == key));
+        let waiting = self.waiter_of(entry, key, out);
         let answers = waiting.is_some() || self.records;
         let answer = match self.container.apply(entry) {
             Ok(Applied::Registered(registered)) => Some(match registered {
@@ -1512,6 +1763,16 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 request,
                 answer: Answer::of(outcome, &mut self.replies),
             }),
+            // The entry was refused, the same on every replica: its client
+            // is told so (ADR-0122, decisions 3 and 6; karyos#1722).
+            Ok(Applied::CoreRefused(refusal)) if answers => match (requested, key) {
+                (Some(request), _) => Some(Delivery::Answer {
+                    request,
+                    answer: Answer::Refused(refusal),
+                }),
+                (None, Some(Pending::Register(_))) => Some(Delivery::RegisterRefused),
+                _ => None,
+            },
             Ok(Applied::Guard { index, effects, .. }) if self.guards => {
                 self.guard_changes.push(GuardChange::Applied {
                     index,
@@ -1521,6 +1782,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             }
             Ok(_) => None,
             Err(error) => {
+                // Given up with the others, once this duty ends.
+                if let Some(waiter) = waiting {
+                    self.pending.push_front(waiter);
+                }
                 self.halted = Some(error);
                 return;
             }
@@ -1536,9 +1801,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             self.identities
                 .push((entry.index, entry.term, fnv1a(&entry.payload)));
         }
-        if let (Some(at), Some(answer)) = (waiting, answer) {
-            let (_, taker) = self.pending.swap_remove(at);
-            out.push(taker.wrap(answer));
+        match (waiting, answer) {
+            (Some(waiter), Some(answer)) => out.push(waiter.taker.wrap(answer)),
+            (Some(waiter), None) => Self::unknown(waiter, out),
+            (None, _) => {}
         }
     }
 
@@ -1597,15 +1863,20 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         // The snapshot the log stands on: the newest its commit reaches.
         // One past the commit is an install a crash cut short.
         let commit = log.hard_state().and_then(|state| state.commit);
-        let active = store.and_then(|store| {
-            let info = store
+        let newest = store.and_then(|store| {
+            store
                 .snapshots()
                 .iter()
                 .rev()
                 .find(|info| commit.is_some_and(|commit| info.index <= commit))
-                .copied()?;
-            Some((info, store.read(&info).ok()?))
+                .map(|info| (store, *info))
         });
+        // One that cannot be read back is no reason to start without it:
+        // the log may no longer hold what it stands for.
+        let active = match newest {
+            Some((store, info)) => Some((info, store.read(&info)?)),
+            None => None,
+        };
         let mut base = None;
         let mut configuration = None;
         if let Some((info, sections)) = active {
@@ -1616,14 +1887,14 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             });
             configuration = consensus_section(&sections);
         }
-        let core = C::recover(
+        let core = self.start.recover(
             self.id,
             &self.peers,
             &mut LogView::new(&mut log)
                 .with_base(base)
                 .with_base_time(base.map(|_| container.sessions().log_time()))
                 .with_base_configuration(configuration.clone()),
-        );
+        )?;
         self.base = base;
         self.since = (base.map_or(0, |base| base.index), 0);
         self.configuration = configuration;
@@ -1648,17 +1919,28 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// Time passes: the node's clock reads `now`. The core ticks, the log
     /// seals a committed tail that waited its interval, due timers and
     /// held registrations are proposed, and the node does its duty.
+    ///
+    /// The clock of a harness: one number, one core tick for each unit of
+    /// it, and the event time of the entries. A host has two clocks, and
+    /// runs a [`TimedNode`].
     pub fn tick(&mut self, now: u64, out: &mut Outbox<Delivery<C::Message>>) {
         if let Some((core, log)) = self.running.as_mut() {
             core.tick(now, &mut LogView::new(log).with_base(self.base));
-            // The log's seal duty on the harness clock (karyos#1050
-            // review): a committed tail waits at most its seal interval
-            // unsealed. A failed seal poisons the log; the next drive
-            // stops the server.
+        }
+        self.after_ticks(now, now, out);
+    }
+
+    /// What follows the core's ticks: the local duties at `now`, the
+    /// proposals at `event_time`, and the node's duty.
+    fn after_ticks(&mut self, now: u64, event_time: u64, out: &mut Outbox<Delivery<C::Message>>) {
+        if let Some((_, log)) = self.running.as_mut() {
+            // The log's seal duty (karyos#1050 review): a committed tail
+            // waits at most its seal interval unsealed. A failed seal
+            // poisons the log; the next drive stops the server.
             log.set_seal_interval(self.seal_interval);
             let _ = log.tick(now);
         }
-        self.propose_due(now);
+        self.propose_due(now, event_time);
         // The registrations held for the bounds go once they apply.
         if self.container.bounds_logged() && !self.deferred.is_empty() {
             for taker in std::mem::take(&mut self.deferred) {
@@ -1688,7 +1970,8 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             Delivery::Snapshot { base, sections } => self.install(base, &sections),
             Delivery::Forward { client, message } => self.take(from, client, *message, out),
             Delivery::Relay { client, message } => out.push((client, *message)),
-            Delivery::Change(change) => {
+            // A leader whose container stopped proposes no change either.
+            Delivery::Change(change) if self.halted.is_none() => {
                 if let Some((core, log)) = self.running.as_mut() {
                     let _ = core.propose_change(change, &mut LogView::new(log).with_base(base));
                 }
@@ -1699,6 +1982,215 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             _ => {}
         }
         self.duty(out);
+    }
+}
+
+/// The settings of a [`TimedNode`], the same after every restart.
+#[derive(Debug, Clone, Copy)]
+pub struct TimedConfig {
+    /// The tick, the election timeouts and the heartbeat.
+    pub profile: TimeoutProfile,
+    /// The core's limits.
+    pub limits: Limits,
+    /// The service container's.
+    pub container: ContainerConfig,
+}
+
+/// A node that a host runs on its two clocks (karyos#1723; section 4 of
+/// ADR-0152, which is Proposed until it is accepted): elections,
+/// heartbeats and local duties on a monotonic clock, the stamps of entries
+/// on an event time, both in nanoseconds. The node is internal, as the
+/// whole crate is.
+///
+/// It is a [`ClusterNode`] whose core started under a timeout profile, and
+/// gives no way to its harness constructors, restart or tick: with those
+/// the clock would be one number again.
+///
+/// **A directory whose event times are ticks is not supported.** A node
+/// that a harness ran, or a host that gave [`ClusterNode::tick`] a count
+/// of steps, stamped its entries with that count. Nothing converts such a
+/// directory and nothing here finds out: its sessions would expire and its
+/// timers fire at the first real time. Start from an empty one.
+pub struct TimedNode<S, D: Disk + Clone> {
+    node: ClusterNode<Custom, S, D>,
+    clock: TickClock,
+}
+
+/// A message of a [`TimedNode`].
+pub type TimedMessage = Delivery<<Custom as ConsensusCore>::Message>;
+
+impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
+    /// Server `id` of `peers`, with a new log in `dir` on `disk`, as
+    /// [`ClusterNode::new`]. A server that `peers` does not name joins.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError`]. A profile, a membership or limits that the core
+    /// refuses are found before anything is written.
+    pub fn create(
+        id: NodeId,
+        peers: Vec<NodeId>,
+        (disk, dir): (D, &Path),
+        geometry: Geometry,
+        service: S,
+        config: &TimedConfig,
+    ) -> Result<Self, NodeError> {
+        let clock = Self::check(id, &peers, config)?;
+        let node = ClusterNode::create_with(
+            (id, peers),
+            (disk, dir),
+            geometry,
+            service,
+            config.container,
+            Self::start(config),
+        )?;
+        Ok(Self { node, clock })
+    }
+
+    /// Server `id` of `peers` over the log in `dir` on `disk` that an
+    /// earlier process left, as [`ClusterNode::open`].
+    ///
+    /// # Errors
+    ///
+    /// As [`TimedNode::create`], or the log's or the store's refusal.
+    pub fn open(
+        id: NodeId,
+        peers: Vec<NodeId>,
+        (disk, dir): (D, &Path),
+        geometry: Geometry,
+        service: S,
+        config: &TimedConfig,
+        storage: Storage<'_>,
+    ) -> Result<Self, NodeError> {
+        let clock = Self::check(id, &peers, config)?;
+        let node = ClusterNode::open_with(
+            (id, peers),
+            (disk, dir),
+            geometry,
+            service,
+            config.container,
+            storage,
+            Self::start(config),
+        )?;
+        Ok(Self { node, clock })
+    }
+
+    /// The clock of `config`, once the core takes its configuration.
+    fn check(id: NodeId, peers: &[NodeId], config: &TimedConfig) -> Result<TickClock, NodeError> {
+        let clock = TickClock::new(&config.profile)?;
+        let _ = Custom::configure(id, peers, &config.limits, &config.profile)?;
+        Ok(clock)
+    }
+
+    fn start(config: &TimedConfig) -> Start<Custom> {
+        Start::Timed {
+            profile: config.profile,
+            limits: config.limits,
+            recover: Custom::recover_timed,
+        }
+    }
+
+    /// As [`ClusterNode::with_snapshots`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ClusterNode::with_snapshots`].
+    pub fn with_snapshots(
+        mut self,
+        dir: &Path,
+        config: SnapshotConfig,
+        parts: ServiceSnapshot,
+    ) -> Result<Self, NodeError> {
+        self.node = self.node.with_snapshots(dir, config, parts)?;
+        Ok(self)
+    }
+
+    /// As [`ClusterNode::with_guards`]. A host has no guards yet (ADR-0152
+    /// section 2).
+    #[cfg(test)]
+    fn with_guards(mut self) -> Self {
+        self.node = self.node.with_guards();
+        self
+    }
+
+    /// As [`ClusterNode::with_records`].
+    #[must_use]
+    pub fn with_records(mut self) -> Self {
+        self.node = self.node.with_records();
+        self
+    }
+
+    /// The node, to read.
+    #[must_use]
+    pub const fn node(&self) -> &ClusterNode<Custom, S, D> {
+        &self.node
+    }
+
+    /// The samples whose monotonic reading was below the highest one, since
+    /// the last start.
+    #[must_use]
+    pub const fn clock_backwards(&self) -> u64 {
+        self.clock.backwards()
+    }
+
+    /// Time passes: the host's clocks read `sample`. The first sample after
+    /// a start is the baseline and runs no tick. Between two samples an
+    /// entry is stamped with the event time of the last one, or with the
+    /// log's watermark when that is higher.
+    pub fn tick(&mut self, sample: ClockSample, out: &mut Outbox<TimedMessage>) {
+        let ticks = self.clock.read(sample.monotonic_ns);
+        let base = self.node.base;
+        let mut event_time = sample.event_time_ns;
+        if let Some((core, log)) = self.node.running.as_mut() {
+            let mut view = LogView::new(log).with_base(base);
+            core.run_ticks(ticks, sample.event_time_ns, &mut view);
+            event_time = core.event_time();
+        }
+        self.node.after_ticks(self.clock.now(), event_time, out);
+    }
+
+    /// As [`ClusterNode::deliver`].
+    pub fn deliver(&mut self, from: NodeId, message: TimedMessage, out: &mut Outbox<TimedMessage>) {
+        self.node.deliver(from, message, out);
+    }
+
+    /// As [`ClusterNode::buffer`].
+    pub fn buffer(&mut self) -> Vec<u8> {
+        self.node.buffer()
+    }
+
+    /// As [`ClusterNode::recycle`].
+    pub fn recycle(&mut self, message: TimedMessage) {
+        self.node.recycle(message);
+    }
+
+    /// As [`ClusterNode::crash`].
+    pub fn crash(&mut self) {
+        self.node.crash();
+    }
+
+    /// As [`ClusterNode::shutdown`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ClusterNode::shutdown`].
+    pub fn shutdown(&mut self) -> Result<(), LogError> {
+        self.node.shutdown()
+    }
+
+    /// Starts again from what `disk` holds, under the same profile. A node
+    /// that still runs stops first, as in a crash. The next sample is a new
+    /// baseline, so the monotonic clock may have another origin; the event
+    /// time may not.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError`]: why it stays down. Another restart may try again.
+    pub fn restart(&mut self, disk: D) -> Result<(), NodeError> {
+        self.node.crash();
+        self.node.disk = disk;
+        self.clock.reset();
+        self.node.start()
     }
 }
 

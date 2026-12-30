@@ -40,6 +40,13 @@
 //!   outcome: the lowest unanswered sequence every request carries stays
 //!   at it, so the cluster keeps its reply for the retry; giving it up
 //!   takes a new session.
+//! - **Refusals.** The cluster may refuse one log entry of a request as it
+//!   applies ([`Answer::Refused`], ADR-0122). That entry ran nothing, but
+//!   another entry of the same request, from an earlier send, may still
+//!   apply. So the refusal reaches the caller as [`Event::Refused`] and
+//!   settles nothing: the request keeps its place in the window, its
+//!   caller may send it again ([`ClusterClient::retry`]), and a later
+//!   outcome of any attempt completes it.
 //! - **Generations.** The client keeps the highest cluster generation it
 //!   has seen, raised only by an answer to one of its outstanding requests
 //!   or by [`ClusterClient::leader_changed`]; an answer or an announcement
@@ -65,6 +72,7 @@
 
 use crate::cluster_identity::ClusterId;
 use crate::dedup::{DedupConfig, Registered, Request};
+use crate::service::CoreRefusal;
 
 /// What names one send of a request: its session's epoch, its sequence,
 /// and the attempt.
@@ -182,6 +190,10 @@ pub enum Answer {
         /// The sequence the session expects.
         expected: u64,
     },
+    /// The cluster refused the request's log entry as it applied: that
+    /// entry ran nothing. The request stays open, since another entry of
+    /// it may still apply.
+    Refused(CoreRefusal),
 }
 
 /// What the client tells its caller.
@@ -239,6 +251,15 @@ pub enum Event {
         sequence: u64,
         /// The one the session expects.
         expected: u64,
+    },
+    /// The cluster refused the log entry of the current attempt of
+    /// `sequence`, which ran nothing. The request stays outstanding: the
+    /// caller may retry it, and a later outcome completes it.
+    Refused {
+        /// The sequence.
+        sequence: u64,
+        /// Why.
+        refusal: CoreRefusal,
     },
     /// `sequence` was not taken, and no leader is known: the caller
     /// retries it once one is.
@@ -610,7 +631,7 @@ impl ClusterClient {
         match reply {
             Reply::Redirect { .. }
             | Reply::Unknown
-            | Reply::Outcome(Answer::WindowFull | Answer::OutOfOrder { .. })
+            | Reply::Outcome(Answer::WindowFull | Answer::OutOfOrder { .. } | Answer::Refused(_))
                 if !current => {}
             Reply::Unknown => {
                 if let Some(slot) = self.outstanding.get_mut(at) {
@@ -660,6 +681,10 @@ impl ClusterClient {
             Reply::Outcome(Answer::OutOfOrder { expected }) => sink(Event::OutOfOrder {
                 sequence: key.sequence,
                 expected,
+            }),
+            Reply::Outcome(Answer::Refused(refusal)) => sink(Event::Refused {
+                sequence: key.sequence,
+                refusal,
             }),
             Reply::Outcome(Answer::SessionExpired) => self.expire(session, sink),
             Reply::Outcome(answer) => {

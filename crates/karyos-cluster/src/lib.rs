@@ -28,7 +28,7 @@
 //!   feature).
 //!
 //! No binary the workspace ships hosts a node: `karyosd` runs none. A
-//! product embeds [`node::ClusterNode`] in its own process;
+//! product embeds [`node::TimedNode`] in its own process;
 //! `karyos-cluster-sim` runs nodes under simulation, and `karyos-ffi`'s
 //! test kit (feature `test-hooks`) runs nodes in process for a Cluster
 //! client's tests.
@@ -66,6 +66,7 @@ pub mod peer_frame;
 pub mod service;
 pub mod snapshot;
 pub mod standby;
+pub mod timed;
 
 pub use dedup::{DecodeError, DedupConfig, Outcome, Registered, Request, SessionTable};
 pub use hard_state::HardState;
