@@ -167,6 +167,8 @@ def read_membership(data):
     used, unused = slots[: voters + learners], slots[voters + learners :]
     if any(unused) or 0 in used or len(set(used)) != len(used):
         raise Refused("an id of the membership")
+    if min(used) < 2 or max(used) > U32 + 1:
+        raise Refused("a core id that is no server's")
     split = used[:voters], used[voters:]
     if any(ids != sorted(ids) for ids in split):
         raise Refused("the order of the membership")
@@ -418,6 +420,11 @@ def main():
         ("id-voter-and-learner", membership([2, 3, 4], [4])),
         ("ids-fall", membership([2, 4, 3])),
         ("unused-slot", membership([2, 3, 4], slots=[2, 3, 4, 9])),
+        ("core-id-1", membership([1, 2, 3])),
+        ("core-id-above-the-last", membership([2, 3, U32 + 2])),
+        ("core-id-max", membership([2, 3, U64])),
+        ("learner-core-id-1", membership([2, 3, 4], [1])),
+        ("learner-core-id-above-the-last", membership([2, 3, 4], [U32 + 2])),
     ):
         bad("consensus-" + name, Stream(consensus(payload), sessions(), timers()))
 
@@ -427,8 +434,33 @@ def main():
         ("five-voters", membership([2, 3, 4, 5, 6])),
         ("one-voter", membership([2])),
         ("a-learner", membership([2, 3, 4], [5])),
+        ("core-ids-first-and-last", membership([2, 3, U32 + 1])),
+        ("learner-core-id-first", membership([3, 4, 5], [2])),
+        ("learner-core-id-last", membership([2, 3, 4], [U32 + 1])),
     ):
         other(name, Stream(consensus(payload), sessions(), timers()))
+
+    print("# With a fault besides: the fault takes precedence, and the receiver does not stop.")
+    five = consensus(membership([2, 3, 4, 5, 6]))
+    after = (sessions(), timers())
+    for name, stream in (
+        ("magic", Stream(five, sessions(), timers(magic=b"KRSM"))),
+        ("kind-6", Stream(five, *after, Section(6, 1, b"\x01"))),
+        ("version", Stream(five, sessions(version=3), timers())),
+        ("guards-version", Stream(five, *after, guards(version=2))),
+        ("word", Stream(five, *after, Section(SERVICE, 1 << 48 | word(1, 1), b"\x01"))),
+        ("length", Stream(five, *after, service(1, length=6))),
+        ("missing-timers", Stream(five, sessions())),
+        ("repeated-timers", Stream(five, *after, timers())),
+        ("repeated-consensus", Stream(five, consensus(), *after)),
+        ("order-parts", Stream(five, *after, service(2), service(1))),
+        ("order-consensus-last", Stream(*after, five)),
+        ("parts-65", Stream(five, *after, *(service(n, 1, b"") for n in range(65)))),
+        ("extra-byte", Stream(five, *after, extra=b"\0")),
+    ):
+        bad("other-and-" + name, stream)
+    whole_other = Stream(five, *after)
+    bad_digest("other-and-digest", whole_other, crc32c(whole_other.data) ^ 1)
 
     print("#\n# Cut, and more bytes after the last section.")
     cuts("small", small)

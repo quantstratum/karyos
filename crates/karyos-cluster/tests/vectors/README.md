@@ -15,10 +15,3 @@ To regenerate (the file must not change):
 
     python3 -I crates/karyos-cluster/tests/vectors/snapshot_stream_v1.py \
         > crates/karyos-cluster/tests/vectors/snapshot-stream-v1.txt
-
-**Not covered,** because the note has two readings:
-
-- A valid membership of other servers in a stream that also breaks a rule of the framing: a refusal with
-  reason 4, or the stop of the receiver.
-- A membership entry that schema 5 takes, with a core id that is no server's (1, or above `u32::MAX` + 1):
-  not valid here, so reason 4, or another membership, so the stop.
