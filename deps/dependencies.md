@@ -25,7 +25,7 @@ reviewed by hand, because `cargo deny` does not establish their absence.
 | `ironsbe-core` | 0.9.1 (pinned `=0.9.1`) | crates.io | default features (it declares no other) | runtime, `karyos-sbe` only (the SBE 1.0 framing: the message header, the decode error and the runtime of the generated codecs, karyos#646); `make sbe-graph-check` keeps it out of every other crate | all | MIT | the IronSBE admission record (quantstratum-docs: karyos/reviews/dependency-admission-ironsbe.md), owner decision ACS 71206, 2026-11-12, under ADR-0083; bumped to 0.9.0 by quantstratum-docs#1000 and to 0.9.1 by its 0.9.1 update (IronSBE#80, lint-clean generated code) |
 | `ironsbe-codegen` | 0.9.1 (pinned `=0.9.1`) | crates.io | default features (it declares no other) | build time only, a build dependency of `karyos-sbe` (generates its codecs from `crates/karyos-sbe/schemas/`, karyos#646); brings `ironsbe-schema` 0.9.1 and `quick-xml`, also build time only | all | MIT | as `ironsbe-core` |
 | `loom` | 0.7.2 | crates.io | default features off | model checking, only under `--cfg loom` | all | MIT | ADR-0033 (`loom`, dev only) |
-| `proptest` | 1.11.0 | crates.io | default features off; `std` | dev-dependency of `karyos-sys`, `karyos-protocol`, `karyos-io`, `karyos-archive`, `karyos-tools` and `karyos-agent` (tests only; `karyos-agent` for the properties of the join request parser, the join registry and the exporter's HTTP head parser, untrusted-input parsers under ADR-0062, karyos#893, coordinator approved 2026-10-30, ACS 37404; `karyos-tools` for the properties of the compat JSON reader, an untrusted-input parser under ADR-0062, karyos#732, coordinator approved 2026-10-29, ACS 37060; `karyos-archive` for the segment store's crash-point properties of A2, quantstratum-docs: karyos/design/archive-gap-analysis.md, coordinator approved 2026-10-17, ACS 16727; `karyos-protocol` added for the layout properties of issue #10, coordinator approved 2026-10-15; `karyos-io` for the backend slot, queue and report properties of P2.3, quantstratum-docs: karyos/design/sockets-backend.md section 12, coordinator approved 2026-10-16, ACS 14546) | all | MIT OR Apache-2.0 | ADR-0033 (`proptest`, dev only); owner confirmed phase 1 on 2026-10-15 (Q25, issue #40) |
+| `proptest` | 1.11.0 | crates.io | default features off; `std` | dev-dependency of `karyos-sys`, `karyos-protocol`, `karyos-io`, `karyos-archive`, `karyos-tools`, `karyos-agent` and `karyos-cluster` (tests only; `karyos-agent` for the properties of the join request parser, the join registry and the exporter's HTTP head parser, untrusted-input parsers under ADR-0062, karyos#893, coordinator approved 2026-10-30, ACS 37404; `karyos-tools` for the properties of the compat JSON reader, an untrusted-input parser under ADR-0062, karyos#732, coordinator approved 2026-10-29, ACS 37060; `karyos-archive` for the segment store's crash-point properties of A2, quantstratum-docs: karyos/design/archive-gap-analysis.md, coordinator approved 2026-10-17, ACS 16727; `karyos-protocol` added for the layout properties of issue #10, coordinator approved 2026-10-15; `karyos-io` for the backend slot, queue and report properties of P2.3, quantstratum-docs: karyos/design/sockets-backend.md section 12, coordinator approved 2026-10-16, ACS 14546; `karyos-cluster` for the properties of the peer message codec only, `peer_codec`, an untrusted-input parser under ADR-0062, karyos#1717: a scope widening under ADR-0070 as amended by ADR-0136, see "proptest in karyos-cluster" below) | all | MIT OR Apache-2.0 | ADR-0033 (`proptest`, dev only); owner confirmed phase 1 on 2026-10-15 (Q25, issue #40) |
 | `criterion` | 0.7.0 (pinned `=0.7.0`) | crates.io | default features off; `cargo_bench_support` | microbenchmarks only, dev-dependency of `karyos-bench` | all | Apache-2.0 OR MIT | owner approved 2026-10-15 (Q25, issue #12); exact resolution 0.7.0 under ADR-0033, coordinator decision 2026-10-15 (ACS 13315) |
 | `signal-hook` | 0.4.5 | crates.io | default features off (no `channel`, `iterator` or `extended-siginfo`); only the safe `signal_hook::flag::register` is used | runtime, `karyos-tools` (`signals::stop_flag`: `SIGTERM` and `SIGINT` set a flag, for `karyosd`, `karyos-trace`, the test kit's `karyos-admission-stub` and a daemon built on the library) and `karyos-agent` (the `karyos-agent` binary's bounded clean stop, karyos#710); a package edge, so `karyos-agent`'s library graph has it too, though its library does not call it | all | MIT OR Apache-2.0 | owner decision ACS 13810 (2026-10-16), under ADR-0033; widened to `karyos-agent` by owner decision ACS 71206 (2026-11-12) on quantstratum-docs `karyos/reviews/dependency-admission-signal-hook-agent.md` |
 | `tracing` | 0.1.44 | crates.io | default features off (no `std` request, no `attributes` proc macro) | runtime, `karyos-tools` only (control-path logs of `karyosd`, SPEC.md §11) | all | MIT | owner approved phase 1 on 2026-10-15 (Q25, ACS 11869, issue #40); exact resolution owner decision ACS 13810 (2026-10-16), under ADR-0033 |
@@ -302,6 +302,36 @@ it. The same release replaces `pin-project-lite` 0.2.17, yanked on
 `loom` is declared as a `cfg(loom)` target dependency of `karyos-sys`, so it is
 absent from every normal and release build and from the graph shipped to
 users; it is compiled only by `make loom`.
+
+### proptest in karyos-cluster
+
+karyos#1717 widens the scope of an admitted family: `karyos-cluster` takes
+`proptest` 1.11.0 as a dev-dependency, with the features it already has
+(default features off, `std`), for the properties of `peer_codec` only. A
+further use in this crate is another widening. ADR-0070, as amended by
+ADR-0136, requires delegated consensus of the Claude and Codex sessions for
+it: two approving reviews of one head of the pull request that adds this
+section. The widening holds from then on.
+
+- Performance: none on a data path, since no library or binary build of any
+  crate resolves `proptest`. The crate's tests now build it, which the
+  workspace's tests already did.
+- Licence: MIT OR Apache-2.0, in the allowlist and unchanged. Nothing of it
+  ships.
+- Maintenance: the version, the MSRV and the alternatives are those of the
+  first admission (ADR-0033); they were not examined again for this one.
+- Security and supply chain: the lockfile gains no package and no version;
+  it gains one edge. The build scripts of its graph are those listed under
+  "Build scripts" with reach `dev`, none of which compiles C or C++.
+  Its `unsafe` code and its provenance were not examined again.
+- Need: the codec reads bytes from another host, and `rules/global_rules.md`
+  asks for properties of every such parser (ADR-0062). The standard library
+  has no generator of cases and no shrinking, and a generator of our own
+  would be more code to review for less.
+
+The direct edge from `karyos-cluster` to `karyos-codec-derive`, of the same
+change, is to a crate of this workspace that the Cluster already reached
+through `karyos-archive`. It resolves no new package, version or feature.
 
 ## Evaluation-only admissions
 

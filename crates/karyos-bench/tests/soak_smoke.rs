@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -38,7 +39,7 @@ use karyos_bench::soak::oracle::{
 use karyos_bench::soak::record::{RecordWriter, json_string};
 use karyos_bench::soak::resources::{ProcessResources, RequiredResourceMetrics, parse_proc_status};
 use karyos_bench::soak::{
-    SoakConfig, SoakMode, next_coherent_positions_epoch, parse_duration, run,
+    SoakConfig, SoakMode, SoakOutcome, next_coherent_positions_epoch, parse_duration, run,
     wait_for_baseline_with, wait_for_positions_flush_with,
 };
 use karyos_driver::counters::{TYPE_EVENTS, TYPE_GAUGE, TYPE_POSITION, TYPE_TIMESTAMP};
@@ -83,18 +84,55 @@ fn soak_ipc_child() {
     }
 }
 
-/// Smoke wall-clock budget per mode from the functional soak design (10 s).
-const SMOKE_WALL_BUDGET: Duration = Duration::from_secs(10);
-
-/// Active delivery window inside [`SMOKE_WALL_BUDGET`].
+/// Time in which each smoke leg publishes.
 ///
 /// Smoke asserts no message count: how many messages fit in the window depends
 /// on the speed of the host, and #1470 applies no throughput threshold to
 /// functional smoke tests. A floor of 100k messages failed on a contended
 /// Linux host at 84,542 messages and on a hosted macOS runner at 52,333, both
-/// with every message delivered intact (karyos#1537). The 7 s leave 3 s for
-/// setup, drain, position flush and shutdown inside the 10 s wall cap.
+/// with every message delivered intact (karyos#1537).
+///
+/// Nor does it assert how long the whole run took. A limit of 10 s failed
+/// although the soak passed, because the record is flushed to disk at the end
+/// and that takes seconds on a busy disk (karyos#1729). Only
+/// [`SMOKE_HANG_GUARD`] ends a run, far above what a slow one takes.
 const SMOKE_DELIVERY_DURATION: Duration = Duration::from_secs(7);
+
+/// How long a smoke leg waits for its run before it fails as hung.
+///
+/// It is no measure of speed, although an extremely slow run would reach it
+/// too: the publish window and the timeouts for the start, the drain and the end
+/// are 77 s together, and a stall is given up after 5 s. The run cannot do this
+/// itself, because some of its waits have no timeout, such as the join of the
+/// thread that reads the child's output and the flush of the record.
+const SMOKE_HANG_GUARD: Duration = Duration::from_secs(180);
+
+/// Runs `cfg` on its own thread, and fails the test when no answer comes within
+/// [`SMOKE_HANG_GUARD`]. The thread of a hung run is left behind: it ends with
+/// the test process.
+fn run_or_fail_as_hung(cfg: &SoakConfig) -> Result<SoakOutcome, String> {
+    let (answer, answered) = mpsc::channel();
+    let own = cfg.clone();
+    let runner = std::thread::spawn(move || {
+        let _ = answer.send(run(&own));
+    });
+    match answered.recv_timeout(SMOKE_HANG_GUARD) {
+        Ok(result) => {
+            runner.join().unwrap();
+            result
+        }
+        Err(RecvTimeoutError::Timeout) => panic!(
+            "the {} soak hangs: no answer after {SMOKE_HANG_GUARD:?}, more than all of its \
+             timeouts together",
+            cfg.mode.name()
+        ),
+        // The run panicked: its own message is the cause.
+        Err(RecvTimeoutError::Disconnected) => match runner.join() {
+            Err(cause) => std::panic::resume_unwind(cause),
+            Ok(()) => panic!("the soak ended without an answer"),
+        },
+    }
+}
 
 /// Minimum estimated term rotations required by each smoke leg, so that terms
 /// are reused. With the 64 KiB terms of the smoke legs this is 512 KiB of
@@ -112,14 +150,8 @@ fn embedded_soak_smoke_verifies_delivery_drain_fragmentation_and_term_reuse() {
     cfg.warmup = Some(Duration::from_millis(500));
     cfg.record_dir = Some(dir.0.clone());
 
-    let started = Instant::now();
-    let outcome = run(&cfg).unwrap();
-    let elapsed = started.elapsed();
+    let outcome = run_or_fail_as_hung(&cfg).unwrap();
     assert_eq!(outcome.verdict, Verdict::Pass, "{}", outcome.verdict);
-    assert!(
-        elapsed <= SMOKE_WALL_BUDGET,
-        "smoke leg took {elapsed:?} above 10s budget"
-    );
     assert!(
         outcome.term_rotations_estimate >= SMOKE_MIN_TERM_ROTATIONS,
         "expected at least 8 term rotations got {}",
@@ -201,8 +233,7 @@ fn ipc_process_soak_smoke_runs_on_linux_and_is_refused_elsewhere() {
     cfg.warmup = Some(Duration::from_millis(500));
     cfg.record_dir = Some(dir.0.clone());
 
-    let started = Instant::now();
-    let result = run(&cfg);
+    let result = run_or_fail_as_hung(&cfg);
     if !cfg!(target_os = "linux") {
         let err = result.unwrap_err();
         assert!(err.contains("Linux only"), "{err}");
@@ -210,12 +241,7 @@ fn ipc_process_soak_smoke_runs_on_linux_and_is_refused_elsewhere() {
     }
 
     let outcome = result.unwrap();
-    let elapsed = started.elapsed();
     assert_eq!(outcome.verdict, Verdict::Pass, "{}", outcome.verdict);
-    assert!(
-        elapsed <= SMOKE_WALL_BUDGET,
-        "ipc smoke leg took {elapsed:?} above 10s budget"
-    );
     assert!(
         outcome.term_rotations_estimate >= SMOKE_MIN_TERM_ROTATIONS,
         "expected at least 8 term rotations got {}",

@@ -25,6 +25,8 @@
 //! - **A node's directory:** the durable record of the voters and the
 //!   node over a directory of its own, with a membership that never
 //!   changes ([`cluster_members`], [`persistent`], ADR-0152).
+//! - **Between peers:** the encoding of the messages in that frame, schema 7
+//!   ([`peer_codec`], ADR-0152). No node sends it yet.
 //! - **Standby and backup:** the standby cluster's follower of the
 //!   primary's Cluster log ([`standby`], ADR-0120), and backups to remote
 //!   storage with a rebuild from one (`backup`, behind the `backup`
@@ -67,6 +69,7 @@ pub mod log;
 pub mod mark;
 pub mod membership;
 pub mod node;
+pub mod peer_codec;
 pub mod peer_frame;
 pub mod persistent;
 pub mod service;
