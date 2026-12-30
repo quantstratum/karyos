@@ -35,6 +35,8 @@ use crate::peer_frame::{self, FrameProblem, PEER_HEADER_LEN};
 use crate::service::{MAX_COMMAND, REQUEST};
 
 #[cfg(test)]
+mod golden;
+#[cfg(test)]
 mod tests;
 
 /// Schema 7, the messages between the peers of a Cluster.

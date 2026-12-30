@@ -2,7 +2,7 @@
 
 //! Schema 7's rules on both sides. The messages that a rule refuses are
 //! built from the note's offsets by [`raw`], not by the encoder. The
-//! vectors of another session come apart.
+//! vectors of another session are in [`super::golden`].
 
 #![allow(
     clippy::unwrap_used,
