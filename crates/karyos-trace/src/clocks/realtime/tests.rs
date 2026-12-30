@@ -703,6 +703,42 @@ fn a_page_that_does_not_go_on_is_refused() {
         assert_eq!(pages.add(&bad), Err(why));
         assert_eq!(pages, before);
     }
+    // The end with records that follow, by this page's head or an earlier one.
+    for head in [4, 3] {
+        let page = EvidencePage {
+            collection: Collection::Ended,
+            ..page(&records[2..3], 2, 3, head, 349)
+        };
+        let before = pages.clone();
+        let refused = Err(PageError::Unfinished { next: 3, head: 4 });
+        assert_eq!(pages.add(&page), refused);
+        assert_eq!(pages, before);
+    }
+    // A cursor has one coverage. A page that no longer knows it takes nothing
+    // away from it.
+    let known = pages.clone();
+    let refused = Err(PageError::CoveredTo {
+        covered_to: 298,
+        known: 299,
+    });
+    assert_eq!(pages.add(&page(&[], 2, 2, 4, 298)), refused);
+    assert_eq!(pages, known);
+    pages.add(&page(&[], 2, 2, 4, 299)).unwrap();
+    let unknown = EvidencePage {
+        covered_to: None,
+        ..page(&[], 2, 2, 4, 0)
+    };
+    pages.add(&unknown).unwrap();
+    assert_eq!(pages, known);
+    // One that was not known can become known.
+    let mut later = RealtimePages::new(DRIVER);
+    let lost = EvidencePage {
+        covered_to: None,
+        ..page(&[], 0, 2, 4, 0)
+    };
+    later.add(&lost).unwrap();
+    later.add(&page(&[], 2, 2, 4, 299)).unwrap();
+    assert_eq!(later.snapshot().covered_to, Some(299));
     // The page that reaches the end says so, and no page follows it.
     let last = EvidencePage {
         collection: Collection::Ended,

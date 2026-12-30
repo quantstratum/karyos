@@ -54,6 +54,23 @@ pub enum PageError {
     /// or `next` is above `head`.
     #[error("the numbers of the page are out of order")]
     Order,
+    /// The page says that the driver has ended and that records follow it, or
+    /// an earlier page has named a later one.
+    #[error("the driver has ended at {next}, with records up to {head}")]
+    Unfinished {
+        /// The page's `next`.
+        next: u64,
+        /// The highest `head` seen.
+        head: u64,
+    },
+    /// The page gives another coverage than an earlier one for the same cursor.
+    #[error("covered_to {covered_to} is not the {known} known at the cursor")]
+    CoveredTo {
+        /// The coverage of the page.
+        covered_to: u64,
+        /// The one known.
+        known: u64,
+    },
     /// The collection has ended or was closed.
     #[error("the collection takes no more pages: {collection:?}")]
     Over {
@@ -67,8 +84,16 @@ pub enum PageError {
 /// It keeps what a consumer must not mix up: `covered_to` with its own cursor,
 /// one driver instance, and the highest number that a page named as the
 /// driver's next one. When the collection is over before the consumer has read
-/// up to there, [`Self::snapshot`] says that the rest is lost. It keeps every
-/// record: about one a second for as long as the consumer collects.
+/// up to there, [`Self::snapshot`] says that the rest is lost.
+///
+/// It checks how the pages fit together: their numbers, heads, ends and
+/// coverages. What their records mean is not checked here:
+/// [`RealtimeEvidence::new`](super::RealtimeEvidence::new) does that, and
+/// refuses a snapshot whose pages were all taken when a record or a coverage is
+/// impossible.
+///
+/// It keeps every record in memory, about one a second for as long as the
+/// consumer collects, and never drops one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RealtimePages {
     instance: [u64; 2],
@@ -134,10 +159,25 @@ impl RealtimePages {
         if page.next < page.from || page.head < page.next {
             return Err(PageError::Order);
         }
+        let head = self.head.max(page.head);
+        if page.collection == Collection::Ended && page.next < head {
+            return Err(PageError::Unfinished {
+                next: page.next,
+                head,
+            });
+        }
+        // A page without a new number is at the same cursor as the last one.
+        let known = self.covered_to.filter(|_| page.next == self.cursor);
+        if let (Some(known), Some(covered_to)) = (known, page.covered_to)
+            && known != covered_to
+        {
+            return Err(PageError::CoveredTo { covered_to, known });
+        }
         self.records.extend_from_slice(page.records);
         self.cursor = page.next;
-        self.covered_to = page.covered_to;
-        self.head = self.head.max(page.head);
+        // The record at its end can be gone from the driver since.
+        self.covered_to = page.covered_to.or(known);
+        self.head = head;
         self.collection = page.collection;
         Ok(())
     }
