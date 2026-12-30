@@ -568,7 +568,13 @@ fn an_append_past_the_limits_does_not_stop_it_whatever_it_holds() {
     let mut long = MembershipEntry(other()).to_vec();
     long.resize(65_582, 0);
     let (long, _) = with_entry(&append, long);
-    for message in [many, long] {
+    // Each entry is legal, and so is their count: 1,049,296 bytes and more.
+    let (mut heavy, _) = with_entry(&append, MembershipEntry(other()).to_vec());
+    for _ in 0..16 {
+        heavy = with_entry(&heavy, vec![7; 65_581]).0;
+    }
+    assert!(matches!(&heavy, Delivery::Core(core) if core.entries.len() <= 64));
+    for message in [many, long, heavy] {
         cluster.deliver(leader, follower, message);
         assert!(cluster.node(follower).stopped().is_none());
         assert_eq!(cluster.node(follower).log_extent(), before);

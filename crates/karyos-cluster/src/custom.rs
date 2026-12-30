@@ -546,10 +546,12 @@ impl Own {
 }
 
 /// Whether one append may carry `entries` (ADR-0152 section 7): their count,
-/// the length of each and their bytes in all.
+/// the length of each and their bytes in all. The count first, so that more
+/// entries than that are not gone through.
 pub(crate) fn within_append(entries: &[Entry]) -> bool {
     let lengths = || entries.iter().map(|entry| entry.payload.len());
-    lengths().all(|length| length <= MAX_ENTRY_PAYLOAD)
+    entries.len() <= MAX_ENTRIES
+        && lengths().all(|length| length <= MAX_ENTRY_PAYLOAD)
         && lengths()
             .try_fold(0, usize::checked_add)
             .and_then(|payload| append_frame_length(entries.len(), payload))
@@ -1603,8 +1605,9 @@ impl ConsensusCore for Custom {
         // Three distinct voters, one of them the node: always valid.
         #[allow(clippy::expect_used)]
         // A log it could not read back whole is not told here: this
-        // signature has no error, and the harness's faults keep their
-        // outcome. A host recovers with `recover_timed`.
+        // signature has no error. A disk that fails one read once leaves
+        // the harness with the configurations read so far and a watermark
+        // of zero. A host recovers with `recover_timed`, which refuses it.
         core.expect("a 3-voter configuration is valid").0
     }
 
