@@ -2,14 +2,14 @@
 
 # Karyos 0.1.0-alpha.11
 
-Prepared 2026-12-30; not published yet. It will be the ninth crates.io
+Prepared 2026-12-31; not published yet. It will be the ninth crates.io
 publication, of the same fourteen crates as 0.1.0-alpha.10.
 
 **Upgrade the driver and everything that attaches to it together.** The
 admission protocol is version 9. A driver of this release refuses clients, tools
 and agents of 0.1.0-alpha.10 and earlier, and theirs refuse it. Hosts can still
-be upgraded one at a time: the network frame does not change. See
-"Compatibility with 0.1.0-alpha.10".
+be upgraded one at a time: the network frame does not change. With authenticated
+channels, update the receivers first. See "Compatibility with 0.1.0-alpha.10".
 
 **There is no way back for new group journals.** They say capture contract 2,
 which 0.1.0-alpha.10 cannot read. See "Compatibility with 0.1.0-alpha.10",
@@ -188,6 +188,15 @@ are a count of steps, as a host that called `ClusterNode::tick` with one has:
 sessions would expire and timers fire at once. Nothing detects or converts such a
 directory, although its snapshots are readable. Start from an empty one.
 
+**A server whose container stopped gives the leadership up (karyos#1748)**, for example
+at an activation above the version that its service supports. It first tries to bring
+the voters that answer it up to its log, for 16 quorum checks at most. It still votes
+and stores entries, and stands for election again only once it is restarted. When fewer
+servers than a quorum go on, another one can lead only if its log is at least as
+current as those of a quorum. A consensus core of your own needs
+`ConsensusCore::withdraw` for it: the default is `Unsupported`, and a stopped leader
+then goes on leading.
+
 ## Published crates
 
 In dependency order, which is also the order of the upload:
@@ -223,6 +232,9 @@ that names the whole set at that version: RELEASE-NOTES-0.1.0-alpha.10.md,
 Additions:
 - `ClientError::is_network_busy` (karyos#1578), `NetworkAdmission::EndpointFailed`
   and `Client::network_subscription_endpoint_failed_of` (karyos#1571).
+- `Publication::registration`, and with it `Client::network_admission`, now answer in a
+  client of a driver in another process too, as does
+  `karyos_publication_network_admission` in the C ABI (karyos#1783).
 - In `karyos::cluster`, which is alpha without a promise: `Answer::Refused`,
   `Event::Refused`, `CoreRefusal` and `ActiveVersion` (karyos#1722).
 
@@ -260,7 +272,11 @@ ascending id, or read them by id (karyos#1717).
   and `NetworkConfig` has `multicast_loopback`. `CloseAck` (`destinations`),
   `DestinationRemoval` (`sender`) and `ControlRefusal` (`in_doubt`) have a new field
   each and are `#[non_exhaustive]`: a pattern needs `..`, and no literal builds one.
-  `managed::HandoffRoute` is gone.
+  `managed::HandoffRoute` is gone. `await_network_images` refuses a subscription whose
+  last handle was removed with `DriverError::UnknownNetworkSubscription`. One call
+  covers every equal handle, until the last of them is removed.
+  `remove_network_subscription` gives `false` for such a subscription, also when a
+  client of the driver holds the same one, which goes on (karyos#1788).
 - `karyos-io`: `SocketsConfig` has `group_tx`. In `sockets::path_interface`, the
   function `path_interface` is gone; `interface_index` and `route_interface` return
   an index.
@@ -316,6 +332,34 @@ additions on is tracked in karyos#1759.
 - **Counters that were 0 or too low** are right now: `network bytes sent`,
   `network retransmits` and `network naks received` over lists and redundant paths
   (karyos#1720, karyos#1724, karyos#1738). Check alert thresholds on them.
+- **A later path or a NAK control group that is busy at the add joins later
+  (karyos#1606).** The driver tries again on `NetworkBusy`, every 10 ms and 500 times
+  at most. Any other cause is counted once and not tried again. The new gauge
+  `network paths missing` counts the later paths that have not opened, those given up
+  included; it does not count control groups, or an endpoint that failed after it opened.
+  Once the removal of a subscription has begun, the driver finishes it: an add of the
+  same stream on one of its addresses can get `NetworkBusy` until then.
+- **Authenticated channels come back after a silence** longer than the image liveness,
+  while both processes run (karyos#1776). Before, one process had to start again.
+  - On unicast and on lists, a publication takes a receiver back eight times at most
+    for each file epoch of its pairwise key, restarts of the receiver included. It then
+    refuses it until that key is rotated or the publication is added again.
+    `auth_boot_ids_full` counts it, or `reg_full` for a receiver that registers. A
+    member of a multicast group that comes back after a silence does not count
+    towards it.
+  - The receivers need this release; the publisher can still be 0.1.0-alpha.10. A
+    receiver on 0.1.0-alpha.10 has to be started again after such a silence. In a group
+    that is not enough while another member is established: it joins once this release
+    runs there, or once no member is established.
+  - A required receiver that was lost is not taken back in its place.
+  - In one process, one image of an authenticated publication is of one receiver id. A
+    subscription with another id gets no image while that one lives;
+    `setup_other_receiver` counts it.
+- **A member that subscribes to an authenticated multicast group later joins it**, also
+  when another one is established already (karyos#1780). That member needs this release;
+  the publisher can still be 0.1.0-alpha.10.
+- **The smallest `counters_capacity`** that a driver accepts goes from 84 to 85. The
+  default stays 1024.
 - **Room for counters:** 19 cells for each network publication, one more than before,
   and one more for a driver with a network. Raise `counters_capacity` (1024 by
   default) if `counters unavailable` grows.
@@ -355,9 +399,14 @@ check journals, snapshots or the messages between Cluster servers.
   programs and bindings that were built for 0.1.11 to their builds for 0.1.10 too: the
   older library alone is not enough.
 - **Between hosts: one at a time.** `karyos:udp` streams go on between the releases, but
-  a receiver that restarts has to join again. In an authenticated multicast group it may
-  not while another member is established: read "Known limits" (karyos#1780) before you
-  upgrade such a group host by host.
+  a receiver that restarts has to join again. With authenticated channels, update the
+  receivers first, and every member of an authenticated group before its publisher. A
+  group member left on 0.1.0-alpha.10 with a publisher on this release can stay without
+  data after a silence longer than the image liveness, and starting it again may not
+  bring it back: update it. If all members are on 0.1.0-alpha.10, such a silence can stop
+  the publication for the whole group until one of them is started again. While another
+  member is established, only a member of this release joins such a group (karyos#1776,
+  karyos#1780).
 - **C programs.** One built with the header of 0.1.10 runs on the library 0.1.11.
   One built with the header of 0.1.11 must not use an older one, and the program is the
   side that checks: call `karyos_abi_version` before anything else, and accept `0.1` with
@@ -417,14 +466,6 @@ scripts/verify-release.sh "$directory"
 
 ## Known limits
 
-**An authenticated channel is not established again after an outage longer than its
-image liveness**, 10 s by default, while both processes go on. Start the receiving
-driver again. Trusted channels do not have this limit (karyos#1776).
-
-**A member that subscribes to an authenticated multicast group after another one is
-established does not join.** Its subscription has no image and gives no error. Members
-that are subscribed when the publisher sets the group up do join (karyos#1780).
-
 **A guard over many authenticated channels.** Its close can take seconds, and with
 about 16 channels or more to one receiver some can end as interrupted. Treat those as
 not confirmed (karyos#1778).
@@ -440,9 +481,11 @@ loss that can no longer be repaired does not close, and it has no round trip sam
 **Over a backend that is not sockets**, redundant paths and `etf` declarations
 still need addresses that the operating system knows (karyos#1603).
 
-**A later path or a control group that is refused at the add** is left out for
-the life of the subscription (karyos#1606). Only a control group that failed later is
-replaced.
+**A recording group with an observation budget of its own,** set with
+`set_observation_budget`: under strict capture a claim or a poll is performed also when
+the budget has no room for all that it records (karyos#1791). The default budget is not
+concerned. Give one that you set room for all the observations of an event: 2 for each
+claim, 1 and its `max` for each poll, and 1 for each other call.
 
 **AF_XDP.** A queue stays busy for some milliseconds after its socket closes, so
 a reopen can fail (karyos#1668).
@@ -457,8 +500,9 @@ that port at a reset, the driver tries for 1 s and then the endpoint fails
 (karyos#1598).
 
 The other limits that RELEASE-NOTES-0.1.0-alpha.10.md refers to hold for this release
-too. One of that release is gone: a client over IPC is told of an endpoint that failed
-for good (karyos#1571).
+too. Two of that release are gone: a client over IPC is told of an endpoint that failed
+for good (karyos#1571), and a later path or control group that is busy at the add is
+tried again (karyos#1606).
 
 ## Changes
 

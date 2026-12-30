@@ -301,6 +301,15 @@ This release fixes two things that later ones have to keep:
 `cargo deny check` runs at the release head for `Cargo.lock`, for
 `eval/raft-candidates/Cargo.lock` and for `bpf/karyos-xdp/Cargo.lock`.
 
+Before the tag, compare the date in the heading of `CHANGELOG.md` with the day of
+the tag. If they differ, one commit corrects it first.
+
+This is the first release that records the directories of its Cluster servers
+(karyos#1717), step 7 of "Procedure". After the tag, in a clean worktree of it,
+`cargo test -p karyos-cluster --locked --test release_directories -- --ignored --exact write_the_directories_of_this_release`
+writes `crates/karyos-cluster/tests/directories/0.1.0-alpha.11.txt`. A pull request
+of its own adds that file and nothing else.
+
 ## Changelog
 
 The author of the release pull request assembles the changelog, in that
