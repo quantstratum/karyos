@@ -89,33 +89,45 @@ fn an_equal_frame_version_is_not_enough() {
     assert_eq!(durable.outcome, Outcome::Absent);
 }
 
-/// karyos#1497: main (admission protocol 8) and 0.1.0-alpha.5 through
-/// 0.1.0-alpha.8 (column 0.1.0-alpha.5, protocol 7) refuse admission in
-/// both directions while keeping frame interoperability.
+/// karyos#1497: 0.1.0-alpha.9 and 0.1.0-alpha.10 (column 0.1.0-alpha.9,
+/// protocol 8) and 0.1.0-alpha.5 through 0.1.0-alpha.8 (column
+/// 0.1.0-alpha.5, protocol 7) refuse admission in both directions while
+/// keeping frame interoperability. The older header runs on the newer
+/// library, and not the other way. That stays so whatever `main` becomes.
 #[test]
-fn main_and_alpha5_through_alpha8_refuse_admission_in_both_directions() {
+fn the_releases_since_alpha9_and_those_before_refuse_admission_both_ways() {
     let matrix = matrix().unwrap();
     let main = side_of(&matrix, "column:main").unwrap();
+    let alpha9 = side_of(&matrix, "column:0.1.0-alpha.9").unwrap();
     let alpha5 = side_of(&matrix, "column:0.1.0-alpha.5").unwrap();
-    assert_eq!(main.tuple.admission, Some(8));
+    assert_eq!(alpha9.tuple.admission, Some(8));
     assert_eq!(alpha5.tuple.admission, Some(7));
-    assert_eq!(main.tuple.frame, alpha5.tuple.frame);
-    for (from, to) in [(&main, &alpha5), (&alpha5, &main)] {
+    assert_eq!(alpha9.tuple.frame, alpha5.tuple.frame);
+    for (from, to, c_abi) in [
+        (&alpha9, &alpha5, Outcome::Refuse),
+        (&alpha5, &alpha9, Outcome::Interoperate),
+    ] {
         let decision = decide(&matrix, from, to);
         assert_eq!(decision.outcome, Outcome::Refuse);
         assert_eq!(decision.exit(), EXIT_REFUSE);
-        let admission = decision
-            .surfaces
-            .iter()
-            .find(|surface| surface.surface == "admission")
-            .unwrap();
-        assert_eq!(admission.outcome, Outcome::Refuse);
-        let frame = decision
-            .surfaces
-            .iter()
-            .find(|surface| surface.surface == "frame")
-            .unwrap();
-        assert_eq!(frame.outcome, Outcome::Interoperate);
+        let outcome = |name: &str| {
+            let mut surfaces = decision.surfaces.iter();
+            surfaces
+                .find(|surface| surface.surface == name)
+                .unwrap()
+                .outcome
+        };
+        assert_eq!(outcome("admission"), Outcome::Refuse);
+        assert_eq!(outcome("frame"), Outcome::Interoperate);
+        assert_eq!(outcome("c_abi"), c_abi);
+        assert_eq!(outcome("cluster_peer"), Outcome::Absent);
+    }
+    // Nothing was observed on main's tuple yet.
+    for release in [&alpha9, &alpha5] {
+        for (from, to) in [(&main, release), (release, &main)] {
+            let decision = decide(&matrix, from, to);
+            assert_eq!(decision.exit(), EXIT_NOT_COVERED);
+        }
     }
 }
 
