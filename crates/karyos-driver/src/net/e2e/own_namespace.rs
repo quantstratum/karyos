@@ -475,8 +475,8 @@ fn got_in(interface: Ipv4Addr, network: Network, control: bool) -> Got {
 
 /// The replies to the control endpoint come through a filter that keeps state. One
 /// that lets only the port of the group in stops them: the publisher sends them, and
-/// the image lives on without samples and answers. Where only that port has a route there is no image. In both
-/// `control_endpoint = false` brings everything back.
+/// the image lives on without samples and answers. Where only that port has a route
+/// there is no image. In both `control_endpoint = false` brings everything back.
 #[test]
 fn ports_that_a_network_treats_apart_do_what_the_notes_say() {
     if !inside() {

@@ -137,7 +137,12 @@ pub struct NetworkConfig {
     ///   of its images from the receive endpoint of each path, whatever this says.
     /// - The control endpoint has an ephemeral UDP port of its own, on the
     ///   unspecified address. The publisher's replies come to it, so a firewall
-    ///   has to let them through.
+    ///   has to let them through: one that keeps state does, as answers, while its
+    ///   state lives. Behind one that lets in only the port of the group an image
+    ///   lives, but has no round trip samples and no answers to its NAKs, so it does
+    ///   not close after a loss that can no longer be repaired.
+    /// - What leaves from it needs a route to the publisher. On a host that routes by
+    ///   source port, and has one only for the port of the group, there is no image.
     /// - The images need it for as long as they live. If it fails for good, the
     ///   driver opens it again at its address for half of
     ///   `image_liveness_timeout`. Then it gives up, and an image without another

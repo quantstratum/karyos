@@ -9,8 +9,11 @@
   frame changes, and earlier publishers work as they are.
   - **Before an upgrade:** the source port of these frames changes from the port of
     the group to an ephemeral one. Firewalls have to let them and their replies
-    through. `NetworkConfig::control_endpoint = false` puts everything back on the
-    port of the group, with the fault above.
+    through; one that keeps state does, as answers, while its state lives. Behind one
+    that lets in only the port of the group an image lives, but has no round trip
+    samples and no answers to its NAKs. On a host that has a route to the publisher only for the port of the group there
+    is no image. `NetworkConfig::control_endpoint = false` puts everything back on
+    the port of the group, with the fault above.
   - Not changed: channels with two or more entries in `paths`, unicast channels, and
     NAKs to a NAK control group. A channel that names its interface does change.
   - A control endpoint that fails for good is opened again at the address it had, for
