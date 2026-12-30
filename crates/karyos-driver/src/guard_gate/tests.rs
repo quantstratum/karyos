@@ -341,12 +341,16 @@ fn a_close_aborts_the_incarnation_and_publishes_the_applied_epoch_once() {
     assert_eq!(f.socket.send_calls(), 1, "nothing exposed after the close");
     assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Guard));
     assert_eq!(f.gate.abort_cause(1), Some(AbortCause::Guard));
+    // Not before the step between gates (karyos#1746).
+    assert_eq!(f.cell.try_read().unwrap().epoch, 0);
+    f.gate.between_gates();
     let applied = f.cell.try_read().unwrap();
     assert_eq!(applied.epoch, 3);
     assert_eq!(applied.positions[0], sent);
     assert_eq!(applied.positions[1], 0);
     for _ in 0..3 {
         let _ = f.serve(0);
+        f.gate.between_gates();
     }
     let counts = f.gate.counts();
     assert_eq!(
@@ -393,6 +397,7 @@ fn a_reopen_to_a_later_epoch_does_not_resume() {
     assert_eq!(served(&report, 0), 0);
     assert_eq!(f.socket.send_calls(), 0);
     assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Guard));
+    f.gate.between_gates();
     assert_eq!(f.cell.try_read().unwrap().epoch, 4);
 }
 
@@ -645,6 +650,21 @@ fn a_report_out_of_step_is_a_fault() {
     assert_eq!(f.gate.last_submitted(lane(0)), 0);
 }
 
+/// karyos#1736: the head that such a report was read for may have left, so its token
+/// stays taken, also after a reset. The other lane goes on and has one less.
+#[test]
+fn a_report_out_of_step_gives_no_tokens_back() {
+    let mut f = Fixture::new(2, Some(rate(1, 2)));
+    let (token, _, _) = f.stage(0);
+    let (_, _, other) = f.stage(1);
+    assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
+    f.gate.left(0, other, Left::Returned);
+    assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Fault));
+    assert_eq!(f.gate.message_tokens(), Some(1));
+    f.gate.reopen(&mut f.sender, 0, f.queues[0], false);
+    assert_eq!(f.gate.message_tokens(), Some(1));
+}
+
 /// The gate and the sender stay paired: lane counts at construction,
 /// records at each stage, and a reopen of both that refunds.
 #[test]
@@ -797,6 +817,36 @@ fn a_contradicted_report_stays_in_flight_until_a_reopen() {
     }
     f.gate.reopen(&mut f.sender, 0, queue, false);
     assert_eq!(f.gate.in_flight(), Some(0));
+}
+
+/// karyos#1746: on one path too, a copy that was let through before counts once when a
+/// later denial of it is contradicted: in the acknowledgement that comes before it is
+/// taken back, and until the reset. Its token stays. What is staged behind it is not
+/// in flight.
+#[test]
+fn a_blocked_copy_that_is_contradicted_later_counts_once() {
+    for contradicted in [false, true] {
+        let mut f = Fixture::new(1, Some(rate(1, 2)));
+        let (token, _, staged) = f.stage(0);
+        let _ = f.stage(0);
+        assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
+        close(&f.word);
+        assert_eq!(check(&mut f.gate, 0, &[token]), GateDecision::Deny);
+        f.gate.flushing(0);
+        if contradicted {
+            f.gate.contradicted(0, staged);
+        }
+        f.gate.between_gates();
+        let applied = f.cell.try_read().unwrap();
+        assert_eq!((applied.epoch, applied.in_flight), (3, 1));
+        f.gate.left(0, staged, Left::Returned);
+        f.gate.between_gates();
+        let left = u64::from(contradicted);
+        assert_eq!(f.cell.try_read().unwrap().in_flight, left);
+        assert_eq!(f.gate.message_tokens(), Some(2 - left));
+        f.reset(0, false);
+        assert_eq!(f.gate.in_flight(), Some(0));
+    }
 }
 
 impl Fixture {
@@ -1841,6 +1891,55 @@ fn a_first_exposure_as_a_repair_passes_the_guard_at_its_exposure() {
     }
 }
 
+/// karyos#1735: what goes past the lanes needs the word and the lease as well. Before
+/// anything is written the word is asked for, and the lease as of the cycle; at the
+/// flush both, on a fresh reading.
+#[test]
+fn a_control_needs_every_lane_open_and_the_lease() {
+    let fixture = || {
+        let mut f = Fixture::new(2, None);
+        let lease = live_lease(&f, 6);
+        f.gate.set_lease(Some(lease), 50);
+        f.gate.set_lease_clock(|| 5);
+        f.gate.set_now(5);
+        f
+    };
+    let mut f = fixture();
+    assert!(!f.gate.withholds() && f.gate.check_publication());
+
+    // The lease ends between the plan and the flush, or before both.
+    f.gate.set_lease_clock(|| 6);
+    assert!(!f.gate.withholds() && !f.gate.check_publication());
+    f.gate.set_now(6);
+    assert!(f.gate.withholds());
+    assert_eq!(f.gate.abort_cause(0), None, "the word is open");
+
+    // A late handoff, of a control too, with the word and the lease as they were.
+    let mut f = fixture();
+    assert!(f.gate.check_publication());
+    f.gate.handed_over(karyos_io::backend::Handoff {
+        t0: Some(5),
+        t1: Some(6),
+        count: 1,
+    });
+    assert!(f.gate.withholds() && !f.gate.check_publication());
+
+    // A lane of another epoch, and a gate that found a word that it cannot read.
+    let mut f = fixture();
+    f.gate.lanes[1].epoch += 2;
+    assert!(f.gate.withholds() && !f.gate.check_publication());
+    let mut f = fixture();
+    f.gate.guard_closed = true;
+    assert!(f.gate.withholds() && !f.gate.check_publication());
+
+    // The word alone, for a guard without a lease. It applies nothing.
+    let mut f = Fixture::new(2, None);
+    assert!(!f.gate.withholds() && f.gate.check_publication());
+    close(&f.word);
+    assert!(f.gate.withholds() && !f.gate.check_publication());
+    assert_eq!(f.gate.abort_cause(0), None);
+}
+
 /// karyos#1635: what the lane read before the first datagram it staged is
 /// named too, and what lies below where the lane starts: this gate did not
 /// send it (karyos#1664).
@@ -1850,7 +1949,8 @@ fn a_gap_before_the_first_staged_datagram_is_unsent() {
     let frame = u64::from(FRAME);
     f.gate.start_at(0, 5 * frame);
     f.next_position[0] = 6 * frame;
-    let (_, _, staged) = f.stage(0);
+    let (token, _, staged) = f.stage(0);
+    assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
     f.gate.left(0, staged, Left::Submitted);
     let gap = (5 * frame, 6 * frame);
     assert_eq!(f.gate.unsent(0, 0, 9 * frame), Some((0, gap.1)));
@@ -1873,9 +1973,10 @@ fn what_left_once_is_named_no_more() {
 fn left_once_is_named_no_more(unsent: Left) {
     let mut f = Fixture::new(1, None);
     let frame = u64::from(FRAME);
-    let staged: Vec<Staged> = (0..4).map(|_| f.stage(0).2).collect();
-    f.gate.left(0, staged[0], unsent);
-    f.gate.left(0, staged[1], Left::Submitted);
+    let staged: Vec<_> = (0..4).map(|_| f.stage(0)).collect();
+    f.gate.left(0, staged[0].2, unsent);
+    assert_eq!(check(&mut f.gate, 0, &[staged[1].0]), permit(1));
+    f.gate.left(0, staged[1].2, Left::Submitted);
     let named = |gate: &GuardGate| -> Vec<bool> {
         (0..4)
             .map(|at| gate.unsent(0, at * frame, (at + 1) * frame).is_some())
@@ -2054,7 +2155,7 @@ fn the_exposed_heads_of_an_away_route_hold_no_tokens() {
         assert_eq!(f.gate.message_tokens(), Some(0));
         assert_eq!(f.gate.in_flight(), Some(tokens));
         for (index, staged) in heads.into_iter().enumerate() {
-            f.gate.route_away(index, 0);
+            f.gate.route_away(index, 0, true);
             f.gate.left(index, staged, Left::Returned);
         }
         assert_eq!(f.gate.message_tokens(), Some(0), "none comes back");
@@ -2062,6 +2163,38 @@ fn the_exposed_heads_of_an_away_route_hold_no_tokens() {
         f.gate.set_now(tokens * SECOND);
         assert_eq!(f.gate.message_tokens(), Some(tokens), "all with time");
     }
+}
+
+/// karyos#1758: every lane of a route that is away adds what was exposed there, once
+/// however often it is found away, to what was of unknown exposure before. All of it
+/// is over with the epoch.
+#[test]
+fn what_a_route_that_is_away_exposed_is_in_flight_until_its_epoch_ends() {
+    let mut f = Fixture::new(3, None);
+    let heads: Vec<_> = (0..3)
+        .map(|index| {
+            let (token, _, staged) = f.stage(index);
+            if index < 2 {
+                assert_eq!(check(&mut f.gate, index, &[token]), permit(1));
+            }
+            staged
+        })
+        .collect();
+    f.gate.left(0, heads[0], Left::Unknown);
+    assert_eq!(f.gate.in_flight(), Some(2));
+    for _ in 0..3 {
+        for (index, head) in heads.iter().enumerate() {
+            f.gate.route_away(index, 0, false);
+            if !f.gate.lanes[index].heads[0].is_empty() {
+                f.gate.left(index, *head, Left::Returned);
+            }
+        }
+        assert_eq!(f.gate.in_flight(), Some(2));
+    }
+    f.gate.route_away(0, 0, true);
+    assert_eq!(f.gate.in_flight(), Some(1), "each lane is told");
+    f.gate.route_away(1, 0, true);
+    assert_eq!(f.gate.in_flight(), Some(0));
 }
 
 /// karyos#1664: what was paid for and what has provably left are two notes. A

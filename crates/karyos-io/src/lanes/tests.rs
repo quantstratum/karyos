@@ -30,6 +30,8 @@ struct Gate {
     /// allocating, and the last one.
     left: [u32; 4],
     last_left: Option<(usize, TxTicket, Left)>,
+    /// The last head whose flush contradicted itself.
+    contradicted: Option<(usize, TxTicket)>,
     /// Lanes announced as flushed, by lane, without allocating.
     flushing: [u32; 4],
     /// What the rate says of every head: `Paid` for `None`, and `Held` once
@@ -75,6 +77,10 @@ impl LaneGate for Gate {
         };
         self.left[kind] += 1;
         self.last_left = Some((lane, staged.ticket, how));
+    }
+
+    fn contradicted(&mut self, lane: usize, staged: Staged) {
+        self.contradicted = Some((lane, staged.ticket));
     }
 }
 
@@ -892,8 +898,14 @@ fn invariant_and_sender_rows_halt_the_call() {
     ];
     for (reply, expected) in rows {
         let (mut sender, mut backend) = faked(vec![reply]);
-        let report = serve_faked(&mut sender, &mut backend);
+        let mut gate = Gate::default();
+        let report = serve_faked_with(&mut sender, &mut backend, &mut gate);
         assert!(expected(&report.failure), "{reply:?}: {:?}", report.failure);
+        // The gate hears of the head that it can no longer take for unsent.
+        let invariant = matches!(report.failure, Some(SenderFailure::Invariant { .. }));
+        let head = invariant.then(|| (0, fake::ticket(0)));
+        assert_eq!(gate.contradicted, head, "{reply:?}");
+        assert_eq!(gate.left, [0; 4], "{reply:?}");
         assert_eq!(report.drr.stop, Stop::Halted { lane: 0 }, "{reply:?}");
         assert_eq!(backend.flushes, 1, "{reply:?}");
     }

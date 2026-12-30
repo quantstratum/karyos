@@ -2856,3 +2856,75 @@ fn a_dropped_head_is_lost_on_the_way_and_not_sent() {
         assert_eq!(track.left_ends.len(), ended, "{how:?}");
     }
 }
+
+/// ADR-0151, 3.3: the boundaries of a datagram say which messages it can complete.
+/// A frame that is no DATA is in no message.
+#[test]
+fn the_boundaries_of_a_datagram_are_where_messages_begin_or_end() {
+    use karyos_protocol::frame::Lane;
+    use karyos_sys::frame::{Flags, FrameType, Word0};
+
+    // Each frame: DATA with these flags, or a PAD. The length is not aligned.
+    let datagram = |frames: &[Option<(bool, bool)>]| {
+        let mut bytes = Vec::new();
+        for frame in frames {
+            let (kind, (begin, end)) = frame.map_or((FrameType::Pad, (true, true)), |flags| {
+                (FrameType::Data, flags)
+            });
+            let flags = Flags::new(begin, end, false, false, Lane::ZERO);
+            let word = Word0::new(60, flags, kind).pack();
+            bytes.extend(word.to_le_bytes());
+            bytes.resize(bytes.len().next_multiple_of(64), 0);
+        }
+        bytes
+    };
+    let (whole, first, middle, last) = (
+        Some((true, true)),
+        Some((true, false)),
+        Some((false, false)),
+        Some((false, true)),
+    );
+    for (frames, expected) in [
+        (vec![whole], Some((0, 64))),
+        (vec![whole, whole], Some((0, 128))),
+        (vec![first, middle], Some((0, 0))),
+        (vec![middle, middle], None),
+        (vec![middle, last], Some((128, 128))),
+        (vec![last, first], Some((64, 64))),
+        (vec![last, whole, first], Some((64, 128))),
+        (vec![middle, last, None], Some((128, 192))),
+        (vec![], None),
+    ] {
+        let bounds = super::message_bounds(&datagram(&frames), 4_096);
+        let expected = expected.map(|(first, last)| (4_096 + first, 4_096 + last));
+        assert_eq!(bounds.map(|b| (b.first, b.last)), expected, "{frames:?}");
+    }
+}
+
+/// The gate over several destinations writes their rows, so it takes no other cell.
+#[test]
+fn a_gate_over_destinations_takes_only_the_cell_of_their_rows() {
+    use crate::guard_gate::GateError;
+
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let alias = Alias {
+        session_id: 5,
+        stream_id: 6,
+    };
+    let to = SocketAddr::from(([127, 0, 0, 1], 41_000));
+    let (mut path, _log) = outbound(EndpointId(1), alias, to, term, 1, false);
+    assert!(path.destinations_cell().is_none(), "no list");
+    path.set_destinations(3, &[to], &[], Some(true)).unwrap();
+    let cell = path.destinations_cell().unwrap();
+    assert!(Arc::ptr_eq(&cell, &path.destinations_cell().unwrap()));
+    assert_eq!(path.guard(rated_guard(2), 0), Err(GateError::Rows));
+    let own = super::GuardSpec {
+        cell,
+        ..rated_guard(2)
+    };
+    assert_eq!(path.guard(own, 0), Ok(()));
+}

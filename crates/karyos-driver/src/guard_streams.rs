@@ -449,34 +449,8 @@ impl<T: TermBytes> GuardedStream<T> {
                 (position, position, Kind::Ended, end_reason(seal))
             }
             (Block::Message { position, end }, Some((frontier, lane))) => {
-                let (state, at) = frontier.read(*lane);
-                if end <= at.resolved {
-                    // Every frame was submitted, or is a hole that may
-                    // have left.
-                    let kind = if position < at.unknown_hi {
-                        Kind::Unknown
-                    } else {
-                        Kind::Submitted
-                    };
-                    (position, end, kind, 0)
-                } else {
-                    // Above `resolved` once final: whole only if its last
-                    // frame may have left (a later route may have
-                    // submitted it, or it may have left unproven), never
-                    // whole otherwise, so `Aborted` (a partial fragmented
-                    // message is `Aborted`). A superseded gate may have
-                    // exposed whatever it staged.
-                    let (left, reason) = match state {
-                        Final::Open => return None,
-                        Final::Finished { reason } => (at.sent_hi, reason),
-                        Final::Superseded { reason } => (at.staged_hi, reason),
-                    };
-                    if end <= left {
-                        (position, end, Kind::Unknown, 0)
-                    } else {
-                        (position, end, Kind::Aborted, reason)
-                    }
-                }
+                let (kind, reason) = decide_message(frontier, *lane, (position, end))?;
+                (position, end, kind, reason)
             }
             (Block::Closed { position, seal }, Some((frontier, lane))) => {
                 if frontier.read(*lane).0 == Final::Open {
@@ -858,6 +832,41 @@ pub(crate) fn new_ring(
 }
 
 #[cfg(test)]
+pub(crate) use tests::recorded;
+
+/// What became of a message of a network lane, by its gate's `frontier`: its
+/// kind and the reason of the end. `None` while the gate has not decided it.
+pub(crate) fn decide_message(
+    frontier: &SubmissionFrontier,
+    lane: Lane,
+    (position, end): (u64, u64),
+) -> Option<(Kind, u64)> {
+    let (state, at) = frontier.read(lane);
+    if end <= at.resolved {
+        // Every frame was submitted, or is a hole that may have left.
+        return Some(if position < at.unknown_hi {
+            (Kind::Unknown, 0)
+        } else {
+            (Kind::Submitted, 0)
+        });
+    }
+    // Above `resolved` once final: whole only if its last frame may have left
+    // (a later route may have submitted it, or it may have left unproven), never
+    // whole otherwise, so `Aborted` (a partial fragmented message is
+    // `Aborted`). A superseded gate may have exposed whatever it staged.
+    let (left, reason) = match state {
+        Final::Open => return None,
+        Final::Finished { reason } => (at.sent_hi, reason),
+        Final::Superseded { reason } => (at.staged_hi, reason),
+    };
+    Some(if end <= left {
+        (Kind::Unknown, 0)
+    } else {
+        (Kind::Aborted, reason)
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use karyos_sys::log_buffer::{LogBufferConfig, PublicationMode, Role};
@@ -961,6 +970,20 @@ mod tests {
 
     fn message(position: u64, end: u64) -> Block {
         Block::Message { position, end }
+    }
+
+    /// The kind the walker records now for the message from `position` to
+    /// `end` of a network lane 0 that `frontier` decides; `None`: it waits.
+    pub(crate) fn recorded(
+        frontier: &Arc<SubmissionFrontier>,
+        position: u64,
+        end: u64,
+    ) -> Option<Kind> {
+        let mut network = guarded();
+        network.submit_through(Arc::clone(frontier), Lane::ZERO);
+        network
+            .decide(message(position, end))
+            .map(|(_, _, kind, _)| kind)
     }
 
     /// Records plan v2: a network lane's message is `Submitted` only below

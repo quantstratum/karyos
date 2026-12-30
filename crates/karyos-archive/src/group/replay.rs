@@ -6,8 +6,8 @@
 //!
 //! The journal side, here:
 //!
-//! - [`check_header`]: a journal replays only under this build's capture
-//!   contract and a clock replay knows, and only for the replaying
+//! - [`check_header`]: a journal replays only under a capture
+//!   contract this build reads and a clock replay knows, and only for the replaying
 //!   caller's manifest, compared byte for byte unless it accepts another
 //!   (`recording-group-replay.md` section 8).
 //! - [`ReplayCursor`]: the events of a recovered journal's complete
@@ -39,8 +39,8 @@ use karyos_codec::CodecError;
 use super::checkpoint::CheckpointStore;
 use super::prefix::CheckpointHeld;
 use super::record::{
-    CAPTURE_POSITION, CONTRACT_VERSION, CheckpointRecord, Clock, EndOutcome, GapMarker,
-    GroupRecord, JournalHeader, MAX_RECORD, Role,
+    CAPTURE_POSITION, CONTRACT_VERSION, Capture, CheckpointRecord, Clock, EndOutcome, GapMarker,
+    GroupRecord, JournalHeader, MAX_RECORD, Role, known_contract,
 };
 use crate::crc32c::crc32c;
 use crate::disk::Disk;
@@ -58,8 +58,8 @@ pub mod reference;
 const CLOCK: Clock = Clock::HostMonotonic;
 
 /// The replaying caller's side of the header check. The contract and the
-/// clock are this build's, never the caller's: another contract is not
-/// comparable, with no override.
+/// clock are this build's, never the caller's: a contract it does not read
+/// is not comparable, with no override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReplayConfig<'a> {
@@ -99,7 +99,7 @@ pub enum HeaderMismatch {
     Contract {
         /// The journal's.
         found: u16,
-        /// The replay's.
+        /// The latest this build replays.
         expected: u16,
     },
     /// Another clock.
@@ -115,7 +115,7 @@ pub enum HeaderMismatch {
     Manifest,
 }
 
-/// Checks a journal's `header`: this build's contract, a clock replay
+/// Checks a journal's `header`: a contract this build reads, a clock replay
 /// knows, then `config`'s manifest, byte for byte unless it accepts
 /// another.
 ///
@@ -126,7 +126,7 @@ pub fn check_header(
     header: &JournalHeader<'_>,
     config: &ReplayConfig<'_>,
 ) -> Result<(), HeaderMismatch> {
-    if header.contract_version != CONTRACT_VERSION {
+    if !known_contract(header.contract_version) {
         return Err(HeaderMismatch::Contract {
             found: header.contract_version,
             expected: CONTRACT_VERSION,
@@ -188,6 +188,15 @@ pub enum ReplayError {
         replayed: u64,
         /// The journal's.
         found: u64,
+    },
+    /// A capture journal of another capture mode than the journal replayed:
+    /// a replay of it would answer calls that the recording does not.
+    #[error("a capture journal of mode {capture:?} for a replay of mode {journal:?}")]
+    CaptureMode {
+        /// The replayed journal's mode.
+        journal: Capture,
+        /// The capture journal's.
+        capture: Capture,
     },
     /// The recovery stopped feeding the journal (`Recovery::full`): its
     /// prefixes cover only the journal's start, so replay would claim
@@ -369,6 +378,7 @@ pub struct ReplayEvent<'c> {
     group_seq: u64,
     reference_unavailable: bool,
     incomplete: bool,
+    capture: Capture,
     bytes: &'c [u8],
     spans: &'c [(usize, usize)],
 }
@@ -396,6 +406,12 @@ impl<'c> ReplayEvent<'c> {
     #[must_use]
     pub const fn incomplete(&self) -> bool {
         self.incomplete
+    }
+
+    /// The capture mode of the journal, as its header names it.
+    #[must_use]
+    pub const fn capture(&self) -> Capture {
+        self.capture
     }
 
     /// The number of records, its first and its end included.
@@ -789,6 +805,7 @@ impl<D: Disk> ReplayCursor<D> {
                 group_seq,
                 incomplete,
                 reference_unavailable: self.unavailable.binary_search(&group_seq).is_ok(),
+                capture: self.journal.order().capture(),
                 bytes: &self.buffer,
                 spans: &self.spans,
             }),
@@ -1116,6 +1133,12 @@ impl<D: Disk> ReplayCursor<D> {
             .checked_add(1)
             .ok_or(ReplayError::InvalidConfig)?;
         Ok(Some(checkpoint))
+    }
+
+    /// The capture mode of the journal, as its header names it.
+    #[must_use]
+    pub(crate) const fn capture(&self) -> Capture {
+        self.journal.order().capture()
     }
 
     /// The journal, given back.

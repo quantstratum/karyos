@@ -1687,7 +1687,7 @@ impl<T: StreamTerms> SenderRole<T> {
             self.count(|c| &mut c.seal_failures);
             return Some(Sent::NotSubmitted);
         };
-        Some(self.send_raw(halves, endpoint, destination, sealed))
+        Some(self.send_raw(halves, endpoint, destination, sealed, Some(alias)))
     }
 
     /// Sends a sender control (PATH_HB, ERR, RTTM REPLY) of an encrypted

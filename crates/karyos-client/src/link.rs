@@ -150,6 +150,12 @@ impl Lease {
     pub(crate) fn mark_removing(&self) {
         self.end.state.store(LEASE_REMOVING, Ordering::Release);
     }
+
+    /// How this lease ends, for the client conductor to observe after the
+    /// handle that holds it is gone.
+    pub(crate) fn end(&self) -> Arc<LeaseEnd> {
+        Arc::clone(&self.end)
+    }
 }
 
 impl Drop for Lease {

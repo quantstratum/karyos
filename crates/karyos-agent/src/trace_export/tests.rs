@@ -31,7 +31,7 @@ const EPOCH: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
 /// A mirror of 4 table entries, 4 log entries and `capacity` records, with
 /// journal 10 in the table.
 fn mirror(capacity: usize) -> TraceMirror {
-    let mut mirror = trace_mirror(4, 4, capacity).unwrap();
+    let mut mirror = trace_mirror(4, 4, capacity, 4).unwrap();
     let entry = JournalEntry::open(10, 1, JournalKind::Publisher, 2, 16);
     assert!(mirror.write_entry(0, Some(&entry)));
     mirror
@@ -1567,7 +1567,7 @@ mod sampling_evidence {
         };
         let mut bound = publisher_entry(10, 1, 9, 41, 2, 1);
         bound.wire = Some(wire);
-        let mut mirror = trace_mirror(2, 1, 4).unwrap();
+        let mut mirror = trace_mirror(2, 1, 4, 4).unwrap();
         let _ = mirror.append(10, 0, &words).unwrap();
         let mut attested = |entry: Option<JournalEntry>| {
             assert!(mirror.write_entry(0, entry.as_ref()));
@@ -2187,7 +2187,7 @@ mod sampling_evidence {
         const INCARNATION: u64 = 9;
         const LANE: u8 = 2;
 
-        let mut mirror = trace_mirror(4, 4, 16).unwrap();
+        let mut mirror = trace_mirror(4, 4, 16, 4).unwrap();
         let entry = publisher_entry(10, 1, REGISTRATION, STREAM, INCARNATION, LANE);
         assert!(mirror.write_entry(0, Some(&entry)));
 
@@ -2502,7 +2502,7 @@ mod sampling_evidence {
     /// final record for the next page.
     #[test]
     fn v5_export_enforces_exact_byte_limits_without_charging_point_overhead() {
-        let mut mirror = trace_mirror(4, 4, 16).unwrap();
+        let mut mirror = trace_mirror(4, 4, 16, 4).unwrap();
         let entry = publisher_entry(10, 1, 42, 7, 9, 0);
         assert!(mirror.write_entry(0, Some(&entry)));
 
@@ -2663,7 +2663,7 @@ mod sampling_evidence {
             lane: LANE,
         };
 
-        let mut mirror = trace_mirror(4, 4, 4).unwrap();
+        let mut mirror = trace_mirror(4, 4, 4, 4).unwrap();
         let entry = publisher_entry(
             10,
             1,
@@ -2806,7 +2806,7 @@ mod sampling_evidence {
         const INCARNATION: u64 = 9;
         const LANE: u8 = 2;
 
-        let mut mirror = trace_mirror(16, 4, 32).unwrap();
+        let mut mirror = trace_mirror(16, 4, 32, 4).unwrap();
 
         // Journal 10: valid live Publisher matching all dimensions (control).
         assert!(mirror.write_entry(
@@ -3179,7 +3179,7 @@ mod sampling_evidence {
             incarnation: INCARNATION,
             lane: LANE,
         };
-        let mut mirror = trace_mirror(8, 4, 16).unwrap();
+        let mut mirror = trace_mirror(8, 4, 16, 4).unwrap();
         // Journal 10: valid live Publisher matching expected_fixture.
         assert!(mirror.write_entry(
             0,
@@ -3380,7 +3380,7 @@ mod sampling_evidence {
             incarnation: INCARNATION,
             lane: LANE,
         };
-        let mut mirror = trace_mirror(8, 4, 16).unwrap();
+        let mut mirror = trace_mirror(8, 4, 16, 4).unwrap();
 
         let drop_range = DropRange {
             first: 5,
@@ -3588,7 +3588,7 @@ mod sampling_evidence {
             lane: LANE,
         };
 
-        let mut mirror = trace_mirror(8, 4, 16).unwrap();
+        let mut mirror = trace_mirror(8, 4, 16, 4).unwrap();
         let entry = publisher_entry(
             10,
             1,
@@ -3763,7 +3763,7 @@ mod sampling_evidence {
         // the same journal, aggregate registration and identical 25-word
         // payload both bind under page-only evidence; a zero handle fails.
         let export_single_handle_page = |observed_handle: u64| {
-            let mut single_mirror = trace_mirror(4, 4, 4).unwrap();
+            let mut single_mirror = trace_mirror(4, 4, 4, 4).unwrap();
             let single_entry = publisher_entry(
                 10,
                 1,

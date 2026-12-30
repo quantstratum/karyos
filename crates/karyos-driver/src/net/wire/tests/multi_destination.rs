@@ -11,6 +11,8 @@ use karyos_client::OfferOutcome;
 use karyos_protocol::lanes::drr::Budget;
 use karyos_sys::log_buffer::Role;
 
+use crate::agents::data::DestinationChange;
+
 /// The second receiver of the list.
 const SECOND: u64 = 78;
 
@@ -252,6 +254,313 @@ fn an_authenticated_manual_list_seals_toward_each_destination_under_its_own_key(
 #[test]
 fn an_encrypted_manual_list_seals_toward_each_destination_under_its_own_key() {
     every_receiver_gets_every_message(&encrypted(), Shape::List(2), 48, 48);
+}
+
+/// The first receiver of a protected list goes, and its guard closes and opens
+/// again: the second one keeps its own key, not that of the first place
+/// (ADR-0151, 5.3). A new subscriber has it at the same address.
+fn a_reopened_list_keeps_each_key(layout: &Layout) {
+    use karyos_sys::guard::Closed;
+
+    let class = layout.class;
+    let subscribe = |receiver: &(u32, u64, &'static str, String), at: &str| {
+        let one = std::slice::from_ref(receiver);
+        let (mut subscriber, keys) = keyed(&layout.files(one));
+        subscriber
+            .add_network_subscription_as(
+                STREAM,
+                &layout.channel(&format!("endpoint={at}"), one),
+                identity(receiver.1),
+            )
+            .unwrap();
+        let address = subscriber.network_subscription_address(STREAM).unwrap();
+        (subscriber, keys, address)
+    };
+    let [first, second] = &layout.receivers;
+    let (mut one, _one_keys, gone) = subscribe(first, "127.0.0.1:0");
+    let (mut two, two_keys, kept) = subscribe(second, "127.0.0.1:0");
+
+    let (mut publisher, _keys) = keyed(&layout.files(&layout.receivers));
+    publisher.guarded_destinations = true;
+    publisher.net.as_mut().unwrap().alias_quarantine = 20_000_000;
+    let guard = publisher.add_guard("protected").unwrap();
+    assert_eq!(publisher.reopen_guard(guard, 1, 1), Ok(2));
+    let mut config = aggregate(STREAM);
+    config.stream.buffer.spare_slots = 4;
+    let handle = publisher
+        .add_guarded_network_publication(
+            config,
+            &layout.channel(&format!("destinations={gone};{kept}"), &layout.receivers),
+            crate::net::NetworkGuard {
+                guard,
+                messages: 4,
+                rate: None,
+            },
+        )
+        .unwrap();
+    let joined = pump(&mut [&mut publisher, &mut one, &mut two], |drivers| {
+        drivers[1..]
+            .iter()
+            .all(|driver| driver.network_image(STREAM, 1).is_some())
+    });
+    assert!(joined, "{class}: both establish");
+    publisher.remove_network_destination(&handle, gone).unwrap();
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        !drivers[0].network_removed_destinations(&handle).is_empty()
+    }));
+    let lane = handle.lane(Lane::ZERO).unwrap();
+    let Closed::Now { epoch } = publisher.close_guard(guard, 2).unwrap() else {
+        panic!("not closed");
+    };
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        drivers[0].seal_reason(lane) == Ok(Some(karyos_sys::log_buffer::SealReason::GuardClosed))
+    }));
+    let _ = publisher.reopen_guard(guard, epoch, epoch).unwrap();
+    let mut next = None;
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        match drivers[0].publication(lane) {
+            Err(DriverError::GuardSealed { .. } | DriverError::QuarantinedAlias { .. }) => false,
+            other => {
+                next = Some(other.unwrap());
+                true
+            }
+        }
+    }));
+    let mut next = next.unwrap();
+
+    // Its old image would keep the new incarnation out until its liveness.
+    drop((one, two, two_keys));
+    let (mut two, _two_keys, _) = subscribe(second, &kept.to_string());
+    let mut image = None;
+    let established = pump(&mut [&mut publisher, &mut two], |drivers| {
+        image = drivers[1].network_image(STREAM, 1);
+        image.is_some()
+    });
+    assert!(established, "{class}: the second one has another key");
+    let mut reader = two
+        .subscribe_aggregate(image.as_ref().unwrap(), Role::Required)
+        .unwrap();
+    let (mut sent, mut seen) = (0_u32, 0_u32);
+    let delivered = pump(&mut [&mut publisher, &mut two], |_| {
+        while sent < 4 {
+            match next.offer(&sent.to_le_bytes()).unwrap() {
+                OfferOutcome::Accepted { .. } => sent += 1,
+                _ => break,
+            }
+        }
+        let budget = Budget {
+            work: 256,
+            bytes: 1 << 22,
+        };
+        let _ = reader.poll(|_, _, _| seen += 1, budget);
+        seen == 4
+    });
+    assert!(delivered, "{class}: {seen} of {sent}");
+
+    // Without its last destination, and opened again with none, it is still a
+    // protected list: it takes no address without its receiver (karyos#1752).
+    publisher.remove_network_destination(&handle, kept).unwrap();
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        drivers[0]
+            .network_removed_destinations(&handle)
+            .iter()
+            .any(|removal| removal.destination == kept)
+    }));
+    drop(next);
+    let Closed::Now { epoch } = publisher.close_guard(guard, 3).unwrap() else {
+        panic!("not closed");
+    };
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        drivers[0].seal_reason(lane) == Ok(Some(karyos_sys::log_buffer::SealReason::GuardClosed))
+    }));
+    let _ = publisher.reopen_guard(guard, epoch, epoch).unwrap();
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        match drivers[0].publication(lane) {
+            Err(DriverError::GuardSealed { .. } | DriverError::QuarantinedAlias { .. }) => false,
+            other => other.map(|_| true).unwrap(),
+        }
+    }));
+    assert!(pump(&mut [&mut publisher], |drivers| {
+        drivers[0].network_publication_state(&handle)
+            == Some(crate::net::NetworkPublicationState::Active)
+    }));
+    // The answers of the two removals, which the reopen kept.
+    assert_eq!(publisher.take_network_destination_changes(&handle).len(), 2);
+    for address in [gone, kept] {
+        assert_eq!(
+            publisher.add_network_destination(&handle, address),
+            Err(DriverError::DestinationReceiverRequired),
+            "{class}"
+        );
+        assert_eq!(
+            posted_addition(&mut publisher, &handle, address),
+            DestinationChange::ReceiverRequired,
+            "{class}"
+        );
+    }
+}
+
+#[test]
+fn an_authenticated_list_keeps_each_key_over_a_reopen() {
+    a_reopened_list_keeps_each_key(&authenticated());
+}
+
+#[test]
+fn an_encrypted_list_keeps_each_key_over_a_reopen() {
+    a_reopened_list_keeps_each_key(&encrypted());
+}
+
+/// Asks the sender itself to add `destination` to `handle`, past the check of
+/// the driver, and returns its answer.
+pub(super) fn posted_addition(
+    publisher: &mut EmbeddedDriver,
+    handle: &crate::embedded::AggregateHandle,
+    destination: SocketAddr,
+) -> DestinationChange {
+    let registration = handle.registration();
+    let net = publisher.net.as_ref().unwrap();
+    let (endpoint, alias) = net.publication_route(registration).unwrap();
+    net.links()
+        .sender
+        .post(|reply| crate::agents::AgentCommand::ChangeDestination {
+            reply,
+            endpoint,
+            alias,
+            registration,
+            destination,
+            add: true,
+        })
+        .unwrap();
+    let mut answers = Vec::new();
+    assert!(pump(&mut [publisher], |drivers| {
+        answers = drivers[0].take_network_destination_changes(handle);
+        !answers.is_empty()
+    }));
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].0, destination);
+    answers[0].1
+}
+
+/// Removes `address` from a trusted list of its own on `publisher` and waits
+/// until that list takes it back: every quarantine that began before is over.
+fn wait_out_a_quarantine(publisher: &mut EmbeddedDriver, address: SocketAddr) {
+    let channel = parsed(&format!(
+        "karyos:udp?destinations={address}|interface=127.0.0.1"
+    ));
+    let trusted = publisher
+        .add_network_publication(aggregate(STREAM + 1), &channel)
+        .unwrap();
+    assert!(pump(&mut [&mut *publisher], |drivers| {
+        drivers[0].network_publication_state(&trusted)
+            == Some(crate::net::NetworkPublicationState::Active)
+    }));
+    publisher
+        .remove_network_destination(&trusted, address)
+        .unwrap();
+    let mut answers = Vec::new();
+    assert!(pump(&mut [&mut *publisher], |drivers| {
+        answers.extend(drivers[0].take_network_destination_changes(&trusted));
+        match answers.last() {
+            Some((_, DestinationChange::Added)) => true,
+            // One question at a time.
+            Some(_) => {
+                answers.clear();
+                drivers[0]
+                    .add_network_destination(&trusted, address)
+                    .unwrap();
+                false
+            }
+            None => false,
+        }
+    }));
+}
+
+/// karyos#1752: a protected list takes no address without its receiver, be it a
+/// new one, one it serves, a required one or one that was removed. The call is
+/// refused and leaves nothing behind, and the sender refuses it too.
+#[test]
+fn a_protected_list_takes_no_address_without_its_receiver() {
+    for layout in [authenticated(), encrypted()] {
+        let class = layout.class;
+        let [served, required, new] =
+            [1, 2, 3].map(|port| SocketAddr::new(LOOPBACK, 40_000 + port));
+        // A quarantine of a second.
+        let mut network = NetworkConfig {
+            threading: ThreadingMode::Shared,
+            ..NetworkConfig::default()
+        };
+        network.agents.image_liveness_timeout = 1_000_000_000;
+        let driver = EmbeddedDriver::with_config(DriverConfig {
+            network: Some(network),
+            ..DriverConfig::default()
+        })
+        .unwrap();
+        let (mut publisher, _keys) = keyed_on(driver, &layout.files(&layout.receivers));
+        let handle = publisher
+            .add_network_publication_with_destinations(
+                aggregate(STREAM),
+                &layout.channel(
+                    &format!("destinations={served};{required}"),
+                    &layout.receivers,
+                ),
+                None,
+                &[required],
+            )
+            .unwrap();
+        assert!(pump(&mut [&mut publisher], |drivers| {
+            drivers[0].network_publication_state(&handle)
+                == Some(crate::net::NetworkPublicationState::Active)
+        }));
+        let refused = Err(DriverError::DestinationReceiverRequired);
+        // More than may wait for an answer: none does.
+        for _ in 0..crate::agents::data::DEFAULT_MAX_DESTINATIONS + 1 {
+            for address in [new, served, required] {
+                assert_eq!(
+                    publisher.add_network_destination(&handle, address),
+                    refused,
+                    "{class}"
+                );
+            }
+        }
+        // A group is refused for what it is, as on any list.
+        assert_eq!(
+            publisher.add_network_destination(&handle, SocketAddr::from(([239, 1, 1, 1], 4_000))),
+            Err(DriverError::UnsupportedChannel),
+            "{class}"
+        );
+        for address in [new, served, required] {
+            assert_eq!(
+                posted_addition(&mut publisher, &handle, address),
+                DestinationChange::ReceiverRequired,
+                "{class}"
+            );
+        }
+
+        publisher
+            .remove_network_destination(&handle, served)
+            .unwrap();
+        let mut answers = Vec::new();
+        assert!(pump(&mut [&mut publisher], |drivers| {
+            answers = drivers[0].take_network_destination_changes(&handle);
+            !answers.is_empty()
+        }));
+        assert_eq!(answers, [(served, DestinationChange::Removed)], "{class}");
+        for quarantined in [true, false] {
+            if !quarantined {
+                wait_out_a_quarantine(&mut publisher, served);
+            }
+            assert_eq!(
+                publisher.add_network_destination(&handle, served),
+                refused,
+                "{class}, quarantined {quarantined}"
+            );
+            assert_eq!(
+                posted_addition(&mut publisher, &handle, served),
+                DestinationChange::ReceiverRequired,
+                "{class}, quarantined {quarantined}"
+            );
+        }
+    }
 }
 
 /// karyos#1724: `network bytes sent` counts the datagrams as they are sent,

@@ -193,6 +193,8 @@ fn memberships_that_cannot_be_named_are_refused() {
 
 /// The index of `lo0`, which has `fe80::1`.
 const LO0: u32 = 1;
+/// An index that no interface has: macOS gives none above 65535.
+const NO_INTERFACE: u32 = i32::MAX as u32;
 const LINK_LOCAL: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 
 fn scoped(ip: Ipv6Addr, port: u16, scope: u32) -> std::net::SocketAddrV6 {
@@ -348,7 +350,7 @@ fn an_ipv6_address_without_a_known_interface_is_refused_by_name() {
         (Ipv6Addr::new(0xfe80, 2, 0, 0, 0, 0, 0, 1), LO0),
         // An interface without the address, and none at all: the bind says so.
         (Ipv6Addr::new(0xfe80, 0, 0, 0, 0xdead, 0, 0, 1), LO0),
-        (LINK_LOCAL, 9_999),
+        (LINK_LOCAL, NO_INTERFACE),
     ] {
         let mut socket = PortableSocket::new();
         assert_eq!(
@@ -362,15 +364,15 @@ fn an_ipv6_address_without_a_known_interface_is_refused_by_name() {
         skip("no IPv6");
         return;
     };
-    let index = NonZeroU32::new(9_999).unwrap();
+    let index = NonZeroU32::new(NO_INTERFACE).unwrap();
     assert_eq!(
         group_tx(
             &socket,
-            SocketAddr::V6(scoped(Ipv6Addr::UNSPECIFIED, 0, 9_999)),
+            SocketAddr::V6(scoped(Ipv6Addr::UNSPECIFIED, 0, NO_INTERFACE)),
             GroupInterface::V6(index),
             GroupTx::new(),
         ),
-        Err(no_interface_of(9_999))
+        Err(no_interface_of(NO_INTERFACE))
     );
 }
 
@@ -403,10 +405,10 @@ fn a_reopen_forgets_the_interface_of_the_epoch_before() {
     assert_eq!(socket.open(&any).unwrap().interface, None);
     assert!(!socket.serves_scope(&group(LO0)));
     socket.close();
-    let nowhere = sender(SocketAddr::V6(scoped(LINK_LOCAL, 0, 9_999)), 1, true);
+    let nowhere = sender(SocketAddr::V6(scoped(LINK_LOCAL, 0, NO_INTERFACE)), 1, true);
     assert_eq!(
         socket.open(&nowhere).map(|_| ()),
-        Err(no_interface_of(9_999))
+        Err(no_interface_of(NO_INTERFACE))
     );
     assert!(!socket.is_open());
     assert_eq!(socket.open(&asked).unwrap().interface, Some(LO0));

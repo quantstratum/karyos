@@ -161,7 +161,11 @@ fn driver_with(subscriptions: usize) -> EmbeddedDriver {
 
 /// A driver whose store holds `files`, and its key directory.
 fn keyed(files: &[(&str, &str)]) -> (EmbeddedDriver, Mem) {
-    let mut driver = driver_with(64);
+    keyed_on(driver_with(64), files)
+}
+
+/// `driver` with a store that holds `files`, and its key directory.
+fn keyed_on(mut driver: EmbeddedDriver, files: &[(&str, &str)]) -> (EmbeddedDriver, Mem) {
     let (keys, state) = dirs(files);
     let report = driver
         .start_wire_keys_at(Box::new(keys.clone()) as Dir, Box::new(state) as Dir, wall)
@@ -1691,6 +1695,9 @@ mod auth_mtu;
 /// Protected multi-destination publications, one key and sealer per
 /// destination (karyos#649).
 mod multi_destination;
+
+/// The reopen of a guarded authenticated publication.
+mod guard_reopen;
 
 /// Authenticated dynamic registration, REGISTER in domain 7 (ADR-0130;
 /// karyos#649).

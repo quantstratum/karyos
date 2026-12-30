@@ -19,8 +19,8 @@ use crate::fault::{FaultDisk, Survives};
 use crate::group::journal::MIN_SEGMENT_LENGTH;
 use crate::group::prefix::{Coverage, recover};
 use crate::group::record::{
-    CONTRACT_VERSION, Capture, EventEnd, GapReason, Loss, LossEvent, MessageEvent, Payload,
-    ReferenceUnavailable, TimerAction, TimerEvent, TimerObservation,
+    CONTRACT_VERSION, CONTRACT_VERSION_1, Capture, EventEnd, GapReason, Loss, LossEvent,
+    MessageEvent, Payload, ReferenceUnavailable, TimerAction, TimerEvent, TimerObservation,
 };
 use crate::segment::{SegmentError, SyncPolicy};
 
@@ -217,6 +217,12 @@ fn the_header_check_takes_the_contract_the_clock_and_the_manifest() {
             expected: CONTRACT_VERSION,
         })
     );
+    // The contract before this one is still replayed.
+    let earlier = JournalHeader {
+        contract_version: CONTRACT_VERSION_1,
+        ..header
+    };
+    assert_eq!(check_header(&earlier, &expected()), Ok(()));
     // One byte more, one byte less, one byte changed: refused unless
     // accepted.
     for manifest in [&b"build 12"[..], b"build ", b"build 2"] {
@@ -588,7 +594,11 @@ fn a_capture_journal_takes_what_the_replay_gives() {
         created(2, 0),
         end(2, 1, EndOutcome::Complete),
     ];
-    let header = header(Capture::Strict);
+    // Also one of the contract before: the capture keeps the journal's.
+    let header = JournalHeader {
+        contract_version: CONTRACT_VERSION_1,
+        ..header(Capture::Strict)
+    };
     let (journal, recovery) = recorded(&header, &records);
     let mut cursor = ReplayCursor::open(journal, &recovery, &expected(), ROOM).unwrap();
     let mut capture = CaptureJournal::create(

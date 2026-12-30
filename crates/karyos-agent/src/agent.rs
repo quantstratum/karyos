@@ -442,7 +442,9 @@ impl Agent {
     /// and the agent reads none of them (`CALIBRATIONS` below is empty), so
     /// every clock's calibration is unavailable, `no_calibration`, and the
     /// list is empty with the reason `no_producer`: a clocks view
-    /// legitimately shows no cross-host calibration. Read from the window
+    /// legitimately shows no cross-host calibration. The driver's realtime
+    /// evidence is not looked at here ([`Self::trace_calibrations`]). Read
+    /// from the window
     /// the agent holds, never from a mapping: O(journals), within
     /// `max_journals`.
     ///
@@ -494,6 +496,35 @@ impl Agent {
             read_ns: sample.counters.first().map(|counter| counter.read_ns),
             publications: crate::resources::rate_limits(&sample.counters),
         })
+    }
+
+    /// Up to `count` records of the realtime evidence of the driver in `dir`,
+    /// from number `from` on, for a cursor of driver instance `epoch` when
+    /// given (karyos#1726, ADR-0153): how its trace times relate to Unix time,
+    /// as it measured. Read and refused as [`Self::trace_export`].
+    pub fn trace_calibrations(
+        &self,
+        dir: &Path,
+        from: u64,
+        count: usize,
+        epoch: Option<u128>,
+    ) -> Result<Result<crate::api::CalibrationPage, crate::api::ExportRefusal>, GuardAnswer> {
+        let driver = self
+            .drivers
+            .iter()
+            .find(|driver| driver.dir == dir)
+            .ok_or(GuardAnswer::UnknownDriver)?;
+        let (Some(tool), Some(instance)) = (driver.tool.as_ref(), driver.instance) else {
+            return Err(GuardAnswer::Unattached);
+        };
+        Ok(crate::trace_calibrations::calibrations(
+            tool.trace_mirror(),
+            instance,
+            from,
+            count,
+            epoch,
+            crate::api::MAX_CALIBRATIONS_REPLY,
+        ))
     }
 
     /// Up to `count` raw trace records of the driver in `dir`, from mirror
@@ -2152,7 +2183,9 @@ impl Agent {
                     "catalog" => ((!catalog).then_some("not_configured"), true),
                     // Served to every role, always.
                     "view" | "trace-window" | "limits" | "trace-buckets" | "trace-export"
-                    | "join-registry" | "clocks" | "rate-limits" => (None, true),
+                    | "join-registry" | "clocks" | "rate-limits" | "trace-calibrations" => {
+                        (None, true)
+                    }
                     "join-put" => (None, register),
                     // Every role reads the history the view summarises.
                     "journal-history" => (history_off, true),

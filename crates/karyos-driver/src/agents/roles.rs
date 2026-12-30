@@ -88,8 +88,8 @@ use karyos_sys::sizing::TermLength;
 
 use super::chain::{ImageChain, SessionCommand, SessionEnd, SessionEvent};
 use super::control::{
-    ControlItem, ControlRoutes, ControlSeal, ControlSendError, ItemGuard, ReportGuard, ReportSlot,
-    RouteSlot, SealedBytes, SendReport, SharedSealer, SmGuard, SmSlot,
+    Asked, ControlItem, ControlRoutes, ControlSeal, ControlSendError, ItemGuard, ReportGuard,
+    ReportSlot, RouteSlot, SealedBytes, SendReport, SharedSealer, SmGuard, SmSlot,
 };
 use super::data::Outbound;
 
@@ -575,7 +575,8 @@ pub struct SenderCounters {
     /// Pending aborts completed by a valid ACK and retired.
     pub aborts_completed: u64,
     /// Pending aborts past their deadline with no valid ACK: the session is
-    /// reported interrupted and its incarnation retired.
+    /// reported interrupted and its incarnation retired. Also those whose
+    /// session was removed first: its removal retires the incarnation.
     pub aborts_interrupted: u64,
     /// Abort attempts that submitted nothing: backed off like a resend. One
     /// that found no room in the send buffer goes on in the next duty and is
@@ -953,6 +954,8 @@ struct EndpointCloses {
 enum EntryClosed {
     /// Every handle closed, or was gone already.
     Done,
+    /// Its epoch is over, or its half is not held: the reset ends it.
+    Dropped,
     /// A queue still has frames in flight: closed again at each duty, up
     /// to [`super::CLOSE_IN_FLIGHT_TIMEOUT`].
     InFlight,
@@ -1076,8 +1079,9 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     founding_sms: u64,
     /// The epoch of each endpoint's RX half last seen, at most
     /// `max_endpoints` (allocated at creation): a new one is the endpoint's
-    /// reset, which resolves its images' uncertain NAKs (RC-6).
-    rx_epochs: Vec<(EndpointId, karyos_io::backend::BackendEpoch)>,
+    /// reset, which resolves its images' uncertain NAKs (RC-6). With it the
+    /// local address, whose port the replies to it come to (karyos#1728).
+    rx_epochs: Vec<(EndpointId, karyos_io::backend::BackendEpoch, SocketAddr)>,
     /// The most endpoints the agent holds (`max_endpoints`).
     max_endpoints: usize,
     /// Duty cycles run, for the reset request cadence.
@@ -2108,6 +2112,40 @@ fn unrecoverable<T: StreamTerms>(
     }
 }
 
+/// Tells the loss state of `image` the first hole of `lane` as the image has
+/// it now, and hands one that is unrecoverable to the skip policy.
+fn observe_hole<T: StreamTerms>(
+    image: &mut Installed<T>,
+    counters: &mut ReceiverCounters,
+    trace: &mut super::net_trace::ReceiverTrace,
+    lane: Lane,
+    now: u64,
+) {
+    let at = usize::from(lane.get());
+    let first = match image.owner.first_hole(lane) {
+        Ok(hole) => hole.map(|(start, length)| Hole { start, length }),
+        Err(_) => {
+            tally(counters, |c| &mut c.hole_query_errors);
+            None
+        }
+    };
+    // A covered hole ends any tail wait: a later tail waits its RTT afresh.
+    if first.is_some()
+        && let Some(since) = image.tail_since.get_mut(at)
+    {
+        *since = None;
+    }
+    let hole = first.or_else(|| tail_hole(image, lane, at, now, counters));
+    if let Observation::Unrecoverable {
+        hole,
+        lowest_retained,
+        ..
+    } = image.loss.observe(lane, hole, now)
+    {
+        unrecoverable(image, counters, trace, lane, hole, lowest_retained, now);
+    }
+}
+
 /// The end of `lane`'s receive window `{r, r + 1}` of `owner`: two terms
 /// past the start of the rebuild position's term. `None` past `u64`.
 fn window_end<T: StreamTerms>(
@@ -2238,8 +2276,9 @@ enum Mode {
     Now,
     /// Now, or waiting in order while every cached route is closing.
     Wait,
-    /// Now, on a transient route (karyos#977).
-    Reply,
+    /// Now, on a transient route (karyos#977), for the publication with this
+    /// alias: an ERR REGISTRATION does not name it.
+    Reply(Alias),
 }
 /// What one control send did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2606,7 +2645,7 @@ pub(super) fn roles<T: StreamTerms>(
             #[cfg(test)]
             dropped: None,
             #[cfg(test)]
-            drop_once_at: Vec::new(),
+            drop_once_at: lost_from_start(),
             #[cfg(test)]
             repeat_data_from: None,
             #[cfg(test)]
@@ -3953,9 +3992,77 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// Loses every arrival of the DATA datagram at each term offset of
     /// `at`, in the first term, until called again (`&[]` releases)
     /// (tests).
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn drop_data_at(&mut self, at: &[u32]) {
         self.drop_once_at = at.to_vec();
+    }
+
+    /// Whether an uncertain NAK holds back those of the founding path of the
+    /// image at `slot` (tests).
+    #[cfg(test)]
+    pub(super) fn naks_faulted(&self, slot: SlotRef) -> bool {
+        let mut images = self.images.iter();
+        images.any(|image| image.slot == slot && image.loss.is_faulted())
+    }
+
+    /// The epoch and address held for `endpoint` (tests).
+    #[cfg(test)]
+    pub(super) fn held_epoch(&self, endpoint: EndpointId) -> Option<(BackendEpoch, SocketAddr)> {
+        let mut held = self.rx_epochs.iter();
+        held.find(|(held, ..)| *held == endpoint)
+            .map(|(_, epoch, local)| (*epoch, *local))
+    }
+
+    /// Gives the open probes of the first two paths of the image at `slot`
+    /// one id, and returns it (tests).
+    #[cfg(test)]
+    pub(super) fn same_probe_id(&mut self, slot: SlotRef) -> u64 {
+        let image = self.images.iter_mut().find(|image| image.slot == slot);
+        let rtt = &mut image.unwrap().rtt;
+        rtt.rename_probe(0, 77);
+        rtt.rename_probe(1, 77);
+        77
+    }
+
+    /// Makes each of `endpoints` a data endpoint of a group, bound to the
+    /// address given with it, until the next duty reads the real one (tests).
+    #[cfg(test)]
+    pub(super) fn receives_groups(&mut self, endpoints: &[(EndpointId, SocketAddr)]) {
+        for &(endpoint, local) in endpoints {
+            let mut held = false;
+            for entry in &mut self.subscriptions {
+                if entry.0 == endpoint {
+                    (entry.4, held) = (true, true);
+                }
+            }
+            if !held {
+                let entry = (endpoint, 99, u32::MAX, true, true);
+                self.subscriptions.push(entry);
+            }
+            self.rx_epochs.retain(|(held, ..)| *held != endpoint);
+            let epoch = karyos_io::backend::BackendEpoch::FIRST;
+            self.rx_epochs.push((endpoint, epoch, local));
+        }
+    }
+
+    /// Puts the sequence floor of the image at `slot` at `seq_floor` (tests).
+    #[cfg(test)]
+    pub(super) fn raise_floor(&mut self, slot: SlotRef, seq_floor: u64) {
+        let image = self.images.iter_mut().find(|image| image.slot == slot);
+        let auth = image.unwrap().auth.as_deref_mut().unwrap();
+        let floor = auth.floor().unwrap();
+        auth.set_floor(crate::wire_auth::SeqFloor { seq_floor, ..floor });
+    }
+
+    /// How many round trips each path of the image at `slot` has measured, or
+    /// of the first image without one (tests).
+    #[cfg(test)]
+    pub(super) fn path_samples(&self, slot: Option<SlotRef>) -> Vec<usize> {
+        let mut images = self.images.iter();
+        images
+            .find(|image| slot.is_none_or(|slot| image.slot == slot))
+            .map(|image| image.rtt.sampled())
+            .unwrap_or_default()
     }
 
     /// Records into `held` the position and length of each DATA datagram
@@ -4818,42 +4925,62 @@ impl<T: StreamTerms> ReceiverRole<T> {
         }
     }
 
-    /// Records the epoch of `endpoint`'s RX half: a new one (the endpoint
-    /// was reset and both halves reopened) resolves the uncertain NAKs of
-    /// its images (RC-6), and their NAKs resume.
-    fn rx_epoch(&mut self, endpoint: EndpointId, epoch: karyos_io::backend::BackendEpoch) {
-        let room = self.rx_epochs.len() < self.max_endpoints;
-        match self
-            .rx_epochs
-            .iter_mut()
-            .find(|(held, _)| *held == endpoint)
-        {
-            Some((_, seen)) if *seen == epoch => {}
-            Some((_, seen)) => {
-                *seen = epoch;
-                for image in &mut self.images {
-                    if image.key.endpoint == endpoint {
-                        image.loss.uncertain_resolved();
-                        image.reset_requested = None;
-                    }
-                    // The later routes on that endpoint resolve too.
-                    for (path, route) in image.routes.iter_mut().enumerate() {
-                        if self
-                            .sessions
-                            .paths()
-                            .key(image.slot, path)
-                            .is_some_and(|key| key.endpoint == endpoint)
-                        {
-                            *route = CopyRoute::default();
-                        }
-                    }
-                }
+    /// Makes room for the epoch of a new endpoint in a full table. The entries
+    /// of endpoints whose half is not held go: first those that no
+    /// subscription is on, which are released; those that are still
+    /// subscribed, as during a reset, only if that is not enough. The held
+    /// halves always fit. Nothing allocates.
+    fn forget_epochs<B: Backend>(&mut self, halves: &[(EndpointId, Half<B>)]) {
+        for keep_subscribed in [true, false] {
+            if self.rx_epochs.len() < self.max_endpoints {
+                return;
             }
-            // At most `max_endpoints` halves: a full table is not reached.
+            let subscriptions = &self.subscriptions;
+            self.rx_epochs.retain(|(endpoint, ..)| {
+                halves.iter().any(|(held, _)| held == endpoint)
+                    || (keep_subscribed && subscriptions.iter().any(|(held, ..)| held == endpoint))
+            });
+        }
+    }
+
+    /// Records the epoch of `endpoint`'s RX half and the address `local` it is
+    /// bound to: a new epoch (the endpoint was reset and both halves reopened)
+    /// resolves the uncertain NAKs of its images (RC-6), and their NAKs resume.
+    /// So does an endpoint without an entry: its entry went while its half was
+    /// away, and the half that comes back has a new epoch. No image is on one
+    /// that is really new.
+    fn rx_epoch(
+        &mut self,
+        endpoint: EndpointId,
+        epoch: karyos_io::backend::BackendEpoch,
+        local: SocketAddr,
+    ) {
+        let room = self.rx_epochs.len() < self.max_endpoints;
+        let held = self.rx_epochs.iter_mut().find(|(at, ..)| *at == endpoint);
+        match held {
+            Some((_, seen, at)) if *seen == epoch => {
+                *at = local;
+                return;
+            }
+            Some((_, seen, at)) => (*seen, *at) = (epoch, local),
+            // At most `max_endpoints` halves, and the duty made room.
             None if room => {
-                self.rx_epochs.push((endpoint, epoch));
+                self.rx_epochs.push((endpoint, epoch, local));
             }
             None => {}
+        }
+        for image in &mut self.images {
+            if image.key.endpoint == endpoint {
+                image.loss.uncertain_resolved();
+                image.reset_requested = None;
+            }
+            // The later routes on that endpoint resolve too.
+            for (path, route) in image.routes.iter_mut().enumerate() {
+                let key = self.sessions.paths().key(image.slot, path);
+                if key.is_some_and(|key| key.endpoint == endpoint) {
+                    *route = CopyRoute::default();
+                }
+            }
         }
     }
 
@@ -4925,29 +5052,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             if !image.reliable {
                 continue;
             }
-            let first = match image.owner.first_hole(lane) {
-                Ok(hole) => hole.map(|(start, length)| Hole { start, length }),
-                Err(_) => {
-                    tally(counters, |c| &mut c.hole_query_errors);
-                    None
-                }
-            };
-            // A covered hole ends any tail wait: a later tail waits its RTT
-            // afresh.
-            if first.is_some()
-                && let Some(since) = image.tail_since.get_mut(at)
-            {
-                *since = None;
-            }
-            let hole = first.or_else(|| tail_hole(image, lane, at, now, counters));
-            if let Observation::Unrecoverable {
-                hole,
-                lowest_retained,
-                ..
-            } = image.loss.observe(lane, hole, now)
-            {
-                unrecoverable(image, counters, trace, lane, hole, lowest_retained, now);
-            }
+            observe_hole(image, counters, trace, lane, now);
             // A multicast hole's NAK waits for its cycle's drawn delay; a
             // no-op on a unicast image.
             let cycles = image.loss.counters().cycles;
@@ -5483,7 +5588,13 @@ impl<T: StreamTerms> ReceiverRole<T> {
             .ok_or(overflow.clone())?;
         for (endpoint, half) in halves.iter() {
             if let Half::Rx(rx) = half {
-                self.rx_epoch(*endpoint, rx.capabilities().epoch);
+                let (epoch, local) = (rx.capabilities().epoch, rx.capabilities().local);
+                if self.rx_epochs.len() >= self.max_endpoints
+                    && !self.rx_epochs.iter().any(|(held, ..)| held == endpoint)
+                {
+                    self.forget_epochs(halves);
+                }
+                self.rx_epoch(*endpoint, epoch, local);
             }
         }
         // ADR-0127: the receive shards of encrypted endpoints whose half
@@ -7352,7 +7463,8 @@ const ABORT_RESEND_MAX_NS: u64 = 1_000_000_000;
 /// A publication incarnation in `Aborting` (guards-and-abort.md, Session
 /// abort; H8 finding 5): the abort it carries, signed once, resent
 /// identically on the G3 backoff until a valid ACK completes it or its
-/// expiry reports it interrupted. One per incarnation, bounded by the
+/// expiry reports it interrupted, and the removal of its session settles it
+/// ([`SenderRole::settle_aborts`]). One per incarnation, bounded by the
 /// publications.
 #[derive(Debug)]
 struct PendingAbort {
@@ -7394,6 +7506,13 @@ struct PendingAbort {
     /// Whether the current round failed at a receiver in a way that is not
     /// tried again in the next duty.
     round_failed: bool,
+}
+
+/// Whether `a` and `b` are one incarnation of one registration. A change of
+/// the VM generation gives an incarnation a new `driver_id`, so that is not
+/// compared.
+fn same_incarnation(a: Identity, b: Identity) -> bool {
+    (a.registration_id, a.incarnation) == (b.registration_id, b.incarnation)
 }
 
 /// The alias of a frame a sender authenticates in domain 1 that names an
@@ -7477,17 +7596,18 @@ impl<T: StreamTerms> Intake<'_, T> {
             Ok(Datagram::Control(control)) => {
                 let bare_for_publication = receiver_control_alias(&control)
                     .is_some_and(|alias| self.published_authenticated(alias));
-                if bare_for_publication
-                    || sender_frame_alias(&control)
-                        .is_some_and(|alias| self.authenticated(source, alias))
-                {
+                // Of the image a reply names, else of the one bound here.
+                let named = self.named_by(source, &control);
+                let authenticated = match named {
+                    Named::One(target) => self.target_authenticated(target),
+                    _ => sender_frame_alias(&control)
+                        .is_some_and(|alias| self.authenticated(source, alias)),
+                };
+                if bare_for_publication || authenticated {
                     self.role.count(|c| &mut c.auth_bare);
                     return;
                 }
-                // The path's queued DATA first: a reply this control causes
-                // (an ERR) never overtakes it.
-                self.drain_own_queue();
-                self.control(source, control);
+                self.control_at(source, control, named);
             }
             Ok(Datagram::DataBatch(data) | Datagram::Heartbeat(data)) => {
                 if self.authenticated(source, data.alias()) {
@@ -7621,10 +7741,12 @@ impl<T: StreamTerms> Intake<'_, T> {
             .is_some_and(|image| image.auth.is_some())
     }
 
-    /// An envelope: only its `session_id`, `stream_id` and source are read
-    /// to find the binding; its image's key checks the fields, the tag and
-    /// the replay window, and only then are the inner frames classified,
-    /// which must be a domain 1 datagram of that same binding.
+    /// An envelope: its `session_id`, `stream_id` and source find the binding,
+    /// and a reply the image it names, bound here or not
+    /// ([`Self::sealed_reply_image`]). That image's key alone checks the
+    /// fields, the tag and the replay window, and only then are the inner
+    /// frames taken: a domain 1 datagram of that binding, and for an image
+    /// that is not bound here a reply that names it.
     fn sealed(&mut self, source: SocketAddr, bytes: &[u8]) {
         let Some(alias) = receive_auth::envelope_alias(bytes) else {
             self.role.auth_unattributed.bump(AuthReason::Short);
@@ -7633,7 +7755,10 @@ impl<T: StreamTerms> Intake<'_, T> {
         };
         // A multicast image's floor drops, before any MAC, a datagram under
         // another sender's key or below its floor (ADR-0129 decision 4).
-        let floor = self.bound_image(source, alias).and_then(|index| {
+        let bound = self.bound_image(source, alias);
+        let image = self.sealed_reply_image(source, alias, bytes).or(bound);
+        let elsewhere = image != bound;
+        let floor = image.and_then(|index| {
             self.role
                 .images
                 .get(index)?
@@ -7645,7 +7770,7 @@ impl<T: StreamTerms> Intake<'_, T> {
             self.floor_drop(drop);
             return;
         }
-        let found = self.bound_image(source, alias).and_then(|index| {
+        let found = image.and_then(|index| {
             let auth = self.role.images.get(index)?.auth.as_deref()?;
             let now = auth.now();
             Some((index, now, auth.check(bytes, now)))
@@ -7720,6 +7845,11 @@ impl<T: StreamTerms> Intake<'_, T> {
             }
             _ => None,
         };
+        let named = match &accepted {
+            Some(Err(control)) => self.named_by_in(index, source, control),
+            _ => Named::Nothing,
+        };
+        let accepted = accepted.filter(|_| !elsewhere || matches!(named, Named::One(_)));
         let Some(accepted) = accepted else {
             self.reject(index, AuthReason::Inner);
             self.role.count(|c| &mut c.auth_inner_invalid);
@@ -7746,10 +7876,7 @@ impl<T: StreamTerms> Intake<'_, T> {
         }
         match accepted {
             Ok(data) => self.deliver(source, alias, data),
-            Err(control) => {
-                self.drain_own_queue();
-                self.control(source, control);
-            }
+            Err(control) => self.control_at(source, control, named),
         }
     }
 
@@ -8486,6 +8613,20 @@ impl<T: StreamTerms> SenderRole<T> {
             .map(|pending| (pending.guard_epoch, pending.first, pending.deadline))
     }
 
+    /// The identity of the session of `alias` on `endpoint` (tests).
+    #[cfg(test)]
+    pub(super) fn session_identity(&self, endpoint: EndpointId, alias: Alias) -> Option<Identity> {
+        self.sessions.identity(endpoint, alias)
+    }
+
+    /// Gives every pending abort to the incarnation after its own (tests).
+    #[cfg(test)]
+    pub(super) fn misplace_aborts(&mut self) {
+        for pending in &mut self.aborts {
+            pending.identity.incarnation += 1;
+        }
+    }
+
     /// The incarnations in `Aborting` (tests).
     #[cfg(test)]
     pub(super) fn pending_aborts(&self) -> usize {
@@ -9128,10 +9269,11 @@ impl<T: StreamTerms> SenderRole<T> {
         match outbound.as_deref() {
             Some(outbound) => {
                 for path in outbound.route_endpoints() {
+                    self.settle_aborts(path, alias);
                     let _ = self.sessions.remove(path, alias);
                     for slot in &mut self.routes {
                         if slot.endpoint == Some(path) {
-                            slot.routes.purge_announces(alias, None);
+                            slot.routes.publication_removed(alias);
                         }
                     }
                 }
@@ -9140,10 +9282,11 @@ impl<T: StreamTerms> SenderRole<T> {
                 });
             }
             None => {
+                self.settle_aborts(endpoint, alias);
                 let _ = self.sessions.remove(endpoint, alias);
                 for slot in &mut self.routes {
                     if slot.endpoint == Some(endpoint) {
-                        slot.routes.purge_announces(alias, None);
+                        slot.routes.publication_removed(alias);
                     }
                 }
                 self.bindings
@@ -9209,7 +9352,15 @@ impl<T: StreamTerms> SenderRole<T> {
                     endpoint,
                     &mut slot.routes,
                 );
-                slot.routes.close_lingering(tx, now);
+                let asked = Asked {
+                    guards: &mut GuardsOf {
+                        publications: &mut self.publications,
+                        endpoint,
+                    },
+                    sender: None,
+                };
+                slot.routes.close_lingering_asked(tx, now, asked);
+                tell_doubt(&mut self.publications, endpoint, &mut slot.routes);
             }
         }
         // The entries still in flight are closed again: closed, they go;
@@ -9220,8 +9371,11 @@ impl<T: StreamTerms> SenderRole<T> {
             let outcome = self.close_entry(halves, &mut opened);
             let late = super::close_late(since, now);
             match outcome {
-                EntryClosed::Done => {
+                EntryClosed::Done | EntryClosed::Dropped => {
                     self.closing_again.swap_remove(index);
+                    if outcome == EntryClosed::Done {
+                        self.route_closed(&opened);
+                    }
                 }
                 EntryClosed::InFlight if !late => {
                     if let Some(slot) = self.closing_again.get_mut(index) {
@@ -9247,9 +9401,13 @@ impl<T: StreamTerms> SenderRole<T> {
         // failed for want of room.
         let mut index = 0;
         while let Some(mut opened) = self.closing.get(index).copied() {
-            match self.close_entry(halves, &mut opened) {
-                EntryClosed::Done => {
+            let outcome = self.close_entry(halves, &mut opened);
+            match outcome {
+                EntryClosed::Done | EntryClosed::Dropped => {
                     self.closing.swap_remove(index);
+                    if outcome == EntryClosed::Done {
+                        self.route_closed(&opened);
+                    }
                 }
                 EntryClosed::InFlight
                     if self.closing_again.len() < self.closing_again.capacity() =>
@@ -9271,6 +9429,23 @@ impl<T: StreamTerms> SenderRole<T> {
                 }
             }
         }
+    }
+
+    /// Tells the publications on its endpoint that `opened` is closed whole:
+    /// what a removed destination had in flight there is over for its guard's
+    /// gate (ADR-0151, 4.6).
+    fn route_closed(&mut self, opened: &super::data::Opened) {
+        for outbound in &mut self.publications {
+            if outbound.serves(opened.endpoint) {
+                outbound.target_route_closed(opened.route);
+            }
+        }
+    }
+
+    /// Whether the guard of the publication `alias` on `endpoint` keeps back
+    /// its controls now.
+    fn withheld(&self, endpoint: EndpointId, alias: Alias) -> bool {
+        withheld(&self.publications, endpoint, alias)
     }
 
     /// Records that a live route or queue of `endpoint` did not close in
@@ -9324,7 +9499,8 @@ impl<T: StreamTerms> SenderRole<T> {
             for _ in 0..refusal.close_failed {
                 self.close_failed(endpoint, epoch);
             }
-            if refusal.limited {
+            // A guard's close waits for the reset: it is asked for at once.
+            if refusal.limited || refusal.in_doubt {
                 self.limit_refused(endpoint, epoch);
             }
         }
@@ -9371,7 +9547,7 @@ impl<T: StreamTerms> SenderRole<T> {
             _ => None,
         }) else {
             self.count(|c| &mut c.removed_dropped);
-            return EntryClosed::Done;
+            return EntryClosed::Dropped;
         };
         // An older epoch's handles died with its reset (an entry is never
         // of a later epoch than its half).
@@ -9379,7 +9555,7 @@ impl<T: StreamTerms> SenderRole<T> {
         if epoch != opened.epoch {
             debug_assert!(opened.epoch < epoch, "an entry of a later epoch");
             self.count(|c| &mut c.removed_dropped);
-            return EntryClosed::Done;
+            return EntryClosed::Dropped;
         }
         // A handle already gone counts as closed. Failed: a live handle did
         // not close. In flight: a queue still has frames the kernel holds.
@@ -9516,7 +9692,7 @@ impl<T: StreamTerms> SenderRole<T> {
             let Some(outbound) = self.publications.get(index) else {
                 break;
             };
-            if outbound_guard_closed(outbound) {
+            if outbound.controls_withheld() {
                 continue;
             }
             let alias = outbound.alias();
@@ -9536,6 +9712,14 @@ impl<T: StreamTerms> SenderRole<T> {
                 });
             }
             for (endpoint, destination) in due.into_iter().flatten() {
+                // Asked for each destination: a close can come between two.
+                if self
+                    .publications
+                    .get(index)
+                    .is_some_and(|outbound| outbound.controls_withheld())
+                {
+                    break;
+                }
                 let others = self.others_left(endpoint);
                 if !self
                     .short_room
@@ -9601,11 +9785,10 @@ impl<T: StreamTerms> SenderRole<T> {
         let Some(identity) = self.sessions.identity(endpoint, alias) else {
             return false;
         };
-        if let Some(held) = self
-            .aborts
-            .iter()
-            .find(|held| (held.endpoint, held.alias, held.identity) == (endpoint, alias, identity))
-        {
+        if let Some(held) = self.aborts.iter().find(|held| {
+            (held.endpoint, held.alias) == (endpoint, alias)
+                && same_incarnation(held.identity, identity)
+        }) {
             return (held.guard_id, held.guard_epoch) == (guard_id, guard_epoch);
         }
         if reason == 0 || guard_epoch == 0 || self.aborts.len() >= self.aborts.capacity() {
@@ -9681,7 +9864,10 @@ impl<T: StreamTerms> SenderRole<T> {
             let Some(identity) = self.sessions.identity(endpoint, alias) else {
                 continue;
             };
-            if auth.aborted == Some(identity) {
+            if auth
+                .aborted
+                .is_some_and(|aborted| same_incarnation(aborted, identity))
+            {
                 continue;
             }
             let Some(epoch) = self.applied_close(endpoint, alias) else {
@@ -9769,13 +9955,16 @@ impl<T: StreamTerms> SenderRole<T> {
         let Some(index) = self.publication_auth_index(endpoint, alias) else {
             return false;
         };
-        let identity = self.sessions.identity(endpoint, alias);
+        let Some(identity) = self.sessions.identity(endpoint, alias) else {
+            return false;
+        };
         self.publication_auth
             .get(index)
-            .is_some_and(|auth| identity.is_some() && auth.aborted == identity)
+            .and_then(|auth| auth.aborted)
+            .is_some_and(|aborted| same_incarnation(aborted, identity))
             || self.aborts.iter().any(|pending| {
                 (pending.endpoint, pending.alias) == (endpoint, alias)
-                    && Some(pending.identity) == identity
+                    && same_incarnation(pending.identity, identity)
             })
     }
 
@@ -9803,10 +9992,12 @@ impl<T: StreamTerms> SenderRole<T> {
         let aborted = self
             .publication_auth_index(endpoint, alias)
             .and_then(|index| self.publication_auth.get(index))
-            .is_some_and(|auth| auth.aborted == Some(identity));
+            .and_then(|auth| auth.aborted)
+            .is_some_and(|aborted| same_incarnation(aborted, identity));
         aborted
             || self.aborts.iter().any(|pending| {
-                (pending.endpoint, pending.alias, pending.identity) == (endpoint, alias, identity)
+                (pending.endpoint, pending.alias) == (endpoint, alias)
+                    && same_incarnation(pending.identity, identity)
             })
     }
 
@@ -9821,9 +10012,8 @@ impl<T: StreamTerms> SenderRole<T> {
     /// does not: it goes on at the same receiver in the next duty, or where
     /// [`ShortRoom`] admits it. A receiver that the kernel had no buffers for
     /// holds up nobody: the round goes on behind it, and it is tried again in
-    /// each duty. One where another pending abort is tried again like that
-    /// waits for the next round of this one. Returns the attempts made,
-    /// without those of a round that has receivers left.
+    /// each duty. Only a receiver bound to that incarnation gets it. Returns
+    /// the attempts made, without those of a round that has receivers left.
     fn send_aborts<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
@@ -9905,12 +10095,15 @@ impl<T: StreamTerms> SenderRole<T> {
                 let Some(binding) = self.bindings.get(index) else {
                     break;
                 };
-                if binding.endpoint != endpoint || binding.alias != alias {
+                // A receiver of another incarnation is not asked to end this
+                // one.
+                if (binding.endpoint, binding.alias, binding.identity)
+                    != (endpoint, alias, identity)
+                {
                     continue;
                 }
                 let destination = binding.source();
-                let mark = binding.missed_abort;
-                let again = mark == Some(identity);
+                let again = binding.missed_abort == Some(identity);
                 if !round && !again {
                     continue;
                 }
@@ -9939,7 +10132,8 @@ impl<T: StreamTerms> SenderRole<T> {
                     held = Some((index, false));
                     break;
                 }
-                let sent = self.send_raw(halves, endpoint, destination, bytes.get());
+                // The abort of a close leaves after it.
+                let sent = self.send_raw(halves, endpoint, destination, bytes.get(), None);
                 paid = sent == Sent::NoRoom;
                 if paid {
                     self.short_room.found_full(Kind::Abort, endpoint, others);
@@ -9950,15 +10144,7 @@ impl<T: StreamTerms> SenderRole<T> {
                     self.short_room.left(Kind::Abort, endpoint);
                     submitted = true;
                 }
-                // A binding has one mark. Two aborts that took it from each
-                // other would both pay in each duty.
-                let without = sent == Sent::NoBuffers
-                    && (again
-                        || !self.aborts.iter().any(|pending| {
-                            (pending.endpoint, pending.alias, Some(pending.identity))
-                                == (endpoint, alias, mark)
-                                && pending.ended.is_none()
-                        }));
+                let without = sent == Sent::NoBuffers;
                 if without {
                     self.short_room.note(Kind::Abort, endpoint, others);
                     missed = true;
@@ -10049,12 +10235,39 @@ impl<T: StreamTerms> SenderRole<T> {
         attempts
     }
 
+    /// Settles the pending abort of the incarnation of `alias` on
+    /// `endpoint` whose session goes now: no receiver of it is left to send
+    /// to, and its place in the table is the next incarnation's. Without a
+    /// valid ACK it counts as interrupted, once. Nothing is reported: the
+    /// conductor asked for this removal, which retires the incarnation.
+    fn settle_aborts(&mut self, endpoint: EndpointId, alias: Alias) {
+        let Some(identity) = self.sessions.identity(endpoint, alias) else {
+            return;
+        };
+        let mut at = 0;
+        while let Some(pending) = self.aborts.get(at) {
+            if (pending.endpoint, pending.alias) != (endpoint, alias)
+                || !same_incarnation(pending.identity, identity)
+            {
+                at += 1;
+                continue;
+            }
+            let interrupted = pending.ended.is_none();
+            self.aborts.swap_remove(at);
+            if interrupted {
+                self.count(|c| &mut c.aborts_interrupted);
+            }
+        }
+    }
+
     /// Posts, through `post`, the end of each incarnation whose abort
     /// completed or was interrupted, once, naming that exact incarnation:
     /// the conductor retires it through its removal, which quarantines its
     /// alias (network-sessions-sender.md 3.4). An ended abort moves to its
     /// publication's own retirement record first, which needs no room; one
-    /// the ring refused is posted again next cycle (H8 RNG-6, ABT-12).
+    /// the ring refused is posted again next cycle (H8 RNG-6, ABT-12). The
+    /// record of another incarnation is not written: that one may have a
+    /// report of its own to post.
     pub(super) fn report_aborts<B: Backend>(
         &mut self,
         mut post: impl FnMut(AgentEvent<B, T>) -> bool,
@@ -10071,9 +10284,14 @@ impl<T: StreamTerms> SenderRole<T> {
                 pending.identity,
                 pending.acked,
             );
-            if let Some(auth) = self
-                .publication_auth_index(endpoint, alias)
-                .and_then(|index| self.publication_auth.get_mut(index))
+            let current = self
+                .sessions
+                .identity(endpoint, alias)
+                .is_some_and(|held| same_incarnation(held, identity));
+            if current
+                && let Some(auth) = self
+                    .publication_auth_index(endpoint, alias)
+                    .and_then(|index| self.publication_auth.get_mut(index))
             {
                 auth.retire = Some(publish_auth::Retirement {
                     identity,
@@ -10201,13 +10419,15 @@ impl<T: StreamTerms> SenderRole<T> {
     }
 
     /// Sends prepared datagram bytes (a sealed or signed control) on
-    /// `endpoint` to `destination`, now or not at all.
+    /// `endpoint` to `destination`, now or not at all. `sender`: the
+    /// publication whose guard can keep it back.
     fn send_raw<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         bytes: &[u8],
+        sender: Option<Alias>,
     ) -> Sent {
         // Prepared datagrams (signed, sealed, or a guard challenge) leave
         // only while the key fence admits the sender (H8 R3-1).
@@ -10245,7 +10465,17 @@ impl<T: StreamTerms> SenderRole<T> {
         // Do not let another control drain queued ANNOUNCEs of a publication
         // whose guard has closed (karyos#1483).
         purge_closed_guard_announces_for_slot(&self.publications, endpoint, &mut slot.routes);
-        match slot.routes.send_raw(tx, destination, bytes) {
+        let asked = Asked {
+            guards: &mut GuardsOf {
+                publications: &mut self.publications,
+                endpoint,
+            },
+            sender,
+        };
+        let result = slot.routes.send_raw_asked(tx, destination, bytes, asked);
+        tell_doubt(&mut self.publications, endpoint, &mut slot.routes);
+        match result {
+            Err(ControlSendError::Withheld) => Sent::NotSubmitted,
             Ok(()) => {
                 self.count(|c| &mut c.raw_sent);
                 Sent::Submitted
@@ -10727,15 +10957,17 @@ impl<T: StreamTerms> SenderRole<T> {
     }
 
     /// [`SenderRole::send`] of a reply to a REGISTER or a registrant's
-    /// first SM, on a transient control route (karyos#977).
+    /// first SM, by the publication with the alias given, on a transient control
+    /// route (karyos#977).
     fn send_reply<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
-        control: &Control,
+        (control, by): (&Control, Alias),
     ) -> Sent {
-        self.send_with(halves, endpoint, destination, control, Mode::Reply, None)
+        let mode = Mode::Reply(by);
+        self.send_with(halves, endpoint, destination, control, mode, None)
     }
 
     /// [`SenderRole::send`] of a control that must reach its destination
@@ -10799,22 +11031,37 @@ impl<T: StreamTerms> SenderRole<T> {
         // Do not let another control drain queued ANNOUNCEs of a publication
         // whose guard has closed (karyos#1483).
         purge_closed_guard_announces_for_slot(&self.publications, endpoint, &mut slot.routes);
+        let asked = Asked {
+            guards: &mut GuardsOf {
+                publications: &mut self.publications,
+                endpoint,
+            },
+            sender: match mode {
+                Mode::Reply(by) => Some(by),
+                Mode::Now | Mode::Wait => sender_of(control),
+            },
+        };
         let result = match (mode, seal) {
             (Mode::Now, Some(seal)) => slot
                 .routes
-                .send_sealed(tx, destination, control, seal)
+                .send_sealed_asked(tx, destination, control, seal, asked)
                 .map(|()| true),
             // Only a control sent now is ever sealed: anything else with a
             // seal is refused rather than sent bare.
             (_, Some(_)) => Err(ControlSendError::Encode),
-            (Mode::Wait, None) => slot.routes.send_or_wait(tx, destination, control),
-            (Mode::Now, None) => slot.routes.send(tx, destination, control).map(|()| true),
-            (Mode::Reply, None) => slot
+            (Mode::Wait, None) => slot
                 .routes
-                .send_reply(tx, destination, control)
-                .map(|()| true),
+                .send_or_wait_asked(tx, destination, control, asked),
+            (Mode::Now | Mode::Reply(_), None) => {
+                let transient = matches!(mode, Mode::Reply(_));
+                slot.routes
+                    .send_asked(tx, destination, control, transient, asked)
+                    .map(|()| true)
+            }
         };
+        tell_doubt(&mut self.publications, endpoint, &mut slot.routes);
         match result {
+            Err(ControlSendError::Withheld) => Sent::NotSubmitted,
             Ok(false) => {
                 self.count(|c| &mut c.controls_waiting);
                 Sent::NotSubmitted
@@ -10889,7 +11136,7 @@ impl<T: StreamTerms> SenderRole<T> {
             outbound.serves(endpoint)
                 && outbound.alias() == alias
                 && !outbound.removing()
-                && !outbound_guard_closed(outbound)
+                && !outbound.controls_withheld()
         })?;
         Some((outbound.destination_on(endpoint)?, outbound.joins()?))
     }
@@ -10924,6 +11171,9 @@ impl<T: StreamTerms> SenderRole<T> {
         let overflow = AgentError::CountOverflow(AgentKind::Sender);
         self.cycle = self.cycle.checked_add(1).ok_or(overflow.clone())?;
         self.prune(halves);
+        for outbound in &mut self.publications {
+            outbound.epochs_seen(halves);
+        }
         self.note_moves(halves, now);
         // Before anything is closed or sent: a close is judged by whether its
         // frames are still in flight, and a send finds the slots that the
@@ -11071,10 +11321,14 @@ impl<T: StreamTerms> SenderRole<T> {
                     control: Control::Register(register),
                     ..
                 } => {
-                    if let Some((destination, reply)) =
-                        self.register(endpoint, source, &register, now)
+                    let by = self
+                        .registrar(endpoint, register.stream_id)
+                        .and_then(|at| self.publications.get(at))
+                        .map(|outbound| outbound.alias());
+                    if let (Some((destination, reply)), Some(by)) =
+                        (self.register(endpoint, source, &register, now), by)
                         && !self
-                            .send_reply(halves, endpoint, destination, &reply)
+                            .send_reply(halves, endpoint, destination, (&reply, by))
                             .submitted()
                     {
                         self.count(|c| &mut c.registration_replies_unsent);
@@ -11131,7 +11385,7 @@ impl<T: StreamTerms> SenderRole<T> {
                         self.count(|c| &mut c.seal_failures);
                         continue;
                     }
-                    let _ = self.send_raw(halves, endpoint, destination, bytes.get());
+                    let _ = self.send_raw(halves, endpoint, destination, bytes.get(), None);
                 }
             }
         }
@@ -11207,6 +11461,9 @@ impl<T: StreamTerms> SenderRole<T> {
                     *slot = Some(destination);
                 }
                 for address in targets.unwrap_or(single).into_iter().flatten() {
+                    if self.withheld(endpoint, announce.alias) {
+                        break;
+                    }
                     work = work.checked_add(1).ok_or(overflow.clone())?;
                     self.announce_to(halves, endpoint, address, announce);
                 }
@@ -11249,16 +11506,31 @@ impl<T: StreamTerms> SenderRole<T> {
                 // Not served yet, but a guard close still applies (the
                 // close acknowledgement waits for it).
                 if let Some(outbound) = self.publications.get_mut(index) {
+                    if outbound
+                        .guard_gate()
+                        .is_some_and(crate::guard_gate::GuardGate::seated)
+                    {
+                        let own = outbound.endpoint();
+                        let epoch = halves.iter().find_map(|(held, half)| match half {
+                            Half::Tx(tx) if *held == own => Some(tx.capabilities().epoch),
+                            _ => None,
+                        });
+                        if let Some(epoch) = epoch {
+                            outbound.seats_after_reset(epoch);
+                        }
+                    }
                     outbound.guard_tick(now);
                     promote_sessions(&mut self.sessions, &mut self.deferred_sessions, outbound);
                     // What serving it would bring up to date (karyos#1594).
                     outbound.lapse_destinations(now);
-                    if outbound.needs_reset() {
-                        for (held, half) in halves.iter() {
-                            if let Half::Tx(tx) = half {
-                                outbound.reset_done(*held, tx.capabilities().epoch);
-                            }
-                        }
+                    outbound.resets_seen(halves, now);
+                    outbound.take_back_aborted(halves);
+                    let own = outbound.endpoint();
+                    let here = |(held, half): &(EndpointId, Half<B>)| {
+                        *held == own && matches!(half, Half::Tx(_))
+                    };
+                    if !outbound.is_routed() && !halves.iter().any(here) {
+                        let _ = outbound.settle_without_half();
                     }
                 }
                 let _ = self.serve_removal(halves, place, now);
@@ -11309,10 +11581,10 @@ impl<T: StreamTerms> SenderRole<T> {
                 _ => None,
             });
             let Some(tx) = tx else {
-                // No TX half this cycle (its endpoint is being reset): a
+                // No TX half this cycle (its endpoint is being reset, or failed): a
                 // guard close still applies.
                 if let Some(outbound) = self.publications.get_mut(index) {
-                    outbound.guard_tick(now);
+                    outbound.tick_without_half(now);
                 }
                 let _ = self.serve_removal(halves, place, now);
                 continue;
@@ -12082,7 +12354,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 let (reply, accepted) = self.status_decided(endpoint, source, status, now);
                 if let Some((destination, reply)) = reply
                     && !self
-                        .send_reply(halves, endpoint, destination, &reply)
+                        .send_reply(halves, endpoint, destination, (&reply, status.alias))
                         .submitted()
                 {
                     self.count(|c| &mut c.registration_replies_unsent);
@@ -12401,6 +12673,15 @@ impl<T: StreamTerms> SenderRole<T> {
                 None => self.counters.overflowed = true,
             }
             for (endpoint, reply) in replies.drain(..) {
+                // The close may have been applied while the repairs were
+                // served: an ERR does not leave after it either.
+                if self
+                    .publications
+                    .get(index)
+                    .is_some_and(|outbound| outbound.controls_withheld())
+                {
+                    continue;
+                }
                 self.reply_nak(halves, endpoint, &reply);
             }
         }
@@ -12869,6 +13150,17 @@ impl<T: StreamTerms> SenderRole<T> {
         }
     }
 
+    /// The publication of `stream_id` on `endpoint` that takes a REGISTER now.
+    fn registrar(&self, endpoint: EndpointId, stream_id: i32) -> Option<usize> {
+        self.publications.iter().position(|outbound| {
+            outbound.serves(endpoint)
+                && outbound.alias().stream_id == stream_id
+                && outbound.registration().is_some()
+                && !outbound.removing()
+                && !outbound_guard_closed(outbound)
+        })
+    }
+
     /// What a REGISTER from `source` on `endpoint` at `now` causes (design
     /// 3.2, 9.2): the one SETUP ANNOUNCE or ERR REGISTRATION to send to
     /// its validated source, or nothing. Only a `control-mode=dynamic`
@@ -12887,13 +13179,7 @@ impl<T: StreamTerms> SenderRole<T> {
         use crate::sessions::register::RegisterOutcome;
         use karyos_protocol::network::{Registration, RegistrationReason};
 
-        let Some(at) = self.publications.iter().position(|outbound| {
-            outbound.serves(endpoint)
-                && outbound.alias().stream_id == register.stream_id
-                && outbound.registration().is_some()
-                && !outbound.removing()
-                && !outbound_guard_closed(outbound)
-        }) else {
+        let Some(at) = self.registrar(endpoint, register.stream_id) else {
             self.count(|c| &mut c.registers_unknown);
             return None;
         };
@@ -13121,7 +13407,7 @@ impl<T: StreamTerms> SenderRole<T> {
                     reason: RegistrationReason::DestinationsFull,
                 });
                 if !self
-                    .send_reply(halves, endpoint, source, &reply)
+                    .send_reply(halves, endpoint, source, (&reply, alias))
                     .submitted()
                 {
                     self.count(|c| &mut c.registration_replies_unsent);
@@ -13790,6 +14076,57 @@ fn outbound_guard_closed<T: StreamTerms>(outbound: &Outbound<T>) -> bool {
         .is_some_and(crate::guard_gate::GuardGate::guard_closed)
 }
 
+/// The publication that sends `control`, if a publication does.
+fn sender_of(control: &Control) -> Option<Alias> {
+    match control {
+        Control::SetupAnnounce(announce) => Some(announce.alias),
+        Control::SetupAnswer(answer) => Some(answer.alias),
+        _ => sender_frame_alias(control),
+    }
+}
+
+/// Tells the guards of `publications` on `endpoint` which of their controls may
+/// have left through `routes`, if that changed: they are in flight until their
+/// queue is closed or the endpoint is reset (karyos#1734).
+fn tell_doubt<T: StreamTerms>(
+    publications: &mut [Box<Outbound<T>>],
+    endpoint: EndpointId,
+    routes: &mut ControlRoutes,
+) {
+    let Some(epoch) = routes.take_doubt() else {
+        return;
+    };
+    for outbound in publications {
+        let count = routes.in_doubt(outbound.alias());
+        outbound.controls_uncertain(endpoint, count, epoch);
+    }
+}
+
+/// [`SenderRole::withheld`] of `publications`.
+fn withheld<T: StreamTerms>(
+    publications: &[Box<Outbound<T>>],
+    endpoint: EndpointId,
+    alias: Alias,
+) -> bool {
+    publications.iter().any(|outbound| {
+        outbound.serves(endpoint) && outbound.alias() == alias && outbound.controls_withheld()
+    })
+}
+
+/// The guards of `publications` on `endpoint`.
+struct GuardsOf<'a, T: StreamTerms> {
+    publications: &'a mut [Box<Outbound<T>>],
+    endpoint: EndpointId,
+}
+
+impl<T: StreamTerms> super::control::Guards for GuardsOf<'_, T> {
+    fn of(&mut self, alias: Alias) -> Option<&mut crate::guard_gate::GuardGate> {
+        let mut held = self.publications.iter_mut();
+        held.find(|outbound| outbound.serves(self.endpoint) && outbound.alias() == alias)?
+            .guard_gate_mut()
+    }
+}
+
 /// Purges queued `SETUP ANNOUNCE`s in `routes` for every publication on
 /// `endpoint` whose guard gate has applied a close, returning immediately
 /// when `routes` has no waiting controls (karyos#1483).
@@ -13802,7 +14139,7 @@ fn purge_closed_guard_announces_for_slot<T: StreamTerms>(
         return;
     }
     for outbound in publications {
-        if outbound.serves(endpoint) && outbound_guard_closed(outbound) {
+        if outbound.serves(endpoint) && outbound.controls_withheld() {
             routes.purge_announces(outbound.alias(), None);
             if !routes.has_waiting() {
                 break;
@@ -13811,15 +14148,31 @@ fn purge_closed_guard_announces_for_slot<T: StreamTerms>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a receiver made on this thread loses from its start, as
+    /// [`ReceiverRole::drop_data_at`] does for one that is reached: for the
+    /// threading modes where it runs on a thread of its own (tests).
+    pub(crate) static LOST_FROM_START: std::cell::RefCell<Vec<u32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn lost_from_start() -> Vec<u32> {
+    LOST_FROM_START.with_borrow(Clone::clone)
+}
+
 mod bind_auth;
 mod path_intake;
 pub(crate) mod publish_auth;
 pub(crate) mod publish_enc;
 pub(crate) mod receive_auth;
 pub(crate) mod receive_enc;
+mod replies;
 mod short_room;
 mod turns;
 
+use replies::Named;
 use short_room::{Kind, Pass, ShortRoom};
 
 pub use bind_auth::AuthBinding;

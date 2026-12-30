@@ -14,7 +14,11 @@ use crate::agents::data::testing::outbound_routed;
 use crate::agents::tests::any_backend::{Local, RepairFault};
 use crate::membership::{Membership, MembershipConfig, Roles, SmKey};
 
+mod apart;
+mod guarded;
 mod lanes;
+mod leased;
+mod rated;
 
 const TERM: TermParams = TermParams {
     term_length: 65_536,
@@ -52,6 +56,8 @@ struct Path {
     sent: Arc<Mutex<Vec<u32>>>,
     /// Where each one with a header alone went, and its term offset.
     headers: Arc<Mutex<Vec<(SocketAddr, u32)>>>,
+    /// Where each of the others went.
+    data: Arc<Mutex<Vec<SocketAddr>>>,
 }
 
 /// A reliable publication of one lane that sent one message.
@@ -60,6 +66,8 @@ struct LostRig {
     log: TestLog,
     halves: Vec<(EndpointId, Half<Local>)>,
     paths: Vec<Path>,
+    /// The cell that its guard writes, over destinations.
+    cell: Option<Arc<karyos_sys::applied_epoch::AppliedEpoch>>,
     now: u64,
 }
 
@@ -67,20 +75,22 @@ fn destination(index: u8) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, index + 1], 41_000))
 }
 
-/// Room for two destinations, each with a lane queue and a repair queue.
+/// Room for two destinations, each with a lane queue and a repair queue, and for the
+/// queues of two addresses that get controls.
 fn config() -> SocketsConfig {
     let mut config = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
-    config.max_queues = NonZeroU16::new(4).unwrap();
+    config.max_queues = NonZeroU16::new(6).unwrap();
     config
 }
 
-/// A live member at each destination.
-fn members() -> Box<Membership> {
+/// A live member at each destination, which joined in this order. `boot` tells their
+/// receivers from others.
+fn members(boot: u64, order: [u8; 2]) -> Box<Membership> {
     let config = MembershipConfig::new(1, 1408, 32_768);
     let mut members = Membership::new(config, identity(), alias(), &Roles::default(), 0).unwrap();
-    for index in 0..2 {
+    for index in order {
         let receiver = Receiver {
-            receiver_boot_id: [7, 8],
+            receiver_boot_id: [boot, 8],
             receiver_id: u64::from(index) + 1,
         };
         let key = SmKey {
@@ -113,6 +123,16 @@ impl LostRig {
 
     /// Of the destinations of a [`Shape::Destinations`], `required` are.
     fn with(shape: Shape, required: &[SocketAddr]) -> Self {
+        Self::build(shape, &[destination(0), destination(1)], required, None)
+    }
+
+    /// Over `destinations` if it is a [`Shape::Destinations`], guarded or not.
+    fn build(
+        shape: Shape,
+        destinations: &[SocketAddr],
+        required: &[SocketAddr],
+        guard: Option<crate::agents::data::GuardSpec>,
+    ) -> Self {
         let count: u8 = if shape == Shape::TwoPaths { 2 } else { 1 };
         let (mut outbound, log) = if shape == Shape::TwoPaths {
             let routes = [
@@ -124,15 +144,23 @@ impl LostRig {
             outbound(EndpointId(1), alias(), destination(0), TERM, 1, true)
         };
         if shape == Shape::Destinations {
-            let destinations = [destination(0), destination(1)];
             outbound
-                .set_destinations(2, &destinations, required, Some(true))
+                .set_destinations(2, destinations, required, Some(true))
                 .unwrap();
-            outbound.attach_membership(members());
+            outbound.attach_membership(members(7, [0, 1]));
         }
         outbound
             .enable_repair(&RepairConfig::default(), TERM.term_length, identity())
             .unwrap();
+        let cell = guard.as_ref().and_then(|_| outbound.destinations_cell());
+        if let Some(mut guard) = guard {
+            guard.cell = cell.clone().unwrap_or(guard.cell);
+            let leased = guard.lease.is_some();
+            outbound.guard(guard, 0).unwrap();
+            if leased {
+                outbound.set_guard_lease_clock(leased::clock);
+            }
+        }
         let (mut halves, mut paths) = (Vec::new(), Vec::new());
         let mut instance = InstanceId::FIRST;
         for index in 0..count {
@@ -140,6 +168,8 @@ impl LostRig {
             let observer = socket.observer();
             let sent = Arc::new(Mutex::new(Vec::new()));
             let headers = Arc::new(Mutex::new(Vec::new()));
+            let data = Arc::new(Mutex::new(Vec::new()));
+            let others = Arc::clone(&data);
             let record = (Arc::clone(&sent), Arc::clone(&headers));
             observer.set_send_hook(Box::new(move |route, datagrams| {
                 let offset = |sent: &&[u8]| u32::from_le_bytes(sent[8..12].try_into().unwrap());
@@ -148,6 +178,9 @@ impl LostRig {
                     .lock()
                     .unwrap()
                     .extend(datagrams.iter().map(offset));
+                let full = datagrams.iter().filter(|sent| sent.len() != 32);
+                let full = full.map(|_| route.address());
+                others.lock().unwrap().extend(full);
                 let headers = datagrams.iter().filter(|sent| sent.len() == 32);
                 let headers = headers.map(|sent| (route.address(), offset(sent)));
                 record.1.lock().unwrap().extend(headers);
@@ -168,6 +201,7 @@ impl LostRig {
                 rx: Some(rx),
                 sent,
                 headers,
+                data,
             });
             instance = instance.next().unwrap();
         }
@@ -176,6 +210,7 @@ impl LostRig {
             log,
             halves,
             paths,
+            cell,
             now: 1,
         };
         let _ = rig.log.publications[0]
@@ -202,6 +237,16 @@ impl LostRig {
             };
             self.outbound.serve(tx, BUDGET, None, self.now).unwrap()
         };
+    }
+
+    /// A cycle of the sender while it has not the half of the first path.
+    fn cycle_without_a_half(&mut self) {
+        self.now += 1;
+        if self.outbound.is_routed() {
+            self.cycle();
+        } else {
+            self.outbound.tick_without_half(self.now);
+        }
     }
 
     /// A NAK for the message from the receiver at `destination(from)`, once
@@ -271,12 +316,16 @@ impl LostRig {
 
     /// Resets the first endpoint.
     fn reset(&mut self) {
-        let (id, tx) = self.halves.remove(0);
-        let path = &mut self.paths[0];
+        self.reset_path(0);
+    }
+
+    fn reset_path(&mut self, index: usize) {
+        let (id, tx) = self.halves.remove(index);
+        let path = &mut self.paths[index];
         let rx = path.rx.take().unwrap();
         let (tx, rx) = path.backend.reset_halves(tx, rx, &config());
         path.rx = Some(rx);
-        self.halves.insert(0, (id, tx));
+        self.halves.insert(index, (id, tx));
     }
 }
 
@@ -392,7 +441,7 @@ fn a_repair_queue_refused_for_a_limit_asks_for_no_reset() {
             panic!("a TX half");
         };
         let route = tx.add_route(destination(9)).unwrap();
-        let held = if shape == Shape::Destinations { 1 } else { 3 };
+        let held = if shape == Shape::Destinations { 3 } else { 5 };
         for _ in 0..held {
             let _ = tx
                 .open_queue(TxQueueConfig::new(
