@@ -606,22 +606,68 @@ fn the_rest_of_a_removal_allocates_nothing() {
     assert_eq!((allocations, net.subscriptions.len()), (0, 0));
 }
 
-/// A later path on the address of a subscription that is being removed waits until
-/// that one has left, and then opens.
+/// A later path on an address that a subscription in removal still has, here its third
+/// path, waits until that one has left, and then opens.
 #[test]
 fn a_later_path_waits_for_a_subscription_that_leaves() {
-    let (mut driver, _device) = driver();
-    let _ = add(&mut driver, STREAM, (path(1), &[]), false, 1).unwrap();
-    run_for(&mut driver, Duration::from_millis(5));
-    driver.net.as_mut().unwrap().subscriptions[0].removing = true;
-    let handle = add(&mut driver, STREAM, (path(3), &[path(1)]), false, 1).unwrap();
-    let net = driver.net.as_ref().unwrap();
+    let (mut driver, device) = driver();
+    leave_closing(&mut driver, &device, &[path(3)]);
+    let leaves = subscribe(&mut driver, path(1), &[path(2), path(3)]);
+    let first = path_to(group(97, 4005), 1);
+    let stays = add(&mut driver, STREAM, (first, &[path(3)]), false, 1).unwrap();
+    let net = driver.net.as_mut().unwrap();
     assert!(net.subscriptions[1].waits());
-    let _ = wait_later(&mut driver);
-    let net = driver.net.as_ref().unwrap();
-    assert_eq!(net.subscriptions.len(), 1);
-    assert_eq!(net.subscriptions[0].endpoint, handle.endpoint);
+    net.set_pending_next_try(1, u64::MAX);
+    free(&mut driver, &device);
+    due(&mut driver);
+    pump(&mut [&mut driver], |drivers| !entry(&*drivers[0]).waits());
+    let shared = entry(&driver).later[1].unwrap();
+    run_for(&mut driver, Duration::from_millis(1));
+
+    leave_room(&driver, 1);
+    assert_eq!(driver.remove_network_subscription(leaves), Ok(true));
+    assert_eq!(entry(&driver).later, [None, Some(shared), None]);
+    let net = driver.net.as_mut().unwrap();
+    net.set_pending_next_try(1, 0);
+    net.retry_later_subscriptions(1);
+    assert!(net.subscriptions[1].waits());
+    pump(&mut [&mut driver], |drivers| {
+        let net = drivers[0].net.as_ref().unwrap();
+        net.subscriptions.len() == 1 && !net.subscriptions[0].waits()
+    });
+    assert_eq!(entry(&driver).endpoint, stays.endpoint);
+    assert_eq!(later(&driver), Some(shared));
     assert_eq!(driver.network_path_counters(), (0, 0));
+}
+
+/// A subscription in removal has no paths to compare: two that are left on one
+/// interface are neither counted nor reported.
+#[test]
+fn a_subscription_that_leaves_is_not_compared() {
+    let (mut driver, device) = driver();
+    let paths = [path(2), path(3)];
+    let handle = add(&mut driver, STREAM, (path(1), &paths), false, 1).unwrap();
+    let _ = wait_later(&mut driver);
+    let third = entry(&driver).later[1].unwrap();
+    pump(&mut [&mut driver], |drivers| {
+        let endpoints = &drivers[0].net.as_ref().unwrap().endpoints;
+        endpoints.is_active(third)
+    });
+    device.lock().unwrap().interfaces = vec![(on(1), 1), (on(2), 2), (on(3), 1)];
+    let (endpoints, links) = driver.net.as_mut().unwrap().endpoints_mut();
+    endpoints.reset(links, third).unwrap();
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().channels_not_apart() == 1
+    });
+
+    leave_room(&driver, 1);
+    assert_eq!(driver.remove_network_subscription(handle), Ok(true));
+    assert_eq!(entry(&driver).later, [None, Some(third), None]);
+    assert!(!entry(&driver).watch.affected());
+    let net = driver.net.as_mut().unwrap();
+    net.refresh_paths();
+    assert_eq!(net.channels_not_apart(), 0);
+    net.take_path_reports(|report| panic!("{report:?}"));
 }
 
 /// The tries of a control group count on when its path is there: as many in all as

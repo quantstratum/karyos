@@ -3186,10 +3186,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 .iter()
                 .any(|entry| entry.serves(path, spec.stream_id))
         {
-            // One that is being removed leaves the endpoint by itself.
-            let leaves = |entry: &NetSubscription| {
-                entry.removing && entry.endpoint == path && entry.stream_id == spec.stream_id
-            };
+            // One that is being removed leaves each of its endpoints by itself.
+            let leaves =
+                |entry: &NetSubscription| entry.removing && entry.serves(path, spec.stream_id);
             if path != spec.endpoint && self.subscriptions.iter().any(leaves) {
                 return Err(LaterPathError::Busy);
             }
@@ -3925,12 +3924,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.solicit_endpoint_failures
     }
 
-    /// Stops `subscription`: its images retire and its endpoints, every
-    /// path's, are released (control path). `false` when it is unknown, or
-    /// its removal has begun.
+    /// Gives back one handle of `subscription` (control path). With the last
+    /// one of its key it stops: its images retire and its endpoints, every
+    /// path's, are released. `false` when the key is unknown, or its removal
+    /// has begun.
     ///
     /// A ring with less room than the subscription has paths takes a part of
-    /// the removal. That is a removal too: `true`, and [`Self::duty`] posts the
+    /// this last removal. That is a removal too: `true`, and [`Self::duty`] posts the
     /// rest as the ring has room. Until then an add of the same key is refused
     /// with [`DriverError::NetworkBusy`].
     ///
@@ -4083,6 +4083,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             return;
         };
         entry.removing = true;
+        // Its findings name places among paths that are no longer all there.
+        entry.watch.clear();
         let path = entry.later.get_mut(slot).and_then(Option::take);
         let control = entry.later_controls.get_mut(slot).and_then(Option::take);
         for endpoint in [path, control].into_iter().flatten() {
@@ -5037,7 +5039,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
         }
         for entry in &mut self.subscriptions {
-            compare(entry.endpoint, &entry.later, &mut entry.watch);
+            // One that is being removed is no channel any more.
+            if entry.removing {
+                entry.watch.clear();
+            } else {
+                compare(entry.endpoint, &entry.later, &mut entry.watch);
+            }
         }
         self.channels_not_apart = not_apart;
         self.path_reports = not_apart > 0;

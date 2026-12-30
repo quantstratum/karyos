@@ -430,12 +430,14 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         )
     }
 
-    /// Stops `subscription`: its images retire, which seals their streams
-    /// with `ImageRetired`. `false` when it is not a subscription of this
-    /// driver, or it was removed before.
+    /// Gives back one handle of `subscription`. Handles are counted: each add
+    /// of the same stream on the same address gives an equal one, and takes one
+    /// removal. The last removal stops the subscription: its images retire,
+    /// which seals their streams with `ImageRetired`. `false` when this driver
+    /// has no such subscription, also once its last handle was given back.
     ///
-    /// With `true` the handle is spent and the driver ends the removal. The
-    /// command ring of the receiver may have taken only a part of it, for a
+    /// With `true` for the last handle the driver ends the removal. The command
+    /// ring of the receiver may have taken only a part of it, for a
     /// channel with `paths`: [`EmbeddedDriver::do_work`] then posts the rest as
     /// there is room, and until that is done an add of the same stream on the
     /// same address is refused with [`DriverError::NetworkBusy`], which passes.
@@ -954,8 +956,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         }
     }
 
-    /// Stops `subscription`, as [`EmbeddedDriver::remove_network_subscription`]:
-    /// with `true` the driver ends the removal.
+    /// Gives back one handle of `subscription`, as
+    /// [`EmbeddedDriver::remove_network_subscription`]: with `true` for the last
+    /// one the driver ends the removal.
     ///
     /// # Errors
     ///
