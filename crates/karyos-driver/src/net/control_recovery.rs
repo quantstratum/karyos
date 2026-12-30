@@ -178,6 +178,15 @@ impl ControlRecovery {
         });
     }
 
+    /// Whether the receiver does not know yet of an endpoint that failed (tests).
+    #[cfg(test)]
+    pub(super) fn has_news(&self) -> bool {
+        self.under_way
+            .iter()
+            .flatten()
+            .any(|recovery| !recovery.told)
+    }
+
     /// What they came to.
     pub(super) const fn counters(&self) -> ControlRecoveries {
         self.counters
@@ -231,17 +240,32 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             let Some(mut recovery) = taken else {
                 continue;
             };
-            // The receiver forgot it with the last subscription.
-            if self.waiting(recovery.failed) == 0 {
-                if let Some(opened) = recovery.opened {
-                    self.give_back(opened);
-                }
-                continue;
-            }
             if self.recover_control(family, &mut recovery, now)
                 && let Some(slot) = self.control_recovery.under_way.get_mut(family)
             {
                 *slot = Some(recovery);
+            }
+        }
+    }
+
+    /// A subscription went, and the receiver forgets its control endpoint with the
+    /// last one: the recovery of an endpoint that nobody waits for ends now. What it
+    /// has opened is then a control endpoint like any other: the next subscription
+    /// holds it, or it retires.
+    pub(super) fn end_recoveries(&mut self) {
+        for family in 0..self.control_recovery.under_way.len() {
+            let slot = self.control_recovery.under_way.get(family);
+            let Some(recovery) = slot.copied().flatten() else {
+                continue;
+            };
+            if self.waiting(recovery.failed) > 0 {
+                continue;
+            }
+            if let Some(slot) = self.control_recovery.under_way.get_mut(family) {
+                *slot = None;
+            }
+            if let Some(opened) = recovery.opened {
+                release(&mut self.send_endpoints, opened);
             }
         }
     }
@@ -351,8 +375,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.links.receiver.post(post).is_ok()
     }
 
-    /// An endpoint at the old address that nobody waits for any more: it retires,
-    /// and until then no subscription may find it.
+    /// An endpoint at the old address that did not work in time: it retires, and
+    /// until then no subscription may find it.
     fn give_back(&mut self, opened: EndpointId) {
         release(&mut self.send_endpoints, opened);
         let row = self.send_endpoints.iter_mut();

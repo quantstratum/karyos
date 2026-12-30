@@ -1985,6 +1985,16 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         posted
     }
 
+    /// A cycle of the Shared agents alone, as they have on their own threads
+    /// between two steps of the conductor (tests; karyos#1787).
+    #[cfg(test)]
+    pub(crate) fn agents_cycle(&mut self) {
+        let now = self.now();
+        if let Agents::Shared(agents) = &mut self.agents {
+            let _ = agents.do_work(&mut self.shared_halves, now).unwrap();
+        }
+    }
+
     /// The control endpoint that the Shared receiver has for each path of
     /// `stream_id` (tests; karyos#1787).
     #[cfg(test)]
@@ -4061,6 +4071,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         for held in [entry.control, entry.solicit].into_iter().flatten() {
             release(&mut self.send_endpoints, held);
         }
+        self.end_recoveries();
         self.release_handle(endpoint, entry.auth);
         Ok(())
     }

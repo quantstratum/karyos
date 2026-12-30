@@ -10,7 +10,7 @@ use super::control_reopen::{
 };
 use super::*;
 use crate::diagnostics::ErrorCode;
-use crate::net::ControlRecoveries;
+use crate::net::{ControlRecoveries, EndpointPurpose};
 
 /// Half of it is the time for a recovery: 400 ms.
 const LIVENESS: u64 = 800_000_000;
@@ -169,6 +169,54 @@ fn a_control_endpoint_that_worked_for_a_second_gets_a_new_deadline() {
     let _ = wait_other(&mut driver, Some(new));
     run_for(&mut driver, Duration::from_millis(5));
     assert_eq!(driver.network_control_recoveries().recovered, 2);
+}
+
+/// The last subscription goes while the endpoint that was opened for it is not in
+/// use yet. One that comes in the same cycle holds that endpoint, and the later ones
+/// share it with that one: the family has one control endpoint.
+#[test]
+fn a_subscription_after_the_last_one_shares_the_endpoint_that_was_opened() {
+    let (mut driver, device, old) = subscribed(ThreadingMode::Shared);
+    // This backend says nothing of the port that an endpoint got: it is this one.
+    let address = SocketAddr::from(([0, 0, 0, 0], free_port()));
+    let mut rows = driver.net.as_mut().unwrap().send_endpoints.iter_mut();
+    rows.find(|row| row.endpoint == old).unwrap().local = address;
+    fail_for_good(&mut driver, &device, old);
+    let solicits = |driver: &Scripted| -> Vec<EndpointId> {
+        let rows = driver.net.as_ref().unwrap().send_endpoints.iter();
+        rows.filter(|row| row.purpose == EndpointPurpose::Solicit && row.endpoint != old)
+            .map(|row| row.endpoint)
+            .collect()
+    };
+    pump(&mut [&mut driver], |drivers| {
+        !solicits(&*drivers[0]).is_empty()
+    });
+    let opened = solicits(&driver)[0];
+    assert_eq!(held(&driver), Some(old), "it is not in use yet");
+    let net = driver.net.as_ref().unwrap();
+    assert_eq!(net.endpoints.local_address(opened), Some(address));
+    let entry = &driver.net.as_ref().unwrap().subscriptions[0];
+    let last = crate::net::NetworkSubscription {
+        endpoint: entry.endpoint,
+        stream_id: entry.stream_id,
+    };
+    assert!(driver.remove_network_subscription(last).unwrap());
+    let any = channel_of_any_interface();
+    let _ = driver.add_network_subscription(STREAM + 1, &any).unwrap();
+    assert_eq!(held(&driver), Some(opened));
+    run_for(&mut driver, Duration::from_millis(5));
+    let _ = driver.add_network_subscription(STREAM + 2, &any).unwrap();
+    let one = wait_other(&mut driver, Some(old));
+    let net = driver.net.as_ref().unwrap();
+    let mut subscriptions = net.subscriptions.iter();
+    assert!(subscriptions.all(|entry| entry.solicit == Some(one)));
+    assert_eq!(solicits(&driver), [one]);
+    let mut rows = net.send_endpoints.iter();
+    assert_eq!(rows.find(|row| row.endpoint == one).unwrap().users, 2);
+    assert_eq!(
+        driver.network_control_recoveries(),
+        ControlRecoveries::default()
+    );
 }
 
 /// With its last subscription a recovery ends too. The next subscription opens
