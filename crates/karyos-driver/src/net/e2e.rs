@@ -5298,7 +5298,7 @@ mod etf;
 #[cfg(target_os = "linux")]
 mod group_replies;
 #[cfg(target_os = "linux")]
-mod lost_interface;
+mod own_namespace;
 #[cfg(target_os = "linux")]
 mod two_drivers;
 

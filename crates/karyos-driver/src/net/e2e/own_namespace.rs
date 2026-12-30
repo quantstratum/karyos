@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Images whose controls leave from the control endpoint, on hosts that lose an
+//! interface, filter ports or route by the source port, beside the same images
+//! with the controls of the receive endpoints (ADR-0154, karyos#1745). Each test
+//! makes links and rules in a user and a network namespace of its own, so it
+//! changes nothing that others use. It needs a host that lets this user make them.
+//! Elsewhere it says so on a `KARYOS-SKIP` line and returns, unless
+//! `KARYOS_NETNS_REQUIRED` is set, when it fails: a job of
+//! `.github/workflows/ci.yml` sets it, on a machine that permits it.
+
+use std::process::Command;
+use std::time::Instant;
+
+use super::*;
+
+const STREAM: i32 = 10;
+const LIVENESS: u64 = 2_000_000_000;
+/// Two liveness times and a half: a binding without SMs has expired.
+const WATCHED: Duration = Duration::from_secs(5);
+/// Set for the run inside the namespaces.
+const INSIDE: &str = "KARYOS_NAMESPACE_INSIDE";
+/// Makes a host without these namespaces a failure.
+const REQUIRED: &str = "KARYOS_NETNS_REQUIRED";
+const LINKS: [(&str, Ipv4Addr); 2] = [
+    ("k0", Ipv4Addr::new(10, 91, 0, 1)),
+    ("k1", Ipv4Addr::new(10, 92, 0, 1)),
+];
+
+/// What went on after an interface was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Kept {
+    /// The image is the one from before.
+    image: bool,
+    /// Every message was read, those of the time after the loss too.
+    data: bool,
+    /// A datagram that was dropped afterwards came again after a NAK.
+    repair: bool,
+    /// A path had another round trip sample.
+    samples: bool,
+    /// The publisher took SMs at the end of the watch.
+    membership: bool,
+}
+
+impl Kept {
+    fn each(self) -> [bool; 5] {
+        [
+            self.image,
+            self.data,
+            self.repair,
+            self.samples,
+            self.membership,
+        ]
+    }
+
+    /// Nothing that `before` kept is missing here.
+    fn no_worse_than(self, before: Self) -> bool {
+        self.each()
+            .iter()
+            .zip(before.each())
+            .all(|(now, before)| *now || !before)
+    }
+}
+
+/// Writes `line` to the standard output, where the log of the job keeps it.
+fn say(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+/// `unshare` into a user and a network namespace, as root there.
+fn in_namespaces() -> Command {
+    let mut command = Command::new("unshare");
+    let _ = command.args(["--user", "--map-root-user", "--net"]);
+    command
+}
+
+/// Runs `program` with `args`, separated by spaces, which must succeed.
+fn runs(program: &str, args: &str) {
+    let output = Command::new(program).args(args.split(' ')).output();
+    let done = output.as_ref().is_ok_and(|output| output.status.success());
+    assert!(done, "{program} {args}: {output:?}");
+}
+
+fn ip(args: &str) {
+    runs("ip", args);
+}
+
+/// Whether this run is the one inside the namespaces. If not, it runs the current
+/// test there, and the test has nothing more to do.
+fn inside() -> bool {
+    if std::env::var_os(INSIDE).is_some() {
+        ip("link set lo up");
+        return true;
+    }
+    let probe = in_namespaces().args(["ip", "link", "show", "lo"]).output();
+    let refused = match &probe {
+        Ok(output) if output.status.success() => None,
+        Ok(output) => Some(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(refused) = refused {
+        assert!(
+            std::env::var_os(REQUIRED).is_none(),
+            "{REQUIRED} is set and this user cannot make the namespaces: {refused}"
+        );
+        crate::test_ports::skipped(
+            "host",
+            format_args!("this user cannot make a network namespace here: {refused}"),
+        );
+        return false;
+    }
+    let output = in_namespaces()
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .args(["--nocapture", "--test-threads=1"])
+        .env(INSIDE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    say(&said);
+    assert!(
+        output.status.success() && said.contains("test result: ok. 1 passed"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+/// Both links, with their addresses and the route of the groups.
+fn links_up() {
+    for (name, address) in LINKS {
+        ip(&format!("link add {name} type veth peer name {name}p"));
+        ip(&format!("addr add {address}/24 dev {name}"));
+        ip(&format!("link set {name} up"));
+        ip(&format!("link set {name}p up"));
+    }
+    ip(&format!("route add 239.0.0.0/8 dev {}", LINKS[0].0));
+}
+
+fn links_gone() {
+    for (name, _) in LINKS {
+        ip(&format!("link del {name}"));
+    }
+}
+
+fn on(interface: Option<Ipv4Addr>, port: u16) -> UdpConfig {
+    UdpConfig {
+        destination: Destination::Multicast {
+            group: SocketAddr::from(([239, 255, 45, 12], port)),
+            ttl: None,
+        },
+        interface: interface.map(|address| Interface::Address(IpAddr::V4(address))),
+        ..channel(ANY_PORT, true)
+    }
+}
+
+/// Publishes over `interfaces` to one image that two subscriptions made, runs
+/// `lose`, and says what the image kept. The subscriptions name an interface each,
+/// or, if `mixed`, one names none and the other declares both as its paths.
+fn kept_after(interfaces: [Ipv4Addr; 2], control: bool, mixed: bool, lose: impl FnOnce()) -> Kept {
+    let agents = AgentConfig {
+        image_liveness_timeout: LIVENESS,
+        ..AgentConfig::default()
+    };
+    let mut a = driver_with(ThreadingMode::Shared, agents);
+    let mut b = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(NetworkConfig {
+            threading: ThreadingMode::Shared,
+            control_endpoint: control,
+            agents,
+            ..NetworkConfig::default()
+        }),
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    let port = free_port();
+    let both = UdpConfig {
+        paths: interfaces
+            .map(|address| Interface::Address(IpAddr::V4(address)))
+            .to_vec(),
+        ..on(None, port)
+    };
+    let subscriptions = if mixed {
+        [on(None, port), both.clone()]
+    } else {
+        interfaces.map(|address| on(Some(address), port))
+    };
+    for to in &subscriptions {
+        let _ = b.add_network_subscription(STREAM, to).unwrap();
+    }
+    let publication = a
+        .add_network_publication(aggregate(STREAM, 12, 1), &both)
+        .unwrap();
+    let paths = if mixed { 3 } else { 2 };
+    let samples = |b: &mut EmbeddedDriver| shared(b).receiver.path_samples();
+    pump(&mut [&mut a, &mut b], |drivers| {
+        let taken = samples(&mut *drivers[1]);
+        taken.iter().filter(|samples| **samples > 0).count() >= paths
+    });
+    assert_eq!(b.network_solicit_endpoints().len(), usize::from(control));
+    let image = b.network_image(STREAM, 12).unwrap();
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    let (mut sent, mut read) = (0u32, 0u32);
+    let mut run = |a: &mut EmbeddedDriver, b: &mut EmbeddedDriver, time: Duration, offers: bool| {
+        let begin = Instant::now();
+        let mut next = begin;
+        while begin.elapsed() < time {
+            if offers && Instant::now() >= next {
+                next += Duration::from_millis(5);
+                let mut message = [0u8; 1000];
+                message[..4].copy_from_slice(&sent.to_le_bytes());
+                if matches!(lane.offer(&message), Ok(OfferOutcome::Accepted { .. })) {
+                    sent += 1;
+                }
+            }
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+            let _ = reader.poll(
+                |bytes, _, _| {
+                    let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                    assert_eq!(index, read, "in order, exactly once");
+                    read += 1;
+                },
+                BUDGET,
+            );
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        (sent, read)
+    };
+    let counters = |b: &EmbeddedDriver| b.net.as_ref().unwrap().receiver_counters().unwrap();
+    let before = run(&mut a, &mut b, Duration::from_millis(500), true);
+    assert!(before.1 > 0, "{before:?}");
+    lose();
+    let _ = run(&mut a, &mut b, WATCHED, true);
+    // From here on only what works without the lost interface counts.
+    let (naks, sampled) = (counters(&b).naks, counters(&b).rttm_samples);
+    let accepted = shared(&mut a).sender.counters().sm_accepted;
+    // Each path has its own copy of a datagram: a few in a row are lost on all.
+    shared(&mut b).receiver.drop_data(&[1, 2, 3, 4, 5, 6]);
+    let last = run(&mut a, &mut b, Duration::from_secs(2), true);
+    let (sent, read) = run(&mut a, &mut b, Duration::from_secs(1), false);
+    let now = b.network_image(STREAM, 12);
+    let kept = Kept {
+        image: now.is_some_and(|now| now.registration() == image.registration()),
+        data: sent == read && last.0 > before.0,
+        repair: counters(&b).naks > naks && sent == read,
+        samples: counters(&b).rttm_samples > sampled,
+        membership: shared(&mut a).sender.counters().sm_accepted > accepted,
+    };
+    let publisher = shared(&mut a).sender.counters();
+    say(&format!(
+        "control {control}, mixed {mixed}: {kept:?}; sent {sent} read {read}, adopted {}, \
+         expired {}, sm_unbound {}, failed endpoints {} and {}, recoveries {:?}",
+        publisher.bindings_adopted,
+        publisher.bindings_expired,
+        publisher.sm_unbound,
+        a.net.as_ref().unwrap().endpoints_failed(),
+        b.net.as_ref().unwrap().endpoints_failed(),
+        b.network_control_recoveries(),
+    ));
+    kept
+}
+
+/// Either of two interfaces goes down, under two subscriptions that name one each
+/// and under mixed ones. With the controls from the control endpoint the image
+/// keeps all that it keeps with those of the receive endpoints.
+#[test]
+fn an_image_keeps_what_it_kept_when_an_interface_is_lost() {
+    if !inside() {
+        return;
+    }
+    let mut worse = Vec::new();
+    for mixed in [false, true] {
+        for (lost, _) in LINKS {
+            let [before, now] = [false, true].map(|control| {
+                links_up();
+                say(&format!("{lost} goes down"));
+                let down = || ip(&format!("link set {lost} down"));
+                let kept = kept_after(LINKS.map(|(_, address)| address), control, mixed, down);
+                links_gone();
+                kept
+            });
+            if !now.no_worse_than(before) {
+                worse.push((mixed, lost, before, now));
+            }
+        }
+    }
+    assert!(worse.is_empty(), "{worse:#?}");
+}
+
+/// What the network of a host does with the ports of a receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Network {
+    Open,
+    /// The filter lets a datagram in if it answers one that went out.
+    Stateful,
+    /// The filter lets only the port of the group in.
+    GroupPortOnly,
+    /// Only datagrams from the port of the group have a route to the publisher.
+    RoutedByPort,
+}
+
+impl Network {
+    /// Sets it up between the receivers of the port `group` and `publisher`. Both
+    /// are on this host: the rules spare what goes to the publisher or from it.
+    fn begins(self, group: u16, publisher: SocketAddr) {
+        let (address, from) = (publisher.ip(), publisher.port());
+        if self == Self::Stateful {
+            let known = "-m conntrack --ctstate ESTABLISHED";
+            runs("iptables", &format!("-A INPUT -p udp {known} -j ACCEPT"));
+        }
+        if matches!(self, Self::Stateful | Self::GroupPortOnly) {
+            let other = format!("--sport {from} ! --dport {group}");
+            runs("iptables", &format!("-A INPUT -p udp {other} -j DROP"));
+        }
+        if self == Self::RoutedByPort {
+            for (at, port) in [(5, group), (6, from)] {
+                let by_port = format!("to {address} ipproto udp sport {port}");
+                ip(&format!("rule add pref {at} {by_port} lookup local"));
+            }
+            let others = format!("to {address} ipproto udp");
+            ip(&format!("rule add pref 7 {others} unreachable"));
+        }
+    }
+
+    fn ends(self) {
+        match self {
+            Self::Open => {}
+            Self::Stateful | Self::GroupPortOnly => runs("iptables", "-F INPUT"),
+            Self::RoutedByPort => (5..=7).for_each(|at| ip(&format!("rule del pref {at}"))),
+        }
+    }
+}
+
+/// What a receiver got: an image, a round trip sample, and the answer to a NAK for
+/// data that the publisher has no longer, which closes the image.
+type Got = [bool; 3];
+
+fn got_in(interface: Ipv4Addr, network: Network, control: bool) -> Got {
+    const EXTENT: u32 = 1056;
+    let open = |control_endpoint| {
+        EmbeddedDriver::with_config(DriverConfig {
+            network: Some(NetworkConfig {
+                threading: ThreadingMode::Shared,
+                control_endpoint,
+                ..NetworkConfig::default()
+            }),
+            ..DriverConfig::default()
+        })
+        .unwrap()
+    };
+    let (mut a, mut b) = (open(true), open(control));
+    let port = free_port();
+    let channel = UdpConfig {
+        retransmit_window: Some(4096),
+        ..on(Some(interface), port)
+    };
+    let _ = b.add_network_subscription(STREAM, &channel).unwrap();
+    let publication = a
+        .add_network_publication(aggregate(STREAM, 12, 1), &channel)
+        .unwrap();
+    let mut publisher = None;
+    pump(&mut [&mut a], |drivers| {
+        let net = drivers[0].net.as_ref().unwrap();
+        let mut rows = net.send_endpoints.iter();
+        publisher = rows.find_map(|row| net.endpoints.local_address(row.endpoint));
+        publisher.is_some_and(|address| address.port() != 0)
+    });
+    network.begins(port, publisher.unwrap());
+    let within = |a: &mut EmbeddedDriver,
+                  b: &mut EmbeddedDriver,
+                  seen: &dyn Fn(&mut EmbeddedDriver) -> bool| {
+        let begin = Instant::now();
+        while begin.elapsed() < WATCHED {
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+            if seen(b) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        false
+    };
+    let bound = within(&mut a, &mut b, &|b| b.network_image(STREAM, 12).is_some());
+    let mut got = [bound, false, false];
+    if bound {
+        let image = b.network_image(STREAM, 12).unwrap();
+        let _reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+        got[1] = within(&mut a, &mut b, &|b| {
+            let samples = shared(b).receiver.path_samples();
+            samples.iter().any(|samples| *samples > 0)
+        });
+        shared(&mut a).sender.ignore_naks();
+        shared(&mut b).receiver.drop_data_at(&[4 * EXTENT]);
+        let mut lane = a
+            .publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap();
+        let mut sent = 0;
+        pump(&mut [&mut a, &mut b], |_| {
+            let offered = lane.offer(&[7u8; 1000]).unwrap();
+            sent += u32::from(matches!(offered, OfferOutcome::Accepted { .. }));
+            sent == 32
+        });
+        for _ in 0..50 {
+            let _ = a.do_work().unwrap();
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        shared(&mut a).sender.heed_naks();
+        got[2] = within(&mut a, &mut b, &|b| {
+            let counters = b.net.as_ref().unwrap().receiver_counters().unwrap();
+            counters.images_closed_unrecoverable > 0
+        });
+    }
+    network.ends();
+    say(&format!("{network:?}, control {control}: {got:?}"));
+    got
+}
+
+/// The replies to the control endpoint come through a filter that keeps state. One
+/// that lets only the port of the group in stops them, and the image stays without
+/// samples and answers. Where only that port has a route there is no image. In both
+/// `control_endpoint = false` brings everything back.
+#[test]
+fn ports_that_a_network_treats_apart_do_what_the_notes_say() {
+    if !inside() {
+        return;
+    }
+    links_up();
+    // The rules of a test have to come before the local addresses.
+    ip("rule add pref 100 lookup local");
+    ip("rule del pref 0");
+    let mut other = Vec::new();
+    for (network, with_control) in [
+        (Network::Open, [true, true, true]),
+        (Network::Stateful, [true, true, true]),
+        (Network::GroupPortOnly, [true, false, false]),
+        (Network::RoutedByPort, [false, false, false]),
+    ] {
+        for (control, expected) in [(true, with_control), (false, [true, true, true])] {
+            let got = got_in(LINKS[0].1, network, control);
+            if got != expected {
+                other.push((network, control, got, expected));
+            }
+        }
+    }
+    assert!(other.is_empty(), "{other:#?}");
+}
