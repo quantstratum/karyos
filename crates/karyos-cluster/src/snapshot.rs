@@ -278,7 +278,7 @@ impl SnapshotConfig {
         high
     }
 
-    fn check(&self) -> Result<(), SnapshotError> {
+    pub(crate) fn check(&self) -> Result<(), SnapshotError> {
         if self.keep == 0 || self.keep > MAX_KEEP {
             return Err(SnapshotError::Keep { keep: self.keep });
         }

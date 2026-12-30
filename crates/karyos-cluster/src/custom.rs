@@ -239,6 +239,16 @@ pub struct Message {
     pub entries: Vec<Entry>,
 }
 
+impl Message {
+    /// The leader's term, of an append.
+    pub(crate) const fn append_term(&self) -> Option<u64> {
+        match self.core {
+            CoreMessage::Append { term, .. } => Some(term),
+            _ => None,
+        }
+    }
+}
+
 /// The thread's buffers (see the module).
 #[derive(Default)]
 struct Pool {
@@ -585,7 +595,7 @@ impl LogTerms for View<'_, '_> {
     }
 }
 
-const fn core_id(id: NodeId) -> u64 {
+pub(crate) const fn core_id(id: NodeId) -> u64 {
     // NodeId is u32: + 1 never overflows a u64.
     id as u64 + 1
 }

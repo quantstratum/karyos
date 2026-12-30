@@ -190,6 +190,8 @@ pub struct ServiceSnapshot {
     /// Id, version, start, length.
     parts: Vec<(u16, u32, usize, usize)>,
     slots: usize,
+    /// The bytes of the parts so far, a refused one included.
+    asked: usize,
 }
 
 impl ServiceSnapshot {
@@ -203,6 +205,7 @@ impl ServiceSnapshot {
             budget,
             parts: Vec::with_capacity(slots),
             slots,
+            asked: 0,
         }
     }
 
@@ -230,6 +233,7 @@ impl ServiceSnapshot {
             return Err(SnapshotFull::Parts { slots: self.slots });
         }
         let start = self.bytes.len();
+        self.asked = start.saturating_add(bytes.len());
         if start
             .checked_add(bytes.len())
             .is_none_or(|end| end > self.budget)
@@ -257,6 +261,14 @@ impl ServiceSnapshot {
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.parts.clear();
+        self.asked = 0;
+    }
+
+    /// The bytes the parts asked for since the last clear, the one that did
+    /// not fit included.
+    #[must_use]
+    pub fn asked(&self) -> u64 {
+        u64::try_from(self.asked).unwrap_or(u64::MAX)
     }
 }
 

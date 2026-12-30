@@ -98,6 +98,21 @@ pub trait Disk {
     /// The operating system's error.
     fn sync_dir(&mut self, dir: &Path) -> io::Result<()>;
 
+    /// Creates the directory `path`, whose parent exists; one that is there
+    /// already is left as it is. Its name is durable only after
+    /// [`Disk::sync_dir`] of the parent. The default does nothing, for a
+    /// disk where a directory exists as soon as a path names it (the
+    /// in-memory test disks).
+    ///
+    /// # Errors
+    ///
+    /// The operating system's error, also when `path` is another kind of
+    /// file.
+    fn create_dir(&mut self, path: &Path) -> io::Result<()> {
+        let _ = path;
+        Ok(())
+    }
+
     /// The names of the files in `dir`.
     ///
     /// # Errors
@@ -241,6 +256,13 @@ impl Disk for StdDisk {
         }
     }
 
+    fn create_dir(&mut self, path: &Path) -> io::Result<()> {
+        match std::fs::create_dir(path) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+            created => created,
+        }
+    }
+
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
         let mut names = Vec::new();
         for entry in std::fs::read_dir(dir)? {
@@ -331,6 +353,10 @@ impl<D: Disk> Disk for ReadOnly<D> {
 
     fn sync_dir(&mut self, _dir: &Path) -> io::Result<()> {
         Ok(())
+    }
+
+    fn create_dir(&mut self, _path: &Path) -> io::Result<()> {
+        Err(read_only())
     }
 
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {

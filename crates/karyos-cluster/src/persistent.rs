@@ -1,0 +1,637 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A node with a directory of its own and a membership that never changes
+//! (ADR-0152 section 2, karyos#1717): the state under the node that the
+//! facade will export. It is internal, as the whole crate is.
+//!
+//! The directory belongs to the node alone:
+//!
+//! | Name | What |
+//! | --- | --- |
+//! | `cluster-lock` | An empty file, locked while a node has the directory. It is no state |
+//! | `cluster-members` | The voters ([`crate::cluster_members`]) |
+//! | `cluster-identity` | The cluster's identity ([`crate::cluster_identity`]) |
+//! | `snapshots` | The snapshot store, a directory |
+//! | The others | The log ([`crate::log`]) |
+//!
+//! **Create** makes the voters durable, then the identity, then the log,
+//! whose `first-index` file ends the bootstrap. Until then only
+//! [`PersistentNode::create`] goes on, with the voters and the identity that
+//! are durable already; after it only [`PersistentNode::open`] does. A name
+//! that this order does not leave makes `create` refuse, so no directory of
+//! another origin gets the record that `open` asks for. (A disk may list
+//! no name that is not UTF-8, as [`StdDisk`] does: such a file is not seen.)
+//!
+//! **Open** reads the records and compares them before it repairs anything.
+//! It then opens the snapshot store and the log, which may repair what a
+//! crash left. The service sees nothing before every membership in the log
+//! and in the snapshot is known to be the node's own.
+//!
+//! **The lock** is as strong as [`Disk::lock`]. [`StdDisk`] excludes every
+//! other handle, in this process and in another, on Linux and macOS, the
+//! platforms where it is tested, and the system releases it when a process
+//! dies. A disk that keeps the trait's default excludes nobody. The lock is
+//! advisory: it stops another node and no other program. The file is never
+//! removed or replaced.
+//!
+//! **The log stays whole.** The node purges nothing and neither sends nor
+//! installs a snapshot, so a server that was away catches up by appends.
+//!
+//! [`StdDisk`]: karyos_archive::disk::StdDisk
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use karyos_archive::disk::Disk;
+use karyos_archive::segment::Geometry;
+
+use crate::cluster_identity::{
+    CLUSTER_IDENTITY_FILE, ClusterId, IdentityError, IdentityProblem, IdentityRecord,
+};
+use crate::cluster_members::{self, CLUSTER_MEMBERS_FILE, MembersError, MembersProblem};
+use crate::custom::core_id;
+use crate::driver::NodeId;
+use crate::file;
+use crate::log::{self, FIRST_INDEX_FILE, Found, ORIGIN_FILE};
+use crate::mark::MARK_FILE;
+use crate::membership::Membership;
+use crate::node::{
+    ClusterNode, Delivery, NodeError, NodeFault, Outbox, Storage, TimedConfig, TimedMessage,
+    TimedNode,
+};
+use crate::service::{ClusteredService, ServiceSnapshot};
+use crate::snapshot::SnapshotConfig;
+use crate::timed::ClockSample;
+use crate::{LogError, custom::Custom};
+
+/// The lock's file.
+pub const LOCK_FILE: &str = "cluster-lock";
+/// The snapshot store's directory, inside the node's.
+pub const SNAPSHOTS_DIR: &str = "snapshots";
+
+/// What a node is made with, the same at `create` and at every `open`.
+#[derive(Debug, Clone)]
+pub struct PersistentConfig {
+    /// This server, one of the voters.
+    pub id: NodeId,
+    /// The cluster's servers, 3 or 5, in any order.
+    pub voters: Vec<NodeId>,
+    /// The cluster's identity.
+    pub identity: ClusterId,
+    /// The log's and the snapshots' segments.
+    pub geometry: Geometry,
+    /// The clocks, the core's limits and the container.
+    pub timed: TimedConfig,
+    /// When a snapshot is taken and how many are kept.
+    pub snapshots: SnapshotConfig,
+    /// The bytes that the service's parts of a snapshot may take.
+    pub part_bytes: usize,
+    /// How many parts the service may write.
+    pub parts: usize,
+}
+
+/// One of the two records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Record {
+    /// `cluster-members`.
+    Voters,
+    /// `cluster-identity`.
+    Identity,
+}
+
+/// Why a directory gives no node. Each variant that needs something else of
+/// the host is one of its own.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PersistentError {
+    /// The configuration is refused: nothing was read or written.
+    #[error("the configuration: {0}")]
+    Config(NodeError),
+    /// This server is not one of the voters.
+    #[error("server {0} is not one of the voters")]
+    NotAVoter(NodeId),
+    /// The service may write no part, or more than a snapshot holds.
+    #[error("a snapshot of the service holds 1 to {most} parts, not {parts}")]
+    Parts {
+        /// The configured number.
+        parts: usize,
+        /// The most.
+        most: usize,
+    },
+    /// Another node has the directory. Try again once it is gone.
+    #[error("another node has the directory")]
+    Busy,
+    /// `create` of a directory whose bootstrap has ended: open it.
+    #[error("the directory holds a node already")]
+    Exists,
+    /// `open` of a directory whose bootstrap has not ended: create it.
+    #[error("the directory holds no node yet")]
+    NotCreated,
+    /// The directory holds state without this record.
+    #[error("the directory has state and no record of its {0:?}")]
+    Missing(Record),
+    /// The record of the voters is damaged or not of this version.
+    #[error("the record of the voters is refused: {0}")]
+    Voters(MembersProblem),
+    /// The record of the identity is damaged or not of this version.
+    #[error("the record of the identity is refused: {0}")]
+    Identity(IdentityProblem),
+    /// The directory is of other voters. The ids are the core's: a
+    /// server's id plus one.
+    #[error("the directory is of the voters {found:?}, not {expected:?}")]
+    OtherVoters {
+        /// The configured ones.
+        expected: Box<Membership>,
+        /// The recorded ones.
+        found: Box<Membership>,
+    },
+    /// The directory is of another cluster.
+    #[error("the directory is of the cluster {found:?}, not {expected:?}")]
+    OtherIdentity {
+        /// The configured one.
+        expected: ClusterId,
+        /// The recorded one.
+        found: ClusterId,
+    },
+    /// The directory is an isolated rebuild (ADR-0123 decision 5), which
+    /// this node never runs.
+    #[error("the directory is an isolated rebuild")]
+    Isolated,
+    /// `create` of a directory with something that it does not leave.
+    #[error("the directory holds {0:?}, which is not of an unfinished creation")]
+    Foreign(String),
+    /// The disk failed.
+    #[error("{during}: {error}")]
+    Io {
+        /// What the node was doing.
+        during: &'static str,
+        /// The disk's error.
+        error: io::Error,
+    },
+    /// The log, the snapshots, a membership in them, the service or the
+    /// core.
+    #[error(transparent)]
+    Node(NodeError),
+}
+
+/// For `map_err`: the disk's error while `during`.
+fn io_error(during: &'static str) -> impl Fn(io::Error) -> PersistentError {
+    move |error| PersistentError::Io { during, error }
+}
+
+/// What the node's log holds, from memory: the last values stay after the
+/// node went down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogExtent {
+    /// The index of the first entry, 1 while the log is whole.
+    pub first_index: u64,
+    /// The entries, those not committed included.
+    pub entries: u64,
+    /// The bytes of their frames with the padding. The snapshots, the
+    /// journal and what the file system takes are not in it.
+    pub bytes: u64,
+}
+
+/// The configuration, checked.
+struct Checked {
+    /// The voters' servers, ascending.
+    peers: Vec<NodeId>,
+    own: Membership,
+}
+
+impl Checked {
+    fn of<S: ClusteredService + Clone, D: Disk + Clone>(
+        config: &PersistentConfig,
+        service: &S,
+    ) -> Result<Self, PersistentError> {
+        let mut peers = config.voters.clone();
+        peers.sort_unstable();
+        if !peers.contains(&config.id) {
+            return Err(PersistentError::NotAVoter(config.id));
+        }
+        TimedNode::<S, D>::validate(config.id, &peers, service.clone(), &config.timed)
+            .map_err(PersistentError::Config)?;
+        config
+            .snapshots
+            .check()
+            .map_err(|error| PersistentError::Config(error.into()))?;
+        let most = crate::service::MAX_SERVICE_PARTS;
+        if config.parts == 0 || config.parts > most {
+            return Err(PersistentError::Parts {
+                parts: config.parts,
+                most,
+            });
+        }
+        let ids: Vec<u64> = peers.iter().map(|&peer| core_id(peer)).collect();
+        // The core took these voters just above.
+        let own = Membership::new(&ids, &[]).map_err(|_| PersistentError::NotAVoter(config.id))?;
+        Ok(Self { peers, own })
+    }
+}
+
+/// The directory as it is found, read only: both records, valid and equal
+/// to the configuration where they exist, and every name.
+struct Directory {
+    voters: bool,
+    identity: bool,
+    names: Vec<String>,
+}
+
+/// A record's temporary file, which a crash can leave.
+fn is_temporary(name: &str, record: &str) -> bool {
+    name.strip_suffix(".tmp") == Some(record)
+}
+
+impl Directory {
+    fn read<D: Disk>(
+        disk: &mut D,
+        dir: &Path,
+        config: &PersistentConfig,
+        own: Membership,
+    ) -> Result<Self, PersistentError> {
+        let voters = cluster_members::load(disk, dir).map_err(|error| match error {
+            MembersError::Io(error) => io_error("reading the voters")(error),
+            MembersError::Refused(problem) => PersistentError::Voters(problem),
+        })?;
+        let identity = match IdentityRecord::load(disk, dir) {
+            Ok(identity) => identity,
+            Err(IdentityError::Refused(problem)) => return Err(PersistentError::Identity(problem)),
+            Err(IdentityError::Io(error)) => return Err(io_error("reading the identity")(error)),
+            // A load gives neither.
+            Err(IdentityError::Missing | IdentityError::Exists) => None,
+        };
+        let mut names = disk.list(dir).map_err(io_error("listing the directory"))?;
+        names.sort_unstable();
+        let directory = Self {
+            voters: voters.is_some(),
+            identity: identity.is_some(),
+            names,
+        };
+        // An identity without voters is no state of a creation.
+        if voters.is_none() && identity.is_some() {
+            return Err(PersistentError::Missing(Record::Voters));
+        }
+        if let Some(found) = voters.filter(|found| *found != own) {
+            return Err(PersistentError::OtherVoters {
+                expected: Box::new(own),
+                found: Box::new(found),
+            });
+        }
+        if let Some(record) = identity {
+            if record.isolated() {
+                return Err(PersistentError::Isolated);
+            }
+            if record.identity != config.identity {
+                return Err(PersistentError::OtherIdentity {
+                    expected: config.identity,
+                    found: record.identity,
+                });
+            }
+        }
+        Ok(directory)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.names.iter().any(|found| found == name)
+    }
+
+    /// The first record that is missing under what the directory holds
+    /// besides the lock, the records and their temporary files.
+    fn lacks(&self) -> Option<Record> {
+        let state = self.names.iter().any(|name| {
+            name != LOCK_FILE
+                && name != CLUSTER_MEMBERS_FILE
+                && name != CLUSTER_IDENTITY_FILE
+                && !is_temporary(name, CLUSTER_MEMBERS_FILE)
+                && !is_temporary(name, CLUSTER_IDENTITY_FILE)
+        });
+        match (self.voters, self.identity) {
+            _ if !state => None,
+            (false, _) => Some(Record::Voters),
+            (true, false) => Some(Record::Identity),
+            (true, true) => None,
+        }
+    }
+
+    /// Whether a creation may go on from here: the order of the creation
+    /// leaves nothing else.
+    fn admits_create<D: Disk>(&self, disk: &mut D, dir: &Path) -> Result<(), PersistentError> {
+        if let Some(record) = self.lacks() {
+            return Err(PersistentError::Missing(record));
+        }
+        if self.has(FIRST_INDEX_FILE) {
+            return Err(PersistentError::Exists);
+        }
+        let known = |name: &str| {
+            [
+                LOCK_FILE,
+                CLUSTER_MEMBERS_FILE,
+                CLUSTER_IDENTITY_FILE,
+                MARK_FILE,
+                ORIGIN_FILE,
+            ]
+            .contains(&name)
+                || [
+                    CLUSTER_MEMBERS_FILE,
+                    CLUSTER_IDENTITY_FILE,
+                    ORIGIN_FILE,
+                    FIRST_INDEX_FILE,
+                ]
+                .iter()
+                .any(|record| is_temporary(name, record))
+        };
+        if let Some(name) = self.names.iter().find(|name| !known(name)) {
+            return Err(PersistentError::Foreign(name.clone()));
+        }
+        // A disk that keeps no directories lists none of them.
+        match disk.list(&dir.join(SNAPSHOTS_DIR)) {
+            Ok(names) if names.is_empty() => {}
+            Ok(_) => return Err(PersistentError::Foreign(SNAPSHOTS_DIR.to_owned())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error("listing the snapshots")(error)),
+        }
+        let mark = log::find_mark(disk, dir).map_err(io_error("reading the watermark"))?;
+        let origin = log::find_origin(disk, dir).map_err(io_error("reading the origin"))?;
+        if mark == Found::Other {
+            return Err(PersistentError::Foreign(MARK_FILE.to_owned()));
+        }
+        // The origin comes after the watermark.
+        if origin == Found::Other || (origin == Found::Created && mark == Found::Missing) {
+            return Err(PersistentError::Foreign(ORIGIN_FILE.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Whether the directory holds a node whose log is whole, as far as its
+    /// records say.
+    fn admits_open<D: Disk>(&self, disk: &mut D, dir: &Path) -> Result<(), PersistentError> {
+        if let Some(record) = self.lacks() {
+            return Err(PersistentError::Missing(record));
+        }
+        if !self.has(FIRST_INDEX_FILE) {
+            // Only what a creation leaves may be created again.
+            return match self.admits_create(disk, dir) {
+                Ok(()) => Err(PersistentError::NotCreated),
+                Err(PersistentError::Foreign(_)) => {
+                    Err(PersistentError::Node(LogError::FirstIndex.into()))
+                }
+                Err(error) => Err(error),
+            };
+        }
+        log::check_whole(disk, dir)
+            .and_then(|()| log::check_records(disk, dir))
+            .map_err(|error| match error {
+                LogError::Io(error) => io_error("reading the log's records")(error),
+                LogError::NotWhole { first_index } => {
+                    PersistentError::Node(NodeError::NotWhole { first_index })
+                }
+                error => PersistentError::Node(error.into()),
+            })
+    }
+}
+
+/// Takes the directory. Its file is opened or created, never truncated.
+fn lock<D: Disk>(disk: &mut D, dir: &Path) -> Result<D::File, PersistentError> {
+    let failed = io_error("locking the directory");
+    let path = dir.join(LOCK_FILE);
+    let opened = match disk.open(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match disk.create_new(&path) {
+            // Another node created it in between.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => disk.open(&path),
+            created => created,
+        },
+        opened => opened,
+    };
+    let file = opened.map_err(&failed)?;
+    match disk.lock(&file) {
+        Ok(()) => Ok(file),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(PersistentError::Busy),
+        Err(error) => Err(failed(error)),
+    }
+}
+
+/// Makes the record `name` durable: written when it is not there, and
+/// otherwise synced as it stands, since the call that wrote it may have
+/// failed before its name was durable.
+fn settle<D: Disk>(
+    disk: &mut D,
+    dir: &Path,
+    (name, there): (&str, bool),
+    bytes: &[u8],
+) -> io::Result<()> {
+    if there {
+        let file = disk.open(&dir.join(name))?;
+        disk.sync(&file)?;
+        return disk.sync_dir(dir);
+    }
+    file::replace(disk, dir, name, bytes)
+}
+
+/// The snapshot store's directory, there and durable.
+fn snapshots_dir<D: Disk>(disk: &mut D, dir: &Path) -> Result<PathBuf, PersistentError> {
+    let failed = io_error("creating the snapshots' directory");
+    let snapshots = dir.join(SNAPSHOTS_DIR);
+    disk.create_dir(&snapshots).map_err(&failed)?;
+    disk.sync_dir(dir).map_err(&failed)?;
+    Ok(snapshots)
+}
+
+/// A node over a directory of its own (see the module).
+///
+/// It goes down for good when its storage fails, when a snapshot cannot be
+/// written and when another membership reaches it
+/// ([`PersistentNode::stopped`]). It then takes no message and no time, and
+/// only a new [`PersistentNode::open`] goes on. A service whose snapshot
+/// does not fit does not stop it ([`ClusterNode::snapshot_refused`]).
+pub struct PersistentNode<S, D: Disk + Clone> {
+    node: TimedNode<S, D>,
+    extent: LogExtent,
+    refused_snapshots: u64,
+    /// Held until everything above is gone.
+    _lock: D::File,
+}
+
+impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
+    /// A new node in `dir`, which exists and is the node's alone. One whose
+    /// creation did not end goes on, with the same voters and identity.
+    ///
+    /// # Errors
+    ///
+    /// [`PersistentError`]. An error after the checks may leave a part of
+    /// the creation, or all of it: then another `create` answers
+    /// [`PersistentError::Exists`] and `open` goes on.
+    pub fn create(
+        (mut disk, dir): (D, &Path),
+        service: S,
+        config: &PersistentConfig,
+    ) -> Result<Self, PersistentError> {
+        let Checked { peers, own } = Checked::of::<S, D>(config, &service)?;
+        let lock = lock(&mut disk, dir)?;
+        let found = Directory::read(&mut disk, dir, config, own)?;
+        found.admits_create(&mut disk, dir)?;
+        settle(
+            &mut disk,
+            dir,
+            (CLUSTER_MEMBERS_FILE, found.voters),
+            &cluster_members::encode(own),
+        )
+        .map_err(io_error("writing the voters"))?;
+        let identity = IdentityRecord {
+            identity: config.identity,
+            isolated_from: None,
+        };
+        settle(
+            &mut disk,
+            dir,
+            (CLUSTER_IDENTITY_FILE, found.identity),
+            &identity.encode(),
+        )
+        .map_err(io_error("writing the identity"))?;
+        let node = TimedNode::create_fixed(
+            (config.id, (peers, own)),
+            (disk.clone(), dir),
+            config.geometry,
+            service,
+            &config.timed,
+        )
+        .map_err(PersistentError::Node)?;
+        let snapshots = snapshots_dir(&mut disk, dir)?;
+        let node = node
+            .with_snapshots(
+                &snapshots,
+                config.snapshots,
+                ServiceSnapshot::new(config.part_bytes, config.parts),
+            )
+            .map_err(PersistentError::Node)?;
+        Ok(Self::up(node, lock))
+    }
+
+    /// The node that `dir` holds, from its latest snapshot and the entries
+    /// after it.
+    ///
+    /// # Errors
+    ///
+    /// [`PersistentError`]. One about the records, the directory or the
+    /// configuration changed nothing but the lock's file. A later one may
+    /// have repaired what a crash left, and never took another membership.
+    pub fn open(
+        (mut disk, dir): (D, &Path),
+        service: S,
+        config: &PersistentConfig,
+    ) -> Result<Self, PersistentError> {
+        let Checked { peers, own } = Checked::of::<S, D>(config, &service)?;
+        let lock = lock(&mut disk, dir)?;
+        Directory::read(&mut disk, dir, config, own)?.admits_open(&mut disk, dir)?;
+        let snapshots = snapshots_dir(&mut disk, dir)?;
+        let parts = ServiceSnapshot::new(config.part_bytes, config.parts);
+        let node = TimedNode::open_fixed(
+            (config.id, (peers, own)),
+            (disk, dir),
+            config.geometry,
+            service,
+            &config.timed,
+            Storage {
+                snapshots: Some((&snapshots, config.snapshots, parts)),
+                hold: None,
+            },
+        )
+        .map_err(PersistentError::Node)?;
+        Ok(Self::up(node, lock))
+    }
+
+    fn up(node: TimedNode<S, D>, lock: D::File) -> Self {
+        let mut up = Self {
+            node,
+            extent: LogExtent {
+                first_index: 1,
+                entries: 0,
+                bytes: 0,
+            },
+            refused_snapshots: 0,
+            _lock: lock,
+        };
+        up.observe();
+        up
+    }
+
+    fn observe(&mut self) {
+        if let Some((first_index, entries, bytes)) = self.node.log_extent() {
+            self.extent = LogExtent {
+                first_index,
+                entries,
+                bytes,
+            };
+        }
+    }
+
+    /// The node, to read.
+    #[must_use]
+    pub const fn node(&self) -> &ClusterNode<Custom, S, D> {
+        self.node.node()
+    }
+
+    /// Why it went down, if it did.
+    #[must_use]
+    pub fn stopped(&self) -> Option<&NodeFault> {
+        self.node().stopped()
+    }
+
+    /// What its log holds.
+    #[must_use]
+    pub const fn log_extent(&self) -> LogExtent {
+        self.extent
+    }
+
+    /// The snapshots of other servers that it did not take: this node
+    /// installs none.
+    #[must_use]
+    pub const fn refused_snapshots(&self) -> u64 {
+        self.refused_snapshots
+    }
+
+    /// As [`TimedNode::tick`]; nothing once it is down.
+    pub fn tick(&mut self, sample: ClockSample, out: &mut Outbox<TimedMessage>) {
+        if self.node().is_up() {
+            self.node.tick(sample, out);
+            self.observe();
+        }
+    }
+
+    /// As [`TimedNode::deliver`]; nothing once it is down. A change of
+    /// membership is not taken, and neither is a snapshot. An append with
+    /// another membership stops the node before its core has any of it.
+    pub fn deliver(&mut self, from: NodeId, message: TimedMessage, out: &mut Outbox<TimedMessage>) {
+        if !self.node().is_up() {
+            return;
+        }
+        match message {
+            Delivery::Change(_) => return,
+            Delivery::Snapshot { .. } => {
+                self.refused_snapshots = self.refused_snapshots.saturating_add(1);
+                return;
+            }
+            message => self.node.deliver_fixed(from, message, out),
+        }
+        self.observe();
+    }
+
+    /// As [`TimedNode::buffer`].
+    pub fn buffer(&mut self) -> Vec<u8> {
+        self.node.buffer()
+    }
+
+    /// As [`TimedNode::recycle`].
+    pub fn recycle(&mut self, message: TimedMessage) {
+        self.node.recycle(message);
+    }
+
+    /// Closes the log, then leaves the directory. A node that is dropped
+    /// leaves it as a crash does.
+    ///
+    /// # Errors
+    ///
+    /// The log's close error. The directory is free in either case.
+    pub fn close(mut self) -> Result<(), LogError> {
+        self.node.shutdown()
+    }
+}
