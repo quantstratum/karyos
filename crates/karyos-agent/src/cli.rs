@@ -71,7 +71,8 @@ KARYOS-AGENT 1 limits [DIMENSION=VALUE ...], KARYOS-AGENT 1 capabilities
 the join metadata registry's KARYOS-AGENT 1 join-put DIR KIND KEY
 NAME=VALUE... and join-retire DIR KIND KEY (registrar, administrator),
 join-get DIR KIND KEY [AT_NS] and join-list DIR [KIND KEY], KIND being
-stream, point or counter, or KARYOS-AGENT 1 rate-change DIR STREAM_ID
+stream, point or counter, or KARYOS-AGENT 1 cluster-view CLUSTER or
+cluster-state CLUSTER, or KARYOS-AGENT 1 rate-change DIR STREAM_ID
 SESSION_ID EXPECTED AUTHORITY MSG_RATE MSG_BURST BYTE_RATE BYTE_BURST
 [REASON], AUTHORITY safety (operator, risk-officer, administrator) or
 administrator (administrator), byte rate and burst 0 0 for no byte limit,

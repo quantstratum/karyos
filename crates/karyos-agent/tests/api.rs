@@ -189,7 +189,8 @@ fn capabilities_tell_unavailable_from_forbidden() {
             r#"{"name":"cluster-command","state":"unavailable","reason":"not_configured"},"#,
             r#"{"name":"journal-history","state":"unavailable","reason":"not_configured"},"#,
             r#"{"name":"journal-append","state":"unavailable","reason":"not_configured"},"#,
-            r#"{"name":"cluster-view","state":"unavailable","reason":"not_configured"}]}"#,
+            r#"{"name":"cluster-view","state":"unavailable","reason":"not_configured"},"#,
+            r#"{"name":"cluster-state","state":"unavailable","reason":"not_configured"}]}"#,
             "\n"
         )
     );
@@ -1306,5 +1307,114 @@ fn a_viewer_reads_a_clusters_replication_view() {
         view_before.0.split("\"agent\"").next(),
         view_after.0.split("\"agent\"").next(),
         "the view's drivers and journal are unchanged by an attached Cluster"
+    );
+}
+
+/// A Cluster whose product reports a state, and no replication view.
+#[derive(Debug)]
+struct Stated {
+    state: Option<karyos_agent::cluster_state::ClusterState>,
+}
+
+impl karyos_agent::cluster_admin::ClusterGateway for Stated {
+    fn commands(&self) -> Vec<karyos_agent::cluster_admin::AdminCommand> {
+        Vec::new()
+    }
+
+    fn submit(
+        &mut self,
+        _: &karyos_agent::cluster_admin::Submission<'_>,
+    ) -> karyos_agent::cluster_admin::ClusterReply {
+        karyos_agent::cluster_admin::ClusterReply::NoAnswer
+    }
+
+    fn state(&mut self) -> Option<karyos_agent::cluster_state::ClusterState> {
+        self.state.clone()
+    }
+}
+
+/// karyos#1767: `cluster-state` over the socket, for a viewer: a recovery
+/// point the standby does not know is `null`, two members differ before the
+/// activation index, indices are whole; a Cluster without a state, an unknown
+/// one and bad arguments are refused, typed; `cluster-view` is unchanged.
+#[test]
+fn a_viewer_reads_a_clusters_state() {
+    use karyos_agent::cluster_state::{
+        ClusterState, MemberVersions, PendingActivation, StandbyState, Version, VersionState,
+    };
+    use karyos_agent::report::Report;
+
+    let _serial = serial();
+    let dir = dir("cluster-state");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut agent = Agent::new(AgentConfig::new(Vec::new()));
+    let mut server =
+        Server::bind(ApiConfig::new(dir.join("api"), vec![(own(), Role::Viewer)])).unwrap();
+    let mut state = ClusterState::new(1, Some(u64::MAX - 1));
+    state.standby = Report::Reported(StandbyState::new(None, None));
+    state.versions = Report::Reported(
+        VersionState::new(
+            Some(PendingActivation {
+                version: Version {
+                    service: 2,
+                    schema: 1,
+                },
+                index: u64::MAX,
+            }),
+            vec![
+                MemberVersions::new(1, None, Some(2)),
+                MemberVersions::new(2, None, Some(1)),
+            ],
+        )
+        .unwrap(),
+    );
+    agent
+        .attach_cluster("sequencer", Box::new(Stated { state: Some(state) }))
+        .unwrap();
+    agent
+        .attach_cluster("silent", Box::new(Stated { state: None }))
+        .unwrap();
+    let mut asked = |agent: &mut Agent, request: &str| {
+        ask(&mut server, agent, &format!("KARYOS-AGENT 1 {request}\n"))
+    };
+    let (answer, served) = asked(&mut agent, "cluster-state sequencer");
+    assert_eq!(served, [Served::Refused]);
+    assert_eq!(
+        answer, "{\"error\":\"state unavailable\"}\n",
+        "not read yet"
+    );
+    agent.refresh();
+    let (answer, served) = asked(&mut agent, "cluster-state sequencer");
+    assert_eq!(served, [Served::ClusterState]);
+    assert!(
+        answer.ends_with(concat!(
+            r#","node":1,"applied":18446744073709551614,"#,
+            r#""snapshot":{"state":"unavailable","reason":"not_reported"},"#,
+            r#""standby":{"state":"reported","verified":null,"recovery_point":null},"#,
+            r#""versions":{"state":"reported","pending":{"service":2,"schema":1,"index":18446744073709551615},"#,
+            r#""members":[{"id":1,"active":null,"supported":2},{"id":2,"active":null,"supported":1}]},"#,
+            r#""upgrade":{"state":"unavailable","reason":"not_reported"}}"#,
+            "\n"
+        )),
+        "{answer}"
+    );
+    for (request, error) in [
+        ("cluster-state silent", r#"{"error":"state unavailable"}"#),
+        ("cluster-state other", r#"{"error":"unknown cluster"}"#),
+        (
+            "cluster-state",
+            r#"{"error":"bad arguments","request":"cluster-state"}"#,
+        ),
+        // It reports a state and no view: each request says its own.
+        ("cluster-view sequencer", r#"{"error":"view unavailable"}"#),
+    ] {
+        let (answer, served) = asked(&mut agent, request);
+        assert_eq!(served, [Served::Refused], "{request}");
+        assert_eq!(answer, format!("{error}\n"), "{request}");
+    }
+    let (answer, _) = asked(&mut agent, "capabilities");
+    assert!(
+        answer.contains(r#"{"name":"cluster-state","state":"served","reason":null}"#),
+        "{answer}"
     );
 }

@@ -570,6 +570,20 @@ impl Agent {
         self.clusters.view(cluster)
     }
 
+    /// The snapshot, standby, version and upgrade state of the Cluster
+    /// attached as `cluster`, as the last refresh read it, with the host time
+    /// of that read (karyos#1767; [`crate::cluster_state`]).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::cluster_admin::ViewRefusal`].
+    pub fn cluster_state(
+        &self,
+        cluster: &str,
+    ) -> Result<(&crate::cluster_state::ClusterState, u64), crate::cluster_admin::ViewRefusal> {
+        self.clusters.state(cluster)
+    }
+
     /// Makes admin command `command` with `parameters` on the Cluster
     /// attached as `cluster`, under the caller's operation id `operation`,
     /// for `requester` with `clearance`: journalled before and after, or
@@ -2180,7 +2194,9 @@ impl Agent {
                     ),
                     // Every role reads an attached Cluster's view
                     // (karyos#703).
-                    "cluster-view" => (self.clusters.is_empty().then_some("not_configured"), true),
+                    "cluster-view" | "cluster-state" => {
+                        (self.clusters.is_empty().then_some("not_configured"), true)
+                    }
                     // A name added to CAPABILITIES must be classified here.
                     _ => (Some("not_configured"), true),
                 };
