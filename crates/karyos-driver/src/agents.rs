@@ -35,6 +35,7 @@
 //!   resources can be released. The conductor treats it as fatal for the
 //!   driver.
 
+mod alone;
 pub mod chain;
 pub(crate) mod conflated_gate;
 pub use conflated_gate::BarrierAckBound;

@@ -1657,6 +1657,7 @@ impl<T: StreamTerms> Outbound<T> {
         // epoch: one asked in this epoch stays for the sender to act on.
         if self.opened != Some(epoch) {
             self.needs_reset = false;
+            self.epoch_over = false;
             self.reset_requested = None;
         }
         self.opened = Some(epoch);
@@ -2255,6 +2256,19 @@ impl<T: StreamTerms> Outbound<T> {
             return Ok(staged);
         }
         let burst = self.guard.as_deref().and_then(GuardGate::message_burst);
+        // The destinations with a header-only frame in doubt on this lane: their
+        // queue takes nothing more until the reset that it asked for (karyos#1734).
+        let doubts = match (self.guard.as_deref(), self.fanout.as_deref()) {
+            (Some(guard), Some(fanout)) => {
+                let targets = fanout.targets.iter().enumerate();
+                let held = targets.filter(|(_, target)| {
+                    let seat = target.seat;
+                    seat.is_some_and(|seat| guard.header_in_doubt(lane, seat))
+                });
+                held.fold(0, |doubts, (at, _)| doubts | bit(at))
+            }
+            _ => 0,
+        };
         loop {
             // A protected publication's targets seal only while its role's
             // key fence admits the sender (H8 R3-1).
@@ -2363,11 +2377,12 @@ impl<T: StreamTerms> Outbound<T> {
             };
             // Whether some live target takes datagrams: MD-7's "while the
             // others take it".
-            let advancing = fanout
-                .targets
-                .iter()
-                .filter(|target| target.live && target.opened == Some(epoch))
-                .any(room);
+            let taking = |(at, target): &(usize, &Target)| {
+                target.live && target.opened == Some(epoch) && doubts & bit(*at) == 0
+            };
+            let targets = || fanout.targets.iter().enumerate().filter(taking);
+            let advancing = targets().any(|(_, target)| room(target));
+            let alone = doubts != 0 && targets().next().is_none();
             let backpressure = fanout.backpressure;
             let mut waiting = false;
             for (at, target) in fanout.targets.iter_mut().enumerate() {
@@ -2378,6 +2393,13 @@ impl<T: StreamTerms> Outbound<T> {
                     .copied()
                     .unwrap_or(true);
                 if done || !target.live {
+                    continue;
+                }
+                if doubts & bit(at) != 0 {
+                    // A required one bounds the publisher until the reset, and so
+                    // does an optional one when no other takes anything. Else it
+                    // misses this one, as before it is open.
+                    waiting |= target.required || alone;
                     continue;
                 }
                 if target.opened != Some(epoch) || (protected && (fenced || !target.auth.ready())) {
@@ -2581,6 +2603,7 @@ impl<T: StreamTerms> Outbound<T> {
                 let Some(queue) = target.queues.get(lane).copied() else {
                     continue;
                 };
+                let seat = target.seat.unwrap_or(0);
                 let Some(position) = self.readers.get(lane).map(|reader| reader.position()) else {
                     continue;
                 };
@@ -2589,10 +2612,13 @@ impl<T: StreamTerms> Outbound<T> {
                     continue;
                 }
                 let result = self.with_target_auth(at, |outbound| {
-                    outbound.write_heartbeat_on(tx, queue, lane, position, false)
+                    outbound.write_heartbeat_on(tx, (queue, seat), lane, position, false)
                 });
                 if result == HeaderSent::Lost {
                     self.target_lane_lost(at, lane);
+                }
+                if result == HeaderSent::Uncertain {
+                    self.header_in_doubt();
                 }
                 // Counted, but not toward the limit that removes the
                 // destination: idle, it holds up nobody, and an error that
@@ -2659,7 +2685,10 @@ impl<T: StreamTerms> Outbound<T> {
                         .as_deref()
                         .and_then(|fanout| fanout.targets.get(at))
                         .filter(|target| target.removed.is_none())
-                        .and_then(|target| target.queues.get(lane).copied());
+                        .and_then(|target| {
+                            let queue = target.queues.get(lane).copied()?;
+                            Some((queue, target.seat.unwrap_or(0)))
+                        });
                     if let Some(queue) = queue {
                         // The guard closed, now or at an earlier one: the rest
                         // finds it closed at the next step.
@@ -2691,6 +2720,10 @@ impl<T: StreamTerms> Outbound<T> {
                                 outbound.target_lane_lost(at, lane);
                                 failed |= bit(at);
                             }
+                            HeaderSent::Uncertain => {
+                                outbound.header_in_doubt();
+                                failed |= bit(at);
+                            }
                             HeaderSent::NotSent => failed |= bit(at),
                         }
                     }
@@ -2711,6 +2744,14 @@ impl<T: StreamTerms> Outbound<T> {
                 }
             },
         )
+    }
+
+    /// A header-only frame may have left to some destination: the shared endpoint
+    /// needs a reset, as for a first send of unknown exposure.
+    fn header_in_doubt(&mut self) {
+        if !std::mem::replace(&mut self.needs_reset, true) {
+            self.counters.bump(|c| &mut c.send_faults, 1);
+        }
     }
 
     /// Whether the guard, if any, keeps back a header-only frame of `lane` now.

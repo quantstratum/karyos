@@ -9,3 +9,6 @@
 - A close of a guard becomes effective once the reset of the endpoint has ended, also when
   the endpoint does not open again. With one path and with a list of destinations it waited
   for good (karyos#1734).
+- A publication, guarded or not, went on asking for the reset of its endpoint after that
+  reset, as long as its queues did not open again there. Each request interrupted
+  whoever used the endpoint. The end of the epoch now ends the need (karyos#1734).

@@ -125,7 +125,9 @@ use std::sync::Arc;
 use core::num::NonZeroU16;
 
 use karyos_client::SharedWords;
-use karyos_io::backend::{Exposure, GateDecision, SenderGate, SenderToken, TxQueueId, TxTicket};
+use karyos_io::backend::{
+    BackendEpoch, Exposure, GateDecision, SenderGate, SenderToken, TxQueueId, TxTicket,
+};
 use karyos_io::lanes::routes::{MAX_ROUTES, RoutedLaneSender, RoutedStaged};
 use karyos_io::lanes::{HeadRate, LaneGate, LaneSender, Left, StageError, Staged};
 use karyos_sys::applied_epoch::{Applied, AppliedEpoch};
@@ -613,6 +615,9 @@ struct State {
     /// (`Unknown`), in flight until the control path resolves them with a
     /// reopen.
     unknown: Vec<u64>,
+    /// Per route or seat, whether a header-only frame is one of `unknown`: its
+    /// queue takes nothing more until that ends.
+    headers: Vec<bool>,
     /// The last charge is of a datagram that its destinations still get: the
     /// read holds it as a copy does ([`GuardGate::read`]).
     reading: bool,
@@ -899,6 +904,10 @@ pub struct GuardGate {
     /// their endpoints need a reset. Several destinations have one endpoint, the
     /// first place.
     defied: [bool; MAX_ROUTES],
+    /// The controls of the publication that may have left on each path, and the
+    /// epoch of its endpoint. Several destinations have one endpoint, the first
+    /// place.
+    controls: [Option<(u64, BackendEpoch)>; MAX_ROUTES],
     /// The highest closed epoch applied.
     applied: u64,
     /// It waits for the between gates step to be published.
@@ -1054,6 +1063,7 @@ impl GuardGate {
                     bound: lane.bound,
                     aborting: None,
                     unknown: vec![0; routes],
+                    headers: vec![false; routes],
                     reading: false,
                     frontier: LaneFrontier::default(),
                 })
@@ -1072,6 +1082,7 @@ impl GuardGate {
             flushing: None,
             permitted: false,
             defied: [false; MAX_ROUTES],
+            controls: [None; MAX_ROUTES],
             applied: 0,
             guard_closed: false,
             unpublished: false,
@@ -1531,6 +1542,7 @@ impl GuardGate {
             heads,
             charges,
             unknown,
+            headers,
             aborting,
             frontier,
             ..
@@ -1557,6 +1569,9 @@ impl GuardGate {
         // The reset settled every item of the old queue.
         if let Some(unknown) = unknown.get_mut(route) {
             *unknown = 0;
+        }
+        if let Some(header) = headers.get_mut(route) {
+            *header = false;
         }
     }
 
@@ -1607,8 +1622,10 @@ impl GuardGate {
     /// Backend work in flight: heads exposed and not yet left, and heads
     /// that left unproven (or whose report contradicted the record) until the
     /// epoch of their queues is over (DN-7), on every route: a reopen shows it,
-    /// and so does what the endpoint proved without one. `None` only past
-    /// `u64`, which would take 2^64 unresolved reports.
+    /// and so does what the endpoint proved without one. The repairs, header-only
+    /// frames and controls without a conclusive report count as well, a
+    /// control until its queue is closed (karyos#1734). `None` only past `u64`,
+    /// which would take 2^64 unresolved reports.
     ///
     /// The count errs high, never low: the matching prefix of a
     /// contradicted exposure, a permitted head the backend keeps pending,
@@ -1621,7 +1638,11 @@ impl GuardGate {
             .seats
             .as_ref()
             .map_or(Some(0), seats::Seats::departed)?;
-        self.lanes.iter().try_fold(departed, |total, state| {
+        let controls = self.controls.iter().flatten();
+        let apart = controls
+            .map(|(count, _)| *count)
+            .try_fold(departed, u64::checked_add)?;
+        self.lanes.iter().try_fold(apart, |total, state| {
             state
                 .heads
                 .iter()
@@ -2066,7 +2087,9 @@ impl GuardGate {
     /// The backend can still have it, though, until the epoch of the route's queues
     /// has `ended` for sure: it stays in flight, as one of unknown exposure, and this
     /// is called again until then. An absent half alone proves nothing
-    /// (karyos#1758).
+    /// (karyos#1758). A header-only frame in doubt closes its queue as long. Its
+    /// controls have a route of their own, which can be of a later epoch
+    /// ([`GuardGate::controls_reset`]).
     pub(crate) fn route_away(&mut self, lane: usize, route: usize, ended: bool) {
         let Some(state) = self.lanes.get_mut(lane) else {
             return;
@@ -2096,6 +2119,84 @@ impl GuardGate {
             } else {
                 unknown.saturating_add(exposed)
             };
+        }
+        if ended && let Some(header) = state.headers.get_mut(route) {
+            *header = false;
+        }
+    }
+
+    /// A repair in `lane` up to `to` may have left on `route`: in flight until a
+    /// reset. If it can be a `first` exposure, what it holds is not `Aborted` any
+    /// more. Over several destinations [`GuardGate::repaired`] notes both.
+    pub(crate) fn repair_uncertain(&mut self, lane: usize, route: usize, to: u64, first: bool) {
+        if self.seats.is_some() {
+            return;
+        }
+        if first && let Some(state) = self.lanes.get_mut(lane) {
+            // No hole: another path may have proven it.
+            state.frontier.left_hi = state.frontier.left_hi.max(to);
+        }
+        self.uncertain(lane, route);
+    }
+
+    /// A header-only frame of `lane` may have left on `route`, or at that seat: in
+    /// flight until a reset. It carries nothing, so no message changes. `defied`:
+    /// it had not been let through, which is a fault.
+    pub(crate) fn header_uncertain(&mut self, lane: usize, route: usize, defied: bool) {
+        self.uncertain(lane, route);
+        let state = self.lanes.get_mut(lane);
+        if let Some(header) = state.and_then(|state| state.headers.get_mut(route)) {
+            *header = true;
+        }
+        if defied {
+            let _ = self.fault(Some(lane));
+        }
+    }
+
+    fn uncertain(&mut self, lane: usize, route: usize) {
+        let state = self.lanes.get_mut(lane);
+        if let Some(count) = state.and_then(|state| state.unknown.get_mut(route)) {
+            bump(count, &mut self.counts.overflows);
+        }
+    }
+
+    /// Whether something of `lane` may have left on `route`, or at that seat, and
+    /// only a reset ends it: until then no header-only frame follows it.
+    pub(crate) fn in_doubt(&self, lane: usize, route: usize) -> bool {
+        self.lanes
+            .get(lane)
+            .and_then(|state| state.unknown.get(route))
+            .is_some_and(|count| *count > 0)
+    }
+
+    /// Whether a header-only frame of `lane` may have left on `route`, or at that
+    /// seat, and only a reset ends it: the backend may still take datagrams on that
+    /// queue, and the frame may still be ahead of them. So no DATA is staged there.
+    pub(crate) fn header_in_doubt(&self, lane: usize, route: usize) -> bool {
+        self.lanes
+            .get(lane)
+            .and_then(|state| state.headers.get(route))
+            .is_some_and(|header| *header)
+    }
+
+    /// `count` controls of the publication may have left on the endpoint of
+    /// `path`, in its `epoch`: those in flight there now.
+    pub(crate) fn controls_uncertain(&mut self, path: usize, count: u64, epoch: BackendEpoch) {
+        if let Some(controls) = self.controls.get_mut(path) {
+            *controls = (count > 0).then_some((count, epoch));
+        }
+    }
+
+    /// Whether a control of the publication may have left on some path.
+    pub(crate) fn controls_in_doubt(&self) -> bool {
+        self.controls.iter().any(Option::is_some)
+    }
+
+    /// The controls of `path` are not in flight any more if `over` says so of the
+    /// epoch that they left in.
+    pub(crate) fn controls_reset(&mut self, path: usize, over: impl FnOnce(BackendEpoch) -> bool) {
+        if let Some(controls) = self.controls.get_mut(path) {
+            *controls = controls.filter(|(_, sent)| !over(*sent));
         }
     }
 

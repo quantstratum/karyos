@@ -358,8 +358,11 @@ pub(super) struct RouteSlot {
     /// This route's endpoint needs a reset before the route sends again: a
     /// failure of its half, an item of unknown exposure, a fault its queue
     /// refused to retry, or a repair queue that only a reset brings back. Its
-    /// new epoch clears it.
+    /// open in a new epoch clears it.
     needs_reset: bool,
+    /// The epoch that its queues were opened in is over: that reset is done,
+    /// whether they open again or not, and it asks for no other.
+    epoch_over: bool,
     /// Its copies were forgotten while its half was away ([`settle_away`]):
     /// its queues may still hold them, so only a new epoch opens it again.
     forgotten: bool,
@@ -601,6 +604,7 @@ impl Routed {
                     opened: None,
                     route: None,
                     needs_reset: false,
+                    epoch_over: false,
                     forgotten: false,
                     reset_requested: None,
                     last_sent: None,
@@ -638,8 +642,21 @@ impl Routed {
     pub(super) fn routes_needing_reset(&self) -> impl Iterator<Item = EndpointId> + '_ {
         self.routes
             .iter()
-            .filter(|route| route.needs_reset)
+            .filter(|route| route.needs_reset && !route.epoch_over)
             .map(|route| route.endpoint)
+    }
+
+    /// Whether some route waits for its open in a new epoch, though its reset may
+    /// be done.
+    pub(super) fn waits_for_epoch(&self) -> bool {
+        self.routes.iter().any(|route| route.needs_reset)
+    }
+
+    /// The epoch that `route` is open in is over if `over` says so.
+    pub(super) fn epoch_seen(&mut self, route: usize, over: impl FnOnce(BackendEpoch) -> bool) {
+        if let Some(route) = self.routes.get_mut(route) {
+            route.epoch_over |= route.opened.is_some_and(over);
+        }
     }
 
     /// [`Outbound::reset_done`] for the route on `endpoint`.
@@ -660,6 +677,7 @@ impl Routed {
     ) -> impl Iterator<Item = (EndpointId, &mut Option<u64>)> + '_ {
         self.routes.iter_mut().filter_map(move |route| {
             let due = route.needs_reset
+                && !route.epoch_over
                 && route.reset_requested.is_none_or(|at| {
                     cycle
                         .checked_sub(at)
@@ -1523,8 +1541,9 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                     Half::Tx(tx) if *held == endpoint => Some(tx),
                     _ => None,
                 });
-                let result = tx.map(|tx| self.write_heartbeat_on(tx, queue, lane, position, false));
-                if result == Some(HeaderSent::Lost) {
+                let result =
+                    tx.map(|tx| self.write_heartbeat_on(tx, (queue, index), lane, position, false));
+                if matches!(result, Some(HeaderSent::Lost | HeaderSent::Uncertain)) {
                     self.route_lane_lost(index);
                 }
                 // An error that lasts is found by the path's next DATA, which
@@ -1593,7 +1612,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 _ => None,
             });
             if let Some(tx) = tx {
-                match self.write_heartbeat_on(tx, queue, lane, seal, true) {
+                match self.write_heartbeat_on(tx, (queue, index), lane, seal, true) {
                     HeaderSent::Submitted => {
                         submitted |= bit(index);
                         if let Some(first) = self.first_sends.get_mut(index) {
@@ -1605,7 +1624,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                         self.counters.bump(|c| &mut c.send_faults, 1);
                         faulted |= bit(index);
                     }
-                    HeaderSent::Lost => {
+                    HeaderSent::Lost | HeaderSent::Uncertain => {
                         self.route_lane_lost(index);
                         failed |= bit(index);
                     }
@@ -1666,6 +1685,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 open = true;
                 continue;
             }
+            slot.epoch_over = slot.opened.is_some();
             if slot.open_tried.is_some_and(|(tried, at)| {
                 tried == epoch && now.checked_sub(at).is_none_or(|age| age < spacing)
             }) {
@@ -1788,6 +1808,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             slot.opened = Some(epoch);
             slot.route = Some(route);
             slot.needs_reset = false;
+            slot.epoch_over = false;
             slot.forgotten = false;
             slot.reset_requested = None;
             open = true;

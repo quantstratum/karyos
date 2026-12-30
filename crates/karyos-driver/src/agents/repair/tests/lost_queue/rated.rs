@@ -13,13 +13,13 @@ const SECOND: u64 = 1_000_000_000;
 /// A guarded publication of a message for each second, two at once. Its gate began
 /// after the first datagram, so nobody paid for that one, and the second and the
 /// third emptied the bucket.
-struct Rated {
-    rig: LostRig,
+pub(super) struct Rated {
+    pub(super) rig: LostRig,
     word: Arc<karyos_client::HeapWords>,
     cell: Arc<karyos_sys::applied_epoch::AppliedEpoch>,
     frontier: Arc<karyos_sys::submission_frontier::SubmissionFrontier>,
     /// How many messages there are.
-    count: u32,
+    pub(super) count: u32,
 }
 
 /// Reports of a flush that do not say what became of the datagram.
@@ -34,7 +34,7 @@ enum Next {
 }
 
 impl Rated {
-    fn new(shape: Shape) -> Self {
+    pub(super) fn new(shape: Shape) -> Self {
         Self::after(LostRig::new(shape))
     }
 
@@ -82,13 +82,28 @@ impl Rated {
         sent[0]
     }
 
-    fn tokens(&self) -> u64 {
+    pub(super) fn in_flight(&self) -> u64 {
+        let gate = self.rig.outbound.guard_gate().unwrap();
+        gate.in_flight().unwrap()
+    }
+
+    /// The applied epoch and the work in flight of the acknowledgement.
+    pub(super) fn applied(&self) -> (u64, u64) {
+        let applied = self.cell.try_read().unwrap();
+        (applied.epoch, applied.in_flight)
+    }
+
+    pub(super) fn close(&mut self) {
+        self.go_on(Next::Close);
+    }
+
+    pub(super) fn tokens(&self) -> u64 {
         let gate = self.rig.outbound.guard_gate().unwrap();
         gate.message_tokens().unwrap()
     }
 
     /// A NAK for the message at `start`, and a round of repairs.
-    fn repair(&mut self, start: u64) {
+    pub(super) fn repair(&mut self, start: u64) {
         self.repair_of(start, 1056);
     }
 
@@ -133,7 +148,7 @@ impl Rated {
     }
 
     /// Both tokens are back.
-    fn refill(&mut self) {
+    pub(super) fn refill(&mut self) {
         self.rig.now += 2 * SECOND;
         self.rig.cycle();
         assert_eq!(self.tokens(), 2);
@@ -366,7 +381,7 @@ fn a_close_waits_for_the_report_of_a_denied_copy() {
 
 impl Rated {
     /// The outcome of the first `count` messages.
-    fn outcomes(&self, count: u32) -> Vec<Option<Kind>> {
+    pub(super) fn outcomes(&self, count: u32) -> Vec<Option<Kind>> {
         let outcome = |message| {
             let start = u64::from(message) * 1_056;
             let range = (start, start + 1_056);

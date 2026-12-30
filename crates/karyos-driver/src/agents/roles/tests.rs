@@ -6802,7 +6802,8 @@ fn control_routes_report_limits_and_failed_closes() {
                 epoch,
                 ControlRefusal {
                     limited: true,
-                    close_failed: 0
+                    close_failed: 0,
+                    in_doubt: false,
                 }
             )),
             "queue limit {queue_limit}"
@@ -6868,6 +6869,7 @@ fn a_control_close_failure_counts_for_the_limit() {
                 ControlRefusal {
                     limited: false,
                     close_failed: 1,
+                    in_doubt: false,
                 },
             );
         }
@@ -6882,6 +6884,7 @@ fn a_control_close_failure_counts_for_the_limit() {
             ControlRefusal {
                 limited: true,
                 close_failed: 0,
+                in_doubt: false,
             },
         );
         let mut asked = 0usize;

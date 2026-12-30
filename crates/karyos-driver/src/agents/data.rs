@@ -533,8 +533,11 @@ pub struct Outbound<T: StreamTerms = HeapTerms> {
     opened: Option<BackendEpoch>,
     /// The route its queues were opened on, in that epoch.
     route: Option<RouteId>,
-    /// See [`Outbound::needs_reset`].
+    /// See [`Outbound::needs_reset`]. Only an open in a new epoch clears it.
     needs_reset: bool,
+    /// The epoch that its queues were opened in is over, so the reset that it
+    /// needed is done, whether they open again or not: it asks for no other.
+    epoch_over: bool,
     /// The endpoints that refused one of its routes or queues for their
     /// limit since the sender last asked, with the epoch they refused it
     /// in ([`Outbound::take_limited`]).
@@ -907,6 +910,7 @@ impl<T: StreamTerms> Outbound<T> {
             ended: [const { None }; MAX_ROUTES],
             opened: None,
             needs_reset: false,
+            epoch_over: false,
             limited: [None; karyos_io::lanes::routes::MAX_ROUTES],
             reset_requested: None,
             report: TxReport::new(),
@@ -1525,6 +1529,54 @@ impl<T: StreamTerms> Outbound<T> {
             .is_some_and(|guard| guard.guard_closed() || (guard.seated() && guard.withholds()))
     }
 
+    /// `count` of its controls may have left on `endpoint` in `epoch`: its guard's
+    /// gate has them in flight.
+    pub(crate) fn controls_uncertain(
+        &mut self,
+        endpoint: EndpointId,
+        count: u64,
+        epoch: BackendEpoch,
+    ) {
+        let path = self.route_endpoints().position(|held| held == endpoint);
+        if let (Some(guard), Some(path)) = (self.guard.as_deref_mut(), path) {
+            guard.controls_uncertain(path, count, epoch);
+        }
+    }
+
+    /// What the last reset of each endpoint ended. One of `halves` shows that reset,
+    /// and without it only what the endpoint told does: an absent half proves nothing.
+    /// Controls that may have left before it are not in flight there any more: the
+    /// epoch is the one that they left in, and the queues of DATA can still be of an
+    /// earlier one. If the epoch of those is over, no reset is asked for on their
+    /// behalf, also when they do not open again.
+    pub(crate) fn epochs_seen<B: Backend>(&mut self, halves: &[(EndpointId, Half<B>)]) {
+        let doubt = self.guard.as_deref();
+        if !doubt.is_some_and(GuardGate::controls_in_doubt) && !self.needs_reset() {
+            return;
+        }
+        for path in 0..MAX_ROUTES {
+            let Some(own) = self.route_endpoints().nth(path) else {
+                return;
+            };
+            let epoch = halves.iter().find_map(|(held, half)| match half {
+                Half::Tx(tx) if *held == own => Some(tx.capabilities().epoch),
+                _ => None,
+            });
+            let ended = self.ended.get(path).and_then(Option::as_ref);
+            let over = |sent: BackendEpoch| match epoch {
+                Some(held) => held != sent,
+                None => ended.is_some_and(|ended| ended.proves(sent)),
+            };
+            if let Some(guard) = self.guard.as_deref_mut() {
+                guard.controls_reset(path, over);
+            }
+            match self.routed.as_deref_mut() {
+                Some(routed) => routed.epoch_seen(path, over),
+                None => self.epoch_over |= self.opened.is_some_and(over),
+            }
+        }
+    }
+
     /// Its guard's gate, if guarded.
     #[must_use]
     pub fn guard_gate(&self) -> Option<&GuardGate> {
@@ -1916,6 +1968,7 @@ impl<T: StreamTerms> Outbound<T> {
         if self.opened == Some(epoch) {
             return true;
         }
+        self.epoch_over = self.opened.is_some();
         let spacing = self.open_spacing;
         if self.open_tried.is_some_and(|(tried, at)| {
             tried == epoch && now.checked_sub(at).is_none_or(|age| age < spacing)
@@ -2063,6 +2116,7 @@ impl<T: StreamTerms> Outbound<T> {
         self.note_opened();
         self.route = Some(route);
         self.needs_reset = false;
+        self.epoch_over = false;
         self.reset_requested = None;
         true
     }
@@ -2774,16 +2828,26 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// Whether the endpoint needs a reset before this publication can send
     /// or repair again (a send fault that cannot be retried, an invariant, or
-    /// an item of unknown exposure, a repair too). A new endpoint epoch
-    /// clears it.
+    /// an item of unknown exposure, a repair too). The end of that endpoint
+    /// epoch clears it, also when its queues do not open again.
     /// Over redundant paths, whether any route's endpoint needs one.
     #[must_use]
     pub fn needs_reset(&self) -> bool {
-        self.needs_reset
+        (self.needs_reset && !self.epoch_over)
             || self
                 .routed
                 .as_deref()
                 .is_some_and(|routed| routed.routes_needing_reset().next().is_some())
+    }
+
+    /// Whether it or a route of it waits for its open in a new epoch, though the
+    /// reset may be done.
+    fn waits_for_epoch(&self) -> bool {
+        self.needs_reset
+            || self
+                .routed
+                .as_deref()
+                .is_some_and(routed::Routed::waits_for_epoch)
     }
 
     /// For a publication not served: its `endpoint` is held in `epoch`, so a
@@ -2809,7 +2873,7 @@ impl<T: StreamTerms> Outbound<T> {
         let aborted = self.guard.as_deref().is_some_and(|guard| {
             (0..self.readers.len()).any(|lane| LaneGate::aborting(guard, lane))
         });
-        if !aborted && !self.needs_reset() {
+        if !aborted && !self.waits_for_epoch() {
             return;
         }
         let mut settled = false;
@@ -2923,6 +2987,7 @@ impl<T: StreamTerms> Outbound<T> {
     #[must_use]
     pub fn reset_request_due(&self, cycle: u64) -> bool {
         self.needs_reset
+            && !self.epoch_over
             && self.reset_requested.is_none_or(|at| {
                 cycle
                     .checked_sub(at)
@@ -2966,11 +3031,12 @@ impl<T: StreamTerms> Outbound<T> {
             .is_some_and(|pending| pending < usize::from(STAGED_PER_LANE))
         {
             // A lane its guard closed reads nothing more: its cursor stays
-            // where the close found it.
+            // where the close found it. Nor does one with a header-only frame in
+            // doubt, until the reset that it asked for (karyos#1734).
             if self
                 .guard
                 .as_deref()
-                .is_some_and(|guard| guard.aborting(lane))
+                .is_some_and(|guard| guard.aborting(lane) || guard.header_in_doubt(lane, 0))
             {
                 break;
             }

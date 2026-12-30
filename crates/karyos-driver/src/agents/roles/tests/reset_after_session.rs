@@ -324,6 +324,146 @@ impl Rig {
     }
 }
 
+impl Rig {
+    /// Over `paths` paths, with nothing in flight.
+    fn settled(paths: u32) -> Self {
+        let mut rig = Self::new(paths, Doubt::Blocked);
+        rig.accept(1);
+        rig.cycles(2);
+        assert_eq!(rig.in_flight(), 0);
+        rig
+    }
+
+    fn routes(&mut self, path: usize) -> &mut crate::agents::control::ControlRoutes {
+        let endpoint = Some(self.halves[path].0);
+        let mut slots = self.sender.routes.iter_mut();
+        let slot = slots.find(|slot| slot.endpoint == endpoint).unwrap();
+        &mut slot.routes
+    }
+
+    fn announce(&mut self, path: usize) -> super::super::Sent {
+        let announce = karyos_protocol::network::SetupAnnounce {
+            alias: alias(),
+            identity: super::identity(),
+            term: publication(EndpointId(1)).term,
+            lane_count: 1,
+        };
+        let to = SocketAddr::from(([10, 0, 0, 20], 6000));
+        let endpoint = self.halves[path].0;
+        let control = karyos_protocol::network::Control::SetupAnnounce(announce);
+        let halves = &mut self.halves;
+        self.sender.send_or_wait(halves, endpoint, to, &control)
+    }
+
+    /// An ANNOUNCE on `path` gets no proof, and its queue does not close.
+    fn control_in_doubt(&mut self, path: usize) {
+        // Until its script is empty, so that the next send is this one.
+        accept(&self.observers[path], 1);
+        while self.observers[path].remaining_sends() > 0 {
+            assert!(self.announce(path).submitted());
+        }
+        self.routes(path).hold_closes = true;
+        self.observers[path].push_send(SendResult::OutOfAbi { proven: 0 });
+        assert_eq!(self.announce(path), super::super::Sent::Uncertain);
+        assert_eq!(self.in_flight(), 1);
+        self.accept(16);
+    }
+}
+
+/// karyos#1734: a control in doubt on one of two paths is in flight until its queue is
+/// closed, or until the reset of that path. The other path's changes nothing.
+#[test]
+fn a_control_in_doubt_on_one_of_two_paths_waits_for_that_path() {
+    for path in [0, 1] {
+        for reset in [false, true] {
+            let mut rig = Rig::settled(2);
+            rig.control_in_doubt(path);
+            rig.close();
+            rig.cycles(2);
+            assert_eq!(rig.applied(), (3, 1), "{path} {reset}");
+            rig.reset_path(1 - path, End::Expired);
+            rig.cycles(2);
+            assert_eq!(rig.applied(), (3, 1), "{path} {reset}: the other one");
+            if reset {
+                rig.reset_path(path, End::Expired);
+            } else {
+                rig.routes(path).hold_closes = false;
+            }
+            rig.cycles(2);
+            assert_eq!(rig.applied(), (3, 0), "{path} {reset}");
+        }
+    }
+}
+
+/// karyos#1734: the DATA of a path is still of the epoch before the reset, since its
+/// queues do not open again. A control that left in the new epoch is not settled by
+/// that, whether the publication is served or not.
+#[test]
+fn a_new_control_in_doubt_outlives_the_old_queues_of_its_path() {
+    for served in [true, false] {
+        let mut rig = Rig::settled(2);
+        rig.sender.publications[0].fail_route_open(1, true);
+        rig.accept(8);
+        rig.reset_path(1, End::Expired);
+        rig.cycles(2);
+        rig.control_in_doubt(1);
+        if !served {
+            rig.expire();
+            assert_eq!(rig.in_flight(), 1, "{served}");
+        }
+        rig.close();
+        for _ in 0..3 {
+            rig.cycles(1);
+            assert_eq!(rig.applied(), (3, 1), "{served}");
+        }
+        rig.reset_path(1, End::Expired);
+        rig.cycles(2);
+        assert_eq!(rig.applied(), (3, 0), "{served}");
+    }
+}
+
+/// karyos#1734: a control in doubt waits for the proof that its own epoch is over when
+/// the half of its path is missing, on one path or on either of two. If its path came
+/// back without DATA queues, those are of the epoch before, and their end is not its.
+#[test]
+fn a_control_in_doubt_waits_for_its_epoch_without_a_half() {
+    let later = BackendEpoch::FIRST.next().unwrap();
+    for (paths, path) in [(1, 0), (2, 0), (2, 1)] {
+        for session in [true, false] {
+            for newer in [false, true] {
+                for gone in [false, true] {
+                    let case = format!("{paths} {path} {session} {newer} {gone}");
+                    let mut rig = Rig::settled(paths);
+                    let mut epoch = BackendEpoch::FIRST;
+                    if newer {
+                        rig.sender.publications[0].fail_route_open(path, true);
+                        rig.accept(8);
+                        rig.reset_path(path, End::Expired);
+                        rig.ended[path].reset(epoch);
+                        rig.cycles(2);
+                        epoch = later;
+                    }
+                    rig.control_in_doubt(path);
+                    if !session {
+                        rig.expire();
+                    }
+                    let _ = rig.halves.remove(path);
+                    rig.close();
+                    rig.cycles(3);
+                    assert_eq!(rig.applied(), (3, 1), "{case}");
+                    if gone {
+                        rig.ended[path].gone();
+                    } else {
+                        rig.ended[path].reset(epoch);
+                    }
+                    rig.cycles(1);
+                    assert_eq!(rig.applied(), (3, 0), "{case}");
+                }
+            }
+        }
+    }
+}
+
 fn receiver() -> SocketAddr {
     "10.0.0.9:5000".parse().unwrap()
 }
@@ -649,6 +789,52 @@ fn a_close_is_effective_after_a_reset_when_the_queues_do_not_open() {
     assert!(rig.established());
     assert_eq!(rig.sender.publications[0].counters().route_failures, 1);
     assert_eq!(rig.applied(), (3, 0));
+}
+
+/// A publication asks for the reset of a path again and again until that reset ends the
+/// epoch, which a later half shows, or what the endpoint told if there is no half. From
+/// then on it asks for none, though its queues do not open. With a session or without.
+#[test]
+fn no_reset_is_asked_for_after_the_one_that_ended_the_epoch() {
+    for paths in [1, 2] {
+        for session in [true, false] {
+            for half in [true, false] {
+                let case = format!("{paths} paths, session {session}, half {half}");
+                let mut rig = Rig::new(paths, Doubt::Unknown);
+                let last = rig.halves.len() - 1;
+                if !session {
+                    rig.expire();
+                }
+                let asks = |rig: &mut Rig| {
+                    let (own, mut asked) = (EndpointId(paths), 0);
+                    for _ in 0..3 * crate::agents::data::RESET_REQUEST_CYCLES {
+                        rig.cycles(1);
+                        rig.sender.request_resets(|endpoint, _| {
+                            assert_eq!(endpoint, own, "{case}");
+                            asked += 1;
+                            true
+                        });
+                    }
+                    asked
+                };
+                rig.close();
+                if !half {
+                    let _ = rig.halves.pop();
+                }
+                assert_eq!(asks(&mut rig), 3, "{case}: before it");
+                assert_eq!(rig.applied(), (3, 1), "{case}");
+                if half {
+                    rig.reset_path(last, End::Expired);
+                    rig.take_routes(last);
+                } else {
+                    rig.ended[last].reset(BackendEpoch::FIRST);
+                }
+                assert_eq!(asks(&mut rig), 0, "{case}: after it");
+                assert_eq!(rig.applied(), (3, 0), "{case}");
+                assert_eq!(rig.established(), session, "{case}");
+            }
+        }
+    }
 }
 
 /// The guard stays open: the lane keeps what it had in flight until a receiver

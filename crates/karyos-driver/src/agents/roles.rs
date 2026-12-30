@@ -2240,8 +2240,9 @@ enum Mode {
     Now,
     /// Now, or waiting in order while every cached route is closing.
     Wait,
-    /// Now, on a transient route (karyos#977).
-    Reply,
+    /// Now, on a transient route (karyos#977), for the publication with this
+    /// alias: an ERR REGISTRATION does not name it.
+    Reply(Alias),
 }
 /// What one control send did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9133,7 +9134,7 @@ impl<T: StreamTerms> SenderRole<T> {
                     let _ = self.sessions.remove(path, alias);
                     for slot in &mut self.routes {
                         if slot.endpoint == Some(path) {
-                            slot.routes.purge_announces(alias, None);
+                            slot.routes.publication_removed(alias);
                         }
                     }
                 }
@@ -9145,7 +9146,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 let _ = self.sessions.remove(endpoint, alias);
                 for slot in &mut self.routes {
                     if slot.endpoint == Some(endpoint) {
-                        slot.routes.purge_announces(alias, None);
+                        slot.routes.publication_removed(alias);
                     }
                 }
                 self.bindings
@@ -9216,6 +9217,7 @@ impl<T: StreamTerms> SenderRole<T> {
                     sender: None,
                 };
                 slot.routes.close_lingering_asked(tx, now, asked);
+                tell_doubt(&mut self.publications, endpoint, &mut slot.routes);
             }
         }
         // The entries still in flight are closed again: closed, they go;
@@ -9300,7 +9302,7 @@ impl<T: StreamTerms> SenderRole<T> {
     /// Whether the guard of the publication `alias` on `endpoint` keeps back
     /// its controls now.
     fn withheld(&self, endpoint: EndpointId, alias: Alias) -> bool {
-        withheld(&self.publications, endpoint, alias)
+        withheld(&self.publications, endpoint, alias) == Some(true)
     }
 
     /// Records that a live route or queue of `endpoint` did not close in
@@ -9354,7 +9356,8 @@ impl<T: StreamTerms> SenderRole<T> {
             for _ in 0..refusal.close_failed {
                 self.close_failed(endpoint, epoch);
             }
-            if refusal.limited {
+            // A guard's close waits for the reset: it is asked for at once.
+            if refusal.limited || refusal.in_doubt {
                 self.limit_refused(endpoint, epoch);
             }
         }
@@ -10290,7 +10293,9 @@ impl<T: StreamTerms> SenderRole<T> {
             withholds: &|alias| withheld(&self.publications, endpoint, alias),
             sender,
         };
-        match slot.routes.send_raw_asked(tx, destination, bytes, asked) {
+        let result = slot.routes.send_raw_asked(tx, destination, bytes, asked);
+        tell_doubt(&mut self.publications, endpoint, &mut slot.routes);
+        match result {
             Err(ControlSendError::Withheld) => Sent::NotSubmitted,
             Ok(()) => {
                 self.count(|c| &mut c.raw_sent);
@@ -10773,15 +10778,17 @@ impl<T: StreamTerms> SenderRole<T> {
     }
 
     /// [`SenderRole::send`] of a reply to a REGISTER or a registrant's
-    /// first SM, on a transient control route (karyos#977).
+    /// first SM, by the publication with the alias given, on a transient control
+    /// route (karyos#977).
     fn send_reply<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
-        control: &Control,
+        (control, by): (&Control, Alias),
     ) -> Sent {
-        self.send_with(halves, endpoint, destination, control, Mode::Reply, None)
+        let mode = Mode::Reply(by);
+        self.send_with(halves, endpoint, destination, control, mode, None)
     }
 
     /// [`SenderRole::send`] of a control that must reach its destination
@@ -10847,7 +10854,10 @@ impl<T: StreamTerms> SenderRole<T> {
         purge_closed_guard_announces_for_slot(&self.publications, endpoint, &mut slot.routes);
         let asked = Asked {
             withholds: &|alias| withheld(&self.publications, endpoint, alias),
-            sender: sender_of(control),
+            sender: match mode {
+                Mode::Reply(by) => Some(by),
+                Mode::Now | Mode::Wait => sender_of(control),
+            },
         };
         let result = match (mode, seal) {
             (Mode::Now, Some(seal)) => slot
@@ -10860,11 +10870,14 @@ impl<T: StreamTerms> SenderRole<T> {
             (Mode::Wait, None) => slot
                 .routes
                 .send_or_wait_asked(tx, destination, control, asked),
-            (Mode::Now | Mode::Reply, None) => slot
-                .routes
-                .send_asked(tx, destination, control, mode == Mode::Reply, asked)
-                .map(|()| true),
+            (Mode::Now | Mode::Reply(_), None) => {
+                let transient = matches!(mode, Mode::Reply(_));
+                slot.routes
+                    .send_asked(tx, destination, control, transient, asked)
+                    .map(|()| true)
+            }
         };
+        tell_doubt(&mut self.publications, endpoint, &mut slot.routes);
         match result {
             Err(ControlSendError::Withheld) => Sent::NotSubmitted,
             Ok(false) => {
@@ -10976,6 +10989,9 @@ impl<T: StreamTerms> SenderRole<T> {
         let overflow = AgentError::CountOverflow(AgentKind::Sender);
         self.cycle = self.cycle.checked_add(1).ok_or(overflow.clone())?;
         self.prune(halves);
+        for outbound in &mut self.publications {
+            outbound.epochs_seen(halves);
+        }
         self.note_moves(halves, now);
         // Before anything is closed or sent: a close is judged by whether its
         // frames are still in flight, and a send finds the slots that the
@@ -11123,10 +11139,14 @@ impl<T: StreamTerms> SenderRole<T> {
                     control: Control::Register(register),
                     ..
                 } => {
-                    if let Some((destination, reply)) =
-                        self.register(endpoint, source, &register, now)
+                    let by = self
+                        .registrar(endpoint, register.stream_id)
+                        .and_then(|at| self.publications.get(at))
+                        .map(|outbound| outbound.alias());
+                    if let (Some((destination, reply)), Some(by)) =
+                        (self.register(endpoint, source, &register, now), by)
                         && !self
-                            .send_reply(halves, endpoint, destination, &reply)
+                            .send_reply(halves, endpoint, destination, (&reply, by))
                             .submitted()
                     {
                         self.count(|c| &mut c.registration_replies_unsent);
@@ -12152,7 +12172,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 let (reply, accepted) = self.status_decided(endpoint, source, status, now);
                 if let Some((destination, reply)) = reply
                     && !self
-                        .send_reply(halves, endpoint, destination, &reply)
+                        .send_reply(halves, endpoint, destination, (&reply, status.alias))
                         .submitted()
                 {
                     self.count(|c| &mut c.registration_replies_unsent);
@@ -12948,6 +12968,17 @@ impl<T: StreamTerms> SenderRole<T> {
         }
     }
 
+    /// The publication of `stream_id` on `endpoint` that takes a REGISTER now.
+    fn registrar(&self, endpoint: EndpointId, stream_id: i32) -> Option<usize> {
+        self.publications.iter().position(|outbound| {
+            outbound.serves(endpoint)
+                && outbound.alias().stream_id == stream_id
+                && outbound.registration().is_some()
+                && !outbound.removing()
+                && !outbound_guard_closed(outbound)
+        })
+    }
+
     /// What a REGISTER from `source` on `endpoint` at `now` causes (design
     /// 3.2, 9.2): the one SETUP ANNOUNCE or ERR REGISTRATION to send to
     /// its validated source, or nothing. Only a `control-mode=dynamic`
@@ -12966,13 +12997,7 @@ impl<T: StreamTerms> SenderRole<T> {
         use crate::sessions::register::RegisterOutcome;
         use karyos_protocol::network::{Registration, RegistrationReason};
 
-        let Some(at) = self.publications.iter().position(|outbound| {
-            outbound.serves(endpoint)
-                && outbound.alias().stream_id == register.stream_id
-                && outbound.registration().is_some()
-                && !outbound.removing()
-                && !outbound_guard_closed(outbound)
-        }) else {
+        let Some(at) = self.registrar(endpoint, register.stream_id) else {
             self.count(|c| &mut c.registers_unknown);
             return None;
         };
@@ -13200,7 +13225,7 @@ impl<T: StreamTerms> SenderRole<T> {
                     reason: RegistrationReason::DestinationsFull,
                 });
                 if !self
-                    .send_reply(halves, endpoint, source, &reply)
+                    .send_reply(halves, endpoint, source, (&reply, alias))
                     .submitted()
                 {
                     self.count(|c| &mut c.registration_replies_unsent);
@@ -13878,15 +13903,35 @@ fn sender_of(control: &Control) -> Option<Alias> {
     }
 }
 
-/// [`SenderRole::withheld`] of `publications`.
+/// Tells the guards of `publications` on `endpoint` which of their controls may
+/// have left through `routes`, if that changed: they are in flight until their
+/// queue is closed or the endpoint is reset (karyos#1734).
+fn tell_doubt<T: StreamTerms>(
+    publications: &mut [Box<Outbound<T>>],
+    endpoint: EndpointId,
+    routes: &mut ControlRoutes,
+) {
+    let Some(epoch) = routes.take_doubt() else {
+        return;
+    };
+    for outbound in publications {
+        let count = routes.in_doubt(outbound.alias());
+        outbound.controls_uncertain(endpoint, count, epoch);
+    }
+}
+
+/// [`SenderRole::withheld`] of `publications`; `None` if it has no guard.
 fn withheld<T: StreamTerms>(
     publications: &[Box<Outbound<T>>],
     endpoint: EndpointId,
     alias: Alias,
-) -> bool {
-    publications.iter().any(|outbound| {
-        outbound.serves(endpoint) && outbound.alias() == alias && outbound.controls_withheld()
-    })
+) -> Option<bool> {
+    let own = publications
+        .iter()
+        .filter(|outbound| outbound.serves(endpoint) && outbound.alias() == alias);
+    own.filter(|outbound| outbound.guard_gate().is_some())
+        .map(|outbound| outbound.controls_withheld())
+        .reduce(|one, other| one || other)
 }
 
 /// Purges queued `SETUP ANNOUNCE`s in `routes` for every publication on

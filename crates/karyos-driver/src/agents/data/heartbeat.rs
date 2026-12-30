@@ -26,14 +26,14 @@ use std::num::NonZeroU16;
 
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
-    Commit, Exposure, FlushRequest, FlushStop, GateDecision, QueueError, SenderGate, SenderToken,
-    TxFrame, TxItemOutcome, TxOptions, TxQueueId,
+    Commit, FlushRequest, FlushStop, QueueError, SenderToken, TxFrame, TxOptions, TxQueueId,
 };
 use karyos_io::lanes::LaneGate;
 use karyos_protocol::frame::{Flags, FrameType, HEADER_LENGTH, Lane, Word0};
 use karyos_sys::term::TermCount;
 
 use super::Outbound;
+use crate::agents::alone::{Fate, Permits, fate, said};
 use crate::embedded::StreamTerms;
 
 /// A header-only frame's length in bytes: the DATA header alone.
@@ -60,25 +60,11 @@ pub(super) enum HeaderSent {
     Faulted,
     /// Only a reset of the endpoint brings the queue back.
     Lost,
+    /// A guarded publication's frame may have left, now or before, so its close
+    /// waits for a reset of the endpoint (karyos#1734).
+    Uncertain,
     /// Not sent for another reason.
     NotSent,
-}
-
-/// The gate of a header-only frame: one frame, always permitted (a lane
-/// whose guard does not admit it sends none, checked before the frame is
-/// claimed).
-struct HeaderGate;
-
-impl SenderGate for HeaderGate {
-    fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
-        match u16::try_from(candidate.tokens.len())
-            .ok()
-            .and_then(NonZeroU16::new)
-        {
-            Some(count) => GateDecision::Permit { count },
-            None => GateDecision::Deny,
-        }
-    }
 }
 
 impl<T: StreamTerms> Outbound<T> {
@@ -158,8 +144,8 @@ impl<T: StreamTerms> Outbound<T> {
         let Some(queue) = self.queues.get(lane).copied() else {
             return HeaderSent::NotSent;
         };
-        let sent = self.write_heartbeat_on(tx, queue, lane, position, eos);
-        if sent == HeaderSent::Lost && !self.needs_reset {
+        let sent = self.write_heartbeat_on(tx, (queue, 0), lane, position, eos);
+        if matches!(sent, HeaderSent::Lost | HeaderSent::Uncertain) && !self.needs_reset {
             self.counters.bump(|c| &mut c.send_faults, 1);
             self.needs_reset = true;
         }
@@ -170,15 +156,20 @@ impl<T: StreamTerms> Outbound<T> {
     }
 
     /// [`Outbound::write_heartbeat`] on `queue`, a queue of `tx`: the
-    /// lane's own, or one route's queue of the lane on redundant paths.
+    /// lane's own, or on redundant paths the one of `route`, or over several
+    /// destinations the one of the destination whose seat that is.
     pub(super) fn write_heartbeat_on<X: TxHalf>(
         &mut self,
         tx: &mut X,
-        queue: TxQueueId,
+        (queue, route): (TxQueueId, usize),
         lane: usize,
         position: u64,
         eos: bool,
     ) -> HeaderSent {
+        let doubt = self.guard.as_deref();
+        if doubt.is_some_and(|guard| guard.in_doubt(lane, route)) {
+            return HeaderSent::Uncertain;
+        }
         let Some(reader) = self.readers.get(lane) else {
             return HeaderSent::NotSent;
         };
@@ -244,36 +235,39 @@ impl<T: StreamTerms> Outbound<T> {
         let Some(len) = self.auth.seal(frame.bytes_mut(), header) else {
             return HeaderSent::NotSent;
         };
-        if frame
-            .commit(Commit {
-                len,
-                token: SenderToken::new(0),
-                options: TxOptions::none(),
-            })
-            .is_err()
-        {
+        let Ok(ticket) = frame.commit(Commit {
+            len,
+            token: SenderToken::new(0),
+            options: TxOptions::none(),
+        }) else {
             return HeaderSent::NotSent;
-        }
+        };
+        let mut gate = Permits::default();
         let flushed = tx.flush(
             FlushRequest {
                 queue,
                 max_datagrams: NonZeroU16::MIN,
                 max_bytes: u32::MAX,
             },
-            &mut HeaderGate,
+            &mut gate,
             &mut self.report,
         );
-        let mut submitted = false;
-        while let Some(entry) = self.report.pop_front() {
-            submitted |= matches!(entry.outcome, TxItemOutcome::Submitted { .. });
+        let fate = match self.guard {
+            Some(_) => fate(&mut self.report, ticket, gate.permitted),
+            None if said(&mut self.report).submitted => Fate::Submitted,
+            None => Fate::Unreported,
+        };
+        if fate == Fate::Submitted {
+            return HeaderSent::Submitted;
         }
-        if !submitted {
-            // Not taken now: dropped, and sent again at the next cadence.
-            let _ = tx.cancel_pending(queue, &mut self.report);
-            while self.report.pop_front().is_some() {}
+        // Not taken now: dropped, and sent again at the next cadence.
+        let _ = tx.cancel_pending(queue, &mut self.report);
+        while self.report.pop_front().is_some() {}
+        if let (Fate::Uncertain { defied }, Some(guard)) = (fate, self.guard.as_deref_mut()) {
+            guard.header_uncertain(lane, route, defied);
+            return HeaderSent::Uncertain;
         }
         match flushed.stop {
-            _ if submitted => HeaderSent::Submitted,
             FlushStop::WouldBlock => HeaderSent::Full,
             FlushStop::NoBuffers | FlushStop::Interrupted | FlushStop::PeerError => {
                 HeaderSent::Later

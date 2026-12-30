@@ -56,6 +56,7 @@ std::thread_local! {
     static CLOCK: Cell<u64> = const { Cell::new(0) };
 }
 
+mod apart;
 mod proof;
 
 fn lease_clock() -> u64 {
@@ -153,6 +154,8 @@ struct Shape<'a> {
     required: &'a [SocketAddr],
     strategy: Strategy,
     control_routes: usize,
+    /// Receivers register with it, and one has room.
+    registers: bool,
 }
 
 impl Default for Shape<'_> {
@@ -164,6 +167,7 @@ impl Default for Shape<'_> {
             required: &[],
             strategy: Strategy::Min,
             control_routes: AgentConfig::default().control_routes,
+            registers: false,
         }
     }
 }
@@ -243,6 +247,9 @@ impl Fan {
             outbound
                 .set_destinations(3, shape.destinations, shape.required, Some(true))
                 .unwrap();
+        }
+        if shape.registers {
+            outbound.set_registration(1, apart::anybody()).unwrap();
         }
         let cell = outbound
             .destinations_cell()

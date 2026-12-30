@@ -370,13 +370,18 @@ impl Device {
 }
 
 /// An item that a reset or a retirement returns.
-fn unsent(token: u64) -> TxEntry {
+pub(crate) fn unsent(token: u64) -> TxEntry {
+    unsent_of(NonZeroU64::MIN, token)
+}
+
+/// The same of the submission `sequence`.
+pub(crate) fn unsent_of(sequence: NonZeroU64, token: u64) -> TxEntry {
     TxEntry {
         ticket: TxTicket::new(SubmissionId::new(
             InstanceId::FIRST,
             BackendEpoch::FIRST,
             0,
-            NonZeroU64::MIN,
+            sequence,
         )),
         token: SenderToken::new(token),
         len: 1,
@@ -810,15 +815,16 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
             return self.blocked(request, gate, report);
         }
         if fault == Some(RepairFault::Unknown) {
+            let _ = self.used().flush(request, &mut Asks(gate), report);
+            let entry = TxEntry {
+                outcome: TxItemOutcome::Unknown,
+                ..report.pop_front().unwrap()
+            };
             let mut taken = TxReport::new();
             let _ = self
                 .used()
                 .cancel_pending(request.queue, &mut taken)
                 .unwrap();
-            let entry = TxEntry {
-                outcome: TxItemOutcome::Unknown,
-                ..taken.pop_front().unwrap()
-            };
             report.writer().unwrap().push(entry).unwrap();
             outcome.stop = FlushStop::Exposed;
             return outcome;
