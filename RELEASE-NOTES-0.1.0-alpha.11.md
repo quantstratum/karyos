@@ -487,6 +487,12 @@ the budget has no room for all that it records (karyos#1791). The default budget
 concerned. Give one that you set room for all the observations of an event: 2 for each
 claim, 1 and its `max` for each poll, and 1 for each other call.
 
+**A trace verdict can miss a reader.** If a `Publish` is recorded only after its
+reader closed its trace journal and the driver reused that journal's entry,
+`karyos-trace` can report the trace as `Complete` without that reader
+(karyos#1795). Set `--max-trace-journals` to at least the number of trace journals
+of the driver's whole run, so that no entry is reused.
+
 **AF_XDP.** A queue stays busy for some milliseconds after its socket closes, so
 a reopen can fail (karyos#1668).
 
