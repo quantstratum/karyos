@@ -302,6 +302,60 @@ fn pump(
     false
 }
 
+/// Numbered messages of one lane and the readers of its images.
+#[derive(Default)]
+struct Flow {
+    sent: u32,
+    /// Messages are sent up to this one, one in each turn.
+    limit: u32,
+    /// Each reader and the message it expects: one of its join boundary at
+    /// first, then the next one, so none is missed and none comes twice.
+    readers: Vec<(
+        karyos_client::aggregate::AggregateSubscription,
+        std::ops::RangeInclusive<u32>,
+    )>,
+}
+
+impl Flow {
+    /// Reads the present image of `STREAM` on `driver` too. Its first message
+    /// is one of `from`: the image joined there.
+    fn read(&mut self, driver: &mut EmbeddedDriver, from: std::ops::RangeInclusive<u32>) {
+        let image = driver.network_image(STREAM, 1).unwrap();
+        let reader = driver
+            .subscribe_aggregate(&image, karyos_sys::log_buffer::Role::Optional)
+            .unwrap();
+        self.readers.push((reader, from));
+    }
+
+    fn turn(&mut self, lane: &mut karyos_client::ClientPublication) {
+        if self.sent < self.limit
+            && let karyos_client::OfferOutcome::Accepted { .. } =
+                lane.offer(&self.sent.to_le_bytes()).unwrap()
+        {
+            self.sent += 1;
+        }
+        for (reader, next) in &mut self.readers {
+            let _ = reader.poll(
+                |bytes, _, _| {
+                    let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                    assert!(next.contains(&index), "{index} is not of {next:?}");
+                    *next = index + 1..=index + 1;
+                },
+                karyos_protocol::lanes::drr::Budget {
+                    work: 256,
+                    bytes: 1 << 22,
+                },
+            );
+        }
+    }
+
+    /// Whether every message was sent and every reader has the last one.
+    fn complete(&self) -> bool {
+        let all = self.limit..=self.limit;
+        self.sent == self.limit && self.readers.iter().all(|(_, next)| *next == all)
+    }
+}
+
 /// Item 1: an authenticated channel is refused, typed, by both roles of a
 /// driver with no key store; nothing is created.
 #[test]
@@ -1695,6 +1749,9 @@ mod auth_mtu;
 /// Protected multi-destination publications, one key and sealer per
 /// destination (karyos#649).
 mod multi_destination;
+
+/// Authenticated channels after a silence (karyos#1776).
+mod after_silence;
 
 /// The reopen of a guarded authenticated publication.
 mod guard_reopen;

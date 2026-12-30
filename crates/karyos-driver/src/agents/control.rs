@@ -559,11 +559,20 @@ pub trait ControlSeal {
     fn key_epoch(&self) -> Option<u32> {
         None
     }
+    /// Whether it can still seal; the default says no.
+    fn can_seal(&self) -> bool {
+        false
+    }
     /// Moves a session sealer to in-band `party_epoch` at `seq` (tests);
     /// others ignore it.
     #[cfg(test)]
     fn jump_to(&mut self, party_epoch: u8, seq: u64) {
         let _ = (party_epoch, seq);
+    }
+    /// A session sealer's next sequence (tests); `None` for others.
+    #[cfg(test)]
+    fn next_seq(&self) -> Option<u64> {
+        None
     }
     /// A session sealer's in-band epoch (tests); `None` for others.
     #[cfg(test)]
@@ -575,6 +584,10 @@ pub trait ControlSeal {
 impl ControlSeal for Sealer {
     fn domain(&self) -> Domain {
         Sealer::domain(self)
+    }
+
+    fn can_seal(&self) -> bool {
+        Sealer::can_seal(self)
     }
 
     fn seal_control(&mut self, buffer: &mut [u8], frames: usize) -> Option<usize> {
@@ -604,6 +617,11 @@ impl ControlSeal for Sealer {
     #[cfg(test)]
     fn party_epoch_now(&self) -> Option<u8> {
         Some(self.party_epoch())
+    }
+
+    #[cfg(test)]
+    fn next_seq(&self) -> Option<u64> {
+        Some(self.position().2)
     }
 }
 
@@ -687,6 +705,11 @@ impl SharedSealer {
 }
 
 impl SharedSealer {
+    /// Whether another holder shares it.
+    pub(crate) fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.sealer) > 1
+    }
+
     /// Whether its key was withdrawn for every holder (tests).
     #[cfg(test)]
     pub(crate) fn is_withdrawn(&self) -> bool {
@@ -777,6 +800,16 @@ impl ControlSeal for SharedSealer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .apply_keys(keys);
+    }
+
+    #[cfg(test)]
+    fn next_seq(&self) -> Option<u64> {
+        self.sealer.lock().ok()?.next_seq()
+    }
+
+    fn can_seal(&self) -> bool {
+        !self.withdrawn.load(core::sync::atomic::Ordering::Acquire)
+            && self.sealer.lock().is_ok_and(|sealer| sealer.can_seal())
     }
 
     /// The shared key's file epoch; `None` once withdrawn for every

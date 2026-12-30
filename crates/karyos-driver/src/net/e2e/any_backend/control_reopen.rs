@@ -16,8 +16,8 @@ use crate::agents::endpoints::EndpointError;
 use crate::agents::{AgentError, BLOCK_ARMED, BLOCK_ENTERED, BLOCK_RELEASED};
 use crate::net::{ControlGroup, FailedEndpoint, MAX_CONTROL_GROUPS, NetworkSubscription};
 
-type Scripted = EmbeddedDriver<HeapTerms, Local>;
-type Knobs = Arc<Mutex<Device>>;
+pub(super) type Scripted = EmbeddedDriver<HeapTerms, Local>;
+pub(super) type Knobs = Arc<Mutex<Device>>;
 
 const STREAM: i32 = 10;
 const FAULT: OpenError = OpenError::Os {
@@ -48,7 +48,10 @@ fn plain() -> UdpConfig {
 }
 
 fn scripted(config: DriverConfig) -> (Scripted, Knobs) {
-    let backend = Local::new();
+    scripted_on(Local::new(), config)
+}
+
+pub(super) fn scripted_on(backend: Local, config: DriverConfig) -> (Scripted, Knobs) {
     let device = Arc::clone(&backend.device);
     let clock = Box::new(SystemClock::new());
     let driver = EmbeddedDriver::with_backend(config, clock, backend).unwrap();
@@ -64,7 +67,7 @@ fn subscribed(mode: ThreadingMode) -> (Scripted, Knobs, NetworkSubscription, End
 }
 
 /// The control endpoint of a path of `stream` now.
-fn control_of<B: Backend>(
+pub(super) fn control_of<B: Backend>(
     driver: &EmbeddedDriver<HeapTerms, B>,
     stream: i32,
     path: usize,
@@ -91,7 +94,7 @@ fn wait_control<B: Backend>(
 
 /// Makes `endpoint` fail for good. The driver has done no cycle since when this
 /// returns, so what the test then tells the device holds for the first try.
-fn fail_for_good<B: Backend>(
+pub(super) fn fail_for_good<B: Backend>(
     driver: &mut EmbeddedDriver<HeapTerms, B>,
     device: &Knobs,
     endpoint: EndpointId,
@@ -107,7 +110,7 @@ fn fail_for_good<B: Backend>(
 }
 
 /// Runs `driver` for `time`, and for some cycles on a slow host.
-fn run_for<B: Backend>(driver: &mut EmbeddedDriver<HeapTerms, B>, time: Duration) {
+pub(super) fn run_for<B: Backend>(driver: &mut EmbeddedDriver<HeapTerms, B>, time: Duration) {
     let begin = Instant::now();
     let mut cycles = 0;
     while begin.elapsed() < time || cycles < 50 {

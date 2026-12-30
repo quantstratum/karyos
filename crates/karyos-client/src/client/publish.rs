@@ -334,7 +334,7 @@ impl<T: TermBytes> Publication<T> {
     /// `PublicationAdmission` events name (karyos#637).
     #[must_use]
     pub fn registration(&self) -> Option<u64> {
-        Some(self.lanes.first()?.origin()?.registration)
+        self.lanes.first()?.granted_registration()
     }
 
     /// A publication over `lanes`, lane 0 first.

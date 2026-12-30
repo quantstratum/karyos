@@ -2367,6 +2367,14 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             Event::NetworkTraceJournalsOpen,
             gauge(self.trace_journals.network_open()),
         );
+        self.counters.set(
+            Event::NetworkPathsMissing,
+            gauge(
+                self.net
+                    .as_ref()
+                    .map_or(0, crate::net::Network::missing_paths),
+            ),
+        );
     }
 
     /// Measures the realtime evidence when it is time to (ADR-0153).

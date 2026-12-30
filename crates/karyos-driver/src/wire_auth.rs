@@ -1992,10 +1992,11 @@ impl BootTable {
             })
     }
 
-    /// Whether [`Self::retire`] would retire `boot` for `receiver_id`:
-    /// already retired, or room for it. Changes nothing.
+    /// Whether [`Self::retire`] would retire `boot` for `receiver_id` under
+    /// `file_epoch`: already retired, or room for it, as there is under a
+    /// new file epoch. Changes nothing.
     #[must_use]
-    pub fn can_retire(&self, receiver_id: u64, boot: [u64; 2]) -> bool {
+    pub fn can_retire(&self, receiver_id: u64, boot: [u64; 2], file_epoch: u32) -> bool {
         if self.is_retired(receiver_id, boot) {
             return true;
         }
@@ -2004,7 +2005,10 @@ impl BootTable {
             .iter()
             .find(|entry| entry.receiver_id == receiver_id)
         {
-            Some(entry) => entry.current.retired_len < MAX_RETIRED_BOOTS,
+            Some(entry) => {
+                file_epoch > entry.current.file_epoch
+                    || entry.current.retired_len < MAX_RETIRED_BOOTS
+            }
             None => self.entries.len() < self.capacity,
         }
     }
@@ -2013,7 +2017,9 @@ impl BootTable {
     /// another: an accepted REGISTER under a new boot id retires the one
     /// its receiver registered with before, before any CHALLENGE binds
     /// the new one (ADR-0130 decision 4). A bound `boot` is unbound with
-    /// it, so the new boot id's CHALLENGE binds. Idempotent. Returns
+    /// it, so the new boot id's CHALLENGE binds. A new file epoch starts
+    /// with an empty list, and the last one's stays until its key stops
+    /// verifying, as in [`Self::decide`]. Idempotent. Returns
     /// whether `boot` is retired; `false` when the table has no room for
     /// it (fail closed: the REGISTER is not accepted). Allocates nothing.
     pub fn retire(&mut self, receiver_id: u64, boot: [u64; 2], file_epoch: u32) -> bool {
@@ -2041,6 +2047,12 @@ impl BootTable {
         let Some(entry) = self.entries.get_mut(index) else {
             return false;
         };
+        if file_epoch > entry.current.file_epoch {
+            let mut fresh = Boots::new(file_epoch);
+            fresh.bound = entry.current.bound;
+            entry.previous = Some(entry.current);
+            entry.current = fresh;
+        }
         let Some(slot) = entry.current.retired.get_mut(entry.current.retired_len) else {
             return false;
         };

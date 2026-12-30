@@ -246,6 +246,21 @@ fn inv_r6_marks_only_rise_and_an_unknown_format_fails_closed() {
     );
 }
 
+/// A record of the one incarnation aborted, which allocates nothing.
+#[derive(Debug, Default)]
+struct OneAborted(Option<Identity>);
+
+impl crate::remote_guard::AbortRecord for OneAborted {
+    fn terminal(&self, identity: &Identity) -> bool {
+        self.0 == Some(*identity)
+    }
+
+    fn record(&mut self, identity: Identity) -> Result<(), crate::remote_guard::MarkError> {
+        self.0 = Some(identity);
+        Ok(())
+    }
+}
+
 /// INV-BUD-9 (ADR-0086 section 6), the digest cache's whole lifecycle at
 /// the receiver's real signed intake under allocation counting, with an
 /// abort that applies: the genuine in-scope SESSION_ABORT is verified,
@@ -271,32 +286,33 @@ fn inv_r6_the_digest_cache_inserts_hits_and_replaces_without_allocating() {
         guard_id: 11,
     };
     let (mut rig, b, _slot) = abort_rig(Some(scope));
+    let record = Box::new(OneAborted::default());
+    rig.agents.receiver.role.set_abort_record(record);
     assert!(send_one(&mut rig, 200) >= 1);
     rig.agents.receiver.role.reserve_test_logs();
     let source = rig.endpoints.local_address(rig.publisher).unwrap();
     let genuine = signed_abort(10, 11, GUARD_CLOSED);
     let inject = |rig: &mut Rig, handshake: bool| -> (u64, u64, [u64; 3]) {
         rig.now += 300 * MS;
-        let refused = rig.agents.sender.counters().auth_rejected;
+        let refused = rig.agents.receiver.counters().setup_after_abort;
         for _ in 0..3 {
             let _ = counted_round(rig);
         }
         // The publisher lost its receiver and announces again; the receiver
-        // answers with a challenge, which allocates. It ends when the
-        // publisher refuses that challenge: a new nonce for a boot id it
-        // has bound (karyos#1582). The clock stands still meanwhile, so the
+        // refuses the incarnation it aborted, by its record (karyos#1582,
+        // karyos#1776). The clock stands still meanwhile, so the
         // next announcement is not due while the duties are counted.
         if handshake {
             let now = rig.now;
             let ended = (0..2000).any(|_| {
-                let ended = rig.agents.sender.counters().auth_rejected > refused;
+                let ended = rig.agents.receiver.counters().setup_after_abort > refused;
                 if !ended {
                     rig.now = now - MS;
                     let _ = counted_round(rig);
                 }
                 ended
             });
-            assert!(ended, "the publisher took no challenge");
+            assert!(ended, "the publisher never announced again");
         }
         let opens = crate::wire_auth::crypto_opens();
         let now = rig.now;
@@ -622,13 +638,22 @@ fn inv_r6_a_full_boot_table_binds_again_at_the_next_file_epoch() {
         }
     }
     assert!(bound, "the new boot id bound under epoch 2");
+    for _ in 0..200 {
+        conduct_keys(&mut rig, &mut wire);
+        rig.round(true);
+    }
+    let image = rig.events.iter().rev().find_map(|event| match event {
+        ImageEvent::Installed { slot, .. } => Some(*slot),
+        _ => None,
+    });
+    let receiver = rig.agents.receiver.role.receiver_of(image.unwrap());
     let Some(crate::wire_auth::Party::Sender {
         receiver_boot_id, ..
     }) = bound_party(&rig)
     else {
         panic!("bound");
     };
-    assert_eq!(receiver_boot_id, rig.agents.receiver.role.boot_id());
+    assert_eq!(receiver_boot_id, receiver.receiver_boot_id);
 }
 
 thread_local! {

@@ -762,6 +762,11 @@ struct ReopenRetry {
     last_try_at: u64,
     /// Pause (ns) before the next attempt, doubling from 10 ms to 1 s.
     pause_ns: u64,
+    /// The paths that have the news of a SOLICIT endpoint, first path first: the
+    /// next cycle goes on with the rest, and news that changes starts again
+    /// (karyos#1787). A control group is the endpoint of one path, and needs none
+    /// of it.
+    told: [bool; MAX_PATHS],
 }
 
 const REOPEN_RETRY_INITIAL_NS: u64 = 10_000_000;
@@ -786,6 +791,7 @@ impl Reopen {
             clear_pending: true,
             last_try_at: now,
             pause_ns: before.map_or(REOPEN_RETRY_INITIAL_NS, next_reopen_pause),
+            told: [false; MAX_PATHS],
         });
     }
 
@@ -806,6 +812,13 @@ impl Reopen {
         }
     }
 
+    /// A new endpoint is open: it is news for every path.
+    fn opened(&mut self) {
+        if let Some(retry) = &mut self.retry {
+            retry.told = [false; MAX_PATHS];
+        }
+    }
+
     /// What the receiver has to be told, if anything: the new endpoint `held`,
     /// or once that there is none.
     fn news(&self, held: Option<EndpointId>) -> Option<Option<EndpointId>> {
@@ -822,7 +835,10 @@ impl Reopen {
                 self.backoff = Some((retry.pause_ns, now));
                 self.retry = None;
             }
-            Some(retry) => retry.clear_pending = false,
+            Some(retry) => {
+                retry.clear_pending = false;
+                retry.told = [false; MAX_PATHS];
+            }
             None => {}
         }
     }
@@ -836,6 +852,164 @@ struct ControlReopen {
     reopen: Reopen,
 }
 
+/// Interval between retries of a later subscription path or NAK control
+/// group refused with `DriverError::NetworkBusy` (karyos#1606).
+const LATER_RETRY_INTERVAL_NS: u64 = 10_000_000;
+/// Maximum duty-cycle retries for a passing `NetworkBusy` refusal on a
+/// later path or NAK control group before giving up and counting a failure.
+const LATER_RETRY_MAX_ATTEMPTS: u16 = 500;
+
+fn retry_deadline(now: u64) -> u64 {
+    let Some(deadline) = now.checked_add(LATER_RETRY_INTERVAL_NS) else {
+        return u64::MAX;
+    };
+    deadline
+}
+
+fn advance_retry(attempts: &mut u16, next_try_ns: &mut u64, now: u64) -> bool {
+    let Some(next) = attempts.checked_add(1) else {
+        return true;
+    };
+    *attempts = next;
+    if next >= LATER_RETRY_MAX_ATTEMPTS {
+        return true;
+    }
+    *next_try_ns = retry_deadline(now);
+    false
+}
+
+/// A later subscription path waiting to be retried after `NetworkBusy`.
+#[derive(Debug, Clone, Copy)]
+struct PendingLaterPath {
+    slot: usize,
+    bind: SocketAddr,
+    config: Option<MulticastConfig>,
+    /// The NAK control group that the table named for it at the add, with the
+    /// slot of its entry, which the subscription holds while the path waits: it
+    /// joins this one, whatever the table names by then.
+    control: Option<(usize, SocketAddr)>,
+    opened: OpenedPath,
+    attempts: u16,
+    next_try_ns: u64,
+}
+
+impl PendingLaterPath {
+    /// The NAK control group that it still can join.
+    fn group(&self) -> Option<SocketAddr> {
+        self.control
+            .filter(|_| !matches!(self.opened.control, PathControl::Refused))
+            .map(|(_, group)| group)
+    }
+}
+
+/// What the tries of a later path have reached. The path holds these endpoints
+/// until its receiver entry is posted, so a try that finds the command ring full
+/// loses nothing and the next one goes on from there.
+#[derive(Debug, Clone, Copy, Default)]
+struct OpenedPath {
+    data: Option<EndpointId>,
+    control: PathControl,
+    /// The tries that found the address of the control group busy. They count on
+    /// once the path is there: [`LATER_RETRY_MAX_ATTEMPTS`] in all.
+    control_attempts: u16,
+}
+
+/// The NAK control group of a later path whose receiver entry is not posted yet.
+#[derive(Debug, Clone, Copy, Default)]
+enum PathControl {
+    /// Not joined, and it can be tried: no try reached it, or its address was busy.
+    #[default]
+    Open,
+    Joined(EndpointId),
+    /// Refused for good, and counted: not tried again.
+    Refused,
+}
+
+/// A NAK control group join waiting to be retried after `NetworkBusy`.
+#[derive(Debug, Clone, Copy)]
+struct PendingControl {
+    path_index: usize,
+    bind: SocketAddr,
+    config: MulticastConfig,
+    /// The group that the table named at the add. The subscription holds its
+    /// entry.
+    group: SocketAddr,
+    /// Its endpoint, once open, until the receiver is told.
+    opened: Option<EndpointId>,
+    attempts: u16,
+    next_try_ns: u64,
+}
+
+/// Outcome of trying to join a NAK control group endpoint.
+enum ControlGroupTry {
+    /// Joined with this endpoint.
+    Joined(EndpointId),
+    /// Passing refusal (`NetworkBusy`, e.g. retiring endpoint): retry in duty.
+    Busy,
+    /// Non-passing refusal (e.g. `NetworkEndpoint` held by another program):
+    /// counted once and never retried.
+    Failed,
+}
+
+/// Outcome of opening, pinning, and posting a later subscription path.
+struct AdmittedLaterPath {
+    path: EndpointId,
+    control: Option<(EndpointId, SocketAddr)>,
+    control_busy: bool,
+}
+
+/// Failure when opening or posting a later subscription path.
+enum LaterPathError {
+    /// Passing refusal (`NetworkBusy` from a retiring endpoint or full command
+    /// ring): kept, with what it has opened, and retried from the duty cycle.
+    Busy,
+    /// Non-passing refusal (e.g. an address held by another program, an endpoint
+    /// already serving the stream, or a receiver that is gone): counted once and
+    /// never retried. What it has opened is to be released.
+    Failed,
+}
+
+/// The paths that a subscription holds, each with whether its channel gives the
+/// address, for `Endpoints::path_apart` to compare each new path with. On the
+/// stack: a retry runs in the duty cycle.
+struct ApartStack {
+    paths: [Option<(EndpointId, bool)>; MAX_PATHS],
+}
+
+impl ApartStack {
+    fn new() -> Self {
+        Self {
+            paths: [None; MAX_PATHS],
+        }
+    }
+
+    /// Adds a path. A channel has at most `MAX_PATHS`.
+    fn push(&mut self, path: (EndpointId, bool)) {
+        if let Some(free) = self.paths.iter_mut().find(|held| held.is_none()) {
+            *free = Some(path);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (EndpointId, bool)> + '_ {
+        self.paths.iter().flatten().copied()
+    }
+}
+
+/// Shared subscription parameters used when opening a later path at add
+/// or on a duty-cycle retry.
+#[derive(Clone, Copy)]
+struct LaterPathSpec {
+    endpoint: EndpointId,
+    stream_id: i32,
+    max_term_length: u32,
+    reliable: bool,
+    identity: Option<crate::membership::ReceiverIdentity>,
+    conflated: Option<(Lane, karyos_sys::conflation::ConflationConfig)>,
+    solicit: Option<EndpointId>,
+    path_skew: Option<u64>,
+    ttl: u8,
+}
+
 /// A network subscription of this driver (W3): the receiver holds one
 /// entry per endpoint and stream, so the handles of one key are counted
 /// (#283 P2).
@@ -843,6 +1017,7 @@ struct ControlReopen {
 struct NetSubscription {
     endpoint: EndpointId,
     stream_id: i32,
+    max_term_length: u32,
     /// The channel's reliability, which every handle of this key shares.
     reliable: bool,
     /// The endpoint joined to the data group's NAK control group, if the
@@ -854,6 +1029,9 @@ struct NetSubscription {
     /// Address family of `solicit` (`true` for IPv6), kept in case the
     /// primary data endpoint also failed for good (karyos#1569).
     solicit_v6: bool,
+    /// Whether the first path's multicast config names a specific address:
+    /// used in `path_apart` when a pending later path retries (karyos#1606).
+    first_names_address: bool,
     /// Replaces `solicit` after it failed for good (karyos#1569).
     solicit_reopen: Reopen,
     /// Replaces each path's control group endpoint after it failed for good,
@@ -907,6 +1085,14 @@ struct NetSubscription {
     auth_installation: u64,
     /// Handles of this key; the receiver's entry goes with the last.
     users: usize,
+    /// Later paths refused with `NetworkBusy` at add, retried in duty.
+    pending_later: [Option<PendingLaterPath>; LATER_PATHS],
+    /// NAK control groups refused with `NetworkBusy`, retried in duty.
+    pending_controls: [Option<PendingControl>; LATER_PATHS + 1],
+    /// Its removal has begun: a later path has left the receiver, and
+    /// `Network::duty` removes the rest as the ring has room. Nobody has a
+    /// handle of it any more, and it takes no new one.
+    removing: bool,
 }
 
 impl NetSubscription {
@@ -925,9 +1111,22 @@ impl NetSubscription {
             .any(|reopen| reopen.retry.is_some())
     }
 
-    /// The receiver entries it holds: its first path's and each later one's.
+    /// Whether a later path or a control group of it, refused at the add with
+    /// `NetworkBusy`, waits for its next try (karyos#1606).
+    fn waits(&self) -> bool {
+        self.pending_later.iter().any(Option::is_some)
+            || self.pending_controls.iter().any(Option::is_some)
+    }
+
+    /// The receiver entries it holds: its first path's, each later one's,
+    /// and each pending later path waiting to retry after `NetworkBusy`.
     fn entries(&self) -> Option<usize> {
-        self.later.iter().flatten().count().checked_add(1)
+        self.later
+            .iter()
+            .zip(self.pending_later.iter())
+            .filter(|(held, pending)| held.is_some() || pending.is_some())
+            .count()
+            .checked_add(1)
     }
 }
 
@@ -1472,8 +1671,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// Control group joins that failed, at an add or when a failed endpoint is
     /// replaced (karyos#1695): those keys run without peer suppression input
     /// (RC-15), in the second case until a later try succeeds. An add counts
-    /// every failure. A replacement does not count a try that was refused as
-    /// busy.
+    /// every failure but one that was refused as busy, which counts once its
+    /// retries end without a success (karyos#1606). A replacement does not count
+    /// a try that was refused as busy.
     control_join_failures: u64,
     /// Unicast control endpoints that could not open (plan 164).
     solicit_endpoint_failures: u64,
@@ -1500,7 +1700,8 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     managed_guards: bool,
     /// Channels with `paths` refused because they cannot be isolated.
     paths_refused: u64,
-    /// Later paths of subscriptions that could not be held.
+    /// Later paths of subscriptions that could not be held, those whose
+    /// retries ended included (karyos#1606).
     path_failures: u64,
     /// What the conflated views of network images did
     /// (conflated-network-images.md).
@@ -1785,6 +1986,33 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         posted
     }
 
+    /// What the Shared receiver was told of the SOLICIT endpoint of
+    /// `stream_id`: each command's path and endpoint, in order (tests;
+    /// karyos#1787).
+    #[cfg(test)]
+    pub(crate) fn solicit_heard(&self, stream_id: i32) -> Vec<(EndpointId, Option<EndpointId>)> {
+        let Agents::Shared(agents) = &self.agents else {
+            return Vec::new();
+        };
+        let heard = agents.solicit_heard().iter();
+        heard
+            .filter(|(_, stream, _)| *stream == stream_id)
+            .map(|(path, _, from)| (*path, *from))
+            .collect()
+    }
+
+    /// A cycle of the Shared receiver alone at `now`, as one on its own thread
+    /// has between two steps of the conductor (tests; karyos#1787).
+    #[cfg(test)]
+    pub(crate) fn receiver_cycle(&mut self, now: u64) {
+        if let Agents::Shared(agents) = &mut self.agents {
+            let _ = agents
+                .receiver
+                .do_work(&mut self.shared_halves.receiver, now)
+                .unwrap();
+        }
+    }
+
     /// The local authenticated publication aliases the Shared receiver
     /// holds bound (tests).
     #[cfg(test)]
@@ -2047,7 +2275,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
 
     /// Whether the opened `paths` of one channel to a group are on interfaces of
     /// their own ([`crate::agents::endpoints::Endpoints::paths_apart`]).
-    pub(crate) fn paths_apart(&self, paths: &[(EndpointId, bool)]) -> bool {
+    pub(crate) fn paths_apart(&self, paths: impl IntoIterator<Item = (EndpointId, bool)>) -> bool {
         self.endpoints.paths_apart(paths)
     }
 
@@ -2233,6 +2461,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 return (DriverError::GroupTxUnsupported { field }, None);
             }
             let (errno, in_use) = match error {
+                crate::agents::endpoints::EndpointError::Agent(
+                    crate::agents::AgentError::Busy(_),
+                ) => {
+                    return (DriverError::NetworkBusy, None);
+                }
                 crate::agents::endpoints::EndpointError::Open(open) => (
                     match open {
                         karyos_io::backend::OpenError::Os { errno, .. } => Some(errno),
@@ -2325,6 +2558,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .iter_mut()
             .find(|entry| (entry.endpoint, entry.stream_id) == (endpoint, stream_id))
         {
+            // It has lost paths already, and goes once the ring has room.
+            if entry.removing {
+                release(&mut self.send_endpoints, endpoint);
+                return Err(DriverError::NetworkBusy);
+            }
             // One receiver entry per key: a reliable subscriber must not
             // share an unreliable one's delivery, nor the reverse.
             if entry.reliable != reliable {
@@ -2376,8 +2614,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
             // Its NAKs to a control group leave from one endpoint, which has one
             // TTL (karyos#1709). Without one the TTL has no effect. One that is
-            // being replaced counts (karyos#1695).
-            let controls = entry.control_admitted.iter().flatten().any(Option::is_some);
+            // being replaced counts (karyos#1695), and so does one that waits for
+            // its first try to succeed, alone or with its path (karyos#1606).
+            let controls = entry.control_admitted.iter().flatten().any(Option::is_some)
+                || entry.pending_controls.iter().any(Option::is_some)
+                || entry
+                    .pending_later
+                    .iter()
+                    .flatten()
+                    .any(|pending| pending.group().is_some());
             if controls && entry.ttl != ttl {
                 release(&mut self.send_endpoints, endpoint);
                 return Err(DriverError::MulticastTtlMismatch);
@@ -2387,14 +2632,23 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             // handle whose own `nak-control` (`names_control`) asks for
             // others, or for one where a path joined none (a failed join, an
             // unreliable key), is refused (karyos#1086 review). A handle
-            // without the key shares what the key joined.
+            // without the key shares what the key joined. A path that waits
+            // will join the group it was added with (karyos#1606).
+            let waiting = entry
+                .pending_later
+                .map(|pending| pending.map(|pending| pending.group()));
             let admitted = entry
                 .control_admitted
-                .iter()
+                .into_iter()
+                .zip(std::iter::once(None).chain(waiting))
+                .map(|(admitted, waiting)| admitted.or(waiting))
                 .zip(asked_controls)
                 .all(|(admitted, asked)| admitted.is_none_or(|admitted| admitted == asked));
             if names_control && !admitted {
                 release(&mut self.send_endpoints, endpoint);
+                if entry.pending_controls.iter().any(Option::is_some) {
+                    return Err(DriverError::NetworkBusy);
+                }
                 return Err(DriverError::ControlGroupConflict {
                     data_group: SocketAddr::new(
                         multicast.map_or(bind.ip(), |config| config.group),
@@ -2418,6 +2672,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .any(|entry| entry.serves(endpoint, stream_id))
         {
             release(&mut self.send_endpoints, endpoint);
+            // One that is being removed leaves it by itself.
+            let leaves =
+                |entry: &NetSubscription| entry.removing && entry.serves(endpoint, stream_id);
+            if self.subscriptions.iter().any(leaves) {
+                return Err(DriverError::NetworkBusy);
+            }
             return Err(DriverError::UnsupportedChannel);
         }
         // A new key: the receiver's table must have room for it and each of
@@ -2434,20 +2694,35 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         }
         // The first subscriber of a multicast key joins its NAK control
         // group, if the table names one (RC-15). A failed join leaves the
-        // key without peer suppression input, counted; it refuses nothing.
-        let control = match (reliable, multicast) {
-            (true, Some(config)) => self.hold_control_group(bind, config, ttl),
-            _ => None,
-        };
-        // Every entry the table selects for its held paths is counted for
-        // the key, joined or not, so it stays while the key uses it, even
-        // when another channel's `nak-control` added it (karyos#1086
-        // review).
+        // key without peer suppression input, counted; a passing
+        // `NetworkBusy` is retried from the duty cycle (karyos#1606).
+        let now = (self.clock)();
+        let mut pending_controls = [None; LATER_PATHS + 1];
         let mut control_held = [false; MAX_CONTROL_GROUPS];
-        let first_slot = multicast
-            .filter(|_| reliable)
-            .and_then(|config| self.control_group_of(bind, config))
-            .map(|(at, _)| at);
+        let mut control = None;
+        if reliable
+            && let Some(config) = multicast
+            && let Some((slot, group)) = self.control_group_of(bind, config)
+        {
+            control_group::hold_slot(&mut self.control_group_uses, &mut control_held, slot);
+            match self.try_hold_control_group(bind, config, group, ttl) {
+                ControlGroupTry::Joined(endpoint) => control = Some((endpoint, group)),
+                ControlGroupTry::Busy => {
+                    if let Some(first) = pending_controls.first_mut() {
+                        *first = Some(PendingControl {
+                            path_index: 0,
+                            bind,
+                            config,
+                            group,
+                            opened: None,
+                            attempts: 0,
+                            next_try_ns: retry_deadline(now),
+                        });
+                    }
+                }
+                ControlGroupTry::Failed => {}
+            }
+        }
         // A multicast key sends its SOLICITs from the driver's unicast
         // control endpoint of its family (network-control-schemas.md §6.3,
         // plan 164): one per driver and family, held by every multicast key
@@ -2492,6 +2767,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 if let Some(solicit) = solicit {
                     release(&mut self.send_endpoints, solicit);
                 }
+                self.release_control_groups(&control_held);
                 return Err(error);
             }
         };
@@ -2530,116 +2806,111 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             if let Some(solicit) = solicit {
                 release(&mut self.send_endpoints, solicit);
             }
+            self.release_control_groups(&control_held);
             return Err(DriverError::NetworkBusy);
-        }
-        if let Some(slot) = first_slot {
-            control_group::hold_slot(&mut self.control_group_uses, &mut control_held, slot);
         }
         // Each later path is a receiver entry of its own endpoint; the
         // receiver binds it to the image as a later path of the same
-        // publication (RP-1). A path that cannot open or be posted leaves
-        // the subscription with the paths it has, counted.
+        // publication (RP-1). A path or control group refused with
+        // `NetworkBusy` is kept and retried from `Network::duty`; a
+        // non-passing refusal is counted once and never retried.
         let mut held = [None; LATER_PATHS];
         // The paths to a group that are held, to compare each further one with.
-        let mut apart = Vec::with_capacity(later.len().saturating_add(1));
+        let mut apart = ApartStack::new();
         apart.push((endpoint, names_address(multicast)));
         let mut later_routes = [None; LATER_PATHS];
         let mut later_controls = [None; LATER_PATHS];
+        let mut pending_later = [None; LATER_PATHS];
         let mut control_admitted: ControlAdmitted = [None; LATER_PATHS + 1];
         if let Some(first) = control_admitted.first_mut() {
             *first = Some(control.map(|(_, group)| group));
         }
-        for ((((slot, route), control_slot), admitted), (bind, config)) in held
+        let spec = LaterPathSpec {
+            endpoint,
+            stream_id,
+            max_term_length,
+            reliable,
+            identity,
+            conflated,
+            solicit,
+            path_skew,
+            ttl,
+        };
+        for (index, ((((slot, route), control_slot), admitted), (bind, config))) in held
             .iter_mut()
             .zip(later_routes.iter_mut())
             .zip(later_controls.iter_mut())
             .zip(control_admitted.iter_mut().skip(1))
             .zip(later)
+            .enumerate()
         {
             *route = Some((*bind, *config));
-            let Ok(path) = self.hold_endpoint(*bind, *config) else {
-                self.count_path_failure();
-                continue;
-            };
-            // A later path on an endpoint another subscription of the
-            // stream already uses would merge their receiver entries, and
-            // removing one would remove the other's: skipped, counted
-            // (#307 review P2-2).
-            if path == endpoint
-                || self
-                    .subscriptions
-                    .iter()
-                    .any(|entry| entry.serves(path, stream_id))
+            let named = config
+                .filter(|_| reliable)
+                .and_then(|config| self.control_group_of(*bind, config));
+            let group = named.map(|(_, group)| group);
+            let mut reached = OpenedPath::default();
+            let route = (*bind, *config);
+            let opened =
+                self.open_and_post_later_path(&spec, route, group, &mut reached, &mut apart);
+            // The add itself is no retry.
+            reached.control_attempts = 0;
+            // Held also while the path waits: nobody else takes the entry then.
+            if let Some((at, _)) = named
+                && !matches!(opened, Err(LaterPathError::Failed))
             {
-                release(&mut self.send_endpoints, path);
-                self.count_path_failure();
-                continue;
-            }
-            // On the interface of a path that is held already, as when the
-            // endpoint is shared and its address has moved since: one
-            // physical path would count twice. Paired paths have their check
-            // of the routes.
-            apart.push((path, names_address(*config)));
-            if config.is_some() && !self.paths_apart(&apart) {
-                apart.pop();
-                release(&mut self.send_endpoints, path);
-                self.count_path_failure();
-                continue;
-            }
-            self.endpoints.pin(path);
-            // Its own NAK control group, if the table names one for its
-            // interface (karyos#1064), as the first path's.
-            // A paired unicast path joins no group, so it has none
-            // (karyos#1043).
-            let path_control = match config {
-                Some(config) if reliable => self.hold_control_group(*bind, *config, ttl),
-                _ => None,
-            };
-            let path_slot = match config {
-                Some(config) if reliable => self.control_group_of(*bind, *config).map(|(at, _)| at),
-                _ => None,
-            };
-            let posted = self
-                .links
-                .receiver
-                .post(|reply| AgentCommand::AddSubscription {
-                    reply,
-                    endpoint: path,
-                    stream_id,
-                    max_term_length,
-                    reliable,
-                    multicast: config.is_some(),
-                    control_group: path_control,
-                    identity,
-                    conflated: conflated.map(|(lane, _)| lane),
-                    solicit_from: solicit,
-                    register_at: None,
-                    path_skew,
-                });
-            if posted.is_err() {
-                apart.pop();
-                release(&mut self.send_endpoints, path);
-                if let Some((control, _)) = path_control {
-                    release(&mut self.send_endpoints, control);
-                }
-                self.count_path_failure();
-                continue;
-            }
-            *slot = Some(path);
-            if let Some(at) = path_slot {
                 control_group::hold_slot(&mut self.control_group_uses, &mut control_held, at);
             }
-            *control_slot = path_control.map(|(control, _)| control);
-            *admitted = Some(path_control.map(|(_, group)| group));
+            match opened {
+                Ok(opened) => {
+                    *slot = Some(opened.path);
+                    *control_slot = opened.control.map(|(control, _)| control);
+                    *admitted = Some(opened.control.map(|(_, group)| group));
+                    if opened.control_busy
+                        && let (Some(config), Some(group)) = (*config, group)
+                        && let Some(path_index) = index.checked_add(1)
+                        && let Some(pending) = pending_controls.get_mut(path_index)
+                    {
+                        *pending = Some(PendingControl {
+                            path_index,
+                            bind: *bind,
+                            config,
+                            group,
+                            opened: None,
+                            attempts: 0,
+                            next_try_ns: retry_deadline(now),
+                        });
+                    }
+                }
+                Err(LaterPathError::Busy) => {
+                    if let Some(pending) = pending_later.get_mut(index) {
+                        *pending = Some(PendingLaterPath {
+                            slot: index,
+                            bind: *bind,
+                            config: *config,
+                            control: named,
+                            opened: reached,
+                            attempts: 0,
+                            next_try_ns: retry_deadline(now),
+                        });
+                    }
+                }
+                Err(LaterPathError::Failed) => {
+                    self.release_opened(reached);
+                    self.count_path_failure();
+                }
+            }
         }
         self.compare_paths = true;
         self.subscriptions.push(NetSubscription {
             endpoint,
             stream_id,
+            max_term_length,
             reliable,
             control: control.map(|(control, _)| control),
             solicit,
             solicit_v6: bind.is_ipv6(),
+            first_names_address: names_address(multicast),
             solicit_reopen: Reopen::default(),
             control_reopens: Default::default(),
             identity,
@@ -2657,6 +2928,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             auth: channel_auth,
             auth_installation,
             users: 1,
+            pending_later,
+            pending_controls,
+            removing: false,
         });
         Ok(handle)
     }
@@ -2777,7 +3051,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 Err(DriverError::UnsupportedChannel)
             };
         };
-        // Each path's interface as `hold_control_group` looks it up: an
+        // Each path's interface as `try_hold_control_group` looks it up: an
         // address, `None` for the unspecified one or no interface.
         let interface = |one: Option<&Interface>| match one {
             None => Ok(None),
@@ -2922,35 +3196,390 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.paths_isolated = false;
     }
 
-    /// The endpoint joined to the NAK control group of the data group
-    /// `config` on `bind`'s port, and the group's address: `None` when the
-    /// table names none, or when the join failed (counted, RC-15). The
-    /// endpoint loops its own sends back, unless
-    /// [`NetworkConfig::multicast_loopback`] is off, so co-hosted receivers see
-    /// each other's NAKs; a receiver drops its own. They leave with `ttl`: a key
+    /// Sets the next try of the pending later paths and control groups of the
+    /// subscription at `sub_idx`, for tests that need to control timing.
+    #[cfg(test)]
+    pub(crate) fn set_pending_next_try(&mut self, sub_idx: usize, next_try_ns: u64) {
+        if let Some(entry) = self.subscriptions.get_mut(sub_idx) {
+            for p in entry.pending_later.iter_mut().flatten() {
+                p.next_try_ns = next_try_ns;
+            }
+            for p in entry.pending_controls.iter_mut().flatten() {
+                p.next_try_ns = next_try_ns;
+            }
+        }
+    }
+
+    /// Holds, pins, checks uniqueness, joins its NAK control group `group` if
+    /// any, and posts `AddSubscription` for a later path of a subscription
+    /// (karyos#1606). Used by both `add_subscription` and duty-cycle retries.
+    /// It goes on from what `opened` has, and leaves there what it reached: on an
+    /// error the caller keeps that or releases it ([`Self::release_opened`]).
+    /// `apart` has the paths that the subscription holds, and then this one too.
+    fn open_and_post_later_path(
+        &mut self,
+        spec: &LaterPathSpec,
+        (bind, config): LaterRoute,
+        group: Option<SocketAddr>,
+        opened: &mut OpenedPath,
+        apart: &mut ApartStack,
+    ) -> Result<AdmittedLaterPath, LaterPathError> {
+        self.forget_failing(opened);
+        let path = match opened.data {
+            Some(path) => path,
+            None => self
+                .hold_endpoint(bind, config)
+                .map_err(|error| match error {
+                    DriverError::NetworkBusy => LaterPathError::Busy,
+                    _ => LaterPathError::Failed,
+                })?,
+        };
+        opened.data = Some(path);
+        // A later path on an endpoint another subscription of the stream
+        // already uses would merge their receiver entries, and removing
+        // one would remove the other's: non-passing, never retried
+        // (#307 review P2-2).
+        if path == spec.endpoint
+            || self
+                .subscriptions
+                .iter()
+                .any(|entry| entry.serves(path, spec.stream_id))
+        {
+            // One that is being removed leaves each of its endpoints by itself.
+            let leaves =
+                |entry: &NetSubscription| entry.removing && entry.serves(path, spec.stream_id);
+            if path != spec.endpoint && self.subscriptions.iter().any(leaves) {
+                return Err(LaterPathError::Busy);
+            }
+            return Err(LaterPathError::Failed);
+        }
+        // On the interface of a path that is held already, as when the
+        // endpoint is shared and its address has moved since: one
+        // physical path would count twice. Paired paths have their check
+        // of the routes.
+        let named = (path, names_address(config));
+        if config.is_some() && !self.endpoints.path_apart(named, apart.iter()) {
+            return Err(LaterPathError::Failed);
+        }
+        self.endpoints.pin(path);
+        // Its own NAK control group, if the table names one for its
+        // interface (karyos#1064); a paired unicast path joins none
+        // (karyos#1043).
+        if let (Some(config), Some(group), PathControl::Open) = (config, group, opened.control) {
+            opened.control = match self.try_hold_control_group(bind, config, group, spec.ttl) {
+                ControlGroupTry::Joined(endpoint) => PathControl::Joined(endpoint),
+                ControlGroupTry::Busy => {
+                    opened.control_attempts = opened.control_attempts.saturating_add(1);
+                    if opened.control_attempts >= LATER_RETRY_MAX_ATTEMPTS {
+                        self.count_control_join_failure();
+                        PathControl::Refused
+                    } else {
+                        PathControl::Open
+                    }
+                }
+                ControlGroupTry::Failed => PathControl::Refused,
+            };
+        }
+        let control = match opened.control {
+            PathControl::Joined(endpoint) => group.map(|group| (endpoint, group)),
+            PathControl::Open | PathControl::Refused => None,
+        };
+        self.links
+            .receiver
+            .post(|reply| AgentCommand::AddSubscription {
+                reply,
+                endpoint: path,
+                stream_id: spec.stream_id,
+                max_term_length: spec.max_term_length,
+                reliable: spec.reliable,
+                multicast: config.is_some(),
+                control_group: control,
+                identity: spec.identity,
+                conflated: spec.conflated.map(|(lane, _)| lane),
+                solicit_from: spec.solicit,
+                register_at: None,
+                path_skew: spec.path_skew,
+            })
+            .map_err(|error| match error {
+                AgentError::Busy(_) => LaterPathError::Busy,
+                _ => LaterPathError::Failed,
+            })?;
+        apart.push(named);
+        Ok(AdmittedLaterPath {
+            path,
+            control,
+            control_busy: matches!(opened.control, PathControl::Open),
+        })
+    }
+
+    /// Gives up the endpoints of `opened` that are failing for good or gone: the
+    /// next step opens new ones.
+    fn forget_failing(&mut self, opened: &mut OpenedPath) {
+        if let Some(path) = opened.data
+            && self.lost(path)
+        {
+            release(&mut self.send_endpoints, path);
+            opened.data = None;
+        }
+        if let PathControl::Joined(control) = opened.control
+            && self.lost(control)
+        {
+            release(&mut self.send_endpoints, control);
+            opened.control = PathControl::Open;
+        }
+    }
+
+    /// Whether `endpoint` has failed for good or is about to.
+    fn lost(&self, endpoint: EndpointId) -> bool {
+        self.endpoints.is_failing(endpoint) || self.endpoints.local_address(endpoint).is_none()
+    }
+
+    /// Releases what a later path that is not admitted has opened.
+    fn release_opened(&mut self, opened: OpenedPath) {
+        if let Some(path) = opened.data {
+            release(&mut self.send_endpoints, path);
+        }
+        if let PathControl::Joined(control) = opened.control {
+            release(&mut self.send_endpoints, control);
+        }
+    }
+
+    /// Tries to join `group`, the NAK control group of the data path at `bind`
+    /// with `config`, distinguishing a passing `NetworkBusy` from a non-passing
+    /// failure (karyos#1606), which it counts. The NAKs leave with `ttl`: a key
     /// with another one gets an endpoint of its own on the same port, where the
     /// backend can open it (karyos#1709).
-    fn hold_control_group(
+    fn try_hold_control_group(
         &mut self,
         bind: SocketAddr,
         config: MulticastConfig,
+        group: SocketAddr,
         ttl: u8,
-    ) -> Option<(EndpointId, SocketAddr)> {
-        let (_, group) = self.control_group_of(bind, config)?;
+    ) -> ControlGroupTry {
         let mut control = config;
         control.group = group.ip();
         control.ttl = ttl;
         control.loopback = self.multicast_loopback;
         let local = SocketAddr::new(bind.ip(), group.port());
         match self.hold_control_endpoint(local, control) {
-            Ok(endpoint) => Some((endpoint, group)),
+            Ok(endpoint) => ControlGroupTry::Joined(endpoint),
+            Err(DriverError::NetworkBusy) => ControlGroupTry::Busy,
             Err(_) => {
-                if let Some(count) = self.control_join_failures.checked_add(1) {
-                    self.control_join_failures = count;
-                }
-                None
+                self.count_control_join_failure();
+                ControlGroupTry::Failed
             }
         }
+    }
+
+    /// One NAK control group that could not be joined.
+    fn count_control_join_failure(&mut self) {
+        if let Some(count) = self.control_join_failures.checked_add(1) {
+            self.control_join_failures = count;
+        }
+    }
+
+    /// Retries later subscription paths and NAK control groups that failed
+    /// with `NetworkBusy`, at a bounded pace (karyos#1606). It allocates only
+    /// what the open of a socket does.
+    fn retry_later_subscriptions(&mut self, now: u64) {
+        for index in 0..self.subscriptions.len() {
+            // In steady state nothing waits.
+            if self
+                .subscriptions
+                .get(index)
+                .is_none_or(|entry| !entry.waits())
+            {
+                continue;
+            }
+            self.retry_later_paths(index, now);
+            self.retry_control_groups(index, now);
+        }
+    }
+
+    /// The later paths of the subscription at `index` that are due.
+    fn retry_later_paths(&mut self, index: usize, now: u64) {
+        let Some(entry) = self.subscriptions.get(index) else {
+            return;
+        };
+        let spec = LaterPathSpec {
+            endpoint: entry.endpoint,
+            stream_id: entry.stream_id,
+            max_term_length: entry.max_term_length,
+            reliable: entry.reliable,
+            identity: entry.identity,
+            conflated: entry.conflated,
+            solicit: entry.solicit,
+            path_skew: entry.path_skew,
+            ttl: entry.ttl,
+        };
+        // One for all of them: two that open in the same cycle are compared
+        // with each other too.
+        let mut apart = ApartStack::new();
+        apart.push((entry.endpoint, entry.first_names_address));
+        for (path, route) in entry.later.iter().zip(&entry.later_routes) {
+            if let (Some(path), Some((_, config))) = (path, route) {
+                apart.push((*path, names_address(*config)));
+            }
+        }
+        for mut item in entry.pending_later.into_iter().flatten() {
+            if now < item.next_try_ns {
+                continue;
+            }
+            let group = item.group();
+            let route = (item.bind, item.config);
+            let opened =
+                self.open_and_post_later_path(&spec, route, group, &mut item.opened, &mut apart);
+            let waits = matches!(opened, Err(LaterPathError::Busy))
+                && !advance_retry(&mut item.attempts, &mut item.next_try_ns, now);
+            if opened.is_err() && !waits {
+                self.release_opened(item.opened);
+                self.count_path_failure();
+            }
+            let Some(entry) = self.subscriptions.get_mut(index) else {
+                return;
+            };
+            if let Some(pending) = entry.pending_later.get_mut(item.slot) {
+                *pending = waits.then_some(item);
+            }
+            let Ok(opened) = opened else {
+                continue;
+            };
+            self.compare_paths = true;
+            if let Some(later) = entry.later.get_mut(item.slot) {
+                *later = Some(opened.path);
+            }
+            if let Some(control) = entry.later_controls.get_mut(item.slot) {
+                *control = opened.control.map(|(endpoint, _)| endpoint);
+            }
+            // Of all paths, the first one included.
+            let Some(path_index) = item.slot.checked_add(1) else {
+                continue;
+            };
+            // Its `AddSubscription` had the present SOLICIT endpoint, or that
+            // there is none: no news for it (karyos#1787).
+            if let Some(retry) = &mut entry.solicit_reopen.retry
+                && let Some(told) = retry.told.get_mut(path_index)
+            {
+                *told = true;
+            }
+            if let Some(admitted) = entry.control_admitted.get_mut(path_index) {
+                *admitted = Some(opened.control.map(|(_, group)| group));
+            }
+            if opened.control_busy
+                && let (Some(config), Some(group)) = (item.config, group)
+                && let Some(pending) = entry.pending_controls.get_mut(path_index)
+            {
+                *pending = Some(PendingControl {
+                    path_index,
+                    bind: item.bind,
+                    config,
+                    group,
+                    opened: None,
+                    attempts: item.opened.control_attempts,
+                    next_try_ns: retry_deadline(now),
+                });
+            }
+        }
+    }
+
+    /// The NAK control groups of the subscription at `index` that are due.
+    fn retry_control_groups(&mut self, index: usize, now: u64) {
+        let Some(entry) = self.subscriptions.get(index) else {
+            return;
+        };
+        let (stream_id, ttl) = (entry.stream_id, entry.ttl);
+        let paths: [Option<EndpointId>; LATER_PATHS + 1] = {
+            let mut later = entry.later.iter().copied();
+            std::array::from_fn(|at| match at {
+                0 => Some(entry.endpoint),
+                _ => later.next().flatten(),
+            })
+        };
+        for mut item in entry.pending_controls.into_iter().flatten() {
+            let Some(endpoint) = paths.get(item.path_index).copied().flatten() else {
+                continue;
+            };
+            if now < item.next_try_ns {
+                continue;
+            }
+            if let Some(control) = item.opened
+                && self.lost(control)
+            {
+                release(&mut self.send_endpoints, control);
+                item.opened = None;
+            }
+            let tried = match item.opened {
+                Some(control) => ControlGroupTry::Joined(control),
+                None => self.try_hold_control_group(item.bind, item.config, item.group, ttl),
+            };
+            let (mut joined, mut waits) = (None, false);
+            match tried {
+                ControlGroupTry::Joined(control) => {
+                    item.opened = Some(control);
+                    let posted =
+                        self.links
+                            .receiver
+                            .post(|reply| AgentCommand::ReplaceControlGroup {
+                                reply,
+                                endpoint,
+                                stream_id,
+                                control_group: Some((control, item.group)),
+                            });
+                    match posted {
+                        Ok(()) => joined = Some(control),
+                        Err(AgentError::Busy(_)) => waits = true,
+                        Err(_) => self.count_control_join_failure(),
+                    }
+                }
+                ControlGroupTry::Busy => waits = true,
+                // Counted by the try.
+                ControlGroupTry::Failed => {}
+            }
+            if waits && advance_retry(&mut item.attempts, &mut item.next_try_ns, now) {
+                self.count_control_join_failure();
+                waits = false;
+            }
+            if joined.is_none()
+                && !waits
+                && let Some(control) = item.opened
+            {
+                release(&mut self.send_endpoints, control);
+            }
+            let Some(entry) = self.subscriptions.get_mut(index) else {
+                return;
+            };
+            if let Some(pending) = entry.pending_controls.get_mut(item.path_index) {
+                *pending = waits.then_some(item);
+            }
+            if joined.is_none() {
+                continue;
+            }
+            let mut controls = std::iter::once(&mut entry.control).chain(&mut entry.later_controls);
+            if let Some(control) = controls.nth(item.path_index) {
+                *control = joined;
+            }
+            if let Some(admitted) = entry.control_admitted.get_mut(item.path_index) {
+                *admitted = Some(Some(item.group));
+            }
+        }
+    }
+
+    /// Configured later paths of active subscriptions that are currently
+    /// missing (karyos#1606).
+    #[must_use]
+    pub(crate) fn missing_paths(&self) -> usize {
+        self.subscriptions
+            .iter()
+            .filter(|entry| !entry.removing)
+            .map(|entry| {
+                entry
+                    .later_routes
+                    .iter()
+                    .zip(entry.later.iter())
+                    .filter(|(route, held)| route.is_some() && held.is_none())
+                    .count()
+            })
+            .sum()
     }
 
     /// The table's entry for the data group `config` on `bind`'s port, on
@@ -3024,7 +3653,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
 
     /// Notes each control endpoint of a subscription that is among the endpoints
     /// that have just failed for good: it is no longer held, and
-    /// [`Self::reopen_controls`] replaces it.
+    /// [`Self::reopen_controls`] replaces it. So does the next try of a path or a
+    /// control group that waits with one open (karyos#1606).
     fn note_failed_controls(&mut self, now: u64) {
         for failure in &mut self.failed_endpoints {
             let Some((_, users)) = failure.held else {
@@ -3053,6 +3683,25 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                         noted(&mut others);
                     }
                 }
+                // Not told to the receiver yet: the next try opens another one.
+                for pending in entry.pending_later.iter_mut().flatten() {
+                    if pending.opened.data == failed {
+                        pending.opened.data = None;
+                        noted(&mut others);
+                    }
+                    if let PathControl::Joined(control) = pending.opened.control
+                        && Some(control) == failed
+                    {
+                        pending.opened.control = PathControl::Open;
+                        noted(&mut others);
+                    }
+                }
+                for pending in entry.pending_controls.iter_mut().flatten() {
+                    if pending.opened == failed {
+                        pending.opened = None;
+                        noted(&mut others);
+                    }
+                }
             }
             failure.replaced |= users > 0 && others == Some(0);
         }
@@ -3067,7 +3716,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             if self
                 .subscriptions
                 .get(index)
-                .is_none_or(|entry| !entry.reopens())
+                .is_none_or(|entry| entry.removing || !entry.reopens())
             {
                 continue;
             }
@@ -3087,7 +3736,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             return;
         }
         let (stream_id, v6) = (entry.stream_id, entry.solicit_v6);
-        let paths = path_endpoints(entry.endpoint, &entry.later);
+        // By place, which a path keeps while others are still to open.
+        let mut paths = [Some(entry.endpoint); MAX_PATHS];
+        for (path, later) in paths.iter_mut().skip(1).zip(entry.later) {
+            *path = later;
+        }
         if reopen.due(now, solicit) {
             let any = if v6 {
                 IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
@@ -3097,22 +3750,34 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             solicit = self.hold_solicit_endpoint(SocketAddr::new(any, 0));
             if solicit.is_none() {
                 reopen.refused(now);
+            } else {
+                reopen.opened();
             }
         }
-        if let Some(solicit_from) = reopen.news(solicit) {
-            // Every path, also after one that found no room.
-            let posted = paths.fold(true, |posted, endpoint| {
-                let post = self
-                    .links
-                    .receiver
-                    .post(|reply| AgentCommand::SetSolicitEndpoint {
-                        reply,
-                        endpoint,
-                        stream_id,
-                        solicit_from,
-                    });
-                posted && post.is_ok()
-            });
+        if let Some(solicit_from) = reopen.news(solicit)
+            && let Some(retry) = &mut reopen.retry
+        {
+            // Every path once, also after one that found no room: a ring with
+            // less room than there are paths takes them over some cycles.
+            let mut posted = true;
+            for (endpoint, told) in paths.iter().zip(&mut retry.told) {
+                let Some(endpoint) = *endpoint else {
+                    continue;
+                };
+                if !*told {
+                    let post = self
+                        .links
+                        .receiver
+                        .post(|reply| AgentCommand::SetSolicitEndpoint {
+                            reply,
+                            endpoint,
+                            stream_id,
+                            solicit_from,
+                        });
+                    *told = post.is_ok();
+                }
+                posted &= *told;
+            }
             if posted {
                 reopen.told(now, solicit_from);
             }
@@ -3341,114 +4006,188 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.solicit_endpoint_failures
     }
 
-    /// Stops `subscription`: its images retire and its endpoints, every
-    /// path's, are released (control path). `false` when it is unknown.
+    /// Gives back one handle of `subscription` (control path). With the last
+    /// one of its key it stops: its images retire and its endpoints, every
+    /// path's, are released. `false` when the key is unknown, or its removal
+    /// has begun.
+    ///
+    /// A ring with less room than the subscription has paths takes a part of
+    /// this last removal. That is a removal too: `true`, and [`Self::duty`] posts the
+    /// rest as the ring has room. Until then an add of the same key is refused
+    /// with [`DriverError::NetworkBusy`].
     ///
     /// # Errors
     ///
-    /// [`DriverError::NetworkBusy`] when the receiver's ring is full. The
-    /// table and the endpoints are then unchanged, but when the ring filled
-    /// part way through a subscription with later paths, the removals of
-    /// some later paths' receiver entries may already be posted. A retry
-    /// posts them again, which the receiver answers as not found, and
-    /// completes the removal.
+    /// [`DriverError::NetworkBusy`] when the receiver's ring takes nothing of
+    /// it; nothing changes then.
     pub(crate) fn remove_subscription(
         &mut self,
         subscription: NetworkSubscription,
     ) -> Result<bool, DriverError> {
-        let Some(index) = self.subscriptions.iter().position(|entry| {
-            (entry.endpoint, entry.stream_id) == (subscription.endpoint, subscription.stream_id)
-        }) else {
-            return Ok(false);
-        };
         let NetworkSubscription {
             endpoint,
             stream_id,
         } = subscription;
-        // Each handle of an authenticated key reserved its authority's
-        // control peer at admission (karyos#648).
-        let peer = self
+        let found = self
             .subscriptions
-            .get(index)
-            .and_then(|entry| entry.auth)
-            .and_then(wire::Protected::authority)
-            .map(|authority| authority.control);
-        match self.subscriptions.get_mut(index) {
-            // Another handle still holds the receiver's entry.
-            Some(entry) if entry.users > 1 => {
-                if let Some(users) = entry.users.checked_sub(1) {
-                    entry.users = users;
-                }
+            .iter()
+            .position(|entry| (entry.endpoint, entry.stream_id) == (endpoint, stream_id));
+        let Some(index) = found else {
+            return Ok(false);
+        };
+        let Some(entry) = self.subscriptions.get_mut(index) else {
+            return Ok(false);
+        };
+        if entry.removing {
+            return Ok(false);
+        }
+        // Another handle still holds the receiver's entry.
+        if entry.users > 1 {
+            if let Some(users) = entry.users.checked_sub(1) {
+                entry.users = users;
             }
-            _ => {
-                // The later paths first: a removal posted again for a path
-                // already removed is answered not found, which is harmless.
-                let later = self
-                    .subscriptions
-                    .get(index)
-                    .map_or([None; LATER_PATHS], |entry| entry.later);
-                for path in later.into_iter().flatten() {
-                    self.links
-                        .receiver
-                        .post(|reply| AgentCommand::RemoveSubscription {
-                            reply,
-                            endpoint: path,
-                            stream_id,
-                        })
-                        .map_err(|_| DriverError::NetworkBusy)?;
-                }
-                // An authenticated key's cleanup goes in the same command,
-                // naming its installation (H8 R3-5).
-                let cleanup = self
-                    .subscriptions
-                    .get(index)
-                    .filter(|entry| entry.auth.is_some())
-                    .map(|entry| entry.auth_installation);
-                self.links
-                    .receiver
-                    .post(|reply| {
-                        let remove = AgentCommand::RemoveSubscription {
-                            reply,
-                            endpoint,
-                            stream_id,
-                        };
-                        match cleanup {
-                            Some(installation) => AgentCommand::RemoveAuthenticated {
-                                binding: Box::new(crate::agents::roles::AuthBinding(
-                                    crate::agents::roles::Binding::Unbind {
-                                        endpoint,
-                                        stream_id,
-                                        installation,
-                                    },
-                                )),
-                                remove: Box::new(remove),
-                            },
-                            None => remove,
-                        }
-                    })
-                    .map_err(|_| DriverError::NetworkBusy)?;
-                let entry = self.subscriptions.swap_remove(index);
-                self.compare_paths = true;
-                self.release_control_groups(&entry.control_held);
-                if let Some(control) = entry.control {
-                    release(&mut self.send_endpoints, control);
-                }
-                if let Some(solicit) = entry.solicit {
-                    release(&mut self.send_endpoints, solicit);
-                }
-                for path in entry.later.into_iter().flatten() {
-                    release(&mut self.send_endpoints, path);
-                }
-                for control in entry.later_controls.into_iter().flatten() {
-                    release(&mut self.send_endpoints, control);
+            let auth = entry.auth;
+            self.release_handle(endpoint, auth);
+            return Ok(true);
+        }
+        match self.post_removal(index) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let begun = self.subscriptions.get(index);
+                if begun.is_some_and(|entry| entry.removing) {
+                    Ok(true)
+                } else {
+                    Err(error)
                 }
             }
         }
-        if let (Some(peer), Some(wire)) = (peer, self.wire.as_mut()) {
-            wire.release(peer);
+    }
+
+    /// Posts what the receiver has not been told yet of the removal of the
+    /// subscription at `index`, and takes it out of the table with the last
+    /// command.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::NetworkBusy`] when the ring is full first. The paths
+    /// whose removal is posted are gone, and the entry is marked if there is one.
+    fn post_removal(&mut self, index: usize) -> Result<(), DriverError> {
+        let Some(entry) = self.subscriptions.get(index) else {
+            return Ok(());
+        };
+        let (endpoint, stream_id, later) = (entry.endpoint, entry.stream_id, entry.later);
+        // An authenticated key's cleanup goes in the same command, naming its
+        // installation (H8 R3-5).
+        let cleanup = entry.auth.map(|_| entry.auth_installation);
+        // The later paths first, each forgotten once its removal is posted
+        // (karyos#1606).
+        for (slot, path) in later.into_iter().enumerate() {
+            let Some(path) = path else {
+                continue;
+            };
+            self.links
+                .receiver
+                .post(|reply| AgentCommand::RemoveSubscription {
+                    reply,
+                    endpoint: path,
+                    stream_id,
+                })
+                .map_err(|_| DriverError::NetworkBusy)?;
+            self.forget_later_path(index, slot);
+        }
+        self.links
+            .receiver
+            .post(|reply| {
+                let remove = AgentCommand::RemoveSubscription {
+                    reply,
+                    endpoint,
+                    stream_id,
+                };
+                match cleanup {
+                    Some(installation) => AgentCommand::RemoveAuthenticated {
+                        binding: Box::new(crate::agents::roles::AuthBinding(
+                            crate::agents::roles::Binding::Unbind {
+                                endpoint,
+                                stream_id,
+                                installation,
+                            },
+                        )),
+                        remove: Box::new(remove),
+                    },
+                    None => remove,
+                }
+            })
+            .map_err(|_| DriverError::NetworkBusy)?;
+        self.end_tries(index);
+        let entry = self.subscriptions.swap_remove(index);
+        self.compare_paths = true;
+        self.release_control_groups(&entry.control_held);
+        for held in [entry.control, entry.solicit].into_iter().flatten() {
+            release(&mut self.send_endpoints, held);
+        }
+        self.release_handle(endpoint, entry.auth);
+        Ok(())
+    }
+
+    /// Releases what each handle of a key holds: its endpoint and, for an
+    /// authenticated key, the control peer of its authority, reserved at
+    /// admission (karyos#648).
+    fn release_handle(&mut self, endpoint: EndpointId, auth: Option<wire::Protected>) {
+        let authority = auth.and_then(wire::Protected::authority);
+        if let (Some(authority), Some(wire)) = (authority, self.wire.as_mut()) {
+            wire.release(authority.control);
         }
         release(&mut self.send_endpoints, endpoint);
-        Ok(true)
+    }
+
+    /// Goes on with every removal that has begun, as the ring has room. In
+    /// steady state there is none.
+    fn finish_removals(&mut self) {
+        let mut index = 0;
+        while let Some(entry) = self.subscriptions.get(index) {
+            // One that ends leaves its place to the last entry.
+            if entry.removing && self.post_removal(index).is_ok() {
+                continue;
+            }
+            let Some(next) = index.checked_add(1) else {
+                break;
+            };
+            index = next;
+        }
+    }
+
+    /// The removal of the later path in `slot` is posted: the subscription at
+    /// `index` holds nothing of it any more, and tries for no other one.
+    fn forget_later_path(&mut self, index: usize, slot: usize) {
+        self.end_tries(index);
+        self.compare_paths = true;
+        let Some(entry) = self.subscriptions.get_mut(index) else {
+            return;
+        };
+        entry.removing = true;
+        // Its findings name places among paths that are no longer all there.
+        entry.watch.clear();
+        let path = entry.later.get_mut(slot).and_then(Option::take);
+        let control = entry.later_controls.get_mut(slot).and_then(Option::take);
+        for endpoint in [path, control].into_iter().flatten() {
+            release(&mut self.send_endpoints, endpoint);
+        }
+    }
+
+    /// Ends the tries of the subscription at `index`, and releases what they
+    /// have opened.
+    fn end_tries(&mut self, index: usize) {
+        let Some(entry) = self.subscriptions.get_mut(index) else {
+            return;
+        };
+        let paths = std::mem::take(&mut entry.pending_later);
+        let controls = std::mem::take(&mut entry.pending_controls);
+        for pending in paths.into_iter().flatten() {
+            self.release_opened(pending.opened);
+        }
+        for control in controls.into_iter().flatten().filter_map(|it| it.opened) {
+            release(&mut self.send_endpoints, control);
+        }
     }
 
     /// Removes `subscription` now, or once the receiver's ring has room
@@ -3457,6 +4196,26 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         if self.remove_subscription(subscription).is_err() {
             self.pending_unsubscribe.push(subscription);
         }
+    }
+
+    /// The handles of `subscription` that are held: none once its removal has
+    /// begun, and not those whose removal waits for room in the ring.
+    pub(crate) fn subscription_handles(&self, subscription: NetworkSubscription) -> usize {
+        let users = self
+            .subscriptions
+            .iter()
+            .find(|entry| {
+                !entry.removing
+                    && (entry.endpoint, entry.stream_id)
+                        == (subscription.endpoint, subscription.stream_id)
+            })
+            .map_or(0, |entry| entry.users);
+        let leaving = self
+            .pending_unsubscribe
+            .iter()
+            .filter(|leaving| **leaving == subscription)
+            .count();
+        users.saturating_sub(leaving)
     }
 
     /// Unsubscriptions waiting for room in the receiver's ring.
@@ -3839,15 +4598,19 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
 
     /// Whether the endpoint of every path of `subscription` has failed for
     /// good (karyos#1571): if so the subscription receives nothing more and
-    /// must be removed and added again to recover.
+    /// must be removed and added again to recover. Not while one of its paths
+    /// still waits for its address: it can open yet (karyos#1606).
     pub(crate) fn subscription_endpoint_failed(&self, subscription: &NetworkSubscription) -> bool {
         let entry = self.subscriptions.iter().find(|entry| {
             entry.endpoint == subscription.endpoint && entry.stream_id == subscription.stream_id
         });
-        let Some(entry) = entry else { return false };
-        core::iter::once(entry.endpoint)
-            .chain(entry.later.into_iter().flatten())
-            .all(|ep| self.endpoints.local_address(ep).is_none())
+        let Some(entry) = entry.filter(|entry| !entry.removing) else {
+            return false;
+        };
+        entry.pending_later.iter().all(Option::is_none)
+            && core::iter::once(entry.endpoint)
+                .chain(entry.later.into_iter().flatten())
+                .all(|ep| self.endpoints.local_address(ep).is_none())
     }
 
     /// The configured identity the receiver holds for each path endpoint
@@ -4379,7 +5142,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
         }
         for entry in &mut self.subscriptions {
-            compare(entry.endpoint, &entry.later, &mut entry.watch);
+            // One that is being removed is no channel any more.
+            if entry.removing {
+                entry.watch.clear();
+            } else {
+                compare(entry.endpoint, &entry.later, &mut entry.watch);
+            }
         }
         self.channels_not_apart = not_apart;
         self.path_reports = not_apart > 0;
@@ -5224,6 +5992,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
             self.note_failed_controls(now);
         }
+        // Before the news of a SOLICIT endpoint, which can take all the room of a
+        // small ring in more than one cycle.
+        self.finish_removals();
         self.reopen_controls(now);
         // A send endpoint no publication holds any more retires; one not
         // active yet is tried again next cycle.
@@ -5258,6 +6029,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             &mut stale,
             self.publication_linger,
         );
+        self.retry_later_subscriptions(now);
         // Unexposed images' terms are prepared here; exposed ones are
         // streams the conductor drives.
         for image in &mut self.net_images {
@@ -5598,6 +6370,24 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     pub(crate) fn receiver_counters(&self) -> Option<crate::agents::roles::ReceiverCounters> {
         match &self.agents {
             Agents::Shared(agents) => Some(agents.receiver.counters()),
+            _ => None,
+        }
+    }
+
+    /// The Shared sender's role, for tests.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn sender_role(&mut self) -> Option<&mut crate::agents::roles::SenderRole<T>> {
+        match &mut self.agents {
+            Agents::Shared(agents) => Some(agents.sender.role_mut()),
+            _ => None,
+        }
+    }
+
+    /// The Shared receiver's role, for tests.
+    #[cfg(test)]
+    pub(crate) fn receiver_role(&mut self) -> Option<&mut crate::agents::roles::ReceiverRole<T>> {
+        match &mut self.agents {
+            Agents::Shared(agents) => Some(agents.receiver.role_mut()),
             _ => None,
         }
     }

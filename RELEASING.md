@@ -583,6 +583,13 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
    `karyos-sbe = "=<version>"`, which also pulls `karyos-feed`, none of
    which a path from `karyos` reaches, then run `cargo build`: the
    published graph resolves and builds from the registry alone. Record the result as an Evidence row.
+7. From 0.1.0-alpha.11, write the directories of this release for the
+   releases after it (ADR-0152 section 8, karyos#1717): in a clean worktree
+   of the tag,
+   `cargo test -p karyos-cluster --locked --test release_directories -- --ignored --exact write_the_directories_of_this_release`
+   makes `crates/karyos-cluster/tests/directories/<version>.txt`, and a pull
+   request adds that file alone. The tests of the next version fail without
+   it. The binary that wrote it is had again from the tag.
 
 A published version is never yanked to correct documentation; a
 defect fix is a new `alpha.N`.

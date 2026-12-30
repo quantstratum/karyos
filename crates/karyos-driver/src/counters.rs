@@ -210,7 +210,7 @@ pub const TYPE_SPIN_TIME: u64 = 3;
 pub const TYPE_TIMESTAMP: u64 = karyos_sys::counters::TYPE_TIMESTAMP;
 
 /// Counters the driver allocates, in cell order.
-const LABELS: [(u64, &str); 83] = [
+const LABELS: [(u64, &str); 84] = [
     (TYPE_EVENTS, "clients admitted"),
     (TYPE_EVENTS, "clients retired"),
     (TYPE_EVENTS, "clients faulty"),
@@ -266,6 +266,7 @@ const LABELS: [(u64, &str); 83] = [
     (TYPE_EVENTS, "guard outcomes lost"),
     (TYPE_EVENTS, "guard walker budget exhausted"),
     (TYPE_GAUGE, "network trace journals open"),
+    (TYPE_GAUGE, "network paths missing"),
     (TYPE_EVENTS, "network trace journals refused"),
     (TYPE_EVENTS, "network trace journals unhooked"),
     (TYPE_EVENTS, "replay targets not retired"),
@@ -435,6 +436,10 @@ pub(crate) enum Event {
     /// Network trace journals whose agent may still append
     /// (`trace-network.md`, NT-3).
     NetworkTraceJournalsOpen,
+    /// Driver-wide count of configured later paths of active subscriptions
+    /// that have not yet opened (excludes later paths whose endpoint fails
+    /// after opening and missing control groups) (karyos#1606).
+    NetworkPathsMissing,
     /// Network trace journals refused: over `max_network_journal_bytes`,
     /// no free table entry (`trace-network.md` §4), or not taken by their
     /// agent (no hook there, or its publication or image is gone).
@@ -879,6 +884,7 @@ mod tests {
                 Event::NetworkTraceJournalsOpen,
                 "network trace journals open",
             ),
+            (Event::NetworkPathsMissing, "network paths missing"),
             (
                 Event::NetworkTraceJournalsRefused,
                 "network trace journals refused",
