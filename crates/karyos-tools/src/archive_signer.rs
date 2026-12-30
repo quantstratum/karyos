@@ -723,7 +723,8 @@ mod tests {
     /// Whether process `pid` has ended: it is gone, or a zombie nobody has
     /// reaped yet, which a host with no reaper for orphans keeps. A check
     /// only, which signals nothing; a state it cannot read fails the test.
-    /// On Linux only a stat that is not there is a process gone.
+    /// On Linux only a stat that is not there, or whose process goes while it
+    /// is read, is a process gone.
     fn ended(pid: &str) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -735,6 +736,8 @@ mod tests {
                     rest.starts_with('Z')
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                // Reaped between the open and the read (ESRCH).
+                Err(error) if error.raw_os_error() == Some(3) => true,
                 Err(error) => panic!("the state of process {pid} cannot be read: {error}"),
             }
         }

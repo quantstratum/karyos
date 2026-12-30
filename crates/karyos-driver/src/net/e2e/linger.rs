@@ -684,7 +684,9 @@ fn a_removed_two_path_publication_ends_at_its_eos_on_both_paths() {
         security: Security::Trusted,
         etf: None,
     };
-    let (mut a, mut b) = (lingering(200 * MS), lingering(200 * MS));
+    // The linger also bounds the drain before the EOS: long, so a pause of a
+    // loaded host does not end it. The image ends at the EOS, not after it.
+    let (mut a, mut b) = (lingering(10_000 * MS), lingering(10_000 * MS));
     for side in [&mut a, &mut b] {
         assert!(
             side.net.as_ref().unwrap().paths_isolated(),
@@ -708,8 +710,11 @@ fn a_removed_two_path_publication_ends_at_its_eos_on_both_paths() {
     a.remove_aggregate(&publication).unwrap();
     let (terminal, ends, seen) = read_to_end(&mut a, &mut b, &mut reader);
     assert_eq!(seen[0], 8);
-    assert!(terminal.clean, "{ends:?}");
-    assert!(closed_at_eos(ends[0]), "{ends:?}");
+    assert!(
+        terminal.clean && closed_at_eos(ends[0]),
+        "{ends:?} {:?}",
+        sender_counters(&a)
+    );
     assert!(eos_sent(&a) >= 1);
 }
 
