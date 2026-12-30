@@ -18,6 +18,11 @@
 //! fields stored before the odd sequence with no fence, and the in-flight
 //! count stored after the even sequence, outside the lock (DN-7).
 //!
+//! A second model has the rows of a fan-out (ADR-0151): each accepted read has
+//! the rows of the publication that its epoch is of. A row is cut to two words
+//! here, so that Loom can try them all. Its negative control stores the rows
+//! after the even sequence.
+//!
 //! Run with `make loom`.
 
 #![cfg(loom)]
@@ -28,9 +33,12 @@
     reason = "a test model, as ADR-0007 allows in tests"
 )]
 
-use karyos_sys::applied_epoch::{Applied, AppliedEpoch, WriterControl};
+use karyos_sys::applied_epoch::{
+    Applied, AppliedEpoch, CopiedRows, MembershipId, Memberships, WriterControl,
+};
 use loom::sync::Arc;
 use loom::thread;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const PUBLISHED: [Applied; 2] = [
     Applied {
@@ -96,4 +104,87 @@ fn control_the_fields_before_the_sequence() {
 #[should_panic(expected = "torn applied epoch")]
 fn control_the_in_flight_count_outside_the_sequence() {
     model(WriterControl::InFlightOutsideSequence);
+}
+
+/// One destination: a membership joins, then it ends and another one joins. The
+/// second publication changes one row and fills the other.
+///
+/// Within its bound Loom tries only a part of the orders, and which one depends on
+/// who goes first: with the owner first it never gave the second publication. So the
+/// model runs both ways, and fails if one of the three answers did not come up.
+fn rows_model(control: WriterControl) {
+    const OLD: MembershipId = MembershipId {
+        slot: 1,
+        generation: 1,
+    };
+    const NEW: MembershipId = MembershipId {
+        slot: 1,
+        generation: 2,
+    };
+    // Reads that gave nothing, the first publication, and the second one. Counted
+    // over both orders of this model, so not with an atomic of Loom, and not shared
+    // with the model of the control.
+    let seen: std::sync::Arc<[AtomicU64; 3]> = std::sync::Arc::default();
+    let one_order = |owner_first: bool| {
+        let seen = std::sync::Arc::clone(&seen);
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(move || {
+            // Shared as the driver shares it; the atomics inside are those of Loom.
+            let mut table = Memberships::with_control(control, 1);
+            let cell = std::sync::Arc::clone(table.cell());
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
+            table.join(address, OLD).unwrap();
+            // Before the owner starts: each word has two values to try and not three.
+            table.publish(PUBLISHED[0]);
+            let sender = thread::spawn(move || {
+                table.end(OLD).unwrap();
+                table.join(address, NEW).unwrap();
+                table.publish(PUBLISHED[1]);
+            });
+            let mut rows = CopiedRows::with_room_for(&cell);
+            let check = |applied: Applied, rows: &CopiedRows| {
+                let rows: Vec<_> = rows
+                    .rows()
+                    .map(|row| (row.membership, row.served))
+                    .collect();
+                let expected: &[_] = match applied.epoch {
+                    3 => &[(OLD, true)],
+                    _ => &[(OLD, false), (NEW, true)],
+                };
+                assert_eq!(rows, expected, "torn rows at epoch {}", applied.epoch);
+            };
+            if !owner_first {
+                thread::yield_now();
+            }
+            // One attempt, at any point of the second publication: each further one would
+            // multiply the states and find no other kind of read.
+            let read = cell.try_read_rows(&mut rows);
+            let answer = read.map_or(0, |(applied, _)| if applied.epoch == 3 { 1 } else { 2 });
+            seen[answer].fetch_add(1, Ordering::Relaxed);
+            if let Ok((applied, forgotten)) = read {
+                assert_eq!(forgotten, 0);
+                check(applied, &rows);
+            }
+            sender.join().unwrap();
+            let (applied, _) = cell.try_read_rows(&mut rows).unwrap();
+            assert_eq!(applied, PUBLISHED[1]);
+            check(applied, &rows);
+        });
+    };
+    one_order(true);
+    one_order(false);
+    let seen = seen.each_ref().map(|count| count.load(Ordering::Relaxed));
+    assert!(!seen.contains(&0), "an answer never came up: {seen:?}");
+}
+
+#[test]
+fn the_owner_reads_the_rows_of_the_epoch() {
+    rows_model(WriterControl::None);
+}
+
+#[test]
+#[should_panic(expected = "torn rows")]
+fn control_the_rows_outside_the_sequence() {
+    rows_model(WriterControl::RowsOutsideSequence);
 }
