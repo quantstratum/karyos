@@ -217,6 +217,14 @@ pub struct RangeReport {
     pub end: u64,
     /// The seal record's counter, if the range is sealed.
     pub counter: Option<u64>,
+    /// The digest of that seal record ([`SealRecord::digest`]), which the
+    /// next record of an intact chain carries as its previous digest. It is
+    /// not the digest of the sealed bytes ([`SealRecord::content`]).
+    ///
+    /// It is the digest of the record as read, and no verdict: a range that
+    /// is `inconsistent`, or whose seal no trusted signed head covers, has
+    /// one too. What it is worth is what [`RangeReport::outcome`] says.
+    pub seal_digest: Option<Digest>,
     /// The outcome.
     pub outcome: Outcome,
     /// The reasons, empty for a plain `verified`.
@@ -292,6 +300,7 @@ fn without_seal(loss: Option<&JournalLoss>, recording: u64, start: u64, end: u64
         start,
         end,
         counter: None,
+        seal_digest: None,
         outcome: if loss.is_some() {
             Outcome::Inconsistent
         } else {
@@ -591,6 +600,7 @@ pub fn verify(
             start: record.start,
             end: record.end,
             counter: Some(counter),
+            seal_digest: Some(record.digest()),
             outcome: Outcome::Inconsistent,
             reasons: Vec::new(),
             first_inconsistent: None,

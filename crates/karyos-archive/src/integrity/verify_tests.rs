@@ -1058,3 +1058,101 @@ fn rejected_records_overlapping_accepted_or_each_other_emit_uncovered_bytes_only
         .collect();
     assert_eq!(tail_ranges, vec![(48, 56), (56, 64)]);
 }
+
+/// Each report has the digest of the record with its counter, and none where it has no
+/// counter. Returns how many have one.
+fn seal_digests(verification: &Verification, records: &[SealRecord]) -> usize {
+    let mut sealed = 0;
+    for range in &verification.ranges {
+        let expected = range.counter.map(|counter| {
+            records
+                .iter()
+                .find(|record| record.counter == counter)
+                .unwrap()
+                .digest()
+        });
+        assert_eq!(range.seal_digest, expected, "{range:?}");
+        sealed += usize::from(range.seal_digest.is_some());
+    }
+    sealed
+}
+
+#[test]
+fn a_sealed_range_has_the_digest_its_next_record_carries_as_previous() {
+    let mut scenario = Scenario::new();
+    scenario.written = vec![(3, 60)];
+    let records = scenario.records();
+    let verification = scenario.verify();
+    assert_eq!(seal_digests(&verification, &records), 6);
+    for range in &verification.ranges {
+        let Some(counter) = range.counter else {
+            assert_eq!((range.start, range.end), (48, 60));
+            continue;
+        };
+        let at = usize::try_from(counter).unwrap();
+        // The digest of the record, not that of the bytes it seals.
+        assert_ne!(range.seal_digest, Some(records[at].content), "{range:?}");
+        if let Some(next) = records.get(at + 1) {
+            assert_eq!(range.seal_digest, Some(next.previous), "{range:?}");
+        }
+    }
+}
+
+#[test]
+fn a_purged_an_offloaded_and_an_inconsistent_range_have_the_digest_of_their_seal() {
+    let mut purged = Scenario::new();
+    purged
+        .journal
+        .record_purge(3, 0, 16, digest(b"segment"))
+        .unwrap();
+    purged.sign_head();
+    let records = purged.records();
+    let verification = purged.verify();
+    assert_eq!(verification.ranges[0].outcome, Outcome::Purged);
+    assert_eq!(seal_digests(&verification, &records), 6);
+
+    let mut offloaded = tiered(true);
+    let records = offloaded.records();
+    let verification = offloaded.verify_with(remote_below_32);
+    assert_eq!(verification.ranges[0].residency.name(), "offloaded");
+    assert_eq!(seal_digests(&verification, &records), 6);
+
+    let mut untrusted = Scenario::new();
+    untrusted.trust = None;
+    let records = untrusted.records();
+    let verification = untrusted.verify();
+    assert_eq!(verification.ranges[0].outcome, Outcome::Inconsistent);
+    assert_eq!(seal_digests(&verification, &records), 6);
+}
+
+#[test]
+fn each_part_of_a_rejected_record_has_the_digest_of_that_record_as_read() {
+    let mut scenario = Scenario::new();
+    let mut records = scenario.records();
+    // Two records that do not chain: the second reaches past the first on both sides,
+    // so it is reported in two parts.
+    let mut inner = records[6];
+    inner.counter = 7;
+    inner.start = 56;
+    inner.end = 64;
+    let mut outer = records[6];
+    outer.counter = 8;
+    outer.start = 48;
+    outer.end = 72;
+    records.extend([inner, outer]);
+    let verification = verify_records(&scenario, &records, None, &Held(&scenario.anchors));
+    let parts: Vec<_> = verification
+        .ranges
+        .iter()
+        .filter(|range| range.counter == Some(8))
+        .map(|range| (range.start, range.end, range.outcome, range.seal_digest))
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            (48, 56, Outcome::Inconsistent, Some(outer.digest())),
+            (64, 72, Outcome::Inconsistent, Some(outer.digest())),
+        ]
+    );
+    assert_eq!(seal_digests(&verification, &records), 9);
+}
