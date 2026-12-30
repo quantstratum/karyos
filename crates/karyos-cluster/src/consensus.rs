@@ -399,7 +399,7 @@ pub enum Exhausted {
 }
 
 /// The term or index after `value`, if there is one.
-const fn following(value: u64) -> Option<u64> {
+pub(crate) const fn following(value: u64) -> Option<u64> {
     match value.checked_add(1) {
         Some(u64::MAX) | None => None,
         next => next,

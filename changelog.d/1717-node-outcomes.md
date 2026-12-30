@@ -30,4 +30,6 @@
   its log, where they stop it with `NodeFault::Replies`. In a log that has none,
   the session bounds are the first entry after the one that opened the
   leader's term. `NotTaken::BoundsPending` asks a client to try again until
-  the log has them. The crate stays internal (karyos#1717).
+  the log has them, which `RaftLog::first_bounds` tells without a read. A
+  registration that waits for them in a log without an index left has an
+  unknown outcome. The crate stays internal (karyos#1717).

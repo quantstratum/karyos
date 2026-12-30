@@ -299,6 +299,55 @@ impl One {
         panic!("it does not lead");
     }
 
+    /// Ticks until it leads and has sent its first appends: to whom, how many
+    /// ticks after the call in which it began, and how often it read the disk
+    /// from that call on.
+    fn begins(&mut self) -> (Vec<NodeId>, usize, u64) {
+        const MANY: u64 = 1 << 40;
+        while !self.leads() {
+            let new = self.unseen();
+            self.clear_peers();
+            if new.is_empty() {
+                let _ = self.tick();
+            }
+            for (to, frame) in new {
+                if let Some(answer) = self.answer(to, &frame) {
+                    self.disk.left.store(MANY, Ordering::Relaxed);
+                    self.receive(to, &answer);
+                }
+                if self.leads() {
+                    break;
+                }
+            }
+        }
+        let mut ticks = 0;
+        while self.output.peers().next().is_none() {
+            let _ = self.tick();
+            ticks += 1;
+            assert!(ticks < 100);
+        }
+        let left = self.disk.left.swap(u64::MAX, Ordering::Relaxed);
+        let told = self.output.peers().map(|(to, frame)| {
+            let message = decode_frame(CLUSTER, server(1), frame).unwrap();
+            assert!(matches!(message, PeerMessage::Append(_)));
+            to.get()
+        });
+        (told.collect(), ticks, MANY - left)
+    }
+
+    /// Closed and opened again.
+    fn reopened(self) -> Self {
+        self.node.close().finish().unwrap();
+        let at = (self.disk.clone(), &*self.root.server(1));
+        let node = PersistentNode::open(at, Echo::default(), &self.config).unwrap();
+        Self {
+            node,
+            output: NodeOutput::try_new(self.config.output).unwrap(),
+            seen: 0,
+            ..self
+        }
+    }
+
     fn clear_clients(&mut self) {
         self.clients.extend_from_slice(self.output.clients());
         self.output.clear_clients();
@@ -795,10 +844,12 @@ fn the_session_bounds_are_the_first_entry_after_the_opening_one() {
         let _ = one.node.register(OWN, token(9), &mut one.output).unwrap();
         assert_eq!(one.node.node().held_registrations(), 1);
         assert_eq!((one.last_index(), one.node.left()), (1, Left::default()));
-        // The call in which it applies proposes them.
+        // The call in which it applies proposes them. Requests come before
+        // each message, and none gets in before.
         one.clear_peers();
         one.cap = 1;
         let mut last = None;
+        let mut offered = 10;
         for _ in 0..200 {
             let mut new = one.unseen();
             if new.is_empty() {
@@ -810,6 +861,12 @@ fn the_session_bounds_are_the_first_entry_after_the_opening_one() {
                 let Some(answer) = one.answer(to, &frame) else {
                     continue;
                 };
+                offered += 1;
+                if last.is_none() {
+                    assert_eq!(one.request(1, offered, 0), pending);
+                } else {
+                    let _ = one.request(1, offered, 0);
+                }
                 one.receive(to, &answer);
                 if one.node.node().container().applied() == Some(1) {
                     last = last.or(Some(one.last_index()));
@@ -818,67 +875,92 @@ fn the_session_bounds_are_the_first_entry_after_the_opening_one() {
         }
         assert_eq!(last, Some(2));
         assert!(!one.node.node().container().bounds_logged());
-        one.cap = 2;
+        let (_, log) = one.node.node().running.as_ref().unwrap();
+        assert_eq!(log.first_bounds(), Some(2));
+        // Requests go on coming while the bounds and the registration
+        // commit.
+        one.cap = u64::MAX;
         for _ in 0..200 {
-            if one.applied() == 2 {
-                break;
+            for _ in 0..3 {
+                offered += 1;
+                let _ = one.request(1, offered, 0);
             }
             let _ = one.tick();
             one.exchange();
             one.clear_peers();
+            one.clear_clients();
         }
         assert!(one.node.node().container().bounds_logged(), "{queue}");
-        one.cap = u64::MAX;
-        one.run(50);
-        let [registered] = one.output.clients() else {
-            panic!("{:?}", one.output.clients());
-        };
-        assert_eq!(registered.token, token(9));
-        assert!(matches!(registered.message, Delivery::Registered { .. }));
-        let _ = one.request(1, 0, 0).unwrap();
+        let registered: Vec<_> = one
+            .clients
+            .iter()
+            .filter(|got| got.token == token(9))
+            .collect();
+        assert!(
+            matches!(
+                registered[..],
+                [ClientMessage {
+                    message: Delivery::Registered { .. },
+                    ..
+                }]
+            ),
+            "{registered:?}"
+        );
+        assert!(one.clients.len() > 1);
     }
 }
 
 /// A leader whose log has session bounds that have not applied takes what
-/// comes. One whose log has other entries alone does not.
+/// comes. One whose log has other entries alone does not. Neither reads the
+/// log for it, however long that is, also longer than one call applies: the
+/// others get their first appends as soon.
 #[test]
 fn a_log_with_session_bounds_keeps_nobody_waiting() {
-    let config = settings(LARGEST_FRAME, 16);
+    let mut config = settings(LARGEST_FRAME, 16);
+    config.timed.limits.queue = 2 * APPLY_ENTRIES;
     let bounds = SessionBounds::new(config.timed.container.dedup)
         .to_vec()
         .unwrap();
-    // Further on than one read of the log reaches.
-    let mut late: Vec<&[u8]> = vec![&[]; 64];
+    let long = usize::try_from(APPLY_ENTRIES).unwrap() + 100;
+    let mut late: Vec<&[u8]> = vec![&[]; long];
     late.push(&bounds);
     let taken = Ok(());
     let pending = Err(ClientError::NotTaken(NotTaken::BoundsPending));
+    let mut began = Vec::new();
     for (payloads, expected) in [
         (vec![&[][..], &bounds], taken),
         (vec![&[][..], &[]], pending),
         (late, taken),
+        (vec![&[]; long], pending),
     ] {
-        let mut one = One::new(config.clone());
-        let (first, rest) = payloads.split_at(payloads.len().min(40));
-        one.deposed(0, first, 0);
-        if !rest.is_empty() {
-            one.deposed(40, rest, 0);
+        for reopened in [false, true] {
+            let mut one = One::new(config.clone());
+            for (at, part) in payloads.chunks(40).enumerate() {
+                one.deposed(at as u64 * 40, part, 0);
+            }
+            if reopened {
+                one = one.reopened();
+            }
+            let there = payloads.len() as u64;
+            assert_eq!(one.last_index(), there);
+            // What opens the new term does not commit.
+            one.cap = there;
+            began.push(one.begins());
+            assert!(!one.node.node().container().bounds_logged());
+            assert_eq!(one.request(1, 0, 0).map(|_| ()), expected);
+            let last = there + 1 + u64::from(expected.is_ok());
+            assert_eq!(one.last_index(), last);
+            // Another leader replaces all but the first entry, the bounds
+            // too.
+            one.deposed(1, &[&[]], 0);
+            assert_eq!(one.last_index(), 2);
+            one.cap = 2;
+            one.elect();
+            assert_eq!(one.request(1, 1, 0).map(|_| ()), pending);
         }
-        let there = payloads.len() as u64;
-        assert_eq!(one.last_index(), there);
-        // What opens the new term does not commit.
-        one.cap = there;
-        one.elect();
-        assert!(!one.node.node().container().bounds_logged());
-        assert_eq!(one.request(1, 0, 0).map(|_| ()), expected);
-        let last = there + 1 + u64::from(expected.is_ok());
-        assert_eq!(one.last_index(), last);
-        // Another leader replaces all but the first entry, the bounds too.
-        one.deposed(1, &[&[]], 0);
-        assert_eq!(one.last_index(), 2);
-        one.cap = 2;
-        one.elect();
-        assert_eq!(one.request(1, 1, 0).map(|_| ()), pending);
     }
+    assert_eq!(began[0].0, [2, 3]);
+    assert!(began.iter().all(|other| *other == began[0]), "{began:?}");
 }
 
 /// Three real servers over their frames. The first is no one.

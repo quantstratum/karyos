@@ -109,6 +109,7 @@ use karyos_archive::segment::{DropReason, Geometry, SegmentError, SegmentStore, 
 use crate::file::{self, Read};
 use crate::hard_state::{HARD_STATE_FILE, HARD_STATE_LEN, HardState, HardStateProblem};
 use crate::mark::{self, MARK_FILE, MARK_LEN, Slot};
+use crate::service::SessionBounds;
 use crate::snapshot::SnapshotStore;
 
 mod mapping;
@@ -604,6 +605,8 @@ pub struct RaftLog<D: Disk + Clone> {
     first_index: u64,
     /// Per entry from `first_index`: its frame's position and its term.
     entries: Vec<(u64, u64)>,
+    /// The first entry with session bounds ([`RaftLog::first_bounds`]).
+    first_bounds: Option<u64>,
     /// The term of entry `first_index - 1` after an install, which only a
     /// snapshot holds.
     base_term: Option<u64>,
@@ -931,6 +934,7 @@ impl<D: Disk + Clone> RaftLog<D> {
             dir: dir.to_path_buf(),
             first_index,
             entries: Vec::new(),
+            first_bounds: None,
             base_term: None,
             origin: None,
             snapshot_base: None,
@@ -1150,6 +1154,7 @@ impl<D: Disk + Clone> RaftLog<D> {
         let walk = if stale {
             Walk {
                 entries: Vec::new(),
+                first_bounds: None,
                 torn: None,
             }
         } else {
@@ -1228,6 +1233,7 @@ impl<D: Disk + Clone> RaftLog<D> {
             dir: dir.to_path_buf(),
             first_index,
             entries: walk.entries,
+            first_bounds: walk.first_bounds,
             base_term,
             origin: None,
             snapshot_base: None,
@@ -1527,6 +1533,7 @@ impl<D: Disk + Clone> RaftLog<D> {
             self.poison_on(cut)?;
         }
         self.entries.clear();
+        self.first_bounds = None;
         self.first_index = first;
         self.base_term = Some(base_term);
         self.finish_install()
@@ -1601,6 +1608,13 @@ impl<D: Disk + Clone> RaftLog<D> {
             .and_then(|slot| self.entries.get(slot))
             .map_or(written, |(start, _)| *start);
         written.saturating_sub(start)
+    }
+
+    /// The first entry with session bounds that the log had when it was
+    /// opened or last installed, or that was appended since. A purge leaves it.
+    #[must_use]
+    pub const fn first_bounds(&self) -> Option<u64> {
+        self.first_bounds
     }
 
     fn slot(&self, index: u64) -> Option<usize> {
@@ -1717,6 +1731,9 @@ impl<D: Disk + Clone> RaftLog<D> {
                 return Err(error);
             }
             self.entries.push((position, entry.term));
+            if self.first_bounds.is_none() && has_bounds(&entry.payload) {
+                self.first_bounds = Some(entry.index);
+            }
         }
         self.frame_buf = frame;
         Ok(self.last_index())
@@ -1819,6 +1836,7 @@ impl<D: Disk + Clone> RaftLog<D> {
         let truncated = self.store.truncate(position);
         self.poison_on(truncated)?;
         self.entries.truncate(slot);
+        self.first_bounds = self.first_bounds.filter(|&index| index < from_index);
         // What is kept is durable now: the mark follows it up.
         self.write_mark(self.stored_durable_index())
     }
@@ -2553,8 +2571,14 @@ fn check_frame_into(
 /// What the frame walk found: the entries, and a torn tail to cut.
 struct Walk {
     entries: Vec<(u64, u64)>,
+    first_bounds: Option<u64>,
     /// The torn frame's position and index.
     torn: Option<(u64, u64)>,
+}
+
+/// Whether an entry with `payload` has session bounds.
+fn has_bounds(payload: &[u8]) -> bool {
+    SessionBounds::decode(payload).is_ok()
 }
 
 /// Walks the frames of `[start, written)`. A frame that runs past
@@ -2569,6 +2593,7 @@ fn walk<D: Disk>(
     admission: &mut impl Admission,
 ) -> Result<Walk, LogError> {
     let mut entries = Vec::new();
+    let mut first_bounds = None;
     let mut position = start;
     let mut next = first_index;
     // After an install, the first frame's term is not below the base's.
@@ -2580,6 +2605,7 @@ fn walk<D: Disk>(
             if at_segment_end {
                 Ok(Walk {
                     entries: Vec::new(),
+                    first_bounds: None,
                     torn: Some((position, next)),
                 })
             } else {
@@ -2593,6 +2619,7 @@ fn walk<D: Disk>(
             let cut = torn(next)?;
             return Ok(Walk {
                 entries,
+                first_bounds,
                 torn: cut.torn,
             });
         }
@@ -2606,6 +2633,7 @@ fn walk<D: Disk>(
             let cut = torn(next)?;
             return Ok(Walk {
                 entries,
+                first_bounds,
                 torn: cut.torn,
             });
         }
@@ -2637,6 +2665,9 @@ fn walk<D: Disk>(
         if !admission.entry(frame.index, &payload) {
             return Err(LogError::NotAdmitted);
         }
+        if first_bounds.is_none() && has_bounds(&payload) {
+            first_bounds = Some(frame.index);
+        }
         entries.push((position, frame.term));
         last_term = Some(frame.term);
         next = next
@@ -2646,6 +2677,7 @@ fn walk<D: Disk>(
     }
     Ok(Walk {
         entries,
+        first_bounds,
         torn: None,
     })
 }

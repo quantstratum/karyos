@@ -295,8 +295,10 @@ pub enum DeliverError {
     /// It does not come from another voter.
     #[error("server {} is not another voter", _0.get())]
     Peer(ServerId),
-    /// No client has this number: it is 0 or a voter's.
-    #[error("no client can have the number {0}")]
+    /// The client's number that it refuses: 0 or a voter's, which no client
+    /// has, or the one in a request or in the answer to it when the message
+    /// itself is of another client.
+    #[error("the message cannot be of client {0}")]
     Client(u64),
     /// An answer for a client of this server that has no room, or one that
     /// lets an outcome of this server go first. It was **not** taken, while

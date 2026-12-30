@@ -7,9 +7,11 @@ use super::*;
 use crate::backlog::{BacklogError, Extent, LEAST_UNAPPLIED_BYTES, Pressure};
 use crate::consensus::Message as CoreMessage;
 use crate::custom::Message;
+use crate::driver::SnapshotBase;
 use crate::log::FRAME_HEADER_LEN;
 use crate::outcomes::{Route, Taker};
-use crate::service::{MAX_COMMAND, REGISTER};
+use crate::service::{MAX_COMMAND, REGISTER, ServiceContainer};
+use crate::snapshot::SectionRead;
 
 /// The bytes of a request's frame in the log beside its command.
 const HEAD: usize = LEAST_UNAPPLIED_BYTES as usize - MAX_COMMAND;
@@ -889,4 +891,82 @@ fn backlog_limits_that_cannot_work_are_refused() {
         set(&mut least.backlog, value);
     }
     assert!(create(&root, 0, &least).is_ok());
+}
+
+/// A log without an index for the session bounds, or for what comes after
+/// them: a leader says of each registration that its outcome is unknown, and
+/// holds none.
+#[test]
+fn a_log_without_an_index_left_holds_no_registration() {
+    let config = config(SAME_HOST);
+    // The entry that opens the term has the last index, and then the bounds.
+    for base in [u64::MAX - 2, u64::MAX - 3] {
+        let root = Root::new();
+        // Of a container that has applied no session bounds.
+        let mut donor = ServiceContainer::new(Journal::default(), config.container).unwrap();
+        let _ = donor
+            .apply(&Entry {
+                index: 1,
+                term: 1,
+                event_time: EPOCH,
+                payload: Vec::new(),
+            })
+            .unwrap();
+        let mut parts = ServiceSnapshot::new(1 << 16, 8);
+        let composed = donor.snapshot(&mut parts).unwrap();
+        let sections: Vec<SectionRead> = composed
+            .sections()
+            .iter()
+            .map(|section| SectionRead {
+                kind: section.kind,
+                version: section.version,
+                bytes: section.bytes.to_vec(),
+            })
+            .collect();
+        let nodes = (0..3)
+            .map(|id| {
+                let store = root.server(id).join("snapshots");
+                std::fs::create_dir(&store).unwrap();
+                let policy = SnapshotConfig::default().with_every_entries(1 << 40);
+                let node = create(&root, id, &config).unwrap();
+                let parts = ServiceSnapshot::new(1 << 16, 8);
+                Node::Timed(node.with_snapshots(&store, policy, parts).unwrap())
+            })
+            .collect();
+        let mut cluster = Cluster::of(root, nodes, Order::AfterEachTick);
+        for id in 0..3 {
+            let base = SnapshotBase {
+                index: base,
+                term: 1,
+            };
+            let sections = sections.clone();
+            cluster.deliver((id + 1) % 3, id, Delivery::Snapshot { base, sections });
+            assert_eq!(cluster.read(id).base(), Some(base));
+        }
+        cluster.pump();
+        // It leads, and the entry that opened its term has reached nobody.
+        while cluster.leader().is_none() {
+            if let Some((from, to, message)) = cluster.queue.pop_front() {
+                cluster.deliver(from, to, message);
+                continue;
+            }
+            for id in 0..3 {
+                cluster.monotonic[id as usize] += MS;
+                cluster.sample(id);
+            }
+        }
+        let leader = cluster.leader().unwrap();
+        cluster.deliver(CLIENT, leader, Delivery::Register);
+        cluster.run(40);
+        assert_eq!(cluster.received, [Delivery::RegisterUnknown]);
+        assert_eq!(cluster.read(leader).held_registrations(), 0);
+        let last = cluster.read(leader).core().unwrap().received();
+        assert_eq!(last, Some(u64::MAX - 1));
+        assert_eq!(cluster.leader(), Some(leader));
+        // One that comes later is not held either.
+        cluster.deliver(CLIENT, leader, Delivery::Register);
+        cluster.run(40);
+        assert_eq!(cluster.received.len(), 2);
+        assert_eq!(cluster.read(leader).held_registrations(), 0);
+    }
 }
