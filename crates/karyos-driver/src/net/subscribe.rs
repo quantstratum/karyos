@@ -505,7 +505,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ///
     /// # Errors
     ///
-    /// [`DriverError::NetworkUnavailable`] for a driver without a network.
+    /// [`DriverError::NetworkUnavailable`] for a driver without a network, and
+    /// [`DriverError::UnknownNetworkSubscription`] for a subscription whose last
+    /// handle that this API gave was removed: nothing is kept for it.
     pub fn await_network_images(
         &mut self,
         subscription: NetworkSubscription,
@@ -513,6 +515,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     ) -> Result<(), DriverError> {
         if self.net.is_none() {
             return Err(DriverError::NetworkUnavailable);
+        }
+        if !self.holds_in_process(subscription) {
+            return Err(DriverError::UnknownNetworkSubscription);
         }
         if self
             .embedded_awaiting

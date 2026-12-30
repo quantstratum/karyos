@@ -790,3 +790,29 @@ fn a_handle_that_waits_to_be_removed_keeps_no_awaiting_reader() {
     assert_eq!(rig.b.remove_network_subscription(embedded), Ok(true));
     assert!(rig.b.awaiting_entries.is_empty());
 }
+
+/// A spent handle awaits nothing, also while a client holds the same key, and nothing
+/// is kept for it: a new handle of the key starts without an entry.
+#[test]
+fn a_spent_handle_awaits_nothing() {
+    let mut rig = Rig::new(SubscriberRole::Required, 1_000_000_000);
+    let (parent, client) = (rig.parent, rig.b.net_owned[0].client);
+    let address = rig.b.network_subscription_address(10).unwrap();
+    for by_client in [true, false] {
+        if !by_client {
+            assert!(rig.b.remove_owned_subscription(client, parent));
+        }
+        let handle = rig
+            .b
+            .add_network_subscription(10, &channel(address))
+            .unwrap();
+        rig.b.await_network_images(handle, Role::Required).unwrap();
+        assert_eq!(rig.b.remove_network_subscription(handle), Ok(true));
+        assert_eq!(
+            rig.b.await_network_images(handle, Role::Required),
+            Err(crate::error::DriverError::UnknownNetworkSubscription)
+        );
+        assert!(rig.b.embedded_awaiting.is_empty());
+        assert_eq!(rig.b.awaiting_entries.len(), usize::from(by_client));
+    }
+}
