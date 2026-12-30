@@ -73,6 +73,25 @@ impl<T: StreamTerms> Installed<T> {
     pub(super) fn silent(&self, key: &BindingKey, path: usize) -> bool {
         self.source != Source::Up && self.control == Some(self.route(key, path))
     }
+
+    /// The NAKs under way are lost with the control endpoint, that of the
+    /// founding path too: no reply to them counts, and no report of one that is
+    /// still to come makes it count. What is missing is asked for again.
+    fn forget_naks(&mut self) {
+        for report in &mut self.naks {
+            report.pending = None;
+        }
+        self.uncertain_at = Default::default();
+        self.loss.submissions_lost();
+    }
+
+    /// The same for the reports of the copies on its path `path`.
+    fn forget_copies(&mut self, path: usize) {
+        let paths = self.routes.len();
+        for copy in self.copies.iter_mut().skip(path).step_by(paths.max(1)) {
+            copy.pending = None;
+        }
+    }
 }
 
 impl<T: StreamTerms> ReceiverRole<T> {
@@ -157,17 +176,26 @@ impl<T: StreamTerms> ReceiverRole<T> {
         })
     }
 
-    /// Whether `key` starts no exchange now, counted: its control endpoint is
-    /// being opened again, or it would join an image, `identity` if the trigger
-    /// names it, whose control endpoint is lost.
-    pub(super) fn holds_back(&mut self, key: &BindingKey, identity: Option<&Identity>) -> bool {
+    /// Whether `key` would join the image `identity` to send from its control
+    /// endpoint, which is lost: refused then, and counted.
+    pub(super) fn joins_a_lost_control(&mut self, key: &BindingKey, identity: &Identity) -> bool {
         let lost = self.images.iter().any(|image| {
             image.source == Source::Lost
                 && image.key.alias == key.alias
-                && identity.is_none_or(|identity| *identity == image.identity)
-        });
-        if lost && !self.sends_from_receive_endpoint(key) {
+                && image.identity == *identity
+        }) && !self.sends_from_receive_endpoint(key);
+        if lost {
             self.count(|c| &mut c.setups_control_lost);
+        }
+        lost
+    }
+
+    /// Whether `key` starts no exchange now, counted: its control endpoint is
+    /// being opened again, or the trigger names the publication `identity` and
+    /// [`Self::joins_a_lost_control`]. DATA names none, and another publisher can
+    /// use the alias: there the ANSWER to the SOLICIT decides.
+    pub(super) fn holds_back(&mut self, key: &BindingKey, identity: Option<&Identity>) -> bool {
+        if identity.is_some_and(|identity| self.joins_a_lost_control(key, identity)) {
             return true;
         }
         let waits = !self.joins_apart(key)
@@ -225,8 +253,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 let key = sessions.paths().key(image.slot, path);
                 if key.is_some_and(|key| image.silent(&key, path)) {
                     image.rtt.probe_lost(path);
+                    image.forget_copies(path);
                 }
             }
+            image.forget_naks();
         }
     }
 
@@ -282,8 +312,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
             if image.control != Some(failed) || image.source == Source::Lost {
                 continue;
             }
+            let worked = image.source == Source::Up;
             image.source = Source::Lost;
             image.founding_gone = true;
+            if worked {
+                image.forget_naks();
+            }
             let (slot, paths) = (image.slot, image.own_route.len());
             for path in 0..paths {
                 let key = self.sessions.paths().key(slot, path);
@@ -292,6 +326,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
                     .get(index)
                     .zip(key)
                     .is_some_and(|(image, key)| image.silent(&key, path));
+                if on_it
+                    && worked
+                    && let Some(image) = self.images.get_mut(index)
+                {
+                    image.forget_copies(path);
+                }
                 if on_it && self.sessions.paths_mut().lose(slot, path) {
                     Self::mark_path_lost(&mut self.images, slot, path);
                 }

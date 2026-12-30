@@ -576,11 +576,12 @@ fn two_publishers_on_one_group_each_bind_their_own_image() {
     assert!(pump(&mut [&mut a, &mut b, &mut receiver], |drivers| {
         drivers[2].network_control_recoveries().recovered == 1
     }));
-    let probed = |driver: &EmbeddedDriver| {
-        let counters = driver.net.as_ref().unwrap().receiver_counters();
-        counters.unwrap().rttm_samples
+    let probed = |driver: &mut EmbeddedDriver| match &mut driver.net.as_mut().unwrap().agents {
+        crate::net::Agents::Shared(agents) => agents.receiver.samples_taken(),
+        _ => panic!("not shared"),
     };
-    let before = probed(&receiver);
+    let before = probed(&mut receiver);
+    assert_eq!(before.len(), 2);
     for (_, seen) in &mut readers {
         *seen = 0;
     }
@@ -594,7 +595,12 @@ fn two_publishers_on_one_group_each_bind_their_own_image() {
         "not every message arrived after the recovery"
     );
     assert!(pump(&mut [&mut a, &mut b, &mut receiver], |drivers| {
-        probed(&*drivers[2]) >= before + 4
+        let now = probed(&mut *drivers[2]);
+        // Each image, by its session.
+        before.iter().all(|(session, taken)| {
+            now.iter()
+                .any(|(at, now)| at == session && *now >= taken + 2)
+        })
     }));
     assert_eq!(receiver.network_solicit_endpoints(), addresses);
     let net = receiver.net.as_ref().unwrap();

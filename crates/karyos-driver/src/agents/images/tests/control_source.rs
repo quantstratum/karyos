@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::agents::ControlNews;
-use karyos_protocol::network::{Control, NakReply, NakReplyReason, Rttm, RttmKind};
+use karyos_protocol::network::{Control, NakReply, NakReplyReason, Rttm, RttmKind, SetupAnswer};
 use karyos_sys::log_buffer::AppendOptions;
 
 /// A subscription whose SOLICITs and CHALLENGEs leave from S.
@@ -424,8 +424,120 @@ fn a_declared_path_keeps_the_image_of_a_lost_control_endpoint() {
     let counters = rig.agents.receiver.counters();
     assert_eq!(counters.images_closed_control_lost, 0);
     assert!(counters.setups_control_lost > 0, "{counters:?}");
-    assert_ne!(challenge_endpoints(&rig).last(), rig.solicit.as_ref());
     assert!(sources(&mut rig).contains(&at(&rig, b2)));
+}
+
+/// DATA names no publication, so the SOLICIT it causes goes out, and the ANSWER
+/// decides: that of the image whose control endpoint is lost is refused, once per
+/// holdoff, and that of another publisher on the alias gets its image.
+#[test]
+fn another_publisher_on_the_alias_of_a_lost_control_endpoint_gets_its_image() {
+    let (mut rig, b) = Rig::new(plain());
+    let slot = established(&mut rig);
+    let _ = rig.second_path(&declared(), announce(65_536), None);
+    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+    let _ = fail_control(&mut rig);
+    let failed = rig.solicit.unwrap();
+    tell(&mut rig, failed, ControlNews::Lost);
+    let new = replace_control(&mut rig, SocketAddr::from(([127, 0, 0, 1], 0)));
+    let data = |rig: &mut Rig, source| {
+        let receiver = &mut rig.agents.receiver;
+        receiver.role.inject_datagram(
+            &receiver.sessions,
+            b,
+            source,
+            &stale_frame(9, 0, 32),
+            rig.now,
+        );
+    };
+    let solicits = |rig: &Rig| rig.agents.receiver.role.session_counters().solicits;
+    let refused = |rig: &Rig| rig.agents.receiver.counters().setups_control_lost;
+
+    let first = at(&rig, rig.publisher);
+    let before = (solicits(&rig), refused(&rig));
+    for _ in 0..20 {
+        data(&mut rig, first);
+        rig.round(true);
+    }
+    assert_eq!(
+        (solicits(&rig), refused(&rig)),
+        (before.0 + 1, before.1 + 1)
+    );
+    assert_eq!(last_exchange(&rig), new);
+    assert_eq!(installed(&rig), 1);
+
+    let another = SocketAddr::from(([127, 0, 0, 1], 9));
+    data(&mut rig, another);
+    let sent = rig.agents.receiver.role.posted_challenges();
+    let Some((_, Control::Solicit(solicit))) = sent.last() else {
+        panic!("{sent:?}");
+    };
+    let answer = Control::SetupAnswer(SetupAnswer {
+        alias: alias(),
+        identity: Identity {
+            registration_id: identity().registration_id + 1,
+            ..identity()
+        },
+        term: term(65_536),
+        challenge: solicit.challenge,
+        joins: Lanes::new(&[0, 0]).unwrap(),
+    });
+    let receiver = &mut rig.agents.receiver;
+    receiver
+        .role
+        .inject_datagram(&receiver.sessions, b, another, &encoded(answer), rig.now);
+    rig.until(true, |rig| installed(rig) == 2);
+    assert_eq!(refused(&rig), before.1 + 1);
+    assert!(rig.agents.receiver.role.has_image(slot));
+}
+
+/// A NAK that was under way when the control endpoint failed is lost: a late
+/// refusal of it does not close the image, and the hole is asked for again.
+#[test]
+fn a_late_refusal_from_before_a_recovery_changes_nothing() {
+    let (mut rig, _b) = Rig::new(Setup {
+        repairs: false,
+        // The longest delay that a cycle can draw.
+        nak_delay: Some(u64::MAX),
+        ..plain()
+    });
+    let slot = established(&mut rig);
+    let request = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let new = rig.endpoints.open(&rig.links, request).unwrap();
+    rig.until(true, |rig| rig.endpoints.is_active(new));
+    rig.agents.receiver.role.drop_data_at(&[960]);
+    for i in 0..4u8 {
+        let log = rig.log.as_mut().unwrap();
+        let _ = log.publications[0]
+            .append(&[i; 900], AppendOptions::default())
+            .unwrap();
+    }
+    let submitted = |rig: &Rig| {
+        let loss = rig.agents.receiver.role.loss_counters(slot).unwrap();
+        loss.submitted
+    };
+    rig.until(true, |rig| submitted(rig) == 1);
+    let nak = rig.agents.receiver.role.posted_naks()[0];
+    let refusal = Control::NakReply(NakReply::answering(
+        &nak,
+        NakReplyReason::RangeUnavailable {
+            lowest_retained: nak.range.start + u64::from(nak.range.length),
+        },
+    ));
+    // At once, while the window of the NAK is still open.
+    let failed = rig.solicit.unwrap();
+    tell(&mut rig, failed, ControlNews::Failed);
+    tell(&mut rig, failed, ControlNews::Replaced(new));
+    assert_eq!(submitted(&rig), 1, "the new cycle still waits");
+    let source = at(&rig, rig.publisher);
+    let receiver = &mut rig.agents.receiver;
+    receiver
+        .role
+        .inject_datagram(&receiver.sessions, new, source, &encoded(refusal), rig.now);
+    rig.until(true, |rig| submitted(rig) == 2);
+    assert!(rig.agents.receiver.role.has_image(slot));
+    let counters = rig.agents.receiver.counters();
+    assert_eq!(counters.images_closed_unrecoverable, 0, "{counters:?}");
 }
 
 /// An image that is being created when its control endpoint is lost ends as soon

@@ -326,8 +326,8 @@ pub struct ReceiverCounters {
     /// ANNOUNCEs, DATA and other triggers of a new exchange not followed while
     /// the control endpoint is being opened again (ADR-0154 decision 7).
     pub setups_deferred: u64,
-    /// The same for a path that would send from the lost control endpoint of
-    /// an image that another path keeps.
+    /// ANNOUNCEs and ANSWERs refused because their path would send from the
+    /// lost control endpoint of an image that another path keeps.
     pub setups_control_lost: u64,
     /// SESSION_ABORTs for no bound authenticated image, or for one already
     /// aborted: no state changed.
@@ -7210,6 +7210,14 @@ impl<T: StreamTerms> Intake<'_, T> {
                     source,
                     alias: answer.alias,
                 };
+                if self.role.joins_a_lost_control(&key, &answer.identity) {
+                    // The request it answers has its end, and the next one
+                    // waits: DATA of that publication asks again and again.
+                    self.role
+                        .sessions
+                        .refuse_solicited(&key, &answer.challenge, now);
+                    return;
+                }
                 // S1: the whole chain is reserved before the challenge is
                 // marked answered; without it the answer is dropped and the
                 // challenge stays pending.
@@ -7961,6 +7969,12 @@ impl<T: StreamTerms> Intake<'_, T> {
             Some(Err(control)) => self.named_by_in(index, source, control),
             _ => Named::Nothing,
         };
+        // A reply is refused by its endpoint before its sequence is recorded:
+        // the same reply is then taken where it belongs.
+        if let (Some(Err(control)), Named::Refused) = (accepted, named) {
+            self.control_at(source, control, named);
+            return;
+        }
         let accepted = accepted.filter(|_| !elsewhere || matches!(named, Named::One(_)));
         let Some(accepted) = accepted else {
             self.reject(index, AuthReason::Inner);

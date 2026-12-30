@@ -32,7 +32,7 @@ const LINKS: [(&str, Ipv4Addr); 2] = [
 struct Kept {
     /// The image is the one from before.
     image: bool,
-    /// Every message was read, those of the time after the loss too.
+    /// Every message was read, and some were sent long after the loss.
     data: bool,
     /// A datagram that was dropped afterwards came again after a NAK.
     repair: bool,
@@ -235,7 +235,7 @@ fn kept_after(interfaces: [Ipv4Addr; 2], control: bool, mixed: bool, lose: impl 
     let before = run(&mut a, &mut b, Duration::from_millis(500), true);
     assert!(before.1 > 0, "{before:?}");
     lose();
-    let _ = run(&mut a, &mut b, WATCHED, true);
+    let watched = run(&mut a, &mut b, WATCHED, true);
     // From here on only what works without the lost interface counts.
     let (naks, sampled) = (counters(&b).naks, counters(&b).rttm_samples);
     let accepted = shared(&mut a).sender.counters().sm_accepted;
@@ -246,7 +246,7 @@ fn kept_after(interfaces: [Ipv4Addr; 2], control: bool, mixed: bool, lose: impl 
     let now = b.network_image(STREAM, 12);
     let kept = Kept {
         image: now.is_some_and(|now| now.registration() == image.registration()),
-        data: sent == read && last.0 > before.0,
+        data: sent == read && last.0 > watched.0,
         repair: counters(&b).naks > naks && sent == read,
         samples: counters(&b).rttm_samples > sampled,
         membership: shared(&mut a).sender.counters().sm_accepted > accepted,
@@ -266,14 +266,15 @@ fn kept_after(interfaces: [Ipv4Addr; 2], control: bool, mixed: bool, lose: impl 
 }
 
 /// Either of two interfaces goes down, under two subscriptions that name one each
-/// and under mixed ones. With the controls from the control endpoint the image
-/// keeps all that it keeps with those of the receive endpoints.
+/// and under mixed ones. With the controls from the control endpoint the image lives
+/// and gets all the data of the time after the loss, and it keeps what else it keeps
+/// with those of the receive endpoints.
 #[test]
 fn an_image_keeps_what_it_kept_when_an_interface_is_lost() {
     if !inside() {
         return;
     }
-    let mut worse = Vec::new();
+    let mut failed = Vec::new();
     for mixed in [false, true] {
         for (lost, _) in LINKS {
             let [before, now] = [false, true].map(|control| {
@@ -284,12 +285,12 @@ fn an_image_keeps_what_it_kept_when_an_interface_is_lost() {
                 links_gone();
                 kept
             });
-            if !now.no_worse_than(before) {
-                worse.push((mixed, lost, before, now));
+            if !(now.image && now.data && now.no_worse_than(before)) {
+                failed.push((mixed, lost, before, now));
             }
         }
     }
-    assert!(worse.is_empty(), "{worse:#?}");
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// What the network of a host does with the ports of a receiver.

@@ -962,6 +962,25 @@ impl ReceiveSessions {
         }
     }
 
+    /// The caller refuses the publication that answered: ends `key`'s solicit
+    /// entry, with its holdoff, if it waits for the answer to `challenge`.
+    pub(crate) fn refuse_solicited(
+        &mut self,
+        key: &BindingKey,
+        challenge: &ChallengeBlock,
+        now: u64,
+    ) {
+        let boot_id = self.boot_id;
+        let found = self.slots.iter_mut().find(|slot| {
+            matches!(slot.state, State::Solicited { key: held, nonce, .. }
+                if held == *key && (boot_id, nonce) == (challenge.receiver_boot_id, challenge.nonce))
+        });
+        if let Some(slot) = found {
+            slot.state = State::Free;
+            self.hold_off(*key, now);
+        }
+    }
+
     /// The endpoint that the CHALLENGE or SOLICIT of `key`'s entry leaves
     /// from: `proposed` for its first frame, which is recorded, and the same
     /// one for each resend and retry (ADR-0154 decision 4).

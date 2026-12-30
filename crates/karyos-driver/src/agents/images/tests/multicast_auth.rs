@@ -49,11 +49,16 @@ fn pairwise(key_id: u32, publisher_id: u64) -> KeyFile {
 /// to receiver 77, and whose subscription on B follows two senders: 21
 /// (publisher 5) and 22 (publisher 6), each with its own pairwise key.
 fn group_rig() -> (Rig, EndpointId) {
+    group_rig_of(Setup::default())
+}
+
+/// The same with the rest of `setup`.
+fn group_rig_of(setup: Setup) -> (Rig, EndpointId) {
     let (mut rig, b) = Rig::new(Setup {
         auth: true,
         reliable: true,
         identity: Some(identity_77(0)),
-        ..Setup::default()
+        ..setup
     });
     let a = rig.publisher;
     let receiver = &mut rig.agents.receiver.role;
@@ -526,4 +531,51 @@ fn a_reply_on_another_endpoint_meets_the_floor_of_its_image() {
     let before = rig.agents.receiver.counters().rttm_samples;
     inject(&mut rig, third, source, &under(&group(21, 5), next));
     assert_eq!(rig.agents.receiver.counters().rttm_samples, before + 1);
+}
+
+/// A reply at an endpoint that did not ask records no sequence: the same reply is
+/// taken at the control endpoint afterwards (ADR-0154 decision 5).
+#[test]
+fn a_misplaced_authenticated_reply_leaves_the_window_as_it_is() {
+    use karyos_protocol::network::{Rttm, RttmKind};
+
+    let (mut rig, b) = group_rig_of(Setup {
+        multicast: true,
+        solicit: true,
+        ..Setup::default()
+    });
+    let slot = established(&mut rig);
+    rig.sender_stopped = true;
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let floor = rig.agents.receiver.role.image_floors()[0];
+    let role = &mut rig.agents.receiver.role;
+    let (probe_id, _send) = role.sending_probe_on(slot, 0, rig.now, rig.now).unwrap();
+    let reply = encoded(Control::Rttm(Rttm {
+        alias: alias(),
+        identity: identity(),
+        receiver: role.receiver_of(slot),
+        probe_id,
+        kind: RttmKind::Reply {
+            service_delay_ns: 0,
+        },
+    }));
+    rig.now += MS;
+    VIRTUAL_NOW.with(|now| now.set(rig.now));
+    let party = Party::GroupSender {
+        identity: identity(),
+        lane_count: 2,
+    };
+    let mut sealer = Sealer::new(&group(21, 5), party, alias()).unwrap();
+    sealer.jump_to(floor.party_epoch, floor.seq_floor + 1_000);
+    let datagram = sealed(&mut sealer, &reply);
+
+    let before = rig.agents.receiver.counters();
+    inject(&mut rig, b, source, &datagram);
+    let after = rig.agents.receiver.counters();
+    only_changed(before, after, |c| &mut c.rttm_replies_ignored, 1);
+    let control = rig.solicit.unwrap();
+    inject(&mut rig, control, source, &datagram);
+    let taken = rig.agents.receiver.counters();
+    assert_eq!(taken.rttm_samples, after.rttm_samples + 1, "{taken:?}");
+    assert_eq!(taken.auth_rejected, after.auth_rejected);
 }
