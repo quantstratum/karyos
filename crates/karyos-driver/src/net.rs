@@ -832,6 +832,38 @@ enum LaterPathError {
 /// Shared subscription parameters used when opening a later path at add
 /// or on a duty-cycle retry.
 #[derive(Clone, Copy)]
+/// Tracks the paths that a subscription already holds during `open_and_post_later_path`
+/// so the `paths_apart` check can compare each new path to the existing ones.
+/// Stack-allocated; capacity is exactly `MAX_PATHS`.
+struct ApartStack {
+    paths: [(EndpointId, bool); MAX_PATHS],
+    len: usize,
+}
+
+impl ApartStack {
+    fn new() -> Self {
+        Self {
+            paths: [(EndpointId(0), false); MAX_PATHS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, item: (EndpointId, bool)) {
+        if self.len < MAX_PATHS {
+            self.paths[self.len] = item;
+            self.len += 1;
+        }
+    }
+
+    fn pop(&mut self) {
+        self.len = self.len.saturating_sub(1);
+    }
+
+    fn as_slice(&self) -> &[(EndpointId, bool)] {
+        &self.paths[..self.len]
+    }
+}
+
 struct LaterPathSpec {
     endpoint: EndpointId,
     stream_id: i32,
@@ -863,6 +895,9 @@ struct NetSubscription {
     /// Address family of `solicit` (`true` for IPv6), kept in case the
     /// primary data endpoint also failed for good (karyos#1569).
     solicit_v6: bool,
+    /// Whether the first path's multicast config names a specific address:
+    /// used in `paths_apart` when a pending later path retries (karyos#1606).
+    first_names_address: bool,
     /// Replaces `solicit` after it failed for good (karyos#1569).
     solicit_reopen: Reopen,
     /// Replaces each path's control group endpoint after it failed for good,
@@ -2376,8 +2411,14 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
             // Its NAKs to a control group leave from one endpoint, which has one
             // TTL (karyos#1709). Without one the TTL has no effect. One that is
-            // being replaced counts (karyos#1695).
-            let controls = entry.control_admitted.iter().flatten().any(Option::is_some);
+            // being replaced counts (karyos#1695). A later path pending retry
+            // that has a multicast config will join a control group once it
+            // opens, so it counts too (karyos#1606).
+            let controls = entry.control_admitted.iter().flatten().any(Option::is_some)
+                || entry
+                    .pending_later
+                    .iter()
+                    .any(|p| p.as_ref().is_some_and(|p| p.config.is_some()));
             if controls && entry.ttl != ttl {
                 release(&mut self.send_endpoints, endpoint);
                 return Err(DriverError::MulticastTtlMismatch);
@@ -2564,7 +2605,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         // non-passing refusal is counted once and never retried.
         let mut held = [None; LATER_PATHS];
         // The paths to a group that are held, to compare each further one with.
-        let mut apart = Vec::with_capacity(later.len().saturating_add(1));
+        let mut apart = ApartStack::new();
         apart.push((endpoint, names_address(multicast)));
         let mut later_routes = [None; LATER_PATHS];
         let mut later_controls = [None; LATER_PATHS];
@@ -2643,6 +2684,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             control: control.map(|(control, _)| control),
             solicit,
             solicit_v6: bind.is_ipv6(),
+            first_names_address: names_address(multicast),
             solicit_reopen: Reopen::default(),
             control_reopens: Default::default(),
             identity,
@@ -2927,6 +2969,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.paths_isolated = false;
     }
 
+    /// Sets the retry deadline of the first pending later path of the
+    /// subscription at `sub_idx` for tests that need to control timing.
+    #[cfg(test)]
+    pub(crate) fn set_pending_later_next_try(&mut self, sub_idx: usize, next_try_ns: u64) {
+        if let Some(entry) = self.subscriptions.get_mut(sub_idx) {
+            for p in entry.pending_later.iter_mut().flatten() {
+                p.next_try_ns = next_try_ns;
+            }
+        }
+    }
+
     /// Holds, pins, checks uniqueness, joins any NAK control group, and
     /// posts `AddSubscription` for a later path of a subscription
     /// (karyos#1606). Used by both `add_subscription` and duty-cycle retries.
@@ -2935,7 +2988,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         spec: &LaterPathSpec,
         bind: SocketAddr,
         config: Option<MulticastConfig>,
-        mut apart: Option<&mut Vec<(EndpointId, bool)>>,
+        mut apart: Option<&mut ApartStack>,
     ) -> Result<AdmittedLaterPath, LaterPathError> {
         let path = self
             .hold_endpoint(bind, config)
@@ -2960,9 +3013,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         // endpoint is shared and its address has moved since: one
         // physical path would count twice. Paired paths have their check
         // of the routes.
-        if let Some(apart) = apart.as_deref_mut() {
+        if let Some(apart) = apart.as_mut() {
             apart.push((path, names_address(config)));
-            if config.is_some() && !self.paths_apart(apart) {
+            if config.is_some() && !self.paths_apart(apart.as_slice()) {
                 apart.pop();
                 release(&mut self.send_endpoints, path);
                 return Err(LaterPathError::Failed);
@@ -3051,7 +3104,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         control.ttl = ttl;
         control.loopback = self.multicast_loopback;
         let local = SocketAddr::new(bind.ip(), group.port());
-        match self.hold_endpoint(local, Some(control)) {
+        match self.hold_control_endpoint(local, control) {
             Ok(endpoint) => ControlGroupTry::Joined {
                 endpoint,
                 group,
@@ -3072,24 +3125,33 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// (karyos#1606).
     fn retry_later_subscriptions(&mut self, now: u64) {
         for sub_idx in 0..self.subscriptions.len() {
-            let Some((spec, pending_later, pending_controls)) =
-                self.subscriptions.get(sub_idx).map(|entry| {
-                    (
-                        LaterPathSpec {
-                            endpoint: entry.endpoint,
-                            stream_id: entry.stream_id,
-                            max_term_length: entry.max_term_length,
-                            reliable: entry.reliable,
-                            identity: entry.identity,
-                            conflated: entry.conflated,
-                            solicit: entry.solicit,
-                            path_skew: entry.path_skew,
-                            ttl: entry.ttl,
-                        },
-                        entry.pending_later,
-                        entry.pending_controls,
-                    )
-                })
+            let Some((
+                spec,
+                pending_later,
+                pending_controls,
+                mut later,
+                mut later_routes,
+                first_names_address,
+            )) = self.subscriptions.get(sub_idx).map(|entry| {
+                (
+                    LaterPathSpec {
+                        endpoint: entry.endpoint,
+                        stream_id: entry.stream_id,
+                        max_term_length: entry.max_term_length,
+                        reliable: entry.reliable,
+                        identity: entry.identity,
+                        conflated: entry.conflated,
+                        solicit: entry.solicit,
+                        path_skew: entry.path_skew,
+                        ttl: entry.ttl,
+                    },
+                    entry.pending_later,
+                    entry.pending_controls,
+                    entry.later,
+                    entry.later_routes,
+                    entry.first_names_address,
+                )
+            })
             else {
                 continue;
             };
@@ -3100,8 +3162,30 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 if now < item.next_try_ns {
                     continue;
                 }
-                match self.open_and_post_later_path(&spec, item.bind, item.config, None) {
+                // Build the held-paths list from the local snapshot (which is
+                // updated on each successful open in this pass) so that
+                // `open_and_post_later_path` runs `paths_apart` against every
+                // path the subscription already holds, including ones opened
+                // earlier in the same duty cycle.
+                let mut apart = ApartStack::new();
+                apart.push((spec.endpoint, first_names_address));
+                for (ep, route) in later.iter().zip(later_routes.iter()) {
+                    if let (Some(ep), Some(route)) = (ep, route) {
+                        apart.push((*ep, names_address(route.1)));
+                    }
+                }
+                match self.open_and_post_later_path(&spec, item.bind, item.config, Some(&mut apart))
+                {
                     Ok(opened) => {
+                        // Update the local snapshot so subsequent slots in this
+                        // pass build their `apart` list with the new path.
+                        if let Some(slot) = later.get_mut(item.slot) {
+                            *slot = Some(opened.path);
+                        }
+                        if let Some(route) = later_routes.get_mut(item.slot) {
+                            *route = Some((item.bind, item.config));
+                        }
+                        self.compare_paths = true;
                         if let Some(entry) = self.subscriptions.get_mut(sub_idx) {
                             if let Some(later_slot) = entry.later.get_mut(item.slot) {
                                 *later_slot = Some(opened.path);

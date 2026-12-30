@@ -1409,6 +1409,7 @@ pub(in crate::net) fn entry(
         users: 1,
         pending_later: [None; crate::net::LATER_PATHS],
         pending_controls: [None; crate::net::LATER_PATHS + 1],
+        first_names_address: false,
     }
 }
 
@@ -3297,11 +3298,15 @@ fn later_path_busy_at_add_retries_in_duty_and_receives() {
 
     // Add paired 2-path subscription while `p2` is retiring: path 2 hits
     // `NetworkBusy`, is kept as pending, and `network paths missing` == 1.
+    // Push the retry deadline far into the future so the first do_work()
+    // cannot fire it; read the gauge, then make the retry due.
     let paired = paired_channel(&format!("eth1@{p1};eth2@{p2}"));
     let sub = b.add_network_subscription(10, &paired).unwrap();
+    b.net.as_mut().unwrap().set_pending_later_next_try(0, u64::MAX);
+    assert_eq!(b.network_path_counters().1, 0);
     let _ = b.do_work().unwrap();
     assert_eq!(missing_paths_gauge(&b), 1);
-    assert_eq!(b.network_path_counters().1, 0);
+    b.net.as_mut().unwrap().set_pending_later_next_try(0, 0);
 
     // Wait past the retry interval while `b.do_work()` retires `temp` and
     // opens `p2`.
@@ -3356,6 +3361,71 @@ fn later_path_busy_at_add_retries_in_duty_and_receives() {
     drop(lane);
     b.remove_network_subscription(sub).unwrap();
     let _ = (a.close_network(), b.close_network());
+}
+
+/// #1606: a later multicast path that is pending retry and, when retried,
+/// is on the same interface as a held path is counted as a failure and not
+/// retried again (`paths_apart` runs on the retry, not only at add time).
+#[test]
+fn later_path_busy_at_add_refused_by_paths_apart_at_retry() {
+    if !multicast_joins() {
+        return;
+    }
+    let port = free_port();
+    let group: SocketAddr = format!("239.7.1.1:{port}").parse().unwrap();
+    // Both paths name the loopback address so they land on the same interface.
+    let sub_channel = UdpConfig {
+        destination: Destination::Multicast { group, ttl: None },
+        interface: Some(Interface::Address(LOOPBACK)),
+        paths: vec![Interface::Address(LOOPBACK), Interface::Address(LOOPBACK)],
+        ..channel(group)
+    };
+
+    // Hold the port until after add so the later path hits NetworkBusy.
+    let busy_sock = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    let mut b = driver(ThreadingMode::Shared);
+    b.net.as_mut().unwrap().assume_isolated_paths();
+
+    let sub = b.add_network_subscription(10, &sub_channel);
+    // Release the port so the retry can open the endpoint.
+    drop(busy_sock);
+    let Ok(sub) = sub else {
+        crate::test_ports::skipped(
+            "host",
+            "later_path_busy_at_add_refused_by_paths_apart_at_retry: first path cannot join",
+        );
+        return;
+    };
+    // Push the retry deadline far out so the first do_work() cannot fire it;
+    // read the gauge after the counter update, then make the retry due.
+    b.net.as_mut().unwrap().set_pending_later_next_try(0, u64::MAX);
+    let _ = b.do_work().unwrap();
+    let missing = missing_paths_gauge(&b);
+    if missing == 0 {
+        // Port was not busy at add: nothing to test on this run; skip.
+        b.remove_network_subscription(sub).unwrap();
+        let _ = b.close_network();
+        return;
+    }
+    assert_eq!(missing, 1);
+    b.net.as_mut().unwrap().set_pending_later_next_try(0, 0);
+    let (refused_before, _) = b.network_path_counters();
+
+    // Run until the pending path is resolved (retried and refused by paths_apart).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while missing_paths_gauge(&b) != 0 && std::time::Instant::now() < deadline {
+        let _ = b.do_work().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (refused_after, _) = b.network_path_counters();
+    assert_eq!(missing_paths_gauge(&b), 0);
+    assert!(
+        refused_after > refused_before,
+        "paths_apart check at retry should count a failure"
+    );
+
+    b.remove_network_subscription(sub).unwrap();
+    let _ = b.close_network();
 }
 
 /// #1606: a NAK control group refused with `NetworkBusy` at add is
@@ -3599,8 +3669,11 @@ fn removing_subscription_stops_pending_later_retries() {
     b.remove_network_subscription(temp).unwrap();
     let _ = b.do_work().unwrap();
 
+    // Push the retry deadline far into the future so the first do_work()
+    // cannot fire it; read the gauge, then remove the subscription.
     let paired = paired_channel(&format!("eth1@{p1};eth2@{p2}"));
     let sub = b.add_network_subscription(10, &paired).unwrap();
+    b.net.as_mut().unwrap().set_pending_later_next_try(0, u64::MAX);
     let _ = b.do_work().unwrap();
     assert_eq!(missing_paths_gauge(&b), 1);
     b.remove_network_subscription(sub).unwrap();
