@@ -787,8 +787,9 @@ fn a_container_that_stops_leaves_unknown_outcomes() {
     assert_eq!(one.node.left().outcomes, 0);
     one.cap = u64::MAX;
     one.last = [last; 4];
-    one.run(30);
-    assert!(one.node.node().halted().is_some());
+    while one.node.node().halted().is_none() {
+        one.run(1);
+    }
     assert_eq!((one.node.left().outcomes, one.commands()), (2, 1));
     assert!(one.leads());
     assert_eq!(
@@ -798,10 +799,15 @@ fn a_container_that_stops_leaves_unknown_outcomes() {
     one.clear_clients();
     one.run(3);
     one.clear_clients();
-    assert_eq!(
-        told(&one.clients),
-        [(0, Some(LONGEST)), (1, None), (2, None)]
-    );
+    let all = [(0, Some(LONGEST)), (1, None), (2, None)];
+    assert_eq!(told(&one.clients), all);
+    // It gives its leadership up (karyos#1748), which is no outcome of a
+    // request and no fault of the node.
+    one.run(1_000);
+    one.clear_clients();
+    assert!(!one.leads());
+    assert_eq!(told(&one.clients), all);
+    assert!(one.node.stopped().is_none());
 }
 
 /// A closed node gives the directory back at once and what it owes as there

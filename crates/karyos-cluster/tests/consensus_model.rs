@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use karyos_cluster::consensus::{
     AppendLimits, AppendOutcome, Backpressure, Config, ConfigError, Core, Effects, Exhausted,
-    Limits, LogTerms, Message, ProposeError, Role, StepError, TermVote,
+    Limits, LogTerms, Message, ProposeError, Role, StepError, TermVote, WITHDRAW_CHECKS,
 };
 use karyos_cluster::peer_codec::{
     LARGEST_FRAME, LEAST_LARGEST_FRAME, MAX_ENTRIES, MAX_ENTRY_PAYLOAD, MAX_TAIL,
@@ -524,6 +524,44 @@ fn three_and_five_nodes_keep_raft_safety_and_commit() {
         }
         assert!(committed > 1_000, "{size} nodes committed {committed}");
         assert!(refused > 0, "{size} nodes never reached a flow limit");
+    }
+}
+
+/// Servers withdraw at random, up to all of them (karyos#1748): the same safety
+/// holds in every check, and none leads again. While a quorum is left it goes on
+/// committing, and with none left nobody leads.
+#[test]
+fn servers_that_withdraw_keep_raft_safety() {
+    for (size, seed) in (0..60).map(|seed| (if seed % 2 == 0 { 3 } else { 5 }, seed)) {
+        let mut cluster = run(size, seed, 1_500);
+        let mut left = BTreeMap::new();
+        for id in 1..=size {
+            if let Some(node) = cluster.nodes.get_mut(&id) {
+                node.core.withdraw();
+                left.insert(id, node.core.term_vote().term);
+            }
+            let before = cluster.committed.len();
+            for _ in 0..6_000 {
+                cluster.event();
+                // A restart is the end of it.
+                for (id, term) in &left {
+                    if let Some(node) = cluster.nodes.get_mut(id) {
+                        node.core.withdraw();
+                        assert!(
+                            node.core.role() != Role::Leader || node.core.term_vote().term <= *term,
+                            "server {id} leads again"
+                        );
+                    }
+                }
+            }
+            // What is lost and duplicated leaves the others time for an election.
+            let leads = |node: &Node| node.core.role() == Role::Leader;
+            if id <= (size - 1) / 2 {
+                assert!(cluster.committed.len() > before, "seed {seed}, {id} left");
+            } else if id == size {
+                assert!(!cluster.nodes.values().any(leads), "seed {seed}");
+            }
+        }
     }
 }
 
@@ -1041,6 +1079,99 @@ fn a_leader_answered_by_a_quorum_stays() {
         }
     }
     assert_eq!(node.role(), Role::Leader);
+}
+
+/// Ticks a withdrawn leader over `log` for `checks` quorum checks, with
+/// `answers` of the followers before each: at which check it stepped down.
+fn withdrawn(log: &TestLog, answers: &[(u64, u64)], checks: u32) -> Option<u32> {
+    let mut node = leader(1, log);
+    node.withdraw();
+    node.withdraw();
+    assert_eq!(node.role(), Role::Leader, "not before a check");
+    for check in 1..=checks {
+        let mut recorded = Recorded::default();
+        for &(from, index) in answers {
+            let reply = Message::AppendReply {
+                term: 2,
+                outcome: AppendOutcome::Accepted { index },
+                epoch: epoch_of(&node, from),
+            };
+            assert_eq!(node.step(from, reply, &[], log, &mut recorded), Ok(()));
+        }
+        for _ in 0..10 {
+            node.tick(log, &mut recorded);
+        }
+        if node.role() != Role::Leader {
+            assert_eq!(node.role(), Role::Follower { leader: None });
+            assert_eq!(node.term_vote().term, 2, "stepping down keeps the term");
+            return Some(check);
+        }
+    }
+    None
+}
+
+#[test]
+fn a_withdrawn_leader_waits_for_the_voters_that_answer_it() {
+    let log = TestLog::of(vec![1, 1, 1]);
+    // Both hold its log, or the one that answers does.
+    assert_eq!(withdrawn(&log, &[(2, 3), (3, 3)], 1), Some(1));
+    assert_eq!(withdrawn(&log, &[(2, 3)], 1), Some(1));
+    // One of them does not: a bounded wait.
+    let bound = Some(WITHDRAW_CHECKS);
+    assert_eq!(withdrawn(&log, &[(2, 3), (3, 2)], 100), bound);
+    // Nobody answers: the quorum check as before.
+    assert_eq!(withdrawn(&log, &[], 1), Some(1));
+}
+
+#[test]
+fn a_withdrawn_server_votes_and_never_stands() {
+    let log = TestLog::of(vec![1]);
+    // One that asked for pre-votes gives up, and a late grant changes nothing.
+    let mut node = core(1, 1);
+    let round = round_of(&tick_until_pre_vote(&mut node, &log));
+    node.withdraw();
+    assert!(node.is_withdrawn());
+    assert_eq!(node.role(), Role::Follower { leader: None });
+    let mut recorded = Recorded::default();
+    let grant = Message::PreVoteReply {
+        term: 2,
+        granted: true,
+        round,
+    };
+    assert_eq!(node.step(2, grant, &[], &log, &mut recorded), Ok(()));
+    for _ in 0..200 {
+        node.tick(&log, &mut recorded);
+    }
+    assert_eq!(recorded.trace, vec![]);
+    assert_eq!(node.role(), Role::Follower { leader: None });
+    let vote = Message::Vote {
+        term: 2,
+        last_index: 1,
+        last_term: 1,
+    };
+    assert_eq!(node.step(3, vote, &[], &log, &mut recorded), Ok(()));
+    assert!(recorded.trace.contains(&Effect::SendAfter(
+        3,
+        Message::VoteReply {
+            term: 2,
+            granted: true
+        }
+    )));
+    // The leader that it followed is silent: it names none.
+    let append = Message::Append {
+        term: 2,
+        prev_index: 1,
+        prev_term: 1,
+        entries: 0,
+        commit: 0,
+        epoch: 0,
+    };
+    assert_eq!(node.step(3, append, &[], &log, &mut recorded), Ok(()));
+    assert_eq!(node.role(), Role::Follower { leader: Some(3) });
+    for _ in 0..20 {
+        node.tick(&log, &mut recorded);
+    }
+    assert_eq!(node.role(), Role::Follower { leader: None });
 }
 
 #[test]

@@ -45,7 +45,9 @@
 //!   once, and proposes nothing more, a change of membership included: a
 //!   client's message gets [`Delivery::NotLeader`] with no leader. A
 //!   registration it had proposed gets no answer, as when a leader stops
-//!   leading. A follower still forwards.
+//!   leading. A follower still forwards. The core gives its leadership up and
+//!   stands for election no more, if it can
+//!   ([`ConsensusCore::withdraw`]; karyos#1748).
 //! - **Timers and configuration** (decision D6). A leader proposes a
 //!   [`Envelope::TimerFired`] for every scheduled timer due at its clock
 //!   that it has not proposed in its leadership; a new leadership proposes
@@ -1994,6 +1996,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         spare.append(&mut committed);
         self.committed = committed;
         self.spare = spare;
+        // Another server is to lead, one that can apply (karyos#1748). A core
+        // that cannot give its leadership up keeps it.
+        if self.halted.is_some() {
+            let _ = core.withdraw();
+        }
         if !failed && self.stopped.is_none() {
             self.compact(&mut core, &mut log);
         }
