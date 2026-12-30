@@ -36,7 +36,7 @@
 //!
 //! A driver writes the records into its trace mirror, on Linux only
 //! (`karyos_protocol::realtime`), and [`RealtimeRecord::decode`] reads their
-//! words. No request of the management agent delivers them yet. The API may
+//! words. The management agent's request `trace-calibrations` delivers them. The API may
 //! still change in alpha.
 
 use karyos_protocol::realtime;

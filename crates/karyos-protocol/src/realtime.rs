@@ -51,6 +51,17 @@ impl GapReason {
         }
     }
 
+    /// Its name for people and in JSON.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ClockSet => "clock_set",
+            Self::Discontinuity => "discontinuity",
+            Self::ReadFailed => "read_failed",
+            Self::DetectorFailed => "detector_failed",
+        }
+    }
+
     /// The reason of a word; `None` for one this build does not know.
     #[must_use]
     pub const fn from_code(code: u64) -> Option<Self> {
@@ -189,12 +200,13 @@ mod tests {
                 199
             ])
         );
-        for (code, reason) in [
-            (1, GapReason::ClockSet),
-            (2, GapReason::Discontinuity),
-            (3, GapReason::ReadFailed),
-            (4, GapReason::DetectorFailed),
+        for (code, reason, name) in [
+            (1, GapReason::ClockSet, "clock_set"),
+            (2, GapReason::Discontinuity, "discontinuity"),
+            (3, GapReason::ReadFailed, "read_failed"),
+            (4, GapReason::DetectorFailed, "detector_failed"),
         ] {
+            assert_eq!(reason.name(), name);
             let gap = DriverRecord::Gap {
                 first: 5,
                 last: 5,
