@@ -143,6 +143,12 @@ pub struct CloseAck {
 impl CloseAck {
     /// Whether the close is effective at every sender that it concerned; `None`
     /// when there is none, which says nothing about one.
+    ///
+    /// `Some(true)` can go back to `Some(false)` for the same close when the sender agent
+    /// fails afterwards: nobody can tell any more what the agent had in flight, so the
+    /// sender counts as not settled until its endpoints are gone. The earlier answer was
+    /// right for that incarnation of the sender, whose gate had applied the close. A
+    /// caller that acted on it has nothing to undo and nothing more to do.
     #[must_use]
     pub fn effective(&self) -> Option<bool> {
         (!self.senders.is_empty()).then(|| self.senders.iter().all(|(_, ack)| ack.effective()))
@@ -244,12 +250,16 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         ran: bool,
     ) -> Result<(), DriverError> {
         self.guard_senders.refresh(&self.guards);
-        let guard = self
-            .guard_senders
-            .end(sender, network, ran)
-            .ok_or(DriverError::UnknownGuardSender { sender: sender.id })?;
-        if let Some(managed) = self.guards.managed_of(guard) {
-            managed.deregistered(sender.id);
+        match self.guard_senders.end(sender, network, ran) {
+            Some(guard) => {
+                if let Some(managed) = self.guards.managed_of(guard) {
+                    managed.deregistered(sender.id);
+                }
+            }
+            // The network releases each of its senders once. The end that the agent
+            // told settled this one before.
+            None if network && self.guard_senders.left(sender) => {}
+            None => return Err(DriverError::UnknownGuardSender { sender: sender.id }),
         }
         self.resolve_outstanding();
         self.store_managed();
@@ -263,6 +273,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// A clock read behind the close is never overdue. For a close older
     /// than the guard's kept history (`guards::CLOSE_HISTORY`), the time of
     /// a later close is used, so overdue can only come late, never early.
+    ///
+    /// An effective answer can go back to not effective after a failure of the sender
+    /// agent: [`CloseAck::effective`] says what that means.
     ///
     /// # Errors
     ///
@@ -292,16 +305,16 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let senders = senders
             .into_iter()
             .map(|(entry, settled)| {
-                let read = read_rows(&entry.cell).and_then(|(applied, rows, forgotten)| {
-                    let last = (applied.epoch, applied.in_flight);
-                    let in_flight = if settled {
-                        0
-                    } else {
-                        entry.in_flight(Some(last), epoch)?
-                    };
-                    Some((applied.positions, in_flight, rows, forgotten))
-                });
-                let Some((positions, in_flight, rows, forgotten)) = read else {
+                let read = || {
+                    let read = read_rows(&entry.cell);
+                    read.map(|(applied, rows, forgotten)| (applied, (rows, forgotten)))
+                };
+                let read = if settled {
+                    read()
+                } else {
+                    entry.in_flight(epoch, read)
+                };
+                let Some((applied, (rows, forgotten))) = read else {
                     return (entry.id, SenderAck::Pending { overdue });
                 };
                 if entry.cell.room() > 0 {
@@ -312,8 +325,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                     });
                 }
                 let ack = SenderAck::Applied {
-                    positions,
-                    in_flight,
+                    positions: applied.positions,
+                    in_flight: if settled { 0 } else { applied.in_flight },
                 };
                 (entry.id, ack)
             })

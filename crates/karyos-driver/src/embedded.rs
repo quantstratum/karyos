@@ -2175,7 +2175,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             // Last: a driver that fails to build starts no agent.
             net: network
                 .map(|(network, cells, backend, own)| {
-                    crate::net::Network::start(network, cells, backend, own)
+                    // As many senders as the driver keeps: `GuardSenders::new`, which
+                    // checked the product.
+                    let senders = config.max_guard_senders.saturating_mul(2);
+                    crate::net::Network::start((network, senders), cells, backend, own)
                 })
                 .transpose()?,
         })
@@ -6975,8 +6978,11 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.record_failed_endpoints();
         self.capabilities.close(&mut self.counters);
         // The closed network released the guard senders whose gates stopped. The
-        // endpoints were reclaimed by now, so what they prove is final.
+        // endpoints were reclaimed by now, so what they prove is final. It settles
+        // also those released before, by a failed agent: no later duty looks.
         shutdown.guard_senders_released = self.end_released_guards();
+        self.resolve_outstanding();
+        self.store_managed();
         self.sync_guard_acks();
         self.net = None;
         // The agents stopped with their hooks: no network journal stays open.

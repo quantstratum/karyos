@@ -8,10 +8,12 @@
   not effective until its work is settled. For a network publication that is when its
   queues have closed or its endpoint has ended the epoch, for each path, and its DATA
   and controls apart; if its agent failed or stopped first, when all its endpoints are
-  gone. For a sender of the host it is when its own cell says that the close is applied
-  with nothing in flight. Once settled it stays in the answer, with its positions, until
-  the next close of the same guard. The gauges, `DriverClose` and the record of a
-  managed guard say the same, so a managed close is resolved when a sender that was
-  deregistered is settled (karyos#1758).
-- A guarded publication without room for its guard sender is refused before anything
-  changes, so its next incarnation can be tried again (karyos#1758).
+  gone. An answer that was effective can go back to not effective after such a failure:
+  it was right for that incarnation of the sender, and a caller that acted on it has
+  nothing more to do. For a sender of the host it is when its own cell says that the
+  close is applied with nothing in flight. Once settled it stays in the answer, with its
+  positions, until the next close of the same guard. The gauges, `DriverClose` and the
+  record of a managed guard say the same, so a managed close is resolved when a sender
+  that was deregistered is settled (karyos#1758).
+- A guarded publication without room for its guard sender is refused before its frontier
+  is installed, so its next incarnation can be tried again (karyos#1758).

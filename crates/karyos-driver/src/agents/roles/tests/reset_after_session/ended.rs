@@ -15,17 +15,17 @@ impl Rig {
     fn end(&mut self) -> Arc<SenderEnd> {
         let end = Arc::new(SenderEnd::default());
         self.sender.publications[0].set_guard_end(SENDER, Arc::clone(&end));
-        assert!(!end.sealed());
+        assert!(!end.told());
         let registration = super::super::identity().registration_id;
         let _: AgentEvent<Os> = self.sender.remove(EndpointId(1), alias(), registration);
-        assert!(end.sealed());
+        assert!(end.told());
         end
     }
 
     /// Whether the driver would find the sender settled.
     fn proven(&self, end: &SenderEnd) -> bool {
         let endpoints: Vec<_> = self.ended.iter().cloned().map(Some).collect();
-        end.proven(self.applied().1, &endpoints)
+        end.proven(|| Some(self.applied().1), &endpoints)
     }
 
     /// The endpoints whose reset is asked for now.
@@ -99,6 +99,32 @@ fn each_endpoint_of_an_end_has_its_own_proof() {
             assert!(rig.proven(&end), "{what}");
         }
     }
+}
+
+/// The second of two paths was reset before: its DATA is of the epoch that it is open
+/// in, not of that of the first path.
+#[test]
+fn each_path_of_an_end_has_its_own_epoch() {
+    let mut rig = Rig::settled(2);
+    rig.reset_path(1, End::Expired);
+    rig.cycles(1);
+    rig.answer();
+    rig.commit(2);
+    rig.cycles(2);
+    let gate = rig.sender.publications[0].guard_gate().unwrap();
+    assert!(gate.data_in_flight(1), "a copy without room");
+    let mut epochs = Vec::new();
+    rig.sender.publications[0].opened_resources(|opened| epochs.push(opened.epoch));
+    assert_ne!(epochs[0], epochs[1]);
+    // No queue closes: only the endpoints prove.
+    rig.halves.clear();
+    let end = rig.end();
+    for ended in &rig.ended {
+        ended.reset(BackendEpoch::FIRST);
+    }
+    assert!(!rig.proven(&end), "it is of a later epoch");
+    rig.ended[1].reset(epochs[1]);
+    assert!(rig.proven(&end));
 }
 
 /// The DATA of an endpoint is of the epoch before its reset, a control of the one
@@ -245,29 +271,36 @@ fn an_agent_that_stops_leaves_the_proof_to_the_endpoint() {
     rig.cycles(1);
     let (ended, words) = (rig.ended[0].clone(), [Some(rig.ended[0].clone())]);
     drop(rig);
-    assert!(!end.proven(1, &words));
+    assert!(!end.proven(|| Some(1), &words));
     ended.reset(BackendEpoch::FIRST);
-    assert!(end.proven(1, &words));
+    assert!(end.proven(|| Some(1), &words));
 
     let (untold, ended) = (SenderEnd::default(), EndedBefore::default());
     let words = [Some(ended.clone())];
     ended.reset(BackendEpoch::FIRST);
-    assert!(!untold.proven(0, &words), "nobody knows its epoch");
+    assert!(!untold.proven(|| Some(0), &words), "nobody knows its epoch");
     ended.gone();
-    assert!(untold.proven(0, &words));
-    assert!(!untold.proven(0, &[Some(ended), None]), "every endpoint");
-    assert!(!untold.proven(0, &[]));
+    assert!(untold.proven(|| Some(0), &words));
+    assert!(
+        !untold.proven(|| None, &words),
+        "a cell that nobody can read"
+    );
+    assert!(
+        !untold.proven(|| Some(0), &[Some(ended), None]),
+        "every endpoint"
+    );
+    assert!(!untold.proven(|| Some(0), &[]));
 }
 
 /// Work in flight that no part names is never settled by a queue or a reset.
 #[test]
 fn work_without_a_part_is_not_proven() {
     let (end, ended) = (SenderEnd::default(), EndedBefore::default());
-    end.seal([None; super::super::super::super::ended::PARTS]);
+    end.tell([None; super::super::super::super::ended::PARTS], || ());
     ended.gone();
     let words = [Some(ended)];
-    assert!(end.proven(0, &words));
-    assert!(!end.proven(1, &words));
+    assert!(end.proven(|| Some(0), &words));
+    assert!(!end.proven(|| Some(1), &words));
 }
 
 /// A control in doubt stays with the sender that ended, also when its queue is stuck and

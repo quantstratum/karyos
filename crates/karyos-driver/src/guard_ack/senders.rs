@@ -9,7 +9,8 @@
 //! - One of the host settles only by its own cell: the close applied and nothing in
 //!   flight. The host can still publish there.
 //! - One of the network settles by what its agent told at its end and what its
-//!   endpoints prove ([`Proof`]).
+//!   endpoints prove ([`Proof`]). A told end counts at once, also before the event of
+//!   the removal, which never comes when the other agent has failed.
 //!
 //! Only a new close of the same guard replaces the answer: what is settled goes, and
 //! what is not passes on to the new close. Settled senders are apart from the others,
@@ -17,7 +18,7 @@
 
 use std::sync::Arc;
 
-use karyos_sys::applied_epoch::AppliedEpoch;
+use karyos_sys::applied_epoch::{Applied, AppliedEpoch};
 
 use super::{AckCounts, GuardSenderId, read};
 use crate::agents::ended::{EndedBefore, SenderEnd};
@@ -53,27 +54,38 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    /// Whether the work of this sender, which ended, is settled. A cell that cannot be
-    /// read says nothing.
+    /// Whether this sender ended and its work is settled. A cell that cannot be read
+    /// says nothing.
     fn over(&self) -> bool {
-        read(&self.cell).is_some_and(|last| match &self.proof {
-            None => last.epoch >= self.close && last.in_flight == 0,
-            Some(proof) => proof.end.proven(last.in_flight, &proof.endpoints),
-        })
+        match &self.proof {
+            None => {
+                let applied = |last: Applied| last.epoch >= self.close && last.in_flight == 0;
+                self.ended && read(&self.cell).is_some_and(applied)
+            }
+            Some(proof) => {
+                let in_flight = || read(&self.cell).map(|last| last.in_flight);
+                (self.ended || proof.end.told()) && proof.end.proven(in_flight, &proof.endpoints)
+            }
+        }
     }
 
-    /// The work in flight that `last`, read from its cell, says of the close at
-    /// `epoch`; `None` while that is not applied. The 0 of a network gate that
-    /// stopped without its last publication is not to be trusted.
-    pub(super) fn in_flight(&self, last: Option<(u64, u64)>, epoch: u64) -> Option<u64> {
-        let cut = self.ended && self.proof.as_ref().is_some_and(|proof| !proof.end.sealed());
-        last.filter(|(applied, in_flight)| *applied >= epoch && (*in_flight > 0 || !cut))
-            .map(|(_, in_flight)| in_flight)
+    /// The work in flight that its cell, read by `read` with what else it reads, says of
+    /// the close at `epoch`; `None` while that is not applied. The 0 of a network gate
+    /// that stopped without its last publication is not to be trusted.
+    pub(super) fn in_flight<R>(
+        &self,
+        epoch: u64,
+        read: impl FnOnce() -> Option<(Applied, R)>,
+    ) -> Option<(Applied, R)> {
+        // Before the cell: what is read after a told end is the last publication.
+        let told = self.proof.as_ref().is_none_or(|proof| proof.end.told());
+        let cut = self.ended && !told;
+        read().filter(|(last, _)| last.epoch >= epoch && (last.in_flight > 0 || !cut))
     }
 
     fn read_in_flight(&self, epoch: u64) -> Option<u64> {
-        let last = read(&self.cell).map(|last| (last.epoch, last.in_flight));
-        self.in_flight(last, epoch)
+        let last = self.in_flight(epoch, || read(&self.cell).map(|last| (last, ())));
+        last.map(|(last, ())| last.in_flight)
     }
 }
 
@@ -91,7 +103,8 @@ struct Tally {
     counts: AckCounts,
 }
 
-/// The senders of the guards. All the room is reserved at the start.
+/// The senders of the guards. The room for the entries is reserved at the start; the
+/// cell and the proof of a sender come with it.
 #[derive(Debug)]
 pub(crate) struct GuardSenders {
     /// The most live ones. As many again can have ended without being settled.
@@ -157,28 +170,20 @@ impl GuardSenders {
                 entry.close = close;
             }
         }
-        let mut index = 0;
-        while let Some(entry) = self.active.get(index) {
-            if entry.ended && entry.over() {
-                self.settle(index);
-            } else {
-                index += 1;
-            }
-        }
+        self.settle(Entry::over);
     }
 
-    /// The work of the active sender at `index` is settled: it stays for the close
+    /// The work of each active sender that is `over` is settled: it stays for the close
     /// that concerned it, if one did.
-    fn settle(&mut self, index: usize) {
-        let entry = self.active.remove(index);
-        if entry.close == 0 {
-            return;
+    fn settle(&mut self, over: impl Fn(&Entry) -> bool) {
+        let settled = self.active.extract_if(.., |entry| over(entry));
+        for entry in settled.filter(|entry| entry.close > 0) {
+            if let Some(tally) = self.guards.get_mut(entry.slot) {
+                // No more than the entries.
+                tally.settled = tally.settled.saturating_add(1);
+            }
+            self.settled.push(entry);
         }
-        if let Some(tally) = self.guards.get_mut(entry.slot) {
-            // No more than the entries.
-            tally.settled = tally.settled.saturating_add(1);
-        }
-        self.settled.push(entry);
     }
 
     /// Adds a live sender of `guard`, registered at its epoch `registered`, whose gate
@@ -236,17 +241,29 @@ impl GuardSenders {
         network: bool,
         ran: bool,
     ) -> Option<GuardHandle> {
-        let index = self
+        let entry = self
             .active
-            .iter()
-            .position(|entry| entry.id == id && !entry.ended && entry.proof.is_some() == network)?;
-        let entry = self.active.get_mut(index)?;
+            .iter_mut()
+            .find(|entry| entry.id == id && !entry.ended && entry.proof.is_some() == network)?;
         entry.ended = true;
         let guard = entry.guard;
         if !ran {
-            self.settle(index);
+            self.settle(|entry| entry.id == id);
         }
         Some(guard)
+    }
+
+    /// Whether `id` was registered here and is not active any more: it settled, for a
+    /// sender of the network also before its removal was known.
+    pub(super) fn left(&self, id: GuardSenderId) -> bool {
+        id.id < self.next && self.active.iter().all(|entry| entry.id != id)
+    }
+
+    /// Whether the agent told the end of the active `sender` (tests).
+    #[cfg(test)]
+    pub(crate) fn end_told(&self, sender: u64) -> bool {
+        let mut active = self.active.iter().filter(|entry| entry.id.id == sender);
+        active.any(|entry| entry.proof.as_ref().is_some_and(|proof| proof.end.told()))
     }
 
     /// The senders that the close of `guard` at `epoch` concerned, in registration

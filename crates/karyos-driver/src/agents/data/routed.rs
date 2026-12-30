@@ -652,6 +652,11 @@ impl Routed {
         self.routes.iter().any(|route| route.needs_reset)
     }
 
+    /// The epoch that `route` was opened in last.
+    pub(super) fn opened_epoch(&self, route: usize) -> Option<BackendEpoch> {
+        self.routes.get(route).and_then(|route| route.opened)
+    }
+
     /// The epoch that `route` is open in is over if `over` says so.
     pub(super) fn epoch_seen(&mut self, route: usize, over: impl FnOnce(BackendEpoch) -> bool) {
         if let Some(route) = self.routes.get_mut(route) {

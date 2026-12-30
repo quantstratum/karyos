@@ -278,3 +278,17 @@ fn only_what_is_not_settled_refuses_a_sender() {
     let _ = driver.register_guard_sender(guard).unwrap();
     assert_eq!(driver.register_guard_sender(guard).err(), refused);
 }
+
+/// A sender whose gate never ran is settled at its end, and that settles no other one.
+#[test]
+fn a_sender_that_never_ran_settles_alone() {
+    let (mut driver, guard, _) = driver(DriverConfig::default());
+    let (refused, _) = driver.register_guard_sender(guard).unwrap();
+    let (other, _) = driver.register_guard_sender(guard).unwrap();
+    driver.end_guard_sender(refused, false, false).unwrap();
+    assert_eq!(driver.close_guard(guard, 1), Ok(Closed::Now { epoch: 3 }));
+    assert_eq!(effective(&mut driver, guard, 3), Some(false));
+    let listed = senders(&mut driver, guard, 3);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, other);
+}

@@ -1200,6 +1200,28 @@ fn fail_the_agent(applied: bool) {
     assert_eq!(gauge, Some(1), "{applied}: no later duty brings it in line");
 }
 
+/// The sender has a place for every part of all the guard senders that the driver can
+/// keep, however few publications it serves (karyos#1758).
+#[test]
+fn the_sender_has_room_for_the_ends_of_all_guard_senders() {
+    let mut network = NetworkConfig {
+        threading: ThreadingMode::Shared,
+        ..NetworkConfig::default()
+    };
+    network.agents.publications = 1;
+    let mut driver = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(network),
+        max_guard_senders: 5,
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    let crate::net::Agents::Shared(agents) = &driver.net.as_mut().unwrap().agents else {
+        panic!("a shared runner");
+    };
+    let kept = 2 * 5;
+    assert!(agents.sender.room_for_ends() >= kept * crate::agents::ended::PARTS);
+}
+
 /// #303 review P3: a guard that lane 1 refuses after lane 0 was guarded
 /// leaves nothing: both lanes' streams roll back with the aggregate (the
 /// key is free again) and no guard sender was registered.

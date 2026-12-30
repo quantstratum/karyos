@@ -2563,10 +2563,12 @@ pub(super) fn roles<T: StreamTerms>(
                     )
                     .ok_or(AgentError::InvalidConfig("publications too large"))?,
             ),
+            // The driver makes room for all the guard senders that it keeps
+            // ([`SenderRole::reserve_ends`]).
             ending: Vec::with_capacity(
                 config
                     .publications
-                    .checked_mul(super::ended::PARTS.saturating_mul(2))
+                    .checked_mul(super::ended::PARTS)
                     .ok_or(AgentError::InvalidConfig("publications too large"))?,
             ),
             close_report: karyos_io::backend::TxReport::new(),

@@ -1546,7 +1546,8 @@ impl<T: StreamTerms> Network<T> {
 
 impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// The agents of `config`, started in its threading mode (control
-    /// path, at driver start).
+    /// path, at driver start). The driver keeps at most `guard_senders` senders of
+    /// its guards, live or ended.
     ///
     /// # Errors
     ///
@@ -1556,7 +1557,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// invalid timed streams ([`NetworkStreamDefaults::timed`]);
     /// [`DriverError::NetworkStart`] when a thread cannot start.
     pub(crate) fn start(
-        config: &NetworkConfig,
+        (config, guard_senders): (&NetworkConfig, usize),
         cells: (AgentCells, AgentCells),
         backend: B,
         backend_cells: BackendCells,
@@ -1584,6 +1585,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 AgentError::MaxDestinations { value } => DriverError::MaxDestinations { value },
                 _ => DriverError::InvalidConfig,
             })?;
+        agents
+            .reserve_ends(guard_senders)
+            .map_err(|_| DriverError::InvalidConfig)?;
         // Each agent writes its own cells from its first cycle (M2).
         agents.attach_cells(cells.0, cells.1);
         let shared_halves = crate::agents::NetworkHalves::for_agents(&agents);

@@ -2510,6 +2510,12 @@ impl<B: Backend, T: StreamTerms> SenderAgent<B, T> {
             .and_then(data::Outbound::timed_counts)
     }
 
+    /// The parts of ended guard senders that it has room for (tests).
+    #[cfg(test)]
+    pub(crate) fn room_for_ends(&self) -> usize {
+        self.role.room_for_ends()
+    }
+
     /// Reads NAKs again after [`SenderAgent::ignore_naks`] (tests).
     #[cfg(test)]
     #[cfg_attr(
@@ -2798,6 +2804,16 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
     pub(crate) fn attach_cells(&mut self, sender: AgentCells, receiver: AgentCells) {
         self.sender.cells = sender;
         self.receiver.cells = receiver;
+    }
+
+    /// Makes room at the sender for the ends of `senders` guard senders (control path,
+    /// before the agents start).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::InvalidConfig`] when there is no memory for them.
+    pub(crate) fn reserve_ends(&mut self, senders: usize) -> Result<(), AgentError> {
+        self.sender.role.reserve_ends(senders)
     }
 
     /// Takes both agents' cells back (after a stop), for the conductor to

@@ -5,14 +5,18 @@
 //! A publication that is removed can leave work with the backend: DATA, repairs and
 //! header-only frames in the queues that go to the close lists, and controls in the
 //! control routes of its endpoints. Its guard's close waits for it. So the sender
-//! writes down once what is in flight, by path and epoch, publishes the gate's cell
-//! for the last time and tells the end ([`SenderEnd`]). Later it tells of each part
-//! that all its queues have closed.
+//! publishes the gate's cell for the last time and tells the end ([`SenderEnd`]), with
+//! what is in flight by path and epoch. Later it tells of each part that all its queues
+//! have closed.
 //!
-//! It tells that only when it knows every queue of the part. Work whose queue it lost,
-//! by a full list, a failed close or a half that is away, is proven by the endpoint
-//! alone, which has to be reset or retired. A reset is asked for when a queue of a part
-//! did not close, never because a removal began.
+//! The epoch of a part is the one in which the publication was served last, whatever it
+//! still holds open: everything of an earlier one is over, because the half of a later
+//! epoch comes only after the reset.
+//!
+//! It tells that a part closed only when it knows every queue of it and has a place for
+//! it in `ending`. Work whose queue it lost, by a full list, a failed close or a half
+//! that is away, is proven by the endpoint alone, which has to be reset or retired. A
+//! reset is asked for when a part cannot be told, never because a removal began.
 
 use std::sync::Arc;
 
@@ -49,6 +53,26 @@ impl Ending {
 }
 
 impl<T: StreamTerms> SenderRole<T> {
+    /// Makes room for the parts of `senders` guard senders that ended, which is what the
+    /// driver keeps of them at most (before the agent starts).
+    pub(in crate::agents) fn reserve_ends(
+        &mut self,
+        senders: usize,
+    ) -> Result<(), super::super::AgentError> {
+        let parts = senders.checked_mul(PARTS);
+        parts
+            .and_then(|parts| self.ending.try_reserve_exact(parts).ok())
+            .ok_or(super::super::AgentError::InvalidConfig(
+                "guard senders too large",
+            ))
+    }
+
+    /// The parts of ended guard senders that it has room for (tests).
+    #[cfg(test)]
+    pub(in crate::agents) fn room_for_ends(&self) -> usize {
+        self.ending.capacity()
+    }
+
     /// The gate of `outbound`, which was removed, ends: its queues are in the close
     /// list, and nothing of it is exposed any more.
     pub(super) fn end_guard(&mut self, outbound: &mut Outbound<T>) {
@@ -78,37 +102,27 @@ impl<T: StreamTerms> SenderRole<T> {
             if !gate.data_in_flight(path) {
                 continue;
             }
-            // The newest epoch with queues there. What was exposed in an earlier one is
-            // over: the half of a later epoch comes only after the reset, so nothing of
-            // it holds this part back, nor do its queues.
-            let mut newest: Option<BackendEpoch> = None;
-            outbound.opened_resources(|opened| {
-                if opened.endpoint == endpoint {
-                    newest = newest.max(Some(opened.epoch));
-                }
-            });
-            let named = newest.is_some_and(|epoch| self.names_all(outbound, endpoint, epoch));
-            if let Some(epoch) = newest.filter(|_| !named) {
-                self.note_close_failure(endpoint, epoch);
-                self.limit_refused(endpoint, epoch);
-            }
+            let epoch = outbound.exposed_epoch(path);
             if let Some(slot) = parts.get_mut(data_part(path)) {
-                // Without an epoch only the end of the endpoint proves it.
-                *slot = newest.or(Some(BackendEpoch::new(std::num::NonZeroU32::MAX)));
+                // Nothing is exposed before a first epoch. Were it so, only the end of the
+                // endpoint would prove it.
+                *slot = epoch.or(Some(BackendEpoch::new(std::num::NonZeroU32::MAX)));
             }
             if let Some(known) = known.get_mut(data_part(path)) {
-                *known = named;
+                *known = epoch.is_some_and(|epoch| self.names_all(outbound, endpoint, epoch));
             }
         }
-        outbound.publish_end();
-        end.seal(parts);
+        end.tell(parts, || outbound.publish_end());
         for (part, (epoch, known)) in parts.into_iter().zip(known).enumerate() {
             let endpoint = endpoints.get(part / 2).copied().flatten();
-            let (Some(epoch), Some(endpoint), true) = (epoch, endpoint, known) else {
+            let (Some(epoch), Some(endpoint)) = (epoch, endpoint) else {
                 continue;
             };
-            // Without room the endpoint alone proves it.
-            if self.ending.len() < self.ending.capacity() {
+            if !known || self.ending.len() >= self.ending.capacity() {
+                // Nobody will tell that it closed, so its endpoint has to prove it.
+                self.note_close_failure(endpoint, epoch);
+                self.limit_refused(endpoint, epoch);
+            } else {
                 self.ending.push(Ending {
                     sender,
                     endpoint,
@@ -137,7 +151,7 @@ impl<T: StreamTerms> SenderRole<T> {
         });
         all && outbound
             .guard_gate()
-            .is_none_or(|gate| gate.departed_named(|route| route.epoch() < epoch || listed(route)))
+            .is_none_or(|gate| gate.departed_named(listed))
     }
 
     /// Tells `outbound`, which is not among the publications any more, and those which

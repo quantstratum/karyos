@@ -1526,6 +1526,16 @@ impl<T: StreamTerms> Outbound<T> {
         settled
     }
 
+    /// The epoch of all that is exposed and not over on `path`: the one in which it was
+    /// served there last. What a destination that left had exposed is of it as well.
+    /// The gate drops what is of an earlier one before anything of a new one leaves.
+    pub(crate) fn exposed_epoch(&self, path: usize) -> Option<BackendEpoch> {
+        match self.routed.as_deref() {
+            Some(routed) => routed.opened_epoch(path),
+            None => self.opened,
+        }
+    }
+
     /// Tests: its queues count as opened in `epoch`.
     #[cfg(test)]
     pub(crate) fn set_opened(&mut self, epoch: BackendEpoch) {

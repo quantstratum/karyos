@@ -1351,8 +1351,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let word = Arc::new(crate::shared_words::WordAt::new(words, index))
             as Arc<dyn karyos_client::SharedWords>;
         let epoch = self.guards.state(guard.guard)?.epoch;
-        // Before the frontier: without room for the sender nothing changes, and a
-        // reincarnation can be tried again.
+        // Before the frontier is installed: without room for the sender the publication
+        // is refused here, and a reincarnation can be tried again.
         let cell = cell.unwrap_or_default();
         let id = self.register_guard_cell(guard.guard, Arc::clone(&cell))?;
         // The walker records each lane's outcomes by its sender gate's
