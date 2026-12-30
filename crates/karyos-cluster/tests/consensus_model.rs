@@ -15,8 +15,8 @@
 use std::collections::BTreeMap;
 
 use karyos_cluster::consensus::{
-    AppendLimits, AppendOutcome, Backpressure, Config, ConfigError, Core, Effects, Limits,
-    LogTerms, Message, ProposeError, Role, StepError, TermVote,
+    AppendLimits, AppendOutcome, Backpressure, Config, ConfigError, Core, Effects, Exhausted,
+    Limits, LogTerms, Message, ProposeError, Role, StepError, TermVote,
 };
 use karyos_cluster::peer_codec::{
     LARGEST_FRAME, LEAST_LARGEST_FRAME, MAX_ENTRIES, MAX_ENTRY_PAYLOAD, MAX_TAIL,
@@ -377,7 +377,9 @@ impl Cluster {
                         self.refused += 1;
                     }
                     // The model declares no limit of an append.
-                    Err(ProposeError::TooLarge) => unreachable!("no append limits"),
+                    Err(ProposeError::TooLarge | ProposeError::Exhausted) => {
+                        unreachable!("no append limits, and few entries")
+                    }
                     Err(ProposeError::NotLeader(_)) => {}
                 }
             }
@@ -2006,4 +2008,102 @@ fn a_full_ring_of_sends_waits_for_an_answer() {
     let mut recorded = Recorded::default();
     assert_eq!(node.step(2, reply, &[], &log, &mut recorded), Ok(()));
     assert_eq!(appends_to(&recorded, 2), [(64, 1)]);
+}
+
+/// A log of which only the end matters, all of one term.
+struct Far {
+    last: u64,
+    term: u64,
+}
+
+impl LogTerms for Far {
+    fn last_index(&self) -> u64 {
+        self.last
+    }
+
+    fn term(&self, index: u64) -> Option<u64> {
+        (index <= self.last).then_some(self.term)
+    }
+
+    fn size(&self, index: u64) -> Option<u64> {
+        (index <= self.last).then_some(100)
+    }
+}
+
+/// `u64::MAX` is no term: a node whose next term it would be waits as a
+/// follower, whatever arrives, and says so. The term before it is one.
+#[test]
+fn a_node_without_a_next_term_campaigns_no_more() {
+    let log = TestLog::of(vec![1]);
+    let leads = leader(u64::MAX - 2, &log);
+    assert_eq!(leads.term_vote().term, u64::MAX - 1);
+    assert_eq!(leads.exhausted_after(1), Some(Exhausted::Term));
+    assert_eq!(leads.exhausted_after(u64::MAX - 1), Some(Exhausted::Term));
+    assert_eq!(core(1, u64::MAX - 2).exhausted_after(1), None);
+
+    let mut node = core(1, u64::MAX - 1);
+    for _ in 0..200 {
+        let mut recorded = Recorded::default();
+        node.tick(&log, &mut recorded);
+        assert_eq!(recorded.trace, vec![]);
+        assert_eq!(node.role(), Role::Follower { leader: None });
+    }
+    // It still follows a leader of its term.
+    let append = Message::Append {
+        term: u64::MAX - 1,
+        prev_index: 1,
+        prev_term: 1,
+        entries: 0,
+        commit: 1,
+        epoch: 1,
+    };
+    let mut recorded = Recorded::default();
+    assert_eq!(node.step(2, append, &[], &log, &mut recorded), Ok(()));
+    assert_eq!(node.role(), Role::Follower { leader: Some(2) });
+    assert_eq!(node.commit(), 1);
+    assert_eq!(node.term_vote().term, u64::MAX - 1);
+}
+
+/// `u64::MAX` is no index: the entry before it is the last one that a leader
+/// takes, and one elected there appends nothing.
+#[test]
+fn a_leader_without_a_next_index_takes_no_entry() {
+    for (last, appended) in [
+        (u64::MAX - 3, Some(u64::MAX - 2)),
+        (u64::MAX - 2, Some(u64::MAX - 1)),
+        (u64::MAX - 1, None),
+    ] {
+        let mut log = Far { last, term: 4 };
+        let mut node = core(1, 4).with_snapshot(last, 4);
+        let mut recorded = Recorded::default();
+        while recorded.trace.is_empty() {
+            node.tick(&log, &mut recorded);
+        }
+        let granted = Message::PreVoteReply {
+            term: 5,
+            granted: true,
+            round: round_of(&recorded),
+        };
+        assert_eq!(node.step(2, granted, &[], &log, &mut recorded), Ok(()));
+        let vote = Message::VoteReply {
+            term: 5,
+            granted: true,
+        };
+        let mut recorded = Recorded::default();
+        assert_eq!(node.step(2, vote, &[], &log, &mut recorded), Ok(()));
+        assert_eq!(node.role(), Role::Leader);
+        let opening = appended.map(|index| Effect::Append(index, 5));
+        assert_eq!(recorded.trace, opening.into_iter().collect::<Vec<_>>());
+
+        log.last = appended.unwrap_or(last);
+        let next = log.last + 1;
+        let taken = if next == u64::MAX {
+            assert_eq!(node.exhausted_after(log.last), Some(Exhausted::Index));
+            Err(ProposeError::Exhausted)
+        } else {
+            assert_eq!(node.exhausted_after(log.last), None);
+            Ok((next, 5))
+        };
+        assert_eq!(node.propose(100, &log), taken, "{last}");
+    }
 }

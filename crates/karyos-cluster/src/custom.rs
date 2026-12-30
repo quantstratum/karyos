@@ -1637,7 +1637,10 @@ impl ConsensusCore for Custom {
             ProposeError::Backpressure(Backpressure::InFlightBytes) => {
                 Refused::Backpressure(Limit::InFlightBytes)
             }
-            ProposeError::Backpressure(Backpressure::Queue) => Refused::Backpressure(Limit::Queue),
+            // Nor will there be room later: the core has no number left.
+            ProposeError::Backpressure(Backpressure::Queue) | ProposeError::Exhausted => {
+                Refused::Backpressure(Limit::Queue)
+            }
             ProposeError::Backpressure(Backpressure::LogRead) => {
                 Refused::Backpressure(Limit::LogRead)
             }

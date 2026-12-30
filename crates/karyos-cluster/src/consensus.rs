@@ -383,6 +383,27 @@ pub enum ProposeError {
     /// The entry is larger than an append can ever hold
     /// ([`AppendLimits::payload`]): no retry and no other server takes it.
     TooLarge,
+    /// The term or the log has no number left ([`Exhausted`]): no retry
+    /// helps.
+    Exhausted,
+}
+
+/// What a node has no number left for (ADR-0152 section 2): `u64::MAX` is no
+/// term and no index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exhausted {
+    /// Its next term would be `u64::MAX`: it campaigns no more.
+    Term,
+    /// Its next index would be `u64::MAX`: as a leader it appends no more.
+    Index,
+}
+
+/// The term or index after `value`, if there is one.
+const fn following(value: u64) -> Option<u64> {
+    match value.checked_add(1) {
+        Some(u64::MAX) | None => None,
+        next => next,
+    }
 }
 
 /// Why a membership change is refused ([`Core::propose_change`]).
@@ -1056,7 +1077,7 @@ impl Core {
         let (index, term) = self.propose(size, log).map_err(|error| match error {
             ProposeError::NotLeader(not_leader) => ChangeError::NotLeader(not_leader),
             ProposeError::Backpressure(limit) => ChangeError::Backpressure(limit),
-            ProposeError::TooLarge => ChangeError::Invalid,
+            ProposeError::TooLarge | ProposeError::Exhausted => ChangeError::Invalid,
         })?;
         let based = Based::new(log, self.base);
         // The errata: an entry of its own term committed first, and one
@@ -1344,7 +1365,30 @@ impl Core {
         if last.saturating_sub(self.commit) >= limits.queue {
             return Err(ProposeError::Backpressure(Backpressure::Queue));
         }
-        Ok((last.saturating_add(1), self.term_vote.term))
+        let next = following(last).ok_or(ProposeError::Exhausted)?;
+        Ok((next, self.term_vote.term))
+    }
+
+    /// What it has no number left for when the last index of its log is
+    /// `last`: the term before the index.
+    #[must_use]
+    pub const fn exhausted_after(&self, last: u64) -> Option<Exhausted> {
+        match (following(self.term_vote.term), following(last)) {
+            (None, _) => Some(Exhausted::Term),
+            (_, None) => Some(Exhausted::Index),
+            _ => None,
+        }
+    }
+
+    /// The next term, or `None` without one: the node then waits as a
+    /// follower and asks again a timeout later, for the same answer.
+    fn next_term(&mut self) -> Option<u64> {
+        let next = following(self.term_vote.term);
+        if next.is_none() {
+            self.role = Role::Follower { leader: None };
+            self.reset_timer();
+        }
+        next
     }
 
     /// The leader's own log is durable up to `index`.
@@ -1484,11 +1528,13 @@ impl Core {
     }
 
     fn pre_campaign(&mut self, log: &impl LogTerms, out: &mut impl Effects) {
+        let Some(term) = self.next_term() else {
+            return;
+        };
         self.role = Role::PreCandidate;
         self.reset_timer();
         self.clear_grants();
         self.round = self.round.wrapping_add(1);
-        let term = self.term_vote.term.saturating_add(1);
         let (last_index, last_term) = last(log);
         let message = Message::PreVote {
             term,
@@ -1504,11 +1550,14 @@ impl Core {
     }
 
     fn campaign(&mut self, log: &impl LogTerms, out: &mut impl Effects) {
+        let Some(term) = self.next_term() else {
+            return;
+        };
         self.role = Role::Candidate;
         self.reset_timer();
         self.clear_grants();
         self.term_vote = TermVote {
-            term: self.term_vote.term.saturating_add(1),
+            term,
             voted_for: Some(self.config.id),
         };
         out.persist(self.term_vote);
@@ -1643,8 +1692,11 @@ impl Core {
             peer.recent = false;
             peer.snapshot = None;
         }
-        // A no-op of the new term, so earlier-term entries can commit.
-        out.append(next, self.term_vote.term);
+        // A no-op of the new term, so earlier-term entries can commit. A log
+        // without an index for it stays as it is.
+        if following(log.last_index()).is_some() {
+            out.append(next, self.term_vote.term);
+        }
     }
 
     fn on_append(
