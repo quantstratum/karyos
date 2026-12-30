@@ -462,6 +462,8 @@ struct Device {
     often_full: bool,
     /// Behaves as [`Cable::one_by_one`] says.
     one_by_one: bool,
+    /// Behaves as [`Cable::narrow`] says.
+    narrow: bool,
     /// Behaves as [`Cable::faltering`] says.
     faltering: bool,
     /// Behaves as [`Cable::unsure`] says.
@@ -843,6 +845,14 @@ impl Cable {
         self
     }
 
+    /// This end as a device on which every endpoint after the first begins with one
+    /// free slot, and gets the others once it has sent.
+    #[must_use]
+    pub fn narrow(self) -> Self {
+        lock(&self.device.0).narrow = true;
+        self
+    }
+
     /// This end as a device whose ring and link fail for a moment. Of every five
     /// flushes of a queue the first one finds no room, if the gate permits it, and
     /// does not tell the gate. The second one finds no link and returns what it
@@ -913,13 +923,6 @@ impl Cable {
         why: End,
     ) -> Result<Progress, OpenError> {
         let progress = self.next_step(endpoint, report, why)?;
-        if let Some(leaks) = endpoint
-            .leaks
-            .as_mut()
-            .filter(|_| progress == Progress::Done)
-        {
-            leaks.items.clear();
-        }
         endpoint.stage = match (why, progress) {
             (End::Reset, Progress::Done) => Stage::Reset,
             (End::Reset, _) => Stage::Resetting,
@@ -942,6 +945,9 @@ impl Cable {
             if writer.push(entry).is_err() {
                 unsent.push_front(entry);
                 return Ok(Progress::More);
+            }
+            if let Some(leaks) = &mut endpoint.leaks {
+                leaks.items.retain(|(ticket, ..)| *ticket != entry.ticket);
             }
         }
         let mut device = lock(&self.device.0);
@@ -984,12 +990,13 @@ impl Cable {
     }
 }
 
-/// The items that a closed TX half did not send, for a defect that sends them.
+/// The items that a closed TX half did not send and that no report has returned
+/// yet, for a defect that sends them.
 #[derive(Debug)]
 struct Leaks {
     wire: Arc<Wire>,
     source: SocketAddr,
-    items: Vec<(SocketAddr, Vec<u8>)>,
+    items: Vec<(TxTicket, SocketAddr, Vec<u8>)>,
     /// What has them now.
     of: Gone,
     device: Handle,
@@ -997,7 +1004,7 @@ struct Leaks {
 
 impl Leaks {
     fn send(&mut self) {
-        for (destination, bytes) in self.items.drain(..) {
+        for (_, destination, bytes) in self.items.drain(..) {
             self.wire.carry(self.source, destination, bytes);
         }
     }
@@ -1032,7 +1039,7 @@ pub struct Endpoint {
     stage: Stage,
     /// When the reset or the retirement began.
     began: Option<u64>,
-    /// Begins without a free slot.
+    /// Begins without a free slot, or with one as [`Cable::narrow`] says.
     short: bool,
     device: Handle,
 }
@@ -1137,8 +1144,9 @@ impl Backend for Cable {
         let short = {
             let mut device = lock(&self.device.0);
             device.counts.add(&device.counts.endpoints);
+            let later = device.narrow && !device.opened.is_empty();
             device.opened.push((instance, Arc::downgrade(&inbox)));
-            device.unproven
+            device.unproven || later
         };
         let endpoint = Endpoint {
             inbox,
@@ -1440,7 +1448,7 @@ pub struct TxSeat {
     place: Place,
     wire: Arc<Wire>,
     request: EndpointRequest,
-    /// Begins without a free slot.
+    /// Begins without a free slot, or with one as [`Cable::narrow`] says.
     short: bool,
 }
 
@@ -1463,7 +1471,8 @@ impl Seat for TxSeat {
     fn open(self) -> Result<Tx, OpenError> {
         let mut free: Vec<_> = (0..u32::from(self.request.tx_slots.get())).rev().collect();
         let missing = if self.short {
-            std::mem::take(&mut free)
+            let narrow = lock(&self.place.device.0).narrow;
+            free.split_off(usize::from(narrow))
         } else {
             Vec::new()
         };
@@ -1505,7 +1514,10 @@ impl Seat for TxSeat {
             .queues
             .iter()
             .flat_map(|queue| queue.pending.iter().map(|item| (queue.destination, item)))
-            .map(|(destination, item)| (destination, item.bytes.clone()))
+            .map(|(destination, item)| {
+                let ticket = item.entry(TxItemOutcome::Unknown).ticket;
+                (ticket, destination, item.bytes.clone())
+            })
             .collect();
         let leaks = Leaks {
             wire: Arc::clone(&half.wire),
@@ -2163,7 +2175,9 @@ impl TxBackend for Tx {
         if let Some(newest) = self.queues.last_mut() {
             newest.extra = newest.extra.saturating_add(late);
         }
-        if !device.unproven {
+        if device.narrow && self.carried == 0 {
+            // It has the one slot that it began with.
+        } else if !device.unproven {
             self.free.append(&mut self.missing);
         } else if self.free.is_empty() {
             self.free.extend(self.missing.pop());
