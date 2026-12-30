@@ -148,6 +148,7 @@ fn kept_after(interfaces: [Ipv4Addr; 2], control: bool, mixed: bool, lose: impl 
         let taken = samples(&mut *drivers[1]);
         taken.iter().filter(|samples| **samples > 0).count() >= paths
     });
+    assert_eq!(b.network_solicit_endpoints().len(), usize::from(control));
     let image = b.network_image(STREAM, 12).unwrap();
     let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
     let mut lane = a

@@ -11,8 +11,8 @@
     the group to an ephemeral one. Firewalls have to let them and their replies
     through. `NetworkConfig::control_endpoint = false` puts everything back on the
     port of the group, with the fault above.
-  - Not changed: channels that name an interface or have two or more entries in
-    `paths`, unicast channels, and NAKs to a NAK control group.
+  - Not changed: channels with two or more entries in `paths`, unicast channels, and
+    NAKs to a NAK control group. A channel that names its interface does change.
   - A control endpoint that fails for good is opened again at the address it had, for
     half of `image_liveness_timeout`. The images on it wait and then go on; new ones
     wait too. If it does not come back, the images with no other path end, and new ones
