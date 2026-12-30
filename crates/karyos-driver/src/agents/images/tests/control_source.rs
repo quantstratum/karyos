@@ -468,3 +468,24 @@ fn an_exchange_is_cancelled_with_its_control_endpoint() {
     assert_eq!(challenge_endpoints(&rig).last(), Some(&new));
     nothing_astray(&rig);
 }
+
+/// A reset of the control endpoint leaves an exchange as it is: the image comes
+/// from the one CHALLENGE, or from a resend that left from the same endpoint.
+#[test]
+fn an_exchange_goes_on_over_a_reset_of_its_control_endpoint() {
+    let (mut rig, _b) = Rig::new(plain());
+    rig.until(true, |rig| !challenge_endpoints(rig).is_empty());
+    let control = rig.solicit.unwrap();
+    rig.endpoints.reset(&rig.links, control).unwrap();
+    let _ = established(&mut rig);
+    let sessions = rig.agents.receiver.role.session_counters();
+    assert_eq!(sessions.exchanges_cancelled, 0);
+    assert!(
+        challenge_endpoints(&rig)
+            .iter()
+            .all(|from| *from == control)
+    );
+    let address = at(&rig, control);
+    assert_eq!(sources(&mut rig), [address]);
+    nothing_astray(&rig);
+}

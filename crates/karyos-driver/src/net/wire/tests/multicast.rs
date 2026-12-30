@@ -559,6 +559,52 @@ fn two_publishers_on_one_group_each_bind_their_own_image() {
         ),
         (0, 0, 0)
     );
+
+    // The control endpoint of both images fails for good and comes back at its
+    // address: keys, floors and sequences go on (ADR-0154 decision 8).
+    let floors = receiver.net.as_ref().unwrap().image_floors();
+    let addresses = receiver.network_solicit_endpoints();
+    let net = receiver.net.as_mut().unwrap();
+    let old = net.solicit_endpoint_id().unwrap();
+    net.occupy_ports_on_reset();
+    let (endpoints, links) = net.endpoints_mut();
+    endpoints.reset(links, old).unwrap();
+    assert!(pump(&mut [&mut a, &mut b, &mut receiver], |drivers| {
+        drivers[2].net.as_ref().unwrap().endpoints_failed() == 1
+    }));
+    drop(receiver.net.as_mut().unwrap().take_occupied());
+    assert!(pump(&mut [&mut a, &mut b, &mut receiver], |drivers| {
+        drivers[2].network_control_recoveries().recovered == 1
+    }));
+    let probed = |driver: &EmbeddedDriver| {
+        let counters = driver.net.as_ref().unwrap().receiver_counters();
+        counters.unwrap().rttm_samples
+    };
+    let before = probed(&receiver);
+    for (_, seen) in &mut readers {
+        *seen = 0;
+    }
+    assert!(
+        deliver(
+            &mut [&mut a, &mut b, &mut receiver],
+            &mut lanes,
+            &mut readers,
+            32
+        ),
+        "not every message arrived after the recovery"
+    );
+    assert!(pump(&mut [&mut a, &mut b, &mut receiver], |drivers| {
+        probed(&*drivers[2]) >= before + 4
+    }));
+    assert_eq!(receiver.network_solicit_endpoints(), addresses);
+    let net = receiver.net.as_ref().unwrap();
+    assert_eq!(net.image_floors(), floors);
+    let counters = net.receiver_counters().unwrap();
+    assert_eq!(
+        (counters.auth_rejected, counters.images_retired),
+        (0, 0),
+        "{counters:?}"
+    );
 }
 
 /// The `group` file `key_id` of `publisher_id` at `epoch`, its secret
