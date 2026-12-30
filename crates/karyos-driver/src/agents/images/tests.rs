@@ -675,6 +675,19 @@ impl Rig {
             }
         }
         assert!(opened);
+        self.path_on(b2, setup, announce, joins);
+        b2
+    }
+
+    /// The path of [`Rig::second_path`] on the open endpoint `b2`.
+    fn path_on(
+        &mut self,
+        b2: EndpointId,
+        setup: &Setup,
+        announce: SetupAnnounce,
+        joins: Option<Lanes<u64>>,
+    ) {
+        let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
         // Its own control group (karyos#1064), sending to itself as the
         // first path's does.
         let control_group = setup.control_group.then(|| {
@@ -758,7 +771,6 @@ impl Rig {
                 self.now,
             );
         }
-        b2
     }
 
     /// Delivers the publication's ANNOUNCE again on `endpoint` and answers

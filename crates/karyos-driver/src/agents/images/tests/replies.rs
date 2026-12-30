@@ -457,8 +457,9 @@ fn a_founding_endpoint_that_is_gone_leaves_its_room() {
     // The publisher, the later path and these two: all there can be.
     let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
     let other = rig.endpoints.open(&rig.links, loopback).unwrap();
-    let new = rig.second_path(&setup, announce(setup.term_length), None);
-    for at in [rig.publisher, b2, other, new] {
+    let last = rig.endpoints.open(&rig.links, loopback).unwrap();
+    rig.agents.do_work(&mut rig.halves, rig.now).unwrap();
+    for at in [rig.publisher, b2, other, last] {
         let held = rig.agents.receiver.role.held_epoch(at);
         assert_eq!(
             held.map(|(_, local)| local),
@@ -466,6 +467,10 @@ fn a_founding_endpoint_that_is_gone_leaves_its_room() {
         );
         assert!(held.is_some(), "{at:?}");
     }
+    for _ in 0..5 {
+        rig.round(true);
+    }
+    rig.path_on(last, &setup, announce(setup.term_length), None);
     // The path of the endpoint that is gone is bound until its liveness ends.
     rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 3);
     let source = rig.endpoints.local_address(rig.publisher).unwrap();
@@ -474,7 +479,7 @@ fn a_founding_endpoint_that_is_gone_leaves_its_room() {
         slot,
         source,
         sources: vec![source; 2],
-        own: vec![new, b2],
+        own: vec![last, b2],
     };
     paths.on_groups();
     let samples = |paths: &Paths| paths.rig.agents.receiver.role.path_samples(Some(slot));
