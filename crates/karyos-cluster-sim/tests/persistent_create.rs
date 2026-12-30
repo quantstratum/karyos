@@ -502,6 +502,10 @@ fn a_leader_whose_disk_fails_answers_all_that_it_took() {
         assert_eq!(unknown, taken, "operation {more}");
         if node.stopped().is_some() {
             most = most.max(taken);
+            // The close has nothing more to say.
+            let mut out = Vec::new();
+            let _ = node.close(&mut out);
+            assert!(out.is_empty(), "operation {more}: {out:?}");
         }
     }
     assert!(most > 3, "{most}");
