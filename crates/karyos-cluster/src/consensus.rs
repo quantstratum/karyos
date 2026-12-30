@@ -389,12 +389,13 @@ pub enum ProposeError {
 }
 
 /// What a node has no number left for (ADR-0152 section 2): `u64::MAX` is no
-/// term and no index.
+/// term and no index. It does not end by waiting, nor by another start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exhausted {
     /// Its next term would be `u64::MAX`: it campaigns no more.
     Term,
-    /// Its next index would be `u64::MAX`: as a leader it appends no more.
+    /// Its next index would be `u64::MAX`: as a leader it appends no more,
+    /// and refuses each request as backpressure of its queue, for good.
     Index,
 }
 

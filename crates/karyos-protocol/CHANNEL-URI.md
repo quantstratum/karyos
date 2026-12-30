@@ -103,12 +103,12 @@ compile without its own case.
 | `guard` | ipc, udp | 1 to 64 bytes of `A-Z a-z 0-9 . _ -` |
 | `trace` | ipc, udp | `off`, `all` or `sampled:` `decimal`, at least 1 |
 | `fc` | udp | `min`, `max` or `tagged:` `decimal` (a `u64`, 0 included) |
-| `security` | udp | `trusted`, `authenticated` or `encrypted`. `authenticated` (ADR-0086, ADR-0118; owner decision D56) takes one unicast `endpoint` or a manual `destinations` list (no `group`, dynamic `control-mode` or `paths`; karyos#649) and requires `channel-key`, `pairwise-key`, `receiver-id`, `channel-id` and `publisher-id`; a list takes no guard authority; its guard authority is optional (`authority-key`, `authority-id`, `guard-id` and `guard-control` together, `follower-id` with them). `encrypted` (ADR-0114) takes one unicast `endpoint` or a manual `destinations` list (no `group`, dynamic `control-mode` or `paths`; karyos#649), `mtu` at most 1408, and requires `channel-key`, `pairwise-key`, `receiver-id`, `channel-id` and `publisher-id` |
-| `channel-key` | udp | `decimal`, 1 to 4294967295: the `key_id` of the `profile_id` 16 `channel` file; only with `security=authenticated` or `security=encrypted` |
-| `pairwise-key` | udp | `decimal`, 1 to 4294967295: the `key_id` of the receiver's `pairwise` file; only with `security=authenticated` or `security=encrypted`. With a manual `destinations` list, one per destination separated by `;`, in the list's order, none repeated (karyos#649) |
-| `receiver-id` | udp | `decimal`, 1 to 18446744073709551615: the receiver the pairwise file names; only with `security=authenticated` or `security=encrypted`. With a manual `destinations` list, one per destination separated by `;`, aligned with `pairwise-key`, none repeated (karyos#649) |
+| `security` | udp | `trusted`, `authenticated` or `encrypted`. The two protected classes take one unicast `endpoint`, a publication's manual `destinations` list (karyos#649) or a dynamic `control` channel (ADR-0130), never `paths`, and require `channel-key`, `pairwise-key`, `receiver-id`, `channel-id` and `publisher-id`; see [the keys of a protected channel](#the-keys-of-a-protected-channel). `authenticated` (ADR-0086, ADR-0118; owner decision D56) also takes a single-path multicast `group` (ADR-0129). Its guard authority is optional (`authority-key`, `authority-id`, `guard-id` and `guard-control` together, `follower-id` with them) and for a unicast `endpoint` only: the driver refuses it on every other form. `encrypted` (ADR-0114) takes no `group` and an `mtu` of at most 1408 |
+| `channel-key` | udp | `decimal`, 1 to 4294967295: the `key_id` of the channel's key file, whose purpose and `profile_id` [depend on the form](#the-keys-of-a-protected-channel); only with `security=authenticated` or `security=encrypted`. A subscription to a `group` names one key per authorised sender separated by `;`, at most 8, none repeated; a publication names its own alone (ADR-0129) |
+| `pairwise-key` | udp | `decimal`, 1 to 4294967295: the `key_id` of the receiver's `pairwise` file; only with `security=authenticated` or `security=encrypted`. [Some forms](#the-keys-of-a-protected-channel) take a list separated by `;`, at most 64, none repeated |
+| `receiver-id` | udp | `decimal`, 1 to 18446744073709551615: the receiver the pairwise file names; only with `security=authenticated` or `security=encrypted`. Where `pairwise-key` is a list, a list aligned with it, none repeated; only a subscription to a `group` with several senders repeats its own id, once per `pairwise-key` (ADR-0129) |
 | `channel-id` | udp | `decimal`, 1 to 18446744073709551615: the channel's operator-assigned identity; the `channel` file's `channel_id` must equal it (wire-key-files.md section 2.2); only with `security=authenticated` or `security=encrypted` |
-| `publisher-id` | udp | `decimal`, 1 to 18446744073709551615: the configured identity of the publishing driver; the `pairwise` file's `publisher_id` must equal it, on both sides; only with `security=authenticated` or `security=encrypted` |
+| `publisher-id` | udp | `decimal`, 1 to 18446744073709551615: the configured identity of the publishing driver; the `pairwise` file's `publisher_id` must equal it, on both sides; only with `security=authenticated` or `security=encrypted`. A subscription to a `group` names a list aligned with `channel-key`, none repeated; a publication names itself alone (ADR-0129) |
 | `authority-key` | udp | `decimal`, 1 to 4294967295: the `key_id` of the guard authority's key (`authority-signing` at the publisher, `authority-public` at the receiver); only with `security=authenticated` |
 | `authority-id` | udp | `decimal`, 1 to 18446744073709551615: the `authority_id` the authority's key file names; only with `security=authenticated` |
 | `guard-id` | udp | `decimal`, 1 to 18446744073709551615: the guard the authority serves for this publication, which its file must list; only with `security=authenticated` |
@@ -177,6 +177,27 @@ Rules between keys:
   given or defaulted, without `destinations` is a `Conflict` of
   `control-mode` and `destinations`.
 - **`interface` and `paths`** together are a `Conflict`.
+
+### The keys of a protected channel
+
+The files that `channel-key` and `pairwise-key` name depend on the form
+(ADR-0086, ADR-0114, ADR-0129). The driver checks them when it adds the
+publication or subscription; a file of another purpose or profile is refused.
+
+| Channel | Purpose of the `channel-key` file | `profile_id` of both files |
+| --- | --- | --- |
+| `authenticated`, unicast `endpoint`, `destinations` or dynamic `control` | `channel` | 1 |
+| `authenticated`, `group` | `group`, one for each sender | 1 |
+| `encrypted`, every form it takes | `channel` | 16 |
+
+What each side names:
+
+| Form | Publication | Subscription |
+| --- | --- | --- |
+| Unicast `endpoint` | One receiver | Itself |
+| Manual `destinations` (karyos#649) | One `pairwise-key` and `receiver-id` per destination, in the list's order | Refused by the driver: a receiver subscribes with its own unicast `endpoint` |
+| Dynamic `control` (ADR-0130) | Each receiver that may register | Itself |
+| `group` (ADR-0129) | Itself as the one sender, and each receiver that may take part | Each authorised sender, at most 8, and for each sender its own `pairwise-key` and its own `receiver-id` |
 
 ## 5. Rules for new keys
 

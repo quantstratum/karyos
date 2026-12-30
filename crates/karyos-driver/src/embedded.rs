@@ -326,7 +326,10 @@ pub struct DriverConfig {
     /// its oldest record and counts it. Zero keeps only the count.
     pub guard_audit_records: usize,
     /// Sender gates registered with their guards' owner at once
-    /// (`EmbeddedDriver::register_guard_sender`).
+    /// (`EmbeddedDriver::register_guard_sender`). As many again can have ended
+    /// with work that is not settled; past that no new one is registered. The driver
+    /// reserves room at its start for twice as many, and as much again for each of
+    /// `max_guards`.
     pub max_guard_senders: usize,
     /// How long, in the driver clock's unit, a sender may take to apply a
     /// close before the effective-close acknowledgement reports it overdue;
@@ -2159,7 +2162,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             guard_ack_cells: crate::guard_ack::GuardAckCells::default(),
             spin_word,
             spin_taken: false,
-            guard_senders: crate::guard_ack::GuardSenders::new(config.max_guard_senders),
+            guard_senders: crate::guard_ack::GuardSenders::new(
+                config.max_guard_senders,
+                config.max_guards,
+            )?,
             #[cfg(test)]
             guard_lane_fault: None,
             #[cfg(test)]
@@ -2183,7 +2189,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             // Last: a driver that fails to build starts no agent.
             net: network
                 .map(|(network, cells, backend, own)| {
-                    crate::net::Network::start(network, cells, backend, own)
+                    // As many senders as the driver keeps: `GuardSenders::new`, which
+                    // checked the product.
+                    let senders = config.max_guard_senders.saturating_mul(2);
+                    crate::net::Network::start((network, senders), cells, backend, own)
                 })
                 .transpose()?,
         })
@@ -2916,7 +2925,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// A managed guard's word closed (karyos#683): its streams are sealed,
     /// and its outstanding close records every sender registered before
-    /// it, pending until each acknowledges it (design §7).
+    /// it and not settled, pending until each acknowledges it or is settled
+    /// (design §7).
     pub(crate) fn managed_closed(&mut self, guard: GuardHandle) {
         self.seal_guarded_reporting(guard);
         let Ok(state) = self.guards.state(guard) else {
@@ -2925,15 +2935,21 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         let epoch = state.epoch;
         let time = self.guards.closed_since(guard, epoch).ok().flatten();
         let time = time.unwrap_or_else(|| self.clock.now());
+        self.guard_senders.refresh(&self.guards);
         let senders = self.guard_senders.registered_before(guard, epoch);
         if let Some(managed) = self.guards.managed_of(guard) {
-            managed.open_outstanding(epoch, time, &senders);
+            let ids: Vec<u64> = senders.iter().map(|(id, _)| *id).collect();
+            managed.open_outstanding(epoch, time, &ids);
+            for (id, _) in senders.iter().filter(|(_, ended)| *ended) {
+                managed.deregistered(*id);
+            }
         }
     }
 
     /// Resolves the outstanding closes whose senders acknowledged them,
-    /// applied with nothing in flight (design §7).
-    fn resolve_outstanding(&mut self) {
+    /// applied with nothing in flight, or ended and are settled (design §7).
+    pub(crate) fn resolve_outstanding(&mut self) {
+        self.guard_senders.refresh(&self.guards);
         let senders = &self.guard_senders;
         for (_, _, managed) in self.guards.managed_entries() {
             managed.resolve_outstanding(|sender, epoch| senders.effective(sender, epoch));
@@ -5546,15 +5562,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // (karyos#683).
         self.managed_duty();
         self.guard_cells.sync(&self.guards, &mut self.counters);
-        // The close acknowledgements of closed guards (M4b).
-        let clock = &mut self.clock;
-        self.guard_ack_cells.sync(
-            &self.guards,
-            &self.guard_senders,
-            &mut self.counters,
-            &mut || clock.now(),
-            self.config.guard_ack_timeout,
-        );
+        self.sync_guard_acks();
         // The conductor loop's spin time, stored by its meter on this thread.
         self.counters
             .set_conductor_spin(self.spin_word.load(std::sync::atomic::Ordering::Relaxed));
@@ -5563,6 +5571,18 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             Some(error) => Err(error),
             None => Ok(work),
         }
+    }
+
+    /// Brings the gauges of the close acknowledgements in line (M4b).
+    fn sync_guard_acks(&mut self) {
+        let clock = &mut self.clock;
+        self.guard_ack_cells.sync(
+            &self.guards,
+            &mut self.guard_senders,
+            &mut self.counters,
+            &mut || clock.now(),
+            self.config.guard_ack_timeout,
+        );
     }
 
     /// One walk per guarded stream (guards-and-abort.md, Local streams):
@@ -6265,8 +6285,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // The network journals' answers, after the images they name.
         self.serve_network_trace();
         // The guarded publications the sender refused or returned: their
-        // gates are gone, so their senders leave the close acknowledgement.
-        self.deregister_released_guards();
+        // gates are gone, so their senders ended.
+        self.end_released_guards();
         self.apply_schedule_violations();
         self.record_etf_late_reports();
         self.record_failed_halves();
@@ -6973,9 +6993,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.record_failed_halves();
         self.record_failed_endpoints();
         self.capabilities.close(&mut self.counters);
-        // The closed network released every tracked guard sender: none of
-        // them stays in a close acknowledgement.
-        shutdown.guard_senders_released = self.deregister_released_guards();
+        // The closed network released the guard senders whose gates stopped. The
+        // endpoints were reclaimed by now, so what they prove is final. It settles
+        // also those released before, by a failed agent: no later duty looks.
+        shutdown.guard_senders_released = self.end_released_guards();
+        self.resolve_outstanding();
+        self.store_managed();
+        self.sync_guard_acks();
         self.net = None;
         // The agents stopped with their hooks: no network journal stays open.
         self.close_network_tracing();
@@ -7257,25 +7281,31 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         sealed
     }
 
-    /// Deregisters the guard senders the network released (their
+    /// Ends the guard senders the network released (their
     /// publication was refused, returned or stopped with the agents);
-    /// a failure is counted. Returns how many it deregistered.
-    fn deregister_released_guards(&mut self) -> usize {
-        let mut deregistered = 0usize;
-        while let Some(id) = self
+    /// a failure is counted. All of them end before the managed closes are resolved, so
+    /// that no close is resolved by the last count of a gate that stopped. Returns how
+    /// many it ended.
+    fn end_released_guards(&mut self) -> usize {
+        let mut ended = 0usize;
+        while let Some((id, ran)) = self
             .net
             .as_mut()
             .and_then(crate::net::Network::pop_released_guard)
         {
-            if self.deregister_guard_sender(id).is_ok() {
-                if let Some(count) = deregistered.checked_add(1) {
-                    deregistered = count;
+            if self.end_guard_sender(id, true, ran).is_ok() {
+                if let Some(count) = ended.checked_add(1) {
+                    ended = count;
                 }
             } else if let Some(net) = &mut self.net {
                 net.count_guard_deregister_failure();
             }
         }
-        deregistered
+        if ended > 0 {
+            self.resolve_outstanding();
+            self.store_managed();
+        }
+        ended
     }
 
     pub(crate) fn clock_now(&mut self) -> u64 {

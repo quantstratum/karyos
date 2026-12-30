@@ -35,8 +35,8 @@
 //!   ([`ManagedGuard::record_breaches`]).
 //! - **Outstanding close and loss report** (§7, stage 2c). Every local
 //!   close keeps its senders pending until each acknowledges it; recovery
-//!   does not clear them, a deregistered sender stays pending, and a
-//!   restarted driver reports them unresolved ([`LossReport`]).
+//!   does not clear them, a deregistered sender stays pending until its work is
+//!   settled (karyos#1758), and a restarted driver reports them unresolved ([`LossReport`]).
 
 use std::sync::Arc;
 
@@ -126,7 +126,10 @@ pub const HISTORY_KEPT: usize = 256;
 /// The pending senders of a managed guard's outstanding close it keeps:
 /// past it, the oldest entry is kept and the newest dropped is counted in
 /// [`ManagedGuard::pending_dropped`].
-pub const PENDING_KEPT: usize = 64;
+///
+/// A close can concern twice the default `DriverConfig::max_guard_senders`: the live
+/// ones, and as many that ended and are not settled.
+pub const PENDING_KEPT: usize = 128;
 
 /// The rules a breach is recorded under (design §4): `N`, `W` and `θ`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +164,8 @@ pub struct Pending {
     /// The driver clock time of the close: its unknown interval starts
     /// here.
     pub since: u64,
-    /// Deregistered before it acknowledged: it stays pending.
+    /// Deregistered before it acknowledged: it stays pending until its work is
+    /// settled.
     pub deregistered: bool,
     /// Recorded by an earlier run of the driver: unresolved for good.
     pub restored: bool,
@@ -494,15 +498,14 @@ impl ManagedGuard {
     /// close applied with nothing in flight: `acked(sender, epoch)`.
     pub fn resolve_outstanding(&mut self, mut acked: impl FnMut(u64, u64) -> bool) {
         let before = self.outstanding.len();
-        self.outstanding.retain(|pending| {
-            pending.restored || pending.deregistered || !acked(pending.sender, pending.epoch)
-        });
+        self.outstanding
+            .retain(|pending| pending.restored || !acked(pending.sender, pending.epoch));
         if self.outstanding.len() != before {
             self.dirty = true;
         }
     }
 
-    /// A sender deregistered: it stays pending, marked so.
+    /// A sender deregistered: it stays pending until its work is settled, marked so.
     pub fn deregistered(&mut self, sender: u64) {
         for pending in &mut self.outstanding {
             if pending.sender == sender && !pending.restored && !pending.deregistered {

@@ -679,7 +679,7 @@ fn open_guard(driver: &mut EmbeddedDriver, name: &str) -> crate::guards::GuardHa
 
 /// A guarded network publication registers its sender gate with the
 /// guard's owner: a close becomes effective at it once the sender applied
-/// it, and its removal deregisters it.
+/// it, and stays so once it is removed (karyos#1758).
 #[test]
 fn a_guarded_network_publication_takes_part_in_the_close_acknowledgement() {
     use karyos_sys::guard::Closed;
@@ -717,14 +717,74 @@ fn a_guarded_network_publication_takes_part_in_the_close_acknowledgement() {
         driver.close_guard_ack(guard, epoch).unwrap().senders.len(),
         1
     );
-    // Removed: its gate leaves the acknowledgement.
+    let before = driver.close_guard_ack(guard, epoch).unwrap();
+    // It is not the host's to deregister.
+    let (sender, _) = before.senders[0];
+    assert_eq!(
+        driver.deregister_guard_sender(sender),
+        Err(DriverError::UnknownGuardSender {
+            sender: sender.get()
+        })
+    );
     driver.remove_aggregate(&handle).unwrap();
     until(&mut driver, |driver| {
-        driver
-            .close_guard_ack(guard, epoch)
-            .unwrap()
-            .senders
-            .is_empty()
+        driver.network_publication_state(&handle).is_none()
+    });
+    let _ = driver.do_work().unwrap();
+    assert_eq!(driver.close_guard_ack(guard, epoch).unwrap(), before);
+    assert_eq!(driver.reopen_guard(guard, epoch, 3), Ok(epoch + 1));
+    let _ = driver.close_guard(guard, 4).unwrap();
+    let next = driver.close_guard_ack(guard, epoch + 2).unwrap();
+    assert_eq!(next.senders, [], "it was settled before this one");
+}
+
+/// Without room for its sender a publication is refused, and so is the next
+/// incarnation of one: its lanes keep their frontier, and a later call finds the
+/// room (karyos#1758).
+#[test]
+fn a_reincarnation_without_room_can_be_tried_again() {
+    let mut network = driver().config.network.unwrap();
+    network.agents.sessions.alias_quarantine = 20_000_000;
+    let mut driver = EmbeddedDriver::with_config(DriverConfig {
+        max_guard_senders: 1,
+        network: Some(network),
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    let guard = open_guard(&mut driver, "net");
+    let socket = receiver();
+    let destination = Destination::Unicast(socket.local_addr().unwrap());
+    let handle = guarded_pair(&mut driver, guard, destination).unwrap();
+    until(&mut driver, |driver| {
+        driver.network_publication_state(&handle) == Some(NetworkPublicationState::Active)
+    });
+    let lane = handle.lane(Lane::ZERO).unwrap();
+    let _ = driver.close_guard(guard, 2).unwrap();
+    until(&mut driver, |driver| {
+        driver.close_guard_ack(guard, 3).unwrap().effective() == Some(true)
+    });
+    assert_eq!(driver.reopen_guard(guard, 3, 3), Ok(4));
+    // The room is taken while the old session leaves.
+    let mut taken = None;
+    until(&mut driver, |driver| {
+        if taken.is_none() {
+            taken = driver.register_guard_sender(guard).ok();
+        }
+        match driver.publication(lane) {
+            Err(DriverError::QuarantinedAlias { .. } | DriverError::GuardSealed { .. }) => false,
+            Err(DriverError::TooManyGuardSenders) => true,
+            other => panic!("{other:?}"),
+        }
+    });
+    assert!(matches!(
+        driver.publication(lane),
+        Err(DriverError::TooManyGuardSenders)
+    ));
+    let (sender, _) = taken.unwrap();
+    driver.deregister_guard_sender(sender).unwrap();
+    until(&mut driver, |driver| driver.publication(lane).is_ok());
+    until(&mut driver, |driver| {
+        driver.network_publication_state(&handle) == Some(NetworkPublicationState::Active)
     });
 }
 
@@ -1071,12 +1131,30 @@ fn closing_the_network_releases_its_guard_senders() {
     );
 }
 
-/// #303 review P2: a failed agent (DN-9) never answers again, so the
-/// guard senders of the publications it held are deregistered at once.
+/// A failed agent (DN-9) never answers again, and nobody knows what it had in
+/// flight: a close waits until the endpoints of its publications are gone, which
+/// the close of the network makes them (karyos#1758). What its gate told before is not
+/// trusted then, also when the close was `applied` with nothing in flight.
 #[test]
-fn a_failed_agent_releases_its_guard_senders() {
-    use karyos_sys::guard::Closed;
+fn a_failed_agent_holds_the_close_until_its_endpoints_are_gone() {
+    for applied in [false, true] {
+        fail_the_agent(applied);
+    }
+}
 
+fn fail_the_agent(applied: bool) {
+    use karyos_sys::counters::CellRead;
+
+    // The gauge of the effective senders. Only one guard exists.
+    let gauge = |driver: &EmbeddedDriver| {
+        let reader = driver.counters();
+        (0..reader.capacity()).find_map(|index| match reader.read(index) {
+            CellRead::Allocated {
+                metadata, value, ..
+            } if metadata.label() == b"guard senders applied" => Some(value),
+            _ => None,
+        })
+    };
     let mut driver = driver();
     let guard = open_guard(&mut driver, "net");
     let socket = receiver();
@@ -1085,6 +1163,15 @@ fn a_failed_agent_releases_its_guard_senders() {
     until(&mut driver, |driver| {
         driver.network_publication_state(&handle) == Some(NetworkPublicationState::Active)
     });
+    let effective = |driver: &mut EmbeddedDriver| {
+        let ack = driver.close_guard_ack(guard, 3).unwrap();
+        assert_eq!(ack.senders.len(), 1);
+        ack.effective()
+    };
+    if applied {
+        let _ = driver.close_guard(guard, 2).unwrap();
+        until(&mut driver, |driver| effective(driver) == Some(true));
+    }
     driver
         .net
         .as_ref()
@@ -1097,17 +1184,102 @@ fn a_failed_agent_releases_its_guard_senders() {
         driver.do_work(),
         Err(DriverError::NetworkAgent { .. })
     ));
-    let Closed::Now { epoch } = driver.close_guard(guard, 2).unwrap() else {
+    if !applied {
+        let _ = driver.close_guard(guard, 2).unwrap();
+    }
+    for _ in 0..3 {
+        assert!(driver.do_work().is_err());
+        assert_eq!(effective(&mut driver), Some(false), "{applied}");
+        assert_eq!(gauge(&driver), Some(0), "{applied}");
+    }
+    assert_eq!(driver.net.as_ref().unwrap().guard_release_counts(), (0, 0));
+    let shutdown = driver.close_network().unwrap();
+    assert_eq!(shutdown.endpoints_dropped, 0, "{shutdown:?}");
+    let gauge = gauge(&driver);
+    assert_eq!(effective(&mut driver), Some(true), "{applied}");
+    assert_eq!(gauge, Some(1), "{applied}: no later duty brings it in line");
+}
+
+/// The rings of a shared runner outlive its failure, so the driver still takes a
+/// guarded publication after it has released all the guard senders. That one is
+/// released too, and its close settles with the network (karyos#1758).
+#[test]
+fn a_guard_sender_added_after_the_agents_failed_is_released() {
+    use karyos_sys::guard::Closed;
+
+    let mut driver = driver();
+    let first = open_guard(&mut driver, "first");
+    let late = open_guard(&mut driver, "late");
+    let socket = receiver();
+    let there = channel(Destination::Unicast(socket.local_addr().unwrap()));
+    let add = |driver: &mut EmbeddedDriver, stream, guard| {
+        let mut config = aggregate(stream, 1);
+        config.stream.buffer.spare_slots = 4;
+        let guarded = crate::net::NetworkGuard {
+            guard,
+            messages: 4,
+            rate: None,
+        };
+        driver
+            .add_guarded_network_publication(config, &there, guarded)
+            .unwrap()
+    };
+    let handle = add(&mut driver, 10, first);
+    until(&mut driver, |driver| {
+        driver.network_publication_state(&handle) == Some(NetworkPublicationState::Active)
+    });
+    let links = driver.net.as_ref().unwrap().links();
+    let panics = |_reply| crate::agents::AgentCommand::Panic;
+    links.sender.post(panics).unwrap();
+    assert!(driver.do_work().is_err());
+    assert!(driver.do_work().is_err());
+    let live = |driver: &EmbeddedDriver| {
+        let publications = &driver.net.as_ref().unwrap().publications;
+        publications
+            .iter()
+            .filter(|entry| entry.guard_sender.is_some())
+            .count()
+    };
+    assert_eq!(live(&driver), 0);
+
+    let _ = add(&mut driver, 11, late);
+    assert_eq!(live(&driver), 1);
+    assert!(driver.do_work().is_err());
+    assert_eq!(live(&driver), 0, "released in the next cycle");
+
+    let Closed::Now { epoch } = driver.close_guard(late, 2).unwrap() else {
         panic!("not closed");
     };
-    assert!(
-        driver
-            .close_guard_ack(guard, epoch)
-            .unwrap()
-            .senders
-            .is_empty()
-    );
-    assert_eq!(driver.net.as_ref().unwrap().guard_release_counts(), (0, 0));
+    let effective = |driver: &mut EmbeddedDriver| {
+        let ack = driver.close_guard_ack(late, epoch).unwrap();
+        assert_eq!(ack.senders.len(), 1);
+        ack.effective()
+    };
+    assert_eq!(effective(&mut driver), Some(false));
+    let _ = driver.close_network().unwrap();
+    assert_eq!(effective(&mut driver), Some(true));
+}
+
+/// The sender has a place for every part of all the guard senders that the driver can
+/// keep, however few publications it serves (karyos#1758).
+#[test]
+fn the_sender_has_room_for_the_ends_of_all_guard_senders() {
+    let mut network = NetworkConfig {
+        threading: ThreadingMode::Shared,
+        ..NetworkConfig::default()
+    };
+    network.agents.publications = 1;
+    let mut driver = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(network),
+        max_guard_senders: 5,
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    let crate::net::Agents::Shared(agents) = &driver.net.as_mut().unwrap().agents else {
+        panic!("a shared runner");
+    };
+    let kept = 2 * 5;
+    assert!(agents.sender.room_for_ends() >= kept * crate::agents::ended::PARTS);
 }
 
 /// #303 review P3: a guard that lane 1 refuses after lane 0 was guarded

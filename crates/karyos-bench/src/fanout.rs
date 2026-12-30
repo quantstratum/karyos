@@ -48,7 +48,9 @@
 //! The times of the sender are those of a clock on the wall, so whatever takes its
 //! processor away is in them. Its processor time and the processors that each thread
 //! may run on are recorded, and [`Config::sender_cpu`] and
-//! [`Config::receiver_cpus`] pin the threads.
+//! [`Config::receiver_cpus`] pin the threads. A run with all of them pinned counts if
+//! others left its processors and their siblings alone, and another one if they left
+//! the whole host alone (`quiet.rs`).
 //!
 //! The times come from `probe.rs`, a backend around the sockets one, so the driver
 //! is not changed for them. Its own cost is in every number and is the same for two
@@ -428,7 +430,7 @@ pub struct Outcome {
     pub close: Option<Close>,
     /// What went wrong in the run.
     pub faults: Vec<String>,
-    /// What others used of the host in the interval.
+    /// What others used of the processors of the run, or of the host, in the interval.
     pub others: Option<quiet::Busy>,
 }
 
@@ -451,8 +453,11 @@ impl Outcome {
                 MIN_MEASURED.as_secs()
             ));
         }
-        match self.others {
+        match &self.others {
             Some(busy) if busy.quiet() => {}
+            Some(busy) if busy.steal_ticks > 0 => {
+                why.push("a hypervisor took time of the host".to_string());
+            }
             Some(_) => why.push("the host was not quiet".to_string()),
             None => why.push("whether the host was quiet is not known".to_string()),
         }
@@ -513,7 +518,7 @@ impl Outcome {
                 close.queued, close.applied, close.effective, close.late
             ));
         }
-        if let Some(busy) = self.others {
+        if let Some(busy) = &self.others {
             out.push_str(&format!("  {busy}\n"));
         }
         let rejected = self.rejected();
@@ -529,15 +534,19 @@ impl Outcome {
         out
     }
 
-    /// The record, one JSON line that [`crate::report::field`] reads. A figure
+    /// The record of this run in the round `round` of a comparison, one JSON line that
+    /// [`crate::report::field`] reads. A figure
     /// without a sample is left out. The names are those of `compare::names`, where
     /// the comparison looks for each.
     #[must_use]
-    pub fn line(&self, labels: &Labels) -> String {
+    pub fn line(&self, labels: &Labels, round: u64) -> String {
         let config = &self.config;
+        let number =
+            |known: Option<u64>| known.map_or_else(|| "null".to_string(), |all| all.to_string());
         let mut fields = vec![
             format!("\"kind\":\"{}\"", config.kind.name()),
             format!("\"run\":\"{}\"", self.run),
+            format!("\"round\":{round}"),
             format!("\"commit\":\"{COMMIT}\""),
             format!("\"destinations\":{}", config.destinations),
             format!("\"message\":{}", config.message),
@@ -548,6 +557,10 @@ impl Outcome {
             format!("\"receiver_threads\":{}", config.receiver_threads),
             format!("\"sender_cpus\":\"{}\"", self.sender_cpus),
             format!("\"receiver_cpus\":\"{}\"", self.receiver_cpus),
+            format!(
+                "\"others_on\":\"{}\"",
+                self.others.as_ref().map_or("unknown", |busy| &busy.on)
+            ),
             format!("\"host\":\"{}\"", labels.host),
             format!("\"cpu\":\"{}\"", labels.cpu),
             format!("\"os\":\"{}\"", labels.os),
@@ -564,11 +577,7 @@ impl Outcome {
             format!("\"cycles_worked_ns\":{}", self.duty.worked_ns),
             format!("\"cycles_idle\":{}", self.duty.idle),
             format!("\"cycles_idle_ns\":{}", self.duty.idle_ns),
-            format!(
-                "\"sender_cpu_ns\":{}",
-                self.sender_cpu_ns
-                    .map_or_else(|| "null".to_string(), |used| used.to_string())
-            ),
+            format!("\"sender_cpu_ns\":{}", number(self.sender_cpu_ns)),
         ];
         for (name, unit, quantiles) in [
             ("copy", "ps", self.copy),
@@ -590,15 +599,19 @@ impl Outcome {
             fields.push(format!("\"close_effective_ns\":{}", close.effective));
             fields.push(format!("\"close_late_copies\":{}", close.late));
         }
-        if let Some(busy) = self.others {
+        if let Some(busy) = &self.others {
             for (name, percent) in [
                 ("counted", busy.counted),
+                ("host", busy.host),
                 ("system", busy.system),
-                ("steal", busy.steal),
                 ("interrupts", busy.interrupts),
             ] {
                 fields.push(format!("\"others_{name}_percent\":{percent:.1}"));
             }
+            let [hard, soft] = busy.taken.map(number);
+            fields.push(format!("\"steal_ticks\":{}", busy.steal_ticks));
+            fields.push(format!("\"interrupts\":{hard}"));
+            fields.push(format!("\"soft_interrupts\":{soft}"));
         }
         let rejected: Vec<String> = self
             .rejected()
@@ -1084,7 +1097,7 @@ fn run_here(config: &Config, trial: Trial) -> Result<Outcome, BenchError> {
     };
 
     let warmed = run.phase(0..warm, false)?;
-    let watch = quiet::Watch::start();
+    let watch = quiet::Watch::start(config);
     let used = place::used();
     let begin = nanos(epoch);
     let whole = warmed && run.phase(warm..total, true)?;
@@ -1246,10 +1259,13 @@ mod tests {
         let some = Quantiles::of([1]);
         let quiet = |counted| {
             Some(quiet::Busy {
+                on: quiet::HOST.to_string(),
                 counted,
+                host: counted,
                 system: 0.0,
-                steal: 0.0,
                 interrupts: 50.0,
+                steal_ticks: 0,
+                taken: [Some(5), None],
             })
         };
         let good = Outcome {
@@ -1273,7 +1289,7 @@ mod tests {
             },
             sender_cpu_ns: None,
             sender_cpus: "0-3,8".to_string(),
-            receiver_cpus: "0-3,8|1".to_string(),
+            receiver_cpus: "0-3,8".to_string(),
             spread: some,
             last: some,
             datagrams_per_second: 1.0,
@@ -1287,12 +1303,12 @@ mod tests {
             ..Labels::detect()
         };
         let told = |outcome: &Outcome| {
-            let line = outcome.line(&labels);
+            let line = outcome.line(&labels, 1);
             let field = |name| crate::report::field(&line, name);
             let counts = field("counts") == Some("true");
             assert_eq!(counts, outcome.counts(), "{line}");
             assert_eq!(counts, field("rejected") == Some(""), "{line}");
-            assert_eq!(field("receiver_cpus"), Some("0-3,8|1"), "{line}");
+            assert_eq!(field("receiver_cpus"), Some("0-3,8"), "{line}");
             assert_eq!(!counts, outcome.text(&labels).contains("DOES NOT COUNT"));
             // The comparison reads what is written here. This binary is a build for
             // tests, and its sources may have changed.
@@ -1347,6 +1363,13 @@ mod tests {
             },
             Outcome {
                 others: quiet(quiet::LIMIT_PERCENT + 0.1),
+                ..good.clone()
+            },
+            Outcome {
+                others: quiet(0.0).map(|busy| quiet::Busy {
+                    steal_ticks: 1,
+                    ..busy
+                }),
                 ..good
             },
         ] {
@@ -1432,7 +1455,7 @@ mod tests {
             let expected = format!("destination 0 got {got} of 220 messages");
             assert!(faults.contains(&expected), "{lose}: {faults}");
             assert_eq!(faults.contains("stalled"), stalls, "{lose}: {faults}");
-            let line = outcome.line(&labels);
+            let line = outcome.line(&labels, 1);
             assert_eq!(crate::report::field(&line, "counts"), Some("false"));
             assert!(line.contains(&expected), "{line}");
         }

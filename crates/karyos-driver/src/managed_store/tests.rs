@@ -100,6 +100,49 @@ fn a_malformed_or_oversized_state_is_unreadable_never_empty() {
     );
 }
 
+/// The widest state that a guard keeps, every number with all its digits, is
+/// stored and reads back. A close can concern twice the default live senders.
+#[test]
+fn the_widest_state_fits_its_file() {
+    use crate::managed::{HISTORY_KEPT, PENDING_KEPT};
+
+    let durable = Durable {
+        disabled: true,
+        breaches: vec![(u128::MAX, u64::MAX); HISTORY_KEPT],
+        pending: vec![(u64::MAX, u64::MAX, u64::MAX); PENDING_KEPT],
+        pending_dropped: u64::MAX,
+    };
+    assert_eq!(PENDING_KEPT, 128);
+    assert_eq!(render(&durable).len(), 24_768);
+    let mut store = ManagedFiles::new(Mem::default());
+    store.store("g", &durable).unwrap();
+    assert_eq!(store.load("g").unwrap(), Some(durable));
+}
+
+/// The files of earlier builds are read: the first format has no count of the
+/// senders dropped, and the second one does.
+#[test]
+fn the_files_of_earlier_builds_are_read() {
+    let mem = Mem::default();
+    let boot = "000000000000000000000000000000ab";
+    for (format, dropped, pending_dropped) in [("v1", "", 0), ("v2", "dropped=6\n", 6)] {
+        let text = format!(
+            "karyos-managed-guard-{format}\ndisabled=1\n{dropped}\
+             breach={boot}:10\npending=4:3:77\npending=5:3:78\n"
+        );
+        let name = file_name("g").unwrap();
+        mem.files.lock().unwrap().insert(name, text.into_bytes());
+        let read = ManagedFiles::new(mem.clone()).load("g").unwrap();
+        let expected = Durable {
+            disabled: true,
+            breaches: vec![(0xab, 10)],
+            pending: vec![(4, 3, 77), (5, 3, 78)],
+            pending_dropped,
+        };
+        assert_eq!(read, Some(expected), "{format}");
+    }
+}
+
 static HOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn host() -> u64 {
     HOST.load(std::sync::atomic::Ordering::Relaxed)
@@ -757,4 +800,208 @@ fn the_hosts_boot_id_is_its_files_number_and_unknown_without_one() {
         assert!(stated.is_some(), "Linux states a boot id");
         assert_ne!(boot, 0);
     }
+}
+
+/// A driver that stores in `mem`, with as many active network `publications` behind the
+/// open managed guard `g`.
+#[cfg(target_os = "linux")]
+fn network_driver(
+    mem: &Mem,
+    threading: crate::agents::ThreadingMode,
+    publications: i32,
+) -> (EmbeddedDriver, crate::guards::GuardHandle) {
+    use karyos_protocol::channel::{Destination, Interface, Security, UdpConfig};
+    use karyos_sys::log_buffer::{LogBufferConfig, LossPolicy, PublicationMode};
+    use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
+
+    use crate::embedded::{AggregateConfig, DriverConfig, StreamConfig};
+    use crate::net::{NetworkConfig, NetworkGuard, NetworkPublicationState};
+
+    REVIEW.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let mut driver = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(NetworkConfig {
+            threading,
+            ..NetworkConfig::default()
+        }),
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    driver.set_host_clock(review_host);
+    driver.set_managed_store(Box::new(ManagedFiles::new(mem.clone())));
+    let guard = driver.add_managed_guard("g").unwrap();
+    open_managed(&mut driver, guard, 1 << 63 | 1);
+    let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let socket = std::net::UdpSocket::bind((loopback, 0)).unwrap();
+    let aggregate = |stream_id| AggregateConfig {
+        stream: StreamConfig {
+            buffer: LogBufferConfig {
+                term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                spare_slots: 4,
+                max_subscribers: 4,
+                mtu: DEFAULT_MTU,
+                max_reserved: MIN_TERM_LENGTH / 8,
+                initial_term_id: karyos_sys::term::TermId::new(7),
+                lane: karyos_sys::frame::Lane::ZERO,
+                session_id: 1,
+                stream_id,
+                claim_deadline: 100,
+                publication: PublicationMode::Exclusive,
+                schedule_capacity: 0,
+            },
+            allow_unconnected: true,
+            on_required_loss: LossPolicy::Hold,
+            conflation: None,
+        },
+        quanta: vec![u64::from(DEFAULT_MTU) * 4],
+    };
+    let channel = UdpConfig {
+        retransmit_window: None,
+        nak_control: Vec::new(),
+        linger: None,
+        path_skew: None,
+        destination: Destination::Unicast(socket.local_addr().unwrap()),
+        interface: Some(Interface::Address(loopback)),
+        paths: Vec::new(),
+        reliable: true,
+        flow_control: None,
+        security: Security::Trusted,
+        etf: None,
+    };
+    let guarded = NetworkGuard {
+        guard,
+        messages: 2,
+        rate: None,
+    };
+    for stream_id in 10..10 + publications {
+        let publication = driver
+            .add_guarded_network_publication(aggregate(stream_id), &channel, guarded)
+            .unwrap();
+        let active = (0..3_000).any(|_| {
+            let _ = driver.do_work().unwrap();
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            driver.network_publication_state(&publication) == Some(NetworkPublicationState::Active)
+        });
+        assert!(active);
+    }
+    (driver, guard)
+}
+
+/// The sender agent of `driver` fails.
+#[cfg(target_os = "linux")]
+fn fail_the_sender(driver: &mut EmbeddedDriver) {
+    let links = driver.net.as_ref().unwrap().links();
+    let panics = |_reply| crate::agents::AgentCommand::Panic;
+    links.sender.post(panics).unwrap();
+    assert!(driver.do_work().is_err());
+}
+
+/// The record of a managed close is history: resolved by a live sender, it stays so when
+/// the sender agent fails later. The acknowledgement answers for now, and goes back to
+/// not effective (karyos#1758).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_resolved_managed_close_stays_resolved_after_a_failed_agent() {
+    let mem = Mem::default();
+    let (mut driver, guard) = network_driver(&mem, crate::agents::ThreadingMode::Shared, 1);
+    let closed = remote_close(&mut driver, guard);
+    assert_eq!(stored_pending(&mem).len(), 1);
+    let resolved = (0..3_000).any(|_| {
+        let _ = driver.do_work().unwrap();
+        std::thread::sleep(std::time::Duration::from_micros(200));
+        stored_pending(&mem).is_empty()
+    });
+    assert!(resolved);
+    let effective = |driver: &mut EmbeddedDriver| {
+        let ack = driver.close_guard_ack(guard, closed).unwrap();
+        assert_eq!(ack.senders.len(), 1, "{ack:?}");
+        ack.effective()
+    };
+    assert_eq!(effective(&mut driver), Some(true));
+
+    fail_the_sender(&mut driver);
+    for _ in 0..3 {
+        assert!(driver.do_work().is_err());
+        assert_eq!(effective(&mut driver), Some(false));
+        let report = driver.managed_loss_report(guard).unwrap();
+        assert!(report.pending.is_empty(), "{report:?}");
+        assert_eq!(stored_pending(&mem), []);
+    }
+    let _ = driver.close_network().unwrap();
+    assert_eq!(effective(&mut driver), Some(true));
+    assert_eq!(stored_pending(&mem), []);
+}
+
+/// The receiver failed, and then the sender, on its own thread, with a managed close
+/// pending on two publications. Both had applied it, but no duty had resolved it before
+/// the failure. All of them end before the record is looked at, so none is resolved by
+/// the last count of a gate that stopped (karyos#1758).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_sender_ends_all_its_guard_senders_before_a_close_is_resolved() {
+    let mem = Mem::default();
+    let threading = crate::agents::ThreadingMode::Dedicated;
+    let (mut driver, guard) = network_driver(&mem, threading, 2);
+    let eventually = |done: &mut dyn FnMut() -> bool| {
+        (0..40_000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+            done()
+        })
+    };
+    let panics = |_reply| crate::agents::AgentCommand::Panic;
+    let links = driver.net.as_ref().unwrap().links();
+    links.receiver.post(panics).unwrap();
+    assert!(eventually(&mut || driver.do_work().is_err()));
+    let closed = remote_close(&mut driver, guard);
+    assert_eq!(stored_pending(&mem).len(), 2);
+    // No duty from here to the failure: the close is applied, and still pending.
+    assert!(eventually(&mut || {
+        let ack = driver.close_guard_ack(guard, closed).unwrap();
+        assert_eq!(ack.senders.len(), 2, "{ack:?}");
+        ack.effective() == Some(true)
+    }));
+    let net = driver.net.as_ref().unwrap();
+    net.links().sender.post(panics).unwrap();
+    assert!(eventually(&mut || net.gates_stopped()));
+
+    for _ in 0..3 {
+        assert!(driver.do_work().is_err());
+        assert_eq!(stored_pending(&mem).len(), 2);
+        let ack = driver.close_guard_ack(guard, closed).unwrap();
+        assert_eq!(ack.effective(), Some(false), "{ack:?}");
+    }
+    assert_eq!(driver.net.as_ref().unwrap().guard_release_counts(), (0, 0));
+    let shutdown = driver.close_network().unwrap();
+    assert_eq!(shutdown.guard_senders_released, 0, "released before");
+    assert_eq!(stored_pending(&mem), []);
+}
+
+/// The sender agent fails with a managed close pending on its publication. The stop
+/// proves the work over, also when it is not the one that releases the sender, and
+/// stores that: a restart finds nothing pending (karyos#1758).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_after_a_failed_agent_stores_the_settled_close() {
+    let mem = Mem::default();
+    let (mut driver, guard) = network_driver(&mem, crate::agents::ThreadingMode::Shared, 1);
+    fail_the_sender(&mut driver);
+    let closed = remote_close(&mut driver, guard);
+    // The duty releases the sender, long before the stop.
+    assert!(driver.do_work().is_err());
+    let [(_, epoch)] = stored_pending(&mem)[..] else {
+        panic!("one sender pending");
+    };
+    assert_eq!(epoch, closed);
+
+    let shutdown = driver.close_network().unwrap();
+    assert_eq!(shutdown.guard_senders_released, 0, "it was released before");
+    assert_eq!(shutdown.endpoints_dropped, 0);
+    assert_eq!(stored_pending(&mem), []);
+    drop(driver);
+
+    let mut restarted = new_driver();
+    restarted.set_host_clock(review_host);
+    restarted.set_managed_store(Box::new(ManagedFiles::new(mem)));
+    let guard = restarted.add_managed_guard("g").unwrap();
+    let report = restarted.managed_loss_report(guard).unwrap();
+    assert!(report.pending.is_empty(), "{report:?}");
 }

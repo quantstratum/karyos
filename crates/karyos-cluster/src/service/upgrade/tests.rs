@@ -947,3 +947,20 @@ fn test_an_entry_that_stops_at_the_activation_index_changes_no_version() {
     );
     assert!(container.service().seen.is_empty(), "no on_configuration");
 }
+
+#[test]
+fn the_largest_version_state_has_everything_pending() {
+    let versions = Versions {
+        active: ActiveVersion::new(2, 1),
+        configured: true,
+        pending: Some(Pending {
+            version: ActiveVersion::new(3, 2),
+            at: 7,
+            configuration: vec![0xaa; MAX_CONFIGURATION],
+        }),
+        stop: Some(Stop { at: 9, resume: 4 }),
+    };
+    let mut out = Vec::new();
+    versions.encode(&mut out);
+    assert_eq!(out.len() as u64, LARGEST_VERSION_STATE);
+}

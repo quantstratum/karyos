@@ -82,11 +82,12 @@ pub(crate) trait Host {
     fn check(&mut self, timer: &Self::Timer) -> ClockNotice;
 }
 
-/// The clocks of this host.
+/// The clocks of this host. Under Miri they give no evidence, as off Linux:
+/// its isolation ends the process at the first reading of the realtime clock.
 #[derive(Debug, Default)]
 pub(crate) struct SystemHost;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 impl Host for SystemHost {
     type Timer = karyos_sys::clock_notice::ClockSetTimer;
     const SUPPORTED: bool = true;
@@ -104,7 +105,7 @@ impl Host for SystemHost {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), miri))]
 impl Host for SystemHost {
     type Timer = ();
     const SUPPORTED: bool = false;

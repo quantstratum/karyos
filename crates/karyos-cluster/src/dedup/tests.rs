@@ -830,3 +830,24 @@ fn a_section_past_the_budget_is_refused_before_allocating() {
         }))
     );
 }
+
+/// Every window full of the longest replies is the largest table, to the
+/// byte.
+#[test]
+fn the_largest_encoded_table_is_a_full_one() {
+    let mut table = table();
+    for client in 0..4 {
+        table.register(client + 7, client + 1, 0).unwrap();
+        for sequence in 0..3 {
+            let request = Request::new(client + 7, client + 1, sequence, 0);
+            run(&mut table, request, 1, &[9; 8]);
+        }
+    }
+    let largest = small().largest_encoded().unwrap();
+    assert_eq!(table.encode().len() as u64, largest);
+    let widest = small()
+        .with_sessions(u32::MAX)
+        .with_window(u32::MAX)
+        .with_response_bytes(u32::MAX);
+    assert_eq!(widest.largest_encoded(), None);
+}

@@ -82,7 +82,7 @@ fn one_receiver_without_a_list_runs_with_and_without_a_guard() {
 fn a_record_can_be_read_back() {
     let labels = Labels::detect();
     let outcome = whole(&short(Kind::Guarded, 1));
-    let line = outcome.line(&labels);
+    let line = outcome.line(&labels, 1);
     for (name, value) in [
         ("kind", "guarded"),
         ("destinations", "1"),

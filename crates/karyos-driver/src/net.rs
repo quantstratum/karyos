@@ -343,8 +343,8 @@ pub struct NetworkShutdown<T: StreamTerms = HeapTerms, B: Backend = DefaultBacke
     pub late: Vec<LateAgent<B, T>>,
     /// Whether every agent that was handed back saw its stop flag.
     pub agents_stopped: bool,
-    /// Guard senders of network publications deregistered with the close,
-    /// so no guard close waits on them.
+    /// Guard senders of network publications that ended with the close. A guard
+    /// close waits only for those whose endpoints were not retired whole.
     pub guard_senders_released: usize,
 }
 
@@ -1261,19 +1261,20 @@ impl ScheduleViolations {
     }
 }
 
-/// Guard senders released for the conductor to deregister: at most one
+/// Guard senders released for the conductor to end: at most one
 /// per tracked publication (allocated at start). One past that is dropped
 /// and counted, which the allocation makes unreachable.
 #[derive(Debug)]
 struct ReleasedGuards {
-    ids: Vec<crate::guard_ack::GuardSenderId>,
+    /// Each with whether its gate ever ran.
+    ids: Vec<(crate::guard_ack::GuardSenderId, bool)>,
     dropped: u64,
 }
 
 impl ReleasedGuards {
-    fn push(&mut self, id: crate::guard_ack::GuardSenderId) {
+    fn push(&mut self, id: crate::guard_ack::GuardSenderId, ran: bool) {
         if self.ids.len() < self.ids.capacity() {
-            self.ids.push(id);
+            self.ids.push((id, ran));
         } else {
             if let Some(count) = self.dropped.checked_add(1) {
                 self.dropped = count;
@@ -1355,6 +1356,10 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     failed: Option<AgentKind>,
     /// It is not in the error log yet ([`Self::take_agent_failure`]).
     failure_unlogged: bool,
+    /// The gates stopped and the guard sender of every publication was released. One
+    /// that is added clears it: the rings of a shared runner still take an add after a
+    /// failure.
+    guards_released: bool,
     /// The backend said that nothing is left to serve, reported once.
     ended: bool,
     /// `max_destinations` (MD-6; karyos#889), from the agents' settings.
@@ -1548,7 +1553,8 @@ impl<T: StreamTerms> Network<T> {
 
 impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// The agents of `config`, started in its threading mode (control
-    /// path, at driver start).
+    /// path, at driver start). The driver keeps at most `guard_senders` senders of
+    /// its guards, live or ended.
     ///
     /// # Errors
     ///
@@ -1558,7 +1564,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// invalid timed streams ([`NetworkStreamDefaults::timed`]);
     /// [`DriverError::NetworkStart`] when a thread cannot start.
     pub(crate) fn start(
-        config: &NetworkConfig,
+        (config, guard_senders): (&NetworkConfig, usize),
         cells: (AgentCells, AgentCells),
         backend: B,
         backend_cells: BackendCells,
@@ -1586,6 +1592,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 AgentError::MaxDestinations { value } => DriverError::MaxDestinations { value },
                 _ => DriverError::InvalidConfig,
             })?;
+        agents
+            .reserve_ends(guard_senders)
+            .map_err(|_| DriverError::InvalidConfig)?;
         // Each agent writes its own cells from its first cycle (M2).
         agents.attach_cells(cells.0, cells.1);
         let shared_halves = crate::agents::NetworkHalves::for_agents(&agents);
@@ -1606,6 +1615,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             agents,
             failed: None,
             failure_unlogged: false,
+            guards_released: false,
             ended: false,
             max_destinations: config.agents.max_destinations,
             receiver_bindings: config.agents.receiver_bindings,
@@ -4179,6 +4189,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             return Err(DriverError::NetworkBusy);
         }
         self.compare_paths = true;
+        self.guards_released = false;
         self.publications.push(NetPublication {
             registration,
             endpoint,
@@ -4396,8 +4407,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.schedule_violations.drop_one();
     }
 
-    /// A released guard sender to deregister, each once.
-    pub(crate) fn pop_released_guard(&mut self) -> Option<crate::guard_ack::GuardSenderId> {
+    /// A released guard sender to end, each once, and whether its gate ever ran.
+    pub(crate) fn pop_released_guard(&mut self) -> Option<(crate::guard_ack::GuardSenderId, bool)> {
         self.released_guards.ids.pop()
     }
 
@@ -4988,7 +4999,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// The part of [`Self::duty`] before the backend's.
     fn cycle(&mut self, now: u64, lanes: &mut LaneSource<'_>) -> Result<u32, DriverError> {
         if let Some(agent) = self.failed {
-            // The other agent can run on, on its own thread.
+            // The other agent can run on, on its own thread, and fail later.
+            if !self.guards_released {
+                self.release_guard_senders(self.gates_stopped());
+            }
             self.read_failed_halves();
             // A channel can still be removed.
             self.refresh_paths();
@@ -5019,27 +5033,19 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let (received, sent) = match work {
             Ok(work) => work,
             Err(agent) => {
-                // A failed agent never answers again (DN-9): every tracked
-                // guard sender is released, so no close waits on it. The
-                // gates stopped only with the sender: a shared thread runs
-                // neither agent again, while a dedicated sender thread runs
-                // on after a receiver failure (#381 review P1). A thread
-                // reads FAILED with Acquire, after its gate's last store.
-                let gates_stopped = match &self.agents {
-                    Agents::Threads(runner) => runner.failed().contains(&AgentKind::Sender),
-                    Agents::Shared(agents) => {
-                        agents.last_reports(&mut self.shared_halves);
-                        // Both give their halves back now, as on a shared
-                        // runner thread (ADR-0145 rule 4).
-                        self.returned_halves = self.shared_halves.take_halves();
-                        true
-                    }
-                    Agents::Closed => true,
-                };
+                // A failed agent never answers again (DN-9). Every tracked
+                // guard sender ends if the gates stopped, and a close waits
+                // for it until its endpoints are gone (karyos#1758).
+                if let Agents::Shared(agents) = &self.agents {
+                    agents.last_reports(&mut self.shared_halves);
+                    // Both give their halves back now, as on a shared
+                    // runner thread (ADR-0145 rule 4).
+                    self.returned_halves = self.shared_halves.take_halves();
+                }
                 self.failed = Some(agent);
                 self.failure_unlogged = true;
                 self.read_failed_halves();
-                self.release_guard_senders(gates_stopped);
+                self.release_guard_senders(self.gates_stopped());
                 self.end_reincarnations();
                 // A channel can have been removed since the last cycle.
                 self.refresh_paths();
@@ -5419,14 +5425,29 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.backend_cells.take()
     }
 
+    /// Whether no sender gate runs again, once an agent failed: the gates stop only with
+    /// the sender. A shared thread runs neither agent again, while a dedicated sender
+    /// thread runs on after a receiver failure (#381 review P1), and can fail in any
+    /// later cycle. A thread's FAILED is read with Acquire, after its gate's last store.
+    pub(crate) fn gates_stopped(&self) -> bool {
+        match &self.agents {
+            Agents::Threads(runner) => runner.has_failed(AgentKind::Sender),
+            Agents::Shared(_) | Agents::Closed => true,
+        }
+    }
+
     /// Moves the guard sender of every tracked publication to the released
-    /// list (agents stopped or failed): the conductor deregisters them.
-    /// With `gates_stopped`, no sender gate runs again, so each lane a gate
-    /// did not finish is superseded.
+    /// list (agents stopped or failed) with `gates_stopped`: no sender gate runs
+    /// again, so the conductor ends them, and each lane a gate did not finish is
+    /// superseded. Without it they stay live.
     fn release_guard_senders(&mut self, gates_stopped: bool) {
+        if !gates_stopped {
+            return;
+        }
+        self.guards_released = true;
         for entry in &mut self.publications {
-            if let Some(id) = entry.release_guard(gates_stopped) {
-                self.released_guards.push(id);
+            if let Some(id) = entry.release_guard() {
+                self.released_guards.push(id, true);
             }
         }
     }
@@ -5934,12 +5955,11 @@ impl NetPublication {
     }
 
     /// Releases its guard sender, once: the sender refused or returned it,
-    /// or the agents stopped or failed. With `gate_stopped` its gate never
-    /// runs again, so each lane it did not finish is superseded, once; a
-    /// gate still running (a receiver failure on a dedicated runner) keeps
-    /// its frontier until the agents stop.
-    fn release_guard(&mut self, gate_stopped: bool) -> Option<crate::guard_ack::GuardSenderId> {
-        if gate_stopped && let Some(SharedFrontier(frontier)) = self.frontier.take() {
+    /// or the agents stopped or failed. Its gate never runs again, so each lane
+    /// it did not finish is superseded, once. Not for a gate still running (a
+    /// receiver failure on a dedicated runner).
+    fn release_guard(&mut self) -> Option<crate::guard_ack::GuardSenderId> {
+        if let Some(SharedFrontier(frontier)) = self.frontier.take() {
             supersede(&frontier, self.lanes);
         }
         self.guard_sender.take()
@@ -5987,9 +6007,9 @@ fn publication_answer<T: StreamTerms, B: Backend>(
     // list holds one per tracked publication: it never grows past it.
     // The sender refused it (its gate never ran) or returned it (its gate
     // came back with the data path, through the event ring).
-    let mut release_guard = |entry: &mut NetPublication| {
-        if let Some(id) = entry.release_guard(true) {
-            released.push(id);
+    let mut release_guard = |entry: &mut NetPublication, ran| {
+        if let Some(id) = entry.release_guard() {
+            released.push(id, ran);
         }
     };
     // Answers name the publication's registration (#279 P1), never only
@@ -6020,7 +6040,7 @@ fn publication_answer<T: StreamTerms, B: Backend>(
         } => {
             if let Some(index) = find(publications, endpoint, alias, registration) {
                 if let Some(entry) = publications.get_mut(index) {
-                    release_guard(entry);
+                    release_guard(entry, false);
                     // Every path: its send endpoint, and the alias the
                     // receiver learned before the refusal.
                     for path in entry.paths() {
@@ -6274,7 +6294,7 @@ fn publication_answer<T: StreamTerms, B: Backend>(
             }
             if let Some(index) = find(publications, endpoint, alias, registration) {
                 let mut entry = publications.swap_remove(index);
-                release_guard(&mut entry);
+                release_guard(&mut entry, true);
                 for path in entry.paths() {
                     release(send_endpoints, path);
                 }

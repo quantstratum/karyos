@@ -126,19 +126,27 @@ pub(crate) fn check_sections(
     if section.version != CONSENSUS_SECTION_VERSION {
         return bad(SectionProblem::Version(section.version));
     }
-    if section.bytes.len() != MEMBERSHIP.max_length as usize {
-        return bad(SectionProblem::Length(section.bytes.len()));
+    match section_membership(&section.bytes) {
+        Ok(found) => compare(expected, index, found).map_err(SectionFault::Membership),
+        Err(problem) => bad(problem),
     }
-    let membership = match MembershipEntry::decode(&section.bytes) {
-        Ok(entry) => entry.0,
-        Err(problem) => return bad(SectionProblem::Entry(problem)),
-    };
-    if let Ok(envelope) = Envelope::read(&section.bytes)
-        && envelope.version != MEMBERSHIP.version
-    {
-        return bad(SectionProblem::Schema(envelope.version));
+}
+
+/// The membership that a consensus section holds: one `Membership` at the
+/// current schema version and nothing else.
+pub(crate) fn section_membership(bytes: &[u8]) -> Result<Membership, SectionProblem> {
+    if bytes.len() != MEMBERSHIP.max_length as usize {
+        return Err(SectionProblem::Length(bytes.len()));
     }
-    compare(expected, index, membership).map_err(SectionFault::Membership)
+    let membership = MembershipEntry::decode(bytes)
+        .map_err(SectionProblem::Entry)?
+        .0;
+    match Envelope::read(bytes) {
+        Ok(envelope) if envelope.version != MEMBERSHIP.version => {
+            Err(SectionProblem::Schema(envelope.version))
+        }
+        _ => Ok(membership),
+    }
 }
 
 /// Checks a whole log as it opens: it starts at index 1 with no byte

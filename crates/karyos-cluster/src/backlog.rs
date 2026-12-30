@@ -26,7 +26,11 @@ use crate::peer_codec::MAX_ENTRY_PAYLOAD;
 use crate::service::{ContainerConfig, CoreRefused, Propose};
 
 /// Which limit refused a client's request. Nothing was proposed, and the
-/// client may try again.
+/// client may try again. One case does not end by waiting: a leader whose log
+/// has no index left answers [`Limit::Queue`] each time, since the message
+/// between servers has no code of its own for it. That server's
+/// [`PersistentNode::exhausted`](crate::persistent::PersistentNode::exhausted)
+/// says so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Pressure {

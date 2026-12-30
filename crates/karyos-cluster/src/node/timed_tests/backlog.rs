@@ -966,7 +966,14 @@ fn a_log_without_an_index_left_holds_no_registration() {
         // One that comes later is not held either.
         cluster.deliver(CLIENT, leader, Delivery::Register);
         cluster.run(40);
-        assert_eq!(cluster.received.len(), 2);
+        // Without bounds it is unknown. With them the core refuses it, and
+        // nothing was proposed.
+        let second = if base == u64::MAX - 2 {
+            Delivery::RegisterUnknown
+        } else {
+            Delivery::Backpressure(Pressure::Core(Limit::Queue))
+        };
+        assert_eq!(cluster.received, [Delivery::RegisterUnknown, second]);
         assert_eq!(cluster.read(leader).held_registrations(), 0);
     }
 }

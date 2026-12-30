@@ -1178,8 +1178,8 @@ fn parse_udp<'a>(get: &impl Fn(Key) -> Option<&'a str>) -> Result<UdpConfig, Cha
 }
 
 /// Whether `destination` and `paths` are a form the protected classes
-/// serve: one unicast `endpoint`, or a manual multi-destination list
-/// (karyos#649), never `paths`.
+/// serve: one unicast `endpoint`, or a multi-destination channel, manual
+/// (karyos#649) or dynamic (ADR-0130), never `paths`.
 fn protected_form(destination: &Destination, paths: &[Interface]) -> bool {
     paths.is_empty()
         && matches!(
@@ -1235,10 +1235,11 @@ fn parse_senders<'a>(
 }
 
 /// The receivers of a protected channel: `pairwise-key` and `receiver-id`
-/// once each for a unicast `endpoint`; on a manual multi-destination
-/// channel, `;`-separated lists of one entry per destination, in its
-/// order (karyos#649). Each id nonzero; no pairwise key and no receiver
-/// repeats.
+/// once each for a unicast `endpoint`; `;`-separated lists on a manual
+/// multi-destination channel, one entry per destination in its order
+/// (karyos#649), on a dynamic one, its roster (ADR-0130), and on a multicast
+/// one, its roster or one entry per sender (ADR-0129). Each id nonzero; no
+/// pairwise key repeats, and no receiver except in the last case.
 fn parse_receivers<'a>(
     get: &impl Fn(Key) -> Option<&'a str>,
     destination: &Destination,
@@ -1302,9 +1303,8 @@ fn parse_receivers<'a>(
 }
 
 /// An `encrypted` channel (ADR-0114 sections 4a, 6 and 11): `mtu` at most
-/// [`MAX_ENCRYPTED_MTU`], refused first whatever else holds; one unicast
-/// `endpoint` (no `group`, `destinations`, `control` or `paths`: v1 binds
-/// one receiver, and multicast stays refused); and its five key settings,
+/// [`MAX_ENCRYPTED_MTU`], refused first whatever else holds; a
+/// [`protected_form`] (multicast stays refused); and its five key settings,
 /// each required. A nonzero key id is not checked here: the key store
 /// refuses an unknown one at admission.
 fn parse_encrypted<'a>(
@@ -1360,12 +1360,10 @@ const AUTHORITY_KEYS: [Key; 5] = [
     Key::FollowerId,
 ];
 
-/// An `authenticated` channel (ADR-0086, ADR-0118; karyos#648): one
-/// unicast `endpoint` (no `group`, `destinations`, `control` or `paths`;
-/// multicast and the multi-receiver forms are refused, ADM-15), its key
-/// ids and receiver, and optionally its guard authority: `authority-key`,
-/// `authority-id`, `guard-id` and `guard-control` together, with an
-/// optional `follower-id`.
+/// An `authenticated` channel (ADR-0086, ADR-0118; karyos#648): an
+/// [`authenticated_form`], its key ids and receivers, and optionally its
+/// guard authority: `authority-key`, `authority-id`, `guard-id` and
+/// `guard-control` together, with an optional `follower-id`.
 fn parse_authenticated<'a>(
     get: &impl Fn(Key) -> Option<&'a str>,
     destination: &Destination,

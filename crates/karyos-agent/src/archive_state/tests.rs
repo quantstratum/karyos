@@ -134,6 +134,7 @@ fn a_degraded_state_shows_the_replica_the_mismatch_and_the_late_anchor() {
             start: 0,
             end: 4096,
             counter: Some(3),
+            seal_digest: None,
             outcome: Outcome::Inconsistent,
             reasons: vec![Reason::Corruption],
             first_inconsistent: Some(3),
