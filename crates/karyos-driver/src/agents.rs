@@ -40,6 +40,7 @@ pub(crate) mod conflated_gate;
 pub use conflated_gate::BarrierAckBound;
 pub mod control;
 pub mod data;
+pub(crate) mod ended;
 pub mod endpoints;
 pub mod images;
 pub mod net_trace;

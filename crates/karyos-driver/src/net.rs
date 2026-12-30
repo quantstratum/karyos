@@ -1928,6 +1928,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.endpoints.allow_move(endpoint);
     }
 
+    /// What `endpoint` proves of the work exposed on it
+    /// ([`crate::agents::endpoints::Endpoints::ended_before`]).
+    pub(crate) fn ended_before(
+        &self,
+        endpoint: EndpointId,
+    ) -> Option<crate::agents::ended::EndedBefore> {
+        self.endpoints.ended_before(endpoint)
+    }
+
     /// Whether the opened `paths` of one channel to a group are on interfaces of
     /// their own ([`crate::agents::endpoints::Endpoints::paths_apart`]).
     pub(crate) fn paths_apart(&self, paths: &[(EndpointId, bool)]) -> bool {

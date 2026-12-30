@@ -78,6 +78,7 @@ use karyos_sys::log_buffer::{
 use karyos_sys::sizing::align_frame;
 use karyos_sys::term_bytes::HeapTerms;
 
+use super::ended::EndedBefore;
 use super::net_trace::{TracedLane, traced_frames, traced_frames_per_datagram};
 use super::repair::{NakOutcome, RepairConfig, RepairConfigError, RepairPath};
 use super::{AgentError, AgentKind, EndpointId, Half};
@@ -525,6 +526,9 @@ pub struct Outbound<T: StreamTerms = HeapTerms> {
     sender: LaneSender,
     queues: Vec<TxQueueId>,
     tracks: Vec<LaneTrack>,
+    /// What the endpoint of each path has proven, once told
+    /// ([`Outbound::set_ended`]).
+    ended: [Option<EndedBefore>; MAX_ROUTES],
     /// The endpoint epoch its queues were opened in.
     opened: Option<BackendEpoch>,
     /// The route its queues were opened on, in that epoch.
@@ -900,6 +904,7 @@ impl<T: StreamTerms> Outbound<T> {
             sender,
             queues,
             tracks,
+            ended: [const { None }; MAX_ROUTES],
             opened: None,
             needs_reset: false,
             limited: [None; karyos_io::lanes::routes::MAX_ROUTES],
@@ -1437,6 +1442,48 @@ impl<T: StreamTerms> Outbound<T> {
                 counters.bump(|c| &mut c.queue_failures, 1);
             }
         }
+    }
+
+    /// Reads from now on what the endpoint of each path proves of the work exposed on
+    /// it, from what `ended` gives for it. Without that only the half of a later epoch
+    /// proves anything.
+    pub(crate) fn set_ended(&mut self, mut ended: impl FnMut(EndpointId) -> Option<EndedBefore>) {
+        let mut endpoints = [None; MAX_ROUTES];
+        for (slot, endpoint) in endpoints.iter_mut().zip(self.route_endpoints()) {
+            *slot = Some(endpoint);
+        }
+        for (slot, endpoint) in self.ended.iter_mut().zip(endpoints) {
+            *slot = endpoint.and_then(&mut ended);
+        }
+    }
+
+    /// Whether nothing exposed in `epoch` of the endpoint of `path` is left to
+    /// submit, as far as that endpoint told.
+    fn ended(&self, path: usize, epoch: BackendEpoch) -> bool {
+        self.ended
+            .get(path)
+            .and_then(Option::as_ref)
+            .is_some_and(|ended| ended.proves(epoch))
+    }
+
+    /// The guard's between gates step at `now`, for a publication on one endpoint
+    /// whose TX half is not here. What it had in flight there is over once the
+    /// endpoint ended the epoch, also when it never comes back. A lane still open on
+    /// one path keeps its copies until it is served, as in [`Outbound::resets_seen`].
+    pub(crate) fn tick_without_half(&mut self, now: u64) {
+        self.guard_tick(now);
+        let Some(opened) = self.opened else {
+            return;
+        };
+        if self.guard.is_none() || self.routed.is_some() || !self.ended(0, opened) {
+            return;
+        }
+        if self.fanout.is_some() {
+            self.seats_ended(opened);
+        } else {
+            let _ = self.settle_old_queues();
+        }
+        self.guard_tick(now);
     }
 
     /// The guard's between gates step at `now`, for a publication not
@@ -2798,6 +2845,11 @@ impl<T: StreamTerms> Outbound<T> {
         if self.routed.is_some() || self.opened.is_none_or(|opened| opened == epoch) {
             return false;
         }
+        self.settle_old_queues()
+    }
+
+    /// [`Outbound::settle_reset`], once the epoch of its queues is known to be over.
+    fn settle_old_queues(&mut self) -> bool {
         let Some(guard) = self.guard.as_deref_mut() else {
             return false;
         };

@@ -19,8 +19,8 @@
 //!   publishes again as that work drains, for the effective-close
 //!   acknowledgement (`crate::guard_ack`). Never the check itself: the report
 //!   of the copy that it denies is still to come. One that says that the copy
-//!   left, or that contradicts itself, is in flight until a reset, a fault of
-//!   its lane, and asks for that reset.
+//!   left, or that contradicts itself, is in flight until its endpoint is reset
+//!   or gone, a fault of its lane, and asks for that reset.
 //! - **Submission frontier.** For a guarded network publication
 //!   ([`GuardGate::set_frontier`]), the gate publishes per lane, every
 //!   cycle it changed, the frontier the driver's outcome walker records by
@@ -1594,15 +1594,16 @@ impl GuardGate {
     }
 
     /// Backend work in flight: heads exposed and not yet left, and heads
-    /// that left unproven (or whose report contradicted the record) until a
-    /// reopen resolves them (DN-7), on every route. `None` only past `u64`,
-    /// which would take 2^64 unresolved reports.
+    /// that left unproven (or whose report contradicted the record) until the
+    /// epoch of their queues is over (DN-7), on every route: a reopen shows it,
+    /// and so does what the endpoint proved without one. `None` only past
+    /// `u64`, which would take 2^64 unresolved reports.
     ///
     /// The count errs high, never low: the matching prefix of a
     /// contradicted exposure, a permitted head the backend keeps pending,
     /// and a head marked exposed in a batch cut short all count until they
-    /// leave or a reopen settles them. After those, only a reopen makes a
-    /// close effective.
+    /// leave or that epoch is over. After those, only its end makes a close
+    /// effective.
     #[must_use]
     pub fn in_flight(&self) -> Option<u64> {
         let departed = self
@@ -2050,16 +2051,21 @@ impl GuardGate {
     /// result may have been sent, so its charge stays. It may as well not have
     /// been, as when the socket was full, so the gate checks a repair of it as a
     /// first exposure, which takes no tokens.
-    /// None of them is in flight any more, nor one of unknown exposure: without
-    /// the half nothing exposes them again, as after a reopen.
-    pub(crate) fn route_away(&mut self, lane: usize, route: usize) {
+    ///
+    /// The backend can still have it, though, until the epoch of the route's queues
+    /// has `ended` for sure: it stays in flight, as one of unknown exposure, and this
+    /// is called again until then. An absent half alone proves nothing
+    /// (karyos#1758).
+    pub(crate) fn route_away(&mut self, lane: usize, route: usize, ended: bool) {
         let Some(state) = self.lanes.get_mut(lane) else {
             return;
         };
+        let mut exposed = 0u64;
         for entry in state.heads.get(route).into_iter().flatten() {
             if !entry.exposed {
                 continue;
             }
+            bump(&mut exposed, &mut self.counts.overflows);
             let GateHead { start, end, .. } = entry.head;
             state.frontier.unpaid.take(start, end);
             state.frontier.left_hi = state.frontier.left_hi.max(end);
@@ -2073,7 +2079,12 @@ impl GuardGate {
             }
         }
         if let Some(unknown) = state.unknown.get_mut(route) {
-            *unknown = 0;
+            // Too many to count never read as drained.
+            *unknown = if ended {
+                0
+            } else {
+                unknown.saturating_add(exposed)
+            };
         }
     }
 

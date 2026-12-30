@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 
-use karyos_io::backend::{InstanceId, TxReport};
+use karyos_io::backend::{BackendEpoch, InstanceId, TxReport};
 use karyos_io::sockets::endpoint::{SocketsConfig, SocketsEndpoint};
 use karyos_io::sockets::ops::SendResult;
 use karyos_io::sockets::scripted::ScriptedSocket;
@@ -31,6 +31,7 @@ use karyos_sys::sync::Ordering;
 
 use super::super::super::data::GuardSpec;
 use super::super::super::data::testing::{TestLog, outbound_routed};
+use super::super::super::ended::EndedBefore;
 use super::super::super::{AgentCommand, AgentConfig, AgentEvent, EndpointId, Half};
 use super::super::SenderRole;
 use super::{Halves, Rxs, alias, loopback, publication, sm_answer, sm_status};
@@ -67,6 +68,8 @@ struct Rig {
     rxs: Rxs,
     log: TestLog,
     observers: Vec<ScriptedSocket>,
+    /// What the endpoint of each path has proven.
+    ended: Vec<EndedBefore>,
     /// The first byte of the message in each DATA datagram, by path.
     seen: Vec<Arc<Mutex<Vec<u8>>>>,
     word: Arc<karyos_client::HeapWords>,
@@ -131,12 +134,18 @@ impl Rig {
         ));
         let gate = sender.publications[0].guard_gate_mut().unwrap();
         gate.set_frontier(Arc::clone(&outcomes));
+        let ended: Vec<_> = (0..paths).map(|_| EndedBefore::default()).collect();
+        sender.publications[0].set_ended(|endpoint| {
+            let path = usize::try_from(endpoint.0).unwrap() - 1;
+            Some(ended[path].clone())
+        });
         let mut rig = Self {
             sender,
             halves: Vec::new(),
             rxs: Vec::new(),
             log,
             observers: Vec::new(),
+            ended,
             seen: Vec::new(),
             word,
             cell,
@@ -402,7 +411,14 @@ fn a_close_without_a_session_takes_back_what_found_no_room() {
         rig.close();
         rig.cycles(1);
         assert!(!rig.established(), "{case}");
-        assert_eq!(rig.applied(), (3, 0), "{case}");
+        // Nobody can ask a path that is away: what it held waits for its endpoint.
+        let left = away_at.is_some_and(|path| path == 1 || doubt == Doubt::AllBlocked);
+        assert_eq!(rig.applied(), (3, u64::from(left)), "{case}");
+        if let Some(path) = away_at {
+            rig.ended[path].reset(BackendEpoch::FIRST);
+            rig.cycles(1);
+            assert_eq!(rig.applied(), (3, 0), "{case}");
+        }
         assert!(!rig.sender.publications[0].needs_reset(), "{case}");
         if let Some((path, half)) = away {
             rig.halves.insert(path, half);
@@ -447,6 +463,91 @@ fn a_close_asks_no_reset_path_for_its_old_queue() {
             let counters = rig.sender.publications[0].counters();
             assert_eq!(counters.queue_failures, 0, "{case}");
         }
+    }
+}
+
+/// karyos#1758: the sender gave the half back and the endpoint is not reset yet, so
+/// the backend can still have the work. Neither the absent half nor another path
+/// proves anything. The end of the reset does, and also the end of the endpoint,
+/// when it never opens again. With a session or without, and whether the guard closed
+/// before the end or after it.
+#[test]
+fn an_absent_half_proves_nothing_until_its_endpoint_ends_the_epoch() {
+    for (paths, away) in [(1, 1u8), (2, 1), (2, 2)] {
+        for doubt in [Doubt::Unknown, Doubt::Blocked, Doubt::AllBlocked] {
+            for session in [true, false] {
+                for (first, gone) in [(true, false), (true, true), (false, false)] {
+                    let case = format!("{paths} {away} {doubt:?} {session} {first} {gone}");
+                    let mut rig = Rig::new(paths, doubt);
+                    if !session {
+                        rig.expire();
+                    }
+                    // The last path, or all of them.
+                    for _ in 0..away {
+                        let _ = rig.halves.pop();
+                    }
+                    if first {
+                        rig.close();
+                        rig.cycles(3);
+                        let left = if doubt == Doubt::AllBlocked {
+                            away
+                        } else {
+                            1u8
+                        };
+                        assert_eq!(rig.applied(), (3, u64::from(left)), "{case}");
+                        // An epoch before it says nothing.
+                        for ended in &rig.ended {
+                            assert!(!ended.proves(BackendEpoch::FIRST), "{case}");
+                        }
+                    }
+                    let ended = rig.ended.iter().rev();
+                    for ended in ended.take(usize::from(away)) {
+                        if gone {
+                            ended.gone();
+                        } else {
+                            ended.reset(BackendEpoch::FIRST);
+                        }
+                    }
+                    rig.cycles(1);
+                    if !first {
+                        rig.close();
+                        rig.cycles(1);
+                    }
+                    assert_eq!(rig.applied(), (3, 0), "{case}");
+                    rig.cycles(2);
+                    assert_eq!(rig.applied(), (3, 0), "{case}");
+                    let (_, at) = rig.outcomes.read(Lane::ZERO);
+                    assert_eq!(at.sent_hi, 2 * FRAME, "{case}: it may have left");
+                }
+            }
+        }
+    }
+}
+
+/// karyos#1758: the endpoint ended the epoch and is not back. The guard is open, so
+/// the lane keeps its copies. When the half comes, it sends them as after any reset.
+#[test]
+fn an_open_publication_loses_nothing_when_the_reset_ends_before_the_reopen() {
+    for paths in [1, 2] {
+        let mut rig = Rig::new(paths, Doubt::Unknown);
+        rig.expire();
+        let before = rig.sent()[0].len();
+        let last = rig.halves.len() - 1;
+        rig.reset_path(last, End::Expired);
+        let back = rig.halves.pop().unwrap();
+        rig.ended[last].reset(BackendEpoch::FIRST);
+        rig.cycles(3);
+        rig.halves.push(back);
+        rig.accept(64);
+        rig.answer();
+        rig.cycles(3);
+        assert_eq!(rig.in_flight(), 0, "{paths}");
+        rig.commit(3);
+        rig.cycles(3);
+        let sent = rig.sent().remove(0).split_off(before);
+        assert!(sent.ends_with(&[3]), "{paths}: {sent:?}");
+        let (_, at) = rig.outcomes.read(Lane::ZERO);
+        assert_eq!(at.resolved, 3 * FRAME, "{paths}: {at:?}");
     }
 }
 

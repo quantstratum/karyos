@@ -2106,7 +2106,7 @@ fn the_exposed_heads_of_an_away_route_hold_no_tokens() {
         assert_eq!(f.gate.message_tokens(), Some(0));
         assert_eq!(f.gate.in_flight(), Some(tokens));
         for (index, staged) in heads.into_iter().enumerate() {
-            f.gate.route_away(index, 0);
+            f.gate.route_away(index, 0, true);
             f.gate.left(index, staged, Left::Returned);
         }
         assert_eq!(f.gate.message_tokens(), Some(0), "none comes back");
@@ -2114,6 +2114,38 @@ fn the_exposed_heads_of_an_away_route_hold_no_tokens() {
         f.gate.set_now(tokens * SECOND);
         assert_eq!(f.gate.message_tokens(), Some(tokens), "all with time");
     }
+}
+
+/// karyos#1758: every lane of a route that is away adds what was exposed there, once
+/// however often it is found away, to what was of unknown exposure before. All of it
+/// is over with the epoch.
+#[test]
+fn what_a_route_that_is_away_exposed_is_in_flight_until_its_epoch_ends() {
+    let mut f = Fixture::new(3, None);
+    let heads: Vec<_> = (0..3)
+        .map(|index| {
+            let (token, _, staged) = f.stage(index);
+            if index < 2 {
+                assert_eq!(check(&mut f.gate, index, &[token]), permit(1));
+            }
+            staged
+        })
+        .collect();
+    f.gate.left(0, heads[0], Left::Unknown);
+    assert_eq!(f.gate.in_flight(), Some(2));
+    for _ in 0..3 {
+        for (index, head) in heads.iter().enumerate() {
+            f.gate.route_away(index, 0, false);
+            if !f.gate.lanes[index].heads[0].is_empty() {
+                f.gate.left(index, *head, Left::Returned);
+            }
+        }
+        assert_eq!(f.gate.in_flight(), Some(2));
+    }
+    f.gate.route_away(0, 0, true);
+    assert_eq!(f.gate.in_flight(), Some(1), "each lane is told");
+    f.gate.route_away(1, 0, true);
+    assert_eq!(f.gate.in_flight(), Some(0));
 }
 
 /// karyos#1664: what was paid for and what has provably left are two notes. A

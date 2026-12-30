@@ -72,6 +72,7 @@ use karyos_io::backend::{BackendFailure, InstanceId, OpenError, TxEntry, TxRepor
 use karyos_io::sockets::endpoint::MulticastConfig;
 use karyos_sys::host_clock::age_ns;
 
+use super::ended::EndedBefore;
 use super::{
     AgentCommand, AgentConfig, AgentError, AgentEvent, AgentKind, AgentLink, AgentLinks,
     EndpointId, HalfBack, HalfSeat, NetworkAgents,
@@ -377,6 +378,8 @@ enum State<B: Backend> {
         sender: Fate,
         receiver: Fate,
         called: Called,
+        /// A half did not come back though it was called: it can still be open.
+        lost: bool,
     },
 }
 
@@ -403,6 +406,8 @@ struct Entry<B: Backend> {
     /// The effective capabilities of the current epoch.
     capabilities: CapabilitySnapshot,
     state: State<B>,
+    /// What it has proven of the work exposed on it.
+    ended: EndedBefore,
     /// The epoch in which [`Endpoints::activity_changed`] last saw it active.
     noted: Option<karyos_io::backend::BackendEpoch>,
     /// The least interval between two requested resets (ns).
@@ -814,6 +819,14 @@ impl<B: Backend> Endpoints<B> {
             .map(|entry| entry.local)
     }
 
+    /// What `endpoint` has proven of the work exposed on it, now and later.
+    pub(crate) fn ended_before(&self, endpoint: EndpointId) -> Option<EndedBefore> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == endpoint)
+            .map(|entry| entry.ended.clone())
+    }
+
     /// Whether `bind`, a fixed port, belongs for a moment to an endpoint that
     /// is retiring, being reset or waiting to reopen, so that a new one there
     /// must wait. A retiring one keeps the address until both halves come back
@@ -1026,11 +1039,13 @@ impl<B: Backend> Endpoints<B> {
                     retire_refused: false,
                     reset_refused: false,
                     wanted: [Called::default(); 2],
+                    ended: EndedBefore::default(),
                     state: State::Failing {
                         error: EndpointError::Agent(error.clone()),
                         sender: Fate::Out,
                         receiver: Fate::Done,
                         called: Called::default(),
+                        lost: false,
                     },
                 });
                 return Err(EndpointError::Agent(error));
@@ -1047,6 +1062,7 @@ impl<B: Backend> Endpoints<B> {
             asked,
             capabilities,
             state,
+            ended: EndedBefore::default(),
             noted: None,
             backoff: RESET_BACKOFF_MIN,
             last_reset: None,
@@ -1280,6 +1296,12 @@ impl<B: Backend> Endpoints<B> {
     /// clock on this host.
     pub(crate) const fn supports_managed_guards(&self) -> bool {
         self.supports_managed_guards
+    }
+
+    /// Tests: the backend, to change what it does next.
+    #[cfg(test)]
+    pub(crate) fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
     }
 
     /// The backend's own work at `now` ([`Backend::poll`]), after
@@ -1560,6 +1582,7 @@ impl<B: Backend> Endpoints<B> {
                     sender,
                     receiver,
                     called: Called::default(),
+                    lost: false,
                 };
             }
             (
@@ -1568,6 +1591,7 @@ impl<B: Backend> Endpoints<B> {
                     sender,
                     receiver,
                     called,
+                    lost,
                     ..
                 },
             ) => {
@@ -1581,10 +1605,13 @@ impl<B: Backend> Endpoints<B> {
                     event,
                     AgentEvent::Refused { .. } | AgentEvent::Detached { .. }
                 ) {
-                    *match agent {
+                    let fate = match agent {
                         AgentKind::Sender => sender,
                         AgentKind::Receiver => receiver,
-                    } = Fate::Done;
+                    };
+                    let missing = matches!(event, AgentEvent::Detached { half: None, .. });
+                    *lost |= missing && *fate != Fate::Done;
+                    *fate = Fate::Done;
                 }
             }
             (
@@ -1699,6 +1726,7 @@ impl<B: Backend> Endpoints<B> {
                 sender,
                 receiver,
                 called,
+                lost,
             } => {
                 for (agent, fate) in [
                     (AgentKind::Sender, &mut *sender),
@@ -1725,13 +1753,20 @@ impl<B: Backend> Endpoints<B> {
                             Fate::Detaching
                         }
                         // The agent is gone: its half comes back at reclaim.
-                        Err(_) => Fate::Done,
+                        Err(_) => {
+                            *lost = true;
+                            Fate::Done
+                        }
                     };
                 }
                 let fates = [*sender, *receiver];
                 if fates == [Fate::Done; 2] {
-                    let error = error.clone();
-                    self.fail(index, id, error, on_event);
+                    let (error, lost) = (error.clone(), *lost);
+                    if lost {
+                        self.fail(index, id, error, on_event);
+                    } else {
+                        self.fail_whole(index, id, error, on_event);
+                    }
                 } else if let Some(bound) = self.detach_bound
                     && called.expired(now, bound)
                 {
@@ -1855,16 +1890,13 @@ impl<B: Backend> Endpoints<B> {
             return;
         };
         let id = entry.id;
-        let joined = match (tx, rx) {
-            (Some(tx), Some(rx)) => self
-                .backend
-                .join(&mut entry.endpoint, tx, rx)
-                .map_err(EndpointError::Join),
+        let (Some(tx), Some(rx)) = (tx, rx) else {
             // What came back is dropped, closing it.
-            _ => Err(EndpointError::HalfMissing),
+            self.fail(index, id, EndpointError::HalfMissing, on_event);
+            return;
         };
-        if let Err(error) = joined {
-            self.fail(index, id, error, on_event);
+        if let Err(error) = self.backend.join(&mut entry.endpoint, tx, rx) {
+            self.fail_whole(index, id, EndpointError::Join(error), on_event);
             return;
         }
         entry.state = State::Draining {
@@ -1894,14 +1926,18 @@ impl<B: Backend> Endpoints<B> {
         match (purpose, drained) {
             (_, Ok(false)) => {}
             (Purpose::Reset, Ok(true)) => {
+                // Before the reopen, which can wait or fail.
+                entry.ended.reset(entry.capabilities.epoch);
                 #[cfg(test)]
                 self.occupy(bound);
                 self.reopen(index, returned, None, now, on_event);
             }
-            (Purpose::Reset, Err(error)) => self.fail(index, id, error, on_event),
+            (Purpose::Reset, Err(error)) => self.fail_whole(index, id, error, on_event),
             (Purpose::Retire, drained) => {
+                let ended = entry.ended.clone();
                 // Its socket closes here, whatever the drain answered.
                 drop(self.entries.swap_remove(index));
+                ended.gone();
                 self.vacate(keeps, now);
                 on_event(match drained {
                     Ok(_) => EndpointEvent::Retired {
@@ -2041,6 +2077,24 @@ impl<B: Backend> Endpoints<B> {
         });
     }
 
+    /// [`Endpoints::fail`] for an entry both of whose halves came back or were never
+    /// opened: with the endpoint dropped as well, the backend submits nothing of it
+    /// any more ([`Backend`]). A half that is still out can go on, so an entry with
+    /// one proves nothing.
+    fn fail_whole(
+        &mut self,
+        index: usize,
+        id: EndpointId,
+        error: EndpointError,
+        on_event: &mut impl FnMut(EndpointEvent),
+    ) {
+        let ended = self.entries.get(index).map(|entry| entry.ended.clone());
+        self.fail(index, id, error, on_event);
+        if let Some(ended) = ended {
+            ended.gone();
+        }
+    }
+
     /// Tests: takes the address `bound` of an endpoint just closed, with
     /// [`Endpoints::occupy_on_reset`]. A child process that another test
     /// starts can hold it a moment longer (karyos#1573).
@@ -2121,6 +2175,7 @@ impl<B: Backend> Endpoints<B> {
                 sender: Fate::Out,
                 receiver: Fate::Done,
                 called: Called::default(),
+                lost: false,
             },
         };
     }
@@ -2191,14 +2246,17 @@ impl<B: Backend> Endpoints<B> {
                 id,
                 mut endpoint,
                 state,
+                ended,
+                capabilities,
                 ..
             } = entry;
+            let proof = (ended, capabilities.epoch);
             // One waiting to reopen has no socket and nothing pending, and the
             // seats of a reopened one were never opened.
             let (tx, rx) = match state {
                 State::Detaching { tx, rx, .. } => (tx, rx),
                 State::Draining { purpose, .. } => {
-                    open.push((id, endpoint, purpose));
+                    open.push((id, endpoint, purpose, proof));
                     continue;
                 }
                 State::Attaching { .. }
@@ -2214,8 +2272,10 @@ impl<B: Backend> Endpoints<B> {
                 continue;
             };
             match self.backend.join(&mut endpoint, tx, rx) {
-                Ok(()) => open.push((id, endpoint, Purpose::Retire)),
+                Ok(()) => open.push((id, endpoint, Purpose::Retire, proof)),
                 Err(error) => {
+                    drop(endpoint);
+                    proof.0.gone();
                     self.counters.bump(|c| &mut c.failed);
                     on_event(EndpointEvent::Failed {
                         endpoint: id,
@@ -2229,21 +2289,29 @@ impl<B: Backend> Endpoints<B> {
         drop((txs, rxs));
         // At most one per entry: no overflow.
         let mut retired = 0usize;
+        // Those that did not finish. They are joined, so their drop ends them.
+        let mut failed = Vec::with_capacity(open.len());
         while !open.is_empty() {
             // The answer no longer counts.
             let _ = self.backend.poll(clock());
-            open.retain_mut(|(id, endpoint, purpose)| {
+            open.retain_mut(|(id, endpoint, purpose, (ended, epoch))| {
                 let drained = drain(&mut self.report, *id, &mut 0, &mut on_event, |report| {
                     step(&mut self.backend, endpoint, *purpose, report)
                 });
                 match drained {
                     Ok(done) => {
-                        if done && *purpose == Purpose::Retire {
-                            retired += 1;
+                        match purpose {
+                            Purpose::Retire if done => {
+                                ended.gone();
+                                retired += 1;
+                            }
+                            Purpose::Reset if done => ended.reset(*epoch),
+                            _ => {}
                         }
                         !done
                     }
                     Err(error) => {
+                        failed.push(ended.clone());
                         self.counters.bump(|c| &mut c.failed);
                         on_event(EndpointEvent::Failed {
                             endpoint: *id,
@@ -2253,6 +2321,7 @@ impl<B: Backend> Endpoints<B> {
                     }
                 }
             });
+            failed.drain(..).for_each(|ended: EndedBefore| ended.gone());
             if !open.is_empty() {
                 std::thread::sleep(STOP_PAUSE);
             }

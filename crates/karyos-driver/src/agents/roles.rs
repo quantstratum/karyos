@@ -11323,6 +11323,13 @@ impl<T: StreamTerms> SenderRole<T> {
                     outbound.lapse_destinations(now);
                     outbound.resets_seen(halves, now);
                     outbound.take_back_aborted(halves);
+                    let own = outbound.endpoint();
+                    let here = |(held, half): &(EndpointId, Half<B>)| {
+                        *held == own && matches!(half, Half::Tx(_))
+                    };
+                    if !outbound.is_routed() && !halves.iter().any(here) {
+                        outbound.tick_without_half(now);
+                    }
                 }
                 let _ = self.serve_removal(halves, place, now);
                 continue;
@@ -11372,10 +11379,10 @@ impl<T: StreamTerms> SenderRole<T> {
                 _ => None,
             });
             let Some(tx) = tx else {
-                // No TX half this cycle (its endpoint is being reset): a
+                // No TX half this cycle (its endpoint is being reset, or failed): a
                 // guard close still applies.
                 if let Some(outbound) = self.publications.get_mut(index) {
-                    outbound.guard_tick(now);
+                    outbound.tick_without_half(now);
                 }
                 let _ = self.serve_removal(halves, place, now);
                 continue;

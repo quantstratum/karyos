@@ -34,6 +34,7 @@ use super::*;
 use crate::agents::test_backend::{OnDrop, scripted};
 
 mod completions;
+mod ended;
 
 /// A call that the backend, a seat or a half got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

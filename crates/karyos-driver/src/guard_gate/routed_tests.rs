@@ -693,7 +693,7 @@ impl Fixture {
                 self.gate.reopen_route(&mut self.sender, 0, 0, queue, false);
             }
             Unproven::Away => {
-                self.gate.route_away(0, 0);
+                self.gate.route_away(0, 0, true);
                 let _ = self.sender.forget(0, 0, &mut self.gate);
             }
         }

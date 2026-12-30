@@ -1669,12 +1669,21 @@ impl<T: StreamTerms> Outbound<T> {
     /// is told here (ADR-0151, 4.6). What the reset took back is read or caught
     /// up when it is served again. Once for each epoch.
     pub(crate) fn seats_after_reset(&mut self, epoch: BackendEpoch) {
-        let earlier = self.opened.is_some_and(|opened| opened != epoch);
-        let (Some(fanout), Some(guard), true) = (
-            self.fanout.as_deref_mut(),
-            self.guard.as_deref_mut(),
-            earlier,
-        ) else {
+        if self.opened.is_some_and(|opened| opened != epoch) {
+            self.seats_over(epoch);
+        }
+    }
+
+    /// [`Outbound::seats_after_reset`] without the half of the next epoch: the endpoint
+    /// told that `opened`, the one it was served in, is over.
+    pub(super) fn seats_ended(&mut self, opened: BackendEpoch) {
+        // No endpoint has an epoch after the last one, and it is told once all the same.
+        self.seats_over(opened.next().unwrap_or(opened));
+    }
+
+    fn seats_over(&mut self, epoch: BackendEpoch) {
+        let (Some(fanout), Some(guard)) = (self.fanout.as_deref_mut(), self.guard.as_deref_mut())
+        else {
             return;
         };
         if fanout.reset_seen.replace(epoch) == Some(epoch) {

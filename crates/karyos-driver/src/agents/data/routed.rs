@@ -271,25 +271,38 @@ fn cancel_aborted<R: Routes>(
     (cancelled, failures)
 }
 
-/// Settles what the routes in `away` hold: their TX half is not at the epoch
+/// Whether the TX half of a route is not at the epoch that the route opened in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Away {
+    /// It is, or the route never opened.
+    No,
+    /// It is not, and the backend can still have what was exposed there.
+    Pending,
+    /// It is not, and nothing of that epoch is left to submit.
+    Ended,
+}
+
+/// Gives up what the routes in `away` hold: their TX half is not at the epoch
 /// they opened in, so they send none of it any more. It comes back only in a
 /// new epoch, without the old copies, or never. Their endpoints may have failed
-/// for good, and nobody tells the sender, so nothing may wait for their reopen:
-/// not a receiver that lacks the copies, not a guard's close and not the
-/// outcome of a message (karyos#1663). A lane whose guard aborted it only drops
-/// them. Another one does so once a path `can_send` a repair of them: they are
-/// abandoned then, as those of a path that left. Without such a path they wait
-/// for the first one. Returns whether it settled any copy.
+/// for good, so nothing may wait for their reopen: not a receiver that lacks the
+/// copies and not the outcome of a message (karyos#1663). A guard's close waits
+/// for what was exposed there until its epoch has [`Away::Ended`], reopened or
+/// not. A lane whose guard aborted it only drops them. Another one does so once a
+/// path `can_send` a repair of them: they are abandoned then, as those of a path
+/// that left. Without such a path they wait for the first one. Returns whether it
+/// settled any copy.
 fn settle_away(
     sender: &mut RoutedLaneSender,
     routes: &mut [RouteSlot],
-    (away, can_send): ([bool; MAX_ROUTES], bool),
+    (away, can_send): ([Away; MAX_ROUTES], bool),
     lanes: usize,
     gate: &mut RoutedGate<'_>,
 ) -> bool {
     let mut settled = false;
     for (index, slot) in routes.iter_mut().enumerate() {
-        if away.get(index) != Some(&true) {
+        let away = away.get(index).copied().unwrap_or(Away::No);
+        if away == Away::No {
             continue;
         }
         for lane in 0..lanes {
@@ -306,7 +319,7 @@ fn settle_away(
                 }
             }
             if let Some(guard) = gate.guard.as_deref_mut() {
-                guard.route_away(lane, index);
+                guard.route_away(lane, index, away == Away::Ended);
             }
             if sender.forget(lane, index, gate) > 0 {
                 slot.forgotten = true;
@@ -1326,8 +1339,8 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
     fn away_routes<B: Backend>(
         &self,
         halves: &[(EndpointId, Half<B>)],
-    ) -> ([bool; MAX_ROUTES], bool) {
-        let mut away = [false; MAX_ROUTES];
+    ) -> ([Away; MAX_ROUTES], bool) {
+        let mut away = [Away::No; MAX_ROUTES];
         let mut can_send = false;
         let Some(routed) = self.routed.as_deref() else {
             return (away, can_send);
@@ -1337,7 +1350,17 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 Half::Tx(tx) if *held == slot.endpoint => Some(tx.capabilities().epoch),
                 _ => None,
             });
-            *away = slot.opened.is_some() && slot.opened != epoch;
+            // The half of a later epoch comes only after the reset of this one.
+            *away = match slot.opened {
+                Some(opened) if Some(opened) != epoch => {
+                    if epoch.is_some() || self.ended(index, opened) {
+                        Away::Ended
+                    } else {
+                        Away::Pending
+                    }
+                }
+                _ => Away::No,
+            };
             can_send |= epoch.is_some_and(|epoch| routed.repair_live(index, epoch));
         }
         (away, can_send)

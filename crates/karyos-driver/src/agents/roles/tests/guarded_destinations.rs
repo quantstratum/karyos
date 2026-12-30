@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 
-use karyos_io::backend::{InstanceId, TxReport};
+use karyos_io::backend::{BackendEpoch, InstanceId, TxReport};
 use karyos_io::sockets::endpoint::{SocketsConfig, SocketsEndpoint, SocketsRx};
 use karyos_io::sockets::ops::SendResult;
 use karyos_io::sockets::scripted::ScriptedSocket;
@@ -40,6 +40,7 @@ use karyos_sys::sync::Ordering;
 
 use super::super::super::data::testing::TestLog;
 use super::super::super::data::{DestinationChange, GuardSpec};
+use super::super::super::ended::EndedBefore;
 use super::super::super::{AgentCommand, AgentConfig, AgentEvent, EndpointId, Half};
 use super::{FRAME, Halves, alias, identity, loopback, publication};
 use crate::agents::test_backend::Os;
@@ -929,6 +930,54 @@ fn a_reset_ends_what_a_removed_destination_had_in_flight() {
     fan.duty();
     fan.duty();
     assert_eq!(fan.applied(), (3, 0));
+}
+
+/// karyos#1758: the sender gave the half back, and the endpoint never opens again. What
+/// each destination had in flight, a removed one included, waits for the proof that
+/// the epoch is over.
+#[test]
+fn an_absent_half_ends_nothing_of_the_destinations() {
+    for reliable in [false, true] {
+        for remove in [false, true] {
+            for session in [false, true] {
+                for first in [false, true] {
+                    let what = format!("{reliable} {remove} {session} {first}");
+                    let mut fan = Fan::live(reliable, None);
+                    let ended = EndedBefore::default();
+                    fan.sender.publications[0].set_ended(|_| Some(ended.clone()));
+                    fan.append(1);
+                    fan.accept(1);
+                    fan.unknown();
+                    fan.duty();
+                    let lost = fan.sent()[1].0;
+                    if remove {
+                        fan.sender.close_in_flight = 100;
+                        fan.remove(lost);
+                    }
+                    if !session {
+                        fan.now += AgentConfig::default().image_liveness_timeout + 1;
+                        fan.duty();
+                    }
+                    let _ = fan.halves.pop();
+                    if first {
+                        fan.close();
+                    }
+                    for _ in 0..3 {
+                        fan.duty();
+                    }
+                    assert_eq!(fan.gate().in_flight(), Some(1), "{what}");
+                    ended.reset(BackendEpoch::FIRST);
+                    fan.duty();
+                    if !first {
+                        fan.close();
+                    }
+                    fan.duty();
+                    assert_eq!(fan.applied(), (3, 0), "{what}");
+                    assert_eq!(fan.record(0), Record::Submitted, "{what}: one has it");
+                }
+            }
+        }
+    }
 }
 
 /// ADR-0151, 4.5: a required destination that never answered, or that went
