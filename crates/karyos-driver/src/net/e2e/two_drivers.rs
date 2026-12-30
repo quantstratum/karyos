@@ -253,15 +253,14 @@ fn each_of_two_drivers_on_a_port_gets_its_replies() {
     let mut missing = Vec::new();
     for groups in [&[1][..], &[1, 1], &[1, 2], &[2, 1]] {
         let seen = lose_in_each(groups);
-        eprintln!("groups {groups:?}: {seen:#?}");
         if seen
             .iter()
             .any(|seen| seen.closed.is_none() || !seen.sampled)
         {
-            missing.push(groups);
+            missing.push((groups, seen));
         }
     }
-    assert!(missing.is_empty(), "without their replies: {missing:?}");
+    assert!(missing.is_empty(), "without their replies: {missing:#?}");
 }
 
 /// What the driver recorded of its control endpoints.
