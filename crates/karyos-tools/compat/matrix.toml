@@ -58,16 +58,33 @@ config = 1
 # name `main` with an older column were observed while `main` had this
 # tuple, and stay as written (karyos/design/versions.md, "Not covered": a
 # main snapshot other than the one the matrix was written at).
-# 0.1.0-alpha.9 was released with the tuple of `main` below, and
-# 0.1.0-alpha.10 has it too, so `main` is both releases: the two-build gate
-# of 0.1.0-alpha.10 runs against v0.1.0-alpha.9 with `main` as the old
-# column.
+# 0.1.0-alpha.9 was released with the tuple that `main` then had, and
+# 0.1.0-alpha.10 has it too: the two-build gate of 0.1.0-alpha.10 runs
+# against v0.1.0-alpha.9 with `main` as the old column.
+# karyos#1717 adds the messages between the peers of a Cluster to main, the
+# first difference from that tuple: the column 0.1.0-alpha.9, copied from
+# `main` as it was, is the column of both releases, which do not have the
+# surface. It has no entries yet: no two-build gate has run between it and
+# main, so what they share is not covered.
 [[column]]
 name = "0.1.0-alpha.5"
 [column.versions]
 admission = 7
 frame = 1
 c_abi = "0.1.9"
+archive_control = 1
+cluster_log = 1
+group_record = 2
+capture_contract = 1
+archive_durable = 1
+config = 1
+
+[[column]]
+name = "0.1.0-alpha.9"
+[column.versions]
+admission = 8
+frame = 1
+c_abi = "0.1.10"
 archive_control = 1
 cluster_log = 1
 group_record = 2
@@ -87,6 +104,7 @@ group_record = 2
 capture_contract = 1
 archive_durable = 1
 config = 1
+cluster_peer = { written = 1, read = [1] }
 
 # Admission: a driver admits only its own protocol version
 # (crates/karyos-ffi/tests/connect.rs; conformance op.connect.other.version).

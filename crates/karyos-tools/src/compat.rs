@@ -50,7 +50,7 @@ pub const EXIT_ERROR: u8 = 3;
 
 /// The surfaces the matrix judges, each with the role of its two sides:
 /// `from` is the first build of a pair, `to` the second.
-pub const SURFACES: [(&str, &str); 9] = [
+pub const SURFACES: [(&str, &str); 10] = [
     ("admission", "a client (from) attaching to a driver (to)"),
     (
         "frame",
@@ -80,6 +80,10 @@ pub const SURFACES: [(&str, &str); 9] = [
     (
         "config",
         "a configuration file (from) read by a karyosd (to)",
+    ),
+    (
+        "cluster_peer",
+        "a Cluster member sending (from) to another (to)",
     ),
 ];
 
@@ -382,6 +386,18 @@ pub struct Tuple {
     pub archive_durable: Option<u64>,
     /// The configuration file schema version.
     pub config: Option<u64>,
+    /// The versions of the messages between the peers of a Cluster.
+    pub cluster_peer: Option<PeerVersions>,
+}
+
+/// The versions of one schema that a build writes and reads.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerVersions {
+    /// The version that it writes.
+    pub written: u64,
+    /// The versions that it reads.
+    pub read: Vec<u64>,
 }
 
 impl Tuple {
@@ -397,6 +413,7 @@ impl Tuple {
             "capture_contract" => self.capture_contract.is_some(),
             "archive_durable" => self.archive_durable.is_some(),
             "config" => self.config.is_some(),
+            "cluster_peer" => self.cluster_peer.is_some(),
             _ => false,
         }
     }
@@ -562,7 +579,7 @@ pub fn matrix() -> Result<Matrix, CompatError> {
 }
 
 /// The top-level fields of a versions object the matrix knows.
-const KNOWN: [&str; 10] = [
+const KNOWN: [&str; 11] = [
     "schema",
     "schema_version",
     "core",
@@ -570,6 +587,7 @@ const KNOWN: [&str; 10] = [
     "c_abi",
     "wire",
     "config",
+    "cluster_peer",
     "backend_contract",
     "backends",
     "features",
@@ -582,7 +600,7 @@ const KNOWN: [&str; 10] = [
 /// `backend_contract` is known and decides nothing: a backend and its core
 /// are one binary, which compares them while it is built, so two builds never
 /// meet on it.
-const OBJECTS: [(&str, &[&str], Option<&str>); 6] = [
+const OBJECTS: [(&str, &[&str], Option<&str>); 7] = [
     ("core", &["release"], None),
     ("protocol", &["admission", "frame", "rule"], Some("exact")),
     ("c_abi", &["version", "rule"], Some("exact-0y-min-patch")),
@@ -600,6 +618,11 @@ const OBJECTS: [(&str, &[&str], Option<&str>); 6] = [
         Some("exact"),
     ),
     ("config", &["schema_version", "rule"], Some("exact")),
+    (
+        "cluster_peer",
+        &["written", "read", "rule"],
+        Some("cluster-peer-readers-first"),
+    ),
     (
         "backend_contract",
         &["version", "released", "rule"],
@@ -713,6 +736,24 @@ pub fn side(text: &str) -> Result<Side, CompatError> {
     {
         return Err(schema("wire.frame differs from protocol.frame"));
     }
+    let cluster_peer = match json.get("cluster_peer") {
+        None => None,
+        Some(object) => {
+            let (Some(written), Some(Json::Array(read))) =
+                (integer(["cluster_peer", "written"])?, object.get("read"))
+            else {
+                return Err(schema("cluster_peer"));
+            };
+            let read = read.iter().map(|version| match version {
+                Json::Integer(version) => Ok(*version),
+                _ => Err(schema("cluster_peer.read")),
+            });
+            Some(PeerVersions {
+                written,
+                read: read.collect::<Result<_, _>>()?,
+            })
+        }
+    };
     let tuple = Tuple {
         admission: integer(["protocol", "admission"])?,
         frame,
@@ -723,6 +764,7 @@ pub fn side(text: &str) -> Result<Side, CompatError> {
         capture_contract: integer(["wire", "capture_contract"])?,
         archive_durable: integer(["wire", "archive_durable"])?,
         config: integer(["config", "schema_version"])?,
+        cluster_peer,
     };
     Ok(Side { tuple, unknown })
 }
@@ -915,6 +957,14 @@ pub fn this_build() -> Tuple {
         capture_contract: Some(u64::from(versions.capture_contract)),
         archive_durable: Some(u64::from(versions.archive_durable)),
         config: Some(u64::from(versions.config)),
+        cluster_peer: Some(PeerVersions {
+            written: u64::from(versions.cluster_peer_written),
+            read: versions
+                .cluster_peer_read
+                .iter()
+                .map(|&version| u64::from(version))
+                .collect(),
+        }),
     }
 }
 

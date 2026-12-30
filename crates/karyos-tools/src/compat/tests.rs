@@ -176,7 +176,17 @@ fn an_unknown_nested_field_or_rule_is_not_covered() {
     let main = this_side();
     assert!(main.unknown.is_empty(), "{:?}", main.unknown);
     let own = crate::versions::current().json();
-    let rows: [(&str, &str, &str); 8] = [
+    let rows: [(&str, &str, &str); 10] = [
+        (
+            "\"cluster_peer\":{",
+            "\"cluster_peer\":{\"template\":1,",
+            "cluster_peer.template",
+        ),
+        (
+            "\"rule\":\"cluster-peer-readers-first\"",
+            "\"rule\":\"exact\"",
+            "cluster_peer.rule=exact",
+        ),
         (
             "\"protocol\":{",
             "\"protocol\":{\"new_surface\":1,",
@@ -225,6 +235,42 @@ fn an_unknown_nested_field_or_rule_is_not_covered() {
     let next = side(&own.replacen("\"schema_version\":1", "\"schema_version\":2", 1)).unwrap();
     assert_eq!(next.unknown, vec!["schema_version=2".to_owned()]);
     assert_eq!(decide(&matrix, &main, &next).exit(), EXIT_NOT_COVERED);
+}
+
+/// The peers' messages came after 0.1.0-alpha.10, whose column has no such
+/// surface. Another version read is another tuple, and one that is no list of
+/// numbers is no versions object.
+#[test]
+fn the_versions_of_the_peers_messages_are_read_whole() {
+    let matrix = matrix().unwrap();
+    let main = this_side();
+    let before = side_of(&matrix, "column:0.1.0-alpha.9").unwrap();
+    assert_eq!(before.tuple.cluster_peer, None);
+    let decision = decide(&matrix, &before, &main);
+    let peers = decision.surfaces.last().unwrap();
+    assert_eq!(
+        (peers.surface, peers.outcome),
+        ("cluster_peer", Outcome::Absent)
+    );
+    assert_eq!(decision.outcome, Outcome::NotCovered);
+
+    let own = crate::versions::current().json();
+    let field = "\"written\":1,\"read\":[1]";
+    assert!(own.contains(field), "{own}");
+    let with = |other: &str| side(&own.replacen(field, other, 1));
+    let newer = with("\"written\":1,\"read\":[1,2]").unwrap();
+    assert!(newer.unknown.is_empty());
+    assert_eq!(newer.tuple.cluster_peer.as_ref().unwrap().read, vec![1, 2]);
+    assert_eq!(decide(&matrix, &newer, &main).outcome, Outcome::NotCovered);
+    for bad in [
+        "\"written\":1",
+        "\"read\":[1]",
+        "\"written\":\"1\",\"read\":[1]",
+        "\"written\":1,\"read\":1",
+        "\"written\":1,\"read\":[\"1\"]",
+    ] {
+        assert!(matches!(with(bad), Err(CompatError::Schema(_))), "{bad}");
+    }
 }
 
 /// The frame version appears twice, in `protocol` and in `wire`: an
