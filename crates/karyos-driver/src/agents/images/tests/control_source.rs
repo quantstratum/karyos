@@ -489,3 +489,30 @@ fn an_exchange_goes_on_over_a_reset_of_its_control_endpoint() {
     assert_eq!(sources(&mut rig), [address]);
     nothing_astray(&rig);
 }
+
+/// The same for an exchange that a SOLICIT began: it is cancelled, and the next
+/// image comes from the endpoint that asked for it.
+#[test]
+fn a_solicited_exchange_is_cancelled_with_its_control_endpoint() {
+    let (mut rig, _b) = Rig::new(Setup {
+        alias_quarantine: Some(50 * MS),
+        ..plain()
+    });
+    let slot = established(&mut rig);
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
+    let _ = fail_control(&mut rig);
+    let failed = rig.solicit.unwrap();
+    tell(&mut rig, failed, ControlNews::Lost);
+    rig.until(true, |rig| !rig.agents.receiver.role.has_image(slot));
+    let _ = replace_control(&mut rig, any);
+    let sessions = |rig: &Rig| rig.agents.receiver.role.session_counters();
+    let solicits = sessions(&rig).solicits;
+    rig.until(true, |rig| sessions(rig).solicits > solicits);
+    assert_eq!(installed(&rig), 1);
+    let failed = rig.solicit.unwrap();
+    tell(&mut rig, failed, ControlNews::Failed);
+    assert_eq!(sessions(&rig).exchanges_cancelled, 1);
+    let new = replace_control(&mut rig, any);
+    rig.until(true, |rig| installed(rig) == 2);
+    assert_eq!(last_exchange(&rig), new);
+}
