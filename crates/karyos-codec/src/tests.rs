@@ -339,3 +339,102 @@ fn an_encoder_starts_from_a_zeroed_block() {
     assert!(Encoder::new(&mut out, &TEST).is_ok());
     assert_eq!(&out[8..ENVELOPE_LENGTH + 13], &[0u8; 4 + 13][..]);
 }
+
+/// A block of one u8, then a tail of 2 to 6 bytes.
+const TAIL: Template = Template {
+    schema_id: 9,
+    template_id: 8,
+    version: 1,
+    block_length: 1,
+    max_length: 12 + 1 + 6,
+};
+
+fn encode_tail(parts: &[&[u8]], out: &mut [u8]) -> Result<usize, CodecError> {
+    let mut encoder = Encoder::new(out, &TAIL)?;
+    encoder.u8(0, 7)?;
+    encoder.tail("rest", 2, 6, parts)
+}
+
+fn decode_tail(buf: &[u8], min: usize, max: usize) -> Result<&[u8], CodecError> {
+    let (_, decoder) = Decoder::new(buf, &TAIL)?;
+    decoder.tail("rest", min, max)
+}
+
+#[test]
+fn a_tail_takes_the_rest_and_has_no_length_of_its_own() {
+    let mut out = [0xEE_u8; 32];
+    let length = encode_tail(&[&[1, 2], &[], &[3]], &mut out).unwrap();
+    assert_eq!(
+        &out[..length],
+        &[9, 0, 8, 0, 1, 0, 1, 0, 16, 0, 0, 0, 7, 1, 2, 3]
+    );
+    assert_eq!(out[length], 0xEE, "nothing past the message is written");
+    assert_eq!(decode_tail(&out[..length], 2, 6), Ok(&[1, 2, 3][..]));
+    for cut in 0..length {
+        assert!(decode_tail(&out[..cut], 0, 6).is_err(), "cut at {cut}");
+    }
+}
+
+#[test]
+fn a_tail_outside_its_bounds_is_refused() {
+    let refused = |length, min, max| CodecError::LengthOutOfRange {
+        field: "rest",
+        length,
+        min,
+        max,
+    };
+    let bytes = [1u8, 2, 3, 4, 5, 6, 7];
+    let mut out = [0u8; 32];
+    for length in [0, 1, 7] {
+        assert_eq!(
+            encode_tail(&[&bytes[..length]], &mut out),
+            Err(refused(length, 2, 6))
+        );
+        assert_eq!(&out[8..12], &[0; 4], "a refused encoding has no length");
+        assert_eq!(&out[13..], &[0; 19], "no byte of the tail is copied");
+    }
+    for length in [2, 6] {
+        let whole = encode_tail(&[&bytes[..length]], &mut out).unwrap();
+        assert_eq!(decode_tail(&out[..whole], 2, 6), Ok(&bytes[..length]));
+        assert_eq!(
+            decode_tail(&out[..whole], length + 1, 9),
+            Err(refused(length, length + 1, 9))
+        );
+        assert_eq!(
+            decode_tail(&out[..whole], 0, length - 1),
+            Err(refused(length, 0, length - 1))
+        );
+        out.fill(0);
+    }
+    // An empty tail, where the schema allows one.
+    let mut encoder = Encoder::new(&mut out, &TAIL).unwrap();
+    encoder.u8(0, 7).unwrap();
+    assert_eq!(encoder.tail("rest", 0, 0, &[]), Ok(13));
+    assert_eq!(decode_tail(&out[..13], 0, 6), Ok(&[][..]));
+}
+
+#[test]
+fn a_tail_without_room_or_above_the_template_leaves_no_message() {
+    for capacity in 0..16 {
+        let mut short = vec![0xEE_u8; capacity];
+        assert!(
+            matches!(
+                encode_tail(&[&[1, 2], &[3]], &mut short),
+                Err(CodecError::Truncated { .. })
+            ),
+            "capacity {capacity}"
+        );
+        if capacity >= 12 {
+            assert_eq!(&short[8..12], &[0; 4]);
+        }
+        // Not even the parts that fit are copied.
+        assert!(short.iter().skip(13).all(|byte| *byte == 0xEE));
+    }
+    let mut out = [0u8; 32];
+    let encoder = Encoder::new(&mut out, &TAIL).unwrap();
+    assert!(matches!(
+        encoder.tail("rest", 0, 9, &[&[1; 7]]),
+        Err(CodecError::MessageLength { .. })
+    ));
+    assert_eq!(&out[8..12], &[0; 4]);
+}

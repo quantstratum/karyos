@@ -89,33 +89,50 @@ fn an_equal_frame_version_is_not_enough() {
     assert_eq!(durable.outcome, Outcome::Absent);
 }
 
-/// karyos#1497: main (admission protocol 9, 8 until karyos#1726) and 0.1.0-alpha.5 through
-/// 0.1.0-alpha.8 (column 0.1.0-alpha.5, protocol 7) refuse admission in
-/// both directions while keeping frame interoperability.
+/// karyos#1497: 0.1.0-alpha.9 and 0.1.0-alpha.10 (column 0.1.0-alpha.9,
+/// protocol 8) and 0.1.0-alpha.5 through 0.1.0-alpha.8 (column
+/// 0.1.0-alpha.5, protocol 7) refuse admission in both directions while
+/// keeping frame interoperability. The older header runs on the newer
+/// library, and not the other way. That stays so whatever `main` becomes.
 #[test]
-fn main_and_alpha5_through_alpha8_refuse_admission_in_both_directions() {
+fn the_releases_since_alpha9_and_those_before_refuse_admission_both_ways() {
     let matrix = matrix().unwrap();
     let main = side_of(&matrix, "column:main").unwrap();
+    let alpha9 = side_of(&matrix, "column:0.1.0-alpha.9").unwrap();
     let alpha5 = side_of(&matrix, "column:0.1.0-alpha.5").unwrap();
-    assert_eq!(main.tuple.admission, Some(9));
+    assert_eq!(alpha9.tuple.admission, Some(8));
     assert_eq!(alpha5.tuple.admission, Some(7));
-    assert_eq!(main.tuple.frame, alpha5.tuple.frame);
-    for (from, to) in [(&main, &alpha5), (&alpha5, &main)] {
+    assert_eq!(alpha9.tuple.frame, alpha5.tuple.frame);
+    for (from, to, c_abi) in [
+        (&alpha9, &alpha5, Outcome::Refuse),
+        (&alpha5, &alpha9, Outcome::Interoperate),
+    ] {
         let decision = decide(&matrix, from, to);
         assert_eq!(decision.outcome, Outcome::Refuse);
         assert_eq!(decision.exit(), EXIT_REFUSE);
-        let admission = decision
-            .surfaces
-            .iter()
-            .find(|surface| surface.surface == "admission")
-            .unwrap();
-        assert_eq!(admission.outcome, Outcome::Refuse);
-        let frame = decision
-            .surfaces
-            .iter()
-            .find(|surface| surface.surface == "frame")
-            .unwrap();
-        assert_eq!(frame.outcome, Outcome::Interoperate);
+        let outcome = |name: &str| {
+            let mut surfaces = decision.surfaces.iter();
+            surfaces
+                .find(|surface| surface.surface == name)
+                .unwrap()
+                .outcome
+        };
+        assert_eq!(outcome("admission"), Outcome::Refuse);
+        assert_eq!(outcome("frame"), Outcome::Interoperate);
+        assert_eq!(outcome("c_abi"), c_abi);
+        assert_eq!(outcome("cluster_peer"), Outcome::Absent);
+    }
+    // No two-build gate observed main's tuple yet: against 0.1.0-alpha.9 only
+    // the capture contract was (karyos#1742), and its refusal decides one way.
+    for (from, to, exit) in [
+        (&main, &alpha9, EXIT_REFUSE),
+        (&alpha9, &main, EXIT_NOT_COVERED),
+        (&main, &alpha5, EXIT_NOT_COVERED),
+        (&alpha5, &main, EXIT_NOT_COVERED),
+    ] {
+        let decision = decide(&matrix, from, to);
+        assert_eq!(decision.exit(), exit);
+        assert_eq!(decision.surfaces[0].outcome, Outcome::NotCovered);
     }
 }
 
@@ -125,7 +142,7 @@ fn main_and_alpha5_through_alpha8_refuse_admission_in_both_directions() {
 fn an_observed_refusal_of_main_says_which_protocol_main_spoke() {
     let matrix = matrix().unwrap();
     let main = side_of(&matrix, "column:main").unwrap();
-    for column in ["0.1.0-alpha.2", "0.1.0-alpha.4", "0.1.0-alpha.5"] {
+    for column in ["0.1.0-alpha.2", "0.1.0-alpha.4"] {
         let other = side_of(&matrix, &format!("column:{column}")).unwrap();
         for (from, to) in [(&main, &other), (&other, &main)] {
             let decision = decide(&matrix, from, to);
@@ -201,7 +218,17 @@ fn an_unknown_nested_field_or_rule_is_not_covered() {
     let main = this_side();
     assert!(main.unknown.is_empty(), "{:?}", main.unknown);
     let own = crate::versions::current().json();
-    let rows: [(&str, &str, &str); 10] = [
+    let rows: [(&str, &str, &str); 12] = [
+        (
+            "\"cluster_peer\":{",
+            "\"cluster_peer\":{\"template\":1,",
+            "cluster_peer.template",
+        ),
+        (
+            "\"rule\":\"cluster-peer-readers-first\"",
+            "\"rule\":\"exact\"",
+            "cluster_peer.rule=exact",
+        ),
         (
             "\"protocol\":{",
             "\"protocol\":{\"new_surface\":1,",
@@ -277,7 +304,13 @@ fn a_contract_1_object_names_no_capture_rule() {
             "\"capture_contract\":1",
             1,
         )
-        .replacen("\"0.1.11\"", "\"0.1.10\"", 1);
+        .replacen("\"0.1.11\"", "\"0.1.10\"", 1)
+        .replacen("\"admission\":9", "\"admission\":8", 1)
+        .replacen(
+            "\"cluster_peer\":{\"written\":1,\"read\":[1],\"rule\":\"cluster-peer-readers-first\"},",
+            "",
+            1,
+        );
     let old = side(&old).unwrap();
     assert!(old.unknown.is_empty(), "{:?}", old.unknown);
     let capture = |from: &Side, to: &Side| {
@@ -290,6 +323,42 @@ fn a_contract_1_object_names_no_capture_rule() {
     };
     assert_eq!(capture(&old, &main), Outcome::Interoperate);
     assert_eq!(capture(&main, &old), Outcome::Refuse);
+}
+
+/// The peers' messages came after 0.1.0-alpha.10, whose column has no such
+/// surface. Another version read is another tuple, and one that is no list of
+/// numbers is no versions object.
+#[test]
+fn the_versions_of_the_peers_messages_are_read_whole() {
+    let matrix = matrix().unwrap();
+    let main = this_side();
+    let before = side_of(&matrix, "column:0.1.0-alpha.9").unwrap();
+    assert_eq!(before.tuple.cluster_peer, None);
+    let decision = decide(&matrix, &before, &main);
+    let peers = decision.surfaces.last().unwrap();
+    assert_eq!(
+        (peers.surface, peers.outcome),
+        ("cluster_peer", Outcome::Absent)
+    );
+    assert_eq!(decision.outcome, Outcome::NotCovered);
+
+    let own = crate::versions::current().json();
+    let field = "\"written\":1,\"read\":[1]";
+    assert!(own.contains(field), "{own}");
+    let with = |other: &str| side(&own.replacen(field, other, 1));
+    let newer = with("\"written\":1,\"read\":[1,2]").unwrap();
+    assert!(newer.unknown.is_empty());
+    assert_eq!(newer.tuple.cluster_peer.as_ref().unwrap().read, vec![1, 2]);
+    assert_eq!(decide(&matrix, &newer, &main).outcome, Outcome::NotCovered);
+    for bad in [
+        "\"written\":1",
+        "\"read\":[1]",
+        "\"written\":\"1\",\"read\":[1]",
+        "\"written\":1,\"read\":1",
+        "\"written\":1,\"read\":[\"1\"]",
+    ] {
+        assert!(matches!(with(bad), Err(CompatError::Schema(_))), "{bad}");
+    }
 }
 
 /// The frame version appears twice, in `protocol` and in `wire`: an

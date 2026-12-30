@@ -18,8 +18,8 @@
 use std::num::NonZeroU64;
 
 use crate::consensus::TimeoutProfile;
-use crate::custom::StartError;
-use crate::driver::{ConsensusCore, Limits, LogView, NodeId};
+use crate::custom::{CoreRoom, CoreSettings, StartError};
+use crate::driver::{ConsensusCore, LogView, NodeId};
 
 /// A core that a host's two clocks drive (karyos#1723): the ticks and the
 /// event time come apart, and its recovery fails with the reason.
@@ -28,15 +28,20 @@ use crate::driver::{ConsensusCore, Limits, LogView, NodeId};
 /// stamp ticks as an event time. Only [`crate::custom::Custom`] has it.
 pub(crate) trait TimedCore: ConsensusCore {
     /// [`ConsensusCore::recover`] under the election timeouts and the
-    /// heartbeat of a profile, and the declared limits.
+    /// heartbeat of a profile, the declared limits and the largest frame.
+    /// Its Readys hold no committed entry: the node reads them from the log
+    /// up to [`ConsensusCore::committed`]. `room` is its memory, reserved
+    /// before the node touched its directory; without it, it is reserved now.
     ///
     /// # Errors
     ///
-    /// [`StartError`]: a configuration the core refuses, never replaced.
+    /// [`StartError`]: a configuration the core refuses, never replaced, or
+    /// memory that cannot be reserved.
     fn recover_timed(
         id: NodeId,
         peers: &[NodeId],
-        settings: (&TimeoutProfile, &Limits),
+        settings: &CoreSettings,
+        room: Option<CoreRoom>,
         log: &mut LogView<'_>,
     ) -> Result<Self, StartError>;
 
@@ -220,6 +225,7 @@ mod tests {
         use crate::RaftLog;
         use crate::consensus::ConfigError;
         use crate::custom::Custom;
+        use crate::driver::Limits;
 
         let dir = std::env::temp_dir().join(format!("karyos-timed-core-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -228,8 +234,13 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
             let geometry = Geometry::new(1 << 20, 1 << 24).unwrap();
             let mut log = RaftLog::create(StdDisk, dir, geometry, 1).unwrap();
-            let settings = (profile, limits);
-            let result = Custom::recover_timed(id, peers, settings, &mut LogView::new(&mut log));
+            let settings = CoreSettings {
+                profile: *profile,
+                limits: *limits,
+                largest_frame: crate::peer_codec::LARGEST_FRAME,
+            };
+            let result =
+                Custom::recover_timed(id, peers, &settings, None, &mut LogView::new(&mut log));
             // The first tick at which it asks for a vote.
             let result = result.map(|mut core| {
                 // The last raw sample counts, also with no tick: nothing was
@@ -273,7 +284,7 @@ mod tests {
             refused(ConfigError::Timeouts)
         );
         let limits = Limits {
-            in_flight_entries: u64::MAX,
+            queue: u64::MAX,
             ..Limits::W2
         };
         assert_eq!(

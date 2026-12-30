@@ -21,7 +21,7 @@ use karyos_agent::journal::Journal;
 use karyos_cluster::dedup::Outcome;
 use karyos_cluster::log::Entry;
 use karyos_cluster::service::{
-    Applied, ClusteredService, ContainerConfig, Context, Envelope, NotLeader, Propose,
+    Applied, ClusteredService, ContainerConfig, Context, CoreRefused, Envelope, Propose,
     ServiceContainer,
 };
 
@@ -97,7 +97,7 @@ struct Core {
 }
 
 impl Propose for Core {
-    fn propose(&mut self, payload: Vec<u8>) -> Result<(), NotLeader> {
+    fn propose(&mut self, payload: Vec<u8>) -> Result<(), CoreRefused> {
         self.pending.push(payload);
         Ok(())
     }

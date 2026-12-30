@@ -17,6 +17,8 @@ categories = ["network-programming", "concurrency"]
 [dependencies]
 karyos-archive.workspace = true
 karyos-codec.workspace = true
+# The messages between peers (peer_codec): compile time only.
+karyos-codec-derive.workspace = true
 thiserror.workspace = true
 # The rebuild identity's derivation (ADR-0123 decision 2), with backups only.
 sha2 = { workspace = true, optional = true }
@@ -47,6 +49,9 @@ required-features = ["backup"]
 karyos-sys = { workspace = true, features = ["alloc-count"] }
 # The calibration and UTC reference records of tests/c_time_evidence.rs.
 karyos-trace.workspace = true
+# The properties of the peer messages' decoder, a parser of untrusted input
+# (karyos#1717).
+proptest.workspace = true
 
 [lints]
 workspace = true

@@ -15,9 +15,10 @@
 //! defined in `versions.md`: `exact` (the same number on both sides),
 //! `exact-0y-min-patch` (owner item 48: the exact `0.y` line and a
 //! library patch at least the header's) and `exact-major-min-minor` (the
-//! same major, and a minor of the core at least the backend's; ADR-0147) and
-//! `min-reader` (the reader's number at least the writer's; karyos#1742). A
-//! new field is additive and
+//! same major, and a minor of the core at least the backend's; ADR-0147),
+//! `min-reader` (the reader's number at least the writer's; karyos#1742) and
+//! `cluster-peer-readers-first` (each side reads the version that the other
+//! writes; ADR-0152). A new field is additive and
 //! keeps [`SCHEMA_VERSION`]; removing a field or changing its meaning
 //! increments it.
 
@@ -75,6 +76,11 @@ pub struct Versions {
     pub archive_durable: u16,
     /// The `karyosd` configuration file schema version.
     pub config: u32,
+    /// The version of the messages between the peers of a Cluster (schema 7)
+    /// that this build writes.
+    pub cluster_peer_written: u16,
+    /// The versions of them that it reads.
+    pub cluster_peer_read: &'static [u16],
     /// The version of the contract that the core serves a backend of another
     /// crate on.
     pub backend_contract: ContractVersion,
@@ -115,6 +121,8 @@ pub fn current_with(schema: &IoSchema) -> Versions {
         capture_contract: karyos_archive::group::record::CONTRACT_VERSION,
         archive_durable: karyos_archive::durable::VERSION,
         config: crate::config::SCHEMA_VERSION,
+        cluster_peer_written: karyos_cluster::peer_codec::VERSION_WRITTEN,
+        cluster_peer_read: &karyos_cluster::peer_codec::VERSIONS_READ,
         backend_contract: SERVED_CONTRACT,
         backend_contract_released: SERVED_CONTRACT_RELEASED,
         backends: BACKENDS.map(|name| Backend {
@@ -144,6 +152,7 @@ impl Versions {
                 r#""c_abi":{{"version":"{}.{}.{}","rule":"exact-0y-min-patch"}},"#,
                 r#""wire":{{"frame":{},"archive_control":{},"cluster_log":{},"group_record":{},"capture_contract":{},"capture_contract_rule":"min-reader","archive_durable":{},"rule":"exact"}},"#,
                 r#""config":{{"schema_version":{},"rule":"exact"}},"#,
+                r#""cluster_peer":{{"written":{},"read":{:?},"rule":"cluster-peer-readers-first"}},"#,
                 r#""backend_contract":{{"version":"{}","released":{},"rule":"exact-major-min-minor"}},"#,
                 r#""backends":["#
             ),
@@ -162,6 +171,8 @@ impl Versions {
             self.capture_contract,
             self.archive_durable,
             self.config,
+            self.cluster_peer_written,
+            self.cluster_peer_read,
             self.backend_contract,
             self.backend_contract_released,
         );
@@ -250,6 +261,14 @@ mod tests {
         );
         assert_eq!(versions.archive_durable, karyos_archive::durable::VERSION);
         assert_eq!(versions.config, crate::config::SCHEMA_VERSION);
+        assert_eq!(
+            versions.cluster_peer_written,
+            karyos_cluster::peer_codec::VERSION_WRITTEN
+        );
+        assert_eq!(
+            versions.cluster_peer_read,
+            karyos_cluster::peer_codec::VERSIONS_READ
+        );
         assert_eq!(versions.backend_contract, SERVED_CONTRACT);
         assert_eq!(versions.backend_contract_released, SERVED_CONTRACT_RELEASED);
     }
@@ -290,6 +309,7 @@ mod tests {
             r#"{"name":"ef_vi","compiled":false}"#,
             r#"{"name":"dpdk","compiled":false}"#,
             r#""config":{"schema_version":1,"rule":"exact"}"#,
+            r#""cluster_peer":{"written":1,"read":[1],"rule":"cluster-peer-readers-first"}"#,
             r#""backend_contract":{"version":"1.0","released":true,"rule":"exact-major-min-minor"}"#,
         ] {
             assert!(json.contains(field), "{field} in {json}");

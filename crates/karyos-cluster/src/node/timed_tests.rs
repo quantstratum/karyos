@@ -3,7 +3,8 @@
 //! A node on a host's two clocks (karyos#1723): three
 //! shipped nodes on the custom core, over real logs, driven in
 //! nanoseconds. Each server's monotonic clock has its own origin, and its
-//! event time its own error.
+//! event time its own error. What a leader takes while it is behind is in
+//! `backlog`.
 
 #![allow(
     clippy::unwrap_used,
@@ -12,27 +13,35 @@
     reason = "test helpers, as ADR-0007 allows in tests"
 )]
 
+mod backlog;
+mod outcomes;
+mod room;
+
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::backlog::BacklogLimits;
 use crate::consensus::{
     ConfigError as CoreConfigError, LAN_DEDICATED, LAN_SHARED, SAME_HOST, TimeoutProfile,
 };
 use crate::custom::{Custom, StartError};
-use crate::driver::{ConsensusCore, Limits, NodeId};
+use crate::driver::{ConsensusCore, Limit, Limits, LogView, NodeId, Refused};
 use crate::guards::Lease;
 use crate::node::{
-    Answer, ClusterNode, Delivery, NodeError, Outbox, Storage, TimedConfig, TimedMessage, TimedNode,
+    APPLY_BYTES, APPLY_ENTRIES, Answer, ApplyBudget, ClusterNode, Delivery, NodeError, Outbox,
+    Proposer, Storage, TimedConfig, TimedMessage, TimedNode,
 };
-use crate::service::ServiceSnapshot;
-use crate::service::{ClusteredService, ContainerConfig, Context};
+use crate::peer_codec::{LARGEST_FRAME, LEAST_LARGEST_FRAME, MAX_ENTRY_PAYLOAD};
+use crate::service::{ClusteredService, ContainerConfig, Context, CoreRefused, Envelope};
+use crate::service::{Propose, ServiceSnapshot};
 use crate::snapshot::SnapshotConfig;
 use crate::timed::{ClockError, ClockSample, TimedCore};
-use crate::{DedupConfig, Request};
-use karyos_archive::disk::{Disk, StdDisk};
+use crate::{DedupConfig, Entry, HardState, RaftLog, Request};
+use karyos_archive::disk::{Disk, EntryKind, StdDisk};
 use karyos_archive::segment::Geometry;
 
 const CLIENT: NodeId = 9;
@@ -47,13 +56,19 @@ fn geometry() -> Geometry {
     Geometry::new(1 << 20, 1 << 24).unwrap()
 }
 
-/// Records the log time of every command and firing. A command of eight
-/// bytes schedules timer 1 for that log time.
+/// Records the log time of every command and firing, and the timer of each
+/// firing. A command of eight bytes schedules timer 1 for that log time. One
+/// of sixteen bytes has the timer too, and cancels it for a time of 0. A
+/// timer from `AGAIN` on schedules itself again when it fires, for a time
+/// that is long past.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Journal {
     commands: Vec<u64>,
     fired: Vec<u64>,
+    timers: Vec<u64>,
 }
+
+const AGAIN: u64 = 1 << 32;
 
 impl ClusteredService for Journal {
     fn on_command(
@@ -66,12 +81,25 @@ impl ClusteredService for Journal {
         self.commands.push(context.log_time());
         if let Ok(deadline) = <[u8; 8]>::try_from(command) {
             context.schedule(1, u64::from_le_bytes(deadline)).unwrap();
+        } else if command.len() == 16 {
+            let part = |at: usize| u64::from_le_bytes(command[at..at + 8].try_into().unwrap());
+            match (part(0), part(8)) {
+                // It may have fired.
+                (timer, 0) => {
+                    let _ = context.cancel(timer);
+                }
+                (timer, deadline) => context.schedule(timer, deadline).unwrap(),
+            }
         }
         Some(0)
     }
 
-    fn on_timer(&mut self, context: &mut Context<'_>, _: u64) {
+    fn on_timer(&mut self, context: &mut Context<'_>, timer: u64) {
         self.fired.push(context.log_time());
+        self.timers.push(timer);
+        if timer >= AGAIN {
+            context.schedule(timer, 1).unwrap();
+        }
     }
 
     fn on_configuration(&mut self, _: &mut Context<'_>, _: &[u8]) {}
@@ -135,10 +163,13 @@ impl Drop for Root {
 }
 
 fn config(profile: TimeoutProfile) -> TimedConfig {
+    let container = ContainerConfig::default().with_dedup(DedupConfig::default().with_sessions(4));
     TimedConfig {
         profile,
         limits: Limits::W2,
-        container: ContainerConfig::default().with_dedup(DedupConfig::default().with_sessions(4)),
+        largest_frame: LARGEST_FRAME,
+        container,
+        backlog: BacklogLimits::of(&container),
     }
 }
 
@@ -191,6 +222,9 @@ struct Cluster {
     leader_changes: u32,
     last_leader: Option<NodeId>,
     sequence: u64,
+    /// The most entries of an append that was delivered, and to whom: of two
+    /// as long, the highest server.
+    longest_append: (usize, NodeId),
 }
 
 impl Cluster {
@@ -216,6 +250,7 @@ impl Cluster {
             leader_changes: 0,
             last_leader: None,
             sequence: 0,
+            longest_append: (0, 0),
         }
     }
 
@@ -249,6 +284,9 @@ impl Cluster {
     }
 
     fn deliver(&mut self, from: NodeId, to: NodeId, message: TimedMessage) {
+        if let Delivery::Core(core) = &message {
+            self.longest_append = self.longest_append.max((core.entries.len(), to));
+        }
         let mut out = Vec::new();
         self.nodes[to as usize].deliver(from, message, &mut out);
         self.send(to, out);
@@ -449,10 +487,125 @@ fn a_refused_profile_membership_or_limit_writes_nothing() {
         refused(&with(|_| {}), vec![0, 1]),
         NodeError::Core(StartError::Config(CoreConfigError::VoterCount(2)))
     ));
-    assert!(matches!(
-        refused(&with(|config| config.limits.queue = 0), vec![0, 1, 2]),
-        NodeError::Core(_)
-    ));
+    // One below each least limit, and one past each end of the frame.
+    for (limit, least, set) in LEAST {
+        let mut low = smallest();
+        set(&mut low, least - 1);
+        assert!(matches!(
+            refused(&low, vec![0, 1, 2]),
+            NodeError::Core(StartError::Below { limit: found, least: named })
+                if found == limit && named == least
+        ));
+    }
+    for frame in [0, LEAST_LARGEST_FRAME - 1, LARGEST_FRAME + 1, usize::MAX] {
+        let mut config = smallest();
+        config.largest_frame = frame;
+        assert!(matches!(
+            refused(&config, vec![0, 1, 2]),
+            NodeError::Core(StartError::Frame(found)) if found == frame
+        ));
+    }
+}
+
+/// The least value of each limit: the longest entry is 65,581 bytes, and
+/// the log reads it in a frame of 36 more.
+type Least = (Limit, u64, fn(&mut TimedConfig, u64));
+const LEAST: [Least; 4] = [
+    (Limit::InFlightEntries, 1, |config, value| {
+        config.limits.in_flight_entries = value;
+    }),
+    (Limit::InFlightBytes, 65_581, |config, value| {
+        config.limits.in_flight_bytes = value;
+    }),
+    (Limit::Queue, 1, |config, value| config.limits.queue = value),
+    (Limit::LogRead, 65_617, |config, value| {
+        config.limits.log_read_bytes = value;
+    }),
+];
+
+/// The smallest configuration that a start takes.
+fn smallest() -> TimedConfig {
+    let mut config = config(SAME_HOST);
+    config.largest_frame = LEAST_LARGEST_FRAME;
+    for (_, least, set) in LEAST {
+        set(&mut config, least);
+    }
+    config
+}
+
+#[test]
+fn the_longest_command_commits_under_the_smallest_configuration() {
+    let mut cluster = Cluster::new(&smallest(), Order::AfterAllTick);
+    let (leader, epoch) = cluster.register();
+    let command = vec![7; crate::service::MAX_COMMAND];
+    for _ in 0..3 {
+        assert_eq!(cluster.command(leader, epoch, &command), APPLIED);
+        cluster.run(40);
+    }
+    // A follower that comes back gets them from the leader's log.
+    let away = (leader + 1) % 3;
+    cluster.down = Some(away);
+    for _ in 0..3 {
+        assert_eq!(cluster.command(leader, epoch, &command), APPLIED);
+        cluster.run(40);
+    }
+    cluster.down = None;
+    cluster.run(400);
+    for id in 0..3 {
+        assert_eq!(cluster.service(id).commands.len(), 6, "server {id}");
+    }
+}
+
+/// A server's window and queue bound what it sends and proposes. One with a
+/// window of one takes the appends of a leader with another.
+#[test]
+fn an_append_of_64_entries_is_taken_whatever_the_window_of_its_receiver() {
+    let root = Root::new();
+    let nodes = (0..3)
+        .map(|id| {
+            let config = if id == 0 {
+                smallest()
+            } else {
+                config(SAME_HOST)
+            };
+            Node::Timed(create(&root, id, &config).unwrap())
+        })
+        .collect();
+    let mut cluster = Cluster::of(root, nodes, Order::AfterAllTick);
+    cluster.down = Some(0);
+    let (leader, epoch) = cluster.register();
+    for _ in 0..200 {
+        assert_eq!(cluster.command(leader, epoch, b"x"), APPLIED);
+    }
+    cluster.down = None;
+    cluster.longest_append = (0, 0);
+    cluster.run(600);
+    // To the server with the window of one, and to no other.
+    assert_eq!(cluster.longest_append, (64, 0));
+    assert_eq!(cluster.leader(), Some(leader));
+    assert_eq!(cluster.service(0), cluster.service(leader));
+    assert_eq!(cluster.service(0).commands.len(), 200);
+}
+
+/// An entry that no server can send to another is refused as that, and not
+/// as a leader's lack of room; the node stays as it was.
+#[test]
+fn an_entry_too_long_to_send_is_refused_for_good() {
+    let mut cluster = Cluster::new(&config(SAME_HOST), Order::AfterAllTick);
+    let (leader, epoch) = cluster.register();
+    let node = &mut cluster.nodes[leader as usize].timed().node;
+    let base = node.base;
+    let (core, log) = node.running.as_mut().unwrap();
+    let before = core.received();
+    let mut view = LogView::new(log).with_base(base);
+    let long = vec![0; MAX_ENTRY_PAYLOAD + 1];
+    assert_eq!(core.propose_slice(&long, &mut view), Err(Refused::TooLarge));
+    assert_eq!(
+        Proposer::new(core, &mut view).propose_slice(&long),
+        Err(CoreRefused::TooLarge)
+    );
+    assert_eq!(core.received(), before);
+    assert_eq!(cluster.command(leader, epoch, b"x"), APPLIED);
 }
 
 /// A profile whose tick is not a millisecond: the ticks are its own, and
@@ -581,16 +734,19 @@ fn an_extreme_event_time_stops_no_replica() {
     }
 }
 
-/// The real disk, whose read number `fail` from now fails, once.
+/// The real disk, whose read number `fail` from now fails, once. Each write
+/// fails while it is `full`.
 #[derive(Debug, Clone)]
 struct Faulty {
     left: Arc<AtomicU64>,
+    full: Arc<AtomicBool>,
 }
 
 impl Faulty {
     fn new() -> Self {
         Self {
             left: Arc::new(AtomicU64::new(u64::MAX)),
+            full: Arc::default(),
         }
     }
 
@@ -616,6 +772,9 @@ impl Disk for Faulty {
         StdDisk.open_read(path)
     }
     fn write_at(&mut self, file: &Self::File, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if self.full.load(Ordering::Relaxed) {
+            return Err(io::Error::other("an injected write failure"));
+        }
         StdDisk.write_at(file, offset, bytes)
     }
     fn read_at(&mut self, file: &Self::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -640,6 +799,15 @@ impl Disk for Faulty {
     }
     fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
         StdDisk.sync_dir(dir)
+    }
+    fn create_dir(&mut self, path: &Path) -> io::Result<()> {
+        StdDisk.create_dir(path)
+    }
+    fn entries(&mut self, dir: &Path) -> io::Result<Vec<(OsString, EntryKind)>> {
+        StdDisk.entries(dir)
+    }
+    fn kind(&mut self, path: &Path) -> io::Result<EntryKind> {
+        StdDisk.kind(path)
     }
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
         StdDisk.list(dir)
@@ -709,7 +877,10 @@ fn a_restart_that_cannot_read_stays_down_and_the_next_one_works() {
     let last = cluster.read(leader).container().applied().unwrap();
     assert!(base.index < last);
     let watermark = *cluster.service(leader).commands.last().unwrap();
-    cluster.nodes[leader as usize].timed().shutdown().unwrap();
+    cluster.nodes[leader as usize]
+        .timed()
+        .shutdown(&mut Vec::new())
+        .unwrap();
 
     let disk = Faulty::new();
     let dir = cluster.root.server(leader);
@@ -841,7 +1012,7 @@ fn every_start_keeps_the_profile_and_takes_a_new_baseline() {
     // And far above.
     node.restart(StdDisk).unwrap();
     assert!(range.contains(&ticks_to_campaign(&mut node, 9_000 * SECOND)));
-    node.shutdown().unwrap();
+    node.shutdown(&mut Vec::new()).unwrap();
     let mut node = open(&root, 0, &config);
     assert!(range.contains(&ticks_to_campaign(&mut node, 40 * SECOND)));
 }
@@ -866,7 +1037,7 @@ fn a_long_pause_starts_no_election_by_itself() {
 fn a_restart_that_fails_says_so_and_can_be_repeated() {
     let root = Root::new();
     let mut node = create(&root, 0, &config(SAME_HOST)).unwrap();
-    node.shutdown().unwrap();
+    node.shutdown(&mut Vec::new()).unwrap();
     let (dir, away) = (root.server(0), root.0.join("away"));
     std::fs::rename(&dir, &away).unwrap();
     assert!(matches!(node.restart(StdDisk), Err(NodeError::Log(_))));
@@ -1014,4 +1185,194 @@ fn a_leader_behind_the_log_uses_the_logs_time() {
     assert!(cluster.event[next as usize] < deadline);
     assert_eq!(cluster.service(next).fired, [ahead]);
     assert_eq!(cluster.lease(next), ahead);
+}
+
+/// Appends to the log in `dir`, committed: `rounds` times a command of the
+/// session `epoch` that schedules timer 1, an empty entry and the timer's
+/// firing, then one command more, whose timer has not fired. Every deadline
+/// is long past. The log's last index.
+fn history(dir: &Path, epoch: u64, rounds: u64) -> u64 {
+    let mut log = RaftLog::open(StdDisk, dir, geometry()).unwrap().log;
+    let state = log.hard_state().unwrap();
+    let last = log.last_index().unwrap();
+    let mut time = log.entries(last..last + 1, u64::MAX).unwrap()[0].event_time;
+    let mut entries = Vec::new();
+    for round in 0..=rounds {
+        time += 1;
+        let request = Request::new(u64::from(CLIENT), epoch, round, round);
+        let command = &time.to_le_bytes();
+        let (timer, deadline) = (1, time);
+        let payloads = [
+            Envelope::Request { request, command }.to_vec().unwrap(),
+            Vec::new(),
+            Envelope::TimerFired { timer, deadline }.to_vec().unwrap(),
+        ];
+        let kept = if round < rounds { 3 } else { 1 };
+        for payload in payloads.into_iter().take(kept) {
+            entries.push(Entry {
+                index: last + 1 + entries.len() as u64,
+                term: state.current_term,
+                event_time: time,
+                payload,
+            });
+        }
+    }
+    let _ = log.append(&entries).unwrap();
+    let _ = log.sync().unwrap();
+    let last = log.last_index().unwrap();
+    log.save_hard_state(HardState {
+        commit: Some(last),
+        ..state
+    })
+    .unwrap();
+    log.close().unwrap();
+    last
+}
+
+/// A server is elected in the middle of a long replay and keeps its term to
+/// the end of it: votes, appends and heartbeats do not wait for the entries.
+/// It takes a registration meanwhile, and answers it once it applied. And it
+/// proposes no firing for a timer that a later entry of the log fires: only
+/// the one that is due at the end, once.
+#[test]
+fn a_leader_elected_during_a_long_replay_keeps_its_term() {
+    const ROUNDS: u64 = 20_000;
+    let mut config = config(SAME_HOST);
+    // The registration enters behind all of it.
+    config.backlog.unapplied_entries = 1 << 20;
+    let root = Root::new();
+    let nodes = (0..3)
+        .map(|id| Node::Timed(create(&root, id, &config).unwrap()))
+        .collect();
+    let mut cluster = Cluster::of(root, nodes, Order::AfterEachTick);
+    let (_, epoch) = cluster.register();
+    cluster.run(100);
+    for id in 0..3 {
+        cluster.nodes[id as usize]
+            .timed()
+            .shutdown(&mut Vec::new())
+            .unwrap();
+        let _ = history(&cluster.root.server(id), epoch, ROUNDS);
+        cluster.nodes[id as usize] = Node::Timed(open(&cluster.root, id, &config).with_records());
+    }
+    cluster.queue.clear();
+    cluster.last_leader = None;
+    cluster.leader_changes = 0;
+    for _ in 0..20 {
+        if cluster.leader().is_none() {
+            cluster.step(15 * MS);
+        }
+    }
+    let leader = cluster.leader().unwrap();
+    let term = cluster.read(leader).core().unwrap().term();
+    let left: Vec<u64> = (0..3).map(|id| cluster.read(id).behind()).collect();
+    assert!(left.iter().all(|&left| left > 10_000), "{left:?}");
+    cluster.deliver(CLIENT, leader, Delivery::Register);
+    while cluster.read(leader).behind() > 0 {
+        assert!(cluster.received.is_empty(), "{:?}", cluster.received);
+        cluster.step(15 * MS);
+    }
+    cluster.run(40);
+    assert!(matches!(
+        cluster.received[..],
+        [Delivery::Registered { .. }]
+    ));
+    assert_eq!(
+        (cluster.leader(), cluster.leader_changes),
+        (Some(leader), 1)
+    );
+    assert_eq!(cluster.read(leader).core().unwrap().term(), term);
+    for id in 0..3 {
+        let kinds = cluster.read(id).kinds();
+        let firings = kinds.iter().filter(|(_, kind)| *kind == "timer").count();
+        assert_eq!(firings as u64, ROUNDS + 1, "server {id}");
+        assert_eq!(cluster.service(id).fired.len() as u64, ROUNDS + 1);
+        assert_eq!(cluster.service(id).commands.len() as u64, ROUNDS + 1);
+    }
+}
+
+/// A snapshot that is installed over a backlog moves the cursor to its base:
+/// none of the entries that waited applies any more, and a restart begins
+/// there too.
+#[test]
+fn a_snapshot_installed_over_a_backlog_moves_the_cursor_to_its_base() {
+    let config = config(SAME_HOST);
+    let mut cluster = Cluster::new(&config, Order::AfterEachTick);
+    let (_, epoch) = cluster.register();
+    cluster.run(100);
+    let over = |cluster: &Cluster, id: NodeId| {
+        let store = cluster.root.server(id).join("snapshots");
+        std::fs::create_dir_all(&store).unwrap();
+        let policy = SnapshotConfig::default()
+            .with_every_entries(500)
+            .with_allowance(0);
+        TimedNode::open(
+            id,
+            vec![0, 1, 2],
+            (StdDisk, &cluster.root.server(id)),
+            geometry(),
+            Journal::default(),
+            &config,
+            Storage {
+                snapshots: Some((&store, policy, ServiceSnapshot::new(1 << 16, 8))),
+                hold: None,
+            },
+        )
+        .unwrap()
+    };
+    let sample = ClockSample {
+        monotonic_ns: 1,
+        event_time_ns: EPOCH,
+    };
+    for id in 0..3 {
+        cluster.nodes[id as usize]
+            .timed()
+            .shutdown(&mut Vec::new())
+            .unwrap();
+    }
+    let longest = history(&cluster.root.server(0), epoch, 2_000);
+    let mut ahead = over(&cluster, 0);
+    while ahead.node().behind() > 0 {
+        ahead.tick(sample, &mut Vec::new());
+    }
+    let (base, sections) = ahead.node().latest_snapshot().unwrap();
+    assert_eq!(base.index, longest);
+
+    let held = history(&cluster.root.server(1), epoch, 1_000);
+    let mut node = over(&cluster, 1);
+    node.tick(sample, &mut Vec::new());
+    let applied = node.node().container().applied().unwrap();
+    assert!(applied < held && held < base.index);
+    assert_eq!(node.node().behind(), held - applied);
+    node.deliver(0, Delivery::Snapshot { base, sections }, &mut Vec::new());
+    for restarted in [false, true] {
+        if restarted {
+            node.restart(StdDisk).unwrap();
+        }
+        for _ in 0..3 {
+            assert!(node.node().is_up());
+            assert_eq!(node.node().container().applied(), Some(base.index));
+            assert_eq!((node.node().base(), node.node().behind()), (Some(base), 0));
+            // This service restores nothing, so what it has it applied.
+            assert_eq!(node.node().container().service(), &Journal::default());
+            node.tick(sample, &mut Vec::new());
+        }
+    }
+    let sessions = |node: &TimedNode<Journal, StdDisk>| node.node().container().sessions().clone();
+    assert_eq!(sessions(&node), sessions(&ahead));
+}
+
+/// The first entry of a call is taken whatever its length; every other one
+/// only within what is left of both bounds, to the byte and to the entry.
+#[test]
+fn the_budget_of_a_call_takes_its_first_entry_and_then_what_fits() {
+    let mut budget = ApplyBudget::default();
+    assert!(budget.take(APPLY_BYTES + 1));
+    assert!(!budget.take(0));
+    let mut budget = ApplyBudget::default();
+    assert!(budget.take(1) && budget.take(APPLY_BYTES - 2));
+    assert!(!budget.take(2) && budget.take(1) && !budget.take(1));
+    let mut budget = ApplyBudget::default();
+    assert!((0..APPLY_ENTRIES).all(|_| budget.take(1)));
+    assert!(!budget.take(1));
 }

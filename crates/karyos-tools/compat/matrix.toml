@@ -96,9 +96,11 @@ config = 1
 # The reasons are printed as they stand here, so a protocol of main in them is
 # that of its observation and says so.
 # karyos#1726 makes main's admission protocol 9 (ADR-0153: the realtime
-# evidence in the trace mirror, layout 2). No two-build gate has observed the
-# pair of `main` and 0.1.0-alpha.9 since, so it has no entry and is not
-# covered. The entries with the older columns were observed before.
+# evidence in the trace mirror, layout 2), and karyos#1717 adds the messages
+# between the peers of a Cluster, a surface that no release has. No two-build
+# gate has observed the pair of `main` and 0.1.0-alpha.9 since, so it has an
+# entry for the capture contract alone (karyos#1742, at the end) and the rest
+# is not covered. The entries with the older columns were observed before.
 [[column]]
 name = "main"
 [column.versions]
@@ -111,6 +113,7 @@ group_record = 2
 capture_contract = 2
 archive_durable = 1
 config = 1
+cluster_peer = { written = 1, read = [1] }
 
 # Admission: a driver admits only its own protocol version
 # (crates/karyos-ffi/tests/connect.rs; conformance op.connect.other.version).
@@ -401,46 +404,49 @@ reason = "no Karyos build runs on Windows"
 # by `scripts/compat-test.sh <tree of v0.1.0-alpha.8> 0.1.0-alpha.5` (its
 # run, head and command: the pull request of karyos#1497) with the Rust
 # client and the C client of each build. The frame version and the C ABI
-# version are the same as before it. All entries below that name `main`
-# were observed when main's C ABI was 0.1.10 (before karyos#1571).
+# version are the same as before it.
+# These six entries are in the name of the column 0.1.0-alpha.9, the tuple
+# that they were observed on while `main` had it; the two-build gate of
+# 0.1.0-alpha.9 observed them again on its release head
+# (RELEASE-NOTES-0.1.0-alpha.9.md).
 [[entry]]
 surface = "admission"
-from = "main"
+from = "0.1.0-alpha.9"
 to = "0.1.0-alpha.5"
 outcome = "refuse"
-reason = "IncompatibleVersion, observed by scripts/compat-test.sh while main spoke protocol 8: the karyosd of 0.1.0-alpha.8 (protocol 7) refuses main's protocol and states its own; the Rust client reads AttachError::IncompatibleVersion { driver: Some(7) }, the C client KARYOS_E_INCOMPATIBLE_DRIVER with value 7, no handle and no region mapped"
+reason = "IncompatibleVersion, observed by scripts/compat-test.sh: the karyosd of 0.1.0-alpha.8 (protocol 7) refuses 0.1.0-alpha.9's protocol 8 and states its own; the Rust client reads AttachError::IncompatibleVersion { driver: Some(7) }, the C client KARYOS_E_INCOMPATIBLE_DRIVER with value 7, no handle and no region mapped"
 
 [[entry]]
 surface = "admission"
 from = "0.1.0-alpha.5"
-to = "main"
+to = "0.1.0-alpha.9"
 outcome = "refuse"
-reason = "IncompatibleVersion, observed by scripts/compat-test.sh while main spoke protocol 8: the main karyosd refuses protocol 7 and states its own protocol, 8 in that run; the Rust client of 0.1.0-alpha.8 reads AttachError::IncompatibleVersion { driver: Some(8) }, its C client KARYOS_E_INCOMPATIBLE_DRIVER with value 8, no handle and no region mapped"
+reason = "IncompatibleVersion, observed by scripts/compat-test.sh: the karyosd of 0.1.0-alpha.9 (protocol 8) refuses protocol 7 and states its own; the Rust client of 0.1.0-alpha.8 reads AttachError::IncompatibleVersion { driver: Some(8) }, its C client KARYOS_E_INCOMPATIBLE_DRIVER with value 8, no handle and no region mapped"
 
 [[entry]]
 surface = "frame"
-from = "main"
+from = "0.1.0-alpha.9"
 to = "0.1.0-alpha.5"
 outcome = "interoperate"
-reason = "observed by scripts/compat-test.sh: a main sender and a 0.1.0-alpha.8 receiver, 200 of 200 in order"
+reason = "observed by scripts/compat-test.sh: a 0.1.0-alpha.9 sender and a 0.1.0-alpha.8 receiver, 200 of 200 in order"
 
 [[entry]]
 surface = "frame"
 from = "0.1.0-alpha.5"
-to = "main"
+to = "0.1.0-alpha.9"
 outcome = "interoperate"
-reason = "observed by scripts/compat-test.sh: a 0.1.0-alpha.8 sender and a main receiver, 200 of 200 in order"
+reason = "observed by scripts/compat-test.sh: a 0.1.0-alpha.8 sender and a 0.1.0-alpha.9 receiver, 200 of 200 in order"
 
 [[entry]]
 surface = "c_abi"
 from = "0.1.0-alpha.5"
-to = "main"
+to = "0.1.0-alpha.9"
 outcome = "interoperate"
 reason = "observed by scripts/compat-test.sh: a 0.1.9 header's client on the 0.1.10 library accepts it (same 0.1 line, a higher patch), runs a driver, adds a subscription with its header's options of 40 bytes and reads lane 0 through it; an overrun it provokes is answered KARYOS_OK by karyos_subscription_poll with nothing delivered, and the next message is read (karyos#1455)"
 
 [[entry]]
 surface = "c_abi"
-from = "main"
+from = "0.1.0-alpha.9"
 to = "0.1.0-alpha.5"
 outcome = "refuse"
 reason = "observed by scripts/compat-test.sh: a 0.1.10 header's client on the 0.1.9 library refuses it at karyos_abi_version (patch 9 below the header's); since karyos#1455 the probe references karyos_subscription_poll_with weakly to link at all, the 0.1.9 library having no such symbol"

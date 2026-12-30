@@ -645,9 +645,9 @@ struct Recorder {
 }
 
 impl Propose for Recorder {
-    fn propose(&mut self, payload: Vec<u8>) -> Result<(), NotLeader> {
+    fn propose(&mut self, payload: Vec<u8>) -> Result<(), CoreRefused> {
         if !self.leads {
-            return Err(NotLeader::new(None));
+            return Err(NotLeader::new(None).into());
         }
         self.proposed.push(payload);
         Ok(())
@@ -675,7 +675,7 @@ fn test_container_a_leader_proposes_the_bounds_until_they_apply() {
     let mut follower = Recorder::default();
     assert_eq!(
         container.propose_bounds(&mut follower),
-        Err(NotLeader::new(None))
+        Err(NotLeader::new(None).into())
     );
     let mut leader = Recorder {
         leads: true,
