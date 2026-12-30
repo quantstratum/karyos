@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::backlog::BacklogLimits;
 use crate::consensus::{
@@ -732,16 +732,19 @@ fn an_extreme_event_time_stops_no_replica() {
     }
 }
 
-/// The real disk, whose read number `fail` from now fails, once.
+/// The real disk, whose read number `fail` from now fails, once. Each write
+/// fails while it is `full`.
 #[derive(Debug, Clone)]
 struct Faulty {
     left: Arc<AtomicU64>,
+    full: Arc<AtomicBool>,
 }
 
 impl Faulty {
     fn new() -> Self {
         Self {
             left: Arc::new(AtomicU64::new(u64::MAX)),
+            full: Arc::default(),
         }
     }
 
@@ -767,6 +770,9 @@ impl Disk for Faulty {
         StdDisk.open_read(path)
     }
     fn write_at(&mut self, file: &Self::File, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if self.full.load(Ordering::Relaxed) {
+            return Err(io::Error::other("an injected write failure"));
+        }
         StdDisk.write_at(file, offset, bytes)
     }
     fn read_at(&mut self, file: &Self::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {

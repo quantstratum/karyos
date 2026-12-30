@@ -272,7 +272,9 @@ impl Bounds {
     ///   Ready (pending, the Ready's and the two on the way back), in the two
     ///   lists of free ones, and in the vectors of one append or one run;
     /// - the two read windows and the encoded request;
-    /// - the messages, their terms and the followers that need a snapshot.
+    /// - the messages, those that a node with a directory of its own holds
+    ///   until the output is back among them, their terms and the followers
+    ///   that need a snapshot.
     fn host_bytes(short: usize, voters: usize) -> Option<usize> {
         let long = MAX_ENTRIES.checked_add(REPLAY)?.checked_add(OUTBOUND)?;
         let ready = short.checked_add(MAX_ENTRIES)?;
@@ -282,7 +284,7 @@ impl Bounds {
             // The free long ones, those of a message, the run and its spare,
             // and those of an append.
             .checked_add(2 * MAX_ENTRIES + 2 * REPLAY + OUTBOUND)?;
-        let messages = 4 * size_of::<(NodeId, Message)>() + 2 * size_of::<(u64, CoreMessage)>();
+        let messages = 5 * size_of::<(NodeId, Message)>() + 2 * size_of::<(u64, CoreMessage)>();
         [
             long.checked_mul(MAX_ENTRY_PAYLOAD)?,
             short.checked_mul(SHORT_PAYLOAD)?,
@@ -2129,7 +2131,7 @@ mod tests {
         assert!(bytes(edge) <= MAX_POOL_BYTES && bytes(edge + 1) > MAX_POOL_BYTES);
         assert_eq!(bounds(edge).unwrap().ready_entries, edge + 1 + MAX_ENTRIES);
         assert_eq!(bounds(edge + 1), None);
-        assert_eq!(edge, 812_595);
+        assert_eq!(edge, 812_523);
         let limits = Limits {
             queue: u64::MAX,
             ..Limits::W2

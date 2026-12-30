@@ -7,8 +7,9 @@
   grows: `OutputSizes::least` is the least that a node takes, and a call with
   less is refused and does nothing. An append without room leaves as a
   heartbeat, is counted in `PersistentNode::lost` and is sent again. The host
-  sends the frames and clears the output when it likes; what a node makes and
-  reads of them allocates nothing. `deliver` refuses a message of the core,
+  sends the frames and clears the output when it likes; once its log has
+  grown to its load, a node allocates nothing to make and read the frames of
+  normal work. `deliver` refuses a message of the core,
   which now comes in a frame. A `TimedNode` and the harness's node still send
   values. The crate stays internal (karyos#1717).
 - `PersistentNode::receive` refuses, each with an error and a count, a frame of
@@ -16,9 +17,11 @@
   the schema, malformed, or accepting entries that the leader does not have.
   None changes the node, and the next good frame is taken (karyos#1717).
 - `PersistentConfig` gains `output`. A `PersistentNode` refuses a voter with
-  the number 0, which no frame can name, and a capacity for timers other than
-  the default of 1,024, which every replica must share. A directory made with
-  either does not open any more (karyos#1717).
+  the number 0, which no frame can name: a directory made for one never opens
+  again. It refuses a configuration with a capacity for timers other than the
+  default of 1,024, which every replica must share. No directory records that
+  capacity, so nothing detects one that was used with another
+  (karyos#1717).
 - `u64::MAX` is no term and no index of a Cluster. A node whose next term it
   would be campaigns no more, and a leader whose next index it would be takes
   no entry. `consensus::ProposeError` gains `Exhausted`, and

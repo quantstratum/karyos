@@ -10,7 +10,8 @@ use crate::cluster_identity::ClusterId;
 use crate::consensus::Message as CoreMessage;
 use crate::custom::{Message, PoolStats, pool_stats};
 use crate::driver::Change;
-use crate::peer_codec::MAX_ENTRIES;
+use crate::output::{NodeOutput, OutputSizes, Wire};
+use crate::peer_codec::{MAX_ENTRIES, PeerMessage, ServerId, Vote};
 use crate::persistent::{PersistentConfig, PersistentError, PersistentNode};
 
 /// The free buffers of a node at rest under `config`.
@@ -379,4 +380,76 @@ fn a_restart_without_memory_can_be_tried_again() {
     }
     assert!(allowed > 2 * MAX_ENTRIES + 5, "{allowed}");
     assert_eq!((held(&node), free(&node)), (up, home(&config)));
+}
+
+fn server(id: NodeId) -> ServerId {
+    ServerId::new(id).unwrap()
+}
+
+/// Lends `node` an empty output for one call, a vote of server 1 in term 1,
+/// and gives the output back.
+fn voted<D: Disk + Clone>(node: &mut TimedNode<Journal, D>, config: &TimedConfig) -> NodeOutput {
+    // The fixture's server 0 has no number in a frame, so it says 3.
+    let voters = (1..=3).map(server);
+    let mut wire =
+        Wire::try_new(ClusterId([7; 32]), server(3), voters, config.largest_frame).unwrap();
+    let sizes = OutputSizes::least(3, config.largest_frame).unwrap();
+    let mut output = NodeOutput::try_new(sizes).unwrap();
+    std::mem::swap(&mut wire.out, &mut output.peers);
+    assert!(node.lend(wire).is_none());
+    let vote = PeerMessage::Vote(Vote {
+        term: 1,
+        last_index: 0,
+        last_term: 0,
+    });
+    node.receive(1, &vote, &mut Vec::new()).unwrap();
+    let mut wire = node.home().unwrap();
+    std::mem::swap(&mut wire.out, &mut output.peers);
+    assert_eq!(node.unreleased(), 0);
+    output
+}
+
+/// A driver that hands out what waits for persistence before it: a node that
+/// encodes counts it and sends none of it. A good driver's leaves.
+#[test]
+#[cfg(feature = "test-hooks")]
+fn a_message_released_too_early_is_not_encoded() {
+    use crate::driver::DriveFault;
+
+    for (fault, early, frames) in [(DriveFault::ReleaseEarly, 1, 0), (DriveFault::None, 0, 1)] {
+        let root = Root::new();
+        let config = config(SAME_HOST);
+        let mut node = create(&root, 0, &config).unwrap();
+        node.node.fault = fault;
+        node.wire(Vec::with_capacity(8));
+        assert_eq!(voted(&mut node, &config).peers().count(), frames);
+        assert_eq!(node.node().early_sends(), early);
+    }
+}
+
+/// What an earlier Ready of a drive released is durable, so it leaves also
+/// when a later one fails, and what that one held back does not. No call of
+/// this core makes two such Readys, so the first one's message is put there.
+#[test]
+fn a_later_ready_that_fails_takes_no_released_message_along() {
+    let root = Root::new();
+    let config = config(SAME_HOST);
+    let disk = Faulty::new();
+    let dir = root.server(0);
+    let voters = vec![0, 1, 2];
+    let at = (disk.clone(), &*dir);
+    let mut node =
+        TimedNode::create(0, voters, at, geometry(), Journal::default(), &config).unwrap();
+    node.wire(Vec::with_capacity(8));
+    let core = CoreMessage::VoteReply {
+        term: 1,
+        granted: true,
+    };
+    let entries = Vec::new();
+    node.node.released.push((2, Message { core, entries }));
+    disk.full.store(true, Ordering::Relaxed);
+    let output = voted(&mut node, &config);
+    assert!(!node.node().is_up());
+    let to: Vec<NodeId> = output.peers().map(|(to, _)| to.get()).collect();
+    assert_eq!(to, [2]);
 }

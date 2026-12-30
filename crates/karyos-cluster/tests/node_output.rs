@@ -380,6 +380,18 @@ fn a_follower_catches_up_through_the_least_output() {
             }
         }
         assert!(reached.is_some(), "{at}: {:?}", net.entries(follower));
+        // And to the very end, once no new entry comes.
+        for round in 1..=1_000 {
+            if net.entries(follower) == net.entries(leader) {
+                break;
+            }
+            if round % 7 == 0 {
+                net.turn(leader);
+            }
+            net.run(1);
+        }
+        assert_eq!(net.leader(), Some(leader), "{at}");
+        assert_eq!(net.entries(follower), net.entries(leader), "{at}");
         // It was no matter of room alone.
         assert!(net.lost(leader, follower).appends > lost, "{at}");
     }
@@ -862,10 +874,17 @@ fn save(dir: &Path, term: u64) {
 }
 
 /// The first copies of what a leader lost as it sent it again can still
-/// arrive. Their answer ends the gap: the next entries leave at once, and
-/// need no refusal.
+/// arrive. Their answer ends the gap when it covers all of it: the next
+/// entries leave at once. When the gap has grown by an entry that never left,
+/// heads go on until a refusal, and then all that lacks leaves again.
 #[test]
-fn an_answer_to_a_late_copy_ends_the_gap() {
+fn an_answer_to_a_late_copy_ends_the_gap_that_it_covers() {
+    for grows in [false, true] {
+        late_copy(grows);
+    }
+}
+
+fn late_copy(grows: bool) {
     let root = Root::new();
     let config = config(1, LEAST_LARGEST_FRAME);
     let mut node = create(&root.dir("1"), &config);
@@ -972,18 +991,40 @@ fn an_answer_to_a_late_copy_ends_the_gap() {
     assert_ne!(again, epoch);
     assert!(node.lost(server(2)).unwrap().appends > 0);
     output.clear_peers();
-    propose(&mut node, &mut output, 20);
-    assert!(sent(&output).iter().all(|&(_, entries, _)| entries == 0));
-    // The first copies arrive, of the epoch before.
-    let last = node.log_extent().entries;
+    if grows {
+        // Entry 4 has room, and does not leave: 2 and 3 did not.
+        propose(&mut node, &mut output, 20);
+        assert_eq!(sent(&output), [(3, 0, again)]);
+        output.clear_peers();
+    }
+    // The first copies of 2 and 3 arrive, of the epoch before.
     node.receive(
         server(2),
-        &answer(accepted(last), epoch),
+        &answer(accepted(3), epoch),
         &mut output,
         &mut clients,
     )
     .unwrap();
     output.clear_peers();
     propose(&mut node, &mut output, 20);
-    assert_eq!(sent(&output), [(last, 1, again)]);
+    if !grows {
+        assert_eq!(sent(&output), [(3, 1, again)]);
+        return;
+    }
+    // Entry 5 does not leave either.
+    assert_eq!(sent(&output), [(4, 0, again)]);
+    output.clear_peers();
+    let refused = AppendOutcome::Rejected { probe: 4, hint: 3 };
+    node.receive(
+        server(2),
+        &answer(refused, again),
+        &mut output,
+        &mut clients,
+    )
+    .unwrap();
+    let sent = sent(&output);
+    assert!(
+        matches!(sent[..], [(3, 2, last)] if last != again),
+        "{sent:?}"
+    );
 }

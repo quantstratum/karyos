@@ -668,7 +668,7 @@ fn a_frame_in_the_output_speaks_of_what_is_durable() {
 
     let whole = SimDisk::new();
     drop(create(&whole, &config).unwrap());
-    let (mut failed, mut held) = (0, 0);
+    let (mut failed, mut held, mut later) = (0, 0, 0);
     for more in 0..200 {
         let disk = SimDisk::with_budget(whole.used() + more);
         let mut node = create(&disk, &config).unwrap();
@@ -683,6 +683,9 @@ fn a_frame_in_the_output_speaks_of_what_is_durable() {
                 .map(|(to, frame)| (to.get(), frame.to_vec()))
                 .collect();
             assert!(now.starts_with(&before), "operation {more}");
+            // A frame of the call that failed: what it answers was durable
+            // by then, and the read of what it was to apply failed.
+            later += usize::from(node.stopped().is_some() && now.len() > before.len());
             before = now;
             if node.stopped().is_some() {
                 break;
@@ -731,4 +734,5 @@ fn a_frame_in_the_output_speaks_of_what_is_durable() {
         }
     }
     assert!(failed > 5 && held > 5, "{failed} {held}");
+    assert!(later > 0);
 }

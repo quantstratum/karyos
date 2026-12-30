@@ -497,6 +497,34 @@ fn with_entry(message: &TimedMessage, payload: Vec<u8>) -> (TimedMessage, u64) {
     (Delivery::Core(core), index)
 }
 
+/// Puts the answer to a pre-vote of server `from` in `output`, which writes
+/// nothing: the frames that are there then.
+fn answered<D: Disk + Clone>(
+    node: &mut PersistentNode<Sized, D>,
+    from: NodeId,
+    output: &mut NodeOutput,
+) -> Vec<Vec<u8>> {
+    let vote = Message {
+        core: CoreMessage::PreVote {
+            term: 1_000,
+            last_index: 0,
+            last_term: 0,
+            round: 1,
+        },
+        entries: Vec::new(),
+    };
+    let frame = frames::frame(from, &vote);
+    node.receive(frames::server(from), &frame, output, &mut Vec::new())
+        .unwrap();
+    let there = in_output(output);
+    assert_eq!(there.len(), 1);
+    there
+}
+
+fn in_output(output: &NodeOutput) -> Vec<Vec<u8>> {
+    output.peers().map(|(_, frame)| frame.to_vec()).collect()
+}
+
 fn core_term(message: &Message) -> u64 {
     match message.core {
         CoreMessage::Append { term, .. } => term,
@@ -533,10 +561,19 @@ fn an_append_with_another_membership_stops_the_node_before_its_core() {
         let (bad, index) = with_entry(&append, payload.clone());
         let before = cluster.node(follower).log_extent();
         let on_disk = files(&cluster.dir(follower));
-        cluster.deliver(leader, follower, bad);
-        cluster.queue.clear();
-
+        let Delivery::Core(bad) = &bad else {
+            panic!("not the core's");
+        };
         let node = cluster.nodes[follower as usize].as_mut().unwrap();
+        let mut output = NodeOutput::try_new(config(1).output).unwrap();
+        let there = answered(node, leader, &mut output);
+        let frame = frames::frame(leader, bad);
+        let mut clients = Vec::new();
+        node.receive(frames::server(leader), &frame, &mut output, &mut clients)
+            .unwrap();
+        // The caller has its output back, and nothing more in it.
+        assert_eq!(in_output(&output), there);
+        assert!(clients.is_empty());
         match node.stopped() {
             Some(NodeFault::Membership(MembershipFault::Other {
                 index: at,
@@ -879,6 +916,35 @@ fn a_configuration_that_is_refused_touches_nothing() {
     refuses(&|config| config.parts = usize::MAX);
     refuses(&|config| config.part_bytes = usize::MAX);
     refuses(&|config| config.part_bytes = usize::MAX / 2);
+}
+
+/// A directory that an earlier build made for the voters 0, 1 and 2: with
+/// them, and with numbers that a node takes, both calls refuse it, and it
+/// stays as it is.
+#[test]
+fn a_directory_with_a_voter_0_never_opens_again() {
+    let root = Root::new();
+    drop(create(&root.0).unwrap());
+    let voters = Membership::new(&[1, 2, 3], &[]).unwrap();
+    std::fs::write(
+        root.0.join(cluster_members::CLUSTER_MEMBERS_FILE),
+        cluster_members::encode(voters),
+    )
+    .unwrap();
+    let before = files(&root.0);
+    let mut old = config(1);
+    old.voters = vec![0, 1, 2];
+    for call in [Node::create, Node::open] {
+        assert!(matches!(
+            refusal(call((StdDisk, &root.0), Sized::default(), &old)),
+            PersistentError::VoterZero
+        ));
+        assert!(matches!(
+            refusal(call((StdDisk, &root.0), Sized::default(), &config(1))),
+            PersistentError::OtherVoters { found, .. } if *found == voters
+        ));
+        assert_eq!(files(&root.0), before);
+    }
 }
 
 #[test]
@@ -1242,10 +1308,14 @@ fn a_failed_periodic_seal_stops_the_node_with_no_later_write() {
     node.tick_values(sample(cluster.now), &mut out);
     node.tick_values(sample(cluster.now + MS), &mut out);
     let extent = node.log_extent();
+    let mut output = NodeOutput::try_new(config(follower).output).unwrap();
+    let there = answered(&mut node, leader, &mut output);
     disk.failing.store(true, Ordering::Relaxed);
     // One call never runs a whole election timeout: the seal is all there
     // is to write.
-    node.tick_values(sample(cluster.now + 2_000 * MS), &mut out);
+    let late = sample(cluster.now + 2_000 * MS);
+    node.tick(late, &mut output, &mut out).unwrap();
+    assert_eq!(in_output(&output), there);
     let fault = format!("{:?}", node.stopped());
     assert!(
         matches!(node.stopped(), Some(NodeFault::Storage(_))),
