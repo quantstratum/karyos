@@ -383,3 +383,49 @@ fn the_images_of_a_publisher_take_turns_with_their_probes() {
     let replies = shared(&mut a).sender.counters();
     assert_eq!(replies.rttm_refused, 0, "{replies:?}");
 }
+
+/// The publisher forgets the member before its control endpoint is back: the
+/// recovery is no membership. The publisher refuses the SMs of the image and
+/// adopts nothing.
+#[test]
+fn a_recovery_does_not_bring_an_expired_member_back() {
+    if let Err(why) = multicast_probe() {
+        crate::test_ports::skipped("host", why);
+        return;
+    }
+    let timeout = |image_liveness_timeout| AgentConfig {
+        image_liveness_timeout,
+        ..AgentConfig::default()
+    };
+    let channel = UdpConfig {
+        interface: None,
+        ..to(11, free_port())
+    };
+    let mut a = driver_with(ThreadingMode::Shared, timeout(LIVENESS / 2));
+    let mut b = driver_with(ThreadingMode::Shared, timeout(LIVENESS * 4));
+    let _ = b.add_network_subscription(STREAM, &channel).unwrap();
+    let _ = a
+        .add_network_publication(aggregate(STREAM, 11, 1), &channel)
+        .unwrap();
+    pump(&mut [&mut a, &mut b], |drivers| {
+        drivers[1].network_image(STREAM, 11).is_some()
+    });
+    let net = b.net.as_mut().unwrap();
+    let old = net.solicit_endpoint_id().unwrap();
+    net.occupy_ports_on_reset();
+    let (endpoints, links) = net.endpoints_mut();
+    endpoints.reset(links, old).unwrap();
+    pump(&mut [&mut a, &mut b], |drivers| {
+        let failed = drivers[1].net.as_ref().unwrap().endpoints_failed() == 1;
+        failed && shared(drivers[0]).sender.counters().bindings_expired >= 1
+    });
+    drop(b.net.as_mut().unwrap().take_occupied());
+    pump(&mut [&mut a, &mut b], |drivers| {
+        drivers[1].network_control_recoveries().recovered == 1
+    });
+    let begin = Instant::now();
+    pump(&mut [&mut a, &mut b], |_| begin.elapsed() > WATCHED);
+    let seen = shared(&mut a).sender.counters();
+    assert!(seen.sm_unbound > 0, "{seen:?}");
+    assert_eq!(seen.bindings_adopted, 0, "{seen:?}");
+}
