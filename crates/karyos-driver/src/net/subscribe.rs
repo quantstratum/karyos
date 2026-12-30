@@ -439,8 +439,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// With `true` for the last handle the driver ends the removal. The command
     /// ring of the receiver may have taken only a part of it, for a
     /// channel with `paths`: [`EmbeddedDriver::do_work`] then posts the rest as
-    /// there is room, and until that is done an add of the same stream on the
-    /// same address is refused with [`DriverError::NetworkBusy`], which passes.
+    /// there is room, and until that is done an add of the same stream on an
+    /// address that it still has is refused with [`DriverError::NetworkBusy`], which passes.
     ///
     /// # Errors
     ///

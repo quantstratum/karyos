@@ -640,6 +640,35 @@ fn a_later_path_waits_for_a_subscription_that_leaves() {
     assert_eq!(driver.network_path_counters(), (0, 0));
 }
 
+/// A first path on an address that a subscription in removal still has is refused as
+/// busy, which passes, and not as a channel that can never be added.
+#[test]
+fn a_first_path_on_an_address_that_is_being_left_is_busy() {
+    let (mut driver, _device) = driver();
+    let handle = add(
+        &mut driver,
+        STREAM,
+        (path(1), &[path(2), path(3)]),
+        false,
+        1,
+    )
+    .unwrap();
+    let _ = wait_later(&mut driver);
+    let taken = add(&mut driver, STREAM, (path(3), &[]), false, 1);
+    assert_eq!(taken.unwrap_err(), DriverError::UnsupportedChannel);
+
+    leave_room(&driver, 1);
+    assert_eq!(driver.remove_network_subscription(handle), Ok(true));
+    let held = driver.network_held_endpoints();
+    let taken = add(&mut driver, STREAM, (path(3), &[]), false, 1);
+    assert_eq!(taken.unwrap_err(), DriverError::NetworkBusy);
+    assert_eq!(driver.network_held_endpoints(), held);
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().subscriptions.is_empty()
+    });
+    let _ = add(&mut driver, STREAM, (path(3), &[]), false, 1).unwrap();
+}
+
 /// A subscription in removal has no paths to compare: two that are left on one
 /// interface are neither counted nor reported.
 #[test]

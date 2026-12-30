@@ -2619,6 +2619,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .any(|entry| entry.serves(endpoint, stream_id))
         {
             release(&mut self.send_endpoints, endpoint);
+            // One that is being removed leaves it by itself.
+            let leaves =
+                |entry: &NetSubscription| entry.removing && entry.serves(endpoint, stream_id);
+            if self.subscriptions.iter().any(leaves) {
+                return Err(DriverError::NetworkBusy);
+            }
             return Err(DriverError::UnsupportedChannel);
         }
         // A new key: the receiver's table must have room for it and each of
