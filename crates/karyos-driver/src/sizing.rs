@@ -302,13 +302,16 @@ pub fn report(
                     config.max_trace_journals,
                     config.trace_recycle_log_entries,
                     config.trace_mirror_records,
+                    config.trace_evidence_records,
                 ),
-                "max_trace_journals, trace_recycle_log_entries or trace_mirror_records",
+                "max_trace_journals, trace_recycle_log_entries, trace_mirror_records or \
+                 trace_evidence_records",
             )?,
             &[
                 "max_trace_journals",
                 "trace_recycle_log_entries",
                 "trace_mirror_records",
+                "trace_evidence_records",
             ],
         )?,
         line(

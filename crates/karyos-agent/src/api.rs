@@ -203,7 +203,7 @@ pub enum CapabilityState {
 
 /// The capability names of API v1, a closed list: a later agent may add
 /// names, and a client ignores the ones it does not know.
-pub const CAPABILITIES: [&str; 20] = [
+pub const CAPABILITIES: [&str; 21] = [
     "view",
     "guard-close",
     "guard-reopen",
@@ -224,6 +224,7 @@ pub const CAPABILITIES: [&str; 20] = [
     "journal-history",
     "journal-append",
     "cluster-view",
+    "trace-calibrations",
 ];
 
 /// The byte bound of a `trace-buckets` reply (R-CORE-23). A reply holds
@@ -278,6 +279,19 @@ pub const MAX_POINT_REPLY: usize = 384;
 pub const EXPORT_DEFAULT: usize = 1024;
 /// The most records one request may ask for: the work of one read.
 pub const EXPORT_MAX: usize = 16_384;
+
+/// The byte bound of a `trace-calibrations` reply (karyos#1726): it holds
+/// whole records, each counted as [`MAX_CALIBRATION_REPLY`], and always at
+/// least the first, so it is at most `MAX_CALIBRATIONS_REPLY` plus one record.
+/// A client sizes its buffer for the sum.
+pub const MAX_CALIBRATIONS_REPLY: usize = 1 << 20;
+/// The most bytes of one record of a `trace-calibrations` reply: a segment's
+/// 18 words and its number, of up to 20 digits each, with their keys.
+pub const MAX_CALIBRATION_REPLY: usize = 512;
+/// Records one `trace-calibrations` request asks for by default.
+pub const CALIBRATIONS_DEFAULT: usize = 1024;
+/// The most records one request may ask for.
+pub const CALIBRATIONS_MAX: usize = 4096;
 
 /// The operations journal of the agent's guard operations (M10b; the
 /// gap analysis's new owner item 7, decided as item 51(7) of the
@@ -1261,6 +1275,92 @@ pub enum ExportRefusal {
     Busy,
 }
 
+/// One record of a driver's realtime evidence (karyos#1726, ADR-0153).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CalibrationEntry {
+    /// One offset to Unix time held for a time.
+    Segment {
+        /// The record's number.
+        seq: u64,
+        /// The words of the calibration, for `karyos_trace`'s
+        /// `Calibration::decode`.
+        words: [u64; karyos_trace::clocks::CALIBRATION_WORDS],
+    },
+    /// The driver proved nothing for a time.
+    Gap {
+        /// The record's number.
+        seq: u64,
+        /// The first nanosecond of the driver's monotonic clock.
+        first: u64,
+        /// The last one.
+        last: u64,
+        /// Why.
+        reason: karyos_trace::clocks::realtime::GapReason,
+    },
+}
+
+/// Whether records can follow a page of the realtime evidence (karyos#1726).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CalibrationCollection {
+    /// Records can follow `next`: the driver measures, or it has ended and the
+    /// page does not reach its last record (`"running"`).
+    Running,
+    /// The driver ended in order and no record follows `next` (`"ended"`).
+    Ended,
+    /// The driver's platform cannot give the evidence (`"unsupported"`).
+    Unsupported,
+    /// The driver could not learn of clock sets (`"no_detector"`).
+    NoDetector,
+}
+
+impl CalibrationCollection {
+    /// Its name in the API.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Ended => "ended",
+            Self::Unsupported => "unsupported",
+            Self::NoDetector => "no_detector",
+        }
+    }
+}
+
+/// One page of a driver's realtime evidence (karyos#1726, ADR-0153). The
+/// evidence assumes that no clock is set while the driver's detector starts,
+/// and that afterwards the kernel's notice of a clock set runs before the
+/// driver's next check, while the set still holds. A set outside of that can
+/// escape detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CalibrationPage {
+    /// The driver instance the records belong to: the cursor's epoch.
+    pub epoch: u128,
+    /// The version of the evidence.
+    pub version: u64,
+    /// The number asked for.
+    pub from: u64,
+    /// The numbers lost between `from` and `next`, oldest first.
+    pub lost: Vec<ExportLoss>,
+    /// The records, by number, with no duplicate.
+    pub records: Vec<CalibrationEntry>,
+    /// The number to ask for next.
+    pub next: u64,
+    /// The number of the driver's next record.
+    pub head: u64,
+    /// The last nanosecond that the record before `next` states; `None` when
+    /// there is none, it is no longer held or it cannot be read. It belongs to
+    /// `next`: a reader keeps the two together.
+    pub covered_to: Option<u64>,
+    /// Whether records can follow `next`.
+    pub collection: CalibrationCollection,
+    /// The hash of the driver's boot and time namespace (ADR-0117), if it
+    /// could read them. It is for people: no conversion depends on it.
+    pub host_epoch: Option<u64>,
+}
+
 /// What a `clocks DIR` read reports of one driver (R-CORE-40, karyos#741):
 /// the clocks of the trace journals the agent follows in the driver's
 /// trace mirror, and the calibrations the agent can see.
@@ -1273,6 +1373,10 @@ pub enum ExportRefusal {
 /// `calibrations_unavailable`
 /// `"no_producer"`, and every clock's calibration is unavailable, which a
 /// clocks view shows as "no cross-host calibration" rather than hiding.
+///
+/// That is about the agent's own sources only. What the driver measured of its
+/// host clock against Unix time is another request, `trace-calibrations`
+/// ([`CalibrationPage`]), and this read does not look there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ClocksRead {
@@ -1289,7 +1393,8 @@ pub struct ClocksRead {
     /// Every calibration the agent can see.
     pub calibrations: Vec<CalibrationView>,
     /// Why `calibrations` is empty when no source of them exists:
-    /// `"no_producer"` while the agent reads no source; `None` when it reads a
+    /// `"no_producer"` while the agent itself reads no source (the driver's
+    /// realtime evidence, `trace-calibrations`, is not one); `None` when it reads a
     /// source, so an empty list then means none was published.
     pub calibrations_unavailable: Option<&'static str>,
 }

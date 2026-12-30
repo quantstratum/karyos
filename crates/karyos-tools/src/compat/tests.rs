@@ -89,7 +89,7 @@ fn an_equal_frame_version_is_not_enough() {
     assert_eq!(durable.outcome, Outcome::Absent);
 }
 
-/// karyos#1497: main (admission protocol 8) and 0.1.0-alpha.5 through
+/// karyos#1497: main (admission protocol 9, 8 until karyos#1726) and 0.1.0-alpha.5 through
 /// 0.1.0-alpha.8 (column 0.1.0-alpha.5, protocol 7) refuse admission in
 /// both directions while keeping frame interoperability.
 #[test]
@@ -97,7 +97,7 @@ fn main_and_alpha5_through_alpha8_refuse_admission_in_both_directions() {
     let matrix = matrix().unwrap();
     let main = side_of(&matrix, "column:main").unwrap();
     let alpha5 = side_of(&matrix, "column:0.1.0-alpha.5").unwrap();
-    assert_eq!(main.tuple.admission, Some(8));
+    assert_eq!(main.tuple.admission, Some(9));
     assert_eq!(alpha5.tuple.admission, Some(7));
     assert_eq!(main.tuple.frame, alpha5.tuple.frame);
     for (from, to) in [(&main, &alpha5), (&alpha5, &main)] {
@@ -116,6 +116,31 @@ fn main_and_alpha5_through_alpha8_refuse_admission_in_both_directions() {
             .find(|surface| surface.surface == "frame")
             .unwrap();
         assert_eq!(frame.outcome, Outcome::Interoperate);
+    }
+}
+
+/// karyos#1726: the reason of a refusal is printed as it was observed, and
+/// main's protocol goes on. So each says which protocol main spoke then.
+#[test]
+fn an_observed_refusal_of_main_says_which_protocol_main_spoke() {
+    let matrix = matrix().unwrap();
+    let main = side_of(&matrix, "column:main").unwrap();
+    for column in ["0.1.0-alpha.2", "0.1.0-alpha.4", "0.1.0-alpha.5"] {
+        let other = side_of(&matrix, &format!("column:{column}")).unwrap();
+        for (from, to) in [(&main, &other), (&other, &main)] {
+            let decision = decide(&matrix, from, to);
+            let admission = decision
+                .surfaces
+                .iter()
+                .find(|surface| surface.surface == "admission")
+                .unwrap();
+            assert_eq!(admission.outcome, Outcome::Refuse);
+            assert!(
+                admission.reason.contains("while main spoke protocol "),
+                "{column}: {}",
+                admission.reason
+            );
+        }
     }
 }
 

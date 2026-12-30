@@ -313,6 +313,10 @@ pub struct DriverConfig {
     pub trace_drain_budget: usize,
     /// Records of the trace mirror's ring.
     pub trace_mirror_records: usize,
+    /// Records of the realtime evidence in the trace mirror's region
+    /// (ADR-0153): about one each second, more with clock sets. A reader that
+    /// is slower than the ring is told what it lost.
+    pub trace_evidence_records: usize,
     /// Guards configured at once (`quantstratum-docs:
     /// karyos/design/guards-and-abort.md`).
     pub max_guards: usize,
@@ -420,6 +424,7 @@ impl DriverConfig {
             && self.network_journal_records.is_power_of_two()
             && self.trace_drain_budget > 0
             && self.trace_mirror_records > 0
+            && self.trace_evidence_records > 0
             && self.cutover_deadline > 0
             && self.startup_timeout > 0
             && self.max_stream_bytes != Some(0)
@@ -510,6 +515,7 @@ impl Default for DriverConfig {
             network_journal_records: 4096,
             trace_drain_budget: 1024,
             trace_mirror_records: 4096,
+            trace_evidence_records: 4096,
             max_guards: 16,
             guard_walker_budget: 1024,
             guard_audit_records: 1024,
@@ -1938,6 +1944,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                         config.max_trace_journals,
                         config.trace_recycle_log_entries,
                         config.trace_mirror_records,
+                        config.trace_evidence_records,
                     )
                     .map_err(|_| DriverError::InvalidConfig)?;
                     (
@@ -2117,6 +2124,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             diagnostics,
             trace_journals: crate::trace_journals::TraceJournals::new(
                 mirror,
+                driver_id,
                 config.max_trace_journal_bytes,
                 config.max_network_journal_bytes,
                 config.trace_drain_budget,
@@ -2340,6 +2348,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         );
     }
 
+    /// Measures the realtime evidence when it is time to (ADR-0153).
     /// Runs a positions sampling pass when `position_sample_interval` has
     /// elapsed (`quantstratum-docs: karyos/design/observability-and-tools.md`),
     /// with a read of the network backend's own counters before it, outside
@@ -2347,6 +2356,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     fn sample_positions(&mut self) {
         let now = karyos_sys::host_clock::host_monotonic_ns();
         self.counters.set(Event::ConductorDutyAt, now);
+        self.trace_journals.measure_realtime(now);
         if self
             .positions
             .due(now, self.config.position_sample_interval)
@@ -7252,6 +7262,7 @@ fn heap_mirror(
         config.max_trace_journals,
         config.trace_recycle_log_entries,
         config.trace_mirror_records,
+        config.trace_evidence_records,
     )
     .map_err(|_| DriverError::InvalidConfig)
 }

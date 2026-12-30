@@ -95,10 +95,16 @@ capture_contract = 1
 archive_durable = 1
 config = 1
 
+# The reasons are printed as they stand here, so a protocol of main in them is
+# that of its observation and says so.
+# karyos#1726 makes main's admission protocol 9 (ADR-0153: the realtime
+# evidence in the trace mirror, layout 2). No two-build gate has observed the
+# pair of `main` and 0.1.0-alpha.9 since, so it has no entry and is not
+# covered. The entries with the older columns were observed before.
 [[column]]
 name = "main"
 [column.versions]
-admission = 8
+admission = 9
 frame = 1
 c_abi = "0.1.11"
 archive_control = 1
@@ -122,14 +128,14 @@ surface = "admission"
 from = "main"
 to = "0.1.0-alpha.2"
 outcome = "refuse"
-reason = "IncompatibleVersion: the 0.1.0-alpha.2 driver refuses main's protocol (observed at protocol 3; protocol 4 since karyos#740, 5 since karyos#844, 6 since karyos#738 and 7 since karyos#683 pending observation; observed: AttachError::IncompatibleVersion { driver: None }; a 0.1.0-alpha.2 driver's refusal states no version, karyos#879)"
+reason = "IncompatibleVersion: the 0.1.0-alpha.2 driver refuses main's protocol (observed while main spoke protocol 3; its later protocols are pending observation; observed: AttachError::IncompatibleVersion { driver: None }; a 0.1.0-alpha.2 driver's refusal states no version, karyos#879)"
 
 [[entry]]
 surface = "admission"
 from = "0.1.0-alpha.2"
 to = "main"
 outcome = "refuse"
-reason = "IncompatibleVersion: the main driver refuses protocol 2 and states its own protocol (observed at 3; 4 since karyos#740, 5 since karyos#844, 6 since karyos#738 and 7 since karyos#683 pending observation) in its refusal (karyos#879), which a 0.1.0-alpha.2 client does not read (observed: AttachError::IncompatibleVersion { driver: None })"
+reason = "IncompatibleVersion: the main driver refuses protocol 2 and states its own protocol (observed while main spoke protocol 3; its later protocols are pending observation) in its refusal (karyos#879), which a 0.1.0-alpha.2 client does not read (observed: AttachError::IncompatibleVersion { driver: None })"
 
 # Frame: the same frame version, 1, on both sides, which is not enough by
 # itself (R-CORE-36). Observed by scripts/compat-test.sh (its run, head
@@ -227,14 +233,14 @@ surface = "admission"
 from = "main"
 to = "0.1.0-alpha.4"
 outcome = "refuse"
-reason = "IncompatibleVersion: the 0.1.0-alpha.4 driver (protocol 5) refuses main's protocol 7 and states its own in its refusal, which a main client reads (observed by scripts/compat-test.sh: AttachError::IncompatibleVersion { driver: Some(5) })"
+reason = "IncompatibleVersion: the 0.1.0-alpha.4 driver (protocol 5) refuses main's protocol and states its own in its refusal, which a main client reads (observed by scripts/compat-test.sh while main spoke protocol 7: AttachError::IncompatibleVersion { driver: Some(5) })"
 
 [[entry]]
 surface = "admission"
 from = "0.1.0-alpha.4"
 to = "main"
 outcome = "refuse"
-reason = "IncompatibleVersion: the main driver (protocol 7) refuses protocol 5 and states its own in its refusal, which a 0.1.0-alpha.4 client reads (observed by scripts/compat-test.sh: AttachError::IncompatibleVersion { driver: Some(7) })"
+reason = "IncompatibleVersion: the main driver refuses protocol 5 and states its own protocol in its refusal, which a 0.1.0-alpha.4 client reads (observed by scripts/compat-test.sh while main spoke protocol 7: AttachError::IncompatibleVersion { driver: Some(7) })"
 
 [[entry]]
 surface = "frame"
@@ -404,14 +410,14 @@ surface = "admission"
 from = "main"
 to = "0.1.0-alpha.5"
 outcome = "refuse"
-reason = "IncompatibleVersion, observed by scripts/compat-test.sh: the karyosd of 0.1.0-alpha.8 (protocol 7) refuses main's protocol 8 and states its own; the Rust client reads AttachError::IncompatibleVersion { driver: Some(7) }, the C client KARYOS_E_INCOMPATIBLE_DRIVER with value 7, no handle and no region mapped"
+reason = "IncompatibleVersion, observed by scripts/compat-test.sh while main spoke protocol 8: the karyosd of 0.1.0-alpha.8 (protocol 7) refuses main's protocol and states its own; the Rust client reads AttachError::IncompatibleVersion { driver: Some(7) }, the C client KARYOS_E_INCOMPATIBLE_DRIVER with value 7, no handle and no region mapped"
 
 [[entry]]
 surface = "admission"
 from = "0.1.0-alpha.5"
 to = "main"
 outcome = "refuse"
-reason = "IncompatibleVersion, observed by scripts/compat-test.sh: the main karyosd (protocol 8) refuses protocol 7 and states its own; the Rust client of 0.1.0-alpha.8 reads AttachError::IncompatibleVersion { driver: Some(8) }, its C client KARYOS_E_INCOMPATIBLE_DRIVER with value 8, no handle and no region mapped"
+reason = "IncompatibleVersion, observed by scripts/compat-test.sh while main spoke protocol 8: the main karyosd refuses protocol 7 and states its own protocol, 8 in that run; the Rust client of 0.1.0-alpha.8 reads AttachError::IncompatibleVersion { driver: Some(8) }, its C client KARYOS_E_INCOMPATIBLE_DRIVER with value 8, no handle and no region mapped"
 
 [[entry]]
 surface = "frame"

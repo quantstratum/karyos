@@ -13,7 +13,8 @@ mod support {
 
 use support::abi;
 
-/// 0.1.11: `KARYOS_ADMISSION_ENDPOINT_FAILED` (= 4) and
+/// 0.1.11: `KARYOS_PROTOCOL_VERSION` 9 (karyos#1726, the realtime evidence),
+/// `KARYOS_ADMISSION_ENDPOINT_FAILED` (= 4) and
 /// `karyos_subscription_network_endpoint_failed` (karyos#1571) on 0.1.10's
 /// a subscription's lanes (karyos#1433,
 /// `karyos_subscription_options.lanes`) and `KARYOS_PROTOCOL_VERSION` 8

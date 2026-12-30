@@ -313,7 +313,7 @@ fn trace_export_page(c: &mut Criterion) {
     use karyos_agent::api::{EXPORT_MAX, MAX_EXPORT_REPLY};
     use karyos_sys::trace_mirror::{JournalEntry, JournalKind, trace_mirror};
 
-    let mut mirror = trace_mirror(4, 4, EXPORT_MAX).unwrap_or_else(|_| std::process::abort());
+    let mut mirror = trace_mirror(4, 4, EXPORT_MAX, 4).unwrap_or_else(|_| std::process::abort());
     let entry = JournalEntry::open(10, 1, JournalKind::Publisher, 26, 16);
     let _ = mirror.write_entry(0, Some(&entry));
     let payload = [u64::MAX / 3; 26];
