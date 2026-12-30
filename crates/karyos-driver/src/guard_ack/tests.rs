@@ -145,9 +145,9 @@ fn the_rows_come_with_the_applied_close() {
     table.join(address(1), id(1)).unwrap();
     table.join(address(2), id(2)).unwrap();
     table
-        .prove(id(1), Lane::ZERO, ProvenRun::new(0, 64))
+        .prove(address(1), id(1), Lane::ZERO, ProvenRun::new(0, 64))
         .unwrap();
-    table.end(id(2)).unwrap();
+    table.end(address(2), id(2)).unwrap();
     table.publish(applied(2, 0));
     assert_eq!(driver.close_guard(guard, 1), Ok(Closed::Now { epoch: 3 }));
     plain_cell.publish(applied(3, 0));
@@ -177,7 +177,7 @@ fn the_rows_come_with_the_applied_close() {
     // Two more end: there is room for two of the three, and the rest is counted.
     for slot in [3, 4] {
         table.join(address(2), id(slot)).unwrap();
-        table.end(id(slot)).unwrap();
+        table.end(address(2), id(slot)).unwrap();
     }
     table.publish(applied(3, 0));
     let ack = driver.close_guard_ack(guard, 3).unwrap();

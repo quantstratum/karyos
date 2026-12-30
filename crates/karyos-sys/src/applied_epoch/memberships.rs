@@ -26,8 +26,10 @@ const PRESENT: u64 = 1 << 63;
 const SERVED: u64 = 1 << 62;
 const V6: u64 = 1 << 61;
 
-/// Names a membership: one receiver at one destination, from its join to its
-/// end. Two of them can have one address, one after the other.
+/// Names a membership: one receiver, from its join to its end. Two of them can
+/// have one address, one after the other, and one of them can have two addresses,
+/// if two destinations are the same receiver. A row is of a membership at one
+/// address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MembershipId {
     /// The slot of its session.
@@ -68,7 +70,8 @@ impl ProvenRun {
     }
 }
 
-/// What a sender says of one membership.
+/// What a sender says of one membership at one address. If it has another address
+/// too, that is another row: neither says what the other address got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MembershipRow {
     /// The address of the destination.
@@ -236,11 +239,11 @@ pub enum MembershipError {
     /// As many are served as the cell was made for.
     #[error("the cell has no room for one more served membership")]
     Full,
-    /// A row has this membership already.
-    #[error("the membership is known already")]
+    /// This membership is served at this address already.
+    #[error("the membership is served at this address already")]
     Known,
-    /// No served membership has this id.
-    #[error("no such membership is served")]
+    /// No such membership is served at this address.
+    #[error("no such membership is served at this address")]
     NotServed,
 }
 
@@ -310,18 +313,22 @@ impl Memberships {
         &self.cell
     }
 
-    /// A receiver joined at `address`: nothing is proven for it yet.
+    /// A receiver joined at `address`: nothing is proven for it there yet, also
+    /// if it was there before. The end of a row is final, so it gets a new one.
     ///
     /// # Errors
     ///
-    /// [`MembershipError::Known`], also while the row of its end is kept, and
-    /// [`MembershipError::Full`].
+    /// [`MembershipError::Known`] and [`MembershipError::Full`].
     pub fn join(
         &mut self,
         address: SocketAddr,
         membership: MembershipId,
     ) -> Result<(), MembershipError> {
-        if self.rows().any(|row| row.membership == membership) {
+        if self
+            .rows
+            .iter()
+            .any(|kept| is_served(kept, address, membership))
+        {
             return Err(MembershipError::Known);
         }
         if self.rows().filter(|row| row.served).count() >= self.destinations() {
@@ -344,18 +351,19 @@ impl Memberships {
         Ok(())
     }
 
-    /// The last run of `membership` in `lane` is `run` now.
+    /// The last run of `membership` at `address` in `lane` is `run` now.
     ///
     /// # Errors
     ///
     /// [`MembershipError::NotServed`].
     pub fn prove(
         &mut self,
+        address: SocketAddr,
         membership: MembershipId,
         lane: Lane,
         run: Option<ProvenRun>,
     ) -> Result<(), MembershipError> {
-        let (row, changed) = self.served(membership)?;
+        let (row, changed) = self.served(address, membership)?;
         if let Some(last) = row.runs.get_mut(usize::from(lane.get()))
             && *last != run
         {
@@ -365,19 +373,23 @@ impl Memberships {
         Ok(())
     }
 
-    /// `membership` ended. Its row stays with its last runs until as many newer
+    /// `membership` ended at `address`. Its row stays with its last runs until as many newer
     /// ones have ended as the cell has destinations; then it is counted as
     /// forgotten.
     ///
     /// # Errors
     ///
     /// [`MembershipError::NotServed`].
-    pub fn end(&mut self, membership: MembershipId) -> Result<(), MembershipError> {
+    pub fn end(
+        &mut self,
+        address: SocketAddr,
+        membership: MembershipId,
+    ) -> Result<(), MembershipError> {
         let place = self.ends.saturating_add(1);
         let kept = self
             .rows
             .iter_mut()
-            .find(|kept| is_served(kept, membership))
+            .find(|kept| is_served(kept, address, membership))
             .ok_or(MembershipError::NotServed)?;
         if let Some(row) = &mut kept.row {
             row.served = false;
@@ -427,19 +439,20 @@ impl Memberships {
 
     fn served(
         &mut self,
+        address: SocketAddr,
         membership: MembershipId,
     ) -> Result<(&mut MembershipRow, &mut bool), MembershipError> {
         self.rows
             .iter_mut()
-            .find(|kept| is_served(kept, membership))
+            .find(|kept| is_served(kept, address, membership))
             .and_then(|kept| Some((kept.row.as_mut()?, &mut kept.changed)))
             .ok_or(MembershipError::NotServed)
     }
 }
 
-fn is_served(kept: &Kept, membership: MembershipId) -> bool {
+fn is_served(kept: &Kept, address: SocketAddr, membership: MembershipId) -> bool {
     kept.row
-        .is_some_and(|row| row.served && row.membership == membership)
+        .is_some_and(|row| row.served && (row.address, row.membership) == (address, membership))
 }
 
 #[cfg(all(test, not(loom)))]

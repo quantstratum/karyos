@@ -99,8 +99,10 @@
 //!   a seat, a ring of heads for each lane as a route has, and everything that
 //!   leaves for it asks this gate. The copies of a datagram share one charge
 //!   and are not atomic: a close between two of them denies the later one. A
-//!   position that any copy may have reached is `Unknown` in the frontier, never
-//!   submitted, because copies at different destinations prove no message.
+//!   message is `Submitted` when every frame of it was provably handed over for
+//!   one and the same membership, and copies at different destinations never add up
+//!   to one: the submodule `proof` decides that in place of the charges. The
+//!   rows of the acknowledgement say what was proven for each.
 //!
 //! The gate and its sender stay in step through [`GuardGate::stage`] and
 //! [`GuardGate::reopen`] (or [`GuardGate::stage_copy`] and
@@ -168,6 +170,10 @@ pub enum GateError {
     /// for good.
     #[error(transparent)]
     InvalidRatePolicy(RatePolicyError),
+    /// The publication has several destinations, and the cell is not the one that
+    /// its rows are in.
+    #[error("the cell is not that of the destinations' rows")]
+    Rows,
     /// The gate's lanes are not the sender's lanes, one for one.
     #[error("the gate has {gate} lanes, not the sender's")]
     LaneCount {
@@ -292,6 +298,21 @@ struct Head {
     ticket: TxTicket,
     /// It was permitted: backend work in flight until it leaves.
     exposed: bool,
+    /// The message boundaries in it, over several destinations.
+    bounds: Option<Bounds>,
+    /// It was staged for the membership that its seat has now, so its report
+    /// proves something for it.
+    own: bool,
+}
+
+impl Head {
+    const fn run(&self) -> Run {
+        Run {
+            from: self.head.start,
+            to: self.head.end,
+            bounds: self.bounds,
+        }
+    }
 }
 
 /// One position of a lane, as its copies on the routes hold it: charged
@@ -335,7 +356,7 @@ enum Fate {
 
 /// One lane's submission frontier as the gate keeps it
 /// (`karyos_sys::submission_frontier`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct LaneFrontier {
     /// The highest end staged.
     staged_hi: u64,
@@ -358,11 +379,14 @@ struct LaneFrontier {
     published: Option<Frontier>,
     /// The final word was set.
     finished: bool,
-    /// The highest end of a copy that may have left unproven. It counts at once,
-    /// while another route still holds a copy: the lane can be final before that
-    /// one is taken back (karyos#1730). No hole yet: the other copy can still be
-    /// submitted.
+    /// The highest end of a copy that may have left. It counts at once, while
+    /// another route still holds a copy: the lane can be final before that one is
+    /// taken back (karyos#1730). No hole by itself: the other copy can still be
+    /// submitted. Over several destinations a proven copy counts too, and the
+    /// final word needs it.
     left_hi: u64,
+    /// Over several destinations, what decides instead of the charges.
+    proof: Option<Box<LaneProof>>,
     /// What has not provably left: a repair there may be its first exposure,
     /// so it passes the gate ([`GuardGate::check_repair`]). Only these take
     /// a range out:
@@ -507,10 +531,22 @@ impl Ranges {
 }
 
 impl LaneFrontier {
+    /// What ends at `end` may have left. On one path, and over redundant ones, it is
+    /// told only for what has no proof, and that is a hole. Over several destinations
+    /// it says no more than that, and the final word needs it.
+    fn may_have_left(&mut self, end: u64) {
+        if self.proof.is_some() {
+            self.left_hi = self.left_hi.max(end);
+        } else {
+            self.unknown_hi = self.unknown_hi.max(end);
+        }
+    }
+
     /// The last copy of `charge`'s position left: a hole unless a copy was
     /// submitted. `aborting` and `rewound` say what the next sends will do.
+    /// Over several destinations a datagram decides nothing: [`LaneProof`] does.
     fn decided(&mut self, charge: &Charge, aborting: bool, rewound: bool) {
-        if charge.submitted {
+        if charge.submitted || self.proof.is_some() {
             return;
         }
         let (start, end) = (charge.head.start, charge.head.end);
@@ -532,17 +568,18 @@ impl LaneFrontier {
         }
     }
 
-    /// A copy of `head` was staged. `note_unsent`: the lane keeps a note of
-    /// what has not provably left. Over several destinations it keeps none, and
-    /// every repair is checked ([`GuardGate::unsent`]).
-    fn staged(&mut self, head: &GateHead, note_unsent: bool) {
+    /// A copy of `head` was staged. Over several destinations the lane keeps no
+    /// note of what has not provably left, as every repair is checked
+    /// ([`GuardGate::unsent`]), and [`LaneProof`] knows the holes.
+    fn staged(&mut self, head: &GateHead) {
+        let one = self.proof.is_none();
         // Positions read and never staged (a commit that failed): no first
         // send covers them, only a repair.
-        if head.start > self.next {
+        if one && head.start > self.next {
             self.unknown_hi = self.unknown_hi.max(head.start);
         }
         self.next = head.end;
-        if note_unsent {
+        if one {
             self.unsent.read(head.end);
         }
         self.unpaid.read(head.end);
@@ -705,8 +742,21 @@ fn settle(
 /// `state`'s prefix-closed position, never lower than before: the start of
 /// the lowest datagram no copy of which was submitted yet, or of the lowest
 /// one a rewind or an abort holds back, else the highest end staged.
-fn resolve(state: &mut State) -> u64 {
+///
+/// Over several destinations [`LaneProof`] decides it, and `over` says that no
+/// report comes any more.
+fn resolve(state: &mut State, over: bool) -> u64 {
     let frontier = &mut state.frontier;
+    if let Some(proof) = &mut frontier.proof {
+        let phase = match state.aborting {
+            _ if over => Phase::Over,
+            Some(_) => Phase::Ending,
+            None => Phase::Open,
+        };
+        (frontier.resolved, frontier.unknown_hi) =
+            proof.decide(&state.heads, phase, frontier.left_hi);
+        return frontier.resolved;
+    }
     let mut resolved = state
         .charges
         .iter()
@@ -839,8 +889,10 @@ pub struct GuardGate {
     policy: Option<PolicySlot>,
     /// The lane the sender is flushing, from [`LaneGate::flushing`].
     flushing: Option<usize>,
-    /// The epoch last published to the cell.
+    /// The highest closed epoch applied.
     applied: u64,
+    /// It waits for the between gates step to be published.
+    unpublished: bool,
     /// Whether this gate has applied a guard close (a closed/changed epoch or
     /// a corrupt guard word), even if a lane had already latched a fault.
     guard_closed: bool,
@@ -1010,6 +1062,7 @@ impl GuardGate {
             flushing: None,
             applied: 0,
             guard_closed: false,
+            unpublished: false,
             published_in_flight: 0,
             submitted: [0; Lane::COUNT as usize],
             published_positions: [0; Lane::COUNT as usize],
@@ -1046,7 +1099,7 @@ impl GuardGate {
                 .map(|entry| entry.head.end)
                 .max();
             if let Some(end) = exposed {
-                state.frontier.unknown_hi = state.frontier.unknown_hi.max(end);
+                state.frontier.may_have_left(end);
             }
         }
         self.publish_frontiers(Some(REASON_DRIVER_SHUTDOWN));
@@ -1057,7 +1110,7 @@ impl GuardGate {
     /// every lane.
     fn publish_frontiers(&mut self, forced: Option<u64>) {
         for state in &mut self.lanes {
-            let resolved = resolve(state);
+            let resolved = resolve(state, forced.is_some());
             let submitted = self
                 .submitted
                 .get(usize::from(state.lane.get()))
@@ -1101,7 +1154,7 @@ impl GuardGate {
     fn resolved_positions(&mut self) -> [u64; Lane::COUNT as usize] {
         let mut positions = [0; Lane::COUNT as usize];
         for state in &mut self.lanes {
-            let resolved = resolve(state);
+            let resolved = resolve(state, state.frontier.finished);
             if let Some(slot) = positions.get_mut(usize::from(state.lane.get())) {
                 *slot = resolved;
             }
@@ -1467,9 +1520,7 @@ impl GuardGate {
                 let GateHead { start, end, .. } = entry.head;
                 let fate = if entry.exposed {
                     frontier.unpaid.take(start, end);
-                    if self.seats.is_some() {
-                        frontier.unknown_hi = frontier.unknown_hi.max(end);
-                    }
+                    // Not `may_have_left`: another path can still submit it.
                     frontier.left_hi = frontier.left_hi.max(end);
                     Fate::MaybeSent
                 } else {
@@ -1520,6 +1571,10 @@ impl GuardGate {
     /// The guard is no longer `index`'s open epoch: the incarnation aborts,
     /// and an observed epoch above the applied one is published once, with
     /// the last positions submitted per lane.
+    ///
+    /// Over several destinations it is published by the between gates step, once
+    /// the reports of the flush that asked were read: one of them can say that a
+    /// copy denied here left all the same.
     fn apply_close(&mut self, index: usize, observed: Option<GuardState>) {
         self.guard_closed = true;
         self.abort(index, AbortCause::Guard);
@@ -1527,7 +1582,11 @@ impl GuardGate {
             && observed.epoch > self.applied
         {
             self.applied = observed.epoch;
-            self.publish();
+            if self.seats.is_some() {
+                self.unpublished = true;
+            } else {
+                self.publish();
+            }
             bump(&mut self.counts.applied, &mut self.counts.overflows);
         }
     }
@@ -1566,17 +1625,23 @@ impl GuardGate {
     /// Publishes the applied epoch, the submitted positions and the work in
     /// flight, whole (the cell's sequence lock).
     fn publish(&mut self) {
+        self.unpublished = false;
         // An unreachable overflow reports the most work in flight, which
         // never reads as drained.
         let in_flight = self.in_flight().unwrap_or(u64::MAX);
         self.published_in_flight = in_flight;
         let positions = self.resolved_positions();
         self.published_positions = positions;
-        self.cell.publish(Applied {
+        let applied = Applied {
             epoch: self.applied,
             positions,
             in_flight,
-        });
+        };
+        if let Some(seats) = &mut self.seats {
+            seats.publish(applied, &self.lanes);
+        } else {
+            self.cell.publish(applied);
+        }
     }
 
     /// A probe or check found the guard closed for a lane that was not
@@ -1621,7 +1686,9 @@ impl GuardGate {
         // Once a close is applied, the acknowledgement watches its work
         // drain: a changed in-flight count or position is published again.
         if self.applied > 0
-            && (self.in_flight() != Some(self.published_in_flight)
+            && (self.unpublished
+                || self.in_flight() != Some(self.published_in_flight)
+                || self.seats.as_ref().is_some_and(seats::Seats::rows_changed)
                 || self.resolved_positions() != self.published_positions)
         {
             self.publish();
@@ -1719,6 +1786,8 @@ impl State {
                 head,
                 ticket,
                 exposed: false,
+                bounds: None,
+                own: false,
             });
         }
         // Copies of one position are staged together on every route, in
@@ -1731,7 +1800,7 @@ impl State {
             }
             _ => self.charges.push_back(Charge::new(head, paid)),
         }
-        self.frontier.staged(&head, true);
+        self.frontier.staged(&head);
     }
 }
 
@@ -1828,8 +1897,13 @@ impl SenderGate for GuardGate {
         if held {
             bump(&mut self.counts.rate_held, &mut self.counts.overflows);
         }
-        NonZeroU16::new(permitted)
-            .map_or(GateDecision::Deny, |count| GateDecision::Permit { count })
+        let Some(count) = NonZeroU16::new(permitted) else {
+            return GateDecision::Deny;
+        };
+        if let Some(seats) = &mut self.seats {
+            seats.permit(true);
+        }
+        GateDecision::Permit { count }
     }
 }
 
@@ -1874,9 +1948,9 @@ impl GuardGate {
     /// provably left (karyos#1635): a repair there may be a first exposure.
     /// `None`: everything in it was sent, and its repair is a repeat.
     ///
-    /// Over several destinations nothing is noted yet of what provably left to
-    /// each, so all of it is taken for a first exposure: what left to another
-    /// destination proves nothing for this one (ADR-0151, 1.3 and 3.8).
+    /// Over several destinations all of it is taken for a first exposure, also what
+    /// is proven for the one served: that is stricter than it has to be, as ADR-0151,
+    /// 3.8 allows. What left to another one proves nothing for it (1.3).
     pub(crate) fn unsent(&self, lane: usize, from: u64, to: u64) -> Option<(u64, u64)> {
         if self.seats.is_some() {
             return Some((from, to));
@@ -1902,6 +1976,9 @@ impl GuardGate {
     pub(crate) fn start_at(&mut self, lane: usize, start: u64) {
         if let Some(state) = self.lanes.get_mut(lane) {
             state.frontier.next = start;
+            if let Some(proof) = &mut state.frontier.proof {
+                proof.start_at(start);
+            }
             state.frontier.unsent.read(start);
             state.frontier.unpaid.read(start);
         }
@@ -1950,7 +2027,7 @@ impl GuardGate {
     /// never leaves. A copy that the repair covers and that has not paid yet
     /// takes none, and gets back what it took in advance.
     pub(crate) fn repaired(&mut self, lane: usize, (from, to): (u64, u64), left: bool) {
-        self.repaired_at_seat(lane, (from, to), left);
+        self.repaired_at_seat(lane, to, left);
         if let Some(state) = self.lanes.get_mut(lane) {
             state.frontier.unpaid.take(from, to);
             for charge in &mut state.charges {
@@ -2106,7 +2183,8 @@ impl LaneGate for GuardGate {
         }
         let epoch = state.epoch;
         // The probe asks the gate's rule, so a lane closed by its guard
-        // aborts and publishes here as at an exposure (one Acquire load).
+        // aborts here as at an exposure (one Acquire load). When the close is
+        // published, `apply_close` says.
         let observed = self.load();
         if observed != Some(GuardState { epoch, open: true }) {
             self.deny_guard(lane, observed);
@@ -2160,6 +2238,9 @@ impl LaneGate for GuardGate {
 
     fn flushing(&mut self, lane: usize) {
         self.flushing = Some(lane);
+        if let Some(seats) = &mut self.seats {
+            seats.permit(false);
+        }
     }
 
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
@@ -2208,7 +2289,7 @@ impl LaneGate for GuardGate {
             if let Some(count) = unknown.get_mut(seat.unwrap_or(0)) {
                 bump(count, &mut self.counts.overflows);
             }
-            frontier.unknown_hi = frontier.unknown_hi.max(frontier.staged_hi);
+            frontier.may_have_left(frontier.staged_hi);
             self.fault(Some(lane));
             return;
         };
@@ -2227,25 +2308,40 @@ impl LaneGate for GuardGate {
             ) {
                 frontier.decided(&charge, aborting.is_some(), false);
             }
-            frontier.unknown_hi = frontier.unknown_hi.max(frontier.staged_hi);
+            frontier.may_have_left(frontier.staged_hi);
             if let Some(count) = unknown.get_mut(route) {
                 bump(count, &mut self.counts.overflows);
             }
             self.fault(Some(lane));
             return;
         }
+        // Over several destinations a copy that this gate denied and that is
+        // reported as one that left proves nothing, and is a fault.
+        let defied = matches!(how, Left::Submitted | Left::Unknown)
+            && self.seats.as_mut().is_some_and(seats::Seats::defied);
+        let how = if defied { Left::Unknown } else { how };
         let decided = match how {
             Left::Submitted => {
                 if let Some(slot) = self.submitted.get_mut(usize::from(publication_lane.get())) {
                     *slot = (*slot).max(entry.head.end);
                 }
-                // At one of several destinations it proves no whole message.
-                let fate = if seat.is_some() {
-                    Fate::MaybeSent
-                } else {
-                    Fate::Submitted
-                };
-                settle(&mut self.limiter, charges, entry.head.end, true, fate)
+                // At one of several destinations it proves the datagram for the
+                // membership that it was staged for.
+                if entry.own
+                    && let Some(proof) = &mut frontier.proof
+                {
+                    proof.prove(route, entry.run());
+                    if let Some(seats) = &mut self.seats {
+                        seats.note_run();
+                    }
+                }
+                settle(
+                    &mut self.limiter,
+                    charges,
+                    entry.head.end,
+                    true,
+                    Fate::Submitted,
+                )
             }
             // It may have been sent: its charge stays, its position is not
             // counted as submitted, and it stays in flight until a reopen.
@@ -2277,7 +2373,7 @@ impl LaneGate for GuardGate {
             // At once, not with the last copy: the lane can be final before
             // the other destinations' copies were taken back.
             if seat.is_some() {
-                frontier.unknown_hi = frontier.unknown_hi.max(end);
+                frontier.may_have_left(end);
             }
         }
         if how == Left::Unknown {
@@ -2290,10 +2386,18 @@ impl LaneGate for GuardGate {
         if let Some(charge) = decided {
             frontier.decided(&charge, aborting.is_some(), false);
         }
+        if defied {
+            self.fault(Some(lane));
+        }
     }
 }
 
+pub(crate) mod proof;
 mod seats;
+
+pub(crate) use proof::Bounds;
+use proof::{LaneProof, Phase, Run};
+pub(crate) use seats::Ended;
 
 #[cfg(test)]
 mod tests;

@@ -101,6 +101,14 @@ pub(crate) enum RepairFault {
     Twice,
     /// The gate is asked, and then the socket would block, from now on.
     Blocked,
+    /// The guard closes before the gate is asked, so it denies: the flush reports
+    /// that and says no more.
+    Denied,
+    /// The same, and the frame is reported as submitted, once or after the denial.
+    DeniedSent,
+    DeniedTwice,
+    /// The same, and the only report is of another datagram.
+    DeniedStray,
 }
 
 impl RepairFault {
@@ -108,6 +116,14 @@ impl RepairFault {
     /// their faults are not the backend's to tell.
     fn takes_none(self) -> bool {
         matches!(self, Self::Unknown | Self::LaterHeld | Self::Busy)
+    }
+
+    /// The guard closes at the flush, after everything that looks at it before.
+    fn closes(self) -> bool {
+        matches!(
+            self,
+            Self::Denied | Self::DeniedSent | Self::DeniedTwice | Self::DeniedStray
+        )
     }
 
     /// The backend says that only a reset clears it.
@@ -152,6 +168,12 @@ pub(crate) struct KeptSlots {
 pub(crate) struct Device {
     /// What happens to the next repair.
     pub(crate) repair_fault: Option<RepairFault>,
+    /// The word of the guard that a [`RepairFault::Denied`] closes.
+    pub(crate) closes: Option<Arc<karyos_client::HeapWords>>,
+    /// The cell of its gate, and what it says once the gate has denied and before the
+    /// flush returns its report.
+    pub(crate) cell: Option<Arc<karyos_sys::applied_epoch::AppliedEpoch>>,
+    pub(crate) applied: Vec<karyos_sys::applied_epoch::Applied>,
     /// The repair queues, and those that a fault met.
     pub(crate) repairs: Vec<(InstanceId, TxQueueId)>,
     pub(crate) faulted: Vec<(InstanceId, TxQueueId, RepairFault)>,
@@ -795,6 +817,10 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
             outcome.stop = FlushStop::Exposed;
             return outcome;
         }
+        if fault.is_some_and(RepairFault::closes) {
+            let word = self.device.lock().unwrap().closes.take().unwrap();
+            let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
+        }
         let queue = (self.half.capabilities().instance, request.queue);
         if self.device.lock().unwrap().refuses(queue) {
             outcome.stop =
@@ -812,6 +838,11 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
         } else {
             (self.used().flush(request, gate, report), Vec::new())
         };
+        if fault.is_some_and(RepairFault::closes) {
+            let mut device = self.device.lock().unwrap();
+            let applied = device.cell.as_ref().map(|cell| cell.try_read().unwrap());
+            device.applied.extend(applied);
+        }
         if let Some(fault @ (RepairFault::Missing | RepairFault::Stray | RepairFault::Twice)) =
             fault
         {
@@ -826,6 +857,27 @@ impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
                     writer.push(TxEntry { outcome, ..sent }).unwrap();
                 }
                 _ => {}
+            }
+        }
+        if let Some(
+            fault @ (RepairFault::DeniedSent | RepairFault::DeniedTwice | RepairFault::DeniedStray),
+        ) = fault
+        {
+            let denied = report.pop_front().unwrap();
+            let sent = TxEntry {
+                outcome: TxItemOutcome::Submitted {
+                    release: karyos_io::backend::Release::AtSubmission,
+                },
+                ..denied
+            };
+            let mut writer = report.writer().unwrap();
+            match fault {
+                RepairFault::DeniedStray => writer.push(unsent(0)).unwrap(),
+                RepairFault::DeniedTwice => {
+                    writer.push(denied).unwrap();
+                    writer.push(sent).unwrap();
+                }
+                _ => writer.push(sent).unwrap(),
             }
         }
         let mut device = self.device.lock().unwrap();

@@ -643,6 +643,30 @@ enum Unproven {
     Away,
 }
 
+impl Fixture {
+    /// Route 0's exposed copy ends as `how` says, after its flush.
+    fn lose_route_0(&mut self, how: Unproven) {
+        match how {
+            Unproven::Reported => {}
+            Unproven::Reset => {
+                let queue = self.routes[0].queue;
+                let mut report = TxReport::new();
+                while let Ok(outcome) = self.routes[0].tx.cancel_pending(queue, &mut report) {
+                    while report.pop_front().is_some() {}
+                    if !outcome.more {
+                        break;
+                    }
+                }
+                self.gate.reopen_route(&mut self.sender, 0, 0, queue, false);
+            }
+            Unproven::Away => {
+                self.gate.route_away(0, 0);
+                let _ = self.sender.forget(0, 0, &mut self.gate);
+            }
+        }
+    }
+}
+
 /// karyos#1730: a guard closes after a copy that may have left on route 0 and
 /// before the copy on route 1. The lane is final while route 1 still holds its
 /// copy, and the message is `Unknown` from then on, also after that copy is
@@ -673,24 +697,7 @@ fn a_copy_that_may_have_left_is_never_aborted_while_another_route_holds_one() {
         }));
         let _ = f.serve();
         assert_eq!(f.routes[1].socket.send_calls(), 0, "{how:?}");
-        match how {
-            Unproven::Reported => {}
-            Unproven::Reset => {
-                let queue = f.routes[0].queue;
-                let mut report = TxReport::new();
-                while let Ok(outcome) = f.routes[0].tx.cancel_pending(queue, &mut report) {
-                    while report.pop_front().is_some() {}
-                    if !outcome.more {
-                        break;
-                    }
-                }
-                f.gate.reopen_route(&mut f.sender, 0, 0, queue, false);
-            }
-            Unproven::Away => {
-                f.gate.route_away(0, 0);
-                let _ = f.sender.forget(0, 0, &mut f.gate);
-            }
-        }
+        f.lose_route_0(how);
         f.gate.between_gates();
         assert_eq!(f.sender.pending(0, 1), Some(2), "{how:?}: held on route 1");
         for taken_back in [false, true] {
@@ -717,30 +724,43 @@ fn a_copy_that_may_have_left_is_never_aborted_while_another_route_holds_one() {
 }
 
 /// karyos#1730: while the guard is open, a copy that may have left on route 0
-/// decides nothing yet. Once route 1 submits its copy the message is
-/// `Submitted`, as before.
+/// decides nothing yet, however it was lost. Once route 1 submits its copy the
+/// message is `Submitted`, as before.
 #[test]
 fn a_message_that_another_route_submits_is_no_doubt() {
     use crate::guard_streams::recorded;
     use karyos_sys::outcome_ring::Kind;
     use karyos_sys::submission_frontier::SubmissionFrontier;
 
-    let mut f = Fixture::new(None);
-    let frontier = Arc::new(SubmissionFrontier::new());
-    f.gate.set_frontier(Arc::clone(&frontier));
-    let end = f.stage(&[0, 1]);
-    f.routes[0].socket.push_send(SendResult::Sent {
-        sent: 0,
-        error: None,
-    });
-    // Route 1 would block: its copy lags.
-    let _ = f.serve();
-    f.gate.between_gates();
-    assert_eq!(f.sender.pending(0, 1), Some(1));
-    assert_eq!(recorded(&frontier, 0, end), None, "it waits");
-    f.routes[1].accept(1);
-    let _ = f.serve();
-    f.gate.between_gates();
-    assert_eq!(f.gate.last_submitted(Lane::ZERO), end, "on route 1");
-    assert_eq!(recorded(&frontier, 0, end), Some(Kind::Submitted));
+    for how in [Unproven::Reported, Unproven::Reset, Unproven::Away] {
+        let mut f = Fixture::new(None);
+        let frontier = Arc::new(SubmissionFrontier::new());
+        f.gate.set_frontier(Arc::clone(&frontier));
+        let end = f.stage(&[0, 1]);
+        if matches!(how, Unproven::Reported) {
+            f.routes[0].socket.push_send(SendResult::Sent {
+                sent: 0,
+                error: None,
+            });
+        }
+        // Route 1 would block: its copy lags.
+        let _ = f.serve();
+        f.lose_route_0(how);
+        f.gate.between_gates();
+        assert_eq!(f.sender.pending(0, 1), Some(1), "{how:?}");
+        assert_eq!(recorded(&frontier, 0, end), None, "{how:?}: it waits");
+        f.routes[1].accept(1);
+        let _ = f.serve();
+        f.gate.between_gates();
+        assert_eq!(
+            f.gate.last_submitted(Lane::ZERO),
+            end,
+            "{how:?}: on route 1"
+        );
+        assert_eq!(
+            recorded(&frontier, 0, end),
+            Some(Kind::Submitted),
+            "{how:?}"
+        );
+    }
 }

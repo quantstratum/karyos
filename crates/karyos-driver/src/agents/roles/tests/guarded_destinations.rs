@@ -30,7 +30,7 @@ use karyos_protocol::network::{
     ChallengeBlock, Control, Datagram, LaneStatus, Lanes, Nak, NakRange, Receiver, SetupAnswer,
     StatusMessage, classify,
 };
-use karyos_sys::applied_epoch::AppliedEpoch;
+use karyos_sys::applied_epoch::{AppliedEpoch, CopiedRows, MembershipRow, ProvenRun};
 use karyos_sys::frame::{Lane, Word0};
 use karyos_sys::guard_lease::{LeaseCell, LeaseState};
 use karyos_sys::log_buffer::AppendOptions;
@@ -54,6 +54,8 @@ const SECOND: u64 = 1_000_000_000;
 std::thread_local! {
     static CLOCK: Cell<u64> = const { Cell::new(0) };
 }
+
+mod proof;
 
 fn lease_clock() -> u64 {
     CLOCK.with(Cell::get)
@@ -227,7 +229,6 @@ impl Fan {
             };
             (state, ())
         });
-        let cell = Arc::new(AppliedEpoch::new());
         let frontier = Arc::new(SubmissionFrontier::new());
         let (mut outbound, log) = super::super::super::data::testing::outbound(
             ENDPOINT,
@@ -242,6 +243,9 @@ impl Fan {
                 .set_destinations(3, shape.destinations, shape.required, Some(true))
                 .unwrap();
         }
+        let cell = outbound
+            .destinations_cell()
+            .unwrap_or_else(|| Arc::new(AppliedEpoch::new()));
         let roles = PublicationRoles {
             strategy: shape.strategy,
             required: Vec::new(),
@@ -343,6 +347,12 @@ impl Fan {
 
     /// [`Fan::join`] with a receive window of `window` bytes.
     fn join_with(&mut self, address: SocketAddr, window: u32) {
+        self.bind(address);
+        self.status(address, 0, u64::from(window));
+    }
+
+    /// The receiver at `address` answers the announcement.
+    fn bind(&mut self, address: SocketAddr) {
         let receiver = receiver(address);
         let answer = SetupAnswer {
             alias: alias(),
@@ -355,19 +365,6 @@ impl Fan {
             joins: Lanes::new(&[0]).unwrap(),
         };
         self.sender.bind(ENDPOINT, address, &answer, None, self.now);
-        let status = StatusMessage {
-            alias: alias(),
-            identity: identity(),
-            receiver,
-            group_tag: 0,
-            lanes: Lanes::new(&[LaneStatus {
-                consumption: 0,
-                window,
-            }])
-            .unwrap(),
-        };
-        self.now += 1;
-        let _ = self.sender.status(ENDPOINT, address, &status, self.now);
     }
 
     fn append(&mut self, messages: usize) {
@@ -428,9 +425,46 @@ impl Fan {
         (applied.epoch, applied.in_flight)
     }
 
+    /// The rows of the acknowledgement, and how many are gone.
+    fn rows(&self) -> (Vec<MembershipRow>, u64) {
+        let mut rows = CopiedRows::with_room_for(&self.cell);
+        let (_, gone) = self.cell.try_read_rows(&mut rows).unwrap();
+        (rows.rows().collect(), gone)
+    }
+
+    /// The only row of `address`.
+    fn row(&self, address: SocketAddr) -> MembershipRow {
+        let (rows, _) = self.rows();
+        let mut own = rows.iter().filter(|row| row.address == address);
+        let row = *own.next().unwrap();
+        assert!(own.next().is_none(), "{rows:?}");
+        row
+    }
+
+    /// The receiver at `address` has everything below `consumption`.
+    fn status(&mut self, address: SocketAddr, consumption: u64, window: u64) {
+        let status = StatusMessage {
+            alias: alias(),
+            identity: identity(),
+            receiver: receiver(address),
+            group_tag: 0,
+            lanes: Lanes::new(&[LaneStatus {
+                consumption,
+                window: u32::try_from(window).unwrap(),
+            }])
+            .unwrap(),
+        };
+        self.now += 1;
+        let _ = self.sender.status(ENDPOINT, address, &status, self.now);
+    }
+
     /// The record of the message at `position`, one frame of [`FRAME`] bytes.
     fn record(&self, position: u64) -> Record {
-        let end = position + FRAME;
+        self.record_of(position, position + FRAME)
+    }
+
+    /// The record of the message from `position` to `end`.
+    fn record_of(&self, position: u64, end: u64) -> Record {
         let (state, at) = self.frontier.read(Lane::ZERO);
         if end <= at.resolved {
             return if position < at.unknown_hi {
@@ -560,8 +594,8 @@ impl Fan {
 }
 
 /// ADR-0151, 1.1: the end between the copies of one datagram. The first
-/// destination has it, the other never gets it, and the record says that it
-/// may have left: copies at different destinations prove nothing.
+/// destination has it, the other never gets it. The record says that somebody has
+/// it whole, and the rows say who.
 #[test]
 fn an_end_between_two_copies_keeps_back_the_second() {
     for end in ENDS {
@@ -574,22 +608,23 @@ fn an_end_between_two_copies_keeps_back_the_second() {
         let Some(end) = end else {
             assert_eq!(sent.len(), 2, "one for each");
             assert_ne!(sent[0].0, sent[1].0);
-            assert_eq!(fan.record(0), Record::Unknown);
+            assert_eq!(fan.record(0), Record::Submitted);
             continue;
         };
         assert_eq!(sent.len(), 1, "{end:?}: {sent:?}");
         fan.duty();
         assert_eq!(fan.count(Kind::Data), 0, "{end:?}");
-        if end == End::Close {
-            assert_eq!(fan.applied(), (3, 0));
-            assert_eq!(fan.record(0), Record::Unknown);
-        } else {
-            // A lease alone aborts nothing: the driver closes the word.
-            assert_eq!(fan.record(0), Record::Undecided);
+        // A proof decides at once, also while a lease alone holds the rest.
+        assert_eq!(fan.record(0), Record::Submitted);
+        if end == End::Lease {
             fan.close();
             fan.duty();
-            assert_eq!(fan.applied(), (3, 0));
-            assert_eq!(fan.record(0), Record::Unknown);
+        }
+        assert_eq!(fan.applied(), (3, 0));
+        for (address, row) in [a(), b()].map(|address| (address, fan.row(address))) {
+            let has = address == sent[0].0;
+            assert!(row.served);
+            assert_eq!(row.runs[0], ProvenRun::new(0, if has { FRAME } else { 0 }));
         }
     }
 }
@@ -861,8 +896,8 @@ fn a_removal_releases_no_unknown_exposure() {
     let next = fan.sent();
     assert_eq!(next.len(), 2, "{next:?}");
     assert!(next.iter().all(|(to, _)| *to == kept || *to == c()));
-    assert_eq!(fan.record(0), Record::Unknown);
-    assert_eq!(fan.record(FRAME), Record::Unknown, "not held back");
+    assert_eq!(fan.record(0), Record::Submitted);
+    assert_eq!(fan.record(FRAME), Record::Submitted, "not held back");
     fan.close();
     fan.duty();
     assert_eq!(fan.applied(), (3, 1), "applied, not effective");
@@ -920,7 +955,7 @@ fn a_close_waits_for_no_required_receiver() {
         fan.duty();
         assert_eq!(fan.applied(), (3, 0), "{answered}");
         let record = if answered {
-            Record::Unknown
+            Record::Submitted
         } else {
             Record::Aborted
         };
@@ -1033,7 +1068,7 @@ fn a_reset_ends_what_was_in_flight_also_for_a_session_that_ended() {
                 }
                 fan.duty();
                 assert_eq!(fan.applied(), (3, 0), "{what}");
-                assert_eq!(fan.record(0), Record::Unknown, "{what}");
+                assert_eq!(fan.record(0), Record::Submitted, "{what}: one has it");
             }
         }
     }

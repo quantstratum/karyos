@@ -104,7 +104,8 @@ pub struct SenderRows {
     /// The sender, applied in [`CloseAck::senders`].
     pub sender: GuardSenderId,
     /// One row for each membership that it serves, and for the newest that
-    /// ended, up to its `max_destinations`; in no particular order.
+    /// ended, up to its `max_destinations`; in no particular order. A receiver
+    /// at two of its destinations has one for each address.
     pub rows: Vec<MembershipRow>,
     /// Memberships that ended and have no row any more.
     pub forgotten: u64,

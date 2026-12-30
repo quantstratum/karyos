@@ -24,11 +24,21 @@
 //!   flight, under its route, until the queues of that route are closed
 //!   ([`GuardGate::route_closed`]) or the endpoint was reset
 //!   ([`GuardGate::seats_reset`]).
-//! - **The frontier.** Nothing is ever `Submitted` here. A datagram that a copy
-//!   of may have left is `Unknown`, and one that an abort kept back everywhere
-//!   is `Aborted`.
+//! - **The membership.** A seat is of a destination, and a membership is of one
+//!   receiver there, from its join to its end ([`GuardGate::join_seat`],
+//!   [`GuardGate::end_seat`]). Proofs are the membership's ([`LaneProof`]): what was
+//!   staged before a join proves nothing for the one that joined. Its row in the
+//!   acknowledgement has its last run of each lane, also after its end.
+//! - **One receiver at two destinations** is one membership with two addresses. It
+//!   counts as two here: each seat has its own proof and its own row, and what the
+//!   two addresses got is never put together. A message that only both of them
+//!   together have whole is `Unknown`, as ADR-0151, 3.8 allows.
+
+use std::net::SocketAddr;
 
 use karyos_io::backend::RouteId;
+use karyos_io::lanes::SenderFailure;
+use karyos_sys::applied_epoch::{MembershipId, Memberships, ProvenRun};
 
 use super::*;
 
@@ -40,13 +50,31 @@ struct Turn {
     end: u64,
 }
 
+/// A membership that ended, with the last run that was proven for it in each lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ended {
+    pub(crate) membership: MembershipId,
+    pub(crate) runs: [Option<ProvenRun>; Lane::COUNT as usize],
+}
+
 /// The seats of a gate, and what is common to them.
 #[derive(Debug)]
 pub(super) struct Seats {
     /// Whether each seat has a destination.
     taken: Vec<bool>,
+    /// The membership at each seat, and the address where it is.
+    members: Vec<Option<(SocketAddr, MembershipId)>>,
+    /// The rows of the acknowledgement, whose cell the gate writes.
+    rows: Memberships,
+    /// A row changed since the last publication.
+    rows_changed: bool,
     /// The seat whose destination is served.
     at: usize,
+    /// The gate let the first send through that is flushed or was last.
+    permitted: bool,
+    /// One that it had not let through may have left: its endpoint needs a
+    /// reset.
+    defied: bool,
     /// The first send that waits for the rate.
     turn: Option<Turn>,
     /// The seat whose repair waits for the rate.
@@ -59,10 +87,15 @@ pub(super) struct Seats {
 }
 
 impl Seats {
-    fn new(seats: usize) -> Self {
+    fn new(seats: usize, rows: Memberships) -> Self {
         Self {
             taken: vec![false; seats],
+            members: vec![None; seats],
+            rows,
+            rows_changed: false,
             at: 0,
+            permitted: false,
+            defied: false,
             turn: None,
             repair_turn: None,
             // Removals can be faster than the closes: twice the seats.
@@ -74,6 +107,54 @@ impl Seats {
     /// The seat whose destination is served.
     pub(super) const fn at(&self) -> usize {
         self.at
+    }
+
+    pub(super) const fn permit(&mut self, permitted: bool) {
+        self.permitted = permitted;
+    }
+
+    /// The first send flushed last may have left: whether the gate had denied it,
+    /// which is noted.
+    pub(super) const fn defied(&mut self) -> bool {
+        self.defied |= !self.permitted;
+        !self.permitted
+    }
+
+    /// Whether a row changed since the last publication.
+    pub(super) const fn rows_changed(&self) -> bool {
+        self.rows_changed
+    }
+
+    /// Something was proven for the membership served.
+    pub(super) const fn note_run(&mut self) {
+        self.rows_changed = true;
+    }
+
+    /// Publishes `applied` with the rows as the `lanes` have them.
+    pub(super) fn publish(&mut self, applied: Applied, lanes: &[State]) {
+        for seat in 0..self.members.len() {
+            self.write_row(seat, lanes);
+        }
+        self.rows.publish(applied);
+        self.rows_changed = false;
+    }
+
+    /// Writes the last runs of the membership at `seat` in its row.
+    fn write_row(&mut self, seat: usize, lanes: &[State]) -> Option<Ended> {
+        let (address, membership) = self.members.get(seat).copied().flatten()?;
+        let mut runs = [None; Lane::COUNT as usize];
+        for state in lanes {
+            let last = state.frontier.proof.as_ref();
+            let run = last
+                .and_then(|proof| proof.last_run(seat))
+                .and_then(|(from, to)| ProvenRun::new(from, to));
+            // Refused only for a membership without a row, and each has one.
+            let _ = self.rows.prove(address, membership, state.lane, run);
+            if let Some(slot) = runs.get_mut(usize::from(state.lane.get())) {
+                *slot = run;
+            }
+        }
+        Some(Ended { membership, runs })
     }
 
     /// Whether `lane`'s datagram ending at `end` waits behind another one that
@@ -131,27 +212,30 @@ impl Seats {
 
 impl GuardGate {
     /// [`GuardGate::new`] for a publication over at most `seats` destinations
-    /// at once. Each one's sender has the lanes of `lanes`, in their order.
+    /// at once. Each one's sender has the lanes of `lanes`, in their order. The
+    /// gate writes the cell of `rows`, which have room for as many.
     ///
     /// # Errors
     ///
     /// [`GateError::InvalidRatePolicy`] and [`GateError::LaneCount`].
     pub(crate) fn new_seated(
         word: Arc<dyn SharedWords>,
-        cell: Arc<AppliedEpoch>,
+        rows: Memberships,
         lanes: &[GateLane],
         seats: usize,
         rate: Option<RatePolicy>,
         max_datagram: u64,
         now: u64,
     ) -> Result<Self, GateError> {
+        let cell = Arc::clone(rows.cell());
         let mut gate = Self::build(word, cell, lanes, seats, rate, max_datagram, now)?;
         for state in &mut gate.lanes {
             // The datagram read, which no copy holds yet.
             let held = state.bound.saturating_mul(seats);
             state.charges.reserve_exact(held.saturating_add(1));
+            state.frontier.proof = Some(Box::new(LaneProof::new(seats)));
         }
-        gate.seats = Some(Seats::new(seats));
+        gate.seats = Some(Seats::new(seats, rows));
         Ok(gate)
     }
 
@@ -164,6 +248,65 @@ impl GuardGate {
             *taken = true;
         }
         Some(seat)
+    }
+
+    /// The receiver at `address`, whose destination has `seat`, joined as
+    /// `membership`. One that was there before ended.
+    pub(crate) fn join_seat(&mut self, seat: usize, address: SocketAddr, membership: MembershipId) {
+        let _ = self.end_seat(seat);
+        let Some(seats) = &mut self.seats else {
+            return;
+        };
+        let Some(member) = seats.members.get_mut(seat) else {
+            return;
+        };
+        // The rows have a place for each seat, and no two seats have one address.
+        // Without a row nothing is proven for it, which errs to `Unknown`.
+        if seats.rows.join(address, membership).is_err() {
+            bump(&mut self.counts.faults, &mut self.counts.overflows);
+            return;
+        }
+        *member = Some((address, membership));
+        seats.rows_changed = true;
+        for state in &mut self.lanes {
+            if let Some(proof) = &mut state.frontier.proof {
+                proof.member(seat, true);
+            }
+        }
+    }
+
+    /// The membership at `seat` ended: what it had not whole nobody completes for
+    /// it, and what is still staged there proves nothing any more. `None` without
+    /// one.
+    pub(crate) fn end_seat(&mut self, seat: usize) -> Option<Ended> {
+        let seats = self.seats.as_mut()?;
+        let ended = seats.write_row(seat, &self.lanes)?;
+        let member = seats.members.get_mut(seat).and_then(Option::take);
+        if let Some((address, membership)) = member {
+            let _ = seats.rows.end(address, membership);
+        }
+        seats.rows_changed = true;
+        for state in &mut self.lanes {
+            if let Some(proof) = &mut state.frontier.proof {
+                proof.member(seat, false);
+            }
+            for head in state.heads.get_mut(seat).into_iter().flatten() {
+                head.own = false;
+            }
+        }
+        Some(ended)
+    }
+
+    /// What a catch-up of `lane` has still to send to the destination at `seat`:
+    /// a message in it can still be proven whole.
+    pub(crate) fn catching_up(&mut self, lane: usize, seat: usize, range: Option<(u64, u64)>) {
+        if let Some(proof) = self.proof(lane) {
+            proof.catching_up(seat, range);
+        }
+    }
+
+    fn proof(&mut self, lane: usize) -> Option<&mut LaneProof> {
+        self.lanes.get_mut(lane)?.frontier.proof.as_deref_mut()
     }
 
     /// The destination at `seat` is served now: until the next one is named,
@@ -195,8 +338,9 @@ impl GuardGate {
 
     /// The destination at `seat` is removed, its queues opened on `route`. The
     /// seat is free at once; what it had in flight stays so until
-    /// [`GuardGate::route_closed`] or a reset.
-    pub(crate) fn leave_seat(&mut self, seat: usize, route: Option<RouteId>) {
+    /// [`GuardGate::route_closed`] or a reset. Returns its membership.
+    pub(crate) fn leave_seat(&mut self, seat: usize, route: Option<RouteId>) -> Option<Ended> {
+        let ended = self.end_seat(seat);
         let mut count = 0u64;
         for lane in 0..self.lanes.len() {
             if let Some(state) = self.lanes.get(lane) {
@@ -209,6 +353,9 @@ impl GuardGate {
                     .saturating_add(state.unknown.get(seat).copied().unwrap_or(0));
             }
             self.drop_route(lane, seat, false);
+            if let Some(proof) = self.proof(lane) {
+                proof.leave(seat);
+            }
         }
         if let Some(seats) = &mut self.seats {
             seats.depart(route, count);
@@ -218,6 +365,7 @@ impl GuardGate {
             seats.turn = seats.turn.filter(|turn| turn.seat != seat);
             seats.repair_turn = seats.repair_turn.filter(|held| *held != seat);
         }
+        ended
     }
 
     /// Every queue on `route` was closed, so nothing of a removed destination
@@ -238,6 +386,9 @@ impl GuardGate {
                 self.drop_route(lane, seat, rewound);
             }
             self.end_read(lane, rewound);
+            if rewound && let Some(proof) = self.proof(lane) {
+                proof.reads_again();
+            }
         }
         if let Some(seats) = &mut self.seats {
             seats.turn = None;
@@ -248,13 +399,21 @@ impl GuardGate {
     }
 
     /// `lane`'s next datagram was read, as `head` (its token is not used): its
-    /// charge is made, and held until [`GuardGate::read_done`].
-    pub(crate) fn read(&mut self, lane: usize, head: GateHead) {
+    /// charge is made, and held until [`GuardGate::read_done`]. `bounds` are its
+    /// message boundaries.
+    pub(crate) fn read(&mut self, lane: usize, head: GateHead, bounds: Option<Bounds>) {
         if let Some(state) = self.lanes.get_mut(lane) {
             let paid = state.frontier.unpaid.taken(head.start, head.end);
             state.charges.push_back(Charge::new(head, paid));
             state.reading = true;
-            state.frontier.staged(&head, false);
+            state.frontier.staged(&head);
+            if let Some(proof) = &mut state.frontier.proof {
+                proof.read(Run {
+                    from: head.start,
+                    to: head.end,
+                    bounds,
+                });
+            }
         }
     }
 
@@ -270,6 +429,9 @@ impl GuardGate {
         };
         if !std::mem::take(&mut state.reading) {
             return;
+        }
+        if let Some(proof) = &mut state.frontier.proof {
+            proof.read_done();
         }
         let Some(end) = state.charges.back().map(|charge| charge.head.end) else {
             return;
@@ -320,6 +482,10 @@ impl GuardGate {
             .staged(lane, staged)
             .map_err(GateStageError::Sender)?;
         charge.holders = holders;
+        let proof = state.frontier.proof.as_deref_mut();
+        let (own, bounds) = proof.map_or((false, None), |proof| {
+            (proof.has_member(seat), proof.staged(seat))
+        });
         ring.push_back(Head {
             head: GateHead {
                 token,
@@ -327,24 +493,40 @@ impl GuardGate {
             },
             ticket: staged.ticket,
             exposed: false,
+            bounds,
+            own,
         });
         Ok(())
     }
 
-    /// A repair of `from` to `to` left to the destination served, or may have:
-    /// every copy of what it touches may have been sent. One without a proof
-    /// is in flight as a first send of unknown exposure is. Nothing without
-    /// seats.
-    pub(super) fn repaired_at_seat(&mut self, lane: usize, (from, to): (u64, u64), left: bool) {
+    /// A repair up to `to` left to the destination served, or may have. One
+    /// without a proof is in flight as a first send of unknown exposure is. Nothing
+    /// without seats.
+    pub(super) fn repaired_at_seat(&mut self, lane: usize, to: u64, left: bool) {
         let (Some(seats), Some(state)) = (self.seats.as_ref(), self.lanes.get_mut(lane)) else {
             return;
         };
-        state.frontier.unknown_hi = state.frontier.unknown_hi.max(to);
-        for charge in &mut state.charges {
-            charge.maybe_sent |= charge.head.start < to && from < charge.head.end;
-        }
+        state.frontier.may_have_left(to);
         if !left && let Some(count) = state.unknown.get_mut(seats.at()) {
             bump(count, &mut self.counts.overflows);
+        }
+    }
+
+    /// A repair of `from` to `to`, with the message boundaries `bounds`, was
+    /// provably handed over to the destination served.
+    pub(crate) fn repair_proven(
+        &mut self,
+        lane: usize,
+        (from, to): (u64, u64),
+        bounds: Option<Bounds>,
+    ) {
+        let Some(seats) = &mut self.seats else {
+            return;
+        };
+        seats.note_run();
+        let seat = seats.at();
+        if let Some(proof) = self.proof(lane) {
+            proof.prove(seat, Run { from, to, bounds });
         }
     }
 
@@ -377,6 +559,36 @@ impl GuardGate {
                             .is_none_or(|read| !read.admits(state.epoch, now))
                     })
             })
+    }
+
+    /// A repair in `lane` that the gate had not let through was reported as one that
+    /// left, or its reports contradict each other: a fault, which ends the lane.
+    pub(crate) fn repair_defied(&mut self, lane: usize) {
+        let _ = self.fault(Some(lane));
+    }
+
+    /// The destination served was served its first sends, which ended with `failure`.
+    /// Whether one that the gate had not let through may have left: it was reported
+    /// so, or its reports contradict each other, which is a fault too. Only a reset
+    /// proves what became of it.
+    pub(crate) fn first_send_defied(&mut self, failure: Option<SenderFailure>) -> bool {
+        let Some(seats) = &mut self.seats else {
+            return false;
+        };
+        let seat = seats.at();
+        if let Some(SenderFailure::Invariant { lane, .. }) = failure
+            && seats.defied()
+            && let Some(state) = self.lanes.get_mut(lane)
+        {
+            state.frontier.may_have_left(state.frontier.staged_hi);
+            if let Some(count) = state.unknown.get_mut(seat) {
+                bump(count, &mut self.counts.overflows);
+            }
+            self.fault(Some(lane));
+        }
+        self.seats
+            .as_mut()
+            .is_some_and(|seats| std::mem::take(&mut seats.defied))
     }
 
     /// Whether the gate is one over several destinations.
