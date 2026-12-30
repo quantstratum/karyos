@@ -2316,35 +2316,97 @@ fn a_kept_boot_id_has_a_nonce_for_each_window() {
     assert_ne!(other.challenge.nonce, asked.nonce);
 }
 
-/// A later path of an image is asked for with the boot id and the nonce of
-/// the image, whether the publication announced itself there or not.
+/// An authenticated unicast image has the path it was established on. From
+/// another source, or at another endpoint, the publication's announcement is
+/// sent nothing and takes no place, and neither does its answer to a SOLICIT.
+/// The image goes on.
 #[test]
-fn a_later_path_has_the_boot_id_and_nonce_of_its_image() {
-    let mut sessions = table(SessionConfig::default());
-    let mut nonces = Counter::default();
-    let own = BootId::Window;
-    let first =
-        challenged(sessions.announce_with(key(1), &announce(1), 0, &mut nonces, false, own));
+fn an_authenticated_unicast_image_has_one_path() {
+    let elsewhere = BindingKey {
+        endpoint: EndpointId(2),
+        ..key(1)
+    };
+    for own in [BootId::Window, BootId::Given([50, 51])] {
+        let mut sessions = table(SessionConfig::default());
+        let mut nonces = Counter::default();
+        let image = image_of(&mut sessions, &mut nonces, own);
+        for other in [key(2), elsewhere] {
+            let (drawn, challenges) = (nonces.next, sessions.counters().challenges);
+            let outcome =
+                sessions.announce_with(other, &announce(1), 3 * MS, &mut nonces, false, own);
+            assert_eq!(outcome, AnnounceOutcome::Dropped(Ignored::SinglePath));
+            assert_eq!(nonces.next, drawn, "{own:?}");
+            assert_eq!(sessions.counters().challenges, challenges);
+            assert_eq!(sessions.pending(None), 0);
+
+            let outcome = sessions.solicit_with(other, 4 * MS, &mut nonces, own);
+            let asked = sent(&mut sessions, outcome).challenge;
+            let reply = SetupAnswer {
+                challenge: asked,
+                ..answer(1, asked.nonce)
+            };
+            assert_eq!(
+                sessions.answer(other, &reply, 5 * MS, || true),
+                AnswerOutcome::Dropped(Ignored::SinglePath)
+            );
+            assert_eq!(sessions.pending(None), 0);
+            assert_eq!(sessions.paths().lookup(other), None);
+        }
+        assert!(sessions.is_active(image));
+        assert_eq!(sessions.counters().paths_bound, 0);
+    }
+}
+
+/// An image of another profile takes a later path, asked for with a nonce of
+/// its own, whether its publication announced itself there or was asked.
+#[test]
+fn an_image_of_another_profile_has_later_paths() {
+    for own in [BootId::Process, BootId::Kept([40, 41]), BootId::Fresh] {
+        let mut sessions = table(SessionConfig::default());
+        let mut nonces = Counter::default();
+        let image = image_of(&mut sessions, &mut nonces, own);
+        let first = sessions.image_pair(image).unwrap();
+        let announced = challenged(sessions.announce_with(
+            key(2),
+            &announce(1),
+            3 * MS,
+            &mut nonces,
+            false,
+            own,
+        ))
+        .challenge;
+        let bound = |sessions: &mut ReceiveSessions, port: u16, challenge: ChallengeBlock| {
+            assert_ne!(challenge.nonce, first.1, "{own:?}");
+            let reply = SetupAnswer {
+                challenge,
+                ..answer(1, challenge.nonce)
+            };
+            let outcome = sessions.answer(key(port), &reply, 4 * MS, || true);
+            assert!(
+                matches!(outcome, AnswerOutcome::PathBound { .. }),
+                "{own:?}: {outcome:?}"
+            );
+        };
+        bound(&mut sessions, 2, announced);
+        let outcome = sessions.solicit_with(key(3), 4 * MS, &mut nonces, own);
+        let solicited = sent(&mut sessions, outcome).challenge;
+        bound(&mut sessions, 3, solicited);
+        assert_eq!(sessions.counters().paths_bound, 2);
+    }
+}
+
+/// The image of `key(1)`, established with `own`.
+fn image_of(sessions: &mut ReceiveSessions, nonces: &mut Counter, own: BootId) -> SlotRef {
+    let first = challenged(sessions.announce_with(key(1), &announce(1), 0, nonces, false, own));
     let reply = SetupAnswer {
         challenge: first.challenge,
         ..answer(1, first.challenge.nonce)
     };
     let pending = accepted(sessions.answer(key(1), &reply, MS, || true));
-    let ReadyOutcome::Installed(image) = sessions.image_ready(pending, 2 * MS) else {
-        panic!("not installed");
-    };
-    let announced =
-        challenged(sessions.announce_with(key(2), &announce(1), 3 * MS, &mut nonces, false, own));
-    assert_eq!(announced.challenge, first.challenge);
-    assert_eq!(
-        asked(&mut sessions, 3, 3 * MS, &mut nonces, own),
-        first.challenge
-    );
-    assert!(matches!(
-        sessions.answer(key(2), &reply, 4 * MS, || true),
-        AnswerOutcome::PathBound { .. }
-    ));
-    assert!(sessions.is_active(image));
+    match sessions.image_ready(pending, 2 * MS) {
+        ReadyOutcome::Installed(image) => image,
+        other => panic!("not installed: {other:?}"),
+    }
 }
 
 /// With either number missing nothing is sent and nothing is held; it is
