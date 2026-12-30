@@ -27,6 +27,9 @@
 //! inventory`), environment classification and decision eligibility
 //! ([`mod@env`]).
 //!
+//! The fan-out to a list of destinations (`karyos-bench fanout`, [`fanout`];
+//! karyos#1702) runs the driver over loopback sockets and compares two builds.
+//!
 //! Functional soak testing (`karyos-bench soak`, [`soak`]) exercises
 //! sustained publication, fragmented messages, term reuse, backpressure
 //! accounting, drain and byte-for-byte payload verification for both
@@ -52,6 +55,7 @@ pub mod archive;
 pub mod decision;
 pub mod enc_cost;
 pub mod env;
+pub mod fanout;
 pub mod inventory;
 #[cfg(target_os = "linux")]
 pub mod ipc;
