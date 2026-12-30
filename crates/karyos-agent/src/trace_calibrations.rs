@@ -74,8 +74,8 @@ pub fn calibrations(
     let mut cursor = from;
     let mut lost: Vec<ExportLoss> = Vec::new();
     let mut records: Vec<CalibrationEntry> = Vec::new();
-    // The number of the last record that was read whole, and its last
-    // nanosecond.
+    // The number of the last record that the page states, and its last
+    // nanosecond; `None` for one that cannot be read.
     let mut last = None;
     let mut used = crate::json::CALIBRATIONS_REPLY_OVERHEAD;
     let mut stop = None;
@@ -102,9 +102,9 @@ pub fn calibrations(
                 return;
             }
             used = used.saturating_add(size);
-            if let Some((entry, end)) = entry {
+            last = Some((record.seq, entry.map(|(_, end)| end)));
+            if let Some((entry, _)) = entry {
                 records.push(entry);
-                last = Some((record.seq, end));
             } else {
                 lost.push(ExportLoss {
                     first: record.seq,
@@ -170,13 +170,17 @@ pub fn calibrations(
 }
 
 /// The last nanosecond of the record before `next`: of `last`, the last one
-/// the page read, or of one that an earlier page delivered, if it is held.
-fn covered_to(mirror: &TraceMirrorReader, next: u64, last: Option<(u64, u64)>) -> Option<u64> {
+/// the page states, or of one that an earlier page stated, if it is held.
+fn covered_to(
+    mirror: &TraceMirrorReader,
+    next: u64,
+    last: Option<(u64, Option<u64>)>,
+) -> Option<u64> {
     let before = next.checked_sub(1)?;
     if let Some((seq, end)) = last
         && seq == before
     {
-        return Some(end);
+        return end;
     }
     let mut cursor = before;
     let mut end = None;
