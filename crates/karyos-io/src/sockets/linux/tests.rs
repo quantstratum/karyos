@@ -1191,6 +1191,11 @@ fn group_tx_names_an_address_that_cannot_be_bound() {
     );
 }
 
+/// An index that no interface has, unless somebody asked for exactly this one: it is the
+/// highest there can be. The kernel counts up from 1 and uses no index again before it
+/// gets there, so a host that makes many interfaces reaches a smaller number.
+const NO_INTERFACE: u32 = i32::MAX as u32;
+
 /// A scope ID that names an interface without the address, or none at all, is
 /// refused by name: never another interface.
 #[test]
@@ -1202,13 +1207,13 @@ fn group_tx_refuses_an_interface_that_has_not_the_address() {
             skip(&format!("no IPv6 loopback: {error}"));
             return;
         }
-        asked.local = SocketAddr::V6(std::net::SocketAddrV6::new(ip, 0, 0, 9_999));
+        asked.local = SocketAddr::V6(std::net::SocketAddrV6::new(ip, 0, 0, NO_INTERFACE));
         let mut socket = LinuxSocket::new();
         assert_eq!(
             socket.open(&asked),
             Err(OpenError::InvalidConfig {
                 field: "group_tx.interface",
-                value: 9_999,
+                value: u64::from(NO_INTERFACE),
             }),
             "{ip}"
         );

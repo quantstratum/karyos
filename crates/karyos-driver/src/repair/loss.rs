@@ -1331,26 +1331,35 @@ impl ImageLoss {
         }
     }
 
+    /// Whether `reply` is an exact echo of its lane's outstanding NAK. Reads
+    /// only.
+    #[must_use]
+    pub fn answers(&self, reply: &NakReply) -> bool {
+        let ours = reply.alias == self.alias
+            && reply.identity == self.identity
+            && reply.receiver == self.receiver;
+        let echoed = Hole {
+            start: reply.range.start,
+            length: reply.range.length,
+        };
+        let lane = self
+            .lanes
+            .get(..self.lane_count)
+            .and_then(|lanes| lanes.get(usize::from(reply.range.lane.get())));
+        ours && !self.closed
+            && lane.is_some_and(|state| {
+                matches!(state.decision,
+                    Decision::AwaitRepair { requested, .. } if requested == echoed)
+            })
+    }
+
     /// An ERR NAK_REPLY: it counts only as an exact echo of a lane's
     /// outstanding NAK. `window_end` is the end of the lane's current
     /// receive window, which decides `GapCannotResume`.
     pub fn reply(&mut self, reply: &NakReply, window_end: u64) -> ReplyOutcome {
         let limit = self.config.range_invalid_limit;
-        let ours = reply.alias == self.alias
-            && reply.identity == self.identity
-            && reply.receiver == self.receiver;
         let lane = reply.range.lane;
-        let echoed = Hole {
-            start: reply.range.start,
-            length: reply.range.length,
-        };
-        let outstanding = ours
-            && !self.closed
-            && self.lane_mut(lane).is_some_and(|state| {
-                matches!(state.decision,
-                    Decision::AwaitRepair { requested, .. } if requested == echoed)
-            });
-        if !outstanding {
+        if !self.answers(reply) {
             self.counters.bump(|c| &mut c.replies_unmatched);
             return ReplyOutcome::Unmatched;
         }

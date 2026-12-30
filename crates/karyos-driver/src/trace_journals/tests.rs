@@ -531,6 +531,10 @@ fn the_budget_and_the_sizes_refuse_without_creating() {
             ..DriverConfig::default()
         },
         DriverConfig {
+            trace_evidence_records: 0,
+            ..DriverConfig::default()
+        },
+        DriverConfig {
             trace_recycle_log_entries: 0,
             ..DriverConfig::default()
         },
@@ -540,6 +544,41 @@ fn the_budget_and_the_sizes_refuse_without_creating() {
             Err(DriverError::InvalidConfig)
         ));
     }
+}
+
+/// The driver states its realtime evidence from its start, and its end when it
+/// is dropped, to a reader that has the mirror still (karyos#1726). Off Linux
+/// it states that it has none.
+#[test]
+fn the_realtime_evidence_ends_with_the_driver() {
+    use karyos_sys::trace_mirror::EvidenceState;
+
+    let mut driver = driver(4, 64, 64);
+    let reader = driver.trace_mirror();
+    let supported = cfg!(target_os = "linux");
+    let running = if supported {
+        EvidenceState::Running
+    } else {
+        EvidenceState::Unsupported
+    };
+    assert_eq!(reader.evidence_state(), Some(running));
+    assert_eq!(
+        reader.evidence_host(),
+        crate::realtime_evidence::host_hash()
+    );
+    for _ in 0..2 {
+        let _ = driver.do_work().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(101));
+    }
+    assert_eq!(reader.evidence_bounds().unwrap().next, 0);
+    drop(driver);
+    let ended = if supported {
+        EvidenceState::Ended
+    } else {
+        EvidenceState::Unsupported
+    };
+    assert_eq!(reader.evidence_state(), Some(ended));
+    assert_eq!(reader.evidence_bounds().unwrap().next, u64::from(supported));
 }
 
 /// `CloseJournal` sets the boundary of the client's own open journal once;

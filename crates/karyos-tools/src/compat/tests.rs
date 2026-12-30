@@ -122,11 +122,41 @@ fn the_releases_since_alpha9_and_those_before_refuse_admission_both_ways() {
         assert_eq!(outcome("c_abi"), c_abi);
         assert_eq!(outcome("cluster_peer"), Outcome::Absent);
     }
-    // Nothing was observed on main's tuple yet.
-    for release in [&alpha9, &alpha5] {
-        for (from, to) in [(&main, release), (release, &main)] {
+    // No two-build gate observed main's tuple yet: against 0.1.0-alpha.9 only
+    // the capture contract was (karyos#1742), and its refusal decides one way.
+    for (from, to, exit) in [
+        (&main, &alpha9, EXIT_REFUSE),
+        (&alpha9, &main, EXIT_NOT_COVERED),
+        (&main, &alpha5, EXIT_NOT_COVERED),
+        (&alpha5, &main, EXIT_NOT_COVERED),
+    ] {
+        let decision = decide(&matrix, from, to);
+        assert_eq!(decision.exit(), exit);
+        assert_eq!(decision.surfaces[0].outcome, Outcome::NotCovered);
+    }
+}
+
+/// karyos#1726: the reason of a refusal is printed as it was observed, and
+/// main's protocol goes on. So each says which protocol main spoke then.
+#[test]
+fn an_observed_refusal_of_main_says_which_protocol_main_spoke() {
+    let matrix = matrix().unwrap();
+    let main = side_of(&matrix, "column:main").unwrap();
+    for column in ["0.1.0-alpha.2", "0.1.0-alpha.4"] {
+        let other = side_of(&matrix, &format!("column:{column}")).unwrap();
+        for (from, to) in [(&main, &other), (&other, &main)] {
             let decision = decide(&matrix, from, to);
-            assert_eq!(decision.exit(), EXIT_NOT_COVERED);
+            let admission = decision
+                .surfaces
+                .iter()
+                .find(|surface| surface.surface == "admission")
+                .unwrap();
+            assert_eq!(admission.outcome, Outcome::Refuse);
+            assert!(
+                admission.reason.contains("while main spoke protocol "),
+                "{column}: {}",
+                admission.reason
+            );
         }
     }
 }
@@ -188,7 +218,7 @@ fn an_unknown_nested_field_or_rule_is_not_covered() {
     let main = this_side();
     assert!(main.unknown.is_empty(), "{:?}", main.unknown);
     let own = crate::versions::current().json();
-    let rows: [(&str, &str, &str); 10] = [
+    let rows: [(&str, &str, &str); 12] = [
         (
             "\"cluster_peer\":{",
             "\"cluster_peer\":{\"template\":1,",
@@ -217,6 +247,16 @@ fn an_unknown_nested_field_or_rule_is_not_covered() {
             "c_abi.rule=semver",
         ),
         (",\"rule\":\"exact-0y-min-patch\"", "", "c_abi.rule missing"),
+        (
+            "\"capture_contract_rule\":\"min-reader\"",
+            "\"capture_contract_rule\":\"exact\"",
+            "wire.capture_contract_rule=exact",
+        ),
+        (
+            ",\"capture_contract_rule\":\"min-reader\"",
+            "",
+            "wire.capture_contract_rule missing",
+        ),
         (
             "\"backend_contract\":{",
             "\"backend_contract\":{\"digest\":\"x\",",
@@ -247,6 +287,42 @@ fn an_unknown_nested_field_or_rule_is_not_covered() {
     let next = side(&own.replacen("\"schema_version\":1", "\"schema_version\":2", 1)).unwrap();
     assert_eq!(next.unknown, vec!["schema_version=2".to_owned()]);
     assert_eq!(decide(&matrix, &main, &next).exit(), EXIT_NOT_COVERED);
+}
+
+/// karyos#1742: an object of a build whose capture contract is 1 names no rule
+/// of its own for it, as 0.1.0-alpha.10 prints it, and is known. The pair's
+/// capture contract is decided by direction: the new build reads the old
+/// one's journals, and not the reverse.
+#[test]
+fn a_contract_1_object_names_no_capture_rule() {
+    let matrix = matrix().unwrap();
+    let main = this_side();
+    let old = crate::versions::current()
+        .json()
+        .replacen(
+            "\"capture_contract\":2,\"capture_contract_rule\":\"min-reader\"",
+            "\"capture_contract\":1",
+            1,
+        )
+        .replacen("\"0.1.11\"", "\"0.1.10\"", 1)
+        .replacen("\"admission\":9", "\"admission\":8", 1)
+        .replacen(
+            "\"cluster_peer\":{\"written\":1,\"read\":[1],\"rule\":\"cluster-peer-readers-first\"},",
+            "",
+            1,
+        );
+    let old = side(&old).unwrap();
+    assert!(old.unknown.is_empty(), "{:?}", old.unknown);
+    let capture = |from: &Side, to: &Side| {
+        decide(&matrix, from, to)
+            .surfaces
+            .iter()
+            .find(|surface| surface.surface == "capture_contract")
+            .unwrap()
+            .outcome
+    };
+    assert_eq!(capture(&old, &main), Outcome::Interoperate);
+    assert_eq!(capture(&main, &old), Outcome::Refuse);
 }
 
 /// The peers' messages came after 0.1.0-alpha.10, whose column has no such

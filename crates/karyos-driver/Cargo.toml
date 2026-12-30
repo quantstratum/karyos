@@ -42,6 +42,9 @@ proptest.workspace = true
 karyos-driver = { path = ".", features = ["test-hooks"] }
 karyos-io = { workspace = true, features = ["test-hooks"] }
 karyos-sys = { workspace = true, features = ["test-hooks"] }
+# Reads the realtime evidence the driver wrote (karyos#1726), test code only:
+# the driver never depends on it (SPEC.md §14).
+karyos-trace.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The two-host R4 receiver moves its threads off the flow's receive

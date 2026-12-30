@@ -470,3 +470,60 @@ fn a_session_claimed_first_by_another_sender_is_credited_to_that_sender() {
         "nothing of A's credited to B"
     );
 }
+
+/// A reply that comes to another data endpoint of the port (karyos#1728) meets
+/// the floor of its image first: under another sender's key, or from before the
+/// floor, it is dropped there and uses up nothing.
+#[test]
+fn a_reply_on_another_endpoint_meets_the_floor_of_its_image() {
+    use karyos_protocol::network::{Rttm, RttmKind};
+
+    let (mut rig, b) = group_rig();
+    let slot = established(&mut rig);
+    rig.sender_stopped = true;
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    rig.agents.receiver.role.raise_floor(slot, 50);
+    let floor = rig.agents.receiver.role.image_floors()[0];
+    let third = EndpointId(4_000);
+    let role = &mut rig.agents.receiver.role;
+    role.receives_groups(&[
+        (b, "239.255.17.1:40123".parse().unwrap()),
+        (third, "239.255.17.9:40123".parse().unwrap()),
+    ]);
+    let (probe_id, _send) = role.sending_probe(slot, rig.now, rig.now).unwrap();
+    let mut reply = [0u8; 128];
+    let length = Control::Rttm(Rttm {
+        alias: alias(),
+        identity: identity(),
+        receiver: role.receiver_of(slot),
+        probe_id,
+        kind: RttmKind::Reply {
+            service_delay_ns: 0,
+        },
+    })
+    .encode(&mut reply)
+    .unwrap();
+    rig.now += MS;
+    VIRTUAL_NOW.with(|now| now.set(rig.now));
+    let party = Party::GroupSender {
+        identity: identity(),
+        lane_count: 2,
+    };
+    let under = |file: &KeyFile, seq: u64| {
+        let mut sealer = Sealer::new(file, party, alias()).unwrap();
+        sealer.jump_to(floor.party_epoch, seq);
+        sealed(&mut sealer, &reply[..length])
+    };
+    let next = 150;
+    let before = rig.agents.receiver.counters();
+    inject(&mut rig, third, source, &under(&group(22, 6), next));
+    let after = rig.agents.receiver.counters();
+    only_changed(before, after, |c| &mut c.auth_wrong_sender, 1);
+    let before = rig.agents.receiver.counters();
+    inject(&mut rig, third, source, &under(&group(21, 5), 49));
+    let after = rig.agents.receiver.counters();
+    only_changed(before, after, |c| &mut c.auth_before_floor, 1);
+    let before = rig.agents.receiver.counters().rttm_samples;
+    inject(&mut rig, third, source, &under(&group(21, 5), next));
+    assert_eq!(rig.agents.receiver.counters().rttm_samples, before + 1);
+}

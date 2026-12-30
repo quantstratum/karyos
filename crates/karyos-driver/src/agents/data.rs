@@ -60,9 +60,9 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use karyos_io::backend::driver::TxHalf;
+use karyos_io::backend::driver::{Backend, TxHalf};
 use karyos_io::backend::{
     Authority, BackendEpoch, Commit, Exposure, GateDecision, RouteId, SenderGate, SenderToken,
     TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
@@ -71,17 +71,19 @@ use karyos_io::lanes::routes::MAX_ROUTES;
 use karyos_io::lanes::{HeadRate, LaneGate, LaneSender, Left, SenderFailure, Staged};
 use karyos_protocol::lanes::drr::{Budget, DrrConfig};
 use karyos_protocol::network::{Alias, Identity, Lanes, MAX_LANES, Nak, NakReply};
+use karyos_sys::frame::{FrameType, Word0};
 use karyos_sys::log_buffer::{
     CanonicalKind, LogBuffer, ReadError, ReadOrigin, ReadOutcome, SenderRead,
 };
 use karyos_sys::sizing::align_frame;
 use karyos_sys::term_bytes::HeapTerms;
 
+use super::ended::EndedBefore;
 use super::net_trace::{TracedLane, traced_frames, traced_frames_per_datagram};
 use super::repair::{NakOutcome, RepairConfig, RepairConfigError, RepairPath};
-use super::{AgentError, AgentKind, EndpointId};
+use super::{AgentError, AgentKind, EndpointId, Half};
 use crate::embedded::StreamTerms;
-use crate::guard_gate::{GateError, GateHead, GateLane, GuardGate};
+use crate::guard_gate::{Bounds, GateError, GateHead, GateLane, GuardGate};
 use crate::membership::{Admission, Limit, Membership};
 use crate::repair::admission::Requester;
 use crate::repair::scheduler::RepairBudget;
@@ -260,6 +262,12 @@ impl LaneGate for DataGate<'_> {
         }
     }
 
+    fn contradicted(&mut self, lane: usize, staged: Staged) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.contradicted(lane, staged);
+        }
+    }
+
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.left(lane, staged, how);
@@ -390,7 +398,9 @@ pub struct OutboundCounters {
     pub records: u64,
     /// Bytes of the datagrams and records staged (M2b), each with the
     /// envelope of a protected channel. With a list of destinations a
-    /// datagram counts once, when it is read for them (karyos#1724).
+    /// datagram counts once, when it is read for them (karyos#1724), and with
+    /// redundant paths once, when at least one of them took a copy
+    /// (karyos#1738).
     pub bytes: u64,
     /// Datagrams the backend submitted.
     pub submitted: u64,
@@ -516,12 +526,18 @@ pub struct Outbound<T: StreamTerms = HeapTerms> {
     sender: LaneSender,
     queues: Vec<TxQueueId>,
     tracks: Vec<LaneTrack>,
+    /// What the endpoint of each path has proven, once told
+    /// ([`Outbound::set_ended`]).
+    ended: [Option<EndedBefore>; MAX_ROUTES],
     /// The endpoint epoch its queues were opened in.
     opened: Option<BackendEpoch>,
     /// The route its queues were opened on, in that epoch.
     route: Option<RouteId>,
-    /// See [`Outbound::needs_reset`].
+    /// See [`Outbound::needs_reset`]. Only an open in a new epoch clears it.
     needs_reset: bool,
+    /// The epoch that its queues were opened in is over, so the reset that it
+    /// needed is done, whether they open again or not: it asks for no other.
+    epoch_over: bool,
     /// The endpoints that refused one of its routes or queues for their
     /// limit since the sender last asked, with the epoch they refused it
     /// in ([`Outbound::take_limited`]).
@@ -556,7 +572,7 @@ pub struct Outbound<T: StreamTerms = HeapTerms> {
     /// The redundant paths of a routed publication ([`Outbound::new_routed`]).
     routed: Option<Box<routed::Routed>>,
     /// The destinations of a multi-destination publication
-    /// ([`Outbound::set_destinations`]).
+    /// ([`Outbound::set_table`]).
     fanout: Option<Box<fanout::Fanout>>,
     /// The registration policy of a `control-mode=dynamic` publication
     /// (design 3.2; karyos#644): its destinations are its admitted
@@ -610,11 +626,16 @@ pub struct Outbound<T: StreamTerms = HeapTerms> {
     /// Its admission state's code as the last cycle observed it
     /// ([`karyos_protocol::cnc::NetworkAdmission::code`]; 0 before the
     /// first), stored for the conductor in the slot it shares, and in the
-    /// `network admission` cell (owner item 7, karyos#637).
+    /// `network admission` cell (owner item 7, karyos#637). The cell reads
+    /// `EndpointFailed` instead once [`Self::endpoints_failed`] is set.
     admission: u8,
     /// The slot the conductor reads the admission state from, when it gave
     /// one ([`Outbound::set_admission_slot`]).
     admission_slot: Option<Arc<AtomicU8>>,
+    /// Set by the conductor, for good, once the endpoint of every path failed
+    /// for good, which a sender cannot tell from a reset. This agent is the only
+    /// writer of the cell, so it stores the state there (karyos#1761).
+    endpoints_failed: Option<Arc<AtomicBool>>,
 }
 
 /// The guard of a guarded publication, as the conductor hands it to the
@@ -626,7 +647,8 @@ pub struct GuardSpec {
     /// The guard word, as word 0 (in the driver, a view of the guard's
     /// word in the guard words).
     pub word: Arc<dyn karyos_client::SharedWords>,
-    /// The cell this publication's gate alone writes.
+    /// The cell this publication's gate alone writes. Over several destinations
+    /// it is [`Outbound::destinations_cell`]'s, which has their rows.
     pub cell: Arc<karyos_sys::applied_epoch::AppliedEpoch>,
     /// The open epoch.
     pub epoch: u64,
@@ -727,28 +749,10 @@ fn messages_started(bytes: &[u8]) -> u64 {
 /// [`messages_started`] by the leading frames that start at most `most`
 /// messages, and where those frames end.
 pub(super) fn messages_within(bytes: &[u8], most: u64) -> (u64, usize) {
-    use karyos_sys::frame::{FrameType, Word0};
-
     let mut count = 0u64;
     let mut at = 0usize;
-    while let Some(raw) = bytes
-        .get(at..)
-        .and_then(|rest| rest.get(..8))
-        .and_then(|word| <[u8; 8]>::try_from(word).ok())
-    {
-        let Ok(word) = Word0::unpack(u64::from_le_bytes(raw)) else {
-            break;
-        };
-        let Some(length) = u32::try_from(word.frame_length())
-            .ok()
-            .and_then(|length| align_frame(length).ok())
-            .and_then(|aligned| usize::try_from(aligned).ok())
-            .filter(|aligned| *aligned >= 32)
-        else {
-            break;
-        };
-        let data = FrameType::try_from_code(word.frame_type_code()) == Ok(FrameType::Data);
-        if data && word.flags().begin() {
+    while let Some((word, length)) = frame_at(bytes, at) {
+        if is_data(word) && word.flags().begin() {
             if count == most {
                 break;
             }
@@ -764,6 +768,57 @@ pub(super) fn messages_within(bytes: &[u8], most: u64) -> (u64, usize) {
         at = next;
     }
     (count, at)
+}
+
+/// The first word of the frame at `at` and its aligned length; `None` at the end
+/// and for a malformed header.
+fn frame_at(bytes: &[u8], at: usize) -> Option<(Word0, usize)> {
+    let raw = bytes.get(at..)?.get(..8)?;
+    let word = Word0::unpack(u64::from_le_bytes(<[u8; 8]>::try_from(raw).ok()?)).ok()?;
+    let length = align_frame(u32::try_from(word.frame_length()).ok()?).ok()?;
+    let length = usize::try_from(length)
+        .ok()
+        .filter(|length| *length >= 32)?;
+    Some((word, length))
+}
+
+fn is_data(word: Word0) -> bool {
+    FrameType::try_from_code(word.frame_type_code()) == Ok(FrameType::Data)
+}
+
+/// The first and the last message boundary in a datagram of whole frames that
+/// begins at the stream position `start`: where a message begins or ends. A frame
+/// that is no DATA is in no message. `None` when every frame is a middle one.
+pub(super) fn message_bounds(bytes: &[u8], start: u64) -> Option<Bounds> {
+    let mut bounds: Option<Bounds> = None;
+    let mut at = 0usize;
+    while let Some((word, length)) = frame_at(bytes, at) {
+        let end = at.checked_add(length)?;
+        let (begins, ends) = if is_data(word) {
+            (word.flags().begin(), word.flags().end())
+        } else {
+            (true, true)
+        };
+        for (is, offset) in [(begins, at), (ends, end)] {
+            if is {
+                let position = start.checked_add(u64::try_from(offset).ok()?)?;
+                bounds = Some(Bounds {
+                    first: bounds.map_or(position, |bounds| bounds.first),
+                    last: position,
+                });
+            }
+        }
+        at = end;
+    }
+    bounds
+}
+
+/// The boundaries of a canonical record, which is in no message.
+pub(super) const fn record_bounds((from, to): (u64, u64)) -> Bounds {
+    Bounds {
+        first: from,
+        last: to,
+    }
 }
 
 /// Why an outbound publication was refused.
@@ -857,8 +912,10 @@ impl<T: StreamTerms> Outbound<T> {
             sender,
             queues,
             tracks,
+            ended: [const { None }; MAX_ROUTES],
             opened: None,
             needs_reset: false,
+            epoch_over: false,
             limited: [None; karyos_io::lanes::routes::MAX_ROUTES],
             reset_requested: None,
             report: TxReport::new(),
@@ -897,6 +954,7 @@ impl<T: StreamTerms> Outbound<T> {
             cells: None,
             admission: 0,
             admission_slot: None,
+            endpoints_failed: None,
         })
     }
 
@@ -909,6 +967,22 @@ impl<T: StreamTerms> Outbound<T> {
     /// state's code there (karyos#637).
     pub(crate) fn set_admission_slot(&mut self, slot: Arc<AtomicU8>) {
         self.admission_slot = Some(slot);
+    }
+
+    /// Shares the flag by which the conductor says that the endpoint of every
+    /// path failed for good (karyos#1761).
+    pub(crate) fn set_endpoints_failed(&mut self, failed: Arc<AtomicBool>) {
+        self.endpoints_failed = Some(failed);
+    }
+
+    /// The code that the `network admission` cell shows.
+    fn admission_shown(&self) -> u64 {
+        let failed = self.endpoints_failed.as_ref();
+        if failed.is_some_and(|failed| failed.load(Ordering::Relaxed)) {
+            karyos_protocol::cnc::NetworkAdmission::EndpointFailed.code()
+        } else {
+            u64::from(self.admission)
+        }
     }
 
     /// Observes its admission state at `now`, at the end of the sender's
@@ -939,6 +1013,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// Stores its counts that changed into its CnC cells, at the end of
     /// the sender's duty cycle (M2b).
     pub(crate) fn publish_cells(&mut self) {
+        let admission = self.admission_shown();
         let Some(cells) = self.cells.as_mut() else {
             return;
         };
@@ -964,7 +1039,7 @@ impl<T: StreamTerms> Outbound<T> {
             Some(counters.bytes),
             Some(retransmits),
             naks,
-            Some(u64::from(self.admission)),
+            Some(admission),
             Some(
                 self.guard
                     .as_deref()
@@ -1048,6 +1123,7 @@ impl<T: StreamTerms> Outbound<T> {
             }
         }
         self.membership = Some(membership);
+        self.forget_members();
     }
 
     /// Sets the channel's `path-skew` in ns (karyos#1056): the window in
@@ -1105,7 +1181,8 @@ impl<T: StreamTerms> Outbound<T> {
     ///
     /// # Errors
     ///
-    /// [`GateError`].
+    /// [`GateError`]. Over several destinations the cell of `spec` has to be
+    /// [`Outbound::destinations_cell`]'s.
     pub fn guard(&mut self, spec: GuardSpec, now: u64) -> Result<(), GateError> {
         let frontier = spec.frontier;
         let lanes: Vec<GateLane> = (0..self.readers.len())
@@ -1116,8 +1193,26 @@ impl<T: StreamTerms> Outbound<T> {
                 bound: usize::from(STAGED_PER_LANE),
             })
             .collect();
-        let gate = match self.routed.as_deref() {
-            Some(routed) => GuardGate::new_routed(
+        let gate = match (self.fanout.as_deref(), self.routed.as_deref()) {
+            // One gate over every destination, with a seat for each.
+            (Some(fanout), _) => {
+                let seats = fanout.max();
+                let rows = self
+                    .fanout
+                    .as_deref_mut()
+                    .and_then(|fanout| fanout.take_rows(&spec.cell))
+                    .ok_or(GateError::Rows)?;
+                GuardGate::new_seated(
+                    spec.word,
+                    rows,
+                    &lanes,
+                    seats,
+                    spec.rate,
+                    self.max_frame,
+                    now,
+                )?
+            }
+            (None, Some(routed)) => GuardGate::new_routed(
                 spec.word,
                 spec.cell,
                 &lanes,
@@ -1126,7 +1221,7 @@ impl<T: StreamTerms> Outbound<T> {
                 self.max_frame,
                 now,
             )?,
-            None => GuardGate::new(
+            (None, None) => GuardGate::new(
                 spec.word,
                 spec.cell,
                 &lanes,
@@ -1152,6 +1247,7 @@ impl<T: StreamTerms> Outbound<T> {
             gate.set_policy_slot(slot);
         }
         self.guard = Some(Box::new(gate));
+        self.seat_targets();
         Ok(())
     }
 
@@ -1375,14 +1471,129 @@ impl<T: StreamTerms> Outbound<T> {
         }
     }
 
+    /// Reads from now on what the endpoint of each path proves of the work exposed on
+    /// it, from what `ended` gives for it. Without that only the half of a later epoch
+    /// proves anything.
+    pub(crate) fn set_ended(&mut self, mut ended: impl FnMut(EndpointId) -> Option<EndedBefore>) {
+        let mut endpoints = [None; MAX_ROUTES];
+        for (slot, endpoint) in endpoints.iter_mut().zip(self.route_endpoints()) {
+            *slot = Some(endpoint);
+        }
+        for (slot, endpoint) in self.ended.iter_mut().zip(endpoints) {
+            *slot = endpoint.and_then(&mut ended);
+        }
+    }
+
+    /// Whether nothing exposed in `epoch` of the endpoint of `path` is left to
+    /// submit, as far as that endpoint told.
+    fn ended(&self, path: usize, epoch: BackendEpoch) -> bool {
+        self.ended
+            .get(path)
+            .and_then(Option::as_ref)
+            .is_some_and(|ended| ended.proves(epoch))
+    }
+
+    /// The guard's between gates step at `now`, for a publication on one endpoint
+    /// whose TX half is not here. What it had in flight there is over once the
+    /// endpoint ended the epoch, also when it never comes back. A lane still open on
+    /// one path keeps its copies until it is served, as in [`Outbound::resets_seen`].
+    pub(crate) fn tick_without_half(&mut self, now: u64) {
+        self.guard_tick(now);
+        let _ = self.settle_without_half();
+    }
+
+    /// [`Outbound::tick_without_half`] after the guard's step of this cycle. Returns
+    /// whether anything was left to settle: once for each epoch over several
+    /// destinations, and on one path for each lane that the guard aborted.
+    pub(crate) fn settle_without_half(&mut self) -> bool {
+        let Some(opened) = self.opened else {
+            return false;
+        };
+        if self.guard.is_none() || self.routed.is_some() || !self.ended(0, opened) {
+            return false;
+        }
+        let settled = if self.fanout.is_some() {
+            self.seats_over(opened)
+        } else {
+            self.settle_old_queues()
+        };
+        if settled && let Some(guard) = self.guard.as_deref_mut() {
+            guard.between_gates();
+        }
+        settled
+    }
+
+    /// Tests: its queues count as opened in `epoch`.
+    #[cfg(test)]
+    pub(crate) fn set_opened(&mut self, epoch: BackendEpoch) {
+        self.opened = Some(epoch);
+    }
+
     /// The guard's between gates step at `now`, for a publication not
     /// served this cycle (not established yet): a close applies and its
     /// applied epoch is published all the same.
     pub fn guard_tick(&mut self, now: u64) {
         let _ = self.admit(now);
+        self.leave_seats();
+        self.note_members(now);
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.set_now(now);
             guard.between_gates();
+        }
+    }
+
+    /// Whether its guard keeps back the controls it would send, a SETUP, an ERR
+    /// or a PATH_HB, by its word now and its lease as of this cycle. It only saves
+    /// work: each control is asked again when it is flushed (karyos#1735).
+    pub(crate) fn controls_withheld(&self) -> bool {
+        self.guard.as_deref().is_some_and(GuardGate::withholds)
+    }
+
+    /// `count` of its controls may have left on `endpoint` in `epoch`: its guard's
+    /// gate has them in flight.
+    pub(crate) fn controls_uncertain(
+        &mut self,
+        endpoint: EndpointId,
+        count: u64,
+        epoch: BackendEpoch,
+    ) {
+        let path = self.route_endpoints().position(|held| held == endpoint);
+        if let (Some(guard), Some(path)) = (self.guard.as_deref_mut(), path) {
+            guard.controls_uncertain(path, count, epoch);
+        }
+    }
+
+    /// What the last reset of each endpoint ended. One of `halves` shows that reset,
+    /// and without it only what the endpoint told does: an absent half proves nothing.
+    /// Controls that may have left before it are not in flight there any more: the
+    /// epoch is the one that they left in, and the queues of DATA can still be of an
+    /// earlier one. If the epoch of those is over, no reset is asked for on their
+    /// behalf, also when they do not open again.
+    pub(crate) fn epochs_seen<B: Backend>(&mut self, halves: &[(EndpointId, Half<B>)]) {
+        let doubt = self.guard.as_deref();
+        if !doubt.is_some_and(GuardGate::controls_in_doubt) && !self.needs_reset() {
+            return;
+        }
+        for path in 0..MAX_ROUTES {
+            let Some(own) = self.route_endpoints().nth(path) else {
+                return;
+            };
+            let epoch = halves.iter().find_map(|(held, half)| match half {
+                Half::Tx(tx) if *held == own => Some(tx.capabilities().epoch),
+                _ => None,
+            });
+            let ended = self.ended.get(path).and_then(Option::as_ref);
+            let over = |sent: BackendEpoch| match epoch {
+                Some(held) => held != sent,
+                None => ended.is_some_and(|ended| ended.proves(sent)),
+            };
+            if let Some(guard) = self.guard.as_deref_mut() {
+                guard.controls_reset(path, over);
+            }
+            match self.routed.as_deref_mut() {
+                Some(routed) => routed.epoch_seen(path, over),
+                None => self.epoch_over |= self.opened.is_some_and(over),
+            }
         }
     }
 
@@ -1392,8 +1603,7 @@ impl<T: StreamTerms> Outbound<T> {
         self.guard.as_deref()
     }
 
-    /// Tests: mutable access to the guard's gate.
-    #[cfg(test)]
+    /// The same, to ask it for a control and to tell it of its handoff.
     pub(crate) fn guard_gate_mut(&mut self) -> Option<&mut GuardGate> {
         self.guard.as_deref_mut()
     }
@@ -1700,7 +1910,7 @@ impl<T: StreamTerms> Outbound<T> {
             .as_deref_mut()
             .map_or(0, fanout::Fanout::cancel_repairs);
         if let Some(guard) = self.guard.as_deref_mut() {
-            guard.end_repairs(false);
+            guard.end_repair_round(false);
         }
         own.saturating_add(fanout)
     }
@@ -1777,6 +1987,7 @@ impl<T: StreamTerms> Outbound<T> {
         if self.opened == Some(epoch) {
             return true;
         }
+        self.epoch_over = self.opened.is_some();
         let spacing = self.open_spacing;
         if self.open_tried.is_some_and(|(tried, at)| {
             tried == epoch && now.checked_sub(at).is_none_or(|age| age < spacing)
@@ -1924,6 +2135,7 @@ impl<T: StreamTerms> Outbound<T> {
         self.note_opened();
         self.route = Some(route);
         self.needs_reset = false;
+        self.epoch_over = false;
         self.reset_requested = None;
         true
     }
@@ -2264,8 +2476,12 @@ impl<T: StreamTerms> Outbound<T> {
         }
         let overflow = AgentError::CountOverflow(AgentKind::Sender);
         if !self.open(tx, now) {
-            // No queues this cycle, but a guard close still applies.
+            // No queues this cycle, but a guard close still applies, and waits
+            // for none of the queues that a reset closed.
             self.guard_tick(now);
+            if self.settle_reset(tx.capabilities().epoch) {
+                self.guard_tick(now);
+            }
             return Ok(0);
         }
         let (limits, held) = self.limits(now);
@@ -2322,6 +2538,7 @@ impl<T: StreamTerms> Outbound<T> {
         // Once a cycle, even with nothing flushed, so a close becomes
         // effective with no pending traffic (DN 3.1 step 10).
         if let Some(guard) = self.guard.as_deref_mut() {
+            self.needs_reset |= guard.take_defied().contains(&true);
             guard.between_gates();
         }
         self.cancel_aborted(tx);
@@ -2540,6 +2757,9 @@ impl<T: StreamTerms> Outbound<T> {
                 let _ = reader.restart_at(*consumed);
             }
             if let Some(guard) = self.guard.as_deref_mut() {
+                // What the bound receivers consumed says nothing of a
+                // destination that is away: it may still ask for less.
+                let consumed = consumed.filter(|_| !guard.seated());
                 guard.consumed(lane, consumed.map_or(0, |at| *at).max(reader.floor()));
             }
         }
@@ -2627,16 +2847,26 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// Whether the endpoint needs a reset before this publication can send
     /// or repair again (a send fault that cannot be retried, an invariant, or
-    /// an item of unknown exposure, a repair too). A new endpoint epoch
-    /// clears it.
+    /// an item of unknown exposure, a repair too). The end of that endpoint
+    /// epoch clears it, also when its queues do not open again.
     /// Over redundant paths, whether any route's endpoint needs one.
     #[must_use]
     pub fn needs_reset(&self) -> bool {
-        self.needs_reset
+        (self.needs_reset && !self.epoch_over)
             || self
                 .routed
                 .as_deref()
                 .is_some_and(|routed| routed.routes_needing_reset().next().is_some())
+    }
+
+    /// Whether it or a route of it waits for its open in a new epoch, though the
+    /// reset may be done.
+    fn waits_for_epoch(&self) -> bool {
+        self.needs_reset
+            || self
+                .routed
+                .as_deref()
+                .is_some_and(routed::Routed::waits_for_epoch)
     }
 
     /// For a publication not served: its `endpoint` is held in `epoch`, so a
@@ -2651,6 +2881,87 @@ impl<T: StreamTerms> Outbound<T> {
             self.needs_reset = false;
             self.reset_requested = None;
         }
+    }
+
+    /// For a publication not served at `now`: what a reset of the endpoints of
+    /// `halves` ended. A need of that reset ends ([`Outbound::reset_done`]).
+    /// So does what a lane that its guard aborted had in flight in the old
+    /// queues: nothing may open them again, and its close waits for it
+    /// (karyos#1731). A lane still open keeps its copies until it is served.
+    pub(crate) fn resets_seen<B: Backend>(&mut self, halves: &[(EndpointId, Half<B>)], now: u64) {
+        let aborted = self.guard.as_deref().is_some_and(|guard| {
+            (0..self.readers.len()).any(|lane| LaneGate::aborting(guard, lane))
+        });
+        if !aborted && !self.waits_for_epoch() {
+            return;
+        }
+        let mut settled = false;
+        for (held, half) in halves {
+            let Half::Tx(tx) = half else {
+                continue;
+            };
+            let epoch = tx.capabilities().epoch;
+            self.reset_done(*held, epoch);
+            settled |= *held == self.endpoint && self.settle_reset(epoch);
+        }
+        settled |= self.settle_away_aborted(halves);
+        if settled {
+            self.guard_tick(now);
+        }
+    }
+
+    /// For a publication not served: gives back what the queues of the lanes that
+    /// its guard aborted still hold, as serving it does. A socket had no room for
+    /// it, so nothing else ends it, and the close waits for it (karyos#1755).
+    /// What a reset ended is not here any more ([`Outbound::resets_seen`], which
+    /// comes first).
+    pub(crate) fn take_back_aborted<B: Backend>(&mut self, halves: &mut [(EndpointId, Half<B>)]) {
+        if self.routed.is_some() {
+            self.cancel_aborted_routes(halves);
+            return;
+        }
+        let own = self.endpoint;
+        let tx = halves.iter_mut().find_map(|(held, half)| match half {
+            Half::Tx(tx) if *held == own => Some(tx),
+            _ => None,
+        });
+        let Some(tx) = tx else {
+            return;
+        };
+        if self.fanout.is_some() {
+            self.cancel_aborted_targets(tx);
+        } else {
+            self.cancel_aborted(tx);
+            self.release_ended();
+        }
+    }
+
+    /// On one path, whose endpoint is held in `epoch`: drops what the lanes
+    /// that the guard aborted hold in queues of an earlier epoch. The reset
+    /// returned it, and such a lane sends nothing again. Returns whether any
+    /// lane held something.
+    fn settle_reset(&mut self, epoch: BackendEpoch) -> bool {
+        if self.routed.is_some() || self.opened.is_none_or(|opened| opened == epoch) {
+            return false;
+        }
+        self.settle_old_queues()
+    }
+
+    /// [`Outbound::settle_reset`], once the epoch of its queues is known to be over.
+    fn settle_old_queues(&mut self) -> bool {
+        let Some(guard) = self.guard.as_deref_mut() else {
+            return false;
+        };
+        let mut settled = false;
+        for (lane, queue) in self.queues.iter().enumerate() {
+            let held = guard.holds(lane, 0) || self.sender.needs_control(lane) == Some(true);
+            if held && LaneGate::aborting(&*guard, lane) {
+                // The queue is gone: the next open gives the lane another.
+                guard.reopen(&mut self.sender, lane, *queue, false);
+                settled = true;
+            }
+        }
+        settled
     }
 
     /// Posts, through `post` (which says whether the request was posted),
@@ -2695,6 +3006,7 @@ impl<T: StreamTerms> Outbound<T> {
     #[must_use]
     pub fn reset_request_due(&self, cycle: u64) -> bool {
         self.needs_reset
+            && !self.epoch_over
             && self.reset_requested.is_none_or(|at| {
                 cycle
                     .checked_sub(at)
@@ -2738,11 +3050,12 @@ impl<T: StreamTerms> Outbound<T> {
             .is_some_and(|pending| pending < usize::from(STAGED_PER_LANE))
         {
             // A lane its guard closed reads nothing more: its cursor stays
-            // where the close found it.
+            // where the close found it. Nor does one with a header-only frame in
+            // doubt, until the reset that it asked for (karyos#1734).
             if self
                 .guard
                 .as_deref()
-                .is_some_and(|guard| guard.aborting(lane))
+                .is_some_and(|guard| guard.aborting(lane) || guard.header_in_doubt(lane, 0))
             {
                 break;
             }
@@ -3499,6 +3812,7 @@ mod sealing;
 pub use sealing::AuthUnsupported;
 use sealing::SenderAuth;
 
+pub(crate) use fanout::DestinationTable;
 pub use fanout::{
     DEFAULT_MAX_DESTINATIONS, DESTINATION_FAULT_LIMIT, DestinationChange, DestinationRemoval,
     MAX_MAX_DESTINATIONS, RemovalReason, TargetCounters,

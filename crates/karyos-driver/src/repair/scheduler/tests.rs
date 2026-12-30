@@ -562,7 +562,11 @@ impl RepairSubmit for Unpaid<'_> {
             self.waiting.set(Some(Waiting::Refused));
             return Submit::NotSubmitted;
         }
-        self.wire.submit(lane, job, from, head)
+        let outcome = self.wire.submit(lane, job, from, head);
+        if matches!(outcome, Submit::NotSubmitted | Submit::NoRoom) {
+            self.waiting.set(Some(Waiting::Queue));
+        }
+        outcome
     }
 
     fn reply(
@@ -657,7 +661,7 @@ fn a_wait_for_the_rate_outlives_a_call_that_ends_early() {
                 // The rate could pay, but the socket did not take it.
                 submit.wire.failing = Some(0);
                 serve(&mut jobs, &mut log, &mut submit, 1);
-                assert!(jobs.any_unpaid(), "not sent yet");
+                assert!(!jobs.any_unpaid(), "not the rate's turn (karyos#1732)");
                 submit.wire.failing = None;
                 serve(&mut jobs, &mut log, &mut submit, 1);
                 assert_eq!(submit.wire.submitted.last(), Some(&(0, 0)));

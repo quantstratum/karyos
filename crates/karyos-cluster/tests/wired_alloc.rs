@@ -109,6 +109,7 @@ fn config(voters: NodeId) -> PersistentConfig {
         snapshots: SnapshotConfig::default().with_every_entries(1 << 40),
         part_bytes: 64,
         parts: 1,
+        largest_snapshot: 1 << 30,
         output: OutputSizes::least(voters as usize, LARGEST_FRAME).unwrap(),
     }
 }

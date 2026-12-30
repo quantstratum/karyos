@@ -75,7 +75,8 @@
 //! [`encode_publish_record_with_sampling`],
 //! [`TraceWriter::record_publish_with_sampling`] and
 //! [`SamplingTraceCollector`]), id sources ([`ids`]), trace clocks
-//! ([`trace_clock`]) and the attributor's own state ([`attribution`]
+//! ([`trace_clock`]), the realtime evidence, which has no producer yet
+//! ([`clocks::realtime`], karyos#1726), and the attributor's own state ([`attribution`]
 //! beyond [`Verdict`] and [`AttributionConfig`]). The C ABI of
 //! `karyos-ffi` keeps its own `0.y.z` rule.
 

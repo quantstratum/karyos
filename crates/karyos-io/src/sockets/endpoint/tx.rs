@@ -1298,9 +1298,10 @@ impl TxCore {
 }
 
 impl Drop for TxCore {
-    /// Memory safe in every state; not a shutdown path (S-19). A drop
-    /// outside unwinding with pending items is a driver bug, counted in
-    /// every build and never a panic (karyos#880).
+    /// Memory safe in every state; not a shutdown path (S-19). Pending items are
+    /// discarded and never sent. Outside unwinding they are counted in every build,
+    /// never a panic (karyos#880); [`tx_discarded_on_drop`](super::tx_discarded_on_drop)
+    /// says when that is no driver bug.
     fn drop(&mut self) {
         let pending = self.pending_total();
         if pending != Some(0) && !std::thread::panicking() {

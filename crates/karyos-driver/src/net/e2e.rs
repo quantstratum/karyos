@@ -1898,6 +1898,7 @@ mod failed_half;
 
 mod guard_lanes;
 mod guard_roles;
+mod guarded_reopen;
 
 #[cfg(target_os = "linux")]
 mod idle_paths;
@@ -3495,6 +3496,11 @@ fn a_port_0_publisher_whose_port_is_taken_across_a_reset_moves() {
     assert_eq!(after.ip(), before.ip());
     assert_eq!(net.endpoints_failed(), 0);
     assert!(net.sender_counters().unwrap().endpoints_moved >= 1);
+    assert_eq!(
+        net.send_endpoint_local(endpoint),
+        Some(after),
+        "row.local updated after move"
+    );
     // The socket that took the old port still holds it.
     let occupied = net.take_occupied();
     assert_eq!(occupied.len(), 1);
@@ -4390,6 +4396,15 @@ fn a_paired_paths_publication_reaches_one_logical_receiver() {
         .map(|(value, _)| value)
         .collect();
     assert_eq!(duplicate_cells, [0]);
+    // karyos#1738: a datagram and its bytes count once, not for each path. Each
+    // message is one, and what else counts is a header alone.
+    let [frames, bytes] = ["network frames sent", "network bytes sent"].map(|label| {
+        let cells = cells(&a, label);
+        assert_eq!(cells.len(), 1, "{label}");
+        cells[0].0
+    });
+    assert!(frames >= 128, "{frames}");
+    assert_eq!(bytes, 128 * (32 + 1000) + (frames - 128) * 32);
 }
 
 /// karyos#1043 (owner item 11): one path failing loses nothing. The tail
@@ -5110,6 +5125,9 @@ mod destinations;
 
 #[cfg(target_os = "linux")]
 mod etf;
+
+#[cfg(target_os = "linux")]
+mod group_replies;
 
 #[cfg(target_os = "linux")]
 mod group_tx;

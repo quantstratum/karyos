@@ -37,7 +37,7 @@ use std::path::Path;
 use karyos_codec::{CodecError, ENVELOPE_LENGTH, Envelope};
 
 use super::order::{OrderCheck, OrderError};
-use super::record::{GroupRecord, JournalHeader, MAX_RECORD};
+use super::record::{CONTRACT_VERSION, GroupRecord, JournalHeader, MAX_RECORD};
 use crate::disk::Disk;
 use crate::segment::{FILL_RECORD, Geometry, SegmentError, SegmentStore, SyncPolicy};
 
@@ -107,6 +107,13 @@ pub enum JournalError {
     /// A record that breaks an order rule: refused, nothing written.
     #[error(transparent)]
     Order(#[from] OrderError),
+    /// A record that the capture contract of the journal's header does not
+    /// hold: an aborted offer under contract 1. Refused, nothing written.
+    #[error("a record that capture contract {contract} does not hold")]
+    Contract {
+        /// The journal's contract.
+        contract: u16,
+    },
     /// The bytes appended are not whole records.
     #[error("not whole records: {length} bytes left over")]
     NotWhole {
@@ -151,6 +158,9 @@ pub struct RecoveredJournal<D: Disk> {
 pub struct GroupJournal<D: Disk> {
     store: SegmentStore<D>,
     group_id: u64,
+    /// The header's capture contract; before a header, which only the
+    /// header may follow, this build's.
+    contract: u16,
     check: OrderCheck,
     segment_length: u64,
     /// One record, for reads.
@@ -183,6 +193,7 @@ impl<D: Disk> GroupJournal<D> {
         let mut journal = Self {
             store,
             group_id: header.group_id,
+            contract: header.contract_version,
             check: OrderCheck::new(),
             segment_length: geometry.segment_length(),
             scratch: vec![0u8; MAX_RECORD],
@@ -237,6 +248,7 @@ impl<D: Disk> GroupJournal<D> {
         let mut journal = Self {
             store: recovered.store,
             group_id,
+            contract: CONTRACT_VERSION,
             check: OrderCheck::new(),
             segment_length: geometry.segment_length(),
             scratch: vec![0u8; MAX_RECORD],
@@ -257,9 +269,13 @@ impl<D: Disk> GroupJournal<D> {
                     super::record::unsupported_header(bytes)
                         .map_or_else(corrupt, JournalError::Unsupported)
                 })?;
-                if let GroupRecord::Header(header) = record
-                    && header.group_id != group_id
-                {
+                if let GroupRecord::Header(header) = record {
+                    if header.group_id != group_id {
+                        return Err(corrupt());
+                    }
+                    journal.contract = header.contract_version;
+                }
+                if !record.in_contract(journal.contract) {
                     return Err(corrupt());
                 }
                 let role = record.role();
@@ -314,12 +330,14 @@ impl<D: Disk> GroupJournal<D> {
     ///
     /// # Errors
     ///
-    /// [`JournalError::Record`], [`JournalError::Order`] and
-    /// [`JournalError::NotWhole`], which write nothing; the store's errors,
+    /// [`JournalError::Record`], [`JournalError::Order`],
+    /// [`JournalError::Contract`] and [`JournalError::NotWhole`], which
+    /// write nothing; the store's errors,
     /// after which the journal fails until recovered.
     pub fn append(&mut self, records: &[u8]) -> Result<u64, JournalError> {
         // Every record is checked first, on a copy of the order state.
         let mut check = self.check;
+        let mut contract = self.contract;
         let mut offset = 0usize;
         while offset < records.len() {
             let length = record_length(records, offset)?;
@@ -330,12 +348,16 @@ impl<D: Disk> GroupJournal<D> {
                 length: records.len() - offset,
             })?;
             let decoded = GroupRecord::decode(record)?;
-            if let GroupRecord::Header(header) = decoded
-                && header.group_id != self.group_id
-            {
-                return Err(JournalError::Group {
-                    found: header.group_id,
-                });
+            if let GroupRecord::Header(header) = decoded {
+                if header.group_id != self.group_id {
+                    return Err(JournalError::Group {
+                        found: header.group_id,
+                    });
+                }
+                contract = header.contract_version;
+            }
+            if !decoded.in_contract(contract) {
+                return Err(JournalError::Contract { contract });
             }
             check.push(decoded.role())?;
             offset = end;
@@ -359,6 +381,7 @@ impl<D: Disk> GroupJournal<D> {
         }
         self.write_run(records, run, offset)?;
         self.check = check;
+        self.contract = contract;
         Ok(self.store.written())
     }
 
@@ -391,6 +414,9 @@ impl<D: Disk> GroupJournal<D> {
                         JournalError::Unsupported,
                     )
                 })?;
+                if !record.in_contract(self.contract) {
+                    return Err(JournalError::Corrupt { position });
+                }
                 let end = u64::try_from(length)
                     .ok()
                     .and_then(|length| position.checked_add(length))
@@ -506,6 +532,13 @@ impl<D: Disk> GroupJournal<D> {
     #[must_use]
     pub const fn order(&self) -> &OrderCheck {
         &self.check
+    }
+
+    /// The capture contract of its header, which it keeps for good; this
+    /// build's before a header is written.
+    #[must_use]
+    pub const fn contract_version(&self) -> u16 {
+        self.contract
     }
 
     /// Its sync policy.

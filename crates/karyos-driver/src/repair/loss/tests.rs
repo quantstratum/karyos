@@ -1427,3 +1427,25 @@ fn a_later_hole_waits_the_skew_window_with_two_live_paths() {
         [(1_024, 32)]
     );
 }
+
+/// A reply answers only the request that is outstanding: none does
+/// before the NAK is submitted, or for another range, lane or image.
+#[test]
+fn a_reply_answers_the_outstanding_request_only() {
+    let mut loss = image();
+    let _ = loss.observe(lane(0), hole(4096, 256), 10);
+    let nak = loss.due(lane(0), 10).unwrap();
+    let reply = reply_to(&nak, NakReplyReason::RangeInvalid);
+    assert!(!loss.answers(&reply));
+    loss.submitted(&nak, 10, &FakeRtt::new(100));
+    assert!(loss.answers(&reply));
+    let mut other = reply;
+    other.range.length = 128;
+    assert!(!loss.answers(&other));
+    other = reply;
+    other.identity.incarnation += 1;
+    assert!(!loss.answers(&other));
+    other = reply;
+    other.range.lane = lane(3);
+    assert!(!loss.answers(&other));
+}

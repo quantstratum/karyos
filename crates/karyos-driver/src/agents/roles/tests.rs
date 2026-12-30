@@ -3636,6 +3636,8 @@ fn a_route_fault_asks_for_a_reset_at_its_cadence() {
     receiver.repair(0, 1).unwrap();
     let nak = receiver.posted_naks()[0];
     let slot = receiver.images[0].slot;
+    let local = "127.0.0.1:5000".parse().unwrap();
+    receiver.rx_epoch(EndpointId(1), BackendEpoch::FIRST, local);
     receiver.fault_naks(slot, &nak);
     let mut asked = Vec::new();
     let mut ask = |receiver: &mut super::ReceiverRole, cycle| {
@@ -3656,11 +3658,15 @@ fn a_route_fault_asks_for_a_reset_at_its_cadence() {
         ]
     );
     // The reset: a new epoch of the endpoint's RX half resolves the fault.
-    receiver.rx_epoch(EndpointId(1), BackendEpoch::FIRST);
-    receiver.rx_epoch(
-        EndpointId(1),
-        BackendEpoch::new(std::num::NonZeroU32::new(2).unwrap()),
-    );
+    receiver.rx_epoch(EndpointId(1), BackendEpoch::FIRST, local);
+    assert!(receiver.images[0].loss.is_faulted());
+    let epoch = |number| BackendEpoch::new(std::num::NonZeroU32::new(number).unwrap());
+    receiver.rx_epoch(EndpointId(1), epoch(2), local);
+    assert!(!receiver.images[0].loss.is_faulted());
+    // So does the next one when the endpoint lost its entry meanwhile.
+    receiver.fault_naks(slot, &nak);
+    receiver.rx_epochs.clear();
+    receiver.rx_epoch(EndpointId(1), epoch(3), local);
     assert!(!receiver.images[0].loss.is_faulted());
     // A later fault asks again at once.
     receiver.fault_naks(slot, &nak);
@@ -6802,7 +6808,8 @@ fn control_routes_report_limits_and_failed_closes() {
                 epoch,
                 ControlRefusal {
                     limited: true,
-                    close_failed: 0
+                    close_failed: 0,
+                    in_doubt: false,
                 }
             )),
             "queue limit {queue_limit}"
@@ -6868,6 +6875,7 @@ fn a_control_close_failure_counts_for_the_limit() {
                 ControlRefusal {
                     limited: false,
                     close_failed: 1,
+                    in_doubt: false,
                 },
             );
         }
@@ -6882,6 +6890,7 @@ fn a_control_close_failure_counts_for_the_limit() {
             ControlRefusal {
                 limited: true,
                 close_failed: 0,
+                in_doubt: false,
             },
         );
         let mut asked = 0usize;
@@ -8233,6 +8242,13 @@ mod invariants;
 /// Trusted guarded publications emit no control frames after effective guard
 /// close (karyos#1483).
 mod trusted_guard_close;
+
+/// One gate for everything that leaves a guarded publication over several
+/// destinations (karyos#1702).
+mod guarded_destinations;
+
+/// A reset that comes once a publication lost its session (karyos#1731).
+mod reset_after_session;
 
 /// The completions come before everything that closes or sends (karyos#1588).
 mod completion_order;

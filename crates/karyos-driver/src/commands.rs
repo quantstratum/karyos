@@ -1514,6 +1514,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 // A lapped client resynchronizes a network publication's
                 // admission state too, before the answer (karyos#637).
                 self.resend_network_admission(client, registration);
+                // And a subscription's endpoint failure (karyos#1571).
+                self.resend_subscription_endpoint_failure(client, registration);
                 match self.query_cutover(client, registration) {
                     Some(state) => Response::CutoverState {
                         request,
@@ -3117,6 +3119,8 @@ struct Leaving<'a, T: StreamTerms, B: Backend>(&'a mut EmbeddedDriver<T, B>);
 impl<T: StreamTerms, B: Backend> Drop for Leaving<'_, T, B> {
     fn drop(&mut self) {
         let driver = &mut *self.0;
+        // Tools keep the mirror mapped: they learn that no evidence follows.
+        driver.trace_journals.end_realtime();
         // Position cells are released in a final pass, not left to their
         // owners' drops outside any pass.
         driver.positions.close(&mut driver.counters);

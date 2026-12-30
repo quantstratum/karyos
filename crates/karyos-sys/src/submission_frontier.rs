@@ -19,7 +19,8 @@
 //!   reliable lane may still repair it). A message starting below it may
 //!   have been sent.
 //! - **`sent_hi`**: the highest end of a datagram that may have left:
-//!   submitted, or counted in `unknown_hi`. A message ending above it
+//!   submitted, counted in `unknown_hi`, or with a copy that may have left
+//!   on one route while another still holds one. A message ending above it
 //!   never left whole.
 //! - **`staged_hi`**: the highest end the gate staged: nothing above it
 //!   was ever exposed.
@@ -63,8 +64,9 @@ pub struct Frontier {
     /// The highest end of a datagram that may have left unproven, or that
     /// left no copy outside a close.
     pub unknown_hi: u64,
-    /// The highest end of a datagram that may have left: submitted, or
-    /// counted in `unknown_hi`.
+    /// The highest end of a datagram that may have left: submitted, counted
+    /// in `unknown_hi`, or with a copy that may have left on one route while
+    /// another still holds one.
     pub sent_hi: u64,
     /// The highest end staged.
     pub staged_hi: u64,

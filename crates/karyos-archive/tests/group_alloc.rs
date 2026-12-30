@@ -306,7 +306,7 @@ fn a_replay_gateway_dispatches_without_allocating() {
         let (dispatched, allocations) = count(|| gateway.dispatch(&mut handler));
         assert_eq!(allocations, 0, "a dispatch allocated");
         match dispatched.unwrap() {
-            Dispatched::Event { group_seq } => {
+            Dispatched::Event { group_seq, .. } => {
                 seen += 1;
                 assert_eq!(group_seq, seen);
             }

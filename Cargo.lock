@@ -1085,6 +1085,7 @@ dependencies = [
  "karyos-io",
  "karyos-protocol",
  "karyos-sys",
+ "karyos-trace",
  "proptest",
  "rustix",
  "sha2",

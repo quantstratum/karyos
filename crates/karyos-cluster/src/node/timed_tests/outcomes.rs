@@ -16,8 +16,9 @@ use super::*;
 use crate::backlog::Pressure;
 use crate::cluster_identity::ClusterId;
 use crate::consensus::AppendOutcome;
+use crate::guards::{GuardBounds, GuardEntry};
 use crate::membership::{Membership, MembershipEntry};
-use crate::node::{NodeFault, fnv1a};
+use crate::node::{NodeFault, SnapshotTooLarge, fnv1a};
 use crate::output::{LEAST_CLIENTS, NodeOutput, OutputSizes};
 use crate::peer_codec::{
     AnswerCode, AppendEntry, AppendHead, AppendReply, MAX_TAIL, NotProposed, PeerMessage,
@@ -27,10 +28,13 @@ use crate::peer_codec::{
 use crate::peer_frame::PEER_HEADER_LEN;
 use crate::persistent::{
     ClientError, Left, NotTaken, PersistentConfig, PersistentError, PersistentNode, ReceiveError,
+    SNAPSHOTS_DIR,
 };
 use crate::service::{
     CoordinatedStop, MAX_COMMAND, RestoreRefused, ServicePart, SessionBounds, SnapshotFull,
 };
+use crate::snapshot::{Section, SectionKind, SnapshotStore};
+use crate::snapshot_stream::write_stream;
 
 const CLUSTER: ClusterId = ClusterId([7; 32]);
 /// A client whose number is no server's anywhere.
@@ -40,9 +44,11 @@ const LONGEST: usize = MAX_TAIL;
 /// The room of an unknown outcome of a request.
 const UNKNOWN: usize = 83;
 
-/// Its reply has as many bytes as its command says.
+/// Its reply has as many bytes as its command says. After a command of 6
+/// bytes those of 7 need version 2, as those of 5 always do.
 #[derive(Debug, Clone, Default)]
 struct Echo {
+    locked: bool,
     commands: usize,
     /// Of every command, in their order.
     digest: u64,
@@ -56,6 +62,7 @@ impl ClusteredService for Echo {
         command: &[u8],
         reply: &mut [u8],
     ) -> Option<usize> {
+        self.locked |= command.len() == 6;
         self.commands += 1;
         for word in [context.index(), context.log_time(), client, fnv1a(command)] {
             self.digest = (self.digest ^ word).wrapping_mul(0x0100_0000_01b3);
@@ -65,9 +72,12 @@ impl ClusteredService for Echo {
         Some(length)
     }
 
-    /// A command of 5 bytes needs version 2.
     fn required_version(&self, command: &[u8]) -> Option<u32> {
-        Some(if command.len() == 5 { 2 } else { 1 })
+        Some(match command.len() {
+            5 => 2,
+            7 if self.locked => 2,
+            _ => 1,
+        })
     }
 
     fn supported_version(&self) -> u32 {
@@ -126,6 +136,7 @@ fn settings(largest_frame: usize, reply: usize) -> PersistentConfig {
         snapshots: SnapshotConfig::default().with_every_entries(1 << 40),
         part_bytes: 64,
         parts: 1,
+        largest_snapshot: 1 << 30,
         output: OutputSizes::least(3, largest_frame).unwrap(),
     }
 }
@@ -1857,6 +1868,253 @@ fn a_refusal_says_why_through_a_server_too() {
     assert_eq!(others, [not_proposed(NotProposed::Stopping)]);
 }
 
+/// Commands that the leader takes and that an entry before them makes too new
+/// for the active version: refused as they apply, directly and through a
+/// server, each with the versions.
+#[test]
+fn a_command_refused_as_it_applies_says_why_through_a_server_too() {
+    let (mut one, epoch) = One::leader_of(settings(LARGEST_FRAME, 16));
+    let request = Request::new(OWN, epoch, 1, 0);
+    // Nothing commits before all are taken.
+    one.cap = one.last_index();
+    let lock = Request::new(OWN, epoch, 0, 0);
+    let _ = one
+        .node
+        .request(lock, token(0), &[0; 6], &mut one.output)
+        .unwrap();
+    let _ = one
+        .node
+        .request(request, token(1), &[0; 7], &mut one.output)
+        .unwrap();
+    let asked = ClientMessage {
+        client: OWN,
+        token: token(1),
+        message: Delivery::Request {
+            request,
+            command: vec![0; 7],
+        },
+    };
+    let _ = one.deliver(server(3), &asked).unwrap();
+    assert_eq!(answers(&one.output).map(|part| part.len()), [0, 0]);
+    one.cap = u64::MAX;
+    one.run(30);
+    let codes = answers(&one.output).map(|part| {
+        let codes = part.iter().map(|message| match message {
+            PeerMessage::RelayAnswer(answer) => (answer.sequence, answer.code),
+            other => panic!("{other:?}"),
+        });
+        codes.collect::<Vec<_>>()
+    });
+    let inactive = AnswerCode::VersionInactive {
+        active_service: NonZeroU32::MIN,
+        active_schema: NonZeroU16::MIN,
+    };
+    let own = vec![(0, AnswerCode::Applied), (1, inactive)];
+    assert_eq!(codes, [own, vec![(1, inactive)]]);
+    assert_eq!(one.commands(), 1);
+}
+
+/// An output that refuses what it had room for loses nothing: an outcome is
+/// still owed, a relayed frame stays with the host, a refusal is counted and a
+/// request to the leader was not taken.
+#[test]
+fn what_the_output_refuses_all_the_same_is_owed() {
+    let (mut one, epoch) = One::leader_of(settings(LARGEST_FRAME, 16));
+    one.cap = one.last_index();
+    let _ = one.request(epoch, 0, 4).unwrap();
+    let _ = one.forwarded(epoch, 1, 4);
+    let new = ClientMessage {
+        client: OWN,
+        token: token(2),
+        message: Delivery::Request {
+            request: Request::new(OWN, epoch, 2, 0),
+            command: vec![0; 5],
+        },
+    };
+    let relayed = ClientMessage {
+        client: OWN,
+        token: token(10),
+        message: Delivery::Answer {
+            request: Request::new(OWN, epoch, 10, 10),
+            answer: Answer::Applied(vec![1; 5]),
+        },
+    };
+    one.output.close(true);
+    let _ = one.deliver(server(3), &new).unwrap();
+    assert_eq!(one.node.unanswered(), 1);
+    assert_eq!(one.deliver(server(2), &relayed), Err(ReceiveError::Full));
+    one.cap = u64::MAX;
+    one.run(30);
+    assert_eq!((one.commands(), one.tick().outcomes), (2, 2));
+    assert_eq!(answers(&one.output).map(|part| part.len()), [0, 0]);
+    one.output.close(false);
+    assert_eq!(one.tick().outcomes, 0);
+    let codes = answers(&one.output).map(|part| {
+        let codes = part.iter().map(|message| match message {
+            PeerMessage::RelayAnswer(answer) => (answer.sequence, answer.code),
+            other => panic!("{other:?}"),
+        });
+        codes.collect::<Vec<_>>()
+    });
+    let unknown = AnswerCode::Unknown;
+    assert_eq!(codes, [vec![(0, unknown)], vec![(1, unknown)]]);
+    assert_eq!(one.deliver(server(2), &relayed), Ok(Left::default()));
+
+    let mut one = One::new(settings(LARGEST_FRAME, 16));
+    one.deposed(0, &[&[]], 0);
+    one.output.close(true);
+    let full = ClientError::NotTaken(NotTaken::Backpressure(Pressure::Output));
+    assert_eq!(one.request(1, 1, 4), Err(full));
+    one.output.close(false);
+    assert_eq!(one.request(1, 1, 4), Ok(Left::default()));
+}
+
+/// A core that keeps the output of a call stops the node, with a reason. What
+/// the node owes its clients comes out with another output.
+#[test]
+fn a_core_that_keeps_the_output_stops_the_node() {
+    let (mut one, epoch) = One::leader_of(settings(LARGEST_FRAME, 16));
+    one.cap = one.last_index();
+    let _ = one.request(epoch, 0, 4).unwrap();
+    one.clear_peers();
+    one.node.keep_output(&mut one.output);
+    assert!(matches!(one.node.stopped(), Some(NodeFault::Output)));
+    let sample = ClockSample {
+        monotonic_ns: one.now,
+        event_time_ns: EPOCH + one.now,
+    };
+    let refused = one.node.tick(sample, &mut one.output);
+    assert!(refused.is_err(), "{refused:?}");
+    let first: Vec<_> = one
+        .output
+        .clients()
+        .map(|(_, bytes)| bytes.to_vec())
+        .collect();
+    let mut output = NodeOutput::try_new(one.config.output).unwrap();
+    let left = one.node.tick(sample, &mut output).unwrap();
+    assert_eq!(left.outcomes, 0);
+    let later = output.clients().map(|(_, bytes)| bytes.to_vec());
+    let codes: Vec<_> = first
+        .into_iter()
+        .chain(later)
+        .map(|bytes| match PeerMessage::decode(&bytes).unwrap() {
+            PeerMessage::RelayAnswer(answer) => (answer.sequence, answer.code),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(codes, [(0, AnswerCode::Unknown)]);
+}
+
+/// The same with the clients' part full of an earlier answer, and with a
+/// registration and a request of another server's client open: what is there
+/// stays, and each of them is unknown once.
+#[test]
+fn a_core_that_keeps_a_full_output_leaves_what_it_has() {
+    let mut one = owing(filled(0));
+    let earlier = clients(&one.output);
+    assert_eq!(told(&earlier), [(0, Some(LONGEST))]);
+    one.node.keep_output(&mut one.output);
+    assert!(matches!(one.node.stopped(), Some(NodeFault::Output)));
+    assert_eq!(clients(&one.output), earlier);
+    let through: Vec<_> = shared(&one.output);
+    assert!(through.iter().all(|(to, _)| *to == server(3)));
+    let mut output = NodeOutput::try_new(one.config.output).unwrap();
+    let sample = ClockSample {
+        monotonic_ns: one.now,
+        event_time_ns: EPOCH + one.now,
+    };
+    let left = one.node.tick(sample, &mut output).unwrap();
+    assert_eq!(left, Left::default());
+    owed(&clients(&output), &[1, 3]);
+    let messages: Vec<_> = through
+        .into_iter()
+        .chain(shared(&output))
+        .map(|(_, message)| message)
+        .collect();
+    owed(&messages, &[2, 4]);
+}
+
+/// The guards' entries come by an append of a leader that runs them, all that
+/// the default table holds. The node stops before the first one, again each
+/// time it opens, and writes no section of them.
+#[test]
+fn a_node_that_meets_a_guard_entry_stops_before_it() {
+    let bounds = GuardEntry::Bounds(GuardBounds::default()).to_vec().unwrap();
+    let defines: Vec<Vec<u8>> = (1..=64)
+        .map(|guard| GuardEntry::Define { guard, policy: 1 }.to_vec().unwrap())
+        .collect();
+    let mut config = settings(LARGEST_FRAME, 16);
+    config.snapshots = config.snapshots.with_every_entries(1);
+    let mut one = One::new(config.clone());
+    let mut first: Vec<&[u8]> = vec![&[], &bounds];
+    first.extend(defines[..62].iter().map(Vec::as_slice));
+    // One that has not committed can still go.
+    one.deposed(0, &first, 1);
+    assert_eq!((one.applied(), one.last_index()), (1, 64));
+    assert!(one.node.stopped().is_none());
+    let rest: Vec<&[u8]> = defines[62..].iter().map(Vec::as_slice).collect();
+    one.deposed(64, &rest, 66);
+    for _ in 0..2 {
+        let stopped = one.node.stopped();
+        assert!(
+            matches!(stopped, Some(NodeFault::Guards { index: 2 })),
+            "{stopped:?}"
+        );
+        let node = one.node.node();
+        assert_eq!(node.container().applied(), Some(1));
+        assert!(!node.container().guards().bounds_logged());
+        assert_eq!(node.base().map(|base| base.index), Some(1));
+        one.node.close().finish().unwrap();
+        let at = (one.disk.clone(), &*one.root.server(1));
+        one.node = PersistentNode::open(at, Echo::default(), &config).unwrap();
+        let _ = one.tick();
+    }
+    // One that does not decode is of the guards all the same.
+    let mut malformed = defines[0].clone();
+    malformed[8] = 0;
+    assert!(GuardEntry::decode(&malformed).is_err());
+    let mut one = One::new(config);
+    one.deposed(0, &[&[], &malformed], 2);
+    assert!(matches!(
+        one.node.stopped(),
+        Some(NodeFault::Guards { index: 2 })
+    ));
+}
+
+/// A snapshot with a section of the guards is refused before the service sees
+/// any of it.
+#[test]
+fn a_snapshot_with_guards_does_not_open() {
+    let mut one = One::new(settings(LARGEST_FRAME, 16));
+    one.deposed(0, &[&[], &[]], 2);
+    one.node.close().finish().unwrap();
+    let dir = one.root.server(1);
+    let consensus = MembershipEntry(Membership::new(&[2, 3, 4], &[]).unwrap()).to_vec();
+    let mut store = SnapshotStore::open(
+        one.disk.clone(),
+        &dir.join(SNAPSHOTS_DIR),
+        one.config.geometry,
+        one.config.snapshots,
+    )
+    .unwrap()
+    .store;
+    let sections = [
+        Section::new(SectionKind::Consensus, 1, &consensus),
+        Section::new(SectionKind::Guards, 1, &[]),
+    ];
+    let _ = store.write(2, 2, &sections).unwrap();
+    drop(store);
+    let opened = PersistentNode::open((one.disk.clone(), &dir), Echo::default(), &one.config);
+    assert!(
+        matches!(
+            opened,
+            Err(PersistentError::Node(NodeError::Guards { index: 2 }))
+        ),
+        "{:?}",
+        opened.err()
+    );
+}
+
 /// The longest answer there is fits the least part, whatever the bounds of
 /// the server that passes it on. While it finds no room, the other frames of
 /// the same server are taken and time goes on, and then it is given once.
@@ -1906,6 +2164,15 @@ fn an_answer_that_waits_for_room_holds_up_nothing_else() {
     assert_eq!(clients(&one.output).len(), 1);
 }
 
+/// The bounds that a log starts with have changed nothing: the table still
+/// allows replies of `reply` bytes.
+fn nothing_installed(one: &One, reply: u32) {
+    let container = one.node.node().container();
+    assert_eq!(container.applied(), None);
+    assert!(!container.bounds_logged());
+    assert_eq!(container.sessions().config().response_bytes, reply);
+}
+
 /// The longest reply that the least of the largest frames passes on, and one
 /// byte more: refused in a configuration before the directory is touched, in
 /// a snapshot when it opens, and in a log as the bounds apply, each time.
@@ -1938,7 +2205,7 @@ fn bounds_with_a_reply_that_no_frame_holds_are_refused() {
     for _ in 0..2 {
         assert!(matches!(one.node.stopped(), Some(NodeFault::Replies(found))
             if (found.bytes, found.most) == (most + 1, most)));
-        assert_eq!(one.applied(), 1);
+        nothing_installed(&one, 16);
         one.node.close().finish().unwrap();
         let at = (one.disk.clone(), &*one.root.server(1));
         one.node = PersistentNode::open(at, Echo::default(), &small).unwrap();
@@ -1962,6 +2229,81 @@ fn bounds_with_a_reply_that_no_frame_holds_are_refused() {
     one.node.close().finish().unwrap();
     let opened = PersistentNode::open((one.disk.clone(), &dir), Echo::default(), &small);
     assert!(opened.err().is_some_and(|error| refused(&error)));
+}
+
+/// The largest snapshot that the bounds allow is the least limit, and one byte
+/// less is refused: in a configuration before the directory is touched, in a
+/// snapshot when it opens, and in a log as the bounds apply, each time.
+#[test]
+fn bounds_with_a_snapshot_above_the_limit_are_refused() {
+    let with = |reply, limit| {
+        let mut config = settings(LARGEST_FRAME, reply);
+        config.largest_snapshot = limit;
+        config
+    };
+    // 3 sessions, a window of 8, and one part of 64 bytes.
+    let least = |reply: u64| 20_712 + 3 * (44 + 8 * (13 + reply)) + 24 + 64;
+    let refused = |found: &SnapshotTooLarge, reply: u64| {
+        (found.bytes, found.most) == (Some(least(reply)), least(reply) - 1)
+    };
+    let (root, disk) = (Root::new(), Faulty::new());
+    let dir = root.server(1);
+    let made = PersistentNode::create((disk, &dir), Echo::default(), &with(16, least(16) - 1));
+    assert!(matches!(made, Err(PersistentError::LargestSnapshot(found)) if refused(&found, 16)));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    let dedup = settings(LARGEST_FRAME, 40).timed.container.dedup;
+    let bounds = SessionBounds::new(dedup).to_vec().unwrap();
+    let _ = One::new(with(16, least(16)));
+    let mut good = One::new(with(16, least(40)));
+    good.deposed(0, &[&bounds, &[]], 2);
+    assert!(good.node.stopped().is_none());
+    assert_eq!(good.applied(), 2);
+
+    let small = with(16, least(40) - 1);
+    // Only the first ones of a log count. Later ones change nothing.
+    let own = SessionBounds::new(small.timed.container.dedup)
+        .to_vec()
+        .unwrap();
+    let mut later = One::new(small.clone());
+    later.deposed(0, &[&own, &bounds, &[]], 3);
+    assert!(later.node.stopped().is_none(), "{:?}", later.node.stopped());
+    assert_eq!(later.applied(), 3);
+
+    let mut one = One::new(small.clone());
+    one.deposed(0, &[&bounds, &[]], 2);
+    for _ in 0..2 {
+        assert!(matches!(one.node.stopped(),
+            Some(NodeFault::LargestSnapshot(found)) if refused(found, 40)));
+        nothing_installed(&one, 16);
+        one.node.close().finish().unwrap();
+        let at = (one.disk.clone(), &*one.root.server(1));
+        one.node = PersistentNode::open(at, Echo::default(), &small).unwrap();
+        let _ = one.tick();
+    }
+    // A server with room takes them, and its snapshot has them.
+    one.node.close().finish().unwrap();
+    let mut large = with(16, least(40));
+    large.snapshots = large.snapshots.with_every_entries(1);
+    let dir = one.root.server(1);
+    let at = (one.disk.clone(), &*dir);
+    one.node = PersistentNode::open(at, Echo::default(), &large).unwrap();
+    let _ = one.tick();
+    // What its store has is the stream, within the limit.
+    let store = &one.node.node().snapshots.as_ref().unwrap().store;
+    let info = store.latest().unwrap();
+    let read = store.read(&info).unwrap();
+    let sections: Vec<_> = read
+        .iter()
+        .map(|section| Section::new(section.kind, section.version, &section.bytes))
+        .collect();
+    let end = write_stream(&sections, &mut Vec::new()).unwrap();
+    assert_eq!((end.total, end.digest), (info.length, info.digest));
+    assert_eq!(end.membership, Membership::new(&[2, 3, 4], &[]).unwrap());
+    assert!(end.total <= large.largest_snapshot);
+    one.node.close().finish().unwrap();
+    let opened = PersistentNode::open((one.disk.clone(), &dir), Echo::default(), &small);
+    assert!(matches!(opened, Err(PersistentError::LargestSnapshot(found)) if refused(&found, 40)));
 }
 
 /// The least room for the clients is enough for the longest reply, and one
