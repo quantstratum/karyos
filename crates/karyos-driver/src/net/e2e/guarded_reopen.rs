@@ -152,7 +152,9 @@ impl Fan {
 
     /// Optional `listed` under `fc=max`: a slow one does not bound the others.
     fn fastest(listed: &[SocketAddr]) -> Self {
-        let mut a = quick(LIVENESS);
+        // Long enough that a stopped receiver stays a member until its queue
+        // is full, also on a loaded host.
+        let mut a = quick(60_000 * MS);
         let guard = a.add_guard("list").unwrap();
         assert_eq!(a.reopen_guard(guard, 1, 1), Ok(2));
         a.guarded_destinations = true;
