@@ -1196,7 +1196,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// The sender's answers to the destination changes of `aggregate`,
     /// oldest first (the latest `max_destinations`), taken. Those not taken yet
-    /// stay over a reopen of its guard.
+    /// stay over a reopen of its guard. A newer answer overwrites the oldest one
+    /// when none was taken in time:
+    /// [`EmbeddedDriver::network_destination_changes_overwritten`] counts them.
     pub fn take_network_destination_changes(
         &mut self,
         aggregate: &AggregateHandle,
@@ -1205,6 +1207,16 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .as_mut()
             .map(|net| net.take_destination_changes(aggregate.registration()))
             .unwrap_or_default()
+    }
+
+    /// How many answers to the destination changes of `aggregate` newer ones
+    /// overwrote before [`Self::take_network_destination_changes`] took them
+    /// (karyos#1753). The count goes on over a reopen of the guard.
+    #[must_use]
+    pub fn network_destination_changes_overwritten(&self, aggregate: &AggregateHandle) -> u64 {
+        self.net
+            .as_ref()
+            .map_or(0, |net| net.changes_overwritten(aggregate.registration()))
     }
 
     /// The destinations the multi-destination publication `aggregate` has

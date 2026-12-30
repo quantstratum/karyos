@@ -488,9 +488,11 @@ struct DestinationHistory {
     removed: std::collections::VecDeque<crate::agents::data::DestinationRemoval>,
     overwritten: u64,
     /// The answers to its run-time destination changes, oldest first, at
-    /// most `max` (karyos#630).
+    /// most `max` (karyos#630), and how many older ones were overwritten
+    /// before the host took them.
     changes:
         std::collections::VecDeque<(std::net::SocketAddr, crate::agents::data::DestinationChange)>,
+    changes_overwritten: u64,
 }
 
 impl DestinationHistory {
@@ -500,11 +502,13 @@ impl DestinationHistory {
             sender,
             removed: std::collections::VecDeque::with_capacity(max),
             overwritten: 0,
-            changes: std::collections::VecDeque::new(),
+            changes: std::collections::VecDeque::with_capacity(max),
+            changes_overwritten: 0,
         }
     }
 
-    /// Keeps the answer to a change, the newest `max`.
+    /// Keeps the answer to a change, the newest `max`; an older one is
+    /// overwritten and counted.
     fn answered(
         &mut self,
         destination: std::net::SocketAddr,
@@ -512,6 +516,7 @@ impl DestinationHistory {
     ) {
         if self.changes.len() >= self.max {
             let _ = self.changes.pop_front();
+            self.changes_overwritten = self.changes_overwritten.saturating_add(1);
         }
         self.changes.push_back((destination, outcome));
     }
@@ -4740,6 +4745,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     .find(|entry| entry.registration == registration)
                     .and_then(|entry| entry.history.as_ref())
             })
+    }
+
+    /// How many answers to the changes of the network publication
+    /// `registration` were overwritten before they were taken (karyos#1753).
+    pub(crate) fn changes_overwritten(&self, registration: u64) -> u64 {
+        self.destination_history(registration)
+            .map_or(0, |history| history.changes_overwritten)
     }
 
     /// How many removals of the network publication `registration` were

@@ -23,6 +23,21 @@ impl Fan {
     }
 }
 
+/// A driver whose lists hold two destinations, and so two answers.
+fn of_two() -> EmbeddedDriver {
+    driver_with(
+        ThreadingMode::Shared,
+        AgentConfig {
+            sessions: SessionConfig {
+                alias_quarantine: 20 * MS,
+                ..SessionConfig::default()
+            },
+            max_destinations: 2,
+            ..fast_agents()
+        },
+    )
+}
+
 /// An answer and a removal that nobody read before the close are there while the
 /// next incarnation waits, and once in it.
 #[test]
@@ -174,18 +189,7 @@ fn the_count_of_overwritten_removals_goes_on_over_a_reopen() {
     let mut receivers = [];
     let quiet: Vec<_> = (0..5).map(|_| quiet()).collect();
     let at = |index: usize| quiet[index].1;
-    let driver = driver_with(
-        ThreadingMode::Shared,
-        AgentConfig {
-            sessions: SessionConfig {
-                alias_quarantine: 20 * MS,
-                ..SessionConfig::default()
-            },
-            max_destinations: 2,
-            ..fast_agents()
-        },
-    );
-    let mut fan = Fan::on(driver, 1, &[at(0)], &[], None);
+    let mut fan = Fan::on(of_two(), 1, &[at(0)], &[], None);
     for index in 0..3 {
         assert_eq!(
             fan.change(&mut receivers, at(index), false),
@@ -215,4 +219,118 @@ fn the_count_of_overwritten_removals_goes_on_over_a_reopen() {
         a.network_removals_overwritten(&fan.publication) == 2
     });
     assert_eq!(kept(&fan), [at(2), at(3)]);
+}
+
+/// Nothing is read over two reopens, with more answers than are kept: the oldest
+/// one is counted, the others are there, and the removal too.
+#[test]
+fn two_reopens_with_nothing_read_count_the_answer_that_was_overwritten() {
+    let mut receivers = [];
+    let quiet: Vec<_> = (0..3).map(|_| quiet()).collect();
+    let at = |index: usize| quiet[index].1;
+    let mut fan = Fan::on(of_two(), 1, &[at(0)], &[], None);
+    let publication = fan.publication;
+    let registration = publication.registration();
+    // Asks, and waits for the answer without taking it.
+    let ask = |fan: &mut Fan, index: usize, add: bool| {
+        let answers = |a: &EmbeddedDriver| {
+            let net = a.net.as_ref().unwrap();
+            let history = net.destination_history(registration).unwrap();
+            history.changes.len() + usize::try_from(history.changes_overwritten).unwrap()
+        };
+        let before = answers(&fan.a);
+        if add {
+            fan.a.add_network_destination(&publication, at(index))
+        } else {
+            fan.a.remove_network_destination(&publication, at(index))
+        }
+        .unwrap();
+        run(&mut fan.a, &mut [], |a| answers(a) > before);
+    };
+    let room = |fan: &Fan| {
+        let net = fan.a.net.as_ref().unwrap();
+        let history = net.destination_history(registration).unwrap();
+        history.changes.capacity()
+    };
+    let overwritten = |fan: &Fan| fan.a.network_destination_changes_overwritten(&publication);
+    let reserved = room(&fan);
+    assert!(reserved >= 2, "nothing is allocated for an answer");
+    ask(&mut fan, 0, false);
+    ask(&mut fan, 1, true);
+    let removals = fan.removals();
+    assert_eq!(removals.len(), 1);
+    assert_eq!(overwritten(&fan), 0);
+    let (epoch, _) = fan.close(&mut receivers);
+    drop(fan.reopen(&mut receivers, epoch));
+    assert_eq!(overwritten(&fan), 0);
+    ask(&mut fan, 2, true);
+    assert_eq!(overwritten(&fan), 1);
+
+    let (epoch, _) = fan.close(&mut receivers);
+    fan.leave(&mut receivers, epoch);
+    fan.gone(&mut receivers);
+    assert_eq!(overwritten(&fan), 1);
+    drop(fan.next(&mut receivers));
+    assert_eq!(room(&fan), reserved);
+    assert_eq!(fan.removals(), removals);
+    assert_eq!(
+        fan.a.take_network_destination_changes(&publication),
+        [
+            (at(1), DestinationChange::Added),
+            (at(2), DestinationChange::Added)
+        ]
+    );
+    assert_eq!(overwritten(&fan), 1, "taking them does not reset it");
+}
+
+/// The guard closes again while the next incarnation waits, and then the add of
+/// that one is refused twice: the history is there all the time, once.
+#[test]
+fn a_close_in_the_wait_and_a_failed_reopen_keep_the_history() {
+    let mut receivers = [receiver()];
+    let a = receivers[0].address;
+    let (_socket, b) = quiet();
+    let mut fan = Fan::new(&[a, b], &[]);
+    let publication = fan.publication;
+    fan.a.remove_network_destination(&publication, b).unwrap();
+    let (epoch, _) = fan.close(&mut receivers);
+    let read = fan.removals();
+    assert_eq!(read.len(), 1);
+    fan.leave(&mut receivers, epoch);
+    fan.gone(&mut receivers);
+
+    let open = fan.a.guard_state(fan.guard).unwrap().epoch;
+    let Closed::Now { epoch } = fan.a.close_guard(fan.guard, open).unwrap() else {
+        panic!("not closed");
+    };
+    wait(&mut fan, &mut receivers, Duration::from_millis(50));
+    let handle = fan.lane();
+    assert!(matches!(
+        fan.a.publication(handle),
+        Err(DriverError::GuardNotOpen { .. })
+    ));
+    assert_eq!(fan.removals(), read);
+
+    let _ = fan.a.reopen_guard(fan.guard, epoch, epoch).unwrap();
+    let capacity = std::mem::take(&mut fan.a.net.as_mut().unwrap().capacity);
+    for _ in 0..2 {
+        run(&mut fan.a, &mut receivers, |a| {
+            match a.publication(handle) {
+                Err(DriverError::QuarantinedAlias { .. }) => false,
+                Err(DriverError::NetworkPublicationsFull) => true,
+                other => panic!("{other:?}"),
+            }
+        });
+        assert_eq!(fan.removals(), read);
+    }
+    fan.a.net.as_mut().unwrap().capacity = capacity;
+    let mut lane = fan.next(&mut receivers);
+    assert_eq!(fan.removals(), read);
+    assert_eq!(
+        fan.a.take_network_destination_changes(&publication),
+        [(b, DestinationChange::Removed)]
+    );
+    assert_eq!(fan.a.take_network_destination_changes(&publication), []);
+    assert_eq!(fan.served(), [a]);
+    fan.deliver(&mut receivers, &mut lane, 8);
 }
