@@ -297,6 +297,12 @@ pub enum DriverError {
         /// What it would take with this publication.
         needed: u32,
     },
+    /// An address alone does not add a destination to an authenticated or
+    /// encrypted publication with a list: each of its destinations is a
+    /// receiver with a key of its own, and the address does not say which one
+    /// it is (karyos#1752). Nothing changed.
+    #[error("a protected list takes no destination without its receiver")]
+    DestinationReceiverRequired,
     /// `AgentConfig::subscriptions` distinct network subscriptions are
     /// held: the receiver's table is full.
     #[error("too many network subscriptions")]

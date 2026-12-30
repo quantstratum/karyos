@@ -132,6 +132,10 @@ pub enum DestinationChange {
     /// Refused: no multi-destination publication by that name, or an
     /// address of another family.
     Unknown,
+    /// Refused: the publication is authenticated or encrypted, so each
+    /// destination is a receiver with a key of its own, and the address does
+    /// not say which one it is (karyos#1752).
+    ReceiverRequired,
 }
 
 /// The default of `max_destinations`, the most destinations of one
@@ -3384,6 +3388,10 @@ impl<T: StreamTerms> Outbound<T> {
         }
         if self.removing() {
             return DestinationChange::Removing;
+        }
+        // A registrant comes with its receiver ([`Outbound::join_registrant`]).
+        if add && self.authenticated() {
+            return DestinationChange::ReceiverRequired;
         }
         let Some(fanout) = self.fanout.as_deref_mut() else {
             return DestinationChange::Unknown;

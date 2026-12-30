@@ -4728,6 +4728,19 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 entry.registration == registration && entry.state == NetworkPublicationState::Active
             })
             .ok_or(DriverError::InvalidConfig)?;
+        // Its sender knows the key of a receiver by its id alone: it would take
+        // the address and send nothing there (karyos#1752).
+        let unkeyed = self
+            .publications
+            .get(index)
+            .and_then(|entry| entry.channel.as_ref())
+            .is_some_and(|channel| {
+                channel.auth.is_some()
+                    && (!channel.destinations.is_empty() || channel.registration.is_some())
+            });
+        if add && unkeyed {
+            return Err(DriverError::DestinationReceiverRequired);
+        }
         let (endpoint, alias, per_destination, waiting) = self
             .publications
             .get(index)

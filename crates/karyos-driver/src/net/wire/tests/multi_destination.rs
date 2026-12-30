@@ -11,6 +11,8 @@ use karyos_client::OfferOutcome;
 use karyos_protocol::lanes::drr::Budget;
 use karyos_sys::log_buffer::Role;
 
+use crate::agents::data::DestinationChange;
+
 /// The second receiver of the list.
 const SECOND: u64 = 78;
 
@@ -364,6 +366,159 @@ fn an_authenticated_list_keeps_each_key_over_a_reopen() {
 #[test]
 fn an_encrypted_list_keeps_each_key_over_a_reopen() {
     a_reopened_list_keeps_each_key(&encrypted());
+}
+
+/// Asks the sender itself to add `destination` to `handle`, past the check of
+/// the driver, and returns its answer.
+pub(super) fn posted_addition(
+    publisher: &mut EmbeddedDriver,
+    handle: &crate::embedded::AggregateHandle,
+    destination: SocketAddr,
+) -> DestinationChange {
+    let registration = handle.registration();
+    let net = publisher.net.as_ref().unwrap();
+    let (endpoint, alias) = net.publication_route(registration).unwrap();
+    net.links()
+        .sender
+        .post(|reply| crate::agents::AgentCommand::ChangeDestination {
+            reply,
+            endpoint,
+            alias,
+            registration,
+            destination,
+            add: true,
+        })
+        .unwrap();
+    let mut answers = Vec::new();
+    assert!(pump(&mut [publisher], |drivers| {
+        answers = drivers[0].take_network_destination_changes(handle);
+        !answers.is_empty()
+    }));
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].0, destination);
+    answers[0].1
+}
+
+/// Removes `address` from a trusted list of its own on `publisher` and waits
+/// until that list takes it back: every quarantine that began before is over.
+fn wait_out_a_quarantine(publisher: &mut EmbeddedDriver, address: SocketAddr) {
+    let channel = parsed(&format!(
+        "karyos:udp?destinations={address}|interface=127.0.0.1"
+    ));
+    let trusted = publisher
+        .add_network_publication(aggregate(STREAM + 1), &channel)
+        .unwrap();
+    assert!(pump(&mut [&mut *publisher], |drivers| {
+        drivers[0].network_publication_state(&trusted)
+            == Some(crate::net::NetworkPublicationState::Active)
+    }));
+    publisher
+        .remove_network_destination(&trusted, address)
+        .unwrap();
+    let mut answers = Vec::new();
+    assert!(pump(&mut [&mut *publisher], |drivers| {
+        answers.extend(drivers[0].take_network_destination_changes(&trusted));
+        match answers.last() {
+            Some((_, DestinationChange::Added)) => true,
+            // One question at a time.
+            Some(_) => {
+                answers.clear();
+                drivers[0]
+                    .add_network_destination(&trusted, address)
+                    .unwrap();
+                false
+            }
+            None => false,
+        }
+    }));
+}
+
+/// karyos#1752: a protected list takes no address without its receiver, be it a
+/// new one, one it serves, a required one or one that was removed. The call is
+/// refused and leaves nothing behind, and the sender refuses it too.
+#[test]
+fn a_protected_list_takes_no_address_without_its_receiver() {
+    for layout in [authenticated(), encrypted()] {
+        let class = layout.class;
+        let [served, required, new] =
+            [1, 2, 3].map(|port| SocketAddr::new(LOOPBACK, 40_000 + port));
+        // A quarantine of a second.
+        let mut network = NetworkConfig {
+            threading: ThreadingMode::Shared,
+            ..NetworkConfig::default()
+        };
+        network.agents.image_liveness_timeout = 1_000_000_000;
+        let driver = EmbeddedDriver::with_config(DriverConfig {
+            network: Some(network),
+            ..DriverConfig::default()
+        })
+        .unwrap();
+        let (mut publisher, _keys) = keyed_on(driver, &layout.files(&layout.receivers));
+        let handle = publisher
+            .add_network_publication_with_destinations(
+                aggregate(STREAM),
+                &layout.channel(
+                    &format!("destinations={served};{required}"),
+                    &layout.receivers,
+                ),
+                None,
+                &[required],
+            )
+            .unwrap();
+        assert!(pump(&mut [&mut publisher], |drivers| {
+            drivers[0].network_publication_state(&handle)
+                == Some(crate::net::NetworkPublicationState::Active)
+        }));
+        let refused = Err(DriverError::DestinationReceiverRequired);
+        // More than may wait for an answer: none does.
+        for _ in 0..crate::agents::data::DEFAULT_MAX_DESTINATIONS + 1 {
+            for address in [new, served, required] {
+                assert_eq!(
+                    publisher.add_network_destination(&handle, address),
+                    refused,
+                    "{class}"
+                );
+            }
+        }
+        // A group is refused for what it is, as on any list.
+        assert_eq!(
+            publisher.add_network_destination(&handle, SocketAddr::from(([239, 1, 1, 1], 4_000))),
+            Err(DriverError::UnsupportedChannel),
+            "{class}"
+        );
+        for address in [new, served, required] {
+            assert_eq!(
+                posted_addition(&mut publisher, &handle, address),
+                DestinationChange::ReceiverRequired,
+                "{class}"
+            );
+        }
+
+        publisher
+            .remove_network_destination(&handle, served)
+            .unwrap();
+        let mut answers = Vec::new();
+        assert!(pump(&mut [&mut publisher], |drivers| {
+            answers = drivers[0].take_network_destination_changes(&handle);
+            !answers.is_empty()
+        }));
+        assert_eq!(answers, [(served, DestinationChange::Removed)], "{class}");
+        for quarantined in [true, false] {
+            if !quarantined {
+                wait_out_a_quarantine(&mut publisher, served);
+            }
+            assert_eq!(
+                publisher.add_network_destination(&handle, served),
+                refused,
+                "{class}, quarantined {quarantined}"
+            );
+            assert_eq!(
+                posted_addition(&mut publisher, &handle, served),
+                DestinationChange::ReceiverRequired,
+                "{class}, quarantined {quarantined}"
+            );
+        }
+    }
 }
 
 /// karyos#1724: `network bytes sent` counts the datagrams as they are sent,

@@ -161,7 +161,11 @@ fn driver_with(subscriptions: usize) -> EmbeddedDriver {
 
 /// A driver whose store holds `files`, and its key directory.
 fn keyed(files: &[(&str, &str)]) -> (EmbeddedDriver, Mem) {
-    let mut driver = driver_with(64);
+    keyed_on(driver_with(64), files)
+}
+
+/// `driver` with a store that holds `files`, and its key directory.
+fn keyed_on(mut driver: EmbeddedDriver, files: &[(&str, &str)]) -> (EmbeddedDriver, Mem) {
     let (keys, state) = dirs(files);
     let report = driver
         .start_wire_keys_at(Box::new(keys.clone()) as Dir, Box::new(state) as Dir, wall)

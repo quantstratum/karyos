@@ -171,6 +171,16 @@ fn an_authenticated_dynamic_publication_registers_its_roster_and_serves_each_reg
         "{counters:?}"
     );
     assert!(registrations(&publisher).registered >= 2);
+    // Only a registration adds a receiver (karyos#1752).
+    let address = SocketAddr::new(LOOPBACK, 40_001);
+    assert_eq!(
+        publisher.add_network_destination(&handle, address),
+        Err(DriverError::DestinationReceiverRequired)
+    );
+    assert_eq!(
+        super::multi_destination::posted_addition(&mut publisher, &handle, address),
+        crate::agents::data::DestinationChange::ReceiverRequired
+    );
 }
 
 /// A `profile_id=16` channel key file of `stream_id` under `key_id`.
@@ -308,6 +318,16 @@ fn an_encrypted_dynamic_publication_registers_its_roster_and_serves_each_registr
         "{counters:?}"
     );
     assert!(registrations(&publisher).registered >= 2);
+    // Only a registration adds a receiver (karyos#1752).
+    let address = SocketAddr::new(LOOPBACK, 40_001);
+    assert_eq!(
+        publisher.add_network_destination(&handle, address),
+        Err(DriverError::DestinationReceiverRequired)
+    );
+    assert_eq!(
+        super::multi_destination::posted_addition(&mut publisher, &handle, address),
+        crate::agents::data::DestinationChange::ReceiverRequired
+    );
 }
 
 /// `file`'s REGISTER of `receiver` sealed in domain 7 with sequence `seq`,
