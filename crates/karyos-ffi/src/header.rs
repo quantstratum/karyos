@@ -74,6 +74,7 @@ fn c_type(rust: &str) -> String {
         "*mut u32" => "uint32_t *",
         "*mut u64" => "uint64_t *",
         "*const u8" => "const uint8_t *",
+        "*mut u8" => "uint8_t *",
         "*const u64" => "const uint64_t *",
         "*const c_char" => "const char *",
         "*const ClientOptions" => "const karyos_client_options *",
@@ -928,7 +929,8 @@ fn the_header_states_the_strategy_constants() {
 #[test]
 fn the_header_states_the_admission_constants() {
     use crate::abi::{
-        ADMISSION_LOST_REQUIRED, ADMISSION_NOT_JOINED, ADMISSION_OPEN, ADMISSION_UNKNOWN,
+        ADMISSION_ENDPOINT_FAILED, ADMISSION_LOST_REQUIRED, ADMISSION_NOT_JOINED, ADMISSION_OPEN,
+        ADMISSION_UNKNOWN,
     };
     use karyos_client::NetworkAdmission;
     let defines = header_defines();
@@ -937,6 +939,10 @@ fn the_header_states_the_admission_constants() {
         ("KARYOS_ADMISSION_OPEN", ADMISSION_OPEN),
         ("KARYOS_ADMISSION_NOT_JOINED", ADMISSION_NOT_JOINED),
         ("KARYOS_ADMISSION_LOST_REQUIRED", ADMISSION_LOST_REQUIRED),
+        (
+            "KARYOS_ADMISSION_ENDPOINT_FAILED",
+            ADMISSION_ENDPOINT_FAILED,
+        ),
     ] {
         assert_eq!(defines[name], i64::from(code), "{name}");
     }
@@ -944,6 +950,7 @@ fn the_header_states_the_admission_constants() {
         (NetworkAdmission::Open, ADMISSION_OPEN),
         (NetworkAdmission::NotJoined, ADMISSION_NOT_JOINED),
         (NetworkAdmission::LostRequired, ADMISSION_LOST_REQUIRED),
+        (NetworkAdmission::EndpointFailed, ADMISSION_ENDPOINT_FAILED),
     ] {
         assert_eq!(state.code(), u64::from(code));
     }

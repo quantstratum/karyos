@@ -433,8 +433,8 @@ fn an_endpoint_that_fails_before_its_notice_keeps_the_pause() {
         net.failed_endpoints.push(FailedEndpoint {
             endpoint,
             error: EndpointError::Unknown(endpoint),
-            held: Some((row.bind, row.users)),
-            joined: row.groups.joined(),
+            held: Some((row.local, row.users)),
+            joined: row.groups.joined().map(|group| (row.bind, group)),
             replaced: false,
         });
         net.note_failed_controls(10_000_000);

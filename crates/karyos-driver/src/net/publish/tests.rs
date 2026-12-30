@@ -10,7 +10,7 @@
 )]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use karyos_protocol::channel::{Destination, Interface, Security, UdpConfig};
 use karyos_protocol::network::{Control, Datagram, classify};
@@ -3119,4 +3119,123 @@ fn schedule_stream_refuses_the_etf_route() {
             karyos_client::ClientError::InvalidSchedule { .. }
         ))
     ));
+}
+
+/// karyos#1571: `publication_admission` does not return `EndpointFailed` for a
+/// publication in `Refused` state even when its shared endpoint subsequently
+/// fails. The `state == Active` guard prevents misreporting the refusal as a
+/// failed endpoint.
+#[test]
+fn a_refused_publication_does_not_report_endpoint_failed_admission() {
+    use karyos_protocol::network::{Alias, Identity, TermParams};
+
+    let mut network = NetworkConfig {
+        threading: ThreadingMode::Shared,
+        ..NetworkConfig::default()
+    };
+    network.agents.publications = 2;
+    let mut driver = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(network),
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    // Pin data ports so endpoint resets fail permanently (occupy_ports_on_reset
+    // fills the same fixed address), making local_address None on the endpoint.
+    driver.net.as_mut().unwrap().pin_data_ports();
+    let socket = receiver();
+    let destination = Destination::Unicast(socket.local_addr().unwrap());
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let foreign = Alias {
+        session_id: 99,
+        stream_id: 99,
+    };
+    let endpoint = crate::agents::EndpointId(999);
+    let (outbound, _log) = crate::agents::data::testing::outbound(
+        endpoint,
+        foreign,
+        socket.local_addr().unwrap(),
+        term,
+        1,
+        false,
+    );
+    // Fill one sender slot with a foreign publication the conductor does not track.
+    driver
+        .net
+        .as_ref()
+        .unwrap()
+        .links()
+        .sender
+        .post(|reply| crate::agents::AgentCommand::AddPublication {
+            reply,
+            publication: crate::sessions::send::Publication {
+                endpoint,
+                alias: foreign,
+                identity: Identity {
+                    driver_id: [0, 0],
+                    registration_id: 999,
+                    incarnation: 1,
+                },
+                term,
+                lane_count: 1,
+            },
+            outbound,
+            guard: None,
+            roles: None,
+        })
+        .unwrap();
+    // Add a publication through the conductor; the sender table is full (2 entries, 1 used).
+    let first = driver
+        .add_network_publication(aggregate(10, 1), &channel(destination.clone()))
+        .unwrap();
+    until(&mut driver, |driver| {
+        driver.network_publication_state(&first) == Some(NetworkPublicationState::Active)
+    });
+    // The sender table is now full: the second publication is refused.
+    let refused = driver
+        .add_network_publication(aggregate(11, 1), &channel(destination.clone()))
+        .unwrap();
+    until(&mut driver, |driver| {
+        driver.network_publication_state(&refused) == Some(NetworkPublicationState::Refused)
+    });
+    // Both publications share the same endpoint (same destination + pin_data_ports).
+    // Reset it so local_address becomes None; then first reads EndpointFailed.
+    // Without the state == Active guard, refused would also read EndpointFailed.
+    {
+        let net = driver.net.as_mut().unwrap();
+        let endpoint = net
+            .publications
+            .iter()
+            .find(|entry| entry.registration == refused.registration())
+            .and_then(|entry| entry.paths().next())
+            .unwrap();
+        net.occupy_ports_on_reset();
+        let (endpoints, links) = net.endpoints_mut();
+        endpoints.reset(links, endpoint).unwrap();
+    }
+    // The reset timeout can exceed 0.6 s on a loaded macOS runner; use a
+    // wall-clock bound instead of a fixed iteration count (karyos#1571).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let _ = driver.do_work().unwrap();
+        if driver.network_publication_state(&first) == Some(NetworkPublicationState::EndpointFailed)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for EndpointFailed"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let net = driver.net.as_ref().unwrap();
+    let admission = net.publication_admission(refused.registration());
+    assert_ne!(
+        admission,
+        Some(karyos_protocol::cnc::NetworkAdmission::EndpointFailed),
+        "refused publication must not report EndpointFailed even after the endpoint fails"
+    );
 }
