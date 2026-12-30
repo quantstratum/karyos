@@ -581,6 +581,8 @@ fn nothing_leaves_after_the_lease_of_a_managed_guard() {
     use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedOutcome, ManagedRequest};
 
     let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
+    // A host that suspends the thread within a handoff would close the gate too.
+    a.config.managed_handoff_bound = 60_000 * MS;
     let guard = a.add_managed_guard("managed").unwrap();
     let id = |sequence| ManagedId {
         session: 1,
