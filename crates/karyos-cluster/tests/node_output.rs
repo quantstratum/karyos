@@ -25,13 +25,14 @@ use karyos_cluster::consensus::{AppendOutcome, Exhausted, LAN_DEDICATED, Message
 use karyos_cluster::custom::Message;
 use karyos_cluster::driver::{ConsensusCore as _, Limits, NodeId};
 use karyos_cluster::node::{Delivery, Outbox, TimedConfig, TimedMessage, TimedNode};
-use karyos_cluster::output::{Lost, NodeOutput, OutputSizes};
+use karyos_cluster::output::{ClientMessage, Lost, NodeOutput, OutputSizes};
 use karyos_cluster::peer_codec::{ForwardRegister, PeerMessage, encode_frame};
 use karyos_cluster::peer_codec::{
     FrameError, LARGEST_FRAME, LEAST_LARGEST_FRAME, MAX_ENTRIES, MAX_TAIL, Token,
 };
 use karyos_cluster::persistent::{
-    DeliverError, OutputTooSmall, PersistentConfig, PersistentNode, ReceiveError, Refused,
+    ClientError, DeliverError, OutputPart, OutputTooSmall, PersistentConfig, PersistentNode,
+    ReceiveError, Refused,
 };
 use karyos_cluster::service::{ClusteredService, ContainerConfig, Context};
 use karyos_cluster::snapshot::SnapshotConfig;
@@ -144,7 +145,6 @@ struct Server {
     other: NodeOutput,
     /// The frames of `output` that are on their way already.
     sent: usize,
-    clients: Outbox<TimedMessage>,
 }
 
 /// Three servers on a network that delivers at once. A server's output is
@@ -176,7 +176,6 @@ impl Net {
                     output: output(),
                     other: output(),
                     sent: 0,
-                    clients: Vec::new(),
                 }
             })
             .collect();
@@ -270,18 +269,16 @@ impl Net {
     fn give(&mut self, from: NodeId, to: NodeId, frame: &[u8]) -> Result<(), ReceiveError> {
         let to = self.server(to);
         to.node
-            .receive(server(from), frame, &mut to.output, &mut to.clients)
+            .receive(server(from), frame, &mut to.output)
+            .map(|_| ())
     }
 
     fn tick(&mut self) {
         self.now += MS;
         let now = self.now;
         for server in &mut self.servers {
-            server
-                .node
-                .tick(sample(now), &mut server.output, &mut server.clients)
-                .unwrap();
-            server.clients.clear();
+            let _ = server.node.tick(sample(now), &mut server.output).unwrap();
+            server.output.clear_clients();
         }
     }
 
@@ -313,14 +310,11 @@ impl Net {
         let command = vec![7; command];
         let before = self.entries(id);
         let to = self.server(id);
-        to.node
-            .deliver(
-                CLIENT,
-                Delivery::Request { request, command },
-                &mut to.output,
-                &mut to.clients,
-            )
+        let _ = to
+            .node
+            .request(request, Token([1; 16]), &command, &mut to.output)
             .unwrap();
+        to.output.clear_clients();
         assert_eq!(self.entries(id), before + 1);
     }
 
@@ -481,38 +475,34 @@ fn an_output_that_is_too_small_is_refused_by_each_call() {
     let root = Root::new();
     let mut node = create(&root.dir("1"), &config(1, LEAST_LARGEST_FRAME));
     let refused = OutputTooSmall {
+        part: OutputPart::Peers,
         bytes: least.peers - 1,
         least: least.peers,
     };
     let mut small = NodeOutput::try_new(OutputSizes {
         peers: least.peers - 1,
+        ..least
     })
     .unwrap();
-    let mut clients = Vec::new();
     for now in 0..100 {
-        assert_eq!(
-            node.tick(sample(now * MS), &mut small, &mut clients),
-            Err(refused)
-        );
+        assert_eq!(node.tick(sample(now * MS), &mut small), Err(refused));
     }
     assert_eq!(
-        node.receive(server(2), &[], &mut small, &mut clients),
+        node.receive(server(2), &[], &mut small),
         Err(ReceiveError::Output(refused))
     );
     assert_eq!(
-        node.deliver(CLIENT, Delivery::Register, &mut small, &mut clients),
-        Err(DeliverError::Output(refused))
+        node.register(u64::from(CLIENT), Token([1; 16]), &mut small),
+        Err(ClientError::Output(refused))
     );
     assert_eq!(node.refused(), Refused::default());
-    assert!(small.peers().next().is_none() && clients.is_empty());
+    assert!(small.peers().next().is_none() && small.clients().is_empty());
     // No time has passed: the next sample is the first.
     let mut output = NodeOutput::try_new(least).unwrap();
-    node.tick(sample(100 * MS), &mut output, &mut clients)
-        .unwrap();
+    let _ = node.tick(sample(100 * MS), &mut output).unwrap();
     assert!(output.peers().next().is_none());
     for now in 101..120 {
-        node.tick(sample(now * MS), &mut output, &mut clients)
-            .unwrap();
+        let _ = node.tick(sample(now * MS), &mut output).unwrap();
     }
     assert!(output.peers().next().is_some());
 }
@@ -671,7 +661,6 @@ fn a_refused_frame_changes_nothing_and_the_next_is_taken() {
     let root = Root::new();
     let mut node = create(&root.dir("1"), &config(1, LEAST_LARGEST_FRAME));
     let mut output = NodeOutput::try_new(config(1, LEAST_LARGEST_FRAME).output).unwrap();
-    let mut clients = Vec::new();
     let vote = |term| Message {
         core: CoreMessage::Vote {
             term,
@@ -700,7 +689,7 @@ fn a_refused_frame_changes_nothing_and_the_next_is_taken() {
     register.truncate(length);
     let mut seen = Refused::default();
     let mut receive = |seen_at: NodeId, frame: &[u8], expect: Refused| {
-        let result = node.receive(server(seen_at), frame, &mut output, &mut clients);
+        let result = node.receive(server(seen_at), frame, &mut output);
         assert_eq!(node.refused(), expect);
         assert!(result.is_err());
         result.unwrap_err()
@@ -735,11 +724,10 @@ fn a_refused_frame_changes_nothing_and_the_next_is_taken() {
     let _ = receive(2, &good[..20], seen);
     seen.unserved += 1;
     assert_eq!(receive(2, &register, seen), ReceiveError::Unserved);
-    assert!(output.peers().next().is_none() && clients.is_empty());
+    assert!(output.peers().next().is_none() && output.clients().is_empty());
     assert_eq!(node.node().core().unwrap().term(), 0);
 
-    node.receive(server(2), &good, &mut output, &mut clients)
-        .unwrap();
+    let _ = node.receive(server(2), &good, &mut output).unwrap();
     let mut answers = output.peers();
     let (to, answer) = answers.next().unwrap();
     assert_eq!(to, server(2));
@@ -753,9 +741,14 @@ fn a_refused_frame_changes_nothing_and_the_next_is_taken() {
     assert!(answers.next().is_none());
     assert_eq!(node.refused(), seen);
     // A core's message as a value is not taken any more.
+    let value = ClientMessage {
+        client: u64::from(CLIENT),
+        token: Token([1; 16]),
+        message: Delivery::Core(vote(2)),
+    };
     assert_eq!(
-        node.deliver(2, Delivery::Core(vote(2)), &mut output, &mut clients),
-        Err(DeliverError::Core)
+        node.deliver(server(2), value, &mut output),
+        Err(DeliverError::Unserved)
     );
     assert_eq!(node.node().core().unwrap().term(), 1);
 }
@@ -774,9 +767,7 @@ fn other_clusters_are_reported_once_and_at_most_64() {
             for (seen, again) in [(2, false), (2, true), (3, false), (3, true)] {
                 let received = ClusterId([other + 100; 32]);
                 frame[8..40].copy_from_slice(&received.0);
-                let refused = node
-                    .receive(server(seen), &frame, &mut output, &mut Vec::new())
-                    .unwrap_err();
+                let refused = node.receive(server(seen), &frame, &mut output).unwrap_err();
                 let first = round == 0 && other < 32 && !again;
                 reports += u32::from(first);
                 assert_eq!(
@@ -853,8 +844,7 @@ fn a_node_without_a_next_term_stays_a_follower() {
         assert_eq!(node.exhausted(), exhausted);
         output.clear_peers();
         for now in 0..100 {
-            node.tick(sample(now * MS), &mut output, &mut Vec::new())
-                .unwrap();
+            let _ = node.tick(sample(now * MS), &mut output).unwrap();
         }
         assert!(node.node().is_up());
         assert_eq!(output.peers().next().is_none(), exhausted.is_some());
@@ -889,7 +879,6 @@ fn late_copy(grows: bool) {
     let config = config(1, LEAST_LARGEST_FRAME);
     let mut node = create(&root.dir("1"), &config);
     let mut output = NodeOutput::try_new(config.output).unwrap();
-    let mut clients = Vec::new();
     // What each append to server 2 has: its previous index, its entries and
     // its epoch.
     let sent = |output: &NodeOutput| -> Vec<(u64, u64, u64)> {
@@ -911,8 +900,7 @@ fn late_copy(grows: bool) {
         frame(2, &Message { core, entries })
     };
     for now in 0..1_000 {
-        node.tick(sample(now * MS), &mut output, &mut clients)
-            .unwrap();
+        let _ = node.tick(sample(now * MS), &mut output).unwrap();
         for _ in 0..2 {
             let asked: Vec<Vec<u8>> = output
                 .peers()
@@ -936,8 +924,7 @@ fn late_copy(grows: bool) {
                 output.clear_peers();
             }
             for frame in asked {
-                node.receive(server(2), &frame, &mut output, &mut clients)
-                    .unwrap();
+                let _ = node.receive(server(2), &frame, &mut output).unwrap();
             }
         }
         if node.node().core().unwrap().leads() {
@@ -954,77 +941,63 @@ fn late_copy(grows: bool) {
     };
     let propose = |node: &mut Node, output: &mut NodeOutput, command| {
         let request = Request::new(u64::from(CLIENT), 1, 1, 0);
-        let command = vec![7; command];
-        let message = Delivery::Request { request, command };
-        node.deliver(CLIENT, message, output, &mut Vec::new())
+        let _ = node
+            .request(request, Token([1; 16]), &vec![7; command], output)
             .unwrap();
     };
-    node.tick(sample(2_000 * MS), &mut output, &mut clients)
-        .unwrap();
+    let _ = node.tick(sample(2_000 * MS), &mut output).unwrap();
     let epoch = sent(&output).last().unwrap().2;
     let accepted = |index| AppendOutcome::Accepted { index };
-    node.receive(
-        server(2),
-        &answer(accepted(1), epoch),
-        &mut output,
-        &mut clients,
-    )
-    .unwrap();
+    let _ = node
+        .receive(server(2), &answer(accepted(1), epoch), &mut output)
+        .unwrap();
+    // Entry 2 has the session bounds, which are proposed at once.
+    let _ = node
+        .receive(server(2), &answer(accepted(2), epoch), &mut output)
+        .unwrap();
     output.clear_peers();
-    // Entry 3 takes the share, so the two cannot leave again.
+    // Entry 4 takes the share, so the two cannot leave again.
     propose(&mut node, &mut output, 20);
     propose(
         &mut node,
         &mut output,
         karyos_cluster::service::MAX_COMMAND - 400,
     );
-    assert_eq!(sent(&output), [(1, 1, epoch), (2, 1, epoch)]);
-    let refused = AppendOutcome::Rejected { probe: 3, hint: 1 };
-    node.receive(
-        server(2),
-        &answer(refused, epoch),
-        &mut output,
-        &mut clients,
-    )
-    .unwrap();
+    assert_eq!(sent(&output), [(2, 1, epoch), (3, 1, epoch)]);
+    let refused = AppendOutcome::Rejected { probe: 3, hint: 2 };
+    let _ = node
+        .receive(server(2), &answer(refused, epoch), &mut output)
+        .unwrap();
     let again = sent(&output).last().unwrap().2;
     assert_ne!(again, epoch);
     assert!(node.lost(server(2)).unwrap().appends > 0);
     output.clear_peers();
     if grows {
-        // Entry 4 has room, and does not leave: 2 and 3 did not.
+        // Entry 5 has room, and does not leave: 3 and 4 did not.
         propose(&mut node, &mut output, 20);
-        assert_eq!(sent(&output), [(3, 0, again)]);
+        assert_eq!(sent(&output), [(4, 0, again)]);
         output.clear_peers();
     }
-    // The first copies of 2 and 3 arrive, of the epoch before.
-    node.receive(
-        server(2),
-        &answer(accepted(3), epoch),
-        &mut output,
-        &mut clients,
-    )
-    .unwrap();
+    // The first copies of 3 and 4 arrive, of the epoch before.
+    let _ = node
+        .receive(server(2), &answer(accepted(4), epoch), &mut output)
+        .unwrap();
     output.clear_peers();
     propose(&mut node, &mut output, 20);
     if !grows {
-        assert_eq!(sent(&output), [(3, 1, again)]);
+        assert_eq!(sent(&output), [(4, 1, again)]);
         return;
     }
-    // Entry 5 does not leave either.
-    assert_eq!(sent(&output), [(4, 0, again)]);
+    // Entry 6 does not leave either.
+    assert_eq!(sent(&output), [(5, 0, again)]);
     output.clear_peers();
-    let refused = AppendOutcome::Rejected { probe: 4, hint: 3 };
-    node.receive(
-        server(2),
-        &answer(refused, again),
-        &mut output,
-        &mut clients,
-    )
-    .unwrap();
+    let refused = AppendOutcome::Rejected { probe: 5, hint: 4 };
+    let _ = node
+        .receive(server(2), &answer(refused, again), &mut output)
+        .unwrap();
     let sent = sent(&output);
     assert!(
-        matches!(sent[..], [(3, 2, last)] if last != again),
+        matches!(sent[..], [(4, 2, last)] if last != again),
         "{sent:?}"
     );
 }

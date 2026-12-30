@@ -513,7 +513,7 @@ fn a_leader_whose_disk_fails_answers_all_that_it_took() {
             most = most.max(taken);
             // The close has nothing more to say.
             let mut out = Vec::new();
-            let _ = node.close(&mut out);
+            let _ = node.close_values(&mut out);
             assert!(out.is_empty(), "operation {more}: {out:?}");
         }
     }
@@ -585,7 +585,7 @@ fn a_leader_that_closes_answers_all_that_it_took() {
             continue;
         }
         out.clear();
-        match node.close(&mut out) {
+        match node.close_values(&mut out) {
             Ok(()) => closed += 1,
             Err(_) => failed += 1,
         }
@@ -676,8 +676,8 @@ fn a_frame_in_the_output_speaks_of_what_is_durable() {
         let mut before: Vec<(u32, Vec<u8>)> = Vec::new();
         for (from, message) in &script {
             let frame = frames::frame(*from, message);
-            let taken = node.receive(frames::server(*from), &frame, &mut output, &mut Vec::new());
-            assert_eq!(taken, Ok(()));
+            let taken = node.receive(frames::server(*from), &frame, &mut output);
+            assert!(taken.is_ok(), "{taken:?}");
             let now: Vec<(u32, Vec<u8>)> = output
                 .peers()
                 .map(|(to, frame)| (to.get(), frame.to_vec()))

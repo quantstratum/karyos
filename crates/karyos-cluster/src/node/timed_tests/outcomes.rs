@@ -1,0 +1,1164 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! One outcome for all that a node with an output took, whatever room its
+//! caller leaves (ADR-0152 section 5, karyos#1717): server 1 of three, whose
+//! others are played by the test.
+
+use super::*;
+use crate::backlog::Pressure;
+use crate::cluster_identity::ClusterId;
+use crate::consensus::AppendOutcome;
+use crate::node::NodeFault;
+use crate::output::{ClientMessage, LEAST_CLIENTS, NodeOutput, OutputSizes};
+use crate::peer_codec::{
+    AppendEntry, AppendHead, AppendReply, MAX_TAIL, PeerMessage, PreVoteReply, ServerId, Token,
+    VoteReply, decode_frame, encode_append_frame, encode_frame,
+};
+use crate::persistent::{
+    ClientError, DeliverError, Left, NotTaken, PersistentConfig, PersistentError, PersistentNode,
+    ReceiveError,
+};
+use crate::service::{MAX_COMMAND, SessionBounds};
+
+const CLUSTER: ClusterId = ClusterId([7; 32]);
+/// A client whose number is no server's anywhere.
+const OWN: u64 = 1 << 40;
+/// The longest reply there is, which fills the least room of the clients.
+const LONGEST: usize = MAX_TAIL;
+/// The room of an unknown outcome of a request.
+const UNKNOWN: usize = 83;
+
+/// Its reply has as many bytes as its command says.
+#[derive(Debug, Clone, Default)]
+struct Echo {
+    commands: usize,
+}
+
+impl ClusteredService for Echo {
+    fn on_command(
+        &mut self,
+        _: &mut Context<'_>,
+        _: u64,
+        command: &[u8],
+        reply: &mut [u8],
+    ) -> Option<usize> {
+        self.commands += 1;
+        let length = usize::try_from(u32::from_le_bytes(command[..4].try_into().unwrap())).unwrap();
+        reply[..length].fill(9);
+        Some(length)
+    }
+
+    fn on_timer(&mut self, _: &mut Context<'_>, _: u64) {}
+
+    fn on_configuration(&mut self, _: &mut Context<'_>, _: &[u8]) {}
+}
+
+fn server(id: NodeId) -> ServerId {
+    ServerId::new(id).unwrap()
+}
+
+fn token(number: u64) -> Token {
+    Token((u128::from(number) << 64 | 0xabcd).to_le_bytes())
+}
+
+/// Server 1, with the least output and room for the longest reply.
+fn settings(largest_frame: usize, reply: usize) -> PersistentConfig {
+    let container = ContainerConfig::default().with_dedup(
+        DedupConfig::default()
+            .with_sessions(3)
+            .with_window(8)
+            .with_response_bytes(u32::try_from(reply).unwrap()),
+    );
+    PersistentConfig {
+        id: 1,
+        voters: vec![1, 2, 3],
+        identity: CLUSTER,
+        geometry: geometry(),
+        timed: TimedConfig {
+            profile: SAME_HOST,
+            limits: Limits::W2,
+            largest_frame,
+            container,
+            backlog: BacklogLimits::of(&container),
+        },
+        snapshots: SnapshotConfig::default().with_every_entries(1 << 40),
+        part_bytes: 64,
+        parts: 1,
+        output: OutputSizes::least(3, largest_frame).unwrap(),
+    }
+}
+
+type Echoes = PersistentNode<Echo, Faulty>;
+
+struct One {
+    node: Echoes,
+    output: NodeOutput,
+    /// The frames of the output that the others have seen.
+    seen: usize,
+    now: u64,
+    /// What each of the others has of the leader's log, by its number.
+    last: [u64; 4],
+    /// They say that they have no entry above this one.
+    cap: u64,
+    clients: Vec<ClientMessage>,
+    shared: Vec<(ServerId, ClientMessage)>,
+    config: PersistentConfig,
+    disk: Faulty,
+    root: Root,
+}
+
+impl One {
+    fn new(config: PersistentConfig) -> Self {
+        let (root, disk) = (Root::new(), Faulty::new());
+        let node =
+            PersistentNode::create((disk.clone(), &root.server(1)), Echo::default(), &config)
+                .unwrap();
+        Self {
+            node,
+            output: NodeOutput::try_new(config.output).unwrap(),
+            seen: 0,
+            now: 0,
+            last: [0; 4],
+            cap: u64::MAX,
+            clients: Vec::new(),
+            shared: Vec::new(),
+            config,
+            disk,
+            root,
+        }
+    }
+
+    /// A leader with a session of [`OWN`]: its epoch.
+    fn leader() -> (Self, u64) {
+        Self::leader_of(settings(LARGEST_FRAME, LONGEST))
+    }
+
+    fn leader_of(config: PersistentConfig) -> (Self, u64) {
+        let mut one = Self::new(config);
+        one.elect();
+        let epoch = one.session();
+        (one, epoch)
+    }
+
+    fn session(&mut self) -> u64 {
+        let _ = self.node.register(OWN, token(0), &mut self.output).unwrap();
+        self.run(5);
+        self.clear_clients();
+        let got = self.clients.pop().unwrap();
+        assert_eq!((got.client, got.token), (OWN, token(0)));
+        match got.message {
+            Delivery::Registered { epoch } => epoch,
+            other => panic!("not registered: {other:?}"),
+        }
+    }
+
+    fn core(&self) -> &Custom {
+        self.node.node().core().unwrap()
+    }
+
+    fn leads(&self) -> bool {
+        self.core().leads()
+    }
+
+    fn last_index(&self) -> u64 {
+        self.core().received().unwrap()
+    }
+
+    fn commands(&self) -> usize {
+        self.node.node().container().service().commands
+    }
+
+    fn applied(&self) -> u64 {
+        self.node.node().container().applied().unwrap()
+    }
+
+    fn tick(&mut self) -> Left {
+        self.now += MS;
+        let sample = ClockSample {
+            monotonic_ns: self.now,
+            event_time_ns: EPOCH + self.now,
+        };
+        self.node.tick(sample, &mut self.output).unwrap()
+    }
+
+    fn receive(&mut self, from: NodeId, message: &PeerMessage<'_>) {
+        let mut frame = [0; 256];
+        let length = encode_frame(CLUSTER, server(from), message, &mut frame).unwrap();
+        let _ = self
+            .node
+            .receive(server(from), &frame[..length], &mut self.output)
+            .unwrap();
+    }
+
+    /// What server `from` answers to `frame`.
+    fn answer(&mut self, from: NodeId, frame: &[u8]) -> Option<PeerMessage<'static>> {
+        Some(match decode_frame(CLUSTER, server(1), frame).unwrap() {
+            PeerMessage::PreVote(asked) => PeerMessage::PreVoteReply(PreVoteReply {
+                term: asked.term,
+                round: asked.round,
+                granted: true,
+            }),
+            PeerMessage::Vote(asked) => PeerMessage::VoteReply(VoteReply {
+                term: asked.term,
+                granted: true,
+            }),
+            PeerMessage::Append(append) => {
+                let (head, cap) = (append.head, self.cap);
+                let last = &mut self.last[from as usize];
+                let outcome = if head.prev_index > *last {
+                    AppendOutcome::Rejected {
+                        probe: head.prev_index,
+                        hint: *last,
+                    }
+                } else {
+                    let index = (head.prev_index + append.entries.len() as u64).min(cap);
+                    *last = (*last).max(index);
+                    AppendOutcome::Accepted { index }
+                };
+                PeerMessage::AppendReply(AppendReply {
+                    term: head.term,
+                    epoch: head.epoch,
+                    outcome,
+                })
+            }
+            _ => return None,
+        })
+    }
+
+    /// The others answer until there is nothing new. Nothing is cleared.
+    fn exchange(&mut self) {
+        while self.exchange_once() {}
+    }
+
+    /// The others answer what they have not seen, if there is any.
+    fn exchange_once(&mut self) -> bool {
+        let new = self.unseen();
+        let found = !new.is_empty();
+        for (to, frame) in new {
+            if let Some(answer) = self.answer(to, &frame) {
+                self.receive(to, &answer);
+            }
+        }
+        found
+    }
+
+    /// The frames that the others have not seen, which they now have.
+    fn unseen(&mut self) -> Vec<(NodeId, Vec<u8>)> {
+        let new: Vec<(NodeId, Vec<u8>)> = self
+            .output
+            .peers()
+            .skip(self.seen)
+            .map(|(to, frame)| (to.get(), frame.to_vec()))
+            .collect();
+        self.seen += new.len();
+        new
+    }
+
+    /// Ticks, with the frames taken and what is the clients' left there.
+    fn run(&mut self, ticks: u64) {
+        for _ in 0..ticks {
+            let _ = self.tick();
+            self.exchange();
+            if self.output.shared().is_empty() {
+                self.clear_peers();
+            }
+        }
+    }
+
+    fn elect(&mut self) {
+        for _ in 0..5_000 {
+            if self.leads() {
+                self.run(5);
+                return;
+            }
+            let _ = self.tick();
+            self.exchange();
+            self.clear_peers();
+        }
+        panic!("it does not lead");
+    }
+
+    fn clear_clients(&mut self) {
+        self.clients.extend_from_slice(self.output.clients());
+        self.output.clear_clients();
+    }
+
+    fn clear_peers(&mut self) {
+        self.shared.extend_from_slice(self.output.shared());
+        self.output.clear_peers();
+        self.seen = 0;
+    }
+
+    fn request(&mut self, epoch: u64, sequence: u64, reply: usize) -> Result<Left, ClientError> {
+        let command = u32::try_from(reply).unwrap().to_le_bytes();
+        let request = Request::new(OWN, epoch, sequence, 0);
+        self.node
+            .request(request, token(sequence), &command, &mut self.output)
+    }
+
+    /// The same by a client of server 3.
+    fn forwarded(&mut self, epoch: u64, sequence: u64, reply: usize) -> Left {
+        let command = u32::try_from(reply).unwrap().to_le_bytes().to_vec();
+        let request = Request::new(OWN, epoch, sequence, 0);
+        let message = ClientMessage {
+            client: OWN,
+            token: token(sequence),
+            message: Delivery::Request { request, command },
+        };
+        self.node
+            .deliver(server(3), message, &mut self.output)
+            .unwrap()
+    }
+
+    /// Server 2 leads in the next term. Its log is this one's up to `prev`,
+    /// and then has `payloads`; it commits up to `commit`.
+    fn deposed(&mut self, prev: u64, payloads: &[&[u8]], commit: u64) {
+        let term = self.core().term() + 1;
+        let prev_term = {
+            let (_, log) = self.node.node().running.as_ref().unwrap();
+            log.term(prev).unwrap_or(0)
+        };
+        let head = AppendHead {
+            term,
+            prev_index: prev,
+            prev_term,
+            commit,
+            epoch: 1,
+        };
+        let entries = payloads.iter().map(|payload| AppendEntry {
+            term,
+            event_time: EPOCH + self.now,
+            payload,
+        });
+        let mut frame = vec![0; LARGEST_FRAME];
+        let length = encode_append_frame(CLUSTER, server(2), &head, entries, &mut frame).unwrap();
+        let _ = self
+            .node
+            .receive(server(2), &frame[..length], &mut self.output)
+            .unwrap();
+        self.last = [prev + payloads.len() as u64; 4];
+    }
+}
+
+/// The sequence of each answer, and what it says: the length of a reply, or
+/// `None` for an unknown outcome. Each with its client and its token.
+fn told(messages: &[ClientMessage]) -> Vec<(u64, Option<usize>)> {
+    messages
+        .iter()
+        .map(|got| match &got.message {
+            Delivery::Answer { request, answer } => {
+                assert_eq!((got.client, got.token), (OWN, token(request.sequence)));
+                assert_eq!(request.client, OWN);
+                let reply = match answer {
+                    Answer::Applied(reply) => Some(reply.len()),
+                    Answer::Unknown => None,
+                    other => panic!("{other:?}"),
+                };
+                (request.sequence, reply)
+            }
+            other => panic!("not an answer: {other:?}"),
+        })
+        .collect()
+}
+
+fn through_three(messages: &[(ServerId, ClientMessage)]) -> Vec<(u64, Option<usize>)> {
+    let messages: Vec<ClientMessage> = messages
+        .iter()
+        .map(|(to, message)| {
+            assert_eq!(*to, server(3));
+            message.clone()
+        })
+        .collect();
+    told(&messages)
+}
+
+/// An output whose room for clients has `free` bytes left.
+fn filled(free: usize) -> NodeOutput {
+    let (mut one, epoch) = One::leader();
+    let _ = one.request(epoch, 0, LONGEST - free).unwrap();
+    one.exchange();
+    assert_eq!(told(one.output.clients()), [(0, Some(LONGEST - free))]);
+    one.output.clear_peers();
+    one.output
+}
+
+/// The clients' part is full and nobody clears it. The leader stays in
+/// office, takes and commits requests, and changes nothing at the entry
+/// whose answer has no room nor after it: it does not even read it. Each clear
+/// brings what fits, and in the end all is answered once.
+#[test]
+fn an_answer_without_room_waits_in_the_log() {
+    let (mut one, epoch) = One::leader();
+    for (sequence, reply) in [(0, LONGEST), (1, LONGEST), (2, 1), (3, 0)] {
+        let _ = one.request(epoch, sequence, reply).unwrap();
+        one.exchange();
+    }
+    let applied = one.applied();
+    assert_eq!((one.commands(), applied), (1, one.last_index() - 3));
+    let own = one.node.node().gate.as_ref().unwrap().own();
+    let waiting = Left {
+        entries: 3,
+        outcomes: 0,
+        peers_full: false,
+        clients_full: true,
+    };
+    one.disk.left.store(0, Ordering::Relaxed);
+    let mut beats = 0;
+    for _ in 0..500 {
+        one.output.clear_peers();
+        one.seen = 0;
+        assert_eq!(one.tick(), waiting);
+        beats += one.output.peers().count();
+        one.exchange();
+    }
+    assert!(beats > 20, "{beats}");
+    // Nothing was read.
+    assert_eq!(one.disk.left.swap(u64::MAX, Ordering::Relaxed), 0);
+    let committed = one.core().committed().unwrap();
+    let _ = one.request(epoch, 4, 2).unwrap();
+    one.exchange();
+    assert_eq!(one.core().committed(), Some(committed + 1));
+    assert!(one.leads());
+    assert_eq!((one.commands(), one.applied()), (1, applied));
+    assert_eq!(one.node.node().gate.as_ref().unwrap().own(), own);
+    assert_eq!(one.node.node().pending.len(), 4);
+    assert_eq!(one.node.left().entries, 4);
+
+    let mut expected = vec![(0, Some(LONGEST))];
+    one.clear_clients();
+    assert_eq!(told(&one.clients), expected);
+    // Each may have the longest reply until it has applied, so each clear
+    // brings one.
+    for (sequence, reply) in [(1, LONGEST), (2, 1), (3, 0), (4, 2)] {
+        let left = one.tick();
+        assert_eq!(left.entries, 4 - sequence);
+        assert_eq!(left.clients_full, sequence < 4);
+        expected.push((sequence, Some(reply)));
+        one.clear_clients();
+        assert_eq!(told(&one.clients), expected);
+    }
+    one.run(20);
+    assert!(one.output.clients().is_empty());
+}
+
+/// Two leaderships end before the first unknown outcome is handed out. A
+/// request of the third has a lower index than one of those, and is answered
+/// after them with what became of it.
+#[test]
+fn unknown_outcomes_of_two_leaderships_leave_a_later_request_alone() {
+    let (mut one, epoch) = One::leader();
+    let _ = one.request(epoch, 0, LONGEST).unwrap();
+    one.exchange();
+    // Up to here all of them have the same.
+    let shared = one.last_index();
+    one.cap = shared;
+    for (term, sequences) in [(0, 1..=4), (1, 5..=5)] {
+        for sequence in sequences {
+            let _ = one.request(epoch, sequence, 0).unwrap();
+        }
+        assert_eq!(one.last_index(), shared + 4 - term);
+        one.deposed(shared, &[&[]], shared);
+        assert!(!one.leads());
+        if term == 1 {
+            one.cap = u64::MAX;
+        }
+        one.elect();
+    }
+    let left = one.node.left();
+    assert_eq!((left.outcomes, left.clients_full), (5, true));
+    assert_eq!(told(one.output.clients()), [(0, Some(LONGEST))]);
+    let _ = one.request(epoch, 6, 3).unwrap();
+    assert_eq!(one.last_index(), shared + 3);
+    one.exchange();
+    // It has applied nowhere: the unknown outcomes go first.
+    assert_eq!(one.commands(), 1);
+    one.clear_clients();
+    // They go in one call, and the entry has no room for its longest answer
+    // beside them.
+    let waits = Left {
+        entries: 1,
+        outcomes: 0,
+        peers_full: false,
+        clients_full: true,
+    };
+    assert_eq!(one.tick(), waits);
+    one.clear_clients();
+    assert_eq!(one.tick(), Left::default());
+    one.run(20);
+    one.clear_clients();
+    let unknown = (1..=5).map(|sequence| (sequence, None));
+    let expected: Vec<_> = [(0, Some(LONGEST))]
+        .into_iter()
+        .chain(unknown)
+        .chain([(6, Some(3))])
+        .collect();
+    assert_eq!(told(&one.clients), expected);
+}
+
+/// The clients' part is full, and unknown outcomes go through a server; then
+/// the other way round.
+#[test]
+fn a_full_part_holds_up_nothing_of_the_other() {
+    let (mut one, epoch) = One::leader();
+    let _ = one.request(epoch, 0, LONGEST).unwrap();
+    one.exchange();
+    one.cap = one.last_index();
+    let _ = one.request(epoch, 1, 0).unwrap();
+    let _ = one.forwarded(epoch, 2, 0);
+    one.deposed(one.cap, &[], one.cap);
+    assert_eq!(through_three(one.output.shared()), [(2, None)]);
+    assert_eq!(told(one.output.clients()), [(0, Some(LONGEST))]);
+    let left = Left {
+        entries: 0,
+        outcomes: 1,
+        peers_full: false,
+        clients_full: true,
+    };
+    assert_eq!(one.node.left(), left);
+
+    let (mut one, epoch) = One::leader();
+    let _ = one.forwarded(epoch, 0, LONGEST);
+    one.exchange();
+    one.cap = one.last_index();
+    // 1,517 bytes are left, and an unknown outcome takes 131.
+    for sequence in 1..=12 {
+        let _ = one.forwarded(epoch, sequence, 0);
+    }
+    let _ = one.request(epoch, 13, 0).unwrap();
+    one.deposed(one.cap, &[], one.cap);
+    assert_eq!(told(one.output.clients()), [(13, None)]);
+    let mut expected = vec![(0, Some(LONGEST))];
+    expected.extend((1..=11).map(|sequence| (sequence, None)));
+    assert_eq!(through_three(one.output.shared()), expected);
+    let left = Left {
+        entries: 0,
+        outcomes: 1,
+        peers_full: true,
+        clients_full: false,
+    };
+    assert_eq!(one.node.left(), left);
+    one.clear_peers();
+    assert_eq!(one.tick(), Left::default());
+    assert_eq!(through_three(one.output.shared()), [(12, None)]);
+}
+
+/// Another server forwards requests that are refused, without end. A refusal
+/// takes no room that the answer of an entry waits for: that goes after one
+/// clear, in the same call. A refusal without room is counted.
+#[test]
+fn refusals_do_not_keep_an_answer_waiting() {
+    let mut config = settings(LARGEST_FRAME, LONGEST);
+    config.timed.backlog.unapplied_entries = 1;
+    let (mut one, epoch) = One::leader_of(config);
+    for sequence in [0, 1] {
+        let _ = one.forwarded(epoch, sequence, LONGEST);
+        one.exchange();
+    }
+    assert!(one.node.left().peers_full);
+    for refused in 1..=20 {
+        let _ = one.forwarded(epoch, 2, 0);
+        assert_eq!(one.node.unanswered(), refused);
+    }
+    assert_eq!(through_three(one.output.shared()), [(0, Some(LONGEST))]);
+    one.clear_peers();
+    let left = one.forwarded(epoch, 2, 0);
+    assert_eq!((left, one.node.unanswered()), (Left::default(), 21));
+    assert_eq!(through_three(one.output.shared()), [(1, Some(LONGEST))]);
+    // Nothing waits, so it is taken, and the next one is refused and told.
+    one.cap = one.last_index();
+    let _ = one.forwarded(epoch, 2, 0);
+    let _ = one.forwarded(epoch, 3, 0);
+    let (to, told) = one.output.shared().last().unwrap().clone();
+    let expected = ClientMessage {
+        client: OWN,
+        token: token(3),
+        message: Delivery::Backpressure(Pressure::UnappliedEntries),
+    };
+    assert_eq!((to, told), (server(3), expected));
+    assert_eq!(one.node.unanswered(), 21);
+}
+
+/// A leader without the session bounds in its log that took a request and a
+/// registration of its own client and of server 3's: two wait in the log
+/// and two for the bounds. Its output is `output`.
+fn owing(output: NodeOutput) -> One {
+    let mut one = One::new(settings(LARGEST_FRAME, LONGEST));
+    one.cap = 1;
+    one.elect();
+    assert_eq!((one.applied(), one.last_index()), (1, 2));
+    one.output = output;
+    one.seen = 0;
+    let _ = one.request(1, 1, 0).unwrap();
+    let _ = one.forwarded(1, 2, 0);
+    let _ = one.node.register(OWN, token(3), &mut one.output).unwrap();
+    let register = ClientMessage {
+        client: OWN,
+        token: token(4),
+        message: Delivery::Register,
+    };
+    let left = one
+        .node
+        .deliver(server(3), register, &mut one.output)
+        .unwrap();
+    assert_eq!(left, Left::default());
+    assert_eq!(one.node.node().held_registrations(), 2);
+    one
+}
+
+/// What [`owing`] owes to its own client, but for what more it took.
+fn owed(messages: &[ClientMessage], tokens: &[u64]) {
+    let got: Vec<Token> = messages.iter().map(|got| got.token).collect();
+    let expected: Vec<Token> = tokens.iter().map(|&number| token(number)).collect();
+    assert_eq!(got, expected);
+    for got in messages {
+        assert_eq!(got.client, OWN);
+        assert!(
+            matches!(
+                got.message,
+                Delivery::RegisterUnknown
+                    | Delivery::Answer {
+                        answer: Answer::Unknown,
+                        ..
+                    }
+            ),
+            "{got:?}"
+        );
+    }
+}
+
+/// A write that fails, with the clients' part full: all that was taken is
+/// unknown, once, the request of the call that fails too, and later calls
+/// hand it out.
+#[test]
+fn a_node_whose_disk_fails_hands_out_what_it_owes_later() {
+    let mut one = owing(filled(0));
+    one.disk.full.store(true, Ordering::Relaxed);
+    let left = one.request(1, 5, 0).unwrap();
+    assert!(matches!(one.node.stopped(), Some(NodeFault::Storage(_))));
+    assert_eq!(
+        left,
+        Left {
+            entries: 0,
+            outcomes: 3,
+            peers_full: false,
+            clients_full: true,
+        }
+    );
+    let shared: Vec<ClientMessage> = one
+        .output
+        .shared()
+        .iter()
+        .map(|(_, message)| message.clone())
+        .collect();
+    owed(&shared, &[2, 4]);
+    assert_eq!(one.tick(), left);
+    assert_eq!(
+        one.request(1, 6, 0),
+        Err(ClientError::NotTaken(NotTaken::Down))
+    );
+    one.output.clear_clients();
+    // Every call hands out, also one that takes nothing.
+    assert_eq!(
+        one.node.receive(server(2), &[], &mut one.output),
+        Err(ReceiveError::Down)
+    );
+    assert_eq!(one.node.left(), Left::default());
+    assert_eq!(one.tick(), Left::default());
+    owed(one.output.clients(), &[1, 5, 3]);
+    let mut closing = one.node.close();
+    one.output.clear_clients();
+    assert_eq!(closing.drain(&mut one.output), Left::default());
+    assert!(one.output.clients().is_empty());
+    closing.finish().unwrap();
+}
+
+/// A container that stops at an entry, with the clients' part full.
+#[test]
+fn a_container_that_stops_leaves_unknown_outcomes() {
+    let (mut one, epoch) = One::leader();
+    let _ = one.request(epoch, 0, LONGEST).unwrap();
+    one.exchange();
+    let last = one.last_index();
+    // No message of the log.
+    one.deposed(last, &[&[0xff; 24]], last);
+    one.cap = last;
+    one.elect();
+    for sequence in [1, 2] {
+        let _ = one.request(epoch, sequence, 0).unwrap();
+    }
+    assert_eq!(one.node.left().outcomes, 0);
+    one.cap = u64::MAX;
+    one.last = [last; 4];
+    one.run(30);
+    assert!(one.node.node().halted().is_some());
+    assert_eq!((one.node.left().outcomes, one.commands()), (2, 1));
+    assert!(one.leads());
+    assert_eq!(
+        one.request(epoch, 3, 0),
+        Err(ClientError::NotTaken(NotTaken::NotLeader { leader: None }))
+    );
+    one.clear_clients();
+    one.run(3);
+    one.clear_clients();
+    assert_eq!(
+        told(&one.clients),
+        [(0, Some(LONGEST)), (1, None), (2, None)]
+    );
+}
+
+/// A closed node gives the directory back at once and what it owes as there
+/// is room, each once, also when the log does not close.
+#[test]
+fn a_closed_node_hands_out_what_it_owes_as_there_is_room() {
+    for fails in [false, true] {
+        let mut one = owing(filled(UNKNOWN));
+        let _ = one.request(1, 5, 0).unwrap();
+        one.disk.full.store(fails, Ordering::Relaxed);
+        let mut closing = one.node.close();
+        one.disk.full.store(false, Ordering::Relaxed);
+        // Another node has the directory while this one still answers.
+        let open = PersistentNode::open(
+            (one.disk.clone(), &one.root.server(1)),
+            Echo::default(),
+            &one.config,
+        );
+        assert!(open.is_ok());
+        let left = |outcomes| Left {
+            entries: 0,
+            outcomes,
+            peers_full: false,
+            clients_full: outcomes > 0,
+        };
+        assert_eq!(closing.drain(&mut one.output), left(2));
+        assert_eq!(closing.drain(&mut one.output), left(2));
+        owed(&one.output.clients()[1..], &[1]);
+        let shared: Vec<ClientMessage> = one
+            .output
+            .shared()
+            .iter()
+            .map(|(_, message)| message.clone())
+            .collect();
+        owed(&shared, &[2, 4]);
+        one.output.clear_clients();
+        one.output.clear_peers();
+        for _ in 0..2 {
+            assert_eq!(closing.drain(&mut one.output), left(0));
+            owed(one.output.clients(), &[5, 3]);
+        }
+        assert!(one.output.shared().is_empty());
+        assert_eq!(closing.finish().is_err(), fails);
+    }
+}
+
+/// The session bounds are in the log when the call returns in which the entry
+/// that opened the term applied, so nothing that comes later goes before
+/// them. A registration that was held for them ends.
+#[test]
+fn the_session_bounds_are_the_second_entry_of_a_log() {
+    let mut config = settings(LARGEST_FRAME, 16);
+    config.timed.limits.queue = 1;
+    let mut one = One::new(config);
+    let mut last = None;
+    for _ in 0..5_000 {
+        let _ = one.tick();
+        loop {
+            let new = one.unseen();
+            if new.is_empty() {
+                break;
+            }
+            for (to, frame) in new {
+                let Some(answer) = one.answer(to, &frame) else {
+                    continue;
+                };
+                if one.leads() && one.node.node().held_registrations() == 0 && last.is_none() {
+                    let _ = one.node.register(OWN, token(1), &mut one.output).unwrap();
+                    assert_eq!(one.node.node().held_registrations(), 1);
+                }
+                one.receive(to, &answer);
+                if last.is_none() && one.node.node().container().applied() == Some(1) {
+                    last = Some(one.last_index());
+                }
+            }
+        }
+        one.clear_peers();
+        if last.is_some() {
+            break;
+        }
+    }
+    assert_eq!(last, Some(2));
+    one.run(5);
+    assert!(one.node.node().container().bounds_logged());
+    let registered = |got: &ClientMessage| matches!(got.message, Delivery::Registered { .. });
+    let ended = one.output.clients().iter().filter(|got| registered(got));
+    assert_eq!(ended.count(), 1);
+}
+
+/// The answers of another server take turns with this server's own: after a
+/// clear one of them goes first, and the next one waits, whatever the room,
+/// until an outcome of this server has gone.
+#[test]
+fn relayed_answers_and_a_waiting_outcome_take_turns() {
+    let (mut one, epoch) = One::leader();
+    for sequence in [0, 1] {
+        let _ = one.request(epoch, sequence, LONGEST).unwrap();
+        one.exchange();
+    }
+    let relay = |one: &mut One, sequence| {
+        let message = ClientMessage {
+            client: OWN,
+            token: token(sequence),
+            message: Delivery::Answer {
+                request: Request::new(OWN, epoch, sequence, sequence),
+                answer: Answer::Applied(vec![1; 5]),
+            },
+        };
+        one.node.deliver(server(2), message, &mut one.output)
+    };
+    assert_eq!(relay(&mut one, 10), Err(DeliverError::Full));
+    one.clear_clients();
+    assert!(relay(&mut one, 10).unwrap().clients_full);
+    for _ in 0..3 {
+        assert_eq!(relay(&mut one, 11), Err(DeliverError::Full));
+    }
+    assert_eq!(told(one.output.clients()), [(10, Some(5))]);
+    one.clear_clients();
+    // The outcome goes in the call that turns the answer away.
+    assert_eq!(relay(&mut one, 11), Err(DeliverError::Full));
+    assert_eq!(told(one.output.clients()), [(1, Some(LONGEST))]);
+    one.clear_clients();
+    assert_eq!(relay(&mut one, 11), Ok(Left::default()));
+    assert_eq!(relay(&mut one, 12), Ok(Left::default()));
+    one.clear_clients();
+    let expected = [
+        (0, Some(LONGEST)),
+        (10, Some(5)),
+        (1, Some(LONGEST)),
+        (11, Some(5)),
+        (12, Some(5)),
+    ];
+    assert_eq!(told(&one.clients), expected);
+}
+
+/// Each outcome of this server gives the turn back, an entry's and an unknown
+/// one, also while another one waits.
+#[test]
+fn an_outcome_that_goes_gives_the_turn_back() {
+    let relay = |one: &mut One, sequence, reply| {
+        let message = ClientMessage {
+            client: OWN,
+            token: token(sequence),
+            message: Delivery::Answer {
+                request: Request::new(OWN, 1, sequence, sequence),
+                answer: Answer::Applied(vec![1; reply]),
+            },
+        };
+        one.node.deliver(server(2), message, &mut one.output)
+    };
+    let (mut one, epoch) = One::leader();
+    for sequence in 0..3 {
+        let _ = one.request(epoch, sequence, LONGEST).unwrap();
+        one.exchange();
+    }
+    one.clear_clients();
+    assert!(relay(&mut one, 10, 5).is_ok());
+    one.clear_clients();
+    assert_eq!(relay(&mut one, 11, 5), Err(DeliverError::Full));
+    one.clear_clients();
+    let left = relay(&mut one, 11, 5).unwrap();
+    assert_eq!((left.entries, left.clients_full), (1, true));
+    one.clear_clients();
+    let expected = [
+        (0, Some(LONGEST)),
+        (10, Some(5)),
+        (1, Some(LONGEST)),
+        (11, Some(5)),
+    ];
+    assert_eq!(told(&one.clients), expected);
+
+    let (mut one, epoch) = One::leader();
+    let _ = one.request(epoch, 0, LONGEST).unwrap();
+    one.exchange();
+    one.cap = one.last_index();
+    for sequence in [1, 2] {
+        let _ = one.request(epoch, sequence, 0).unwrap();
+    }
+    one.deposed(one.cap, &[], one.cap);
+    one.output.clear_clients();
+    // One of the two has room beside it.
+    let left = relay(&mut one, 10, LONGEST - UNKNOWN).unwrap();
+    assert_eq!((left.outcomes, left.clients_full), (1, true));
+    one.output.clear_clients();
+    assert_eq!(relay(&mut one, 11, 5), Ok(Left::default()));
+    assert_eq!(told(one.output.clients()), [(11, Some(5)), (2, None)]);
+}
+
+/// A disk that fails while an entry waits for room: its outcome is unknown,
+/// and once that has gone nothing waits.
+#[test]
+fn a_node_that_goes_down_has_no_entry_that_waits() {
+    let (mut one, epoch) = One::leader();
+    for sequence in [0, 1] {
+        let _ = one.request(epoch, sequence, LONGEST).unwrap();
+        one.exchange();
+    }
+    assert_eq!(one.node.left().entries, 1);
+    one.disk.full.store(true, Ordering::Relaxed);
+    let left = one.request(epoch, 2, 0).unwrap();
+    assert!(one.node.stopped().is_some());
+    assert_eq!((left.entries, left.outcomes), (0, 2));
+    assert!(left.clients_full);
+    one.output.clear_clients();
+    assert_eq!(one.tick(), Left::default());
+    assert_eq!(told(one.output.clients()), [(1, None), (2, None)]);
+}
+
+/// The answer to a registration is shorter than the unknown outcome of a
+/// request. With room for the first alone, it still goes second.
+#[test]
+fn a_shorter_answer_does_not_overtake_an_unknown_outcome() {
+    let (mut one, epoch) = One::leader();
+    let _ = one.request(epoch, 0, LONGEST - (UNKNOWN - 1)).unwrap();
+    one.exchange();
+    one.cap = one.last_index();
+    let _ = one.request(epoch, 1, 0).unwrap();
+    one.deposed(one.cap, &[], one.cap);
+    one.cap = u64::MAX;
+    one.elect();
+    let _ = one.node.register(OWN, token(2), &mut one.output).unwrap();
+    one.exchange();
+    let left = Left {
+        entries: 1,
+        outcomes: 1,
+        peers_full: false,
+        clients_full: true,
+    };
+    assert_eq!(one.node.left(), left);
+    assert_eq!(one.output.clients().len(), 1);
+    one.output.clear_clients();
+    assert_eq!(one.tick(), Left::default());
+    let [unknown, registered] = one.output.clients() else {
+        panic!("{:?}", one.output.clients());
+    };
+    assert_eq!(told(std::slice::from_ref(unknown)), [(1, None)]);
+    assert_eq!(registered.token, token(2));
+    assert!(matches!(registered.message, Delivery::Registered { .. }));
+}
+
+/// An unknown outcome without room has a place among the open requests.
+#[test]
+fn an_unknown_outcome_without_room_keeps_its_place() {
+    let mut config = settings(LARGEST_FRAME, LONGEST);
+    config.timed.backlog.open_requests = 2;
+    let (mut one, epoch) = One::leader_of(config);
+    let _ = one.request(epoch, 0, LONGEST).unwrap();
+    one.exchange();
+    one.cap = one.last_index();
+    for sequence in [1, 2] {
+        let _ = one.request(epoch, sequence, 0).unwrap();
+    }
+    one.deposed(one.cap, &[], one.cap);
+    one.cap = u64::MAX;
+    one.elect();
+    assert_eq!(one.node.node().pending_requests(), 2);
+    let full = ClientError::NotTaken(NotTaken::Backpressure(Pressure::OpenRequests));
+    assert_eq!(one.request(epoch, 3, 0), Err(full));
+    one.output.clear_clients();
+    assert_eq!(one.request(epoch, 3, 0), Err(full));
+    assert_eq!(told(one.output.clients()), [(1, None), (2, None)]);
+    let _ = one.request(epoch, 3, 0).unwrap();
+}
+
+/// A server that follows forwards as long as the room for it lasts, with the
+/// client's number and token, and then says so. What came forwarded it
+/// answers.
+#[test]
+fn a_follower_forwards_within_its_room() {
+    let mut one = One::new(settings(LARGEST_FRAME, 16));
+    one.deposed(0, &[&[]], 0);
+    let command = vec![7; MAX_COMMAND];
+    let request = Request::new(OWN, 1, 1, 0);
+    let ask = |one: &mut One| {
+        one.node
+            .request(request, token(1), &command, &mut one.output)
+    };
+    // 65,654 bytes each, in 1,050,224.
+    for _ in 0..15 {
+        assert_eq!(ask(&mut one), Ok(Left::default()));
+    }
+    let full = ClientError::NotTaken(NotTaken::Backpressure(Pressure::Output));
+    assert_eq!(ask(&mut one), Err(full));
+    assert_eq!(one.output.shared().len(), 15);
+    let forwarded = ClientMessage {
+        client: OWN,
+        token: token(1),
+        message: Delivery::Request {
+            request,
+            command: command.clone(),
+        },
+    };
+    for (to, message) in one.output.shared() {
+        assert_eq!((*to, message), (server(2), &forwarded));
+    }
+    one.output.clear_peers();
+    // What no server takes is not forwarded either.
+    let longer = vec![7; MAX_COMMAND + 1];
+    let malformed = Err(ClientError::NotTaken(NotTaken::Malformed));
+    for (request, command) in [(request, &longer), (Request::new(OWN, 0, 1, 0), &command)] {
+        let asked = one
+            .node
+            .request(request, token(1), command, &mut one.output);
+        assert_eq!(asked, malformed);
+    }
+    assert!(one.output.shared().is_empty());
+    let left = one
+        .node
+        .deliver(server(3), forwarded, &mut one.output)
+        .unwrap();
+    assert_eq!(left, Left::default());
+    let answer = ClientMessage {
+        client: OWN,
+        token: token(1),
+        message: Delivery::NotLeader { leader: Some(2) },
+    };
+    assert_eq!(one.output.shared(), [(server(3), answer)]);
+    assert!(one.output.clients().is_empty());
+}
+
+/// No client has the number 0 or a voter's, and none speaks for another.
+#[test]
+fn a_client_is_no_server() {
+    let (mut one, _) = One::leader_of(settings(LARGEST_FRAME, 16));
+    let before = one.last_index();
+    for client in [0, 1, 2, 3] {
+        let refused = Err(ClientError::Client(client));
+        assert_eq!(
+            one.node.register(client, token(1), &mut one.output),
+            refused
+        );
+        let request = Request::new(client, 1, 1, 0);
+        assert_eq!(
+            one.node.request(request, token(1), &[], &mut one.output),
+            refused
+        );
+        let forwarded = |client, message| ClientMessage {
+            client,
+            token: token(1),
+            message,
+        };
+        let command = Vec::new();
+        for (client, message) in [
+            (client, Delivery::Register),
+            (client, Delivery::RegisterUnknown),
+            (OWN, Delivery::Request { request, command }),
+        ] {
+            assert_eq!(
+                one.node
+                    .deliver(server(3), forwarded(client, message), &mut one.output),
+                Err(DeliverError::Client(request.client))
+            );
+        }
+    }
+    let message = ClientMessage {
+        client: OWN,
+        token: token(1),
+        message: Delivery::Register,
+    };
+    for from in [1, 4] {
+        assert_eq!(
+            one.node
+                .deliver(server(from), message.clone(), &mut one.output),
+            Err(DeliverError::Peer(server(from)))
+        );
+    }
+    assert_eq!(one.last_index(), before);
+    assert!(one.output.clients().is_empty() && one.output.shared().is_empty());
+    let _ = one
+        .node
+        .register(u64::MAX, token(1), &mut one.output)
+        .unwrap();
+    assert_eq!(one.last_index(), before + 1);
+}
+
+/// The longest reply that the least of the largest frames passes on, and one
+/// byte more: refused in a configuration before the directory is touched, in
+/// a snapshot when it opens, and in a log as the bounds apply, each time.
+#[test]
+fn bounds_with_a_reply_that_no_frame_holds_are_refused() {
+    let most = LEAST_LARGEST_FRAME - 123;
+    let (root, disk) = (Root::new(), Faulty::new());
+    let dir = root.server(1);
+    let longer = settings(LEAST_LARGEST_FRAME, most + 1);
+    let refused = |error: &PersistentError| {
+        matches!(error, PersistentError::Replies(found)
+            if (found.bytes, found.most) == (most + 1, most))
+    };
+    let made = PersistentNode::create((disk, &dir), Echo::default(), &longer);
+    assert!(made.err().is_some_and(|error| refused(&error)));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    let bounds = |reply| {
+        let config = settings(LARGEST_FRAME, reply).timed.container.dedup;
+        SessionBounds::new(config).to_vec().unwrap()
+    };
+    let small = settings(LEAST_LARGEST_FRAME, 16);
+    let mut good = One::new(small.clone());
+    good.deposed(0, &[&bounds(most), &[]], 2);
+    assert!(good.node.stopped().is_none());
+    assert_eq!(good.applied(), 2);
+
+    let mut one = One::new(small.clone());
+    one.deposed(0, &[&bounds(most + 1), &[]], 2);
+    for _ in 0..2 {
+        assert!(matches!(one.node.stopped(), Some(NodeFault::Replies(found))
+            if (found.bytes, found.most) == (most + 1, most)));
+        assert_eq!(one.applied(), 1);
+        one.node.close().finish().unwrap();
+        let at = (one.disk.clone(), &*one.root.server(1));
+        one.node = PersistentNode::open(at, Echo::default(), &small).unwrap();
+        let _ = one.tick();
+    }
+    // A server with a larger frame takes them, and its snapshot has them.
+    one.node.close().finish().unwrap();
+    let mut large = settings(LARGEST_FRAME, 16);
+    large.snapshots = large.snapshots.with_every_entries(1);
+    let at = || (one.disk.clone(), one.root.server(1));
+    let (disk, dir) = at();
+    one.node = PersistentNode::open((disk, &dir), Echo::default(), &large).unwrap();
+    let _ = one.node.tick(
+        ClockSample {
+            monotonic_ns: 0,
+            event_time_ns: EPOCH,
+        },
+        &mut NodeOutput::try_new(large.output).unwrap(),
+    );
+    assert!(one.node.node().base().is_some());
+    one.node.close().finish().unwrap();
+    let opened = PersistentNode::open((one.disk.clone(), &dir), Echo::default(), &small);
+    assert!(opened.err().is_some_and(|error| refused(&error)));
+}
+
+/// The least room for the clients is enough for the longest reply, and one
+/// byte less is refused by every call that has an output.
+#[test]
+fn the_clients_part_has_a_least_size_too() {
+    let mut config = settings(LARGEST_FRAME, 16);
+    assert_eq!(config.output.clients, LEAST_CLIENTS);
+    config.output.clients -= 1;
+    let root = Root::new();
+    let dir = root.server(1);
+    let made = PersistentNode::create((Faulty::new(), &dir), Echo::default(), &config);
+    assert!(matches!(made, Err(PersistentError::Output(_))));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let mut one = One::new(settings(LARGEST_FRAME, 16));
+    one.output = NodeOutput::try_new(config.output).unwrap();
+    assert!(matches!(one.request(1, 1, 0), Err(ClientError::Output(_))));
+    let message = ClientMessage {
+        client: OWN,
+        token: token(1),
+        message: Delivery::Register,
+    };
+    assert!(matches!(
+        one.node.deliver(server(2), message, &mut one.output),
+        Err(DeliverError::Output(_))
+    ));
+}

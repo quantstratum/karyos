@@ -46,10 +46,18 @@
 //! node and no other program. The file is never removed or replaced.
 //!
 //! **Bytes in and bytes out.** What the core sends to the other servers is in
-//! frames, in an output that the host brings to each call and that never
-//! grows ([`crate::output`]). A frame from another server goes to
-//! [`PersistentNode::receive`]. Clients' messages and their answers are still
-//! values, in an outbox beside it.
+//! frames, in an output that the host brings to each call
+//! ([`crate::output`]). A frame from another server goes to
+//! [`PersistentNode::receive`]. A client's message goes to
+//! [`PersistentNode::register`] or [`PersistentNode::request`]. What goes to
+//! clients, and what is theirs between two servers, are still values in that
+//! output, and the second kind comes in by [`PersistentNode::deliver`].
+//!
+//! **One outcome for each.** What the node took gets one outcome, whatever the
+//! host leaves in the output: without room for it the node applies nothing
+//! more, or keeps it, and says so in [`Left`]. Consensus goes on. A node that
+//! went down hands out what it owes in later calls, and one that is closed in
+//! [`Closing`].
 //!
 //! **The log stays whole.** The node purges nothing and neither sends nor
 //! installs a snapshot, so a server that was away catches up by appends.
@@ -68,7 +76,6 @@ use karyos_archive::disk::{Disk, EntryKind};
 use karyos_archive::segment::Geometry;
 use karyos_codec::CodecError;
 
-use crate::LogError;
 use crate::backlog::reserved;
 use crate::cluster_identity::{
     CLUSTER_IDENTITY_FILE, ClusterId, IdentityError, IdentityProblem, IdentityRecord,
@@ -82,15 +89,19 @@ use crate::log::{self, FIRST_INDEX_FILE, Found, ORIGIN_FILE};
 use crate::mark::MARK_FILE;
 use crate::membership::Membership;
 use crate::node::{
-    ClusterNode, Delivery, NodeError, NodeFault, Outbox, Storage, Tables, TimedConfig,
-    TimedMessage, TimedNode,
+    ClusterNode, Delivery, NodeError, NodeFault, RepliesTooLong, Storage, Tables, TimedConfig,
+    TimedNode,
 };
-use crate::output::{Lost, NodeOutput, OutputSizes, Wire};
-use crate::peer_codec::{FrameError, PeerMessage, ServerId, decode_frame};
+use crate::outcomes::{Destination, Kept, Route, Taker};
+use crate::output::{Answers, ClientMessage, LEAST_CLIENTS, Lost, NodeOutput, OutputSizes, Wire};
+use crate::peer_codec::{FrameError, PeerMessage, ServerId, Token, decode_frame};
 use crate::peer_frame::LOGGED_PAIRS;
-use crate::service::{ClusteredService, DEFAULT_TIMERS, ServiceSnapshot};
+use crate::service::{ClusteredService, DEFAULT_TIMERS, Envelope, ServiceSnapshot};
 use crate::snapshot::SnapshotConfig;
 use crate::timed::ClockSample;
+use crate::{LogError, Request};
+
+pub use crate::outcomes::NotTaken;
 
 /// The lock's file.
 pub const LOCK_FILE: &str = "cluster-lock";
@@ -157,6 +168,10 @@ pub enum PersistentError {
     /// The outputs would be too small ([`OutputSizes::least`]).
     #[error(transparent)]
     Output(OutputTooSmall),
+    /// A reply may be longer than this server can pass on to another, under
+    /// the configuration or under the session bounds that the directory has.
+    #[error(transparent)]
+    Replies(RepliesTooLong),
     /// The service may write no part, or more than a snapshot holds.
     #[error("a snapshot of the service holds 1 to {most} parts, not {parts}")]
     Parts {
@@ -232,12 +247,39 @@ pub enum PersistentError {
 /// The caller's output is smaller than the node needs. The call changed
 /// nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("an output of {bytes} bytes for the other servers, and {least} is the least")]
+#[error("an output of {bytes} bytes for the {part:?}, and {least} is the least")]
 pub struct OutputTooSmall {
+    /// The part that is too small.
+    pub part: OutputPart,
     /// Its bytes.
     pub bytes: usize,
     /// The least.
     pub least: usize,
+}
+
+/// A part of a [`NodeOutput`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputPart {
+    /// For the other servers.
+    Peers,
+    /// For this server's own clients.
+    Clients,
+}
+
+/// Why [`PersistentNode::register`] and [`PersistentNode::request`] take no
+/// message. Nothing was proposed or forwarded, and no outcome follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ClientError {
+    /// The output is too small.
+    #[error(transparent)]
+    Output(#[from] OutputTooSmall),
+    /// No client has this number: it is 0 or a voter's.
+    #[error("no client can have the number {0}")]
+    Client(u64),
+    /// The server says why.
+    #[error(transparent)]
+    NotTaken(#[from] NotTaken),
 }
 
 /// Why [`PersistentNode::deliver`] takes no message.
@@ -247,10 +289,39 @@ pub enum DeliverError {
     /// The output is too small.
     #[error(transparent)]
     Output(#[from] OutputTooSmall),
-    /// A message of the core: it comes in a frame, to
-    /// [`PersistentNode::receive`].
-    #[error("a message of another server's core comes in a frame")]
-    Core,
+    /// The node is down.
+    #[error("the node is down")]
+    Down,
+    /// It does not come from another voter.
+    #[error("server {} is not another voter", _0.get())]
+    Peer(ServerId),
+    /// No client has this number: it is 0 or a voter's.
+    #[error("no client can have the number {0}")]
+    Client(u64),
+    /// An answer for a client of this server that has no room, or one that
+    /// lets an outcome of this server go first. It was **not** taken, while
+    /// the node did the rest of its work: give it again right after the next
+    /// [`NodeOutput::clear_clients`], before another call. Other messages of
+    /// the same server can go on.
+    #[error("no room for the answer to a client")]
+    Full,
+    /// Neither a client's message nor an answer to one.
+    #[error("a message that this node does not serve")]
+    Unserved,
+}
+
+/// What a node has left to do once a call returns, so that its host calls it
+/// again before time has to pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Left {
+    /// The committed entries that have not applied.
+    pub entries: u64,
+    /// The unknown outcomes without room.
+    pub outcomes: usize,
+    /// Whether an outcome waits until the host clears the other servers' part.
+    pub peers_full: bool,
+    /// Whether an outcome waits until the host clears the clients' part.
+    pub clients_full: bool,
 }
 
 /// Why [`PersistentNode::receive`] does not take a frame. To the sender it is
@@ -391,8 +462,13 @@ impl Checked {
         })?;
         let peering = Peering::try_new(own_id, &peers, config).map_err(PersistentError::Config)?;
         peering
-            .check(config.output.peers)
+            .check(config.output.peers, config.output.clients)
             .map_err(PersistentError::Output)?;
+        RepliesTooLong::check(
+            config.timed.container.dedup.response_bytes,
+            config.timed.largest_frame,
+        )
+        .map_err(PersistentError::Replies)?;
         Ok(Self {
             peers,
             own,
@@ -408,8 +484,10 @@ struct Peering {
     cluster: ClusterId,
     own: ServerId,
     voters: Vec<NodeId>,
-    /// The least bytes of an output.
+    /// The least bytes of an output for the other servers.
     least: usize,
+    /// The bytes of its shared room.
+    shared: usize,
     /// `None` once the node is down.
     wire: Option<Wire>,
     /// Where messages wait for persistence, until the node starts.
@@ -438,6 +516,7 @@ impl Peering {
             own,
             voters: voters.to_vec(),
             least: wire.least(),
+            shared: wire.frame_room(),
             wire: Some(wire),
             released: room(READY_MESSAGES)?,
             foreign: room(LOGGED_PAIRS)?,
@@ -446,14 +525,28 @@ impl Peering {
         })
     }
 
-    const fn check(&self, bytes: usize) -> Result<(), OutputTooSmall> {
-        if bytes < self.least {
-            return Err(OutputTooSmall {
-                bytes,
-                least: self.least,
-            });
-        }
-        Ok(())
+    const fn check(&self, peers: usize, clients: usize) -> Result<(), OutputTooSmall> {
+        let (part, bytes, least) = if peers < self.least {
+            (OutputPart::Peers, peers, self.least)
+        } else if clients < LEAST_CLIENTS {
+            (OutputPart::Clients, clients, LEAST_CLIENTS)
+        } else {
+            return Ok(());
+        };
+        Err(OutputTooSmall { part, bytes, least })
+    }
+
+    const fn check_output(&self, output: &NodeOutput) -> Result<(), OutputTooSmall> {
+        self.check(output.peers.len(), output.client_room())
+    }
+
+    fn is_other(&self, server: ServerId) -> bool {
+        server != self.own && self.voters.contains(&server.get())
+    }
+
+    /// Whether a client can have the number `client`.
+    fn is_client(&self, client: u64) -> bool {
+        client != 0 && !self.voters.iter().any(|&voter| u64::from(voter) == client)
     }
 
     /// The message of `frame`, once the transport's sender, the frame and the
@@ -463,7 +556,7 @@ impl Peering {
         seen: ServerId,
         frame: &'a [u8],
     ) -> Result<PeerMessage<'a>, ReceiveError> {
-        if seen == self.own || !self.voters.contains(&seen.get()) {
+        if !self.is_other(seen) {
             count(&mut self.refused.peers);
             return Err(ReceiveError::Peer(seen));
         }
@@ -755,7 +848,6 @@ fn snapshots_dir<D: Disk>(disk: &mut D, dir: &Path) -> Result<PathBuf, Persisten
 pub struct PersistentNode<S, D: Disk + Clone> {
     node: TimedNode<S, D>,
     extent: LogExtent,
-    refused_snapshots: u64,
     peering: Peering,
     /// Held until everything above is gone.
     _lock: D::File,
@@ -853,6 +945,9 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
             },
         )
         .map_err(PersistentError::Node)?;
+        // The bounds of its snapshot, which may be other than the
+        // configuration's. Those in its log are checked as they apply.
+        node.check_replies().map_err(PersistentError::Replies)?;
         Ok(Self::up(node, peering, lock))
     }
 
@@ -865,7 +960,6 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
                 entries: 0,
                 bytes: 0,
             },
-            refused_snapshots: 0,
             peering,
             _lock: lock,
         };
@@ -901,11 +995,24 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         self.extent
     }
 
-    /// The snapshots of other servers that it did not take: this node
-    /// installs none.
+    /// What it has left to do, as its last call returned it.
     #[must_use]
-    pub const fn refused_snapshots(&self) -> u64 {
-        self.refused_snapshots
+    pub fn left(&self) -> Left {
+        let (outcomes, [clients_full, peers_full]) = self.node.kept();
+        Left {
+            entries: self.node().behind(),
+            outcomes,
+            peers_full,
+            clients_full,
+        }
+    }
+
+    /// The clients' messages of other servers that it refused and could not
+    /// answer for want of room. To each client its message was lost, and
+    /// nothing was proposed.
+    #[must_use]
+    pub const fn unanswered(&self) -> u64 {
+        self.node.unanswered()
     }
 
     /// Runs `call` with the caller's output lent to the core. It comes back
@@ -913,14 +1020,15 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
     fn lent<R>(
         &mut self,
         output: &mut NodeOutput,
-        call: impl FnOnce(&mut TimedNode<S, D>) -> R,
+        call: impl FnOnce(&mut TimedNode<S, D>, &mut Answers<'_>) -> R,
     ) -> R {
+        let shared = self.peering.shared;
         let Some(mut wire) = self.peering.wire.take() else {
-            return call(&mut self.node);
+            return call(&mut self.node, &mut output.answers(shared));
         };
         std::mem::swap(&mut wire.out, &mut output.peers);
         let away = self.node.lend(wire);
-        let result = call(&mut self.node);
+        let result = call(&mut self.node, &mut output.answers(shared));
         let home = away.or_else(|| self.node.home());
         debug_assert!(home.is_some(), "a call kept its caller's output");
         if let Some(mut wire) = home {
@@ -935,24 +1043,29 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         result
     }
 
-    /// As [`TimedNode::tick`]; nothing once it is down. What goes to other
-    /// servers is in `output`, and what goes to clients in `clients`, with
-    /// the clients' messages that this server forwards.
+    /// Hands out what a node that is down owes, as far as there is room.
+    fn hand_out(&mut self, output: &mut NodeOutput) {
+        self.node.hand_out(&mut output.answers(self.peering.shared));
+    }
+
+    /// As [`TimedNode::tick`]. No time passes for a node that is down, which
+    /// only hands out the outcomes that it owes.
     ///
     /// # Errors
     ///
-    /// [`OutputTooSmall`], and no time has passed.
+    /// [`OutputTooSmall`], and nothing changed.
     pub fn tick(
         &mut self,
         sample: ClockSample,
         output: &mut NodeOutput,
-        clients: &mut Outbox<TimedMessage>,
-    ) -> Result<(), OutputTooSmall> {
-        self.peering.check(output.peers.len())?;
+    ) -> Result<Left, OutputTooSmall> {
+        self.peering.check_output(output)?;
         if self.node().is_up() {
-            self.lent(output, |node| node.tick(sample, clients));
+            self.lent(output, |node, out| node.tick_into(sample, out));
+        } else {
+            self.hand_out(output);
         }
-        Ok(())
+        Ok(self.left())
     }
 
     /// Takes `frame`, which the transport received from `seen`. The product
@@ -963,20 +1076,20 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
     /// # Errors
     ///
     /// [`ReceiveError`]: the frame was not taken, and nothing changed but its
-    /// count.
+    /// count. A node that is down still hands out the outcomes that it owes.
     pub fn receive(
         &mut self,
         seen: ServerId,
         frame: &[u8],
         output: &mut NodeOutput,
-        clients: &mut Outbox<TimedMessage>,
-    ) -> Result<(), ReceiveError> {
-        self.peering.check(output.peers.len())?;
+    ) -> Result<Left, ReceiveError> {
+        self.peering.check_output(output)?;
         if !self.node().is_up() {
+            self.hand_out(output);
             return Err(ReceiveError::Down);
         }
         let message = self.peering.decode(seen, frame)?;
-        self.lent(output, |node| node.receive(seen.get(), &message, clients))
+        self.lent(output, |node, out| node.receive(seen.get(), &message, out))
             .map_err(|refused| match refused {
                 FrameRefused::Beyond { index, last } => {
                     count(&mut self.peering.refused.beyond);
@@ -986,33 +1099,132 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
                     count(&mut self.peering.refused.unserved);
                     ReceiveError::Unserved
                 }
-            })
+            })?;
+        Ok(self.left())
     }
 
-    /// As [`TimedNode::deliver`] for the messages of clients, their own or
-    /// forwarded by another server, and for the answers to forwarded ones;
-    /// nothing once it is down. A change of membership is not taken, and
-    /// neither is a snapshot.
+    /// Takes the registration of this server's client `client`: one outcome
+    /// for it follows in [`NodeOutput::clients`], in this call or a later
+    /// one, with `token`. A server that does not lead forwards it to the
+    /// leader that it knows of, keeps nothing of it and promises no answer.
     ///
     /// # Errors
     ///
-    /// [`DeliverError`], and nothing changed.
+    /// [`ClientError`]: it was not taken. The node did the rest of its work,
+    /// but for an output that is too small and a number that no client has.
+    pub fn register(
+        &mut self,
+        client: u64,
+        token: Token,
+        output: &mut NodeOutput,
+    ) -> Result<Left, ClientError> {
+        self.ask(client, token, &Envelope::Register { client }, output)
+    }
+
+    /// Takes `command` as `request` of its client, which is this server's
+    /// own, as [`Self::register`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register`].
+    pub fn request(
+        &mut self,
+        request: Request,
+        token: Token,
+        command: &[u8],
+        output: &mut NodeOutput,
+    ) -> Result<Left, ClientError> {
+        let envelope = Envelope::Request { request, command };
+        self.ask(request.client, token, &envelope, output)
+    }
+
+    fn ask(
+        &mut self,
+        client: u64,
+        token: Token,
+        envelope: &Envelope<'_>,
+        output: &mut NodeOutput,
+    ) -> Result<Left, ClientError> {
+        self.peering.check_output(output)?;
+        if !self.peering.is_client(client) {
+            return Err(ClientError::Client(client));
+        }
+        if !self.node().is_up() {
+            self.hand_out(output);
+            return Err(NotTaken::Down.into());
+        }
+        let taker = Taker {
+            route: Route::Direct,
+            client,
+            token,
+        };
+        self.lent(output, |node, out| node.ask(taker, envelope, out))?;
+        Ok(self.left())
+    }
+
+    /// Takes `message` of server `from`, from its [`NodeOutput::shared`]: what
+    /// a client of its asked, or the answer to a client of this server.
+    ///
+    /// # Errors
+    ///
+    /// [`DeliverError`]: it was not taken. Only [`DeliverError::Full`] asks for
+    /// it again.
     pub fn deliver(
         &mut self,
-        from: NodeId,
-        message: TimedMessage,
+        from: ServerId,
+        message: ClientMessage,
         output: &mut NodeOutput,
-        clients: &mut Outbox<TimedMessage>,
-    ) -> Result<(), DeliverError> {
-        self.peering.check(output.peers.len())?;
-        match message {
-            Delivery::Core(_) => return Err(DeliverError::Core),
-            _ if !self.node().is_up() => {}
-            Delivery::Change(_) => {}
-            Delivery::Snapshot { .. } => count(&mut self.refused_snapshots),
-            message => self.lent(output, |node| node.deliver(from, message, clients)),
+    ) -> Result<Left, DeliverError> {
+        self.peering.check_output(output)?;
+        if !self.node().is_up() {
+            self.hand_out(output);
+            return Err(DeliverError::Down);
         }
-        Ok(())
+        if !self.peering.is_other(from) {
+            return Err(DeliverError::Peer(from));
+        }
+        let ClientMessage {
+            client,
+            token,
+            message,
+        } = message;
+        if !self.peering.is_client(client) {
+            return Err(DeliverError::Client(client));
+        }
+        let taker = |route| Taker {
+            route,
+            client,
+            token,
+        };
+        let through = taker(Route::Through(from.get()));
+        let asked = match &message {
+            Delivery::Register => Envelope::Register { client },
+            // A client speaks for itself only.
+            Delivery::Request { request, .. } if request.client != client => {
+                return Err(DeliverError::Client(request.client));
+            }
+            Delivery::Request { request, command } => Envelope::Request {
+                request: *request,
+                command,
+            },
+            Delivery::Registered { .. }
+            | Delivery::RegisterRefused
+            | Delivery::RegisterUnknown
+            | Delivery::Answer { .. }
+            | Delivery::NotLeader { .. }
+            | Delivery::Backpressure(_) => {
+                let own = taker(Route::Direct);
+                return if self.lent(output, |node, out| node.relay(own, message, out)) {
+                    Ok(self.left())
+                } else {
+                    Err(DeliverError::Full)
+                };
+            }
+            _ => return Err(DeliverError::Unserved),
+        };
+        // A refusal is an answer in the output.
+        let _ = self.lent(output, |node, out| node.ask(through, &asked, out));
+        Ok(self.left())
     }
 
     /// The frames that it refused.
@@ -1048,26 +1260,57 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> PersistentNode<S, D> {
         self.node().core().and_then(Custom::exhausted)
     }
 
-    /// As [`TimedNode::buffer`].
-    pub fn buffer(&mut self) -> Vec<u8> {
-        self.node.buffer()
+    /// Closes the log and leaves the directory, which is free once this
+    /// returns. Each request and registration that it took and has not
+    /// answered has an unknown outcome in the [`Closing`]. A node that is
+    /// dropped leaves the directory as a crash does, and answers nobody.
+    #[must_use = "it has the outcomes that the node owes, and the log's close error"]
+    pub fn close(self) -> Closing {
+        let Self {
+            node,
+            peering,
+            _lock: lock,
+            ..
+        } = self;
+        let (closed, kept) = node.close();
+        drop(lock);
+        Closing {
+            closed,
+            kept,
+            shared: peering.shared,
+        }
+    }
+}
+
+/// What a closed node still owes. The directory is free already. To drop it
+/// answers nobody else, as a crash does.
+#[derive(Debug)]
+pub struct Closing {
+    closed: Result<(), LogError>,
+    kept: Kept,
+    shared: usize,
+}
+
+impl Closing {
+    /// Hands out the unknown outcomes that have room in `output`, each once,
+    /// and says what is left: once the host has cleared the parts that are
+    /// full, another call goes on.
+    pub fn drain(&mut self, output: &mut NodeOutput) -> Left {
+        self.kept.hand_out(&mut output.answers(self.shared));
+        Left {
+            entries: 0,
+            outcomes: self.kept.len(),
+            peers_full: self.kept.waits(Destination::Servers),
+            clients_full: self.kept.waits(Destination::Clients),
+        }
     }
 
-    /// As [`TimedNode::recycle`].
-    pub fn recycle(&mut self, message: TimedMessage) {
-        self.node.recycle(message);
-    }
-
-    /// Closes the log, then leaves the directory. Each request and
-    /// registration that it took and has not answered gets its unknown
-    /// outcome in `out`, once. A node that is dropped leaves the directory as
-    /// a crash does, and answers nobody.
+    /// The log's close, whatever is left to hand out.
     ///
     /// # Errors
     ///
-    /// The log's close error. The directory is free in either case, and
-    /// `out` is complete.
-    pub fn close(mut self, out: &mut Outbox<TimedMessage>) -> Result<(), LogError> {
-        self.node.shutdown(out)
+    /// The log's close error.
+    pub fn finish(self) -> Result<(), LogError> {
+        self.closed
     }
 }

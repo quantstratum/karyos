@@ -8,9 +8,15 @@
 //! largest frame, which only an append with entries takes, and
 //! [`SMALL_ROOM`] for the messages without entries, which are short. More
 //! than that goes to the shares, evenly. One largest frame is left over,
-//! the shared room for what is not the core's: a later part of
-//! karyos#1717 fills it. So a server that takes nothing has no room of
-//! another, and a heartbeat takes none of an append's.
+//! the shared room for what is not the core's: clients' messages that go
+//! through another server, and their answers. So a server that takes nothing
+//! has no room of another, and a heartbeat takes none of an append's.
+//!
+//! **Clients.** The answers to this server's own clients have a room apart,
+//! with a clear of its own, so a slow client holds up no other server. What
+//! is a client's is still a value here ([`ClientMessage`]), and takes the
+//! room that its message of schema 7 will: a later part of karyos#1717 writes
+//! the bytes. A node that owes an outcome without room keeps it.
 //!
 //! **No room.** The core has recorded an append as sent before anything here
 //! can know that it does not fit. To the core it is a lost message, and it
@@ -33,15 +39,21 @@ use crate::Entry;
 use crate::backlog::reserved;
 use crate::cluster_identity::ClusterId;
 use crate::consensus::{MAX_VOTERS, Message as CoreMessage};
+use crate::custom::Message;
 use crate::custom::{StartError, free_entries};
-use crate::peer_codec::{
-    AppendEntry, AppendHead, AppendReply, MAX_ENTRIES, MAX_ENTRY_PAYLOAD, PeerMessage, PreVote,
-    PreVoteReply, ServerId, Vote, VoteReply, append_frame_length, encode_append_frame,
-    encode_frame,
+use crate::driver::NodeId;
+use crate::node::TimedMessage;
+use crate::outcomes::{
+    Destination, RECORD, Route, Sink, Taker, answer_length, length, length_of, message_of,
 };
+use crate::peer_codec::{
+    AppendEntry, AppendHead, AppendReply, FORWARD_REQUEST, LEAST_LARGEST_FRAME, MAX_ENTRIES,
+    MAX_ENTRY_PAYLOAD, MAX_TAIL, PeerMessage, PreVote, PreVoteReply, ServerId, Token, Vote,
+    VoteReply, append_frame_length, encode_append_frame, encode_frame,
+};
+use crate::peer_frame::PEER_HEADER_LEN;
+use crate::service::Envelope;
 
-/// The bytes before each frame: its receiver and its length.
-const RECORD: usize = 8;
 /// The longest frame of a message without entries: an append's head.
 const SMALL_FRAME: usize = match append_frame_length(0, 0) {
     Some(length) => length,
@@ -59,12 +71,21 @@ const _: () = assert!(SMALL_FRAME == 104 && 9 * (RECORD + SMALL_FRAME) <= SMALL_
 pub struct OutputSizes {
     /// For the frames to the other servers.
     pub peers: usize,
+    /// For the answers to this server's own clients.
+    pub clients: usize,
 }
+
+/// The least room for the clients' answers: the longest one of any server,
+/// whose limits may be other than this one's.
+pub const LEAST_CLIENTS: usize = Destination::Clients.room(answer_length(MAX_TAIL));
+const _: () = assert!(LEAST_CLIENTS == 1_048_659);
+// The shared room holds the longest message that a client may send.
+const _: () = assert!(LEAST_LARGEST_FRAME >= PEER_HEADER_LEN + FORWARD_REQUEST.max_length as usize);
 
 impl OutputSizes {
     /// The least that a node of `voters` servers takes which sends frames of
-    /// at most `largest_frame` bytes: a share for each other server and
-    /// the shared room. `None` when it cannot be counted.
+    /// at most `largest_frame` bytes: a share for each other server and the
+    /// shared room, and [`LEAST_CLIENTS`]. `None` when it cannot be counted.
     #[must_use]
     pub const fn least(voters: usize, largest_frame: usize) -> Option<Self> {
         let Some(frame) = largest_frame.checked_add(RECORD) else {
@@ -77,7 +98,10 @@ impl OutputSizes {
             return None;
         };
         match frames.checked_add(small) {
-            Some(peers) => Some(Self { peers }),
+            Some(peers) => Some(Self {
+                peers,
+                clients: LEAST_CLIENTS,
+            }),
             None => None,
         }
     }
@@ -97,10 +121,54 @@ pub struct OutputError {
 #[derive(Debug)]
 pub struct NodeOutput {
     pub(crate) peers: Part,
+    /// What goes to other servers and is not the core's, in the shared room.
+    shared: Values<(ServerId, ClientMessage)>,
+    clients: Values<ClientMessage>,
+    client_room: usize,
+}
+
+/// What a client asked, or the answer to it, on its way through this server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientMessage {
+    /// The client.
+    pub client: u64,
+    /// The token that it chose, unchanged.
+    pub token: Token,
+    /// The message: a registration, a request or an answer.
+    pub message: TimedMessage,
+}
+
+/// Messages in a room, which each takes with the bytes it will have there.
+#[derive(Debug)]
+struct Values<T> {
+    messages: Vec<T>,
+    used: usize,
+}
+
+impl<T> Default for Values<T> {
+    fn default() -> Self {
+        Self {
+            messages: Vec::new(),
+            used: 0,
+        }
+    }
+}
+
+impl<T> Values<T> {
+    fn push(&mut self, message: T, room: usize) {
+        self.messages.push(message);
+        self.used = self.used.saturating_add(room);
+    }
+
+    fn clear(&mut self) {
+        self.messages.clear();
+        self.used = 0;
+    }
 }
 
 impl NodeOutput {
-    /// An empty one of `sizes`, which never grows.
+    /// An empty one of `sizes`. The frames never grow it. The clients'
+    /// messages take memory of their own, within their room.
     ///
     /// # Errors
     ///
@@ -114,6 +182,9 @@ impl NodeOutput {
                 bytes,
                 ..Part::default()
             },
+            shared: Values::default(),
+            clients: Values::default(),
+            client_room: sizes.clients,
         })
     }
 
@@ -126,10 +197,103 @@ impl NodeOutput {
         }
     }
 
-    /// Removes the frames for the other servers.
+    /// The clients' messages for the other servers, each with its receiver:
+    /// forwarded ones, and answers to those that they forwarded.
+    #[must_use]
+    pub fn shared(&self) -> &[(ServerId, ClientMessage)] {
+        &self.shared.messages
+    }
+
+    /// The answers for this server's own clients.
+    #[must_use]
+    pub fn clients(&self) -> &[ClientMessage] {
+        &self.clients.messages
+    }
+
+    /// Removes the frames and the clients' messages for the other servers.
     pub fn clear_peers(&mut self) {
         self.peers.used = 0;
         self.peers.shares = [Share::default(); OTHERS];
+        self.shared.clear();
+    }
+
+    /// Removes the answers for this server's clients.
+    pub fn clear_clients(&mut self) {
+        self.clients.clear();
+    }
+
+    /// The bytes for the answers to this server's clients.
+    pub(crate) const fn client_room(&self) -> usize {
+        self.client_room
+    }
+
+    /// Where a node whose shared room has `shared` bytes puts what is a
+    /// client's.
+    pub(crate) const fn answers(&mut self, shared: usize) -> Answers<'_> {
+        Answers {
+            shared: &mut self.shared,
+            shared_room: shared,
+            clients: &mut self.clients,
+            client_room: self.client_room,
+        }
+    }
+}
+
+/// The clients' side of a [`NodeOutput`], for a call.
+pub(crate) struct Answers<'a> {
+    shared: &'a mut Values<(ServerId, ClientMessage)>,
+    shared_room: usize,
+    clients: &'a mut Values<ClientMessage>,
+    client_room: usize,
+}
+
+impl Answers<'_> {
+    fn share(&mut self, to: NodeId, message: ClientMessage, length: usize) {
+        if let Some(to) = ServerId::new(to) {
+            let room = Destination::Servers.room(length);
+            self.shared.push((to, message), room);
+        }
+    }
+}
+
+impl Sink<Message> for Answers<'_> {
+    /// Its core's messages are frames, and it sends no snapshot.
+    fn send(&mut self, _: NodeId, _: TimedMessage) {
+        debug_assert!(false, "a node with an output sent a value");
+    }
+
+    fn fits(&self, destination: Destination, length: usize) -> bool {
+        let (used, room) = match destination {
+            Destination::Clients => (self.clients.used, self.client_room),
+            Destination::Servers => (self.shared.used, self.shared_room),
+        };
+        used.saturating_add(destination.room(length)) <= room
+    }
+
+    fn answer(&mut self, taker: Taker, message: TimedMessage) {
+        let length = length(&message);
+        debug_assert!(self.fits(taker.destination(), length), "no room asked for");
+        let message = ClientMessage {
+            client: taker.client,
+            token: taker.token,
+            message,
+        };
+        match taker.route {
+            Route::Direct => {
+                let room = Destination::Clients.room(length);
+                self.clients.push(message, room);
+            }
+            Route::Through(server) => self.share(server, message, length),
+        }
+    }
+
+    fn forward(&mut self, leader: NodeId, taker: Taker, envelope: &Envelope<'_>) {
+        let message = ClientMessage {
+            client: taker.client,
+            token: taker.token,
+            message: message_of(envelope),
+        };
+        self.share(leader, message, length_of(envelope));
     }
 }
 
@@ -315,7 +479,7 @@ impl Wire {
     }
 
     /// One largest frame with its record.
-    const fn frame_room(&self) -> usize {
+    pub(crate) const fn frame_room(&self) -> usize {
         self.largest_frame.saturating_add(RECORD)
     }
 
@@ -532,8 +696,11 @@ mod tests {
         let voters = (1..=3).map(server);
         let cluster = ClusterId([7; 32]);
         let mut wire = Wire::try_new(cluster, server(1), voters, LEAST_LARGEST_FRAME).unwrap();
-        let peers = wire.least() + more;
-        wire.out = NodeOutput::try_new(OutputSizes { peers }).unwrap().peers;
+        let sizes = OutputSizes {
+            peers: wire.least() + more,
+            clients: 0,
+        };
+        wire.out = NodeOutput::try_new(sizes).unwrap().peers;
         wire
     }
 

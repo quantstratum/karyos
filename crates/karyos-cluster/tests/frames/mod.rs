@@ -1,33 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Drives a `PersistentNode` with the core's messages as values, over the
-//! real frames: each message is encoded for it, and each frame that it
-//! leaves is decoded. For the tests whose subject is not the frames.
+//! Drives a `PersistentNode` with values, over the real frames: each message
+//! of the core is encoded for it, and each frame that it leaves is decoded.
+//! What is a client's has a token, which every answer must bring back. For the
+//! tests whose subject is neither the frames nor the room in an output.
 
 #![allow(
     dead_code,
     clippy::unwrap_used,
     clippy::panic,
+    clippy::indexing_slicing,
     reason = "test helpers, as ADR-0007 allows in tests; no binary uses all of them"
 )]
 
 use std::cell::RefCell;
 
 use karyos_archive::disk::Disk;
-use karyos_cluster::Entry;
 use karyos_cluster::cluster_identity::ClusterId;
 use karyos_cluster::consensus::Message as CoreMessage;
 use karyos_cluster::custom::Message;
 use karyos_cluster::driver::NodeId;
 use karyos_cluster::node::{Delivery, Outbox, TimedMessage};
-use karyos_cluster::output::{NodeOutput, OutputSizes};
+use karyos_cluster::output::{ClientMessage, NodeOutput, OutputSizes};
 use karyos_cluster::peer_codec::{
     AppendEntry, AppendHead, AppendReply, LARGEST_FRAME, PeerMessage, PreVote, PreVoteReply,
-    ServerId, Vote, VoteReply, decode_frame, encode_append_frame, encode_frame,
+    ServerId, Token, Vote, VoteReply, decode_frame, encode_append_frame, encode_frame,
 };
-use karyos_cluster::persistent::PersistentNode;
+use karyos_cluster::persistent::{
+    ClientError, Closing, DeliverError, Left, NotTaken, PersistentNode,
+};
 use karyos_cluster::service::ClusteredService;
 use karyos_cluster::timed::ClockSample;
+use karyos_cluster::{Entry, LogError};
 
 /// The cluster of every node that is driven here.
 pub const CLUSTER: ClusterId = ClusterId([7; 32]);
@@ -165,6 +169,9 @@ pub fn message(from: NodeId, frame: &[u8]) -> Message {
     Message { core, entries }
 }
 
+/// The number of the one client.
+pub const CLIENT: NodeId = 9;
+
 thread_local! {
     static OUTPUT: RefCell<NodeOutput> = RefCell::new(
         NodeOutput::try_new(OutputSizes::least(5, LARGEST_FRAME).unwrap()).unwrap(),
@@ -181,16 +188,65 @@ pub trait Values {
         message: TimedMessage,
         out: &mut Outbox<TimedMessage>,
     );
+    /// Closes the node, with all that it owes in `out`.
+    fn close_values(self, out: &mut Outbox<TimedMessage>) -> Result<(), LogError>;
 }
 
-/// Runs `call` with an empty output, and decodes what it leaves.
+/// The token of `client`'s registration, or of its request `sequence`.
+pub fn token(client: u64, sequence: Option<u64>) -> Token {
+    let mut token = [0xa5; 16];
+    token[..8].copy_from_slice(&client.to_le_bytes());
+    token[8..].copy_from_slice(
+        &sequence
+            .map_or(u64::MAX, |sequence| !sequence)
+            .to_le_bytes(),
+    );
+    Token(token)
+}
+
+/// The token that belongs to `message` of `client` or for it. `None` for a
+/// refusal, which does not say of what.
+fn token_of(client: u64, message: &TimedMessage) -> Option<Token> {
+    match message {
+        Delivery::Request { request, .. } | Delivery::Answer { request, .. } => {
+            Some(token(client, Some(request.sequence)))
+        }
+        Delivery::NotLeader { .. } | Delivery::Backpressure(_) => None,
+        _ => Some(token(client, None)),
+    }
+}
+
+/// The number of the client and the value of `sent`, with its token checked.
+fn value(sent: &ClientMessage) -> (NodeId, TimedMessage) {
+    if let Some(token) = token_of(sent.client, &sent.message) {
+        assert_eq!(sent.token, token, "{:?}", sent.message);
+    }
+    (sent.client.try_into().unwrap(), sent.message.clone())
+}
+
+/// What `call` leaves for clients, theirs and others', in an empty output
+/// first.
 fn decoded(
     out: &mut Outbox<TimedMessage>,
-    call: impl FnOnce(&mut NodeOutput, &mut Outbox<TimedMessage>),
+    call: impl FnOnce(&mut NodeOutput) -> Option<TimedMessage>,
 ) {
     OUTPUT.with_borrow_mut(|output| {
         output.clear_peers();
-        call(output, out);
+        output.clear_clients();
+        let refused = call(output);
+        out.extend(refused.map(|message| (CLIENT, message)));
+        out.extend(output.clients().iter().map(value));
+        for (to, sent) in output.shared() {
+            let (client, message) = value(sent);
+            let message = Box::new(message);
+            let message = match *message {
+                Delivery::Register | Delivery::Request { .. } => {
+                    Delivery::Forward { client, message }
+                }
+                _ => Delivery::Relay { client, message },
+            };
+            out.push((to.get(), message));
+        }
         for (to, bytes) in output.peers() {
             let from = karyos_cluster::peer_frame::decode(bytes).unwrap().node;
             let from = NodeId::try_from(from).unwrap();
@@ -201,7 +257,10 @@ fn decoded(
 
 impl<S: ClusteredService + Clone, D: Disk + Clone> Values for PersistentNode<S, D> {
     fn tick_values(&mut self, sample: ClockSample, out: &mut Outbox<TimedMessage>) {
-        decoded(out, |output, out| self.tick(sample, output, out).unwrap());
+        decoded(out, |output| {
+            let _ = self.tick(sample, output).unwrap();
+            None
+        });
     }
 
     fn deliver_values(
@@ -210,12 +269,57 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> Values for PersistentNode<S, 
         message: TimedMessage,
         out: &mut Outbox<TimedMessage>,
     ) {
-        decoded(out, |output, out| match message {
+        decoded(out, |output| match message {
             Delivery::Core(core) => {
-                let taken = self.receive(server(from), &frame(from, &core), output, out);
+                let taken = self.receive(server(from), &frame(from, &core), output);
                 assert!(taken.is_ok() || self.stopped().is_some(), "{taken:?}");
+                None
             }
-            message => self.deliver(from, message, output, out).unwrap(),
+            Delivery::Register => {
+                assert_eq!(from, CLIENT);
+                let client = u64::from(from);
+                refusal(self.register(client, token(client, None), output))
+            }
+            Delivery::Request { request, command } => {
+                let token = token(request.client, Some(request.sequence));
+                refusal(self.request(request, token, &command, output))
+            }
+            Delivery::Forward { client, message } | Delivery::Relay { client, message } => {
+                let client = u64::from(client);
+                let message = ClientMessage {
+                    client,
+                    token: token_of(client, &message).unwrap_or(token(client, None)),
+                    message: *message,
+                };
+                match self.deliver(server(from), message, output) {
+                    Ok(_) | Err(DeliverError::Down) => None,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            other => panic!("nothing that this node takes: {other:?}"),
         });
+    }
+
+    fn close_values(self, out: &mut Outbox<TimedMessage>) -> Result<(), LogError> {
+        let mut closing: Closing = self.close();
+        decoded(out, |output| {
+            assert_eq!(closing.drain(output), Left::default());
+            None
+        });
+        closing.finish()
+    }
+}
+
+/// The refusal of a client's message, as the harness's node says it.
+fn refusal(taken: Result<Left, ClientError>) -> Option<TimedMessage> {
+    match taken {
+        Ok(_) | Err(ClientError::NotTaken(NotTaken::Down | NotTaken::Malformed)) => None,
+        Err(ClientError::NotTaken(NotTaken::NotLeader { leader })) => {
+            Some(Delivery::NotLeader { leader })
+        }
+        Err(ClientError::NotTaken(NotTaken::Backpressure(pressure))) => {
+            Some(Delivery::Backpressure(pressure))
+        }
+        Err(error) => panic!("{error}"),
     }
 }

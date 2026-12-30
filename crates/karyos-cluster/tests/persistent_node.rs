@@ -34,11 +34,11 @@ use karyos_cluster::membership::{Membership, MembershipEntry};
 use karyos_cluster::node::{
     CONSENSUS_SECTION_VERSION, Delivery, NodeError, NodeFault, Outbox, TimedConfig, TimedMessage,
 };
-use karyos_cluster::output::{NodeOutput, OutputSizes};
-use karyos_cluster::peer_codec::LARGEST_FRAME;
+use karyos_cluster::output::{ClientMessage, NodeOutput, OutputSizes};
+use karyos_cluster::peer_codec::{LARGEST_FRAME, Token};
 use karyos_cluster::persistent::{
-    LOCK_FILE, PersistentConfig, PersistentError, PersistentNode, ReceiveError, Record,
-    SNAPSHOTS_DIR,
+    DeliverError, LOCK_FILE, PersistentConfig, PersistentError, PersistentNode, ReceiveError,
+    Record, SNAPSHOTS_DIR,
 };
 use karyos_cluster::service::{
     ClusteredService, ContainerConfig, Context, Envelope, MAX_COMMAND, RestoreRefused, ServicePart,
@@ -247,7 +247,8 @@ impl Cluster {
         self.nodes[id as usize]
             .take()
             .unwrap()
-            .close(&mut Vec::new())
+            .close()
+            .finish()
             .unwrap();
     }
 
@@ -466,7 +467,6 @@ fn a_server_that_was_away_over_several_snapshots_catches_up_by_appends() {
     for id in 1..=3 {
         let node = cluster.node(id);
         assert_eq!(cluster.commands(id), 22);
-        assert_eq!(node.refused_snapshots(), 0);
         let extent = node.log_extent();
         assert_eq!((extent.first_index, extent.entries), (1, entries));
         assert!(extent.bytes > 0);
@@ -514,8 +514,7 @@ fn answered<D: Disk + Clone>(
         entries: Vec::new(),
     };
     let frame = frames::frame(from, &vote);
-    node.receive(frames::server(from), &frame, output, &mut Vec::new())
-        .unwrap();
+    let _ = node.receive(frames::server(from), &frame, output).unwrap();
     let there = in_output(output);
     assert_eq!(there.len(), 1);
     there
@@ -568,12 +567,12 @@ fn an_append_with_another_membership_stops_the_node_before_its_core() {
         let mut output = NodeOutput::try_new(config(1).output).unwrap();
         let there = answered(node, leader, &mut output);
         let frame = frames::frame(leader, bad);
-        let mut clients = Vec::new();
-        node.receive(frames::server(leader), &frame, &mut output, &mut clients)
+        let _ = node
+            .receive(frames::server(leader), &frame, &mut output)
             .unwrap();
         // The caller has its output back, and nothing more in it.
         assert_eq!(in_output(&output), there);
-        assert!(clients.is_empty());
+        assert!(output.clients().is_empty());
         match node.stopped() {
             Some(NodeFault::Membership(MembershipFault::Other {
                 index: at,
@@ -637,7 +636,6 @@ fn a_broken_append_does_not_stop_it_whatever_it_holds() {
     };
     let held = u16::try_from(bad.entries.len()).unwrap();
     let mut output = NodeOutput::try_new(config(1).output).unwrap();
-    let mut clients = Vec::new();
     let mut refused = 0;
     for frame in [
         good[..good.len() - 1].to_vec(),
@@ -646,14 +644,14 @@ fn a_broken_append_does_not_stop_it_whatever_it_holds() {
         counted(65),
     ] {
         let node = cluster.nodes[follower as usize].as_mut().unwrap();
-        let taken = node.receive(frames::server(leader), &frame, &mut output, &mut clients);
+        let taken = node.receive(frames::server(leader), &frame, &mut output);
         assert!(matches!(taken, Err(ReceiveError::Frame(_))), "{taken:?}");
         refused += 1;
         assert_eq!(node.refused().malformed, refused);
         assert!(node.stopped().is_none());
         assert_eq!(node.log_extent(), before);
     }
-    assert!(output.peers().next().is_none() && clients.is_empty());
+    assert!(output.peers().next().is_none() && output.clients().is_empty());
     cluster.deliver(leader, follower, append);
     assert!(cluster.node(follower).log_extent().entries > before.entries);
 }
@@ -701,8 +699,23 @@ fn a_change_of_membership_and_a_snapshot_are_not_taken() {
     let leader = cluster.elect();
     cluster.command(1);
     let before = cluster.node(leader).log_extent().entries;
-    cluster.deliver(CLIENT, leader, Delivery::Change(Change::Remove(2)));
-    cluster.deliver(CLIENT, leader, Delivery::Change(Change::AddLearner(5)));
+    let mut output = NodeOutput::try_new(config(1).output).unwrap();
+    let mut unserved = |cluster: &mut Cluster, to: NodeId, message| {
+        let message = ClientMessage {
+            client: u64::from(CLIENT),
+            token: Token([1; 16]),
+            message,
+        };
+        let from = frames::server(to % 3 + 1);
+        let node = cluster.nodes[to as usize].as_mut().unwrap();
+        assert_eq!(
+            node.deliver(from, message, &mut output),
+            Err(DeliverError::Unserved)
+        );
+    };
+    for change in [Change::Remove(2), Change::AddLearner(5)] {
+        unserved(&mut cluster, leader, Delivery::Change(change));
+    }
     assert_eq!(cluster.node(leader).log_extent().entries, before);
 
     let follower = leader % 3 + 1;
@@ -711,8 +724,11 @@ fn a_change_of_membership_and_a_snapshot_are_not_taken() {
     }
     let (base, sections) = cluster.node(leader).node().latest_snapshot().unwrap();
     let stands = cluster.base(follower);
-    cluster.deliver(leader, follower, Delivery::Snapshot { base, sections });
-    assert_eq!(cluster.node(follower).refused_snapshots(), 1);
+    unserved(
+        &mut cluster,
+        follower,
+        Delivery::Snapshot { base, sections },
+    );
     assert_eq!(cluster.base(follower), stands);
     assert!(cluster.node(follower).stopped().is_none());
 }
@@ -1170,7 +1186,7 @@ fn one_node_has_the_directory_and_a_failed_call_leaves_it() {
     for result in [create(&root.0), open(&root.0)] {
         assert!(matches!(refusal(result), PersistentError::Busy));
     }
-    node.close(&mut Vec::new()).unwrap();
+    node.close().finish().unwrap();
     // A call that fails under the lock gives it back.
     assert!(matches!(refusal(create(&root.0)), PersistentError::Exists));
     let node = open(&root.0).unwrap();
@@ -1314,7 +1330,7 @@ fn a_failed_periodic_seal_stops_the_node_with_no_later_write() {
     // One call never runs a whole election timeout: the seal is all there
     // is to write.
     let late = sample(cluster.now + 2_000 * MS);
-    node.tick(late, &mut output, &mut out).unwrap();
+    let _ = node.tick(late, &mut output).unwrap();
     assert_eq!(in_output(&output), there);
     let fault = format!("{:?}", node.stopped());
     assert!(
@@ -1620,7 +1636,7 @@ fn a_log_longer_than_64_readies_is_replayed_in_shares() {
             let mut node = open(&dir).unwrap();
             while ticked(&mut node, MS).1 > 0 {}
             assert_eq!(node.node().base().unwrap().index, over);
-            node.close(&mut Vec::new()).unwrap();
+            node.close().finish().unwrap();
         }
         lengthen(&dir, total);
         for round in 0..2 {
@@ -1642,7 +1658,7 @@ fn a_log_longer_than_64_readies_is_replayed_in_shares() {
                 }
             }
             assert_eq!(node.log_extent().first_index, 1);
-            node.close(&mut Vec::new()).unwrap();
+            node.close().finish().unwrap();
         }
     }
 }

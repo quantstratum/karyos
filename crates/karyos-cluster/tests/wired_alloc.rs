@@ -18,9 +18,9 @@ use karyos_cluster::backlog::BacklogLimits;
 use karyos_cluster::consensus::{AppendOutcome, LAN_DEDICATED, Message as CoreMessage};
 use karyos_cluster::custom::Message;
 use karyos_cluster::driver::{ConsensusCore as _, Limits, NodeId};
-use karyos_cluster::node::{Delivery, Outbox, TimedConfig, TimedMessage};
+use karyos_cluster::node::TimedConfig;
 use karyos_cluster::output::{NodeOutput, OutputSizes};
-use karyos_cluster::peer_codec::{LARGEST_FRAME, MAX_ENTRIES};
+use karyos_cluster::peer_codec::{LARGEST_FRAME, MAX_ENTRIES, Token};
 use karyos_cluster::persistent::{PersistentConfig, PersistentNode};
 use karyos_cluster::service::{ClusteredService, ContainerConfig, Context, Envelope, MAX_COMMAND};
 use karyos_cluster::snapshot::SnapshotConfig;
@@ -114,7 +114,6 @@ struct Follower {
 struct Leader {
     node: Node,
     output: NodeOutput,
-    clients: Outbox<TimedMessage>,
     followers: Vec<Follower>,
     now: u64,
     /// What the node's calls allocated once `counting`.
@@ -129,7 +128,6 @@ impl Leader {
         Self {
             node: Node::create((StdDisk, &root.0), Nothing, &config).unwrap(),
             output: NodeOutput::try_new(config.output).unwrap(),
-            clients: Vec::with_capacity(1_024),
             followers: vec![Follower::default(); voters as usize - 1],
             now: 0,
             counting: false,
@@ -138,10 +136,9 @@ impl Leader {
         }
     }
 
-    fn call(&mut self, call: impl FnOnce(&mut Node, &mut NodeOutput, &mut Outbox<TimedMessage>)) {
-        let ((), seen) =
-            count_allocations(|| call(&mut self.node, &mut self.output, &mut self.clients));
-        self.clients.clear();
+    fn call(&mut self, call: impl FnOnce(&mut Node, &mut NodeOutput)) {
+        let ((), seen) = count_allocations(|| call(&mut self.node, &mut self.output));
+        self.output.clear_clients();
         self.calls += 1;
         if self.counting {
             assert_eq!(seen, 0, "call {}", self.calls);
@@ -155,15 +152,18 @@ impl Leader {
             monotonic_ns: self.now,
             event_time_ns: self.now,
         };
-        self.call(|node, output, clients| node.tick(sample, output, clients).unwrap());
+        self.call(|node, output| {
+            let _ = node.tick(sample, output).unwrap();
+        });
     }
 
     fn propose(&mut self, command: usize) {
         let request = Request::new(u64::from(CLIENT), 1, 0, 0);
         let command = vec![7; command];
-        let message = Delivery::Request { request, command };
-        self.call(|node, output, clients| {
-            node.deliver(CLIENT, message, output, clients).unwrap();
+        self.call(|node, output| {
+            let _ = node
+                .request(request, Token([1; 16]), &command, output)
+                .unwrap();
         });
     }
 
@@ -237,8 +237,8 @@ impl Leader {
                 return;
             }
             for (from, frame) in replies {
-                self.call(|node, output, clients| {
-                    node.receive(server(from), &frame, output, clients).unwrap();
+                self.call(|node, output| {
+                    let _ = node.receive(server(from), &frame, output).unwrap();
                 });
             }
         }
@@ -364,7 +364,6 @@ fn a_follower_driven_on_another_thread_allocates_nothing() {
     measured.push(appends(&mut (last + 10), &[vec![1]]).remove(0));
     let applied = std::thread::spawn(move || {
         let mut output = NodeOutput::try_new(config.output).unwrap();
-        let mut clients = Vec::with_capacity(16);
         let mut now = 0;
         let counted = warm.len();
         for (at, frame) in warm.into_iter().chain(measured).enumerate() {
@@ -375,9 +374,8 @@ fn a_follower_driven_on_another_thread_allocates_nothing() {
                     monotonic_ns: now,
                     event_time_ns: now,
                 };
-                node.tick(sample, &mut output, &mut clients).unwrap();
-                node.receive(server(2), &frame, &mut output, &mut clients)
-                    .unwrap();
+                let _ = node.tick(sample, &mut output).unwrap();
+                let _ = node.receive(server(2), &frame, &mut output).unwrap();
             });
             if at >= counted {
                 assert_eq!(seen, 0, "{at}");

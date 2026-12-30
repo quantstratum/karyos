@@ -38,6 +38,9 @@ pub enum Pressure {
     UnappliedBytes,
     /// [`BacklogLimits::open_requests`].
     OpenRequests,
+    /// The output of a server that does not lead: it has no room to forward
+    /// the message ([`crate::output`]).
+    Output,
 }
 
 /// How much a server takes as a leader before its container has applied it:

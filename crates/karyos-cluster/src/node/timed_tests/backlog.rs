@@ -8,7 +8,7 @@ use crate::backlog::{BacklogError, Extent, LEAST_UNAPPLIED_BYTES, Pressure};
 use crate::consensus::Message as CoreMessage;
 use crate::custom::Message;
 use crate::log::FRAME_HEADER_LEN;
-use crate::node::Taker;
+use crate::outcomes::{Route, Taker};
 use crate::service::{MAX_COMMAND, REGISTER};
 
 /// The bytes of a request's frame in the log beside its command.
@@ -657,10 +657,7 @@ fn a_timer_that_is_always_due_starves_no_held_registration() {
     cluster.run(40);
     // A timer needs a session, so it comes after the bounds: they are put
     // where an earlier wait would have left them.
-    let taker = Taker {
-        reply_to: CLIENT,
-        client: CLIENT,
-    };
+    let taker = Taker::harness(Route::Direct, CLIENT);
     let held = &mut cluster.nodes[leader as usize].timed().node.deferred;
     held.extend([taker; 3]);
     let before = cluster.service(leader).fired.len();

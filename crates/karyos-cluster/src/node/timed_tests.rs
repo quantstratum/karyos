@@ -14,9 +14,11 @@
 )]
 
 mod backlog;
+mod outcomes;
 mod room;
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,7 +41,7 @@ use crate::service::{Propose, ServiceSnapshot};
 use crate::snapshot::SnapshotConfig;
 use crate::timed::{ClockError, ClockSample, TimedCore};
 use crate::{DedupConfig, Entry, HardState, RaftLog, Request};
-use karyos_archive::disk::{Disk, StdDisk};
+use karyos_archive::disk::{Disk, EntryKind, StdDisk};
 use karyos_archive::segment::Geometry;
 
 const CLIENT: NodeId = 9;
@@ -797,6 +799,15 @@ impl Disk for Faulty {
     }
     fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
         StdDisk.sync_dir(dir)
+    }
+    fn create_dir(&mut self, path: &Path) -> io::Result<()> {
+        StdDisk.create_dir(path)
+    }
+    fn entries(&mut self, dir: &Path) -> io::Result<Vec<(OsString, EntryKind)>> {
+        StdDisk.entries(dir)
+    }
+    fn kind(&mut self, path: &Path) -> io::Result<EntryKind> {
+        StdDisk.kind(path)
     }
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
         StdDisk.list(dir)
