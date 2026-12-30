@@ -154,8 +154,20 @@ pub(crate) struct Gate {
     unwritten: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The reservations of this thread that still work, if a test bounds
+    /// them.
+    pub(crate) static RESERVATIONS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Room for `more` in a new vector.
 pub(crate) fn reserved<T>(more: usize) -> Result<Vec<T>, BacklogError> {
+    #[cfg(test)]
+    if let Some(left) = RESERVATIONS.get() {
+        RESERVATIONS.set(Some(left.checked_sub(1).ok_or(BacklogError::Memory)?));
+    }
     let mut reserved = Vec::new();
     reserved
         .try_reserve_exact(more)

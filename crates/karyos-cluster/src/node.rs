@@ -92,7 +92,9 @@ use karyos_archive::segment::Geometry;
 
 use crate::backlog::{BacklogError, BacklogLimits, Extent, Gate, Metered, Pressure, reserved};
 use crate::consensus::TimeoutProfile;
-use crate::custom::{CoreSettings, Custom, StartError};
+use crate::custom::{
+    Bounds, CoreRoom, CoreSettings, Custom, READ_WINDOW, REPLAY, StartError, free_entries,
+};
 use crate::dedup::{ConfigError, Outcome, Request};
 use crate::driver::{
     Change, ConsensusCore, Detail, DriveError, DriveFault, Limits, LogView, NodeId, ReadyBuf,
@@ -264,7 +266,7 @@ pub struct Storage<'a> {
     /// The snapshot store, for a node that compacts.
     pub snapshots: Option<(&'a Path, SnapshotConfig, ServiceSnapshot)>,
     /// The Archive's hold on the log.
-    pub hold: Option<Box<dyn HoldSource>>,
+    pub hold: Option<Box<dyn HoldSource + Send>>,
 }
 
 /// The version of the node's consensus section: the core's last applied
@@ -537,7 +539,7 @@ fn open_store<D: Disk + Clone>(
 }
 
 /// The Archive's hold as the log reads it: none without a source.
-struct Hold<'a>(Option<&'a dyn HoldSource>);
+struct Hold<'a>(Option<&'a (dyn HoldSource + Send)>);
 
 impl HoldSource for Hold<'_> {
     fn hold_state(&self) -> HoldState {
@@ -548,28 +550,43 @@ impl HoldSource for Hold<'_> {
 /// How a node starts its core: the harness's one clock
 /// ([`ConsensusCore::recover`]), or a host's two ([`TimedCore`]). It lasts
 /// as long as the node, so a restart keeps it.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a node has one, and a box would be memory that no error reports"
+)]
 enum Start<C> {
     Harness,
     Timed {
         settings: CoreSettings,
         recover: RecoverTimed<C>,
+        /// The memory of the next start, if it is reserved.
+        room: Option<CoreRoom>,
     },
 }
 
 /// [`TimedCore::recover_timed`].
-type RecoverTimed<C> =
-    fn(NodeId, &[NodeId], &CoreSettings, &mut LogView<'_>) -> Result<C, StartError>;
+type RecoverTimed<C> = fn(
+    NodeId,
+    &[NodeId],
+    &CoreSettings,
+    Option<CoreRoom>,
+    &mut LogView<'_>,
+) -> Result<C, StartError>;
 
 impl<C: ConsensusCore> Start<C> {
     fn recover(
-        &self,
+        &mut self,
         id: NodeId,
         peers: &[NodeId],
         log: &mut LogView<'_>,
     ) -> Result<C, StartError> {
         match self {
             Self::Harness => Ok(C::recover(id, peers, log)),
-            Self::Timed { settings, recover } => recover(id, peers, settings, log),
+            Self::Timed {
+                settings,
+                recover,
+                room,
+            } => recover(id, peers, settings, room.take(), log),
         }
     }
 
@@ -598,7 +615,7 @@ const APPLY_ENTRIES: u64 = 1_024;
 const APPLY_BYTES: u64 = 1 << 20;
 
 /// The most entries read at once.
-const APPLY_RUN: u64 = 64;
+const APPLY_RUN: u64 = REPLAY as u64;
 
 /// What one call has read to apply.
 #[derive(Debug, Default)]
@@ -730,7 +747,7 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     since: (u64, u64),
     /// The Archive's hold on the log (A2): a prefix purge never crosses
     /// it.
-    hold: Option<Box<dyn HoldSource>>,
+    hold: Option<Box<dyn HoldSource + Send>>,
     /// Purges the hold refused.
     held_purges: u64,
     /// The core's last applied configuration entry (karyos#711).
@@ -780,7 +797,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         geometry: Geometry,
         service: S,
         config: ContainerConfig,
-        start: Start<C>,
+        mut start: Start<C>,
     ) -> Result<Self, NodeError> {
         let container = ServiceContainer::new(service.clone(), config)?;
         let mut log = RaftLog::create(disk.clone(), dir, geometry, 1)?;
@@ -1008,7 +1025,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// Reads the Archive's hold on the log from `hold` (A2's purge floor):
     /// while it holds, or cannot be read, nothing is purged.
     #[must_use]
-    pub fn with_hold(mut self, hold: Box<dyn HoldSource>) -> Self {
+    pub fn with_hold(mut self, hold: Box<dyn HoldSource + Send>) -> Self {
         self.hold = Some(hold);
         self
     }
@@ -1236,7 +1253,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     ///
     /// The log's close error.
     pub fn shutdown(&mut self) -> Result<(), LogError> {
-        match self.running.take() {
+        let running = self.running.take();
+        self.free_buffers();
+        match running {
             Some((_, log)) => log.close(),
             None => Ok(()),
         }
@@ -1785,6 +1804,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// server took.
     fn duty(&mut self, out: &mut Outbox<Delivery<C::Message>>) {
         let Some((mut core, mut log)) = self.running.take() else {
+            self.free_buffers();
             self.give_up(out);
             return;
         };
@@ -1876,11 +1896,37 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         for to in snapshot_to {
             self.send_snapshot(to, out);
         }
+        // The core took its own along.
+        if self.running.is_none() {
+            self.free_buffers();
+        }
         self.give_up(out);
         debug_assert!(
             self.pending.len() <= self.unapplied(),
             "a waiter without an entry left to apply"
         );
+    }
+
+    /// Frees what a host's node reads, writes and applies with, once it is
+    /// down, whatever entries a failure left there. [`TimedNode::restart`]
+    /// reserves it again.
+    fn free_buffers(&mut self) {
+        if self.gate.is_some() {
+            self.ready = ReadyBuf::default();
+            self.committed = Vec::new();
+            self.spare = Vec::new();
+            self.window = Vec::new();
+            self.encoded = Vec::new();
+        }
+    }
+
+    /// Takes the memory of a host's node.
+    fn hold(&mut self, buffers: Buffers<C::Message>) {
+        self.ready = buffers.ready;
+        self.committed = buffers.run;
+        self.spare = buffers.spare;
+        self.window = buffers.window;
+        self.encoded = buffers.encoded;
     }
 
     /// Applies the committed entries after [`Self::applied`] that are
@@ -2344,6 +2390,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             self.apply_held_from = None;
         }
         self.running = None;
+        self.free_buffers();
         self.pending.clear();
         self.deferred.clear();
         self.led = None;
@@ -2579,19 +2626,52 @@ pub struct TimedConfig {
 }
 
 /// The memory for what a host's node takes and has not answered, reserved
-/// before the node touches its directory. It lasts as long as the node.
+/// before the node touches its directory. It lasts as long as the node. And
+/// the memory of its first start.
 pub(crate) struct Tables {
+    room: Option<CoreRoom>,
+    buffers: Buffers<<Custom as ConsensusCore>::Message>,
     gate: Gate,
     pending: VecDeque<Waiter>,
     /// Every open request can be a held registration.
     held: Vec<Taker>,
 }
 
+/// What a host's node reads, writes and applies with, beside its core: from
+/// a start until it goes down.
+struct Buffers<M> {
+    ready: ReadyBuf<M>,
+    /// The entries that it applies at once, and their buffers.
+    run: Vec<Entry>,
+    spare: Vec<Entry>,
+    window: Vec<u8>,
+    encoded: Vec<u8>,
+}
+
+/// The memory of one start.
+fn start_memory<M>(limits: &Limits, voters: usize) -> Result<(CoreRoom, Buffers<M>), StartError> {
+    fn room<T>(more: usize) -> Result<Vec<T>, StartError> {
+        reserved(more).map_err(|_| StartError::Memory)
+    }
+    let bounds = Bounds::host(limits, voters).ok_or(StartError::Limits)?;
+    let buffers = Buffers {
+        ready: ReadyBuf::with_spare(room(bounds.ready_entries)?),
+        run: room(REPLAY)?,
+        spare: free_entries(REPLAY, bounds.payload)?,
+        window: room(READ_WINDOW)?,
+        encoded: room(bounds.payload)?,
+    };
+    Ok((CoreRoom::host(limits, voters)?, buffers))
+}
+
 impl Tables {
-    fn of(config: &TimedConfig) -> Result<Self, BacklogError> {
+    fn of(config: &TimedConfig, voters: usize) -> Result<Self, NodeError> {
+        let (room, buffers) = start_memory(&config.limits, voters)?;
         let gate = Gate::try_new(config.backlog, config.container.timers)?;
         let open = gate.open_requests();
         Ok(Self {
+            room: Some(room),
+            buffers,
             gate,
             pending: reserved(open)?.into(),
             held: reserved(open)?,
@@ -2648,7 +2728,8 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         service: S,
         config: &TimedConfig,
     ) -> Result<Self, NodeError> {
-        let tables = Tables::of(config)?;
+        let _ = Self::check(id, &peers, config)?;
+        let tables = Tables::of(config, peers.len())?;
         Self::create_in(id, peers, (disk, dir), geometry, service, (config, tables))
     }
 
@@ -2658,7 +2739,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         (disk, dir): (D, &Path),
         geometry: Geometry,
         service: S,
-        (config, tables): (&TimedConfig, Tables),
+        (config, mut tables): (&TimedConfig, Tables),
     ) -> Result<Self, NodeError> {
         let clock = Self::check(id, &peers, config)?;
         let node = ClusterNode::create_with(
@@ -2667,7 +2748,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
             geometry,
             service,
             config.container,
-            Self::start(config),
+            Self::start(config, &mut tables),
         )?;
         Ok(Self::with_tables(node, clock, tables))
     }
@@ -2677,6 +2758,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         node.gate = Some(tables.gate);
         node.pending = tables.pending;
         node.deferred = tables.held;
+        node.hold(tables.buffers);
         Self { node, clock }
     }
 
@@ -2696,7 +2778,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         storage: Storage<'_>,
     ) -> Result<Self, NodeError> {
         let clock = Self::check(id, &peers, config)?;
-        let tables = Tables::of(config)?;
+        let mut tables = Tables::of(config, peers.len())?;
         let node = ClusterNode::open_with(
             (id, peers),
             (disk, dir),
@@ -2704,7 +2786,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
             service,
             config.container,
             storage,
-            (Self::start(config), None),
+            (Self::start(config, &mut tables), None),
         )?;
         Ok(Self::with_tables(node, clock, tables))
     }
@@ -2729,7 +2811,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         (disk, dir): (D, &Path),
         geometry: Geometry,
         service: S,
-        (config, tables): (&TimedConfig, Tables),
+        (config, mut tables): (&TimedConfig, Tables),
         storage: Storage<'_>,
     ) -> Result<Self, NodeError> {
         let (peers, own) = own;
@@ -2741,7 +2823,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
             service,
             config.container,
             storage,
-            (Self::start(config), Some(own)),
+            (Self::start(config, &mut tables), Some(own)),
         )?;
         Ok(Self::with_tables(node, clock, tables))
     }
@@ -2756,7 +2838,7 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
     ) -> Result<Tables, NodeError> {
         let _ = Self::check(id, peers, config)?;
         let _ = ServiceContainer::new(service, config.container)?;
-        Ok(Tables::of(config)?)
+        Tables::of(config, peers.len())
     }
 
     /// The first index, the number of entries and the bytes of its log,
@@ -2803,10 +2885,11 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         Ok(clock)
     }
 
-    fn start(config: &TimedConfig) -> Start<Custom> {
+    fn start(config: &TimedConfig, tables: &mut Tables) -> Start<Custom> {
         Start::Timed {
             settings: config.core(),
             recover: Custom::recover_timed,
+            room: tables.room.take(),
         }
     }
 
@@ -2914,7 +2997,19 @@ impl<S: ClusteredService + Clone, D: Disk + Clone> TimedNode<S, D> {
         self.node.crash();
         self.node.disk = disk;
         self.clock.reset();
-        self.node.start()
+        if let Start::Timed { settings, room, .. } = &mut self.node.start {
+            let (core, buffers) = start_memory(&settings.limits, self.node.peers.len())?;
+            *room = Some(core);
+            self.node.hold(buffers);
+        }
+        let started = self.node.start();
+        if started.is_err() {
+            if let Start::Timed { room, .. } = &mut self.node.start {
+                *room = None;
+            }
+            self.node.free_buffers();
+        }
+        started
     }
 }
 

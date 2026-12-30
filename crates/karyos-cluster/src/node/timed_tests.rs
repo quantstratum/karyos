@@ -14,6 +14,7 @@
 )]
 
 mod backlog;
+mod room;
 
 use std::collections::VecDeque;
 use std::io;

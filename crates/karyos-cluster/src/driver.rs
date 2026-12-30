@@ -597,6 +597,14 @@ impl<M> ReadyBuf<M> {
         entry
     }
 
+    /// One whose pool is `spare`, empty, with the room it was reserved with.
+    pub(crate) fn with_spare(spare: Vec<Entry>) -> Self {
+        Self {
+            spare,
+            ..Self::default()
+        }
+    }
+
     /// Moves the pool's entries to `into`, for a core that converts its
     /// entries before [`ConsensusCore::ready_into`] runs and keeps a pool of
     /// its own.
