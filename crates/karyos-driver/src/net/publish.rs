@@ -1134,7 +1134,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Whether the endpoint of every path of `subscription` has failed for
     /// good (karyos#1571): if so it receives nothing more and must be removed
     /// and added again to recover. `false` for an unknown subscription or
-    /// before the receiver's first cycle. The check runs on the control path.
+    /// before the receiver's first cycle, and while a later path that could not
+    /// open yet is tried again (karyos#1606). The check runs on the control path.
     #[must_use]
     pub fn network_subscription_endpoint_failed(
         &self,
@@ -1615,7 +1616,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .zip(&binds)
             .map(|((endpoint, _), (bind, _))| (*endpoint, !bind.ip().is_unspecified()))
             .collect();
-        if paths.len() > 1 && !paired && !net.paths_apart(&paths) {
+        if paths.len() > 1 && !paired && !net.paths_apart(paths.iter().copied()) {
             for (endpoint, _) in paths {
                 net.release_send_endpoint(endpoint);
             }

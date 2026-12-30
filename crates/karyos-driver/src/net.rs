@@ -868,6 +868,10 @@ struct PendingLaterPath {
     slot: usize,
     bind: SocketAddr,
     config: Option<MulticastConfig>,
+    /// The NAK control group that the table named for it at the add, with the
+    /// slot of its entry, which the subscription holds while the path waits: it
+    /// joins this one, whatever the table names by then.
+    control: Option<(usize, SocketAddr)>,
     attempts: u16,
     next_try_ns: u64,
 }
@@ -878,32 +882,28 @@ struct PendingControl {
     path_index: usize,
     bind: SocketAddr,
     config: MulticastConfig,
+    /// The group that the table named at the add. The subscription holds its
+    /// entry.
+    group: SocketAddr,
     attempts: u16,
     next_try_ns: u64,
 }
 
 /// Outcome of trying to join a NAK control group endpoint.
 enum ControlGroupTry {
-    /// Table names no control group for this route.
-    None,
-    /// Joined the control group endpoint and table slot.
-    Joined {
-        endpoint: EndpointId,
-        group: SocketAddr,
-        slot: usize,
-    },
+    /// Joined with this endpoint.
+    Joined(EndpointId),
     /// Passing refusal (`NetworkBusy`, e.g. retiring endpoint): retry in duty.
-    Busy { slot: usize },
+    Busy,
     /// Non-passing refusal (e.g. `NetworkEndpoint` held by another program):
     /// counted once and never retried.
-    Failed { slot: usize },
+    Failed,
 }
 
 /// Outcome of opening, pinning, and posting a later subscription path.
 struct AdmittedLaterPath {
     path: EndpointId,
     control: Option<(EndpointId, SocketAddr)>,
-    control_slot: Option<usize>,
     control_busy: bool,
 }
 
@@ -917,41 +917,42 @@ enum LaterPathError {
     Failed,
 }
 
-/// Shared subscription parameters used when opening a later path at add
-/// or on a duty-cycle retry.
-#[derive(Clone, Copy)]
-/// Tracks the paths that a subscription already holds during `open_and_post_later_path`
-/// so the `paths_apart` check can compare each new path to the existing ones.
-/// Stack-allocated; capacity is exactly `MAX_PATHS`.
+/// The paths that a subscription holds, each with whether its channel gives the
+/// address, for `Network::paths_apart` to compare each new path with. On the
+/// stack: a retry runs in the duty cycle.
 struct ApartStack {
-    paths: [(EndpointId, bool); MAX_PATHS],
-    len: usize,
+    paths: [Option<(EndpointId, bool)>; MAX_PATHS],
 }
 
 impl ApartStack {
     fn new() -> Self {
         Self {
-            paths: [(EndpointId(0), false); MAX_PATHS],
-            len: 0,
+            paths: [None; MAX_PATHS],
         }
     }
 
-    fn push(&mut self, item: (EndpointId, bool)) {
-        if self.len < MAX_PATHS {
-            self.paths[self.len] = item;
-            self.len += 1;
+    /// Adds a path. A channel has at most `MAX_PATHS`.
+    fn push(&mut self, path: (EndpointId, bool)) {
+        if let Some(free) = self.paths.iter_mut().find(|held| held.is_none()) {
+            *free = Some(path);
         }
     }
 
+    /// Takes out the path added last.
     fn pop(&mut self) {
-        self.len = self.len.saturating_sub(1);
+        if let Some(last) = self.paths.iter_mut().rev().find(|held| held.is_some()) {
+            *last = None;
+        }
     }
 
-    fn as_slice(&self) -> &[(EndpointId, bool)] {
-        &self.paths[..self.len]
+    fn iter(&self) -> impl Iterator<Item = (EndpointId, bool)> + '_ {
+        self.paths.iter().flatten().copied()
     }
 }
 
+/// Shared subscription parameters used when opening a later path at add
+/// or on a duty-cycle retry.
+#[derive(Clone, Copy)]
 struct LaterPathSpec {
     endpoint: EndpointId,
     stream_id: i32,
@@ -1059,6 +1060,13 @@ impl NetSubscription {
         std::iter::once(self.solicit_reopen)
             .chain(controls)
             .any(|reopen| reopen.retry.is_some())
+    }
+
+    /// Whether a later path or a control group of it, refused at the add with
+    /// `NetworkBusy`, waits for its next try (karyos#1606).
+    fn waits(&self) -> bool {
+        self.pending_later.iter().any(Option::is_some)
+            || self.pending_controls.iter().any(Option::is_some)
     }
 
     /// The receiver entries it holds: its first path's, each later one's,
@@ -1609,8 +1617,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// Control group joins that failed, at an add or when a failed endpoint is
     /// replaced (karyos#1695): those keys run without peer suppression input
     /// (RC-15), in the second case until a later try succeeds. An add counts
-    /// every failure. A replacement does not count a try that was refused as
-    /// busy.
+    /// every failure but one that was refused as busy, which counts once its
+    /// retries end without a success (karyos#1606). A replacement does not count
+    /// a try that was refused as busy.
     control_join_failures: u64,
     /// Unicast control endpoints that could not open (plan 164).
     solicit_endpoint_failures: u64,
@@ -1637,7 +1646,8 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     managed_guards: bool,
     /// Channels with `paths` refused because they cannot be isolated.
     paths_refused: u64,
-    /// Later paths of subscriptions that could not be held.
+    /// Later paths of subscriptions that could not be held, those whose
+    /// retries ended included (karyos#1606).
     path_failures: u64,
     /// What the conflated views of network images did
     /// (conflated-network-images.md).
@@ -2179,7 +2189,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
 
     /// Whether the opened `paths` of one channel to a group are on interfaces of
     /// their own ([`crate::agents::endpoints::Endpoints::paths_apart`]).
-    pub(crate) fn paths_apart(&self, paths: &[(EndpointId, bool)]) -> bool {
+    pub(crate) fn paths_apart(&self, paths: impl IntoIterator<Item = (EndpointId, bool)>) -> bool {
         self.endpoints.paths_apart(paths)
     }
 
@@ -2513,14 +2523,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
             // Its NAKs to a control group leave from one endpoint, which has one
             // TTL (karyos#1709). Without one the TTL has no effect. One that is
-            // being replaced counts (karyos#1695). A later path pending retry
-            // that has a multicast config will join a control group once it
-            // opens, so it counts too (karyos#1606).
+            // being replaced counts (karyos#1695), and so does one that waits for
+            // its first try to succeed, alone or with its path (karyos#1606).
             let controls = entry.control_admitted.iter().flatten().any(Option::is_some)
+                || entry.pending_controls.iter().any(Option::is_some)
                 || entry
                     .pending_later
                     .iter()
-                    .any(|p| p.as_ref().is_some_and(|p| p.config.is_some()));
+                    .flatten()
+                    .any(|pending| pending.control.is_some());
             if controls && entry.ttl != ttl {
                 release(&mut self.send_endpoints, endpoint);
                 return Err(DriverError::MulticastTtlMismatch);
@@ -2530,10 +2541,16 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             // handle whose own `nak-control` (`names_control`) asks for
             // others, or for one where a path joined none (a failed join, an
             // unreliable key), is refused (karyos#1086 review). A handle
-            // without the key shares what the key joined.
+            // without the key shares what the key joined. A path that waits
+            // will join the group it was added with (karyos#1606).
+            let waiting = entry
+                .pending_later
+                .map(|pending| pending.map(|pending| pending.control.map(|(_, group)| group)));
             let admitted = entry
                 .control_admitted
-                .iter()
+                .into_iter()
+                .zip(std::iter::once(None).chain(waiting))
+                .map(|(admitted, waiting)| admitted.or(waiting))
                 .zip(asked_controls)
                 .all(|(admitted, asked)| admitted.is_none_or(|admitted| admitted == asked));
             if names_control && !admitted {
@@ -2585,35 +2602,29 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let now = (self.clock)();
         let mut pending_controls = [None; LATER_PATHS + 1];
         let mut control_held = [false; MAX_CONTROL_GROUPS];
-        let control = match (reliable, multicast) {
-            (true, Some(config)) => match self.try_hold_control_group(bind, config, ttl) {
-                ControlGroupTry::Joined {
-                    endpoint: control_ep,
-                    group,
-                    slot,
-                } => {
-                    control_group::hold_slot(&mut self.control_group_uses, &mut control_held, slot);
-                    Some((control_ep, group))
+        let mut control = None;
+        if reliable
+            && let Some(config) = multicast
+            && let Some((slot, group)) = self.control_group_of(bind, config)
+        {
+            control_group::hold_slot(&mut self.control_group_uses, &mut control_held, slot);
+            match self.try_hold_control_group(bind, config, group, ttl) {
+                ControlGroupTry::Joined(endpoint) => control = Some((endpoint, group)),
+                ControlGroupTry::Busy => {
+                    if let Some(first) = pending_controls.first_mut() {
+                        *first = Some(PendingControl {
+                            path_index: 0,
+                            bind,
+                            config,
+                            group,
+                            attempts: 0,
+                            next_try_ns: retry_deadline(now),
+                        });
+                    }
                 }
-                ControlGroupTry::Busy { slot } => {
-                    control_group::hold_slot(&mut self.control_group_uses, &mut control_held, slot);
-                    pending_controls[0] = Some(PendingControl {
-                        path_index: 0,
-                        bind,
-                        config,
-                        attempts: 0,
-                        next_try_ns: retry_deadline(now),
-                    });
-                    None
-                }
-                ControlGroupTry::Failed { slot } => {
-                    control_group::hold_slot(&mut self.control_group_uses, &mut control_held, slot);
-                    None
-                }
-                ControlGroupTry::None => None,
-            },
-            _ => None,
-        };
+                ControlGroupTry::Failed => {}
+            }
+        }
         // A multicast key sends its SOLICITs from the driver's unicast
         // control endpoint of its family (network-control-schemas.md §6.3,
         // plan 164): one per driver and family, held by every multicast key
@@ -2736,26 +2747,32 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .enumerate()
         {
             *route = Some((*bind, *config));
-            match self.open_and_post_later_path(&spec, *bind, *config, Some(&mut apart)) {
+            let named = config
+                .filter(|_| reliable)
+                .and_then(|config| self.control_group_of(*bind, config));
+            let group = named.map(|(_, group)| group);
+            let opened = self.open_and_post_later_path(&spec, *bind, *config, group, &mut apart);
+            // Held also while the path waits: nobody else takes the entry then.
+            if let Some((at, _)) = named
+                && !matches!(opened, Err(LaterPathError::Failed))
+            {
+                control_group::hold_slot(&mut self.control_group_uses, &mut control_held, at);
+            }
+            match opened {
                 Ok(opened) => {
                     *slot = Some(opened.path);
-                    if let Some(at) = opened.control_slot {
-                        control_group::hold_slot(
-                            &mut self.control_group_uses,
-                            &mut control_held,
-                            at,
-                        );
-                    }
                     *control_slot = opened.control.map(|(control, _)| control);
                     *admitted = Some(opened.control.map(|(_, group)| group));
                     if opened.control_busy
-                        && let Some(cfg) = config
-                        && let Some(pending) = pending_controls.get_mut(1 + index)
+                        && let (Some(config), Some(group)) = (*config, group)
+                        && let Some(path_index) = index.checked_add(1)
+                        && let Some(pending) = pending_controls.get_mut(path_index)
                     {
                         *pending = Some(PendingControl {
-                            path_index: 1 + index,
+                            path_index,
                             bind: *bind,
-                            config: *cfg,
+                            config,
+                            group,
                             attempts: 0,
                             next_try_ns: retry_deadline(now),
                         });
@@ -2767,14 +2784,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                             slot: index,
                             bind: *bind,
                             config: *config,
+                            control: named,
                             attempts: 0,
                             next_try_ns: retry_deadline(now),
                         });
                     }
                 }
-                Err(LaterPathError::Failed) => {
-                    self.count_path_failure();
-                }
+                Err(LaterPathError::Failed) => self.count_path_failure(),
             }
         }
         self.compare_paths = true;
@@ -3071,26 +3087,31 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.paths_isolated = false;
     }
 
-    /// Sets the retry deadline of the first pending later path of the
-    /// subscription at `sub_idx` for tests that need to control timing.
+    /// Sets the next try of the pending later paths and control groups of the
+    /// subscription at `sub_idx`, for tests that need to control timing.
     #[cfg(test)]
-    pub(crate) fn set_pending_later_next_try(&mut self, sub_idx: usize, next_try_ns: u64) {
+    pub(crate) fn set_pending_next_try(&mut self, sub_idx: usize, next_try_ns: u64) {
         if let Some(entry) = self.subscriptions.get_mut(sub_idx) {
             for p in entry.pending_later.iter_mut().flatten() {
+                p.next_try_ns = next_try_ns;
+            }
+            for p in entry.pending_controls.iter_mut().flatten() {
                 p.next_try_ns = next_try_ns;
             }
         }
     }
 
-    /// Holds, pins, checks uniqueness, joins any NAK control group, and
-    /// posts `AddSubscription` for a later path of a subscription
+    /// Holds, pins, checks uniqueness, joins its NAK control group `group` if
+    /// any, and posts `AddSubscription` for a later path of a subscription
     /// (karyos#1606). Used by both `add_subscription` and duty-cycle retries.
+    /// `apart` has the paths that the subscription holds, and then this one too.
     fn open_and_post_later_path(
         &mut self,
         spec: &LaterPathSpec,
         bind: SocketAddr,
         config: Option<MulticastConfig>,
-        mut apart: Option<&mut ApartStack>,
+        group: Option<SocketAddr>,
+        apart: &mut ApartStack,
     ) -> Result<AdmittedLaterPath, LaterPathError> {
         let path = self
             .hold_endpoint(bind, config)
@@ -3115,41 +3136,23 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         // endpoint is shared and its address has moved since: one
         // physical path would count twice. Paired paths have their check
         // of the routes.
-        if let Some(apart) = apart.as_mut() {
-            apart.push((path, names_address(config)));
-            if config.is_some() && !self.paths_apart(apart.as_slice()) {
-                apart.pop();
-                release(&mut self.send_endpoints, path);
-                return Err(LaterPathError::Failed);
-            }
+        apart.push((path, names_address(config)));
+        if config.is_some() && !self.paths_apart(apart.iter()) {
+            apart.pop();
+            release(&mut self.send_endpoints, path);
+            return Err(LaterPathError::Failed);
         }
         self.endpoints.pin(path);
         // Its own NAK control group, if the table names one for its
         // interface (karyos#1064); a paired unicast path joins none
         // (karyos#1043).
         let mut control = None;
-        let mut control_slot = None;
         let mut control_busy = false;
-        if spec.reliable
-            && let Some(cfg) = config
-        {
-            match self.try_hold_control_group(bind, cfg, spec.ttl) {
-                ControlGroupTry::Joined {
-                    endpoint: control_ep,
-                    group,
-                    slot,
-                } => {
-                    control = Some((control_ep, group));
-                    control_slot = Some(slot);
-                }
-                ControlGroupTry::Busy { slot } => {
-                    control_slot = Some(slot);
-                    control_busy = true;
-                }
-                ControlGroupTry::Failed { slot } => {
-                    control_slot = Some(slot);
-                }
-                ControlGroupTry::None => {}
+        if let (Some(config), Some(group)) = (config, group) {
+            match self.try_hold_control_group(bind, config, group, spec.ttl) {
+                ControlGroupTry::Joined(endpoint) => control = Some((endpoint, group)),
+                ControlGroupTry::Busy => control_busy = true,
+                ControlGroupTry::Failed => {}
             }
         }
         let posted = self
@@ -3170,9 +3173,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 path_skew: spec.path_skew,
             });
         if posted.is_err() {
-            if let Some(apart) = apart {
-                apart.pop();
-            }
+            apart.pop();
             release(&mut self.send_endpoints, path);
             if let Some((control_ep, _)) = control {
                 release(&mut self.send_endpoints, control_ep);
@@ -3182,257 +3183,197 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         Ok(AdmittedLaterPath {
             path,
             control,
-            control_slot,
             control_busy,
         })
     }
 
-    /// Tries to join the NAK control group endpoint for `(bind, config)`
-    /// without allocating, distinguishing a passing `NetworkBusy` from a
-    /// non-passing failure (karyos#1606). They leave with `ttl`: a key
+    /// Tries to join `group`, the NAK control group of the data path at `bind`
+    /// with `config`, distinguishing a passing `NetworkBusy` from a non-passing
+    /// failure (karyos#1606), which it counts. The NAKs leave with `ttl`: a key
     /// with another one gets an endpoint of its own on the same port, where the
     /// backend can open it (karyos#1709).
     fn try_hold_control_group(
         &mut self,
         bind: SocketAddr,
         config: MulticastConfig,
+        group: SocketAddr,
         ttl: u8,
     ) -> ControlGroupTry {
-        let Some((slot, group)) = self.control_group_of(bind, config) else {
-            return ControlGroupTry::None;
-        };
         let mut control = config;
         control.group = group.ip();
         control.ttl = ttl;
         control.loopback = self.multicast_loopback;
         let local = SocketAddr::new(bind.ip(), group.port());
         match self.hold_control_endpoint(local, control) {
-            Ok(endpoint) => ControlGroupTry::Joined {
-                endpoint,
-                group,
-                slot,
-            },
-            Err(DriverError::NetworkBusy) => ControlGroupTry::Busy { slot },
+            Ok(endpoint) => ControlGroupTry::Joined(endpoint),
+            Err(DriverError::NetworkBusy) => ControlGroupTry::Busy,
             Err(_) => {
-                if let Some(count) = self.control_join_failures.checked_add(1) {
-                    self.control_join_failures = count;
-                }
-                ControlGroupTry::Failed { slot }
+                self.count_control_join_failure();
+                ControlGroupTry::Failed
             }
         }
     }
 
+    /// One NAK control group that could not be joined.
+    fn count_control_join_failure(&mut self) {
+        if let Some(count) = self.control_join_failures.checked_add(1) {
+            self.control_join_failures = count;
+        }
+    }
+
     /// Retries later subscription paths and NAK control groups that failed
-    /// with `NetworkBusy`, at a bounded pace and without allocating
-    /// (karyos#1606).
+    /// with `NetworkBusy`, at a bounded pace (karyos#1606). It allocates only
+    /// what the open of a socket does.
     fn retry_later_subscriptions(&mut self, now: u64) {
-        for sub_idx in 0..self.subscriptions.len() {
-            let Some((
-                spec,
-                pending_later,
-                pending_controls,
-                mut later,
-                mut later_routes,
-                first_names_address,
-            )) = self.subscriptions.get(sub_idx).map(|entry| {
-                (
-                    LaterPathSpec {
-                        endpoint: entry.endpoint,
-                        stream_id: entry.stream_id,
-                        max_term_length: entry.max_term_length,
-                        reliable: entry.reliable,
-                        identity: entry.identity,
-                        conflated: entry.conflated,
-                        solicit: entry.solicit,
-                        path_skew: entry.path_skew,
-                        ttl: entry.ttl,
-                    },
-                    entry.pending_later,
-                    entry.pending_controls,
-                    entry.later,
-                    entry.later_routes,
-                    entry.first_names_address,
-                )
-            })
-            else {
+        for index in 0..self.subscriptions.len() {
+            // In steady state nothing waits.
+            if self
+                .subscriptions
+                .get(index)
+                .is_none_or(|entry| !entry.waits())
+            {
+                continue;
+            }
+            self.retry_later_paths(index, now);
+            self.retry_control_groups(index, now);
+        }
+    }
+
+    /// The later paths of the subscription at `index` that are due.
+    fn retry_later_paths(&mut self, index: usize, now: u64) {
+        let Some(entry) = self.subscriptions.get(index) else {
+            return;
+        };
+        let spec = LaterPathSpec {
+            endpoint: entry.endpoint,
+            stream_id: entry.stream_id,
+            max_term_length: entry.max_term_length,
+            reliable: entry.reliable,
+            identity: entry.identity,
+            conflated: entry.conflated,
+            solicit: entry.solicit,
+            path_skew: entry.path_skew,
+            ttl: entry.ttl,
+        };
+        // One for all of them: two that open in the same cycle are compared
+        // with each other too.
+        let mut apart = ApartStack::new();
+        apart.push((entry.endpoint, entry.first_names_address));
+        for (path, route) in entry.later.iter().zip(&entry.later_routes) {
+            if let (Some(path), Some((_, config))) = (path, route) {
+                apart.push((*path, names_address(*config)));
+            }
+        }
+        for mut item in entry.pending_later.into_iter().flatten() {
+            if now < item.next_try_ns {
+                continue;
+            }
+            let group = item.control.map(|(_, group)| group);
+            let opened =
+                self.open_and_post_later_path(&spec, item.bind, item.config, group, &mut apart);
+            let waits = matches!(opened, Err(LaterPathError::Busy))
+                && !advance_retry(&mut item.attempts, &mut item.next_try_ns, now);
+            if opened.is_err() && !waits {
+                self.count_path_failure();
+            }
+            let Some(entry) = self.subscriptions.get_mut(index) else {
+                return;
+            };
+            if let Some(pending) = entry.pending_later.get_mut(item.slot) {
+                *pending = waits.then_some(item);
+            }
+            let Ok(opened) = opened else {
                 continue;
             };
-            for (slot_idx, pending) in pending_later.into_iter().enumerate() {
-                let Some(mut item) = pending else {
-                    continue;
-                };
-                if now < item.next_try_ns {
-                    continue;
-                }
-                // Build the held-paths list from the local snapshot (which is
-                // updated on each successful open in this pass) so that
-                // `open_and_post_later_path` runs `paths_apart` against every
-                // path the subscription already holds, including ones opened
-                // earlier in the same duty cycle.
-                let mut apart = ApartStack::new();
-                apart.push((spec.endpoint, first_names_address));
-                for (ep, route) in later.iter().zip(later_routes.iter()) {
-                    if let (Some(ep), Some(route)) = (ep, route) {
-                        apart.push((*ep, names_address(route.1)));
-                    }
-                }
-                match self.open_and_post_later_path(&spec, item.bind, item.config, Some(&mut apart))
-                {
-                    Ok(opened) => {
-                        // Update the local snapshot so subsequent slots in this
-                        // pass build their `apart` list with the new path.
-                        if let Some(slot) = later.get_mut(item.slot) {
-                            *slot = Some(opened.path);
-                        }
-                        if let Some(route) = later_routes.get_mut(item.slot) {
-                            *route = Some((item.bind, item.config));
-                        }
-                        self.compare_paths = true;
-                        if let Some(entry) = self.subscriptions.get_mut(sub_idx) {
-                            if let Some(later_slot) = entry.later.get_mut(item.slot) {
-                                *later_slot = Some(opened.path);
-                            }
-                            if let Some(at) = opened.control_slot {
-                                control_group::hold_slot(
-                                    &mut self.control_group_uses,
-                                    &mut entry.control_held,
-                                    at,
-                                );
-                            }
-                            if let Some(ctrl_slot) = entry.later_controls.get_mut(item.slot) {
-                                *ctrl_slot = opened.control.map(|(ep, _)| ep);
-                            }
-                            if let Some(admitted) = entry.control_admitted.get_mut(1 + item.slot) {
-                                *admitted = Some(opened.control.map(|(_, g)| g));
-                            }
-                            if let Some(p) = entry.pending_later.get_mut(slot_idx) {
-                                *p = None;
-                            }
-                            if opened.control_busy
-                                && let Some(cfg) = item.config
-                                && let Some(pc) = entry.pending_controls.get_mut(1 + item.slot)
-                            {
-                                *pc = Some(PendingControl {
-                                    path_index: 1 + item.slot,
-                                    bind: item.bind,
-                                    config: cfg,
-                                    attempts: 0,
-                                    next_try_ns: retry_deadline(now),
-                                });
-                            }
-                        }
-                    }
-                    Err(LaterPathError::Busy) => {
-                        let exhausted =
-                            advance_retry(&mut item.attempts, &mut item.next_try_ns, now);
-                        if exhausted {
-                            self.count_path_failure();
-                        }
-                        if let Some(entry) = self.subscriptions.get_mut(sub_idx)
-                            && let Some(p) = entry.pending_later.get_mut(slot_idx)
-                        {
-                            *p = (!exhausted).then_some(item);
-                        }
-                    }
-                    Err(LaterPathError::Failed) => {
-                        self.count_path_failure();
-                        if let Some(entry) = self.subscriptions.get_mut(sub_idx)
-                            && let Some(p) = entry.pending_later.get_mut(slot_idx)
-                        {
-                            *p = None;
-                        }
-                    }
-                }
+            self.compare_paths = true;
+            if let Some(later) = entry.later.get_mut(item.slot) {
+                *later = Some(opened.path);
             }
-            for (ctrl_idx, pending) in pending_controls.into_iter().enumerate() {
-                let Some(mut item) = pending else {
-                    continue;
-                };
-                if now < item.next_try_ns {
-                    continue;
-                }
-                let data_endpoint = self.subscriptions.get(sub_idx).and_then(|entry| {
-                    if item.path_index == 0 {
-                        Some(entry.endpoint)
-                    } else {
-                        entry.later.get(item.path_index - 1).copied().flatten()
-                    }
+            if let Some(control) = entry.later_controls.get_mut(item.slot) {
+                *control = opened.control.map(|(endpoint, _)| endpoint);
+            }
+            // Of all paths, the first one included.
+            let Some(path_index) = item.slot.checked_add(1) else {
+                continue;
+            };
+            if let Some(admitted) = entry.control_admitted.get_mut(path_index) {
+                *admitted = Some(opened.control.map(|(_, group)| group));
+            }
+            if opened.control_busy
+                && let (Some(config), Some(group)) = (item.config, group)
+                && let Some(pending) = entry.pending_controls.get_mut(path_index)
+            {
+                *pending = Some(PendingControl {
+                    path_index,
+                    bind: item.bind,
+                    config,
+                    group,
+                    attempts: 0,
+                    next_try_ns: retry_deadline(now),
                 });
-                let Some(data_endpoint) = data_endpoint else {
-                    continue;
-                };
-                match self.try_hold_control_group(item.bind, item.config, spec.ttl) {
-                    ControlGroupTry::Joined {
-                        endpoint: control_ep,
-                        group,
-                        slot,
-                    } => {
-                        let posted =
-                            self.links
-                                .receiver
-                                .post(|reply| AgentCommand::SetControlGroup {
-                                    reply,
-                                    endpoint: data_endpoint,
-                                    stream_id: spec.stream_id,
-                                    control_group: (control_ep, group),
-                                });
-                        if posted.is_err() {
-                            release(&mut self.send_endpoints, control_ep);
-                            let exhausted =
-                                advance_retry(&mut item.attempts, &mut item.next_try_ns, now);
-                            if exhausted
-                                && let Some(count) = self.control_join_failures.checked_add(1)
-                            {
-                                self.control_join_failures = count;
-                            }
-                            if let Some(entry) = self.subscriptions.get_mut(sub_idx)
-                                && let Some(p) = entry.pending_controls.get_mut(ctrl_idx)
-                            {
-                                *p = (!exhausted).then_some(item);
-                            }
-                        } else if let Some(entry) = self.subscriptions.get_mut(sub_idx) {
-                            control_group::hold_slot(
-                                &mut self.control_group_uses,
-                                &mut entry.control_held,
-                                slot,
-                            );
-                            if item.path_index == 0 {
-                                entry.control = Some(control_ep);
-                            } else if let Some(c) =
-                                entry.later_controls.get_mut(item.path_index - 1)
-                            {
-                                *c = Some(control_ep);
-                            }
-                            if let Some(admitted) = entry.control_admitted.get_mut(item.path_index)
-                            {
-                                *admitted = Some(Some(group));
-                            }
-                            if let Some(p) = entry.pending_controls.get_mut(ctrl_idx) {
-                                *p = None;
-                            }
-                        }
+            }
+        }
+    }
+
+    /// The NAK control groups of the subscription at `index` that are due.
+    fn retry_control_groups(&mut self, index: usize, now: u64) {
+        let Some(entry) = self.subscriptions.get(index) else {
+            return;
+        };
+        let (stream_id, ttl) = (entry.stream_id, entry.ttl);
+        let paths: [Option<EndpointId>; LATER_PATHS + 1] = {
+            let mut later = entry.later.iter().copied();
+            std::array::from_fn(|at| match at {
+                0 => Some(entry.endpoint),
+                _ => later.next().flatten(),
+            })
+        };
+        for mut item in entry.pending_controls.into_iter().flatten() {
+            let Some(endpoint) = paths.get(item.path_index).copied().flatten() else {
+                continue;
+            };
+            if now < item.next_try_ns {
+                continue;
+            }
+            let tried = self.try_hold_control_group(item.bind, item.config, item.group, ttl);
+            let (joined, busy) = match tried {
+                ControlGroupTry::Joined(control) => {
+                    let posted =
+                        self.links
+                            .receiver
+                            .post(|reply| AgentCommand::ReplaceControlGroup {
+                                reply,
+                                endpoint,
+                                stream_id,
+                                control_group: Some((control, item.group)),
+                            });
+                    if posted.is_err() {
+                        release(&mut self.send_endpoints, control);
                     }
-                    ControlGroupTry::Busy { .. } => {
-                        let exhausted =
-                            advance_retry(&mut item.attempts, &mut item.next_try_ns, now);
-                        if exhausted && let Some(count) = self.control_join_failures.checked_add(1)
-                        {
-                            self.control_join_failures = count;
-                        }
-                        if let Some(entry) = self.subscriptions.get_mut(sub_idx)
-                            && let Some(p) = entry.pending_controls.get_mut(ctrl_idx)
-                        {
-                            *p = (!exhausted).then_some(item);
-                        }
-                    }
-                    ControlGroupTry::Failed { .. } | ControlGroupTry::None => {
-                        if let Some(entry) = self.subscriptions.get_mut(sub_idx)
-                            && let Some(p) = entry.pending_controls.get_mut(ctrl_idx)
-                        {
-                            *p = None;
-                        }
-                    }
+                    (posted.is_ok().then_some(control), posted.is_err())
                 }
+                ControlGroupTry::Busy => (None, true),
+                ControlGroupTry::Failed => (None, false),
+            };
+            let exhausted = busy && advance_retry(&mut item.attempts, &mut item.next_try_ns, now);
+            if exhausted {
+                self.count_control_join_failure();
+            }
+            let Some(entry) = self.subscriptions.get_mut(index) else {
+                return;
+            };
+            if let Some(pending) = entry.pending_controls.get_mut(item.path_index) {
+                *pending = (busy && !exhausted).then_some(item);
+            }
+            if joined.is_none() {
+                continue;
+            }
+            let mut controls = std::iter::once(&mut entry.control).chain(&mut entry.later_controls);
+            if let Some(control) = controls.nth(item.path_index) {
+                *control = joined;
+            }
+            if let Some(admitted) = entry.control_admitted.get_mut(item.path_index) {
+                *admitted = Some(Some(item.group));
             }
         }
     }
@@ -4340,15 +4281,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
 
     /// Whether the endpoint of every path of `subscription` has failed for
     /// good (karyos#1571): if so the subscription receives nothing more and
-    /// must be removed and added again to recover.
+    /// must be removed and added again to recover. Not while one of its paths
+    /// still waits for its address: it can open yet (karyos#1606).
     pub(crate) fn subscription_endpoint_failed(&self, subscription: &NetworkSubscription) -> bool {
         let entry = self.subscriptions.iter().find(|entry| {
             entry.endpoint == subscription.endpoint && entry.stream_id == subscription.stream_id
         });
         let Some(entry) = entry else { return false };
-        core::iter::once(entry.endpoint)
-            .chain(entry.later.into_iter().flatten())
-            .all(|ep| self.endpoints.local_address(ep).is_none())
+        entry.pending_later.iter().all(Option::is_none)
+            && core::iter::once(entry.endpoint)
+                .chain(entry.later.into_iter().flatten())
+                .all(|ep| self.endpoints.local_address(ep).is_none())
     }
 
     /// The configured identity the receiver holds for each path endpoint

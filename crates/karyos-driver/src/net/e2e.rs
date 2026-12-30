@@ -1884,7 +1884,7 @@ fn nak_copies_reach_the_control_group(name: &str, by_uri: bool) {
 }
 
 /// #1606: when a receiver image already exists before a pending control group
-/// joins via `SetControlGroup`, existing images are updated to use the group
+/// joins via `ReplaceControlGroup`, existing images are updated to use the group
 /// and still receive NAK copies through it.
 #[test]
 #[cfg(target_os = "linux")]
@@ -1975,7 +1975,7 @@ fn nak_copies_reach_control_group_when_image_exists_before_join() {
         "image should exist while control group is still pending"
     );
 
-    // Allow `b`'s control group to retry immediately and send `SetControlGroup`
+    // Allow `b`'s control group to retry immediately and send `ReplaceControlGroup`
     // to update the existing image.
     b.net.as_mut().unwrap().subscriptions[0].pending_controls[0]
         .as_mut()
@@ -4390,6 +4390,20 @@ fn a_tail_lost_on_one_path_arrives_by_the_other() {
     );
 }
 
+/// The address of this host's interface toward a public route, if it is not
+/// loopback.
+#[cfg(target_os = "linux")]
+fn lan_here() -> Option<Ipv4Addr> {
+    let local = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|probe| {
+        probe.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
+        probe.local_addr()
+    });
+    match local.ok()?.ip() {
+        IpAddr::V4(address) if !address.is_loopback() => Some(address),
+        _ => None,
+    }
+}
+
 /// A paired unicast paths channel (owner item 11, karyos#1043) over two
 /// real interfaces of this host, loopback and the interface toward a
 /// public route: path 1 from and to loopback, path 2 from and to that
@@ -4397,17 +4411,7 @@ fn a_tail_lost_on_one_path_arrives_by_the_other() {
 /// second interface, said on stderr.
 #[cfg(target_os = "linux")]
 fn paired_paths_here(label: &str, reliable: bool) -> Option<UdpConfig> {
-    let lan = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .and_then(|probe| {
-            probe.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
-            probe.local_addr()
-        })
-        .ok()
-        .and_then(|local| match local.ip() {
-            IpAddr::V4(address) if !address.is_loopback() => Some(address),
-            _ => None,
-        });
-    let Some(lan) = lan else {
+    let Some(lan) = lan_here() else {
         crate::test_ports::skipped("host", format_args!("{label}: no second interface"));
         return None;
     };

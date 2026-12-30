@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A later path or a NAK control group that found its address in use by an endpoint
+//! of the driver when its subscription was added opens later (karyos#1606): over
+//! endpoints whose interface and failures the test decides.
+
+use karyos_io::sockets::endpoint::{InterfaceSel, MulticastConfig};
+use karyos_sys::alloc_count::count_allocations;
+
+use super::control_reopen::{Knobs, Scripted, control_of, fail_for_good, run_for, scripted_on};
+use super::*;
+use crate::net::{
+    ControlGroup, LaterRoute, MAX_CONTROL_GROUPS, NetworkSubscription, control_group,
+};
+
+const STREAM: i32 = 10;
+/// The first stream of the subscriptions that had the addresses before.
+const BEFORE: i32 = 11;
+const FAULT: OpenError = OpenError::Os {
+    operation: "open",
+    errno: 5,
+};
+
+fn on(last: u8) -> IpAddr {
+    IpAddr::from([10, 77, 0, last])
+}
+
+fn group(last: u8, port: u16) -> SocketAddr {
+    SocketAddr::from(([239, 255, 16, last], port))
+}
+
+/// The path on `10.77.0.last` to the group of the tests.
+fn path(last: u8) -> LaterRoute {
+    path_to(group(95, 4001), last)
+}
+
+fn path_to(group: SocketAddr, last: u8) -> LaterRoute {
+    let IpAddr::V4(address) = on(last) else {
+        unreachable!()
+    };
+    let config = MulticastConfig::new(group.ip(), InterfaceSel::Address(address));
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), group.port());
+    (bind, Some(config))
+}
+
+fn names(data_group: SocketAddr, last: Option<u8>, control_group: SocketAddr) -> ControlGroup {
+    ControlGroup {
+        data_group,
+        interface: last.map(on),
+        control_group,
+    }
+}
+
+/// A driver with three interfaces that isolate paths, and with `groups`.
+fn driver_with(groups: &[ControlGroup]) -> (Scripted, Knobs) {
+    let mut table = [None; MAX_CONTROL_GROUPS];
+    for (slot, group) in table.iter_mut().zip(groups) {
+        *slot = Some(*group);
+    }
+    let mut backend = Local::new();
+    backend.isolates = true;
+    backend.device.lock().unwrap().interfaces = vec![(on(1), 1), (on(2), 2), (on(3), 3)];
+    let config = DriverConfig {
+        network: Some(NetworkConfig {
+            threading: ThreadingMode::Shared,
+            nak_control_groups: table,
+            ..NetworkConfig::default()
+        }),
+        ..DriverConfig::default()
+    };
+    scripted_on(backend, config)
+}
+
+/// Each of the first two interfaces has a control group for the group of the tests,
+/// and one more data group has the first of these.
+fn driver() -> (Scripted, Knobs) {
+    driver_with(&[
+        names(group(95, 4001), Some(1), group(96, 4002)),
+        names(group(95, 4001), Some(2), group(96, 4003)),
+        names(group(97, 4005), Some(1), group(96, 4002)),
+    ])
+}
+
+/// Adds a subscription, one that `names` its control groups or not.
+fn add(
+    driver: &mut Scripted,
+    stream: i32,
+    (first, later): (LaterRoute, &[LaterRoute]),
+    names: bool,
+    ttl: u8,
+) -> Result<NetworkSubscription, DriverError> {
+    let net = driver.net.as_mut().unwrap();
+    let options = (None, None, None, None, ttl);
+    let flags = (true, false, names);
+    net.add_subscription(stream, first, later, 65_536, flags, options, None)
+}
+
+/// The subscription of a test, whose next tries wait until [`due`].
+fn subscribe(
+    driver: &mut Scripted,
+    first: LaterRoute,
+    later: &[LaterRoute],
+) -> NetworkSubscription {
+    let handle = add(driver, STREAM, (first, later), false, 1).unwrap();
+    assert!(entry(driver).waits(), "nothing was refused");
+    driver
+        .net
+        .as_mut()
+        .unwrap()
+        .set_pending_next_try(0, u64::MAX);
+    handle
+}
+
+/// The next tries are due.
+fn due(driver: &mut Scripted) {
+    driver.net.as_mut().unwrap().set_pending_next_try(0, 0);
+}
+
+fn entry(driver: &Scripted) -> &crate::net::NetSubscription {
+    &driver.net.as_ref().unwrap().subscriptions[0]
+}
+
+/// The endpoints of subscriptions on `routes` that closed: the backend keeps them
+/// until the device is told otherwise.
+fn leave_closing(driver: &mut Scripted, device: &Knobs, routes: &[LaterRoute]) {
+    let before: Vec<_> = (BEFORE..)
+        .zip(routes)
+        .map(|(stream, route)| add(driver, stream, (*route, &[]), false, 1).unwrap())
+        .collect();
+    close_slowly(driver, device, &before);
+}
+
+/// Closes `before`, the only subscriptions, once their endpoints are active: the
+/// backend keeps these until the device is told otherwise.
+fn close_slowly<B: Backend>(
+    driver: &mut EmbeddedDriver<HeapTerms, B>,
+    device: &Knobs,
+    before: &[NetworkSubscription],
+) {
+    pump(&mut [driver], |drivers| {
+        let net = drivers[0].net.as_ref().unwrap();
+        let mut held = net.send_endpoints.iter();
+        held.all(|held| net.endpoints.is_active(held.endpoint))
+    });
+    device.lock().unwrap().busy = Some((Call::Retire, Ok(())));
+    for before in before {
+        assert!(driver.remove_network_subscription(*before).unwrap());
+    }
+    pump(&mut [driver], |drivers| {
+        drivers[0].network_held_endpoints() == 0
+    });
+}
+
+/// The addresses are free. The next tries still wait.
+fn free(driver: &mut Scripted, device: &Knobs) {
+    device.lock().unwrap().busy = None;
+    pump(&mut [driver], |drivers| {
+        let open = drivers[0].net.as_ref().unwrap().endpoints.len();
+        open == drivers[0].network_held_endpoints()
+    });
+}
+
+/// The endpoint of the first later path now.
+fn later<B: Backend>(driver: &EmbeddedDriver<HeapTerms, B>) -> Option<EndpointId> {
+    let net = driver.net.as_ref().unwrap();
+    let mut entries = net.subscriptions.iter();
+    entries
+        .find(|entry| entry.stream_id == STREAM)
+        .unwrap()
+        .later[0]
+}
+
+fn wait_later<B: Backend>(driver: &mut EmbeddedDriver<HeapTerms, B>) -> EndpointId {
+    pump(&mut [driver], |drivers| {
+        let endpoints = &drivers[0].net.as_ref().unwrap().endpoints;
+        later(&*drivers[0]).is_some_and(|path| endpoints.is_active(path))
+    });
+    later(driver).unwrap()
+}
+
+fn missing(driver: &Scripted) -> u64 {
+    cells(driver, "network paths missing")[0].0
+}
+
+fn port_of(driver: &Scripted, endpoint: Option<EndpointId>) -> Option<u16> {
+    let endpoints = &driver.net.as_ref().unwrap().endpoints;
+    endpoints
+        .local_address(endpoint?)
+        .map(|address| address.port())
+}
+
+/// The path is there, with its control group, once the address is free. It counts as
+/// missing until then, and never as failed.
+#[test]
+fn a_later_path_opens_once_its_address_is_free() {
+    let (mut driver, device) = driver();
+    leave_closing(&mut driver, &device, &[path(2)]);
+    let handle = subscribe(&mut driver, path(1), &[path(2)]);
+    due(&mut driver);
+    run_for(&mut driver, Duration::from_millis(100));
+    assert_eq!(later(&driver), None);
+    assert_eq!(missing(&driver), 1);
+
+    device.lock().unwrap().busy = None;
+    assert_ne!(wait_later(&mut driver), handle.endpoint);
+    pump(&mut [&mut driver], |drivers| !entry(&*drivers[0]).waits());
+    let control = control_of(&driver, STREAM, 1);
+    assert_eq!(port_of(&driver, control), Some(4003));
+    let _ = driver.do_work().unwrap();
+    assert_eq!(missing(&driver), 0);
+    assert_eq!(driver.network_path_counters(), (0, 0));
+
+    assert!(driver.remove_network_subscription(handle).unwrap());
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints.is_empty()
+    });
+}
+
+/// So is the control group of a first path, whose data endpoint was not refused.
+#[test]
+fn a_control_group_opens_once_its_address_is_free() {
+    let (mut driver, device) = driver();
+    leave_closing(&mut driver, &device, &[path_to(group(97, 4005), 1)]);
+    let _ = subscribe(&mut driver, path(1), &[]);
+    due(&mut driver);
+    run_for(&mut driver, Duration::from_millis(100));
+    assert_eq!(control_of(&driver, STREAM, 0), None);
+    assert_eq!(missing(&driver), 0, "the path itself is there");
+
+    device.lock().unwrap().busy = None;
+    pump(&mut [&mut driver], |drivers| !entry(&*drivers[0]).waits());
+    let control = control_of(&driver, STREAM, 0);
+    assert_eq!(port_of(&driver, control), Some(4002));
+    assert_eq!(driver.network_control_join_failures(), 0);
+}
+
+/// Once the address is free the system refuses the socket for another reason: that
+/// ends the tries of a path and of a control group, and is counted once. The path
+/// stays missing.
+#[test]
+fn a_lasting_refusal_ends_the_tries() {
+    let (mut driver, device) = driver();
+    let before = [path(2), path_to(group(97, 4005), 1)];
+    leave_closing(&mut driver, &device, &before);
+    let _ = subscribe(&mut driver, path(1), &[path(2)]);
+    device.lock().unwrap().busy = Some((Call::Open, Err(FAULT)));
+    due(&mut driver);
+    pump(&mut [&mut driver], |drivers| !entry(&*drivers[0]).waits());
+    let failures = |driver: &Scripted| {
+        (
+            driver.network_path_counters(),
+            driver.network_control_join_failures(),
+        )
+    };
+    assert_eq!(failures(&driver), ((0, 1), 1));
+    device.lock().unwrap().busy = None;
+    run_for(&mut driver, Duration::from_millis(100));
+    assert_eq!(later(&driver), None);
+    assert_eq!(control_of(&driver, STREAM, 0), None);
+    assert_eq!(missing(&driver), 1);
+    assert_eq!(failures(&driver), ((0, 1), 1));
+}
+
+/// The address of the path moved to the interface of the first path while it waited:
+/// one physical path would count as two, so it is refused for good.
+#[test]
+fn a_path_whose_address_moved_beside_another_path_is_refused() {
+    let (mut driver, device) = driver();
+    leave_closing(&mut driver, &device, &[path(2)]);
+    let _ = subscribe(&mut driver, path(1), &[path(2)]);
+    device.lock().unwrap().interfaces = vec![(on(1), 1), (on(2), 1)];
+    due(&mut driver);
+    device.lock().unwrap().busy = None;
+    pump(&mut [&mut driver], |drivers| !entry(&*drivers[0]).waits());
+    let _ = driver.do_work().unwrap();
+    assert_eq!(later(&driver), None);
+    assert_eq!(driver.network_path_counters(), (0, 1));
+    assert_eq!(missing(&driver), 1);
+}
+
+/// Two paths that open in the same cycle, both on an interface that is not that of
+/// the first one, are compared with each other: one of them stays out.
+#[test]
+fn two_paths_that_open_in_one_cycle_are_compared_with_each_other() {
+    let (mut driver, device) = driver();
+    leave_closing(&mut driver, &device, &[path(2), path(3)]);
+    let _ = subscribe(&mut driver, path(1), &[path(2), path(3)]);
+    device.lock().unwrap().interfaces = vec![(on(1), 1), (on(2), 9), (on(3), 9)];
+    free(&mut driver, &device);
+    due(&mut driver);
+    let _ = driver.do_work().unwrap();
+    let held = entry(&driver).later.map(|path| path.is_some());
+    assert_eq!(held, [true, false, false]);
+    assert!(!entry(&driver).waits());
+    assert_eq!(driver.network_path_counters(), (0, 1));
+}
+
+/// The first path fails for good while the second one waits. The subscription is not
+/// reported as failed until the second one is given up, and if that one opens it goes
+/// on with it.
+#[test]
+fn a_waiting_path_outlives_the_first_one() {
+    for opens in [true, false] {
+        let (mut driver, device) = driver();
+        leave_closing(&mut driver, &device, &[path(2)]);
+        let handle = subscribe(&mut driver, path(1), &[path(2)]);
+        pump(&mut [&mut driver], |drivers| {
+            let endpoints = &drivers[0].net.as_ref().unwrap().endpoints;
+            endpoints.is_active(handle.endpoint)
+        });
+        fail_for_good(&mut driver, &device, handle.endpoint);
+        run_for(&mut driver, Duration::from_millis(5));
+        let gone = driver.net.as_ref().unwrap();
+        assert_eq!(gone.endpoints.local_address(handle.endpoint), None);
+        assert!(!driver.network_subscription_endpoint_failed(&handle));
+
+        device.lock().unwrap().busy = (!opens).then_some((Call::Open, Err(FAULT)));
+        due(&mut driver);
+        pump(&mut [&mut driver], |drivers| !entry(&*drivers[0]).waits());
+        assert_eq!(later(&driver).is_some(), opens);
+        assert_eq!(driver.network_subscription_endpoint_failed(&handle), !opens);
+        assert_eq!(driver.network_path_counters(), (0, u64::from(!opens)));
+        if opens {
+            let _ = wait_later(&mut driver);
+            assert!(!driver.network_subscription_endpoint_failed(&handle));
+        }
+    }
+}
+
+/// An agent whose command ring is full takes no new endpoint for a moment: the path
+/// and the control group wait on.
+#[test]
+fn a_full_ring_does_not_end_the_tries() {
+    let (mut driver, device) = driver();
+    let before = [path(2), path_to(group(97, 4005), 1)];
+    leave_closing(&mut driver, &device, &before);
+    let _ = subscribe(&mut driver, path(1), &[path(2)]);
+    free(&mut driver, &device);
+    due(&mut driver);
+    let net = driver.net.as_mut().unwrap();
+    assert!(net.fill_receiver_ring() > 0);
+    net.retry_later_subscriptions(1);
+    let entry_now = &net.subscriptions[0];
+    assert_eq!(entry_now.pending_later[0].unwrap().attempts, 1);
+    assert_eq!(entry_now.pending_controls[0].unwrap().attempts, 1);
+    let _ = wait_later(&mut driver);
+    pump(&mut [&mut driver], |drivers| !entry(&*drivers[0]).waits());
+    assert!(control_of(&driver, STREAM, 0).is_some());
+    assert_eq!(driver.network_path_counters(), (0, 0));
+    assert_eq!(driver.network_control_join_failures(), 0);
+}
+
+/// A try that finds the address still in use allocates nothing, nor does the
+/// comparison of the paths: both run in the duty cycle.
+#[test]
+fn a_try_that_waits_on_allocates_nothing() {
+    let (mut driver, device) = driver();
+    let before = [path(2), path_to(group(97, 4005), 1)];
+    leave_closing(&mut driver, &device, &before);
+    let _ = subscribe(&mut driver, path(1), &[path(2)]);
+    due(&mut driver);
+    let net = driver.net.as_mut().unwrap();
+    let ((), allocations) = count_allocations(|| net.retry_later_subscriptions(1));
+    assert_eq!(allocations, 0);
+    let entry_now = &net.subscriptions[0];
+    assert_eq!(entry_now.pending_later[0].unwrap().attempts, 1);
+    assert_eq!(entry_now.pending_controls[0].unwrap().attempts, 1);
+
+    device.lock().unwrap().busy = None;
+    let second = wait_later(&mut driver);
+    let net = driver.net.as_ref().unwrap();
+    let paths = [(net.subscriptions[0].endpoint, true), (second, true)];
+    let (apart, allocations) = count_allocations(|| net.paths_apart(paths));
+    assert!(apart);
+    assert_eq!(allocations, 0);
+}
+
+/// What waits will join with the TTL of the first handle, so a second handle with
+/// another one is refused: while a control group waits, and while the path of one
+/// does. A path without a control group has no such TTL.
+#[test]
+fn a_second_handle_needs_the_ttl_of_a_group_that_waits() {
+    let (one, plain) = (group(97, 4005), group(98, 4007));
+    let bare = names(group(95, 4001), Some(2), group(96, 4003));
+    for (table, before, first, later, expected) in [
+        (
+            vec![
+                names(one, Some(1), group(96, 4002)),
+                names(group(95, 4001), Some(1), group(96, 4002)),
+            ],
+            one,
+            path(1),
+            vec![],
+            Some(DriverError::MulticastTtlMismatch),
+        ),
+        (
+            vec![bare],
+            group(95, 4001),
+            path(1),
+            vec![path(2)],
+            Some(DriverError::MulticastTtlMismatch),
+        ),
+        (
+            vec![bare],
+            plain,
+            path_to(plain, 1),
+            vec![path_to(plain, 2)],
+            None,
+        ),
+    ] {
+        let (mut driver, device) = driver_with(&table);
+        let last = if later.is_empty() { 1 } else { 2 };
+        leave_closing(&mut driver, &device, &[path_to(before, last)]);
+        let _ = subscribe(&mut driver, first, &later);
+        let second = add(&mut driver, STREAM, (first, &later), false, 5);
+        assert_eq!(second.err(), expected, "{before}");
+        let _ = add(&mut driver, STREAM, (first, &later), false, 1).unwrap();
+        device.lock().unwrap().busy = None;
+    }
+}
+
+/// The control group of a path is the one that the table named at the add. While the
+/// path waits, or only its control group does, the subscription keeps the entry of
+/// the table, and another entry that is there by the time of the try changes nothing.
+#[test]
+fn a_waiting_path_keeps_its_control_group() {
+    let data = group(95, 4001);
+    for control_only in [false, true] {
+        let other = names(group(97, 4005), Some(2), group(96, 4002));
+        let (mut driver, device) = driver_with(&[other]);
+        let before = if control_only {
+            path_to(group(97, 4005), 2)
+        } else {
+            path(2)
+        };
+        leave_closing(&mut driver, &device, &[before]);
+        let map = |driver: &mut Scripted, entry: ControlGroup| {
+            let net = driver.net.as_mut().unwrap();
+            let (table, uses) = (&mut net.control_groups, &mut net.control_group_uses);
+            control_group::merge(table, uses, [entry]).unwrap()
+        };
+        let named = map(&mut driver, names(data, None, group(96, 4002)));
+        let handle = subscribe(&mut driver, path(1), &[path(2)]);
+        assert_eq!(later(&driver).is_some(), control_only);
+        // The one that brought the entry goes, and another one comes.
+        let net = driver.net.as_mut().unwrap();
+        net.release_control_groups(&named);
+        assert_eq!(driver.network_control_groups_in_use(), 2);
+        let newer = map(&mut driver, names(data, Some(2), group(96, 4009)));
+
+        // A second handle that asks for the newer one does not get it.
+        let second = add(&mut driver, STREAM, (path(1), &[path(2)]), true, 1);
+        let refused = if control_only {
+            DriverError::NetworkBusy
+        } else {
+            DriverError::ControlGroupConflict { data_group: data }
+        };
+        assert_eq!(second.err(), Some(refused));
+
+        device.lock().unwrap().busy = None;
+        due(&mut driver);
+        pump(&mut [&mut driver], |drivers| !entry(&*drivers[0]).waits());
+        let control = control_of(&driver, STREAM, 1);
+        assert_eq!(port_of(&driver, control), Some(4002), "{control_only}");
+        let net = driver.net.as_mut().unwrap();
+        net.release_control_groups(&newer);
+        assert_eq!(driver.network_control_groups_in_use(), 2);
+        assert!(driver.remove_network_subscription(handle).unwrap());
+        assert_eq!(driver.network_control_groups_in_use(), 1);
+    }
+}
+
+/// The same for an entry that only the waiting path has: it stays when the one that
+/// brought it goes, and leaves with the subscription.
+#[test]
+fn a_waiting_path_holds_the_entry_of_its_control_group() {
+    let (mut driver, device) = driver_with(&[]);
+    leave_closing(&mut driver, &device, &[path(2)]);
+    let net = driver.net.as_mut().unwrap();
+    let entry_of_two = names(group(95, 4001), Some(2), group(96, 4003));
+    let (table, uses) = (&mut net.control_groups, &mut net.control_group_uses);
+    let named = control_group::merge(table, uses, [entry_of_two]).unwrap();
+    let handle = subscribe(&mut driver, path(1), &[path(2)]);
+    let net = driver.net.as_mut().unwrap();
+    net.release_control_groups(&named);
+    assert_eq!(driver.network_control_groups_in_use(), 1);
+
+    device.lock().unwrap().busy = None;
+    due(&mut driver);
+    pump(&mut [&mut driver], |drivers| !entry(&*drivers[0]).waits());
+    let control = control_of(&driver, STREAM, 1);
+    assert_eq!(port_of(&driver, control), Some(4003));
+    assert!(driver.remove_network_subscription(handle).unwrap());
+    assert_eq!(driver.network_control_groups_in_use(), 0);
+}
+
+/// A subscription that closes while its path is still to open leaves nothing, and
+/// nothing is opened for it any more.
+#[test]
+fn closing_the_subscription_ends_the_tries_of_its_path() {
+    let (mut driver, device) = driver();
+    leave_closing(&mut driver, &device, &[path(2)]);
+    let handle = subscribe(&mut driver, path(1), &[path(2)]);
+    due(&mut driver);
+    assert!(driver.remove_network_subscription(handle).unwrap());
+    device.lock().unwrap().busy = None;
+    run_for(&mut driver, Duration::from_millis(100));
+    let net = driver.net.as_ref().unwrap();
+    assert!(net.endpoints.is_empty() && net.subscriptions.is_empty());
+    assert_eq!(driver.network_held_endpoints(), 0);
+    assert_eq!(missing(&driver), 0);
+}
+
+/// Over the sockets of the system: the path that opened later carries the stream
+/// alone once the first one is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_path_that_opened_later_carries_the_stream() {
+    if let Err(why) = multicast_probe() {
+        crate::test_ports::skipped("host", why);
+        return;
+    }
+    let Some(lan) = lan_here() else {
+        crate::test_ports::skipped("host", "no second interface");
+        return;
+    };
+    let lan = Interface::Address(IpAddr::V4(lan));
+    let loopback = Interface::Address(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let two = UdpConfig {
+        destination: Destination::Multicast {
+            group: group(98, free_port()),
+            ttl: None,
+        },
+        paths: vec![lan, loopback.clone()],
+        ..channel(ANY_PORT, true)
+    };
+    let one = UdpConfig {
+        interface: Some(loopback),
+        paths: Vec::new(),
+        ..two.clone()
+    };
+    let isolating = || {
+        let mut backend = OsLocal::os();
+        backend.isolates = true;
+        backend
+    };
+    let mut a = over(isolating(), config(ThreadingMode::Shared)).unwrap();
+    let backend = isolating();
+    let device = Arc::clone(&backend.device);
+    let mut b = over(backend, config(ThreadingMode::Shared)).unwrap();
+
+    let before = b.add_network_subscription(BEFORE, &one).unwrap();
+    close_slowly(&mut b, &device, &[before]);
+    let handle = b.add_network_subscription(STREAM, &two).unwrap();
+    assert!(b.net.as_ref().unwrap().subscriptions[0].waits());
+    device.lock().unwrap().busy = None;
+    let _ = wait_later(&mut b);
+
+    let publication = a
+        .add_network_publication(aggregate(STREAM, 3, 1), &two)
+        .unwrap();
+    let mut image = None;
+    pump(&mut [&mut a, &mut b], |drivers| {
+        image = drivers[1].network_image(STREAM, 3);
+        let counters = drivers[1].net.as_ref().unwrap().receiver_counters();
+        image.is_some() && counters.unwrap().paths_bound >= 1
+    });
+    let mut reader = b
+        .subscribe_aggregate(&image.unwrap(), Role::Required)
+        .unwrap();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..64);
+    super::control_reopen::fail_for_good(&mut b, &device, handle.endpoint);
+    exchange_on(&mut a, &mut b, &mut lane, &mut reader, 64..128);
+}

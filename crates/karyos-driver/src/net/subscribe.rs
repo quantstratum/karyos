@@ -603,9 +603,11 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// NAK control group joins that failed (RC-15): those subscriptions
     /// run without peer suppression input. One that failed at the add is not
-    /// tried again. Where the endpoint failed for good later the driver opens
-    /// another, and each try that fails counts here, but not one that finds the
-    /// address in use by another endpoint of the driver for a moment
+    /// tried again. One that found the address in use by another endpoint of the
+    /// driver for a moment is, for about 5 s: it counts here once, if another
+    /// cause ends the tries or none succeeds (karyos#1606). Where the endpoint
+    /// failed for good later the driver opens another, and each try that fails
+    /// counts here, but not one that finds the address in use in that way
     /// (karyos#1695).
     #[must_use]
     pub fn network_control_join_failures(&self) -> u64 {
@@ -636,7 +638,10 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
 
     /// Channels with `paths` refused because their sockets cannot be
     /// isolated (owner item 12), and later paths of subscriptions that
-    /// could not be held.
+    /// could not be held. A later path that found its address in use by another
+    /// endpoint of the driver for a moment is tried again for about 5 s, and
+    /// counts once if another cause ends the tries or none succeeds
+    /// (karyos#1606).
     #[must_use]
     pub fn network_path_counters(&self) -> (u64, u64) {
         self.net

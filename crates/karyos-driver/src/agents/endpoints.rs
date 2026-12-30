@@ -669,23 +669,23 @@ impl<B: Backend> Endpoints<B> {
     /// gives its address, are on interfaces of their own, as their backend reports
     /// them ([`CapabilitySnapshot::interface`]); by the rules of [`paths`]. It asks
     /// the endpoints and not the system, since one that is shared can be on an
-    /// interface which its address has left.
+    /// interface which its address has left. One that failed for good, or is about
+    /// to, is not compared: it takes no other path's place. It allocates nothing: a
+    /// retry in the duty cycle asks it (karyos#1606). At most [`paths::MAX_PATHS`].
     #[must_use]
-    pub(crate) fn paths_apart(&self, paths: &[(EndpointId, bool)]) -> bool {
-        let paths: Vec<Option<PathAt>> = paths
-            .iter()
-            .map(|&(endpoint, addressed)| {
-                let entry = self.entries.iter().find(|entry| entry.id == endpoint);
-                Some(PathAt {
+    pub(crate) fn paths_apart(&self, paths: impl IntoIterator<Item = (EndpointId, bool)>) -> bool {
+        let mut at = [None; paths::MAX_PATHS];
+        for (at, (endpoint, addressed)) in at.iter_mut().zip(paths) {
+            let entry = self.entries.iter().find(|entry| entry.id == endpoint);
+            *at = entry
+                .filter(|entry| !matches!(entry.state, State::Failing { .. }))
+                .map(|entry| PathAt {
                     endpoint,
                     addressed,
-                    interface: entry.and_then(|entry| entry.capabilities.interface),
-                })
-            })
-            .collect();
-        paths::findings(&paths, self.isolates_paths)
-            .next()
-            .is_none()
+                    interface: entry.capabilities.interface,
+                });
+        }
+        paths::findings(&at, self.isolates_paths).next().is_none()
     }
 
     /// `endpoint` as a path to a group, if it is one and is active: only then does
