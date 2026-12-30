@@ -227,6 +227,25 @@ fn leave<R: Routes>(
     sender.cancel_route(lent, index, gate).is_err()
 }
 
+/// The endpoints of the `routes` whose TX half is in `halves` at the epoch that
+/// their queues were opened in. Another epoch does not know those queues.
+fn open_endpoints<B: Backend>(
+    routes: &[RouteSlot],
+    halves: &[(EndpointId, Half<B>)],
+) -> [Option<EndpointId>; MAX_ROUTES] {
+    let mut endpoints = [None; MAX_ROUTES];
+    for (slot, route) in endpoints.iter_mut().zip(routes) {
+        let open = halves.iter().any(|(held, half)| match half {
+            Half::Tx(tx) => {
+                *held == route.endpoint && route.opened == Some(tx.capabilities().epoch)
+            }
+            _ => false,
+        });
+        *slot = open.then_some(route.endpoint);
+    }
+    endpoints
+}
+
 /// Returns, through the gate, the copies of every lane that its guard aborted, on
 /// each route lent (as [`Outbound::cancel_aborted`] on one path). Returns whether
 /// any lane held some, and how many lanes a queue refused.
@@ -1354,10 +1373,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         let Some(routed) = self.routed.as_deref_mut() else {
             return;
         };
-        let mut endpoints = [None; MAX_ROUTES];
-        for (slot, route) in endpoints.iter_mut().zip(&routed.routes) {
-            *slot = Some(route.endpoint);
-        }
+        let endpoints = open_endpoints(&routed.routes, halves);
         let mut gate = RoutedGate {
             tracks: &mut routed.tracks,
             held: false,
@@ -2101,6 +2117,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         for (slot, route) in endpoints.iter_mut().zip(&routed.routes) {
             *slot = Some(route.endpoint);
         }
+        let open = open_endpoints(&routed.routes, halves);
         let mut lent = HalfRoutes { halves, endpoints };
         let mut gate = RoutedGate {
             tracks: &mut routed.tracks,
@@ -2259,6 +2276,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             self.readers.len(),
             &mut gate,
         );
+        lent.endpoints = open;
         let (returned, failures) =
             cancel_aborted(&mut routed.sender, self.readers.len(), &mut lent, &mut gate);
         cancelled |= returned;

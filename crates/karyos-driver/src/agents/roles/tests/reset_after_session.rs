@@ -264,26 +264,45 @@ impl Rig {
     /// Resets every endpoint. With [`End::Moved`] each comes back at another
     /// local address.
     fn reset(&mut self, end: End) {
-        let rxs = std::mem::take(&mut self.rxs);
-        let halves = std::mem::take(&mut self.halves);
-        for ((id, half), rx) in halves.into_iter().zip(rxs) {
-            let Half::Tx(tx) = half else {
-                panic!("not a TX half");
-            };
-            let mut endpoint = SocketsEndpoint::join(*tx, rx).ok().unwrap();
-            let mut report = TxReport::new();
-            while endpoint.reset(&mut report).more {
-                while report.pop_front().is_some() {}
-            }
+        for path in 0..self.halves.len() {
+            self.reset_path(path, end);
+        }
+    }
+
+    fn reset_path(&mut self, path: usize, end: End) {
+        let (id, Half::Tx(tx)) = self.halves.remove(path) else {
+            panic!("not a TX half");
+        };
+        let rx = self.rxs.remove(path);
+        let mut endpoint = SocketsEndpoint::join(*tx, rx).ok().unwrap();
+        let mut report = TxReport::new();
+        while endpoint.reset(&mut report).more {
             while report.pop_front().is_some() {}
-            let local = match end {
-                End::Moved => SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 4242))),
-                End::Expired => loopback(),
-            };
-            let _ = endpoint.reopen(&local).unwrap();
-            let (tx, rx) = endpoint.split().unwrap();
-            self.halves.push((id, Half::tx(tx)));
-            self.rxs.push(rx);
+        }
+        while report.pop_front().is_some() {}
+        let local = match end {
+            End::Moved => SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 4242))),
+            End::Expired => loopback(),
+        };
+        let _ = endpoint.reopen(&local).unwrap();
+        let (tx, rx) = endpoint.split().unwrap();
+        self.halves.insert(path, (id, Half::tx(tx)));
+        self.rxs.insert(path, rx);
+    }
+
+    /// The endpoint of `path` has no route left, so no queue opens there.
+    fn take_routes(&mut self, path: usize) {
+        use karyos_io::backend::driver::TxHalf;
+
+        let Half::Tx(tx) = &mut self.halves[path].1 else {
+            panic!("not a TX half");
+        };
+        let mut taken = 0u16;
+        while tx
+            .add_route(SocketAddr::from(([10, 0, 1, 1], 5000 + taken)))
+            .is_ok()
+        {
+            taken += 1;
         }
     }
 
@@ -406,6 +425,31 @@ fn a_close_without_a_session_takes_back_what_found_no_room() {
     }
 }
 
+/// Both paths had no room, and one was reset: its new epoch does not know the old
+/// queue, so only the other one is asked to give its copy back, and none refuses.
+/// The same with a session, when the queues of the reset path do not open again.
+#[test]
+fn a_close_asks_no_reset_path_for_its_old_queue() {
+    for reset in [0, 1] {
+        for session in [false, true] {
+            let case = format!("path {reset} reset, session {session}");
+            let mut rig = Rig::new(2, Doubt::AllBlocked);
+            rig.reset_path(reset, End::Expired);
+            if session {
+                rig.take_routes(reset);
+            } else {
+                rig.expire();
+            }
+            rig.close();
+            rig.cycles(1);
+            assert_eq!(rig.established(), session, "{case}");
+            assert_eq!(rig.applied(), (3, 0), "{case}");
+            let counters = rig.sender.publications[0].counters();
+            assert_eq!(counters.queue_failures, 0, "{case}");
+        }
+    }
+}
+
 /// While the guard is open the queue keeps it, without a session too. It leaves
 /// once a receiver answers, and it is paid for once.
 #[test]
@@ -444,23 +488,12 @@ fn an_open_publication_without_a_session_keeps_what_found_no_room() {
 /// publication, so its queues do not open again. Its close does not wait for them.
 #[test]
 fn a_close_is_effective_after_a_reset_when_the_queues_do_not_open() {
-    use karyos_io::backend::driver::TxHalf;
-
     let mut rig = Rig::new(1, Doubt::Unknown);
     rig.close();
     rig.cycles(1);
     assert_eq!(rig.applied(), (3, 1));
     rig.reset(End::Expired);
-    let Half::Tx(tx) = &mut rig.halves[0].1 else {
-        panic!("not a TX half");
-    };
-    let mut taken = 0u16;
-    while tx
-        .add_route(SocketAddr::from(([10, 0, 1, 1], 5000 + taken)))
-        .is_ok()
-    {
-        taken += 1;
-    }
+    rig.take_routes(0);
     rig.cycles(1);
     assert!(rig.established());
     assert_eq!(rig.sender.publications[0].counters().route_failures, 1);
