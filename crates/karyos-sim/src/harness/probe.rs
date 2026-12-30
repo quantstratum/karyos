@@ -364,6 +364,10 @@ impl<C: ConsensusCore> ConsensusCore for Probed<C> {
         })
     }
 
+    fn withdraw(&mut self) -> Result<(), Unsupported> {
+        self.counted((Stage::Other, Stage::Other), C::withdraw)
+    }
+
     fn propose_change(
         &mut self,
         change: super::core::Change,
