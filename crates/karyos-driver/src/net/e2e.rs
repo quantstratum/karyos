@@ -5498,6 +5498,8 @@ mod group_replies;
 mod own_namespace;
 #[cfg(target_os = "linux")]
 mod two_drivers;
+#[cfg(target_os = "linux")]
+mod two_path_hosts;
 
 #[cfg(target_os = "linux")]
 mod group_tx;

@@ -451,3 +451,15 @@ jobs:
             done
             for network in Open Stateful GroupPortOnly RoutedByPort; do once "$network, control $control"; done
           done
+      - name: Measure two receivers with two paths
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          KARYOS_NETNS_REQUIRED: '1'
+        run: |
+          cargo test -p karyos-driver --all-features --locked --lib -- --nocapture \
+            --test-threads=1 net::e2e::two_path_hosts:: | tee "$RUNNER_TEMP/two-paths.log"
+          grep -q '^test result: ok. 2 passed' "$RUNNER_TEMP/two-paths.log"
+          # Two drivers in each of 6 cases, and the paths of two receivers in each of 192.
+          test "$(grep -c '^case groups ' "$RUNNER_TEMP/two-paths.log")" = 12
+          test "$(grep -c '^way ' "$RUNNER_TEMP/two-paths.log")" = 768
