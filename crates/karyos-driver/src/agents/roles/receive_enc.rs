@@ -2360,6 +2360,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             && self.enc.watch.is_none()
             && self.subscription_auth.is_empty()
             && self.published_auth.is_empty()
+            && self.group_identities.is_empty()
         {
             return;
         }
@@ -2414,6 +2415,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             }
             self.retire(sessions, installed, false, now);
         }
+        self.group_identities.clear();
         if let Some(intake) = self.signed.as_deref_mut() {
             intake.forget(|_| true);
         }
@@ -2425,7 +2427,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 return;
             }
         }
-        self.sessions.set_boot_id(boot);
+        self.take_boot_id(old, boot, now);
         self.enc.redrawn();
         // The authenticated class re-establishes under the fresh
         // `receiver_boot_id`: once the fence releases, the next SETUP of
