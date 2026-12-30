@@ -1676,6 +1676,7 @@ impl RemoteClient {
             // header (timed-tx.md section 11, TT-6b): a binding this build
             // does not know is a protocol error, and nothing is granted.
             let publication = ClientPublication::new(inner, allow_unconnected)
+                .with_remote_registration(fetchable.registration)
                 .with_ring_schedule()
                 .map_err(|_| AttachError::Protocol)?;
             Ok(match guard {

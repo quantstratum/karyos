@@ -21,6 +21,17 @@ pub trait NonceSource {
     fn nonce(&mut self) -> Option<[u64; 2]>;
 }
 
+#[cfg(test)]
+thread_local! {
+    static WITHHELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`OsNonces`] gives this thread none, or does again (tests).
+#[cfg(test)]
+pub(crate) fn withhold_random(withhold: bool) {
+    WITHHELD.with(|held| held.set(withhold));
+}
+
 /// Nonces from the operating system (`karyos_sys::random::fill_u64s`),
 /// drawn on the control path.
 #[derive(Debug, Clone, Copy, Default)]
@@ -28,6 +39,10 @@ pub struct OsNonces;
 
 impl NonceSource for OsNonces {
     fn nonce(&mut self) -> Option<[u64; 2]> {
+        #[cfg(test)]
+        if WITHHELD.with(std::cell::Cell::get) {
+            return None;
+        }
         // An all-zero draw is retried once, then reported as a failure.
         for _ in 0..2 {
             let mut words = [0u64; 2];

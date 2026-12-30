@@ -20,7 +20,9 @@ use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::{Role, SealReason};
 use karyos_sys::sizing::DEFAULT_MTU;
 
-use super::{ANY_PORT, BUDGET, LOOPBACK, aggregate, bound, channel, driver, driver_with, pump};
+use super::{
+    ANY_PORT, BUDGET, LOOPBACK, aggregate, bound, channel, driver, driver_with, pump, stepped_clock,
+};
 use crate::agents::ThreadingMode;
 use crate::embedded::EmbeddedDriver;
 use crate::error::DriverError;
@@ -785,7 +787,7 @@ fn required_destination_restarts(identity: Option<ReceiverIdentity>) {
     let old = receivers.remove(0);
     drop(old);
     assert_eq!(refused_restarts(&a), 0);
-    let mut restarted = super::fast_driver(ThreadingMode::Shared);
+    let mut restarted = driver(ThreadingMode::Shared);
     subscribe(&mut restarted, &channel(addresses[0], false), identity);
     assert_eq!(bound(&restarted, 10), addresses[0], "the same endpoint");
     receivers.insert(0, restarted);
@@ -805,11 +807,11 @@ fn required_destination_restarts(identity: Option<ReceiverIdentity>) {
         }
         std::thread::sleep(std::time::Duration::from_micros(100));
     }
+    pump(&mut all, |drivers| refused_restarts(drivers[0]) > refused);
     assert_eq!(
         all[0].network_publication_admission(&publication),
         Some(NetworkAdmission::LostRequired)
     );
-    assert!(refused_restarts(all[0]) > refused, "{identity:?}");
 }
 
 /// Design 3.7: a removed destination is reported and retired, as a
@@ -1055,20 +1057,11 @@ fn move_at_capacity(threading: ThreadingMode) {
 fn a_destination_added_back_starts_with_a_fresh_repair_path() {
     use crate::agents::data::DestinationChange;
 
-    // Images retire within 100 ms: the quarantine is that short too.
+    // A quarantine of 100 ms at the sender. The receivers keep the default
+    // liveness, so a loaded host retires no image that is read below
+    // (karyos#1772).
     let mut a = super::fast_driver(ThreadingMode::Shared);
-    let mut receivers: Vec<EmbeddedDriver> = (0..2)
-        .map(|_| super::fast_driver(ThreadingMode::Shared))
-        .collect();
-    let addresses: Vec<SocketAddr> = receivers
-        .iter_mut()
-        .map(|receiver| {
-            let _ = receiver
-                .add_network_subscription(10, &channel(ANY_PORT, true))
-                .unwrap();
-            bound(receiver, 10)
-        })
-        .collect();
+    let (mut receivers, addresses) = receivers_on(2, true);
     let (publication, images) = connect(
         &mut a,
         &mut receivers,
@@ -1785,7 +1778,14 @@ fn read_around_moves(
                 back = Some(std::time::Instant::now() + lag);
             }
             let _ = step(if done { 5000 } else { 16 });
-            back.is_some_and(|back| std::time::Instant::now() >= back)
+            // The next reset waits until the first one is served at this port:
+            // one forced before that is lost with the epoch it was for.
+            let served = reset == moves
+                || !super::shared(drivers[0])
+                    .sender
+                    .destinations_not_live(0)
+                    .contains(&addresses[0]);
+            served && back.is_some_and(|back| std::time::Instant::now() >= back)
         });
         // Until it is answered at the new port, before its next SM. The
         // other one is live there first: a reset forced before the
@@ -1900,7 +1900,8 @@ fn a_destination_that_never_answers_after_a_move_stops_holding_the_others() {
 }
 
 fn never_back_after_a_move(answers: bool) {
-    let mut a = driver_with(ThreadingMode::Shared, super::fast_agents());
+    let mut a = driver(ThreadingMode::Shared);
+    a.net.as_mut().unwrap().set_clock(stepped_clock::now);
     let (mut receivers, addresses) = receivers_on(2, true);
     let (publication, images) = connect(
         &mut a,
@@ -1927,8 +1928,19 @@ fn never_back_after_a_move(answers: bool) {
         });
     }
     let (mut sent, mut seen) = (0u32, 0u32);
+    // The member of the one that is gone expires, not the other's: the clock
+    // passes the liveness in steps, each after a status message of the live
+    // one, so that a pause of the host expires neither early.
+    let (mut steps, mut accepted) = (0, super::shared(&mut a).sender.counters().sm_accepted);
     // Several terms.
-    pump(&mut [&mut a, &mut first], |_| {
+    pump(&mut [&mut a, &mut first], |drivers| {
+        let sender = &super::shared(drivers[0]).sender;
+        let now = sender.counters().sm_accepted;
+        if steps < 3 && now > accepted && !sender.destinations_not_live(0).contains(&addresses[0]) {
+            stepped_clock::pass(4_000 * super::MS);
+            accepted = now;
+            steps += 1;
+        }
         while sent < 512 {
             match lane.offer(&[0; 1000]).unwrap() {
                 OfferOutcome::Accepted { .. } => sent += 1,
@@ -1973,11 +1985,13 @@ fn destinations_that_all_lapsed_are_announced_to_again() {
 /// live, with no reset, reaches each of its destinations again.
 #[test]
 fn a_paused_publisher_reaches_its_destinations_again() {
-    let mut a = driver_with(ThreadingMode::Shared, super::fast_agents());
+    let mut a = driver(ThreadingMode::Shared);
+    a.net.as_mut().unwrap().set_clock(stepped_clock::now);
     let mut receivers = Vec::new();
     let mut addresses = Vec::new();
     for _ in 0..2 {
-        let mut receiver = driver_with(ThreadingMode::Shared, super::fast_agents());
+        let mut receiver = driver(ThreadingMode::Shared);
+        receiver.net.as_mut().unwrap().set_clock(stepped_clock::now);
         let _ = receiver
             .add_network_subscription(10, &channel(ANY_PORT, true))
             .unwrap();
@@ -2006,6 +2020,13 @@ fn a_paused_publisher_reaches_its_destinations_again() {
         (counters.data_committed, counters.images_retired)
     };
     let mut running: Vec<&mut EmbeddedDriver> = receivers.iter_mut().collect();
+    // First what the publisher sent before it stopped.
+    let mut turns = 0;
+    pump(&mut running, |_| {
+        turns += 1;
+        turns == 100
+    });
+    stepped_clock::pass_liveness();
     pump(&mut running, |drivers| {
         drivers.iter().all(|driver| committed(driver).1 >= 1)
     });
@@ -2444,7 +2465,18 @@ fn a_publisher_back_at_an_earlier_port_goes_on_before_its_old_path_ends() {
     type Turn<'a> = dyn FnMut(&mut EmbeddedDriver, &mut [EmbeddedDriver]) -> (u32, [u32; 2]) + 'a;
 
     let mut a = driver(ThreadingMode::Shared);
-    let (mut receivers, addresses) = receivers_on(2, true);
+    // The first path is held for longer than any run: a loaded host takes more
+    // than the default 10 s to come back to it.
+    let mut agents = crate::agents::AgentConfig::default();
+    agents.sessions.path_liveness_timeout = 600_000 * super::MS;
+    let mut receivers: Vec<_> = (0..2)
+        .map(|_| driver_with(ThreadingMode::Shared, agents))
+        .collect();
+    let mut addresses = Vec::new();
+    for receiver in &mut receivers {
+        subscribe(receiver, &channel(ANY_PORT, true), None);
+        addresses.push(bound(receiver, 10));
+    }
     let (publication, images) = connect(
         &mut a,
         &mut receivers,

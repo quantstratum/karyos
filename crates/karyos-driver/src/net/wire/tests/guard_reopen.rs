@@ -18,6 +18,7 @@ use crate::agents::AgentConfig;
 use crate::embedded::{AggregateHandle, StreamHandle};
 use crate::guard_ack::SenderAck;
 use crate::guards::GuardHandle;
+use crate::net::e2e::stepped_clock;
 use crate::net::{NetworkGuard, NetworkPublicationState};
 use crate::sessions::receive::SessionConfig;
 
@@ -29,9 +30,13 @@ const QUARANTINE: Duration = Duration::from_millis(20);
 /// The envelope domain of a signed SESSION_ABORT (ADR-0086 section 2).
 const ABORT: u8 = 3;
 
-/// [`keyed`] with a short alias quarantine and image liveness.
+/// [`keyed`] with a short alias quarantine. The image liveness, which is also
+/// how long an abort waits for its ACK, is the default: a pause of a loaded host
+/// ends neither. A receiver verifies one abort in a duty cycle, so of two that
+/// arrive together one completes only with its resend.
 fn quick(files: &[(&'static str, String)]) -> EmbeddedDriver {
-    tuned(files, 300 * MS, AgentConfig::default().publications)
+    let agents = AgentConfig::default();
+    tuned(files, agents.image_liveness_timeout, agents.publications)
 }
 
 /// [`quick`] with this image liveness, which is also how long an abort waits
@@ -327,6 +332,8 @@ impl Pair {
 fn an_authenticated_publication_comes_back_when_its_guard_opens() {
     for signs in [false, true] {
         let mut pair = Pair::new(signs);
+        let net = pair.subscriber.net.as_mut().unwrap();
+        net.set_clock(stepped_clock::now);
         let lane = pair.lane();
         let mut publication = pair.publisher.publication(lane).unwrap();
         for incarnation in 2..4 {
@@ -334,6 +341,10 @@ fn an_authenticated_publication_comes_back_when_its_guard_opens() {
             drop(publication);
             let epoch = pair.close();
             pair.gone();
+            if !signs {
+                // With no abort the old image ends only by silence.
+                stepped_clock::pass_liveness();
+            }
             // Nobody opens it: nothing is dropped, and nothing is added.
             pair.wait(QUARANTINE * 5);
             assert_eq!(pair.state(), Some(NetworkPublicationState::Reincarnating));

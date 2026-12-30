@@ -1084,8 +1084,8 @@ fn a_silent_receiver_is_removed_and_registers_again() {
     let liveness_ns = quick.image_liveness_timeout;
     let liveness = std::time::Duration::from_nanos(liveness_ns);
     // The sender's network clock (its agents' duty time, which times the
-    // liveness) follows the host's until the silence, then holds and steps
-    // only when the test moves it, so its removal is pinned to the
+    // liveness) follows the host's, without its pauses (karyos#1779), until
+    // the silence, then holds and steps only when the test moves it, so its removal is pinned to the
     // sender's own times, whatever the host's load (karyos#1067). The
     // driver's injected clock would not do: it times claim deadlines only.
     let mut a = driver_with(ThreadingMode::Shared, quick);
@@ -1228,7 +1228,9 @@ fn a_dynamic_publication_refuses_port_zero_control() {
 /// re-registers at `control` and receives data again (karyos#1598).
 ///
 /// Both `image_liveness_timeout` (10 s default) and `alias_quarantine`
-/// (10 s default) are shortened here so the test runs in < 2 s.
+/// (10 s default) are shortened here so the test runs in < 2 s. The silence is
+/// measured on the network's clock, which leaves out the pauses of the host: one of
+/// 500 ms would end the image before the silence begins (karyos#1779).
 #[test]
 fn a_registered_receiver_re_registers_after_publisher_silence() {
     let mut quick = AgentConfig {
@@ -1239,6 +1241,9 @@ fn a_registered_receiver_re_registers_after_publisher_silence() {
     quick.sessions.alias_quarantine = 1_000_000;
     let mut a = driver_with(ThreadingMode::Shared, quick);
     let mut b = driver_with(ThreadingMode::Shared, quick);
+    for driver in [&mut a, &mut b] {
+        driver.net.as_mut().unwrap().set_clock(held_clock::now);
+    }
     let control = SocketAddr::new(LOOPBACK, free_port());
     let publication = a
         .add_dynamic_network_publication(
@@ -1261,8 +1266,8 @@ fn a_registered_receiver_re_registers_after_publisher_silence() {
     let before_registered = registrations(&a).registered;
     let registers_before = receiver(&b).registers_sent;
     // 2. Brief silence (< image_liveness_timeout) sends no new REGISTER.
-    let short_end = std::time::Instant::now() + std::time::Duration::from_millis(150);
-    while std::time::Instant::now() < short_end {
+    let short_end = held_clock::now() + 150_000_000;
+    while held_clock::now() < short_end {
         let _ = b.do_work().unwrap();
         std::thread::sleep(std::time::Duration::from_micros(100));
     }
@@ -1272,8 +1277,8 @@ fn a_registered_receiver_re_registers_after_publisher_silence() {
         "re-registered before image_liveness_timeout elapsed"
     );
     // 3. Continue silence past image_liveness_timeout (500 ms).
-    let gap_end = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    while std::time::Instant::now() < gap_end {
+    let gap_end = held_clock::now() + quick.image_liveness_timeout;
+    while held_clock::now() < gap_end {
         let _ = b.do_work().unwrap();
         std::thread::sleep(std::time::Duration::from_micros(100));
     }
@@ -1307,62 +1312,73 @@ fn a_registered_receiver_re_registers_after_publisher_silence() {
     let _ = (publication, lane, new_reader, new_image);
 }
 
-/// The rejoin test's network clock (karyos#1067): the host's monotonic
-/// time until held, then only the value the test sets, until released,
-/// from where it runs on with the host. Never goes back. One test uses it.
+/// A network clock of one test (karyos#1067): it runs with the host's monotonic
+/// time until held, then has only the value the test sets, until released, from where
+/// it runs on. Never goes back. While it runs, a step between two reads counts for at
+/// most `STEP_MAX_NS`: a host that stops the test for longer does not age what the
+/// drivers have (karyos#1779). Each test has its own, as shared threading reads it on
+/// the test's thread only.
 mod held_clock {
-    use std::sync::Mutex;
+    use std::cell::RefCell;
 
+    const STEP_MAX_NS: u64 = 20_000_000;
+
+    #[derive(Clone, Copy)]
     struct State {
-        /// The held value, or `None` to run.
-        held: Option<u64>,
-        /// Added to the host's time while running.
-        offset: u64,
-        /// The last value read.
-        last: u64,
+        /// Whether only the test moves it.
+        held: bool,
+        /// Its value, and the host's time when it was read last.
+        now: u64,
+        host: u64,
     }
 
-    static STATE: Mutex<State> = Mutex::new(State {
-        held: None,
-        offset: 0,
-        last: 0,
-    });
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State {
+            held: false,
+            now: host(),
+            host: host(),
+        });
+    }
 
     fn host() -> u64 {
         karyos_sys::host_clock::host_monotonic_ns()
     }
 
-    fn read(state: &mut State) -> u64 {
-        let now = state.held.unwrap_or_else(|| host() + state.offset);
-        state.last = state.last.max(now);
-        state.last
+    fn with<R>(change: impl FnOnce(&mut State) -> R) -> R {
+        STATE.with_borrow_mut(|state| {
+            let host = host();
+            if !state.held {
+                state.now += host.saturating_sub(state.host).min(STEP_MAX_NS);
+            }
+            state.host = host;
+            change(state)
+        })
     }
 
     /// The clock, as the network reads it.
     pub(super) fn now() -> u64 {
-        read(&mut STATE.lock().unwrap())
+        with(|state| state.now)
     }
 
     /// Holds it at its current value and returns that.
     pub(super) fn hold() -> u64 {
-        let mut state = STATE.lock().unwrap();
-        let now = read(&mut state);
-        state.held = Some(now);
-        now
+        with(|state| {
+            state.held = true;
+            state.now
+        })
     }
 
     /// Sets the held value; never back in time.
     pub(super) fn set(value: u64) {
-        let mut state = STATE.lock().unwrap();
-        assert!(value >= state.last, "a monotonic clock");
-        state.held = Some(value);
+        with(|state| {
+            assert!(value >= state.now, "a monotonic clock");
+            state.held = true;
+            state.now = value;
+        });
     }
 
     /// Runs with the host again, from the held value on.
     pub(super) fn release() {
-        let mut state = STATE.lock().unwrap();
-        let now = read(&mut state);
-        state.offset = now.saturating_sub(host());
-        state.held = None;
+        with(|state| state.held = false);
     }
 }

@@ -126,8 +126,8 @@ use crate::rtt::{Probe, ReplyOutcome, RttConfig, RttProbes, RttReplies};
 use crate::sessions::OsNonces;
 use crate::sessions::rate::{EndpointRates, RateRefused, TotalRate, normalized};
 use crate::sessions::receive::{
-    AnnounceOutcome, AnswerOutcome, BindingKey, ReadyOutcome as ImageOutcome, ReceiveSessions,
-    SessionConfigError, SlotRef, SolicitOutcome,
+    AnnounceOutcome, AnswerOutcome, BindingKey, BootId, ReadyOutcome as ImageOutcome,
+    ReceiveSessions, SessionConfigError, SlotRef, SolicitOutcome,
 };
 use crate::sessions::send::{SendSessionError, SendSessions};
 use crate::sm_schedule::{SmDue, SmSchedule};
@@ -153,6 +153,26 @@ struct Registering {
     /// The registration state it writes for the application (karyos#941
     /// item 3).
     status: Arc<crate::sessions::register::RegistrationStatus>,
+    /// On an authenticated subscription, the boot id its REGISTERs name.
+    registered: Option<Registered>,
+}
+
+/// The boot id of a registration, drawn before its first REGISTER and kept
+/// through every REGISTER, ANNOUNCE and CHALLENGE to the end of its image
+/// (ADR-0118).
+#[derive(Debug, Clone, Copy)]
+struct Registered {
+    boot_id: [u64; 2],
+    /// Whether a CHALLENGE named it. It then ends with that challenge or
+    /// the image it became.
+    challenged: bool,
+}
+
+impl Registered {
+    /// Whether it still stands at `now`.
+    fn stands(&self, sessions: &ReceiveSessions, now: u64) -> bool {
+        !self.challenged || sessions.holds(self.boot_id, now)
+    }
 }
 
 /// The doublings of a dynamic subscription's REGISTER interval while
@@ -339,6 +359,12 @@ pub struct ReceiverCounters {
     /// SETUP ANNOUNCEs or ANSWERs of an incarnation this receiver
     /// aborted, refused before any challenge (H8 RCV-4).
     pub setup_after_abort: u64,
+    /// SETUP ANNOUNCEs and ANSWERs of an authenticated publication that
+    /// another receiver id of this process has an image of, refused, since a
+    /// process has one image of a publication, of one receiver id. On
+    /// multicast its DATA too, which then asks for no setup; on unicast DATA
+    /// with no binding never does, and is only in `auth_unbound`.
+    pub setup_other_receiver: u64,
     /// Applied SESSION_ABORTs whose reason is unknown here (or 6, never
     /// sent): applied all the same, reported as unknown.
     pub aborts_unknown_reason: u64,
@@ -562,6 +588,12 @@ pub struct SenderCounters {
     /// RSP_SETUPs of another receiver than an authenticated publication's
     /// single one: refused, nothing bound or replaced.
     pub auth_other_receiver: u64,
+    /// CHALLENGEs and SOLICITs refused at the bound of a receiver's boot
+    /// ids, 8 for each file epoch of its pairwise key (ADR-0118). It joins
+    /// again once that file is rotated or the publication starts anew. Also
+    /// in `auth_rejected`; a REGISTER refused at the bound is in
+    /// `reg_full`.
+    pub auth_boot_ids_full: u64,
     /// Domain 4 and 6 datagrams of an authenticated multicast publication
     /// over its per-source or per-publication rate: dropped before their
     /// MAC (ADR-0129 decision 7).
@@ -997,6 +1029,22 @@ fn drop_tail_frame(bytes: &[u8]) -> Option<(i32, u32, u32)> {
     Some((word0.frame_length(), offset, term))
 }
 
+/// Test only: whether the DATA frame `bytes` starts with is an idle heartbeat:
+/// a header alone, with no EOS.
+#[cfg(test)]
+fn is_idle_heartbeat(bytes: &[u8]) -> bool {
+    use karyos_sys::frame::{HEADER_LENGTH, Word0};
+
+    let eos = bytes
+        .get(..8)
+        .and_then(|word| word.try_into().ok())
+        .and_then(|word| Word0::unpack(u64::from_le_bytes(word)).ok())
+        .is_some_and(|word0| word0.flags().eos());
+    !eos && drop_tail_frame(bytes).is_some_and(|(length, ..)| {
+        u32::try_from(length).is_ok_and(|length| length <= HEADER_LENGTH)
+    })
+}
+
 /// Test only: a tail's first transmission lost (`ReceiverRole::drop_tail`):
 /// what it lost and from which sources its heartbeat showed all of it.
 #[cfg(test)]
@@ -1020,7 +1068,7 @@ struct DropTail {
 #[derive(Debug)]
 pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// Test only: the DATA datagrams to drop at the intake, by their
-    /// count since the hook was set (a lossy path).
+    /// count since the hook was set, idle heartbeats apart (a lossy path).
     #[cfg(test)]
     drop_data: Vec<u64>,
     /// Test only: the largest datagram each endpoint's intake read
@@ -1042,7 +1090,14 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// move and a repair for another receiver does not fill.
     #[cfg(test)]
     drop_once_at: Vec<u32>,
-    /// Test only: DATA datagrams seen since the hook was set.
+    /// Test only: no setup is completed.
+    #[cfg(test)]
+    hold_setup: bool,
+    /// Test only: every CHALLENGE and SOLICIT is lost on its way.
+    #[cfg(test)]
+    lose_requests: bool,
+    /// Test only: DATA datagrams seen since the hook was set, idle
+    /// heartbeats apart.
     #[cfg(test)]
     data_seen: u64,
     /// Test only: DATA datagrams from this count on arrive twice (a path
@@ -1090,6 +1145,9 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     trace: super::net_trace::ReceiverTrace,
     sessions: ReceiveSessions,
     nonces: OsNonces,
+    /// The authenticated multicast publications joined, each with its boot
+    /// id and the sealer of its controls.
+    group_identities: group_identity::GroupIdentities,
     /// The solicit entries due a retry this duty (plan 164), allocated at
     /// creation: `max_pending_challenges`.
     solicit_due: Vec<crate::sessions::receive::BindingKey>,
@@ -1106,6 +1164,10 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// Per subscription key, the endpoint its SOLICITs leave from (plan
     /// 164), allocated at creation.
     solicit_from: Vec<(EndpointId, i32, EndpointId)>,
+    /// What each command said of the SOLICIT endpoint of a subscription key, in
+    /// the order the receiver took them (tests; karyos#1787).
+    #[cfg(test)]
+    solicit_heard: Vec<(EndpointId, i32, Option<EndpointId>)>,
     /// Per subscription key, its channel's `path-skew` in ns (karyos#1056),
     /// allocated at creation: its images' skew window.
     skews: Vec<(EndpointId, i32, u64)>,
@@ -1815,6 +1877,8 @@ struct Chain {
     initial_term_id: i32,
     /// The answer's join points: the first path's.
     joins: Lanes<u64>,
+    /// The receiver boot id of the establishment's challenge.
+    boot_id: [u64; 2],
     /// The establishment's challenge nonce: it salts the image's unicast
     /// session keys (ADR-0086 section 4).
     nonce: [u64; 2],
@@ -1826,6 +1890,9 @@ struct Chain {
     /// image verifies under that sender's `group` key only, from the floor
     /// (ADR-0129 decision 4).
     floor: Option<crate::wire_auth::SeqFloor>,
+    /// The machine's generation changed since the answer: no authenticated
+    /// image is installed from it.
+    ended: bool,
 }
 
 /// An installed image: its receive owner, binding, SM cadence and
@@ -1936,6 +2003,9 @@ struct Installed<T: StreamTerms = HeapTerms> {
     receiver_id: u64,
     /// The `group_tag` its SMs declare (0 without a configured identity).
     group_tag: u64,
+    /// The receiver boot id it was established with: its receiver block names
+    /// it in every control.
+    boot_id: [u64; 2],
     /// The challenge nonce of the establishment that bound it: read when
     /// its keys are made, which only tests do until an authenticated
     /// channel can be opened.
@@ -1961,6 +2031,17 @@ struct Installed<T: StreamTerms = HeapTerms> {
     /// The remote abort its publication admits, bound at admission; `None`
     /// refuses every remote abort (ADR-0118).
     abort_scope: Option<AbortScope>,
+}
+
+impl<T: StreamTerms> Installed<T> {
+    /// The receiver block of its controls: the boot id it was established
+    /// with, and its receiver id.
+    const fn receiver(&self) -> Receiver {
+        Receiver {
+            receiver_boot_id: self.boot_id,
+            receiver_id: self.receiver_id,
+        }
+    }
 }
 
 /// An applied SESSION_ABORT's report: its endpoint, alias and
@@ -2302,6 +2383,11 @@ impl Sent {
     }
 }
 
+/// A verified SM as it came: its receiver id, its endpoint, its source and
+/// its bytes (tests).
+#[cfg(test)]
+pub(crate) type SealedStatus = (u64, EndpointId, SocketAddr, Vec<u8>);
+
 /// The sender agent's network state.
 #[derive(Debug)]
 pub struct SenderRole<T: StreamTerms = HeapTerms> {
@@ -2310,7 +2396,7 @@ pub struct SenderRole<T: StreamTerms = HeapTerms> {
     /// per endpoint the agent can hold (allocated at creation): a reset
     /// that reopens one at another address is noticed here.
     locals: Vec<(EndpointId, SocketAddr)>,
-    from_receiver: RingReceiver<ControlItem>,
+    pub(super) from_receiver: RingReceiver<ControlItem>,
     /// Each publication's data path: readers, channel destination, lane
     /// queues (at most `publications`, allocated at creation).
     publications: Vec<Box<Outbound<T>>>,
@@ -2343,6 +2429,10 @@ pub struct SenderRole<T: StreamTerms = HeapTerms> {
     /// The last SESSION_ABORT_ACK verified (tests).
     #[cfg(test)]
     last_abort_ack: Option<karyos_protocol::network::authenticated::AbortAck>,
+    /// Tests: the last verified SM of each receiver, as it came, once a
+    /// test asked for them.
+    #[cfg(test)]
+    sealed_status: Option<Vec<SealedStatus>>,
     /// The last SESSION_ABORT sent, to resend it identically (tests).
     #[cfg(test)]
     last_abort: Option<(EndpointId, SocketAddr, SealedBytes)>,
@@ -2567,6 +2657,8 @@ pub(super) fn roles<T: StreamTerms>(
             #[cfg(test)]
             last_abort_ack: None,
             #[cfg(test)]
+            sealed_status: None,
+            #[cfg(test)]
             last_abort: None,
             path_heartbeat_interval: config.path_heartbeat_interval,
             sender_heartbeat_interval: config.sender_heartbeat_interval,
@@ -2658,6 +2750,10 @@ pub(super) fn roles<T: StreamTerms>(
             #[cfg(test)]
             drop_once_at: lost_from_start(),
             #[cfg(test)]
+            hold_setup: false,
+            #[cfg(test)]
+            lose_requests: false,
+            #[cfg(test)]
             repeat_data_from: None,
             #[cfg(test)]
             drop_tail: None,
@@ -2681,6 +2777,11 @@ pub(super) fn roles<T: StreamTerms>(
             solicit_due: Vec::with_capacity(config.sessions.max_pending_challenges),
             sessions,
             nonces: OsNonces,
+            // Twice what can be in use at once.
+            group_identities: group_identity::GroupIdentities::new(
+                config.sessions.max_images.saturating_mul(2),
+                config.sessions.max_pending_challenges,
+            ),
             to_sender,
             budget: Budget::new(datagrams, bytes, ops),
             subscriptions: Vec::with_capacity(config.subscriptions),
@@ -2689,6 +2790,8 @@ pub(super) fn roles<T: StreamTerms>(
             group_start: 0,
             identities: Vec::with_capacity(config.subscriptions),
             solicit_from: Vec::with_capacity(config.subscriptions),
+            #[cfg(test)]
+            solicit_heard: Vec::new(),
             skews: Vec::with_capacity(config.subscriptions),
             registering: Vec::with_capacity(config.subscriptions),
             register_seqs: Vec::with_capacity(config.subscriptions),
@@ -2789,6 +2892,19 @@ fn names(binding: &ReceiverBinding, receiver_id: u64) -> bool {
         .is_some_and(|receiver| receiver.receiver_id == receiver_id)
         || binding.receiver_id == Some(receiver_id)
         || binding.former == Some(receiver_id)
+}
+
+/// What the publication `alias` is received under with the keys of `auth`,
+/// if they are of a multicast sender.
+fn membership(auth: &SubscriptionAuth, alias: Alias) -> Option<group_identity::Membership> {
+    let (receiver_id, pairwise_key) = auth.pairwise();
+    auth.group_key()
+        .map(|group_key| group_identity::Membership {
+            alias,
+            group_key,
+            receiver_id,
+            pairwise_key,
+        })
 }
 
 /// When a dynamic subscription key at `index` is next due to REGISTER,
@@ -2903,6 +3019,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
                             self.conflated.push((endpoint, stream_id, lane));
                         }
                         // And the endpoint its SOLICITs leave from.
+                        #[cfg(test)]
+                        self.solicit_heard.push((endpoint, stream_id, solicit_from));
                         if let Some(from) = solicit_from {
                             self.solicit_from.push((endpoint, stream_id, from));
                         }
@@ -2919,6 +3037,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                                 due: 0,
                                 interval: self.setup_interval,
                                 status,
+                                registered: None,
                             });
                         }
                         true
@@ -2968,6 +3087,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
                     self.registering
                         .retain(|key| (key.endpoint, key.stream_id) != (endpoint, stream_id));
+                    self.sessions.withdraw_solicits_of(endpoint, stream_id);
                     self.unsubscribed = true;
                 }
                 if let Some(index) = self
@@ -3159,6 +3279,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 solicit_from,
                 ..
             } => {
+                #[cfg(test)]
+                self.solicit_heard.push((endpoint, stream_id, solicit_from));
                 self.solicit_from
                     .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
                 if let Some(from) = solicit_from {
@@ -3497,6 +3619,22 @@ impl<T: StreamTerms> ReceiverRole<T> {
         intake.control(source, control);
     }
 
+    /// [`ReceiverRole::inject_control`] for a SETUP whose envelope was
+    /// verified (tests).
+    #[cfg(test)]
+    pub(super) fn inject_verified(
+        &mut self,
+        sessions: &SessionEnd<T>,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        control: Control,
+        now: u64,
+    ) {
+        self.verified_setup = true;
+        self.inject_control(sessions, endpoint, source, control, now);
+        self.verified_setup = false;
+    }
+
     /// Hands the receiver `bytes` as a datagram of the control group
     /// endpoint `endpoint` at `now` (tests).
     #[cfg(test)]
@@ -3542,15 +3680,14 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// `slot` (tests).
     #[cfg(test)]
     pub(super) fn receiver_of(&self, slot: SlotRef) -> Receiver {
-        let named = self
-            .images
-            .iter()
-            .find(|image| image.slot == slot)
-            .map_or(receiver_id(slot), |image| image.receiver_id);
-        Receiver {
-            receiver_boot_id: self.sessions.boot_id(),
-            receiver_id: named,
-        }
+        let image = self.images.iter().find(|image| image.slot == slot);
+        image.map_or(
+            Receiver {
+                receiver_boot_id: self.sessions.boot_id(),
+                receiver_id: receiver_id(slot),
+            },
+            Installed::receiver,
+        )
     }
 
     /// Hands the receiver `bytes` as a unicast datagram from `source` on
@@ -3719,6 +3856,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
         for auth in &mut self.subscription_auth {
             auth.apply_keys(keys);
         }
+        self.group_identities.apply_keys(keys);
         // The guard authority's own signer.
         if let Some(authority) = self.guard_authority.as_deref_mut() {
             authority.apply_keys(keys);
@@ -3834,12 +3972,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
     {
         use crate::wire_auth::{KeyError, Party};
 
-        let receiver_boot_id = self.sessions.boot_id();
         let image = self
             .images
             .iter_mut()
             .find(|image| image.slot == slot)
             .ok_or(KeyError::NoKey)?;
+        let receiver_boot_id = image.boot_id;
         image.abort_scope = self
             .abort_scopes
             .iter()
@@ -4006,6 +4144,92 @@ impl<T: StreamTerms> ReceiverRole<T> {
     #[cfg(test)]
     pub(super) fn drop_data_at(&mut self, at: &[u32]) {
         self.drop_once_at = at.to_vec();
+    }
+
+    /// Completes no setup, or does again (tests).
+    #[cfg(test)]
+    pub(crate) fn hold_setup(&mut self, hold: bool) {
+        self.hold_setup = hold;
+    }
+
+    /// Loses every CHALLENGE and SOLICIT on its way, or no more (tests).
+    #[cfg(test)]
+    pub(crate) fn lose_requests(&mut self, lose: bool) {
+        self.lose_requests = lose;
+    }
+
+    /// The stream, the boot id and the nonce of each CHALLENGE and SOLICIT
+    /// sent, in order (tests).
+    #[cfg(test)]
+    pub(crate) fn pairs_sent(&self) -> Vec<(i32, [u64; 2], [u64; 2])> {
+        let sent = self.posted_challenges.iter();
+        sent.filter_map(|(_, control)| match control {
+            Control::Challenge(sent) => Some((sent.alias, sent.challenge)),
+            Control::Solicit(sent) => Some((sent.alias, sent.challenge)),
+            _ => None,
+        })
+        .map(|(alias, sent)| (alias.stream_id, sent.receiver_boot_id, sent.nonce))
+        .collect()
+    }
+
+    /// The boot id of each REGISTER sent, in order (tests).
+    #[cfg(test)]
+    pub(crate) fn registered_boot_ids(&self) -> Vec<[u64; 2]> {
+        let sent = self.posted_challenges.iter();
+        sent.filter_map(|(_, control)| match control {
+            Control::Register(sent) => Some(sent.receiver.receiver_boot_id),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// The images that wait for their installation (tests).
+    #[cfg(test)]
+    pub(crate) fn installing(&self) -> usize {
+        self.chains.len()
+    }
+
+    /// The stream and the boot id of each image (tests).
+    #[cfg(test)]
+    pub(crate) fn image_boot_ids(&self) -> Vec<(i32, [u64; 2])> {
+        let images = self.images.iter();
+        images
+            .map(|image| (image.key.alias.stream_id, image.boot_id))
+            .collect()
+    }
+
+    /// The receiver id of each image (tests).
+    #[cfg(test)]
+    pub(crate) fn image_receiver_ids(&self) -> Vec<u64> {
+        self.images.iter().map(|image| image.receiver_id).collect()
+    }
+
+    /// The boot id and the next sequence of each multicast publication kept
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn groups_kept(&self) -> Vec<([u64; 2], u64)> {
+        self.group_identities.positions()
+    }
+
+    /// Drops the state of every multicast publication kept (tests).
+    #[cfg(test)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "used by the Linux multicast end-to-end tests")
+    )]
+    pub(crate) fn forget_groups(&mut self) {
+        self.group_identities.clear();
+    }
+
+    /// Moves the sequence of every multicast publication kept to in-band
+    /// `party_epoch` at `seq` (tests).
+    #[cfg(test)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "used by the Linux multicast end-to-end tests")
+    )]
+    pub(crate) fn jump_groups_to(&self, party_epoch: u8, seq: u64) {
+        self.group_identities.jump_to(party_epoch, seq);
     }
 
     /// Whether an uncertain NAK holds back those of the founding path of the
@@ -4330,7 +4554,21 @@ impl<T: StreamTerms> ReceiverRole<T> {
             let (reply, event) = match command {
                 SessionCommand::InstallImage { reply, slot, owner } => {
                     let chain = self.take_chain(slot);
-                    let event = match self.sessions.image_ready(slot, now) {
+                    // An establishment begun before a change of the machine's
+                    // generation is never an image, not for a moment.
+                    let ended = chain.as_ref().is_some_and(|chain| {
+                        chain.ended
+                            || (chain.boot_id != self.sessions.boot_id()
+                                && crate::wire_enc::vm_generation::quiesced())
+                    });
+                    let outcome = if ended {
+                        self.sessions.image_refused(slot);
+                        self.count(|c| &mut c.auth_install_refused);
+                        ImageOutcome::Release(slot)
+                    } else {
+                        self.sessions.image_ready(slot, now)
+                    };
+                    let event = match outcome {
                         ImageOutcome::Installed(installed) => {
                             let freshness = match self.install(installed, owner, chain, now) {
                                 Ok(freshness) => freshness,
@@ -4499,7 +4737,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             (identity.receiver_id.get(), identity.group_tag)
         });
         let receiver = Receiver {
-            receiver_boot_id: self.sessions.boot_id(),
+            receiver_boot_id: chain.boot_id,
             receiver_id: named,
         };
         // Its channel's `path-skew`, else the receiver's (karyos#1056).
@@ -4606,7 +4844,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
         let auth = match serving {
             None => None,
             Some(subscription) => {
-                let boot = self.sessions.boot_id();
+                let boot = chain.boot_id;
                 let sender = match chain.floor {
                     Some(_) => crate::wire_auth::Party::GroupSender {
                         identity,
@@ -4625,12 +4863,27 @@ impl<T: StreamTerms> ReceiverRole<T> {
                     receiver_id: named,
                 };
                 // No key is derived while a VM generation change is not
-                // released (karyos#648, as the encrypted class).
-                if crate::wire_enc::vm_generation::quiesced() {
+                // released (karyos#648, as the encrypted class), or for an
+                // establishment begun before one.
+                if chain.ended || crate::wire_enc::vm_generation::quiesced() {
                     self.count(|c| &mut c.auth_install_refused);
                     return Err(Some(chain.retire));
                 }
-                match subscription.image(key.alias, sender, receiver) {
+                let image = match membership(subscription, key.alias) {
+                    // One sequence for every image of the publication.
+                    Some(membership) => self
+                        .group_identities
+                        .sealer(
+                            membership,
+                            identity,
+                            boot,
+                            |held| self.sessions.names(held),
+                            || subscription.image_sealer(key.alias, receiver),
+                        )
+                        .and_then(|sealer| subscription.image_sealed_by(key.alias, sender, sealer)),
+                    None => subscription.image(key.alias, sender, receiver),
+                };
+                match image {
                     Ok(mut auth) => {
                         if let Some(floor) = chain.floor {
                             auth.set_floor(floor);
@@ -4721,6 +4974,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             path_groups: vec![None; paths],
             receiver_id: named,
             group_tag,
+            boot_id: chain.boot_id,
             nonce: chain.nonce,
             auth,
             enc_seal,
@@ -5296,10 +5550,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
         if image.rtt.refill_ids() {
             tally(counters, |c| &mut c.rttm_id_draws);
         }
-        let receiver = Receiver {
-            receiver_boot_id: sessions.boot_id(),
-            receiver_id: image.receiver_id,
-        };
+        let receiver = image.receiver();
         let mut sent = 0u32;
         for (path, probe) in image.probes.iter_mut().enumerate() {
             collect_probe(&mut image.rtt, probe, false);
@@ -5407,7 +5658,6 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// receiver block of this boot. Only an SM posted to the sender is
     /// recorded as sent; a skipped one stays due.
     fn send_sm(&mut self, index: usize, due: &SmDue, now: u64) {
-        let boot_id = self.sessions.boot_id();
         let Some(image) = self.images.get_mut(index) else {
             return;
         };
@@ -5425,14 +5675,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
         else {
             return;
         };
-        let receiver_id = image.receiver_id;
         let status = StatusMessage {
             alias: image.key.alias,
             identity: image.identity,
-            receiver: Receiver {
-                receiver_boot_id: boot_id,
-                receiver_id,
-            },
+            receiver: image.receiver(),
             group_tag: image.group_tag,
             lanes,
         };
@@ -5720,12 +5966,46 @@ impl<T: StreamTerms> ReceiverRole<T> {
         served
     }
 
+    /// Whether the authenticated publication of `key` has an image of
+    /// another receiver id in this process: the publication `identity`. If it
+    /// is not known, the one on the alias from the sender whose `group` key
+    /// `key`'s source uses; of a sender that is not known, none is, and the
+    /// ANSWER tells. A process has one image of a publication (ADR-0018), and
+    /// an authenticated one is of one receiver id: `key` is no path of it,
+    /// and gets no image while it lives. On a trusted channel `key` is a
+    /// path, and the publisher counts the duplicate receiver (karyos#1607).
+    ///
+    /// A publisher that starts again keeps its alias and key: DATA of its new
+    /// incarnation asks for a setup only once the image of the old one ended.
+    fn another_receiver_has(&self, key: &BindingKey, identity: Option<&Identity>) -> bool {
+        let stream_id = key.alias.stream_id;
+        let authenticated = self
+            .subscription_auth
+            .iter()
+            .any(|auth| (auth.endpoint, auth.stream_id) == (key.endpoint, stream_id));
+        let own = self.receiver_id_of(key.endpoint, stream_id);
+        let (true, Some(own)) = (authenticated, own) else {
+            return false;
+        };
+        let sender = self.group_sources.key_of(stream_id, key.source);
+        self.images.iter().any(|image| {
+            let same = match identity {
+                Some(identity) => image.identity == *identity,
+                None => {
+                    let held = image.auth.as_deref().and_then(ImageAuth::group_key);
+                    sender.is_some() && held == sender && image.key.alias == key.alias
+                }
+            };
+            same && image.receiver_id != own
+        })
+    }
+
     /// Retries the solicit entries whose ANSWER has not come
     /// (network-control-schemas.md §6.3, plan 164): each with its entry's
     /// nonce, through the RSP_SETUP limits of §7.4 like a first SOLICIT. A
     /// retry they refuse is not an attempt and waits for the next step.
     /// Returns the retries sent. Nothing allocates.
-    fn retry_solicits(&mut self, sessions: &SessionEnd<T>, now: u64) -> u32 {
+    pub(super) fn retry_solicits(&mut self, sessions: &SessionEnd<T>, now: u64) -> u32 {
         let mut due = std::mem::take(&mut self.solicit_due);
         due.clear();
         self.sessions.due_solicits(now, &mut due);
@@ -5765,8 +6045,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// [`REGISTER_BACKOFF_STEPS`] doublings; an accepted ANSWER from
     /// `control` or the loss of its image starts it over, an ANNOUNCE does
     /// not (karyos#947). Keys are spread within an
-    /// interval ([`REGISTER_STAGGER`]). The receiver block is this boot's,
-    /// with the key's configured `receiver_id`: a receiver id is configured
+    /// interval ([`REGISTER_STAGGER`]). The receiver block has this boot's
+    /// id, or on an authenticated key the registration's
+    /// ([`Registered`]), with the key's configured `receiver_id`: a
+    /// receiver id is configured
     /// and stable across restarts (design 2.3; multicast-flow-control.md
     /// M1), so a key with none sends nothing and counts each due REGISTER
     /// unsent. Each key's registration state follows (karyos#941 item 3).
@@ -5804,17 +6086,28 @@ impl<T: StreamTerms> ReceiverRole<T> {
             if now < due {
                 continue;
             }
-            let receiver_id = self
-                .identities
+            let receiver_id = self.receiver_id_of(endpoint, stream_id);
+            let authenticated = self
+                .subscription_auth
                 .iter()
-                .find(|(held, stream, _)| (*held, *stream) == (endpoint, stream_id))
-                .map(|(.., identity)| identity.receiver_id.get());
-            let went = match receiver_id {
-                Some(receiver_id) => {
+                .any(|auth| auth.endpoint == endpoint && auth.stream_id == stream_id);
+            // While the publisher holds this receiver through another key,
+            // or an image waits for its installation, a REGISTER would
+            // replace it.
+            if authenticated && self.registered_elsewhere(receiver_id, control, stream_id) {
+                continue;
+            }
+            let boot_id = if authenticated {
+                self.registration_boot_id(index, receiver_id, now)
+            } else {
+                Some(self.sessions.boot_id())
+            };
+            let went = match receiver_id.zip(boot_id) {
+                Some((receiver_id, receiver_boot_id)) => {
                     let register = Control::Register(karyos_protocol::network::RspRegister {
                         stream_id,
                         receiver: Receiver {
-                            receiver_boot_id: self.sessions.boot_id(),
+                            receiver_boot_id,
                             receiver_id,
                         },
                     });
@@ -5855,6 +6148,87 @@ impl<T: StreamTerms> ReceiverRole<T> {
             }
         }
         sent
+    }
+
+    /// Whether `receiver_id` is established for `stream_id` with the
+    /// publisher at `control`, or its image waits for its installation.
+    fn registered_elsewhere(
+        &self,
+        receiver_id: Option<u64>,
+        control: SocketAddr,
+        stream_id: i32,
+    ) -> bool {
+        self.sessions.established().any(|key| {
+            normalized(key.source) == normalized(control)
+                && key.alias.stream_id == stream_id
+                && self.receiver_id_of(key.endpoint, stream_id) == receiver_id
+        })
+    }
+
+    /// The configured receiver id of `stream_id` on `endpoint`.
+    fn receiver_id_of(&self, endpoint: EndpointId, stream_id: i32) -> Option<u64> {
+        self.identities
+            .iter()
+            .find(|(held, stream, _)| (*held, *stream) == (endpoint, stream_id))
+            .map(|(.., identity)| identity.receiver_id.get())
+    }
+
+    /// The boot id the REGISTER of the authenticated key at `index` names:
+    /// the one it registered while that stands, else that of another key
+    /// that registers the same receiver at the same publisher, else a new
+    /// one. `None`, counted, when none could be drawn: nothing is sent.
+    fn registration_boot_id(
+        &mut self,
+        index: usize,
+        receiver_id: Option<u64>,
+        now: u64,
+    ) -> Option<[u64; 2]> {
+        let own = self.registering.get(index)?;
+        let (control, stream_id) = (normalized(own.control), own.stream_id);
+        let standing = |held: &Registering| {
+            held.registered
+                .filter(|registered| registered.stands(&self.sessions, now))
+        };
+        let shared = standing(own).or_else(|| {
+            self.registering
+                .iter()
+                .filter(|held| normalized(held.control) == control && held.stream_id == stream_id)
+                .filter(|held| self.receiver_id_of(held.endpoint, stream_id) == receiver_id)
+                .find_map(standing)
+        });
+        let registered = match shared {
+            Some(registered) => registered,
+            None => Registered {
+                boot_id: self.sessions.draw_boot_id(&mut self.nonces)?,
+                challenged: false,
+            },
+        };
+        self.registering.get_mut(index)?.registered = Some(registered);
+        Some(registered.boot_id)
+    }
+
+    /// Takes the boot id drawn after a change of the machine's generation,
+    /// `old` the last one. What was begun with a boot id of its own ends:
+    /// open windows, registrations, and images not installed yet.
+    fn take_boot_id(&mut self, old: [u64; 2], boot_id: [u64; 2], now: u64) {
+        self.sessions.set_boot_id(boot_id);
+        for image in &mut self.images {
+            if image.boot_id == old {
+                image.boot_id = boot_id;
+            }
+        }
+        for chain in &mut self.chains {
+            if chain.boot_id == old {
+                chain.boot_id = boot_id;
+            } else {
+                chain.ended = true;
+            }
+        }
+        for held in &mut self.registering {
+            if held.registered.take().is_some() {
+                held.due = held.due.min(now);
+            }
+        }
     }
 
     /// The control group endpoints' datagrams (RC-15): one
@@ -5947,10 +6321,6 @@ impl<T: StreamTerms> GroupIntake<'_, T> {
     fn nak(&mut self, nak: &Nak) {
         let endpoint = self.endpoint;
         let role = &mut *self.role;
-        let own = Receiver {
-            receiver_boot_id: role.sessions.boot_id(),
-            receiver_id: 0,
-        };
         // 2. An image of this receiver bound to that incarnation, through
         // this control group, with that lane.
         let Some(image) = role.images.iter_mut().find(|image| {
@@ -5973,11 +6343,7 @@ impl<T: StreamTerms> GroupIntake<'_, T> {
             return;
         }
         // 3. Never this receiver's own copy, looped back.
-        let mine = Receiver {
-            receiver_id: image.receiver_id,
-            ..own
-        };
-        if nak.receiver == mine {
+        if nak.receiver == image.receiver() {
             role.count(|c| &mut c.group_nak_own);
             return;
         }
@@ -6076,7 +6442,6 @@ impl<T: StreamTerms> Intake<'_, T> {
             source,
             alias: rttm.alias,
         };
-        let boot_id = self.role.sessions.boot_id();
         let found = self
             .role
             .sessions
@@ -6086,11 +6451,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                 let index = self.role.images.iter().position(|image| {
                     image.slot == slot
                         && image.identity == rttm.identity
-                        && rttm.receiver
-                            == Receiver {
-                                receiver_boot_id: boot_id,
-                                receiver_id: image.receiver_id,
-                            }
+                        && rttm.receiver == image.receiver()
                 })?;
                 Some((index, path))
             });
@@ -6147,8 +6508,12 @@ impl<T: StreamTerms> Intake<'_, T> {
             {
                 self.role.rx_offsets.push(at);
             }
+            // An idle heartbeat carries nothing to lose, and a slow host makes
+            // more of them, so it is not one of those `drop_data` counts.
+            // An EOS is of header length too, and counts.
+            let idle = is_idle_heartbeat(bytes);
             let seen = self.role.data_seen;
-            if let Some(next) = seen.checked_add(1) {
+            if !idle && let Some(next) = seen.checked_add(1) {
                 self.role.data_seen = next;
             }
             if let Some((_, at, _)) = drop_tail_frame(bytes)
@@ -6165,7 +6530,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                 }
                 return true;
             }
-            if self.role.drop_data.contains(&seen) {
+            if !idle && self.role.drop_data.contains(&seen) {
                 if let (Some(dropped), Some((_, at, _))) =
                     (self.role.dropped.as_ref(), drop_tail_frame(bytes))
                     && let (Ok(length), Ok(mut held)) = (u64::try_from(bytes.len()), dropped.lock())
@@ -6559,6 +6924,75 @@ impl<T: StreamTerms> Intake<'_, T> {
             .map_or(key.endpoint, |(.., from)| *from)
     }
 
+    /// Which boot id a CHALLENGE or SOLICIT for `key` names, for the
+    /// publication `identity` if it is known (ADR-0118). `None` while a
+    /// registration has ended and the next one is not sent: nothing is
+    /// asked under a boot id the publisher was not given.
+    fn boot_id_for(&self, key: &BindingKey, identity: Option<&Identity>) -> Option<BootId> {
+        let stream_id = key.alias.stream_id;
+        if !self.subscription_authenticated(stream_id) {
+            return Some(BootId::Process);
+        }
+        let now = self.now;
+        let role = &*self.role;
+        if let Some(registering) = role
+            .registering
+            .iter()
+            .find(|held| (held.endpoint, held.stream_id) == (key.endpoint, stream_id))
+        {
+            // An ended one is followed by a REGISTER at its own time: an
+            // ANNOUNCE leaves the backoff as it is.
+            return registering
+                .registered
+                .filter(|registered| registered.stands(&role.sessions, now))
+                .map(|registered| BootId::Given(registered.boot_id));
+        }
+        let Some(membership) = self.membership_of(key) else {
+            return Some(BootId::Window);
+        };
+        Some(
+            role.group_identities
+                .boot_id(&membership, identity)
+                .map_or(BootId::Fresh, BootId::Kept),
+        )
+    }
+
+    /// Whether `key`'s publication has an image of another receiver id
+    /// ([`ReceiverRole::another_receiver_has`]), counted.
+    fn of_another_receiver(&mut self, key: &BindingKey, identity: Option<&Identity>) -> bool {
+        let other = self.role.another_receiver_has(key, identity);
+        if other {
+            self.role.count(|c| &mut c.setup_other_receiver);
+        }
+        other
+    }
+
+    /// What `key`'s authenticated multicast publication is kept under;
+    /// `None` for unicast, and while its sender is not known.
+    fn membership_of(&self, key: &BindingKey) -> Option<group_identity::Membership> {
+        let role = &*self.role;
+        let stream_id = key.alias.stream_id;
+        let group = role.group_sources.key_of(stream_id, key.source);
+        let serving = role.subscription_auth.iter().find(|auth| {
+            (auth.endpoint, auth.stream_id) == (key.endpoint, stream_id)
+                && auth.group_key().is_some()
+                && auth.group_key() == group
+        });
+        serving.and_then(|auth| membership(auth, key.alias))
+    }
+
+    /// Keeps `boot_id` for the multicast publication that `key` was asked
+    /// for with it, so that every window before its first image has it.
+    fn keep_asked(&mut self, key: &BindingKey, identity: Option<Identity>, boot_id: [u64; 2]) {
+        if let Some(membership) = self.membership_of(key) {
+            let role = &mut *self.role;
+            role.group_identities
+                .asked(membership, identity, boot_id, |held| {
+                    role.sessions.names(held)
+                });
+        }
+    }
+
     /// Whether `key`'s subscription receives a multicast group.
     fn multicast_key(&self, key: &BindingKey) -> bool {
         self.role
@@ -6612,6 +7046,10 @@ impl<T: StreamTerms> Intake<'_, T> {
                 _ => "other",
             }
         ));
+        #[cfg(test)]
+        if self.role.lose_requests {
+            return true;
+        }
         // An authenticated subscription's CHALLENGE or SOLICIT goes sealed
         // under its pairwise key's RSP_SETUP proof (domain 6), never bare.
         let alias = match control {
@@ -6643,6 +7081,12 @@ impl<T: StreamTerms> Intake<'_, T> {
             self.role
                 .group_sources
                 .challenged(alias.stream_id, source, key_id, bound);
+        }
+        // Its sender is no longer known here: nothing goes out bare.
+        if seal.is_none()
+            && alias.is_some_and(|alias| self.subscription_authenticated(alias.stream_id))
+        {
+            return false;
         }
         let seal = match seal {
             Some(seal) => Some(seal),
@@ -6854,6 +7298,9 @@ impl<T: StreamTerms> Intake<'_, T> {
             self.role.count(|c| &mut c.unanswerable_source);
             return;
         }
+        if self.of_another_receiver(&key, None) {
+            return;
+        }
         // §7.4 first, charging nothing: DATA arrives at line rate, and a
         // SOLICIT the rates would refuse must not draw a nonce and create
         // an entry per datagram only to withdraw it.
@@ -6872,13 +7319,18 @@ impl<T: StreamTerms> Intake<'_, T> {
             self.role.count(|c| &mut c.rsp_setup_total_limited);
             return;
         }
+        let Some(own) = self.boot_id_for(&key, None) else {
+            return;
+        };
         let role = &mut *self.role;
         if let SolicitOutcome::Solicit(solicit) =
-            role.sessions.solicit(key, self.now, &mut role.nonces)
+            role.sessions
+                .solicit_with(key, self.now, &mut role.nonces, own)
         {
             let from = self.solicit_endpoint(&key);
             if self.challenge_from(from, key.source, Control::Solicit(solicit)) {
                 self.role.sessions.solicit_sent();
+                self.keep_asked(&key, None, solicit.challenge.receiver_boot_id);
             } else {
                 // The first SOLICIT never went out (a rate or the ring
                 // refused it): the entry goes, with no holdoff, and the next
@@ -7036,14 +7488,34 @@ impl<T: StreamTerms> Intake<'_, T> {
                     source,
                     alias: announce.alias,
                 };
+                if self.of_another_receiver(&key, Some(&announce.identity)) {
+                    return;
+                }
+                let Some(own) = self.boot_id_for(&key, Some(&announce.identity)) else {
+                    return;
+                };
                 let role = &mut *self.role;
                 // The trusted profile alone: a SETUP of an authenticated or
                 // an encrypted channel comes here only verified.
                 let renews = !role.verified_setup;
                 if let AnnounceOutcome::Challenge(challenge) =
                     role.sessions
-                        .announce_with(key, &announce, now, &mut role.nonces, renews)
+                        .announce_with(key, &announce, now, &mut role.nonces, renews, own)
                 {
+                    if let BootId::Given(boot_id) = own {
+                        for held in &mut role.registering {
+                            if let Some(registered) = held.registered.as_mut()
+                                && registered.boot_id == boot_id
+                            {
+                                registered.challenged = true;
+                            }
+                        }
+                    }
+                    self.keep_asked(
+                        &key,
+                        Some(announce.identity),
+                        challenge.challenge.receiver_boot_id,
+                    );
                     // Accepted: an encrypted one's publication is now a
                     // verified target (H8-26).
                     self.role
@@ -7066,6 +7538,10 @@ impl<T: StreamTerms> Intake<'_, T> {
                 }
             }
             Control::SetupAnswer(answer) => {
+                #[cfg(test)]
+                if self.role.hold_setup {
+                    return;
+                }
                 // A bare SETUP for an authenticated subscription or image is
                 // refused before any challenge is created or consumed: an
                 // unverified ANNOUNCE or ANSWER could otherwise bind a path.
@@ -7115,6 +7591,25 @@ impl<T: StreamTerms> Intake<'_, T> {
                     source,
                     alias: answer.alias,
                 };
+                if self.of_another_receiver(&key, Some(&answer.identity)) {
+                    // The request it answers has its end: no retry of it.
+                    if self.role.sessions.asked(&key, &answer.challenge) {
+                        self.role.sessions.withdraw_solicit(&key);
+                    }
+                    return;
+                }
+                // A SOLICIT names no publication. If the boot id it asked
+                // with is kept for another one than answers, the window
+                // ends, and the next one has its own.
+                if self.role.sessions.asked(&key, &answer.challenge)
+                    && !self
+                        .role
+                        .group_identities
+                        .fits(answer.challenge.receiver_boot_id, &answer.identity)
+                {
+                    self.role.sessions.withdraw_solicit(&key);
+                    return;
+                }
                 // S1: the whole chain is reserved before the challenge is
                 // marked answered; without it the answer is dropped and the
                 // challenge stays pending.
@@ -7164,6 +7659,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                         identity,
                         term,
                         joins,
+                        boot_id,
                         nonce,
                     },
                     Some((create, retire, chain)),
@@ -7209,9 +7705,11 @@ impl<T: StreamTerms> Intake<'_, T> {
                         mtu: term.mtu,
                         initial_term_id: term.initial_term_id,
                         joins,
+                        boot_id,
                         nonce,
                         enc,
                         floor: self.role.pending_floor.take(),
+                        ended: false,
                     });
                     // The conductor gone: the driver is stopping.
                     let _ = sessions.events.post(create, event);
@@ -7402,11 +7900,7 @@ impl AbortScope {
 /// The SESSION_ABORT_ACK of `image` aborted at `guard_epoch`, with its
 /// lanes' delivered prefix and unresolved end; `None` for a trusted
 /// image, whose ACK could not be sealed (fail closed).
-fn abort_ack<T: StreamTerms>(
-    image: &Installed<T>,
-    receiver_boot_id: [u64; 2],
-    guard_epoch: u64,
-) -> Option<AckResend> {
+fn abort_ack<T: StreamTerms>(image: &Installed<T>, guard_epoch: u64) -> Option<AckResend> {
     use karyos_protocol::network::authenticated::{AbortAck, AckLane};
 
     let sealer = image.auth.as_deref()?.sealer();
@@ -7437,10 +7931,7 @@ fn abort_ack<T: StreamTerms>(
         ack: AbortAck {
             alias: image.key.alias,
             identity: image.identity,
-            receiver: Receiver {
-                receiver_boot_id,
-                receiver_id: image.receiver_id,
-            },
+            receiver: image.receiver(),
             guard_epoch,
             lanes,
         },
@@ -7801,6 +8292,17 @@ impl<T: StreamTerms> Intake<'_, T> {
                     self.role
                         .group_sources
                         .hint(alias.stream_id, source, key_id, bound);
+                    // The publisher announces no more once a member of its
+                    // group is established: another one asks for the setup.
+                    if bytes.get(10).copied()
+                        == Some(karyos_protocol::protection::hmac_sha256::Domain::Data as u8)
+                    {
+                        self.solicit(BindingKey {
+                            endpoint,
+                            source,
+                            alias,
+                        });
+                    }
                 }
             }
             self.role.auth_unattributed.bump(AuthReason::Unbound);
@@ -7986,7 +8488,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                     let image = self.role.images.get_mut(index)?;
                     image.aborted = Some(abort.guard_epoch);
                     image.closing = Some(CloseReason::Aborted);
-                    abort_ack(image, self.role.sessions.boot_id(), abort.guard_epoch)
+                    abort_ack(image, abort.guard_epoch)
                 });
                 let Some(resend) = resend else {
                     self.role.count(|c| &mut c.aborts_refused);
@@ -8453,6 +8955,68 @@ impl<T: StreamTerms> SenderRole<T> {
         let accepted = self.receiver_control(&mut halves, (endpoint, source), &control, now, now);
         self.settle_enc(received, accepted)
             .then_some((control, establishing))
+    }
+
+    /// Opens the SM `sent` once more, as the duty does: whether it is
+    /// accepted (tests).
+    #[cfg(test)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "used by the Linux multicast end-to-end tests")
+    )]
+    pub(crate) fn repeat_status(&mut self, sent: &SealedStatus) -> bool {
+        let (_, endpoint, source, bytes) = sent;
+        self.open_sealed_from(*endpoint, *source, bytes).is_some()
+    }
+
+    /// Keeps the last verified SM of each receiver from now on (tests).
+    #[cfg(test)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "used by the Linux multicast end-to-end tests")
+    )]
+    pub(crate) fn keep_statuses(&mut self) {
+        self.sealed_status = Some(Vec::new());
+    }
+
+    /// The last verified SM of `receiver_id`, as it came (tests).
+    #[cfg(test)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "used by the Linux multicast end-to-end tests")
+    )]
+    pub(crate) fn last_status(&self, receiver_id: u64) -> Option<SealedStatus> {
+        let mut held = self.sealed_status.iter().flatten();
+        held.find(|(held, ..)| *held == receiver_id).cloned()
+    }
+
+    #[cfg(test)]
+    fn note_status(
+        &mut self,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        control: &Control,
+        bytes: &[u8],
+    ) {
+        if let (Control::Status(status), Some(kept)) = (control, self.sealed_status.as_mut()) {
+            let from = status.receiver.receiver_id;
+            kept.retain(|(held, ..)| *held != from);
+            kept.push((from, endpoint, source, bytes.to_vec()));
+        }
+    }
+
+    /// The receiver id, boot id and time of the last SM of each binding
+    /// (tests).
+    #[cfg(test)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "used by the Linux multicast end-to-end tests")
+    )]
+    pub(crate) fn members_heard(&self) -> Vec<(Option<u64>, [u64; 2], Option<u64>)> {
+        let bindings = self.bindings.iter();
+        bindings
+            .map(|binding| (binding.receiver_id, binding.boot_id, binding.last_sm))
+            .collect()
     }
 
     /// Installs the sealer of a verified establishment, as the answer
@@ -10673,6 +11237,9 @@ impl<T: StreamTerms> SenderRole<T> {
                 if reason == AuthReason::OtherReceiver {
                     self.count(|c| &mut c.auth_other_receiver);
                 }
+                if reason == AuthReason::Full {
+                    self.count(|c| &mut c.auth_boot_ids_full);
+                }
                 self.count(|c| &mut c.auth_rejected);
                 None
             }
@@ -11263,15 +11830,17 @@ impl<T: StreamTerms> SenderRole<T> {
                         let _ = self.settle_enc(received, accepted);
                         continue;
                     }
-                    Some((control, establishing, None)) => (
-                        ControlItem::Incoming {
+                    Some((control, establishing, None)) => {
+                        #[cfg(test)]
+                        self.note_status(endpoint, source, &control, bytes.get());
+                        let item = ControlItem::Incoming {
                             endpoint,
                             source,
                             control,
                             seen,
-                        },
-                        establishing,
-                    ),
+                        };
+                        (item, establishing)
+                    }
                     None => continue,
                 },
                 ControlItem::Incoming {
@@ -14186,6 +14755,7 @@ fn lost_from_start() -> Vec<u32> {
 
 mod bind_auth;
 mod ending;
+mod group_identity;
 mod path_intake;
 pub(crate) mod publish_auth;
 pub(crate) mod publish_enc;

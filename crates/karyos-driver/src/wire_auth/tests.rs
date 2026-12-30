@@ -391,6 +391,35 @@ fn a_full_retired_list_refuses_new_boot_ids_until_the_next_file_epoch() {
     );
 }
 
+/// A REGISTER retires its receiver's last boot id under the file epoch it
+/// came with: a full list does not go on into the next one, and what was
+/// retired stays so.
+#[test]
+fn a_full_retired_list_ends_with_its_file_epoch_for_a_registration() {
+    let mut table = BootTable::new(1);
+    let bound = u64::try_from(MAX_RETIRED_BOOTS).unwrap();
+    for boot in 0..=bound {
+        assert_eq!(
+            table.decide(66, [boot, 1], &proved(1, true)),
+            BootDecision::Bind
+        );
+    }
+    assert!(!table.can_retire(66, [bound, 1], 1));
+    assert!(!table.retire(66, [bound, 1], 1));
+    assert!(table.can_retire(66, [bound, 1], 2));
+    assert!(table.retire(66, [bound, 1], 2));
+    for boot in 0..=bound {
+        assert!(table.is_retired(66, [boot, 1]), "{boot}");
+    }
+    assert_eq!(
+        table.decide(66, [99, 1], &proved(2, true)),
+        BootDecision::Bind
+    );
+    table.forget_before(66, 2);
+    assert!(table.is_retired(66, [bound, 1]));
+    assert!(!table.is_retired(66, [0, 1]));
+}
+
 #[test]
 fn a_verify_only_side_never_takes_the_retiring_key_for_the_current_one() {
     // Only the retiring file epoch 1 is loaded, but the lineage's current

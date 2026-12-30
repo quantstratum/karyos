@@ -192,7 +192,7 @@ fn wait_paths_bound(drivers: &mut [&mut EmbeddedDriver]) {
     panic!("paths never all bound: {state:?}");
 }
 
-/// Runs every driver until `done`, at most 30 seconds: bounded by time,
+/// Runs every driver until `done`, at most 120 seconds: bounded by time,
 /// not by duties, which a loaded host did not always fit the work in
 /// (karyos#1067).
 fn pump<T: StreamTerms, B: Backend>(
@@ -223,6 +223,62 @@ fn pump<T: StreamTerms, B: Backend>(
         })
         .collect();
     panic!("not reached: {counters:?}");
+}
+
+/// Pumps until `a` has a send session for `publication`. B exposes its image
+/// before its status message has reached A, and a removal before that frees
+/// the stream at once: no EOS, and what was not sent never goes (karyos#993,
+/// karyos#1772).
+fn wait_established(a: &mut EmbeddedDriver, b: &mut EmbeddedDriver, publication: &AggregateHandle) {
+    let registration = publication.registration();
+    pump(&mut [a, b], |drivers| {
+        drivers[0]
+            .net
+            .as_ref()
+            .is_some_and(|net| net.publication_established(registration))
+    });
+}
+
+/// A network clock that its test steps: the host's time and what the test
+/// added. With it a test keeps the default liveness, and a step past that
+/// retires a silent image at once (karyos#1772). The host's time still counts:
+/// a pause longer than the default liveness (10 s) can end an image that the
+/// test means to keep. What is added belongs to the thread, so it is for
+/// drivers in Shared mode, whose duties run on the test's own.
+pub(super) mod stepped_clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        static AHEAD: Cell<u64> = const { Cell::new(0) };
+        static HELD: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// The clock, for `Network::set_clock`.
+    pub(in crate::net) fn now() -> u64 {
+        HELD.get()
+            .unwrap_or_else(|| karyos_sys::host_clock::host_monotonic_ns() + AHEAD.get())
+    }
+
+    /// Stops it, the host's time included, until [`release`].
+    pub(in crate::net) fn hold() {
+        HELD.set(Some(now()));
+    }
+
+    /// Lets it run again.
+    pub(in crate::net) fn release() {
+        HELD.set(None);
+    }
+
+    /// Steps it by `ns`.
+    pub(in crate::net) fn pass(ns: u64) {
+        AHEAD.set(AHEAD.get() + ns);
+    }
+
+    /// Steps it past the default liveness.
+    pub(in crate::net) fn pass_liveness() {
+        let liveness = crate::agents::AgentConfig::default().image_liveness_timeout;
+        pass(liveness + 1_000 * super::MS);
+    }
 }
 
 const BUDGET: Budget = Budget {
@@ -1883,6 +1939,187 @@ fn nak_copies_reach_the_control_group(name: &str, by_uri: bool) {
     assert!(b.group_nak_copies >= 2, "{b:?}");
 }
 
+/// #1606: when a receiver image already exists before a pending control group
+/// joins via `ReplaceControlGroup`, existing images are updated to use the group
+/// and still receive NAK copies through it.
+#[test]
+#[cfg(target_os = "linux")]
+fn nak_copies_reach_control_group_when_image_exists_before_join() {
+    let name = "nak_copies_reach_control_group_when_image_exists_before_join";
+    let Some(([mut a, mut b, mut c], publication, image)) = joined_after_the_image(name) else {
+        return;
+    };
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    shared(&mut b).receiver.drop_data(&[1]);
+    shared(&mut a).sender.ignore_naks();
+    let mut sent = 0u32;
+    let counters =
+        |driver: &EmbeddedDriver| driver.net.as_ref().unwrap().receiver_counters().unwrap();
+    pump(&mut [&mut a, &mut b, &mut c], |drivers| {
+        while sent < 8
+            && matches!(
+                lane.offer(&[7u8; 1000]).unwrap(),
+                OfferOutcome::Accepted { .. }
+            )
+        {
+            sent += 1;
+        }
+        let _ = reader.poll(|_, _, _| {}, BUDGET);
+        let (b, c) = (counters(&*drivers[1]), counters(&*drivers[2]));
+        b.nak_cycles >= 2 && b.naks >= 2 && c.group_naks >= 1
+    });
+    let b = counters(&b);
+    assert!(b.group_nak_copies >= 2, "{b:?}");
+}
+
+/// The same with the sender repairing (karyos#1606): the message that `b` lost after
+/// a retry joined its control group arrives, once and in its place, and the copy of
+/// its NAK reached the group.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_loss_is_repaired_after_a_retry_joined_the_control_group() {
+    let name = "a_loss_is_repaired_after_a_retry_joined_the_control_group";
+    let Some(([mut a, mut b, mut c], publication, image)) = joined_after_the_image(name) else {
+        return;
+    };
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    shared(&mut b).receiver.drop_data(&[1]);
+    let (mut sent, mut seen) = (0u32, 0u32);
+    let counters =
+        |driver: &EmbeddedDriver| driver.net.as_ref().unwrap().receiver_counters().unwrap();
+    pump(&mut [&mut a, &mut b, &mut c], |drivers| {
+        while sent < 8 {
+            let mut payload = [0u8; 1000];
+            payload[..4].copy_from_slice(&sent.to_le_bytes());
+            match lane.offer(&payload).unwrap() {
+                OfferOutcome::Accepted { .. } => sent += 1,
+                _ => break,
+            }
+        }
+        let _ = reader.poll(
+            |bytes, _, _| {
+                let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                assert_eq!(index, seen, "in order, exactly once");
+                seen += 1;
+            },
+            BUDGET,
+        );
+        seen == 8 && counters(&*drivers[2]).group_naks >= 1
+    });
+    let b = counters(&b);
+    assert!(b.naks >= 1 && b.group_nak_copies >= 1, "{b:?}");
+    let a = a.net.as_ref().unwrap().sender_counters().unwrap();
+    assert!(a.repairs >= 1, "{a:?}");
+}
+
+/// A publisher and two subscribers with a NAK control group, which the second driver
+/// joined by a retry once it had the image. `None` without multicast on this host.
+#[cfg(target_os = "linux")]
+fn joined_after_the_image(
+    name: &str,
+) -> Option<([EmbeddedDriver; 3], AggregateHandle, AggregateHandle)> {
+    if let Err(why) = multicast_probe() {
+        crate::test_ports::skipped("host", format_args!("{name}: {why}"));
+        return None;
+    }
+
+    let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 5)), free_port());
+    let control = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 6)), free_port());
+    let mk_driver = || {
+        EmbeddedDriver::with_config(DriverConfig {
+            network: Some(NetworkConfig {
+                threading: ThreadingMode::Shared,
+                ..NetworkConfig::default()
+            }),
+            ..DriverConfig::default()
+        })
+        .unwrap()
+    };
+
+    let channel_with_ctrl = UdpConfig {
+        retransmit_window: None,
+        nak_control: vec![control],
+        linger: None,
+        path_skew: None,
+        destination: Destination::Multicast { group, ttl: None },
+        interface: None,
+        paths: Vec::new(),
+        reliable: true,
+        flow_control: None,
+        security: Security::Trusted,
+        etf: None,
+    };
+    let ctrl_only = UdpConfig {
+        retransmit_window: None,
+        nak_control: Vec::new(),
+        linger: None,
+        path_skew: None,
+        destination: Destination::Multicast {
+            group: control,
+            ttl: None,
+        },
+        interface: None,
+        paths: Vec::new(),
+        reliable: false,
+        flow_control: None,
+        security: Security::Trusted,
+        etf: None,
+    };
+
+    let (mut a, mut b, mut c) = (mk_driver(), mk_driver(), mk_driver());
+
+    // Keep `control` retiring on `b` so `b`'s control group join is pending.
+    let temp = b.add_network_subscription(99, &ctrl_only).unwrap();
+    for _ in 0..20 {
+        let _ = b.do_work().unwrap();
+    }
+    b.remove_network_subscription(temp).unwrap();
+    let _ = b.do_work().unwrap();
+
+    let _ = b.add_network_subscription(10, &channel_with_ctrl).unwrap();
+    assert!(
+        b.net.as_ref().unwrap().subscriptions[0].pending_controls[0].is_some(),
+        "control group should be pending retry on b"
+    );
+    b.net.as_mut().unwrap().subscriptions[0].pending_controls[0]
+        .as_mut()
+        .unwrap()
+        .next_try_ns = u64::MAX;
+    let _ = c.add_network_subscription(10, &channel_with_ctrl).unwrap();
+    let publication = a
+        .add_network_publication(aggregate(10, 3, 1), &channel_with_ctrl)
+        .unwrap();
+
+    // Establish the image on `b` and `c` BEFORE `b`'s control group joins.
+    let mut image = None;
+    pump(&mut [&mut a, &mut b, &mut c], |drivers| {
+        image = drivers[1].network_image(10, 3);
+        image.is_some() && drivers[2].network_image(10, 3).is_some()
+    });
+    assert!(
+        b.net.as_ref().unwrap().subscriptions[0].pending_controls[0].is_some(),
+        "image should exist while control group is still pending"
+    );
+
+    // Allow `b`'s control group to retry immediately and send `ReplaceControlGroup`
+    // to update the existing image.
+    b.net.as_mut().unwrap().subscriptions[0].pending_controls[0]
+        .as_mut()
+        .unwrap()
+        .next_try_ns = 0;
+    pump(&mut [&mut a, &mut b, &mut c], |drivers| {
+        drivers[1].net.as_ref().unwrap().subscriptions[0].pending_controls[0].is_none()
+    });
+    assert_eq!(b.network_control_join_failures(), 0);
+    Some(([a, b, c], publication, image.unwrap()))
+}
+
 mod linger;
 
 mod netem;
@@ -2946,10 +3183,7 @@ fn a_malformed_marker_aborts_the_open_cycle() {
 fn a_retired_image_releases_its_closed_view() {
     use karyos_sys::freshness::{TERMINAL_BARRIER_TIMEOUT, Terminal};
 
-    let (mut a, mut b) = (
-        fast_driver(ThreadingMode::Shared),
-        fast_driver(ThreadingMode::Shared),
-    );
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
     let (publication, image, _subscription) = conflated_pair(&mut a, &mut b, VIEW);
     let mut lane = a
         .publication(publication.lane(Lane::ZERO).unwrap())
@@ -2965,6 +3199,8 @@ fn a_retired_image_releases_its_closed_view() {
         drivers[1].holds_closed_network_view(&image, Lane::ZERO)
     });
     drop(lane);
+    // The image retires with the EOS.
+    wait_established(&mut a, &mut b, &publication);
     a.remove_aggregate(&publication).unwrap();
     pump(&mut [&mut a, &mut b], |drivers| {
         !drivers[1].holds_closed_network_view(&image, Lane::ZERO)
@@ -4259,6 +4495,20 @@ fn a_tail_lost_on_one_path_arrives_by_the_other() {
     );
 }
 
+/// The address of this host's interface toward a public route, if it is not
+/// loopback.
+#[cfg(target_os = "linux")]
+fn lan_here() -> Option<Ipv4Addr> {
+    let local = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|probe| {
+        probe.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
+        probe.local_addr()
+    });
+    match local.ok()?.ip() {
+        IpAddr::V4(address) if !address.is_loopback() => Some(address),
+        _ => None,
+    }
+}
+
 /// A paired unicast paths channel (owner item 11, karyos#1043) over two
 /// real interfaces of this host, loopback and the interface toward a
 /// public route: path 1 from and to loopback, path 2 from and to that
@@ -4266,17 +4516,7 @@ fn a_tail_lost_on_one_path_arrives_by_the_other() {
 /// second interface, said on stderr.
 #[cfg(target_os = "linux")]
 fn paired_paths_here(label: &str, reliable: bool) -> Option<UdpConfig> {
-    let lan = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .and_then(|probe| {
-            probe.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
-            probe.local_addr()
-        })
-        .ok()
-        .and_then(|local| match local.ip() {
-            IpAddr::V4(address) if !address.is_loopback() => Some(address),
-            _ => None,
-        });
-    let Some(lan) = lan else {
+    let Some(lan) = lan_here() else {
         crate::test_ports::skipped("host", format_args!("{label}: no second interface"));
         return None;
     };
@@ -4559,10 +4799,10 @@ fn a_guard_close_on_a_trusted_channel_ends_the_remote_image_at_liveness() {
     use crate::guard_ack::SenderAck;
     use crate::net::NetworkGuard;
 
-    let (mut a, mut b) = (
-        fast_driver(ThreadingMode::Shared),
-        fast_driver(ThreadingMode::Shared),
-    );
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
+    for side in [&mut a, &mut b] {
+        side.net.as_mut().unwrap().set_clock(stepped_clock::now);
+    }
     let guard = a.add_guard("trusted").unwrap();
     assert_eq!(a.reopen_guard(guard, 1, 1).unwrap(), 2);
     let _ = b
@@ -4674,6 +4914,17 @@ fn a_guard_close_on_a_trusted_channel_ends_the_remote_image_at_liveness() {
         shared(&mut a).sender.outbound_counters(0).unwrap(),
         shared(&mut a).sender.counters(),
     );
+    // Both clocks pass the liveness together, in steps shorter than the
+    // heartbeat interval, and the sender runs at each: what it had due within
+    // the interval would leave, and show in its counters.
+    let agents = AgentConfig::default();
+    let step = agents.sender_heartbeat_interval / 2;
+    for _ in 0..agents.image_liveness_timeout / step + 2 {
+        stepped_clock::pass(step);
+        for driver in [&mut a, &mut b] {
+            let _ = driver.do_work().unwrap();
+        }
+    }
     let mut end = None;
     pump(&mut [&mut a, &mut b], |_| {
         let poll = reader.poll(|_, _, _| panic!("a message after the close"), BUDGET);
@@ -4701,6 +4952,10 @@ fn a_guard_close_on_a_trusted_channel_ends_the_remote_image_at_liveness() {
         "no DATA after the close"
     );
     assert_eq!(sender.sent, quiet.1.sent, "no control after the close");
+    assert_eq!(
+        sender.heartbeats_sent, quiet.1.heartbeats_sent,
+        "no heartbeat after the close"
+    );
     assert_eq!((sender.eos_sent, sender.repairs), (0, 0));
     let received = b.net.as_ref().unwrap().receiver_counters().unwrap();
     assert_eq!(received.data_committed, 10);
@@ -4738,10 +4993,7 @@ fn two_lanes_at_the_same_position_keep_their_own_outcomes_through_a_close() {
 
     const LANES: u8 = 2;
     const FRAME: u64 = 160;
-    let (mut a, mut b) = (
-        fast_driver(ThreadingMode::Shared),
-        fast_driver(ThreadingMode::Shared),
-    );
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
     let guard = a.add_guard("same-position").unwrap();
     assert_eq!(a.reopen_guard(guard, 1, 1).unwrap(), 2);
     let _ = b

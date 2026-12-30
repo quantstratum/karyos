@@ -200,6 +200,8 @@ pub(crate) struct Device {
     /// An open at the address of a group is refused, as by a backend that binds
     /// only to addresses of the host.
     pub(crate) no_group_bind: bool,
+    /// The port of each open that was asked.
+    pub(crate) opens: Vec<u16>,
     /// The interface of the endpoints for groups on each address, from their next
     /// open or reopen on.
     pub(crate) interfaces: Vec<(IpAddr, u32)>,
@@ -533,7 +535,8 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         instance: InstanceId,
     ) -> Result<(Self::Endpoint, Seats<Self>), OpenError> {
         self.calls.note(Call::Open);
-        let device = self.device.lock().unwrap();
+        let mut device = self.device.lock().unwrap();
+        device.opens.push(request.local.port());
         let (busy, no_group_bind) = (device.busy, device.no_group_bind);
         drop(device);
         if let Some((Call::Open, Err(error))) = busy {

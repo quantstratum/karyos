@@ -919,6 +919,29 @@ pub trait ConsensusCore: Sized {
         Err(TransferRefused::Unsupported)
     }
 
+    /// This server applies nothing more: its container stopped
+    /// (karyos#1748). Until the core is recovered again it does not stand for
+    /// election, and one that leads gives its leadership up within a bounded
+    /// number of election timeouts. It may first bring the servers that answer it
+    /// up to its log, so that they can win without it. It still votes, and still
+    /// stores and acknowledges entries: the quorum does not shrink. The node
+    /// calls it in every duty after the stop, so it does the same however often
+    /// it is called.
+    ///
+    /// **A core that cannot** keeps its leadership, if it has one: nobody
+    /// campaigns while its heartbeats arrive. The node then proposes nothing
+    /// and answers a client's message with no leader, so the cluster completes
+    /// no new request until that process ends or loses its leadership in another
+    /// way. The node's status shows the stop
+    /// ([`ClusterNode::halted`](crate::node::ClusterNode::halted)).
+    ///
+    /// # Errors
+    ///
+    /// [`Unsupported`], the default, for such a core. Nothing changed.
+    fn withdraw(&mut self) -> Result<(), Unsupported> {
+        Err(Unsupported)
+    }
+
     /// Whether `payload` is one of this core's configuration entries: the
     /// node keeps the last one it applies with its service state, so a
     /// snapshot carries the configuration at its base (karyos#711). None

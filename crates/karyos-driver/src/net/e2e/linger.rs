@@ -21,7 +21,9 @@ use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::{Role, SealReason};
 use karyos_sys::term_bytes::HeapTerms;
 
-use super::{ANY_PORT, BUDGET, aggregate, bound, channel, pump, silent};
+use super::{
+    ANY_PORT, BUDGET, aggregate, bound, channel, pump, silent, stepped_clock, wait_established,
+};
 use crate::agents::{AgentConfig, ThreadingMode};
 use crate::embedded::{AggregateHandle, DriverConfig, EmbeddedDriver, StreamState};
 use crate::net::{NetworkConfig, NetworkStreamDefaults};
@@ -72,16 +74,7 @@ fn pair(
     let reader = b
         .subscribe_aggregate(&image.unwrap(), Role::Required)
         .unwrap();
-    // B's image exists once A's data reached it, but A's send session is
-    // established only when B's SM comes back: a removal before that frees
-    // the stream with no EOS (karyos#993). Wait for it.
-    let registration = publication.registration();
-    pump(&mut [&mut a, &mut b], |drivers| {
-        drivers[0]
-            .net
-            .as_ref()
-            .is_some_and(|net| net.publication_established(registration))
-    });
+    wait_established(&mut a, &mut b, &publication);
     (a, b, publication, reader)
 }
 
@@ -215,10 +208,16 @@ fn the_stream_is_freed_only_after_the_linger() {
 fn a_zero_linger_sends_eos_once_then_frees() {
     let (mut a, mut b, publication, mut reader) = pair(0, 1);
     offer_all(&mut a, &publication, 1, 2);
+    // The sender's clock stands still from the removal on: a pause of the host
+    // does not end the drain, and a stream that waited for any time after its
+    // EOS would never be freed.
+    a.net.as_mut().unwrap().set_clock(stepped_clock::now);
+    stepped_clock::hold();
     a.remove_aggregate(&publication).unwrap();
     pump(&mut [&mut a, &mut b], |drivers| {
         stream_state(drivers[0], &publication, 0) == StreamState::Freed
     });
+    stepped_clock::release();
     assert_eq!(eos_sent(&a), 1);
     let (terminal, ends, _) = read_to_end(&mut a, &mut b, &mut reader);
     assert!(terminal.clean && closed_at_eos(ends[0]), "{ends:?}");
@@ -537,6 +536,7 @@ fn a_closed_guard_lane_is_given_up_at_the_drain_bound() {
     let mut reader = b
         .subscribe_aggregate(&image.unwrap(), Role::Required)
         .unwrap();
+    wait_established(&mut a, &mut b, &publication);
     // Committed, then closed before any cycle of A could send them: the
     // sender is shared, so it runs only in A's duty.
     offer_all(&mut a, &publication, 1, 2);
@@ -690,7 +690,9 @@ fn a_removed_two_path_publication_ends_at_its_eos_on_both_paths() {
         security: Security::Trusted,
         etf: None,
     };
-    let (mut a, mut b) = (lingering(200 * MS), lingering(200 * MS));
+    // The linger also bounds the drain before the EOS: long, so a pause of a
+    // loaded host does not end it. The image ends at the EOS, not after it.
+    let (mut a, mut b) = (lingering(10_000 * MS), lingering(10_000 * MS));
     for side in [&mut a, &mut b] {
         assert!(
             side.net.as_ref().unwrap().paths_isolated(),
@@ -709,12 +711,16 @@ fn a_removed_two_path_publication_ends_at_its_eos_on_both_paths() {
     let mut reader = b
         .subscribe_aggregate(&image.unwrap(), Role::Required)
         .unwrap();
+    wait_established(&mut a, &mut b, &publication);
     offer_all(&mut a, &publication, 1, 8);
     a.remove_aggregate(&publication).unwrap();
     let (terminal, ends, seen) = read_to_end(&mut a, &mut b, &mut reader);
     assert_eq!(seen[0], 8);
-    assert!(terminal.clean, "{ends:?}");
-    assert!(closed_at_eos(ends[0]), "{ends:?}");
+    assert!(
+        terminal.clean && closed_at_eos(ends[0]),
+        "{ends:?} {:?}",
+        sender_counters(&a)
+    );
     assert!(eos_sent(&a) >= 1);
 }
 
@@ -742,10 +748,7 @@ fn a_reopened_guarded_publication_reaches_a_new_image() {
                         alias_quarantine: QUARANTINE,
                         ..SessionConfig::default()
                     },
-                    // A silent image retires at liveness; an idle one
-                    // waiting for its first offer stays.
-                    idle_image_timeout: 1_000 * MS,
-                    ..super::fast_agents()
+                    ..AgentConfig::default()
                 },
                 ..NetworkConfig::default()
             }),
@@ -754,6 +757,7 @@ fn a_reopened_guarded_publication_reaches_a_new_image() {
         .unwrap()
     };
     let (mut a, mut b) = (reincarnating(), reincarnating());
+    b.net.as_mut().unwrap().set_clock(stepped_clock::now);
     let guard = a.add_guard("reincarnate").unwrap();
     assert_eq!(a.reopen_guard(guard, 1, 1).unwrap(), 2);
     let _ = b
@@ -815,7 +819,9 @@ fn a_reopened_guarded_publication_reaches_a_new_image() {
     assert!(refusals > 0);
     assert!(started.elapsed() >= Duration::from_nanos(QUARANTINE));
     assert_eq!(a.trace_identity(lane).unwrap().incarnation, 2);
-    // The old image ends, with no EOS.
+    // The old image ends at its liveness, with no EOS. The step comes before
+    // the new incarnation has sent anything, so only the old image is silent.
+    stepped_clock::pass_liveness();
     let (_, ends, counts) = read_to_end(&mut a, &mut b, &mut reader);
     assert_eq!(counts[0], 0, "nothing more on the old image");
     assert!(!closed_at_eos(ends[0]), "{ends:?}");
@@ -973,11 +979,12 @@ fn a_channels_linger_overrides_the_networks() {
     let mut reader = b
         .subscribe_aggregate(&image.unwrap(), Role::Required)
         .unwrap();
+    wait_established(&mut a, &mut b, &publication);
     offer_all(&mut a, &publication, 1, 2);
     let removed = Instant::now();
     a.remove_aggregate(&publication).unwrap();
     let (terminal, ends, seen) = read_to_end(&mut a, &mut b, &mut reader);
-    assert_eq!(seen[0], 2);
+    assert_eq!(seen[0], 2, "{ends:?} {:?}", sender_counters(&a));
     assert!(terminal.clean && closed_at_eos(ends[0]), "{ends:?}");
     pump(&mut [&mut a, &mut b], |drivers| {
         stream_state(drivers[0], &publication, 0) == StreamState::Freed
