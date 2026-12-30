@@ -194,8 +194,9 @@ struct Cluster {
     leader_changes: u32,
     last_leader: Option<NodeId>,
     sequence: u64,
-    /// The most entries of an append that was delivered.
-    longest_append: usize,
+    /// The most entries of an append that was delivered, and to whom: of two
+    /// as long, the highest server.
+    longest_append: (usize, NodeId),
 }
 
 impl Cluster {
@@ -221,7 +222,7 @@ impl Cluster {
             leader_changes: 0,
             last_leader: None,
             sequence: 0,
-            longest_append: 0,
+            longest_append: (0, 0),
         }
     }
 
@@ -256,7 +257,7 @@ impl Cluster {
 
     fn deliver(&mut self, from: NodeId, to: NodeId, message: TimedMessage) {
         if let Delivery::Core(core) = &message {
-            self.longest_append = self.longest_append.max(core.entries.len());
+            self.longest_append = self.longest_append.max((core.entries.len(), to));
         }
         let mut out = Vec::new();
         self.nodes[to as usize].deliver(from, message, &mut out);
@@ -549,9 +550,10 @@ fn an_append_of_64_entries_is_taken_whatever_the_window_of_its_receiver() {
         assert_eq!(cluster.command(leader, epoch, b"x"), APPLIED);
     }
     cluster.down = None;
-    cluster.longest_append = 0;
+    cluster.longest_append = (0, 0);
     cluster.run(600);
-    assert_eq!(cluster.longest_append, 64);
+    // To the server with the window of one, and to no other.
+    assert_eq!(cluster.longest_append, (64, 0));
     assert_eq!(cluster.leader(), Some(leader));
     assert_eq!(cluster.service(0), cluster.service(leader));
     assert_eq!(cluster.service(0).commands.len(), 200);
