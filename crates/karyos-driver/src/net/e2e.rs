@@ -5019,6 +5019,29 @@ fn a_receiver_failure_on_a_dedicated_runner_leaves_the_gates_deciding() {
         panic!("not one sender");
     };
     assert!(!ended, "{sender}");
+
+    // The sender fails as well, later. Its 0 is not trusted any more, and it is
+    // released once: the stop finds nothing to release (karyos#1758).
+    let links = a.net.as_ref().unwrap().links();
+    let panics = |_reply| crate::agents::AgentCommand::Panic;
+    links.sender.post(panics).unwrap();
+    let released = (0..40_000).any(|_| {
+        std::thread::sleep(Duration::from_micros(100));
+        assert!(a.do_work().is_err());
+        a.guard_senders.registered_before(guard, 3) == [(sender, true)]
+    });
+    assert!(released, "the second failure was not seen");
+    for _ in 0..3 {
+        assert!(a.do_work().is_err());
+        assert_eq!(
+            a.close_guard_ack(guard, 3).unwrap().effective(),
+            Some(false)
+        );
+    }
+    assert_eq!(a.net.as_ref().unwrap().guard_release_counts(), (0, 0));
+    let shutdown = a.close_network().unwrap();
+    assert_eq!(shutdown.guard_senders_released, 0, "it was released before");
+    assert_eq!(a.close_guard_ack(guard, 3).unwrap().effective(), Some(true));
 }
 
 /// The receiver failed, so no event of the sender is read any more, and its thread

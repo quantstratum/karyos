@@ -802,12 +802,10 @@ fn the_hosts_boot_id_is_its_files_number_and_unknown_without_one() {
     }
 }
 
-/// The sender agent fails with a managed close pending on its publication. The stop
-/// proves the work over, also when it is not the one that releases the sender, and
-/// stores that: a restart finds nothing pending (karyos#1758).
+/// A driver that stores in `mem`, with an active network publication behind the open
+/// managed guard `g`.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_stop_after_a_failed_agent_stores_the_settled_close() {
+fn network_driver(mem: &Mem) -> (EmbeddedDriver, crate::guards::GuardHandle) {
     use karyos_protocol::channel::{Destination, Interface, Security, UdpConfig};
     use karyos_sys::log_buffer::{LogBufferConfig, LossPolicy, PublicationMode};
     use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
@@ -815,7 +813,6 @@ fn a_stop_after_a_failed_agent_stores_the_settled_close() {
     use crate::embedded::{AggregateConfig, DriverConfig, StreamConfig};
     use crate::net::{NetworkConfig, NetworkGuard, NetworkPublicationState};
 
-    let mem = Mem::default();
     REVIEW.store(1_000, std::sync::atomic::Ordering::Relaxed);
     let mut driver = EmbeddedDriver::with_config(DriverConfig {
         network: Some(NetworkConfig {
@@ -880,10 +877,63 @@ fn a_stop_after_a_failed_agent_stores_the_settled_close() {
         driver.network_publication_state(&publication) == Some(NetworkPublicationState::Active)
     });
     assert!(active);
+    (driver, guard)
+}
+
+/// The sender agent of `driver` fails.
+#[cfg(target_os = "linux")]
+fn fail_the_sender(driver: &mut EmbeddedDriver) {
     let links = driver.net.as_ref().unwrap().links();
     let panics = |_reply| crate::agents::AgentCommand::Panic;
     links.sender.post(panics).unwrap();
     assert!(driver.do_work().is_err());
+}
+
+/// The record of a managed close is history: resolved by a live sender, it stays so when
+/// the sender agent fails later. The acknowledgement answers for now, and goes back to
+/// not effective (karyos#1758).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_resolved_managed_close_stays_resolved_after_a_failed_agent() {
+    let mem = Mem::default();
+    let (mut driver, guard) = network_driver(&mem);
+    let closed = remote_close(&mut driver, guard);
+    assert_eq!(stored_pending(&mem).len(), 1);
+    let resolved = (0..3_000).any(|_| {
+        let _ = driver.do_work().unwrap();
+        std::thread::sleep(std::time::Duration::from_micros(200));
+        stored_pending(&mem).is_empty()
+    });
+    assert!(resolved);
+    let effective = |driver: &mut EmbeddedDriver| {
+        let ack = driver.close_guard_ack(guard, closed).unwrap();
+        assert_eq!(ack.senders.len(), 1, "{ack:?}");
+        ack.effective()
+    };
+    assert_eq!(effective(&mut driver), Some(true));
+
+    fail_the_sender(&mut driver);
+    for _ in 0..3 {
+        assert!(driver.do_work().is_err());
+        assert_eq!(effective(&mut driver), Some(false));
+        let report = driver.managed_loss_report(guard).unwrap();
+        assert!(report.pending.is_empty(), "{report:?}");
+        assert_eq!(stored_pending(&mem), []);
+    }
+    let _ = driver.close_network().unwrap();
+    assert_eq!(effective(&mut driver), Some(true));
+    assert_eq!(stored_pending(&mem), []);
+}
+
+/// The sender agent fails with a managed close pending on its publication. The stop
+/// proves the work over, also when it is not the one that releases the sender, and
+/// stores that: a restart finds nothing pending (karyos#1758).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_after_a_failed_agent_stores_the_settled_close() {
+    let mem = Mem::default();
+    let (mut driver, guard) = network_driver(&mem);
+    fail_the_sender(&mut driver);
     let closed = remote_close(&mut driver, guard);
     // The duty releases the sender, long before the stop.
     assert!(driver.do_work().is_err());

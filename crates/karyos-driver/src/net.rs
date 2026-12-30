@@ -4973,7 +4973,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// The part of [`Self::duty`] before the backend's.
     fn cycle(&mut self, now: u64, lanes: &mut LaneSource<'_>) -> Result<u32, DriverError> {
         if let Some(agent) = self.failed {
-            // The other agent can run on, on its own thread.
+            // The other agent can run on, on its own thread, and fail later.
+            self.release_guard_senders(self.gates_stopped());
             self.read_failed_halves();
             // A channel can still be removed.
             self.refresh_paths();
@@ -5006,26 +5007,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             Err(agent) => {
                 // A failed agent never answers again (DN-9). Every tracked
                 // guard sender ends if the gates stopped, and a close waits
-                // for it until its endpoints are gone (karyos#1758). The
-                // gates stopped only with the sender: a shared thread runs
-                // neither agent again, while a dedicated sender thread runs
-                // on after a receiver failure (#381 review P1). A thread
-                // reads FAILED with Acquire, after its gate's last store.
-                let gates_stopped = match &self.agents {
-                    Agents::Threads(runner) => runner.failed().contains(&AgentKind::Sender),
-                    Agents::Shared(agents) => {
-                        agents.last_reports(&mut self.shared_halves);
-                        // Both give their halves back now, as on a shared
-                        // runner thread (ADR-0145 rule 4).
-                        self.returned_halves = self.shared_halves.take_halves();
-                        true
-                    }
-                    Agents::Closed => true,
-                };
+                // for it until its endpoints are gone (karyos#1758).
+                if let Agents::Shared(agents) = &self.agents {
+                    agents.last_reports(&mut self.shared_halves);
+                    // Both give their halves back now, as on a shared
+                    // runner thread (ADR-0145 rule 4).
+                    self.returned_halves = self.shared_halves.take_halves();
+                }
                 self.failed = Some(agent);
                 self.failure_unlogged = true;
                 self.read_failed_halves();
-                self.release_guard_senders(gates_stopped);
+                self.release_guard_senders(self.gates_stopped());
                 self.end_reincarnations();
                 // A channel can have been removed since the last cycle.
                 self.refresh_paths();
@@ -5391,6 +5383,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// the close; no later read is made.
     pub(crate) fn take_backend_cells(&mut self) -> impl Iterator<Item = Counter> + use<T, B> {
         self.backend_cells.take()
+    }
+
+    /// Whether no sender gate runs again, once an agent failed: the gates stop only with
+    /// the sender. A shared thread runs neither agent again, while a dedicated sender
+    /// thread runs on after a receiver failure (#381 review P1), and can fail in any
+    /// later cycle. A thread's FAILED is read with Acquire, after its gate's last store.
+    fn gates_stopped(&self) -> bool {
+        match &self.agents {
+            Agents::Threads(runner) => runner.failed().contains(&AgentKind::Sender),
+            Agents::Shared(_) | Agents::Closed => true,
+        }
     }
 
     /// Moves the guard sender of every tracked publication to the released

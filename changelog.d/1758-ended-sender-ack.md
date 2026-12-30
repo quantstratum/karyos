@@ -12,8 +12,9 @@
   it was right for that incarnation of the sender, and a caller that acted on it has
   nothing more to do. For a sender of the host it is when its own cell says that the
   close is applied with nothing in flight. Once settled it stays in the answer, with its
-  positions, until the next close of the same guard. The gauges, `DriverClose` and the
-  record of a managed guard say the same, so a managed close is resolved when a sender
-  that was deregistered is settled (karyos#1758).
+  positions, until the next close of the same guard. The gauges and `DriverClose`
+  say the same. A managed close is resolved by the same rule, also when a sender that was
+  deregistered is settled; its record is history, and stays resolved when the agent
+  fails later and the acknowledgement goes back (karyos#1758).
 - A guarded publication without room for its guard sender is refused before its frontier
   is installed, so its next incarnation can be tried again (karyos#1758).
