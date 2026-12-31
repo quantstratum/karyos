@@ -28,11 +28,11 @@ fn owner(etf: bool) -> EmbeddedDriver<HeapTerms, Local> {
     let mut backend = Local::new();
     backend.isolates = true;
     backend.etf = Some(etf);
-    backend.interfaces = vec![
-        (ONE, 41),
-        (TWO, 42),
-        (SAME, 41),
-        (Ipv4Addr::UNSPECIFIED, 43),
+    backend.device.lock().unwrap().interfaces = vec![
+        (ONE.into(), 41),
+        (TWO.into(), 42),
+        (SAME.into(), 41),
+        (Ipv4Addr::UNSPECIFIED.into(), 43),
     ];
     backend.routes = vec![
         (peer(ONE), 41),

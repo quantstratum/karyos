@@ -202,8 +202,10 @@ pub(crate) struct Device {
     pub(crate) no_group_bind: bool,
     /// The port of each open that was asked.
     pub(crate) opens: Vec<u16>,
-    /// The interface of the endpoints for groups on each address, from their next
-    /// open or reopen on.
+    /// The addresses of the backend and the numbers of their interfaces, for
+    /// [`Backend::owns_address`] and [`Backend::interface_index`]. Empty: those of
+    /// the host. The endpoints for groups on an address report its interface from
+    /// their next open or reopen on.
     pub(crate) interfaces: Vec<(IpAddr, u32)>,
     /// What the next reset or retirement returns, whatever it answers.
     pub(crate) owed: Vec<TxEntry>,
@@ -409,13 +411,9 @@ pub(crate) struct Local<O: SocketOps = S> {
     pub(crate) device: Arc<Mutex<Device>>,
     /// The answer of [`Backend::detach_bound`].
     pub(crate) detach_bound: Option<Duration>,
-    /// The addresses of the backend and the numbers of their interfaces, for
-    /// [`Backend::owns_address`] and [`Backend::interface_index`]. Empty: those of
-    /// the host.
-    pub(crate) interfaces: Vec<(std::net::Ipv4Addr, u32)>,
     /// The destinations with a route and the numbers of the interfaces that the
-    /// routes leave through, for [`Backend::route_interface`] of a backend with
-    /// `interfaces`. An address of `interfaces` needs none.
+    /// routes leave through, for [`Backend::route_interface`] of a device with
+    /// [`Device::interfaces`]. An address of those needs none.
     pub(crate) routes: Vec<(std::net::Ipv4Addr, u32)>,
     /// The answer of [`Backend::etf_supported`], if not that of the sockets.
     pub(crate) etf: Option<bool>,
@@ -447,16 +445,16 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             refuse: None,
             device: Arc::default(),
             detach_bound: None,
-            interfaces: Vec::new(),
             routes: Vec::new(),
             etf: None,
             counters: Vec::new(),
         }
     }
 
-    /// The number that [`interfaces`](Self::interfaces) has for `address`.
+    /// The number that [`Device::interfaces`] has for `address`.
     fn listed(&self, address: std::net::IpAddr) -> Option<u32> {
-        let mut known = self.interfaces.iter();
+        let device = self.device.lock().unwrap();
+        let mut known = device.interfaces.iter();
         known
             .find(|(at, _)| *at == address)
             .map(|(_, number)| *number)
@@ -495,15 +493,10 @@ impl<O: SocketOps + Send + 'static> Local<O> {
     fn seats(&self, seats: Seats<Sockets<O>>, request: &EndpointRequest) -> Seats<Self> {
         let mut capabilities = seats.capabilities;
         let address = group_address(request);
-        let device = self.device.lock().unwrap();
-        let mut named = device.interfaces.iter();
-        let named = named.find(|(of, _)| *of == address).map(|(_, at)| *at);
-        drop(device);
         capabilities.interface = self
             .interface
-            .or(named)
-            .or(capabilities.interface)
-            .or_else(|| self.listed(address));
+            .or_else(|| self.listed(address))
+            .or(capabilities.interface);
         Seats {
             tx: LocalSeat {
                 half: seats.tx,
@@ -676,21 +669,21 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
     }
 
     fn owns_address(&self, address: std::net::IpAddr) -> bool {
-        if self.interfaces.is_empty() {
+        if self.device.lock().unwrap().interfaces.is_empty() {
             return O::owns_address(address);
         }
-        self.interfaces.iter().any(|(ip, _)| *ip == address)
+        self.listed(address).is_some()
     }
 
     fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
-        if self.interfaces.is_empty() {
+        if self.device.lock().unwrap().interfaces.is_empty() {
             return O::interface_index(address);
         }
         self.listed(address)
     }
 
     fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {
-        if self.interfaces.is_empty() {
+        if self.device.lock().unwrap().interfaces.is_empty() {
             return O::route_interface(target);
         }
         let route = self.routes.iter().find(|(to, _)| *to == target);

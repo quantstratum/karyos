@@ -625,8 +625,8 @@ fn a_refused_path_names_the_address_that_the_system_does_not_know() {
         interface: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
     };
     let mut channel = unknown_paths();
-    let mut os_local = OsLocal::os();
-    os_local.interfaces = vec![(Ipv4Addr::LOCALHOST, 1)];
+    let os_local = OsLocal::os();
+    os_local.device.lock().unwrap().interfaces = vec![(LOOPBACK, 1)];
     assert_eq!(path_refusal(&channel, &os_local, refused), unknown);
     assert_eq!(
         path_refusal(&channel, &DefaultBackend::default(), refused),
@@ -1406,7 +1406,8 @@ fn a_backend_with_its_own_interfaces_admits_distinct_paths_and_refuses_shared() 
 
     let mut backend = Local::new();
     backend.isolates = true;
-    backend.interfaces = vec![(addr_a, 1), (addr_b, 2), (addr_c, 1)];
+    backend.device.lock().unwrap().interfaces =
+        vec![(addr_a.into(), 1), (addr_b.into(), 2), (addr_c.into(), 1)];
     let mut driver = EmbeddedDriver::with_backend(
         config(ThreadingMode::Shared),
         Box::new(SystemClock::new()),
