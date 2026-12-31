@@ -635,7 +635,9 @@ fn an_authenticated_answer_for_a_lost_control_endpoint_ends_its_request() {
         term: term(65_536),
         lane_count: 2,
     };
+    let control = rig.solicit.take();
     let second = rig.second_path(&declared, nothing, None);
+    rig.solicit = control;
     rig.agents.receiver.role.authenticate_subscription(
         SubscriptionAuth::new(second, alias(), &group(21, 5), &pairwise(9, 5), 77).unwrap(),
     );

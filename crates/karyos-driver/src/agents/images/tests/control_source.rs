@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Where the SMs, NAKs and RTTM REQUESTs of an image leave from (ADR-0154), as
+//! Where the SMs, NAKs and RTTM REQUESTs of an image leave from (ADR-0154, ADR-0158), as
 //! its publisher sees it. The endpoints are loopback unicast: S stands for the
-//! driver's control endpoint, B and B2 for the receive endpoints of two paths.
+//! driver's control endpoint, or that of the first declared path, S2 for that of the
+//! second one, B and B2 for the receive endpoints of two paths.
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
@@ -28,6 +29,40 @@ fn declared() -> Setup {
         declared: true,
         ..plain()
     }
+}
+
+/// Opens one more control endpoint.
+fn control(rig: &mut Rig) -> EndpointId {
+    let request = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let new = rig.endpoints.open(&rig.links, request).unwrap();
+    rig.until(true, |rig| rig.endpoints.is_active(new));
+    new
+}
+
+/// Runs `f` with `control` as the control endpoint of what `f` subscribes, fails or
+/// replaces, and returns the one it leaves in its place.
+fn with_control<R>(
+    rig: &mut Rig,
+    control: Option<EndpointId>,
+    f: impl FnOnce(&mut Rig) -> R,
+) -> (R, Option<EndpointId>) {
+    let held = std::mem::replace(&mut rig.solicit, control);
+    let result = f(rig);
+    (result, std::mem::replace(&mut rig.solicit, held))
+}
+
+/// Adds a path of `setup` with a control endpoint of its own to the image `slot`.
+/// Returns its receive endpoint and its control endpoint.
+fn second_apart(rig: &mut Rig, slot: SlotRef, setup: &Setup) -> (EndpointId, EndpointId) {
+    let s2 = control(rig);
+    let live = rig.agents.receiver.role.live_paths(slot);
+    let (b2, _) = with_control(rig, Some(s2), |rig| {
+        rig.second_path(setup, announce(65_536), None)
+    });
+    rig.until(true, |rig| {
+        rig.agents.receiver.role.live_paths(slot) == live + 1
+    });
+    (b2, s2)
 }
 
 fn at(rig: &Rig, endpoint: EndpointId) -> SocketAddr {
@@ -81,17 +116,24 @@ fn repairs_a_loss(rig: &mut Rig, slot: SlotRef) {
     });
 }
 
-/// The three frames of an image leave from the endpoint of its CHALLENGE, and
-/// from its receive endpoint without a control endpoint or with declared paths.
+/// The three frames of an image leave from the endpoint of its CHALLENGE, with
+/// declared paths too, and from its receive endpoint without a control endpoint.
 #[test]
 fn an_image_sends_from_the_endpoint_that_established_it() {
     for (setup, from_control) in [
         (plain(), true),
-        (declared(), false),
+        (declared(), true),
         (
             Setup {
                 solicit: false,
                 ..plain()
+            },
+            false,
+        ),
+        (
+            Setup {
+                solicit: false,
+                ..declared()
             },
             false,
         ),
@@ -134,34 +176,222 @@ fn every_path_of_an_image_sends_from_its_control_endpoint() {
     }
 }
 
-/// A declared path that joins an image with a control endpoint has an exchange
-/// and a binding of its own, from its receive endpoint.
+/// Each path of an image sends from its own control endpoint if one of the two is a
+/// declared path, whichever came first: the publisher has a binding for each.
 #[test]
-fn a_declared_path_sends_from_its_receive_endpoint_on_any_image() {
-    let (mut rig, _b) = Rig::new(plain());
-    let slot = established(&mut rig);
-    let b2 = rig.second_path(&declared(), announce(65_536), None);
-    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
-    assert_eq!(challenge_endpoints(&rig).last(), Some(&b2));
-    sampled(&mut rig, slot, 2);
-    let control = rig.solicit.unwrap();
-    assert_eq!(
-        sources(&mut rig),
-        sorted(vec![at(&rig, control), at(&rig, b2)])
-    );
-    nothing_astray(&rig);
+fn a_declared_path_and_its_image_send_from_their_own_control_endpoints() {
+    for (first, second) in [
+        (plain(), declared()),
+        (declared(), plain()),
+        (declared(), declared()),
+    ] {
+        let (mut rig, _b) = Rig::new(first);
+        let slot = established(&mut rig);
+        let (_, s2) = second_apart(&mut rig, slot, &second);
+        assert_eq!(challenge_endpoints(&rig).last(), Some(&s2));
+        sampled(&mut rig, slot, 2);
+        let s = rig.solicit.unwrap();
+        assert_eq!(sources(&mut rig), sorted(vec![at(&rig, s), at(&rig, s2)]));
+        repairs_a_loss(&mut rig, slot);
+        nothing_astray(&rig);
+    }
 }
 
-/// An image that a channel with declared paths established has no control
-/// endpoint: a path of another subscription sends from its receive endpoint too.
+/// A declared path without a control endpoint sends all its frames from its receive
+/// endpoint, whatever the other path of the image does.
 #[test]
-fn a_path_that_joins_a_declared_image_sends_from_its_receive_endpoint() {
-    let (mut rig, b) = Rig::new(declared());
+fn a_declared_path_without_a_control_endpoint_sends_from_its_receive_endpoint() {
+    for first in [plain(), declared()] {
+        let (mut rig, _b) = Rig::new(first);
+        let slot = established(&mut rig);
+        let (b2, _) = with_control(&mut rig, None, |rig| {
+            rig.second_path(&declared(), announce(65_536), None)
+        });
+        rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+        assert_eq!(challenge_endpoints(&rig).last(), Some(&b2));
+        sampled(&mut rig, slot, 2);
+        let s = rig.solicit.unwrap();
+        assert_eq!(sources(&mut rig), sorted(vec![at(&rig, s), at(&rig, b2)]));
+        nothing_astray(&rig);
+    }
+}
+
+/// While the control endpoint of one declared path is being opened again, the other
+/// path sends the SMs and the NAKs, and the first one is quiet. Then both send, and the
+/// publisher has the two bindings it had.
+#[test]
+fn a_declared_path_waits_for_its_control_endpoint_alone() {
+    for founding in [true, false] {
+        let (mut rig, _b) = Rig::new(declared());
+        let slot = established(&mut rig);
+        let (_, s2) = second_apart(&mut rig, slot, &declared());
+        sampled(&mut rig, slot, 2);
+        let before = sources(&mut rig);
+        let fails = if founding { rig.solicit.unwrap() } else { s2 };
+        let (address, _) = with_control(&mut rig, Some(fails), fail_control);
+        let quiet = usize::from(!founding);
+        let samples = |rig: &Rig| rig.agents.receiver.role.path_samples(Some(slot));
+        let (sent, taken) = (rig.agents.receiver.counters().sm_sent, samples(&rig));
+        rig.until(true, |rig| {
+            rig.agents.receiver.counters().sm_sent > sent + 2
+                && samples(rig)[1 - quiet] > taken[1 - quiet] + 1
+        });
+        assert_eq!(samples(&rig)[quiet], taken[quiet], "{founding}");
+        repairs_a_loss(&mut rig, slot);
+
+        let (_, new) = with_control(&mut rig, Some(fails), |rig| replace_control(rig, address));
+        assert_ne!(new, Some(fails));
+        rig.until(true, |rig| samples(rig)[quiet] > taken[quiet]);
+        assert_eq!(rig.agents.receiver.role.live_paths(slot), 2);
+        assert_eq!(sources(&mut rig), before);
+        nothing_astray(&rig);
+    }
+}
+
+/// A declared path that lost its control endpoint for good leaves the image to the
+/// other one, and comes back over the next endpoint, the founding path too. The image
+/// ends when both are lost.
+#[test]
+fn an_image_ends_with_the_last_of_its_declared_paths() {
+    for founding in [true, false] {
+        let (mut rig, b) = Rig::new(declared());
+        let slot = established(&mut rig);
+        let (b2, s2) = second_apart(&mut rig, slot, &declared());
+        sampled(&mut rig, slot, 2);
+        let s = rig.solicit.unwrap();
+        let (fails, stays, at_b) = if founding { (s, s2, b) } else { (s2, s, b2) };
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let (_, new) = with_control(&mut rig, Some(fails), |rig| {
+            let _ = fail_control(rig);
+            tell(rig, fails, ControlNews::Lost);
+            assert_eq!(rig.agents.receiver.role.live_paths(slot), 1);
+            for _ in 0..50 {
+                rig.round(true);
+            }
+            assert!(rig.agents.receiver.role.has_image(slot), "{founding}");
+            replace_control(rig, any)
+        });
+        let new = new.unwrap();
+        let _ = with_control(&mut rig, Some(new), |rig| {
+            rig.reannounce(at_b, announce(65_536));
+        });
+        rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+        assert_eq!(last_exchange(&rig), new);
+        sampled(&mut rig, slot, 2);
+        assert!(sources(&mut rig).contains(&at(&rig, new)), "{founding}");
+
+        // The other one goes, and the image stays on the path that came back.
+        for (control, stands) in [(stays, true), (new, false)] {
+            let _ = with_control(&mut rig, Some(control), |rig| {
+                let _ = fail_control(rig);
+                tell(rig, control, ControlNews::Lost);
+            });
+            for _ in 0..3 {
+                rig.round(true);
+            }
+            assert_eq!(rig.agents.receiver.role.has_image(slot), stands);
+        }
+        assert_eq!(rig.agents.receiver.counters().images_closed_control_lost, 1);
+    }
+}
+
+/// Two declared paths that share a control endpoint wait and end with it together.
+#[test]
+fn declared_paths_on_one_control_endpoint_are_lost_together() {
+    let (mut rig, _b) = Rig::new(declared());
     let slot = established(&mut rig);
-    let b2 = rig.second_path(&plain(), announce(65_536), None);
+    let _ = rig.second_path(&declared(), announce(65_536), None);
     rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
     sampled(&mut rig, slot, 2);
-    assert_eq!(sources(&mut rig), sorted(vec![at(&rig, b), at(&rig, b2)]));
+    let control = at(&rig, rig.solicit.unwrap());
+    assert_eq!(sources(&mut rig), [control]);
+    let _ = fail_control(&mut rig);
+    let sent = rig.agents.receiver.counters().sm_sent;
+    for _ in 0..200 {
+        rig.round(true);
+    }
+    assert_eq!(rig.agents.receiver.counters().sm_sent, sent);
+    let failed = rig.solicit.unwrap();
+    tell(&mut rig, failed, ControlNews::Lost);
+    rig.until(true, |rig| !rig.agents.receiver.role.has_image(slot));
+}
+
+/// ADR-0158 decision 3: a round trip reply counts at the control endpoint of the path
+/// that asked alone, a `NAK_REPLY` at that of any path of the image to this publisher,
+/// and neither at a receive endpoint.
+#[test]
+fn a_reply_is_taken_at_the_control_endpoints_of_the_paths() {
+    let (mut rig, b) = Rig::new(Setup {
+        repairs: false,
+        multicast: false,
+        ..declared()
+    });
+    let slot = established(&mut rig);
+    let (b2, s2) = second_apart(&mut rig, slot, &declared());
+    let s = rig.solicit.unwrap();
+    rig.agents.receiver.role.drop_data_at(&[960]);
+    for i in 0..4u8 {
+        let log = rig.log.as_mut().unwrap();
+        let _ = log.publications[0]
+            .append(&[i; 900], AppendOptions::default())
+            .unwrap();
+    }
+    rig.until(true, |rig| rig.agents.receiver.counters().naks >= 1);
+    for _ in 0..5 {
+        rig.round(true);
+    }
+    rig.sender_stopped = true;
+    let nak = rig.agents.receiver.role.posted_naks()[0];
+    let refusal = Control::NakReply(NakReply::answering(
+        &nak,
+        NakReplyReason::RangeUnavailable {
+            lowest_retained: nak.range.start + u64::from(nak.range.length),
+        },
+    ));
+    let source = at(&rig, rig.publisher);
+    let role = &mut rig.agents.receiver.role;
+    let (probe_id, _send) = role.sending_probe_on(slot, 1, rig.now, rig.now).unwrap();
+    let measured = Control::Rttm(Rttm {
+        alias: alias(),
+        identity: identity(),
+        receiver: role.receiver_of(slot),
+        probe_id,
+        kind: RttmKind::Reply {
+            service_delay_ns: 0,
+        },
+    });
+    rig.now += MS;
+    VIRTUAL_NOW.with(|now| now.set(rig.now));
+    let samples = |rig: &Rig| rig.agents.receiver.role.path_samples(Some(slot))[1];
+    let inject = |rig: &mut Rig, endpoint, control| {
+        let receiver = &mut rig.agents.receiver;
+        receiver.role.inject_datagram(
+            &receiver.sessions,
+            endpoint,
+            source,
+            &encoded(control),
+            rig.now,
+        );
+    };
+    let before = (rig.agents.receiver.counters(), samples(&rig));
+    for wrong in [s, b, b2] {
+        inject(&mut rig, wrong, measured);
+    }
+    for wrong in [b, b2] {
+        inject(&mut rig, wrong, refusal);
+    }
+    let after = rig.agents.receiver.counters();
+    assert_eq!(samples(&rig), before.1);
+    assert_eq!(
+        after.rttm_replies_ignored,
+        before.0.rttm_replies_ignored + 3
+    );
+    assert_eq!(after.nak_replies_unbound, before.0.nak_replies_unbound + 2);
+    inject(&mut rig, s2, measured);
+    assert_eq!(samples(&rig), before.1 + 1);
+    // That of the path that did not lead the NAK.
+    inject(&mut rig, s2, refusal);
+    rig.until(true, |rig| !rig.agents.receiver.role.has_image(slot));
 }
 
 /// A reply comes to the endpoint that asked. One that comes to the receive
@@ -404,8 +634,7 @@ fn a_new_image_falls_back_to_the_receive_endpoint() {
 fn a_declared_path_keeps_the_image_of_a_lost_control_endpoint() {
     let (mut rig, _b) = Rig::new(plain());
     let slot = established(&mut rig);
-    let b2 = rig.second_path(&declared(), announce(65_536), None);
-    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+    let (_, s2) = second_apart(&mut rig, slot, &declared());
     let _ = sources(&mut rig);
     let _ = fail_control(&mut rig);
     let sms = |rig: &Rig| rig.agents.receiver.counters().sm_sent;
@@ -427,7 +656,7 @@ fn a_declared_path_keeps_the_image_of_a_lost_control_endpoint() {
     let counters = rig.agents.receiver.counters();
     assert_eq!(counters.images_closed_control_lost, 0);
     assert!(counters.setups_control_lost > 0, "{counters:?}");
-    assert!(sources(&mut rig).contains(&at(&rig, b2)));
+    assert!(sources(&mut rig).contains(&at(&rig, s2)));
 }
 
 /// Once the subscription of that declared path is gone too, before the loss or after
@@ -440,8 +669,7 @@ fn an_unsubscribed_declared_path_keeps_no_image_of_a_lost_control_endpoint() {
             ..plain()
         });
         let slot = established(&mut rig);
-        let b2 = rig.second_path(&declared(), announce(65_536), None);
-        rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+        let (b2, _) = second_apart(&mut rig, slot, &declared());
         let _ = sources(&mut rig);
         let _ = fail_control(&mut rig);
         let failed = rig.solicit.unwrap();
@@ -480,8 +708,7 @@ fn an_expired_declared_path_keeps_no_image_of_a_lost_control_endpoint() {
         ..plain()
     });
     let slot = established(&mut rig);
-    let _ = rig.second_path(&declared(), announce(65_536), None);
-    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+    let _ = second_apart(&mut rig, slot, &declared());
     let _ = sources(&mut rig);
     let _ = fail_control(&mut rig);
     let failed = rig.solicit.unwrap();
@@ -505,8 +732,7 @@ fn an_expired_declared_path_keeps_no_image_of_a_lost_control_endpoint() {
 fn another_publisher_on_the_alias_of_a_lost_control_endpoint_gets_its_image() {
     let (mut rig, b) = Rig::new(plain());
     let slot = established(&mut rig);
-    let _ = rig.second_path(&declared(), announce(65_536), None);
-    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+    let _ = second_apart(&mut rig, slot, &declared());
     let _ = fail_control(&mut rig);
     let failed = rig.solicit.unwrap();
     tell(&mut rig, failed, ControlNews::Lost);

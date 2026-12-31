@@ -10,10 +10,11 @@
 //!
 //! - Only between multicast data endpoints of one local port and one address
 //!   family, and only to a path that is bound now with that source.
-//! - A path that sends from the driver's control endpoint has its replies there
-//!   and nowhere else (ADR-0154): one that comes to another endpoint is refused.
+//! - A path that sends from a control endpoint has its replies there and nowhere
+//!   else (ADR-0154): one that comes to another endpoint is refused.
 //! - An RTTM `REPLY` belongs to the path whose probe it answers, an ERR
-//!   `NAK_REPLY` to the image.
+//!   `NAK_REPLY` to the image: it is taken at the control endpoint of any path of
+//!   the image that is bound to its source (ADR-0158).
 //! - One target or none: where two fit, the reply is dropped.
 //! - The protection of a reply is that of the image it names.
 //!
@@ -147,7 +148,7 @@ impl<T: StreamTerms> Intake<'_, T> {
             let key = paths.key(image.slot, path)?;
             let route = image.route(&key, path);
             if route != key.endpoint {
-                // It asked from the control endpoint, which no other driver has.
+                // It asked from its control endpoint, which no other driver has.
                 return (key.source == source
                     && key.alias == asked.alias
                     && route == self.endpoint)
@@ -182,12 +183,12 @@ impl<T: StreamTerms> Intake<'_, T> {
                 endpoint,
             });
         }
-        // Bound here, but it asks from the control endpoint: refused, and not
-        // taken as a datagram of this endpoint.
+        // Bound, but it asks from a control endpoint, and this is not the one of the
+        // path that asked: refused, and not taken as a datagram of this endpoint.
         let misplaced = (0..usize::from(self.role.path_config.max_paths)).any(|path| {
             paths.key(image.slot, path).is_some_and(|key| {
-                (key.endpoint, key.source, key.alias) == (self.endpoint, source, asked.alias)
-                    && image.route(&key, path) != self.endpoint
+                (key.source, key.alias) == (source, asked.alias)
+                    && image.route(&key, path) != key.endpoint
             })
         });
         if misplaced {

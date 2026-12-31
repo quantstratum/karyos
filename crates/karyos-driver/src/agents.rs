@@ -824,9 +824,10 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// its own `setup_answer_rate` bucket at the publisher. `None`: they
         /// leave from `endpoint`, as before.
         solicit_from: Option<EndpointId>,
-        /// Whether its channel has two or more entries in `paths`: every path
-        /// of it then sends its SMs, NAKs and RTTM REQUESTs from its receive
-        /// endpoint (ADR-0154 decision 2).
+        /// Whether its channel has two or more entries in `paths`: `solicit_from`
+        /// is then the control endpoint of this path alone, and the path sends its
+        /// SMs, NAKs and RTTM REQUESTs from there, whatever its image does
+        /// (ADR-0158).
         declared_paths: bool,
         /// The `control` address of a `control-mode=dynamic` subscription
         /// (`quantstratum-docs: karyos/design/multi-destination-unicast.md`

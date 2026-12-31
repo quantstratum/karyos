@@ -1,28 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Where an image's SMs, its NAKs to the publisher and its RTTM REQUESTs leave
-//! from (ADR-0154).
+//! from (ADR-0154, ADR-0158).
 //!
 //! An image that a CHALLENGE or SOLICIT from the driver's control endpoint
 //! established sends the three from that endpoint, on all its paths, until it
 //! ends. Two drivers on one host share the port of a group, and a reply to that
 //! port reaches one of them; a reply to the control endpoint reaches its driver.
 //!
-//! - A path of a channel with two or more entries in `paths` sends from its
-//!   receive endpoint, whatever image it is on, and an image that such a channel
-//!   established has no control endpoint.
-//! - So does a path of a subscription without a control endpoint.
+//! - A path of a channel with two or more entries in `paths`, a declared path, has
+//!   a control endpoint of its own, on its interface, whatever image it is on. So
+//!   one path that loses it leaves the others as they are.
+//! - An image that a declared path established has no control endpoint for its other
+//!   paths: each one sends from where its own exchange left.
+//! - A path of a subscription without a control endpoint sends from its receive
+//!   endpoint.
 //! - While the driver opens a failed control endpoint again, what leaves from it
 //!   waits, and so do the exchanges that would. If it does not come back in time,
 //!   the paths that send from it are lost.
 
 use karyos_protocol::network::Identity;
 
-use super::{BindingKey, CloseReason, CopyRoute, EndpointId, Installed, ReceiverRole};
+use super::{BindingKey, CloseReason, CopyRoute, EndpointId, Installed, ReceiverRole, SlotRef};
 use crate::agents::ControlNews;
 use crate::embedded::StreamTerms;
 
-/// Whether the control endpoint of an image works.
+/// Whether a control endpoint works, for an image or one path of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Source {
     /// It does, or the image has none.
@@ -43,18 +46,36 @@ pub(super) enum Waiting {
     Unavailable,
 }
 
+/// Where a later path of an image sends from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Route {
+    /// The control endpoint of the image, as its founding path; its receive
+    /// endpoint if the image has none.
+    #[default]
+    Image,
+    /// Its receive endpoint.
+    Receive,
+    /// A control endpoint of its own, and whether that works.
+    Own(EndpointId, Source),
+}
+
 /// The endpoint that the path `key`, at index `path`, of an image sends from:
-/// the image's `control` endpoint, or the path's receive endpoint. The founding
-/// path is never apart from its image.
+/// the image's `control` endpoint, the path's own one, or the path's receive
+/// endpoint. The founding path is never apart from its image.
 pub(super) fn route_of(
     control: Option<EndpointId>,
-    own_route: &[bool],
+    later: &[Route],
     founding: &BindingKey,
     key: &BindingKey,
     path: usize,
 ) -> EndpointId {
-    let own = key != founding && own_route.get(path).copied().unwrap_or(false);
-    control.filter(|_| !own).unwrap_or(key.endpoint)
+    let route = later.get(path).copied().unwrap_or_default();
+    match route {
+        _ if key == founding => control.unwrap_or(key.endpoint),
+        Route::Image => control.unwrap_or(key.endpoint),
+        Route::Receive => key.endpoint,
+        Route::Own(own, _) => own,
+    }
 }
 
 impl<T: StreamTerms> Installed<T> {
@@ -65,13 +86,32 @@ impl<T: StreamTerms> Installed<T> {
 
     /// The endpoint its path `key`, at index `path`, sends from.
     pub(super) fn route(&self, key: &BindingKey, path: usize) -> EndpointId {
-        route_of(self.control, &self.own_route, &self.key, key, path)
+        route_of(self.control, &self.later, &self.key, key, path)
     }
 
     /// Whether its path `key`, at index `path`, cannot send: its control
     /// endpoint does not work.
     pub(super) fn silent(&self, key: &BindingKey, path: usize) -> bool {
-        self.source != Source::Up && self.control == Some(self.route(key, path))
+        let of_image = self.control.is_some() && self.source != Source::Up;
+        match self.later.get(path).copied().unwrap_or_default() {
+            _ if *key == self.key => of_image,
+            Route::Image => of_image,
+            Route::Receive => false,
+            Route::Own(_, source) => source != Source::Up,
+        }
+    }
+
+    /// Sets the state of the later paths that send from `control` of their own and
+    /// are in state `from`. Returns whether there is one.
+    fn later_become(&mut self, control: EndpointId, from: Source, to: Route) -> bool {
+        let mut any = false;
+        for route in &mut self.later {
+            if *route == Route::Own(control, from) {
+                *route = to;
+                any = true;
+            }
+        }
+        any
     }
 
     /// The NAKs under way are lost with the control endpoint, that of the
@@ -101,53 +141,67 @@ impl<T: StreamTerms> ReceiverRole<T> {
         self.declared.contains(&(key.endpoint, key.alias.stream_id))
     }
 
-    /// Whether a later path `key` sends from its receive endpoint, whatever its
-    /// image does: its channel declares paths, or its subscription holds no
-    /// control endpoint.
-    pub(super) fn sends_from_receive_endpoint(&self, key: &BindingKey) -> bool {
-        self.declares_paths(key)
-            || !self
-                .solicit_from
-                .iter()
-                .any(|(held, stream, _)| (*held, *stream) == (key.endpoint, key.alias.stream_id))
+    /// Whether `key`'s subscription holds a control endpoint.
+    fn holds_control(&self, key: &BindingKey) -> bool {
+        self.solicit_from
+            .iter()
+            .any(|(held, stream, _)| (*held, *stream) == (key.endpoint, key.alias.stream_id))
+    }
+
+    /// Notes that `key`, whose exchange left `from` there, is the path at index
+    /// `path` of the image at `slot` from now on, and where it sends from:
+    ///
+    /// - A declared path, and any path of an image that one established, sends from
+    ///   where its exchange left: its publisher knows it by that source.
+    /// - Any other one sends as its image does (ADR-0154), or from its receive
+    ///   endpoint without a control endpoint.
+    /// - A founding path that was lost and comes back takes the image's place again.
+    pub(super) fn path_routed(
+        &mut self,
+        key: &BindingKey,
+        from: Option<EndpointId>,
+        (slot, path): (SlotRef, usize),
+    ) {
+        let declares = self.declares_paths(key);
+        let holds = self.holds_control(key);
+        let from = from.filter(|from| *from != key.endpoint);
+        let source = self.source_of(from, false);
+        let Some(image) = self.images.iter_mut().find(|image| image.slot == slot) else {
+            return;
+        };
+        let apart = declares || image.declared;
+        if apart && *key == image.key {
+            // Another endpoint, or the same one: no NAK under way is the new
+            // binding's.
+            if image.control != from || image.source != source {
+                image.control = from;
+                image.source = source;
+                image.forget_naks();
+                image.loss.uncertain_resolved();
+                image.reset_requested = None;
+            }
+            return;
+        }
+        let route = match from {
+            _ if !apart && holds => Route::Image,
+            Some(from) if apart => Route::Own(from, source),
+            _ => Route::Receive,
+        };
+        if let Some(held) = image.later.get_mut(path) {
+            *held = route;
+        }
     }
 
     /// The control endpoint of the image that `key` establishes with an exchange
-    /// that left `from` there: none if that was the receive endpoint, or if the
-    /// channel declares paths.
+    /// that left `from` there, none if that was the receive endpoint; and whether
+    /// `key` is a declared path, whose image has no control endpoint for the others.
     pub(super) fn established_control(
         &self,
         key: &BindingKey,
         from: Option<EndpointId>,
-    ) -> Option<EndpointId> {
-        from.filter(|from| *from != key.endpoint && !self.declares_paths(key))
-    }
-
-    /// Whether `key` is a declared path that would join an image with a control
-    /// endpoint. Its exchange leaves from its receive endpoint, so that the
-    /// publisher has a binding of its own for it, and not an adopted source that
-    /// goes with the binding of the other paths.
-    pub(super) fn joins_apart(&self, key: &BindingKey) -> bool {
-        self.declares_paths(key)
-            && self
-                .images
-                .iter()
-                .any(|image| image.control.is_some() && image.key.alias == key.alias)
-    }
-
-    /// Cancels the exchanges of declared paths for the image `identity` that
-    /// `founding` establishes with a control endpoint, where they left from
-    /// another endpoint than their own: the next trigger starts one from there.
-    pub(super) fn cancel_declared(&mut self, founding: &BindingKey, identity: &Identity) {
-        let Self {
-            sessions, declared, ..
-        } = self;
-        let _ = sessions.cancel_exchanges(|key, from, named| {
-            key.alias == founding.alias
-                && from != key.endpoint
-                && named.is_none_or(|named| named == identity)
-                && declared.contains(&(key.endpoint, key.alias.stream_id))
-        });
+    ) -> (Option<EndpointId>, bool) {
+        let control = from.filter(|from| *from != key.endpoint);
+        (control, self.declares_paths(key))
     }
 
     /// Whether the control endpoint of a new image works; `lost` if it was lost
@@ -169,7 +223,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
     pub(super) fn sends(&self, index: usize) -> bool {
         self.images.get(index).is_some_and(|image| {
             image.source == Source::Up
-                || (0..image.own_route.len()).any(|path| {
+                || (0..image.later.len()).any(|path| {
                     let key = self.sessions.paths().key(image.slot, path);
                     key.is_some_and(|key| !image.silent(&key, path))
                 })
@@ -181,9 +235,11 @@ impl<T: StreamTerms> ReceiverRole<T> {
     pub(super) fn joins_a_lost_control(&mut self, key: &BindingKey, identity: &Identity) -> bool {
         let lost = self.images.iter().any(|image| {
             image.source == Source::Lost
+                && !image.declared
                 && image.key.alias == key.alias
                 && image.identity == *identity
-        }) && !self.sends_from_receive_endpoint(key);
+        }) && !self.declares_paths(key)
+            && self.holds_control(key);
         if lost {
             self.count(|c| &mut c.setups_control_lost);
         }
@@ -198,11 +254,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
         if identity.is_some_and(|identity| self.joins_a_lost_control(key, identity)) {
             return true;
         }
-        let waits = !self.joins_apart(key)
-            && self.solicit_from.iter().any(|(held, stream, from)| {
-                (*held, *stream) == (key.endpoint, key.alias.stream_id)
-                    && self.failed_controls.contains(&(*from, Waiting::Next))
-            });
+        let waits = self.solicit_from.iter().any(|(held, stream, from)| {
+            (*held, *stream) == (key.endpoint, key.alias.stream_id)
+                && self.failed_controls.contains(&(*from, Waiting::Next))
+        });
         if waits {
             self.count(|c| &mut c.setups_deferred);
         }
@@ -244,19 +299,31 @@ impl<T: StreamTerms> ReceiverRole<T> {
             images, sessions, ..
         } = self;
         for image in images.iter_mut() {
-            if image.control != Some(failed) || image.source != Source::Up {
+            let founding = image.control == Some(failed) && image.source == Source::Up;
+            if founding {
+                image.source = Source::Recovering;
+                image.founding_gone = true;
+            }
+            let own = Route::Own(failed, Source::Recovering);
+            if !image.later_become(failed, Source::Up, own) && !founding {
                 continue;
             }
-            image.source = Source::Recovering;
-            image.founding_gone = true;
-            for path in 0..image.own_route.len() {
-                let key = sessions.paths().key(image.slot, path);
-                if key.is_some_and(|key| image.silent(&key, path)) {
+            let mut others = false;
+            for path in 0..image.later.len() {
+                let Some(key) = sessions.paths().key(image.slot, path) else {
+                    continue;
+                };
+                if !image.silent(&key, path) {
+                    others = true;
+                } else if image.route(&key, path) == failed {
                     image.rtt.probe_lost(path);
                     image.forget_copies(path);
                 }
             }
-            image.forget_naks();
+            // Those of the founding path, or all that there are.
+            if founding || !others {
+                image.forget_naks();
+            }
         }
     }
 
@@ -279,14 +346,18 @@ impl<T: StreamTerms> ReceiverRole<T> {
             images, sessions, ..
         } = self;
         for image in images.iter_mut() {
-            if image.control != Some(failed) || image.source != Source::Recovering {
+            let founding = image.control == Some(failed) && image.source == Source::Recovering;
+            if founding {
+                image.control = Some(new);
+                image.source = Source::Up;
+                image.loss.uncertain_resolved();
+                image.reset_requested = None;
+            }
+            let own = Route::Own(new, Source::Up);
+            if !image.later_become(failed, Source::Recovering, own) && !founding {
                 continue;
             }
-            image.control = Some(new);
-            image.source = Source::Up;
             image.schedule.hurry();
-            image.loss.uncertain_resolved();
-            image.reset_requested = None;
             for path in 0..image.routes.len() {
                 let key = sessions.paths().key(image.slot, path);
                 let on_it = key.is_some_and(|key| image.route(&key, path) == new);
@@ -309,30 +380,40 @@ impl<T: StreamTerms> ReceiverRole<T> {
             let Some(image) = self.images.get_mut(index) else {
                 break;
             };
-            if image.control != Some(failed) || image.source == Source::Lost {
+            // The paths that send from it, before they are marked.
+            let founding = image.control == Some(failed) && image.source != Source::Lost;
+            let own = |route: &Route| match *route {
+                Route::Own(own, source) => own == failed && source != Source::Lost,
+                Route::Image | Route::Receive => false,
+            };
+            if !founding && !image.later.iter().any(own) {
                 continue;
             }
-            let worked = image.source == Source::Up;
-            image.source = Source::Lost;
-            image.founding_gone = true;
-            if worked {
-                image.forget_naks();
+            image.path_lost = true;
+            let worked = founding && image.source == Source::Up;
+            if founding {
+                image.source = Source::Lost;
+                image.founding_gone = true;
+                if worked {
+                    image.forget_naks();
+                }
             }
-            let (slot, paths) = (image.slot, image.own_route.len());
+            for route in &mut image.later {
+                if own(&*route) {
+                    *route = Route::Own(failed, Source::Lost);
+                }
+            }
+            let (slot, paths) = (image.slot, image.later.len());
             for path in 0..paths {
                 let key = self.sessions.paths().key(slot, path);
-                let on_it = self
-                    .images
-                    .get(index)
-                    .zip(key)
-                    .is_some_and(|(image, key)| image.silent(&key, path));
-                if on_it
-                    && worked
-                    && let Some(image) = self.images.get_mut(index)
-                {
-                    image.forget_copies(path);
+                let Some((image, key)) = self.images.get_mut(index).zip(key) else {
+                    continue;
+                };
+                if image.route(&key, path) != failed {
+                    continue;
                 }
-                if on_it && self.sessions.paths_mut().lose(slot, path) {
+                image.forget_copies(path);
+                if self.sessions.paths_mut().lose(slot, path) {
                     Self::mark_path_lost(&mut self.images, slot, path);
                 }
             }
@@ -341,15 +422,15 @@ impl<T: StreamTerms> ReceiverRole<T> {
         ended
     }
 
-    /// Ends the image at `index` if its control endpoint is lost and no path that
-    /// a subscription still holds is left. Returns whether it ends now. Asked when
+    /// Ends the image at `index` if a path of it lost its control endpoint and no path
+    /// that a subscription still holds is left. Returns whether it ends now. Asked when
     /// the control endpoint is lost, and by the image timers after a path expired
     /// or a subscription went.
     pub(super) fn end_without_path(&mut self, index: usize) -> bool {
         let Some(image) = self.images.get_mut(index) else {
             return false;
         };
-        if image.source != Source::Lost || image.closing.is_some() {
+        if !image.path_lost || image.closing.is_some() {
             return false;
         }
         #[cfg(test)]
@@ -357,7 +438,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             self.path_checks += 1;
         }
         let paths = self.sessions.paths();
-        let held = (0..image.own_route.len()).any(|path| {
+        let held = (0..image.later.len()).any(|path| {
             paths.key(image.slot, path).is_some_and(|key| {
                 let of = (key.endpoint, key.alias.stream_id);
                 let mut subscribed = self.subscriptions.iter();
@@ -380,13 +461,18 @@ impl<T: StreamTerms> ReceiverRole<T> {
         } = self;
         failed_controls.retain(|(at, _)| solicit_from.iter().any(|(.., from)| from == at));
         for index in 0..self.images.len() {
-            let control = self
-                .images
-                .get(index)
-                .and_then(|image| image.control.filter(|_| image.source != Source::Lost));
-            if let Some(control) = control
-                && !self.solicit_from.iter().any(|(.., from)| *from == control)
-            {
+            // Each one that goes is marked, so this ends.
+            while let Some(control) = self.images.get(index).and_then(|image| {
+                let founding = image.control.filter(|_| image.source != Source::Lost);
+                let own = image.later.iter().filter_map(|route| match *route {
+                    Route::Own(own, source) if source != Source::Lost => Some(own),
+                    _ => None,
+                });
+                founding
+                    .into_iter()
+                    .chain(own)
+                    .find(|control| !self.solicit_from.iter().any(|(.., from)| from == control))
+            }) {
                 let _ = self.control_lost(control);
             }
         }

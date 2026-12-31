@@ -2745,7 +2745,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         // (decision 2); any other key keeps its arrival socket.
         // ADR-0097 decision 3: decided once, here; a key that holds none
         // sends every CHALLENGE and SOLICIT from its arrival socket.
-        let eligible = self.control_endpoint && bind.ip().is_unspecified();
+        // The paths of a channel that declares them have no such endpoint.
+        let eligible = self.control_endpoint && bind.ip().is_unspecified() && later.is_empty();
         let solicit = multicast
             .filter(|_| eligible)
             .and_then(|_| self.hold_solicit_endpoint(bind));

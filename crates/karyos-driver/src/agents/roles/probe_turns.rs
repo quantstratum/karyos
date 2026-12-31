@@ -58,8 +58,9 @@ impl ProbeTurns {
     /// `per_second` REQUESTs for each budget, also the burst; at most `images`
     /// images of `paths` paths.
     pub(super) fn new(per_second: u64, images: usize, paths: usize) -> Self {
-        // One for each image, and those of images that ended within a second.
-        let max_budgets = images.saturating_mul(2);
+        // One for each path, as each can have a control endpoint of its own, and
+        // those of images that ended within a second.
+        let max_budgets = images.saturating_mul(paths).saturating_mul(2);
         Self {
             policy: RatePolicy {
                 messages: Rate {
@@ -174,12 +175,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
         } = self;
         turns.due.clear();
         for (index, image) in images.iter_mut().enumerate() {
-            if image.control.is_none() {
-                continue;
-            }
             for path in 0..image.probes.len() {
                 let on_control = sessions.paths().key(image.slot, path).is_some_and(|key| {
-                    image.control == Some(image.route(&key, path)) && !image.silent(&key, path)
+                    image.route(&key, path) != key.endpoint && !image.silent(&key, path)
                 });
                 let busy = image.probes.get(path).is_none_or(|probe| probe.slot.busy());
                 if on_control
@@ -203,11 +201,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
             let Some(image) = images.get_mut(due.image) else {
                 continue;
             };
-            let (Some(control), Some(key)) =
-                (image.control, sessions.paths().key(image.slot, due.path))
-            else {
+            let Some(key) = sessions.paths().key(image.slot, due.path) else {
                 continue;
             };
+            let control = image.route(&key, due.path);
             if !turns.take(control, image.identity.driver_id, now) {
                 continue;
             }

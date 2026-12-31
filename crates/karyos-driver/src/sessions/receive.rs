@@ -1310,6 +1310,20 @@ impl ReceiveSessions {
         entry.map_or(proposed, |from| *from.get_or_insert(proposed))
     }
 
+    /// The endpoint that `key`'s entry without an ANSWER sent its frames from, if
+    /// it recorded one.
+    pub(crate) fn left_from(&self, key: &BindingKey) -> Option<EndpointId> {
+        self.slots.iter().find_map(|slot| match &slot.state {
+            State::Challenged {
+                key: held, from, ..
+            }
+            | State::Solicited {
+                key: held, from, ..
+            } if held == key => *from,
+            _ => None,
+        })
+    }
+
     /// The endpoint that sent the frame whose ANSWER the entry at `slot`
     /// took; `None` for one that recorded none.
     pub(crate) fn answered_from(&self, slot: SlotRef) -> Option<EndpointId> {

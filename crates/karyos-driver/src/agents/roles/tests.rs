@@ -1803,7 +1803,9 @@ fn installed_image_with(
         founding_gone: false,
         control: None,
         source: super::control_source::Source::Up,
-        own_route: Vec::new(),
+        later: Vec::new(),
+        declared: false,
+        path_lost: false,
         extra_lane: 0,
         control_group: None,
         path_groups: Vec::new(),
@@ -7632,58 +7634,6 @@ fn solicits_leave_from_the_control_endpoint() {
         60 * MS,
     );
     assert_eq!(from(), [EndpointId(1)]);
-}
-
-/// ADR-0154 decision 2: a declared path whose SOLICIT left from the control
-/// endpoint before the image was there starts again from its receive endpoint,
-/// without a holdoff. The exchanges of other keys go on.
-#[test]
-fn a_declared_path_starts_again_once_the_image_has_a_control_endpoint() {
-    const MS: u64 = 1_000_000;
-    const CONTROL: EndpointId = EndpointId(9);
-
-    let (sender, mut receiver) = super::roles(&AgentConfig::default()).unwrap();
-    let (sessions, _link) = event_ring();
-    for endpoint in [EndpointId(1), EndpointId(2), EndpointId(3)] {
-        let entry = (endpoint, alias().stream_id, 1 << 20, true, true);
-        receiver.subscriptions.push(entry);
-        let from = (endpoint, alias().stream_id, CONTROL);
-        receiver.solicit_from.push(from);
-    }
-    receiver.declared.push((EndpointId(2), alias().stream_id));
-    let source: SocketAddr = "10.0.0.9:5000".parse().unwrap();
-    let from = || {
-        let mut endpoints = Vec::new();
-        while let Ok(Some(item)) = sender.from_receiver.try_take() {
-            if let super::ControlItem::Outgoing {
-                endpoint,
-                control: Control::Solicit(_),
-                ..
-            } = item
-            {
-                endpoints.push(endpoint);
-            }
-        }
-        endpoints
-    };
-    let data = |receiver: &mut super::ReceiverRole, endpoint, now| {
-        receiver.inject_data(&sessions, endpoint, source, alias(), &[0; 32], now);
-    };
-    data(&mut receiver, EndpointId(2), 1);
-    data(&mut receiver, EndpointId(3), 1);
-    assert_eq!(from(), [CONTROL, CONTROL]);
-    let (mut image, _) = installed_image();
-    image.control = Some(CONTROL);
-    let founding = image.key;
-    receiver.cancel_declared(&founding, &identity());
-    receiver.images.push(image);
-    assert_eq!(receiver.session_counters().exchanges_cancelled, 1);
-    data(&mut receiver, EndpointId(2), 2);
-    data(&mut receiver, EndpointId(3), 2);
-    assert_eq!(from(), [EndpointId(2)], "at once, and only this one");
-    receiver.images.clear();
-    let _ = receiver.duty::<Os>(&mut [], &[], &sessions, 50 * MS + 2);
-    assert_eq!(from(), [EndpointId(2), CONTROL], "each retry from its own");
 }
 
 /// #847: every failed control close of an epoch is counted, not one flag
