@@ -1449,3 +1449,30 @@ fn a_reply_answers_the_outstanding_request_only() {
     other.range.lane = lane(3);
     assert!(!loss.answers(&other));
 }
+
+/// Submissions that went with their endpoint take no reply, and each hole is due
+/// again at once, the later ones too.
+#[test]
+fn a_lost_submission_takes_no_reply_and_is_due_again() {
+    let mut loss = image();
+    let rtt = FakeRtt::new(100);
+    let _ = loss.observe(lane(0), hole(4096, 256), 10);
+    let nak = loss.due(lane(0), 10).unwrap();
+    loss.submitted(&nak, 10, &rtt);
+    let later = extra(&mut loss, &[(8192, 128)], 10);
+    assert_eq!(ranges(&later), [(8192, 128)]);
+    loss.extra_submitted(&later, 10, &rtt);
+    assert_eq!(loss.due(lane(0), 11), None);
+    assert!(extra(&mut loss, &[(8192, 128)], 11).is_empty());
+
+    loss.submissions_lost();
+    let reply = reply_to(
+        &nak,
+        NakReplyReason::RangeUnavailable {
+            lowest_retained: 1 << 30,
+        },
+    );
+    assert_eq!(loss.reply(&reply, WINDOW_END), ReplyOutcome::Unmatched);
+    assert_eq!(loss.due(lane(0), 11), Some(nak));
+    assert_eq!(extra(&mut loss, &[(8192, 128)], 11), later);
+}

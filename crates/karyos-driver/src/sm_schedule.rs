@@ -105,6 +105,8 @@ pub struct SmSchedule {
     reported: Option<[u64; MAX_LANES]>,
     /// When the last SM was sent.
     last_sent: u64,
+    /// The next SM is due at once.
+    hurried: bool,
     counts: SmScheduleCounts,
 }
 
@@ -132,6 +134,7 @@ impl SmSchedule {
             quarters,
             reported: None,
             last_sent: 0,
+            hurried: false,
             counts: SmScheduleCounts::default(),
         })
     }
@@ -176,7 +179,7 @@ impl SmSchedule {
         }
         let reason = if progress {
             SmReason::Progress
-        } else if age_ns(now, self.last_sent) >= self.interval {
+        } else if self.hurried || age_ns(now, self.last_sent) >= self.interval {
             SmReason::Interval
         } else {
             return None;
@@ -209,6 +212,13 @@ impl SmSchedule {
         }
         self.reported = Some(reported);
         self.last_sent = now;
+        self.hurried = false;
+    }
+
+    /// Makes the next SM due at once: the publisher may have got none for a
+    /// while.
+    pub(crate) fn hurry(&mut self) {
+        self.hurried = true;
     }
 }
 

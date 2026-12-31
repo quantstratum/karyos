@@ -824,6 +824,10 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// its own `setup_answer_rate` bucket at the publisher. `None`: they
         /// leave from `endpoint`, as before.
         solicit_from: Option<EndpointId>,
+        /// Whether its channel has two or more entries in `paths`: every path
+        /// of it then sends its SMs, NAKs and RTTM REQUESTs from its receive
+        /// endpoint (ADR-0154 decision 2).
+        declared_paths: bool,
         /// The `control` address of a `control-mode=dynamic` subscription
         /// (`quantstratum-docs: karyos/design/multi-destination-unicast.md`
         /// 3.2; karyos#644): the receiver sends REGISTER for the stream
@@ -964,19 +968,18 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// The recreated view's link.
         link: karyos_sys::freshness::FreshnessLink,
     },
-    /// Receiver only: replace or clear the unicast control endpoint
-    /// (`solicit_from`) that `(endpoint, stream_id)` sends SOLICITs from
-    /// after its previous control endpoint failed for good (karyos#1569).
-    /// No reply: the unit is released.
-    SetSolicitEndpoint {
-        /// The reply's slot, unused.
+    /// Receiver only: what became of the unicast control endpoint `failed`,
+    /// which failed for good (ADR-0154 decisions 6 and 7), for every
+    /// subscription and image on it. [`ControlNews::Lost`] is answered with
+    /// [`AgentEvent::ControlPathsLost`]; the others have no reply, and the unit
+    /// is released.
+    ControlEndpoint {
+        /// The reply's slot.
         reply: Reservation,
-        /// The subscription's endpoint.
-        endpoint: EndpointId,
-        /// The subscribed stream.
-        stream_id: i32,
-        /// The new control endpoint, or `None` to fall back to `endpoint`.
-        solicit_from: Option<EndpointId>,
+        /// The endpoint that failed.
+        failed: EndpointId,
+        /// The news.
+        news: ControlNews,
     },
     /// Receiver only: replace or clear the endpoint joined to the NAK control
     /// group of `(endpoint, stream_id)`, for the images that exist too, after
@@ -1110,9 +1113,34 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
     },
 }
 
+/// What the receiver is told of a control endpoint that failed for good
+/// (ADR-0154 decision 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlNews {
+    /// The driver opens it again: what leaves from it waits.
+    Failed,
+    /// The new endpoint works. It is at the same address, or it comes after
+    /// [`ControlNews::Lost`] and then serves new images only.
+    Replaced(EndpointId),
+    /// It did not come back in time: the paths that send from it are lost. New
+    /// images go on waiting for another endpoint.
+    Lost,
+    /// No other endpoint could be opened for now: new images use their receive
+    /// endpoint until there is one.
+    Unavailable,
+}
+
 /// An agent's event to the conductor.
 #[derive(Debug)]
 pub enum AgentEvent<B: Backend, T: StreamTerms = HeapTerms> {
+    /// The answer to [`ControlNews::Lost`]: the paths on the control endpoint
+    /// `failed` are lost.
+    ControlPathsLost {
+        /// The endpoint.
+        failed: EndpointId,
+        /// The images that end with them, having no other path.
+        images: u32,
+    },
     /// The reply to a ping.
     Pong {
         /// The agent.
@@ -1766,7 +1794,7 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
                 | AgentCommand::CloseNetworkJournal { .. }
                 | AgentCommand::AttachImageCells { .. }
                 | AgentCommand::RelinkView { .. }
-                | AgentCommand::SetSolicitEndpoint { .. }
+                | AgentCommand::ControlEndpoint { .. }
                 | AgentCommand::ReplaceControlGroup { .. }) => {
                     if let Some((reply, event)) = role(command)
                         && self.reply(reply, event)?
@@ -2169,8 +2197,8 @@ impl<B: Backend, T: StreamTerms> NetworkAgents<B, T> {
         self.receiver.role.published_bound()
     }
 
-    pub(crate) fn solicit_heard(&self) -> &[(EndpointId, i32, Option<EndpointId>)] {
-        self.receiver.role.solicit_heard()
+    pub(crate) fn solicit_from(&self) -> &[(EndpointId, i32, EndpointId)] {
+        self.receiver.role.solicit_from()
     }
 
     pub(crate) fn registered_sessions(&self) -> (usize, usize) {
@@ -2654,6 +2682,12 @@ impl<B: Backend, T: StreamTerms> ReceiverAgent<B, T> {
     #[cfg(test)]
     pub(crate) fn drop_data(&mut self, nth: &[u64]) {
         self.role.drop_data(nth);
+    }
+
+    /// The samples that each image has taken, by its session (tests).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn samples_taken(&self) -> Vec<(i32, u64)> {
+        self.role.samples_taken()
     }
 
     /// How many round trips each path of the first image has measured (tests).

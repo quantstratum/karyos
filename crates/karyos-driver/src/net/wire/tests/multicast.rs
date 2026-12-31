@@ -1128,6 +1128,144 @@ fn two_publishers_on_one_group_each_bind_their_own_image() {
         ),
         (0, 0, 0)
     );
+
+    // The control endpoint of both images fails for good and comes back at its
+    // address: keys, floors and sequences go on (ADR-0154 decision 8).
+    let floors = receiver.net.as_ref().unwrap().image_floors();
+    let addresses = receiver.network_solicit_endpoints();
+    let net = receiver.net.as_mut().unwrap();
+    let old = net.solicit_endpoint_id().unwrap();
+    net.occupy_ports_on_reset();
+    let (endpoints, links) = net.endpoints_mut();
+    endpoints.reset(links, old).unwrap();
+    assert!(pump(&mut [&mut a, &mut b, &mut receiver], |drivers| {
+        drivers[2].net.as_ref().unwrap().endpoints_failed() == 1
+    }));
+    drop(receiver.net.as_mut().unwrap().take_occupied());
+    assert!(pump(&mut [&mut a, &mut b, &mut receiver], |drivers| {
+        drivers[2].network_control_recoveries().recovered == 1
+    }));
+    let probed = |driver: &mut EmbeddedDriver| match &mut driver.net.as_mut().unwrap().agents {
+        crate::net::Agents::Shared(agents) => agents.receiver.samples_taken(),
+        _ => panic!("not shared"),
+    };
+    let before = probed(&mut receiver);
+    assert_eq!(before.len(), 2);
+    for (_, seen) in &mut readers {
+        *seen = 0;
+    }
+    assert!(
+        deliver(
+            &mut [&mut a, &mut b, &mut receiver],
+            &mut lanes,
+            &mut readers,
+            32
+        ),
+        "not every message arrived after the recovery"
+    );
+    assert!(pump(&mut [&mut a, &mut b, &mut receiver], |drivers| {
+        let now = probed(&mut *drivers[2]);
+        // Each image, by its session.
+        before.iter().all(|(session, taken)| {
+            now.iter()
+                .any(|(at, now)| at == session && *now >= taken + 2)
+        })
+    }));
+    assert_eq!(receiver.network_solicit_endpoints(), addresses);
+    let net = receiver.net.as_ref().unwrap();
+    assert_eq!(net.image_floors(), floors);
+    let counters = net.receiver_counters().unwrap();
+    assert_eq!(
+        (counters.auth_rejected, counters.images_retired),
+        (0, 0),
+        "{counters:?}"
+    );
+}
+
+/// An authenticated image that ended with its control endpoint is established
+/// again from the new one. The controls of the receiver go on under the same
+/// pairwise key, so the publisher refuses none, and the floor is that of the new
+/// ANSWER (ADR-0154 decision 8).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_authenticated_image_is_established_again_from_the_new_control_endpoint() {
+    use karyos_sys::log_buffer::Role;
+    if let Err(why) = loopback_multicast() {
+        crate::test_ports::skipped("host", why);
+        return;
+    }
+    let (g21, p77) = (group_key(21, 5), pairwise_key(9, 77, 5));
+    let files = [("21-1.key", g21.as_str()), ("9-1.key", p77.as_str())];
+    let mut network = NetworkConfig {
+        threading: ThreadingMode::Shared,
+        ..NetworkConfig::default()
+    };
+    network.agents.image_liveness_timeout = 2_000_000_000;
+    network.agents.sessions.alias_quarantine = 100_000_000;
+    let short = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(network),
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    let (mut publisher, _) = keyed(&files);
+    let (mut receiver, _) = keyed_on(short, &files);
+    let channel = multicast(&[(21, 5)], &[(9, 77)]);
+    let group = subscribe_on_free_port(&mut receiver, Ipv4Addr::new(239, 255, 0, 44), channel, 77);
+    let handle = publisher
+        .add_network_publication(aggregate(STREAM), &on_group(group, channel))
+        .unwrap();
+    assert!(pump(&mut [&mut publisher, &mut receiver], |drivers| {
+        drivers[1].network_image(STREAM, 1).is_some()
+    }));
+    let first = receiver.network_image(STREAM, 1).unwrap().registration();
+    let floor = |driver: &EmbeddedDriver| driver.net.as_ref().unwrap().image_floors()[0];
+    let before = floor(&receiver);
+    let net = receiver.net.as_mut().unwrap();
+    let old = net.solicit_endpoint_id().unwrap();
+    net.occupy_ports_on_reset();
+    let (endpoints, links) = net.endpoints_mut();
+    endpoints.reset(links, old).unwrap();
+    assert!(pump(&mut [&mut publisher, &mut receiver], |drivers| {
+        let now = drivers[1].network_image(STREAM, 1);
+        now.is_some_and(|now| now.registration() != first)
+    }));
+    drop(receiver.net.as_mut().unwrap().take_occupied());
+    let recoveries = receiver.network_control_recoveries();
+    assert_eq!((recoveries.failed, recoveries.images_ended), (1, 1));
+    assert_ne!(
+        receiver.net.as_ref().unwrap().solicit_endpoint_id(),
+        Some(old)
+    );
+    let after = floor(&receiver);
+    assert_eq!(after.key_id, before.key_id);
+    assert!(after.seq_floor > before.seq_floor, "{before:?} {after:?}");
+    let image = receiver.network_image(STREAM, 1).unwrap();
+    let reader = receiver
+        .subscribe_aggregate(&image, Role::Required)
+        .unwrap();
+    let mut readers = vec![(reader, 0)];
+    let lane = handle.lane(Lane::ZERO).unwrap();
+    let mut lanes = vec![publisher.publication(lane).unwrap()];
+    assert!(deliver(
+        &mut [&mut publisher, &mut receiver],
+        &mut lanes,
+        &mut readers,
+        32
+    ));
+    let sampled = |driver: &EmbeddedDriver| {
+        let counters = driver.net.as_ref().unwrap().receiver_counters();
+        counters.unwrap().rttm_samples
+    };
+    let samples = sampled(&receiver);
+    assert!(pump(&mut [&mut publisher, &mut receiver], |drivers| {
+        sampled(&*drivers[1]) >= samples + 2
+    }));
+    let counters = receiver.net.as_ref().unwrap().receiver_counters().unwrap();
+    assert_eq!(
+        (counters.auth_rejected, counters.auth_before_floor),
+        (0, 0),
+        "{counters:?}"
+    );
 }
 
 /// The `group` file `key_id` of `publisher_id` at `epoch`, its secret

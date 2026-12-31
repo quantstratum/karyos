@@ -65,6 +65,12 @@ pub struct RttConfig {
     pub rttm_reply_rate: u64,
     /// Source endpoints the reply rate tracks at once (default 64).
     pub rttm_reply_sources: usize,
+    /// REQUESTs a receiver sends per second from its control endpoint to one
+    /// publisher, over all images and paths that send from there (default 12;
+    /// ADR-0154 decision 12). They take turns, the longest due first. Keep it
+    /// below the `rttm_reply_rate` of the publishers: a publisher refuses what is
+    /// above that, and a path can then stay without a sample.
+    pub rttm_request_rate: u64,
 }
 
 impl Default for RttConfig {
@@ -77,6 +83,7 @@ impl Default for RttConfig {
             rtt_sample_window: 4,
             rttm_reply_rate: 16,
             rttm_reply_sources: 64,
+            rttm_request_rate: 12,
         }
     }
 }
@@ -89,9 +96,12 @@ pub enum RttConfigError {
     /// the floor is zero.
     #[error("rtt_floor <= rtt_initial <= rtt_probe_timeout does not hold, or the floor is 0")]
     Order,
-    /// The probe interval, the sample window, the reply rate or the reply
-    /// sources is zero.
-    #[error("the probe interval, the sample window, the reply rate or the reply sources is 0")]
+    /// The probe interval, the sample window, the reply rate, the reply
+    /// sources or the request rate is zero.
+    #[error(
+        "the probe interval, the sample window, the reply rate, the reply sources or the request \
+         rate is 0"
+    )]
     Zero,
 }
 
@@ -112,6 +122,7 @@ impl RttConfig {
             || self.rtt_sample_window == 0
             || self.rttm_reply_rate == 0
             || self.rttm_reply_sources == 0
+            || self.rttm_request_rate == 0
         {
             return Err(RttConfigError::Zero);
         }
@@ -289,6 +300,8 @@ struct PathRtt {
     answered: Option<u64>,
     /// When the last probe was handed out.
     last_probe: Option<u64>,
+    /// Since when its next probe is due and waits for its turn.
+    waiting: Option<u64>,
     /// The last accepted samples, oldest overwritten first.
     samples: Vec<u64>,
     next_sample: usize,
@@ -361,6 +374,7 @@ impl<I: ProbeIds> RttProbes<I> {
                     outstanding: None,
                     answered: None,
                     last_probe: None,
+                    waiting: None,
                     samples: Vec::with_capacity(window),
                     next_sample: 0,
                     early: false,
@@ -392,12 +406,10 @@ impl<I: ProbeIds> RttProbes<I> {
         self.counts
     }
 
-    /// The probe `path` should send at `now`, if one is due: none is
-    /// outstanding (an expired one is dropped and counted first) and
-    /// `rtt_probe_interval` passed since the last. `None` for a retired
-    /// path, and when the id source fails (counted; the next try waits an
-    /// interval).
-    pub fn due(&mut self, path: usize, now: u64) -> Option<Probe> {
+    /// Since when a probe of `path` is due, as this saw it first; `None` while
+    /// [`Self::due`] would give none. The probe has no id and no time until then,
+    /// so its wait is in no sample. An expired one is dropped and counted.
+    pub fn due_since(&mut self, path: usize, now: u64) -> Option<u64> {
         let timeout = self.config.rtt_probe_timeout;
         let interval = self.config.rtt_probe_interval;
         let state = self.paths.get_mut(path).filter(|state| !state.retired)?;
@@ -414,6 +426,18 @@ impl<I: ProbeIds> RttProbes<I> {
         {
             return None;
         }
+        Some(*state.waiting.get_or_insert(now))
+    }
+
+    /// The probe `path` should send at `now`, if one is due: none is
+    /// outstanding (an expired one is dropped and counted first) and
+    /// `rtt_probe_interval` passed since the last. `None` for a retired
+    /// path, and when the id source fails (counted; the next try waits an
+    /// interval).
+    pub fn due(&mut self, path: usize, now: u64) -> Option<Probe> {
+        let _ = self.due_since(path, now)?;
+        let state = self.paths.get_mut(path)?;
+        state.waiting = None;
         state.last_probe = Some(now);
         let Some(probe_id) = self.ids.probe_id().filter(|id| *id != 0) else {
             bump(&mut self.counts.id_failures, &mut self.counts.overflows);
@@ -591,6 +615,16 @@ impl<I: ProbeIds> RttProbes<I> {
         Some(ReplyOutcome::Sample(sample))
     }
 
+    /// The outstanding probe of `path` is lost with the endpoint it left from: a
+    /// reply to it is unmatched, and the next is due at the interval.
+    pub(crate) fn probe_lost(&mut self, path: usize) {
+        if let Some(state) = self.paths.get_mut(path)
+            && state.outstanding.take().is_some()
+        {
+            bump(&mut self.counts.expired, &mut self.counts.overflows);
+        }
+    }
+
     /// `path` was bound again (a path lost and re-established): its
     /// generation moves, its samples go, and its estimate is
     /// `rtt_initial` until the first new sample. A reply to the old
@@ -613,6 +647,7 @@ impl<I: ProbeIds> RttProbes<I> {
             state.outstanding = None;
             state.answered = None;
             state.last_probe = None;
+            state.waiting = None;
             state.samples.clear();
             state.next_sample = 0;
             state.early = false;

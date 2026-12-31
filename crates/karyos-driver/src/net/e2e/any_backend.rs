@@ -15,6 +15,7 @@ use karyos_io::backend::OpenError;
 use karyos_io::sockets::OsSocket;
 use std::sync::Arc;
 
+mod control_recovery;
 mod control_reopen;
 mod counters;
 mod interfaces;

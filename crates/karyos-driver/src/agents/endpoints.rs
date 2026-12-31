@@ -1563,6 +1563,7 @@ impl<B: Backend> Endpoints<B> {
                 agent, endpoint, ..
             } => (*endpoint, *agent),
             AgentEvent::Pong { .. }
+            | AgentEvent::ControlPathsLost { .. }
             | AgentEvent::Stopped { .. }
             | AgentEvent::PublicationAdded { .. }
             | AgentEvent::PublicationRefused { .. }

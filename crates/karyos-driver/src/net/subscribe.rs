@@ -707,6 +707,19 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .map_or(0, crate::net::Network::solicit_endpoint_failures)
     }
 
+    /// What became of the unicast control endpoints that failed for good: the
+    /// driver opens one again at its address, and the images that send from it
+    /// end if that does not succeed within half of
+    /// [`image_liveness_timeout`](crate::agents::AgentConfig::image_liveness_timeout)
+    /// (ADR-0154).
+    #[must_use]
+    pub fn network_control_recoveries(&self) -> crate::net::ControlRecoveries {
+        self.net
+            .as_ref()
+            .map(crate::net::Network::control_recoveries)
+            .unwrap_or_default()
+    }
+
     /// Channels with `paths` refused because their sockets cannot be
     /// isolated (owner item 12), and later paths of subscriptions that
     /// could not be held. A later path that found its address in use by another

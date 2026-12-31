@@ -1419,8 +1419,6 @@ pub(in crate::net) fn entry(
         reliable: true,
         control: None,
         solicit: None,
-        solicit_v6: false,
-        solicit_reopen: crate::net::Reopen::default(),
         control_reopens: Default::default(),
         later: paths,
         watch: crate::agents::endpoints::paths::PathWatch::default(),

@@ -1294,6 +1294,29 @@ impl ImageLoss {
         self.faulted = false;
     }
 
+    /// The NAKs submitted so far are lost, with their endpoint: a reply to one
+    /// of them no longer counts, and each hole still there is due again, on a
+    /// multicast image after the delay of a new cycle.
+    ///
+    /// A NAK has no number of its own. Once the same range is asked for again,
+    /// a late reply to the lost NAK is taken as one to the new NAK.
+    pub(crate) fn submissions_lost(&mut self) {
+        for state in &mut self.lanes {
+            if let Decision::AwaitRepair {
+                hole, detected_at, ..
+            } = state.decision
+            {
+                state.decision = Decision::NakDue { hole, detected_at };
+                state.cycle = None;
+            }
+        }
+        for lane in &mut self.extra {
+            for record in lane.holes.iter_mut().flatten() {
+                record.submitted = None;
+            }
+        }
+    }
+
     fn record_submission(&mut self, nak: &Nak, now: u64, rtt: u64) {
         let requested = Hole {
             start: nak.range.start,
