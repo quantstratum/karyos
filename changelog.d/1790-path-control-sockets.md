@@ -24,4 +24,7 @@
     Before, nothing noticed it, and an endpoint that was reset in the
     meantime failed for good: the subscription had to be removed and added again. This is
     for Linux with the sockets backend, and for the paths of a subscription; the endpoints
-    of a publication do not follow yet.
+    of a publication do not follow yet (karyos#1813).
+  - **An address that is gone.** While no interface has the address of a path, nothing is
+    reset: the path shows `NoAddress`, also when a route leads to that address over the same
+    interface, and goes on when the address is back.

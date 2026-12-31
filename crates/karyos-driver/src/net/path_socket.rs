@@ -423,8 +423,16 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     }
 
     fn set_path_socket(&mut self, (index, place): (usize, usize), socket: PathSocket) {
-        let entry = self.subscriptions.get_mut(index);
-        if let Some(held) = entry.and_then(|entry| entry.sockets.get_mut(place)) {
+        let Some(entry) = self.subscriptions.get_mut(index) else {
+            return;
+        };
+        // One that was opened had an address, and one that waits says itself that it has none.
+        if (socket.endpoint.is_some() || socket.refused.is_some_and(waits))
+            && let Some(noted) = entry.states.no_address.get_mut(place)
+        {
+            *noted = None;
+        }
+        if let Some(held) = entry.sockets.get_mut(place) {
             *held = socket;
         }
     }

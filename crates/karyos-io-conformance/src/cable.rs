@@ -21,7 +21,7 @@ use std::time::Duration;
 use karyos_driver::agents::AgentKind;
 use karyos_io::backend::driver::{
     Backend, BackendCounter, CapabilitySnapshot, ClockInfo, ContractVersion, EndpointRequest,
-    Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
+    OnInterface, Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, Capability, CapabilityState,
@@ -89,6 +89,8 @@ pub enum Defect {
     DisownsAddress,
     /// The interface that an endpoint names does not have its address.
     DeniesInterface,
+    /// No interface has the address of an open endpoint, though its interface exists.
+    LosesAddress,
     /// The interface of an address has none.
     DeniesAddress,
     /// The interface of an address has the number 0.
@@ -1334,9 +1336,15 @@ impl Backend for Cable {
         number_of(address)
     }
 
-    fn on_interface(&self, interface: u32, address: IpAddr) -> Option<bool> {
-        let denied = self.has(Defect::DeniesInterface);
-        number_of(address).map(|number| number == interface && !denied)
+    fn on_interface(&self, interface: u32, address: IpAddr) -> Option<OnInterface> {
+        let number = number_of(address)?;
+        Some(if self.has(Defect::LosesAddress) {
+            OnInterface::Nowhere
+        } else if number == interface && !self.has(Defect::DeniesInterface) {
+            OnInterface::Yes
+        } else {
+            OnInterface::No
+        })
     }
 
     fn has_address(&self, _: u32) -> Option<bool> {

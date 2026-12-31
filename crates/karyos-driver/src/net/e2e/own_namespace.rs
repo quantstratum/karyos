@@ -22,7 +22,7 @@ const WATCHED: Duration = Duration::from_secs(5);
 const INSIDE: &str = "KARYOS_NAMESPACE_INSIDE";
 /// Makes a host without these namespaces a failure.
 const REQUIRED: &str = "KARYOS_NETNS_REQUIRED";
-const LINKS: [(&str, Ipv4Addr); 2] = [
+pub(super) const LINKS: [(&str, Ipv4Addr); 2] = [
     ("k0", Ipv4Addr::new(10, 91, 0, 1)),
     ("k1", Ipv4Addr::new(10, 92, 0, 1)),
 ];
@@ -63,7 +63,7 @@ impl Kept {
 }
 
 /// Writes `line` to the standard output, where the log of the job keeps it.
-fn say(line: &str) {
+pub(super) fn say(line: &str) {
     use std::io::Write as _;
     let _ = writeln!(std::io::stdout(), "{line}");
 }
@@ -76,19 +76,19 @@ fn in_namespaces() -> Command {
 }
 
 /// Runs `program` with `args`, separated by spaces, which must succeed.
-fn runs(program: &str, args: &str) {
+pub(super) fn runs(program: &str, args: &str) {
     let output = Command::new(program).args(args.split(' ')).output();
     let done = output.as_ref().is_ok_and(|output| output.status.success());
     assert!(done, "{program} {args}: {output:?}");
 }
 
-fn ip(args: &str) {
+pub(super) fn ip(args: &str) {
     runs("ip", args);
 }
 
 /// Whether this run is the one inside the namespaces. If not, it runs the current
 /// test there, and the test has nothing more to do.
-fn inside() -> bool {
+pub(super) fn inside() -> bool {
     if std::env::var_os(INSIDE).is_some() {
         ip("link set lo up");
         return true;
@@ -450,6 +450,7 @@ fn two_drivers_lose_only_the_path_of_a_lost_link() {
 #[test]
 fn a_path_comes_back_on_an_interface_that_is_made_again() {
     use crate::net::{PathAway, PathControls};
+    use karyos_io::backend::driver::OnInterface::{No, Yes};
     use karyos_io::sockets::path_interface::on_interface;
 
     if !inside() {
@@ -564,7 +565,7 @@ fn a_path_comes_back_on_an_interface_that_is_made_again() {
                 }
                 begin.elapsed() / 1_000
             };
-            let (own, other) = (each(LINKS[kept].1, true), each(LINKS[gone].1, false));
+            let (own, other) = (each(LINKS[kept].1, Yes), each(LINKS[gone].1, No));
             say(&format!(
                 "case {} made again after {away_ms} ms: back in {took:?}, sent {sent}, \
                  {before_loss} of them before the loss, read {read}; one look takes {own:?}, \

@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::thread::ThreadId;
 
 use karyos_io::backend::driver::{
-    BackendCounter, CapabilitySnapshot, ContractVersion, EndpointRequest, Progress, RxHalf, Seat,
-    Seats, TxHalf,
+    BackendCounter, CapabilitySnapshot, ContractVersion, EndpointRequest, OnInterface, Progress,
+    RxHalf, Seat, Seats, TxHalf,
 };
 use karyos_io::backend::{
     BackendEpoch, Budget, CancelOutcome, Capability, CapabilityState, ClaimError,
@@ -710,7 +710,7 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         self.listed(address)
     }
 
-    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<bool> {
+    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<OnInterface> {
         let mut device = self.device.lock().unwrap();
         device.looks.push((interface, address));
         if !device.tells {
@@ -721,12 +721,13 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         let has = device.interfaces.contains(&(address, interface));
         let mut known = device.interfaces.iter();
         let elsewhere = known.any(|(at, _)| *at == address);
-        match (exists, has) {
-            (false, _) => Some(false),
-            (_, true) => Some(true),
-            _ if address.is_unspecified() => Some(true),
-            _ => elsewhere.then_some(false),
-        }
+        Some(match (exists, has) {
+            (false, _) => OnInterface::No,
+            (_, true) => OnInterface::Yes,
+            _ if address.is_unspecified() => OnInterface::Yes,
+            _ if elsewhere => OnInterface::No,
+            _ => OnInterface::Nowhere,
+        })
     }
 
     fn has_address(&self, interface: u32) -> Option<bool> {

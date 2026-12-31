@@ -420,26 +420,26 @@ pub trait Backend: 'static {
     }
 
     /// Whether the interface with the number `interface` still exists and has
-    /// `address`, whatever others have it too. Since contract 1.1.
+    /// `address`, whatever others have it too; `None` if the backend cannot find out.
+    /// Since contract 1.1.
     ///
     /// The numbers are those of [`interface_index`](Self::interface_index). For the
-    /// unspecified address the question is only whether the interface exists. `None` is
-    /// unknown: the backend cannot find out, or the interface exists and no interface has
-    /// the address now.
+    /// unspecified address the question is only whether the interface exists.
     ///
     /// On the thread of the conductor the driver asks this about the open endpoints of the
     /// paths of a multicast channel that declares two or more, with the interface that the
     /// endpoint reported ([`CapabilitySnapshot::interface`]) and the address that the
     /// channel gives it: once a second for each, one in a duty cycle, for IPv4 alone. At
-    /// `Some(false)` it resets the endpoint, whose [`reopen`](Self::reopen) then finds
-    /// the interface of now, or fails until there is one. At `None` it does nothing. So
-    /// the answer must be quick, must not allocate, and must not be `Some(false)` for the
-    /// interface that a reopen takes.
+    /// [`OnInterface::No`] it resets the endpoint, whose [`reopen`](Self::reopen) then finds
+    /// the interface of now, or fails until there is one. At [`OnInterface::Nowhere`] it
+    /// resets nothing, and shows that the path has no address. At `None` it does nothing.
+    /// So the answer must be quick, must not allocate, and must be [`OnInterface::Yes`] or
+    /// `None` for the interface that a reopen takes.
     ///
     /// The default is `None`: a membership that ends with its interface then comes back
     /// only when something else resets the endpoint.
     #[must_use]
-    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<bool> {
+    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<OnInterface> {
         let _ = (interface, address);
         None
     }
@@ -663,6 +663,17 @@ pub struct Seats<B: Backend + ?Sized> {
     pub rx: B::RxSeat,
     /// The capability snapshot of the epoch.
     pub capabilities: CapabilitySnapshot,
+}
+
+/// Where an address is now, seen from one interface ([`Backend::on_interface`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnInterface {
+    /// The interface exists and has it, whatever others have it too.
+    Yes,
+    /// The interface does not exist, or another one has the address and it has not.
+    No,
+    /// The interface exists, and no interface has the address.
+    Nowhere,
 }
 
 /// How far one call of [`Backend::reset`] or [`Backend::retire`] came.

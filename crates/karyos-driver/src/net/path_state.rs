@@ -13,7 +13,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use karyos_io::backend::driver::Backend;
-use karyos_io::backend::{Capability, CapabilityState};
+use karyos_io::backend::{BackendEpoch, Capability, CapabilityState};
 use karyos_io::sockets::endpoint::{InterfaceSel, MulticastConfig};
 use karyos_sys::host_clock::age_ns;
 
@@ -146,6 +146,11 @@ pub enum PathControls {
     /// and what it sends from a control socket is still tried: `failures` counts what does
     /// not leave.
     Away(PathAway),
+    /// No interface has the address of the path now, or for a path that names none its
+    /// interface has no address. Its sockets stay open, and it goes on when the address is
+    /// back. Meanwhile what it sends is tried, and `failures` counts what does not leave.
+    /// The driver looks once a second.
+    NoAddress,
     /// None: the path is not there.
     Missing(MissingPath),
 }
@@ -179,7 +184,8 @@ pub struct NetworkPathState {
 
 impl NetworkPathState {
     /// Whether its controls leave from another place than a socket on its interface, or
-    /// from none until it has one, or nothing arrives until its receive endpoint has one, without the operator having asked for that. Not one
+    /// from none until it has one, or no interface has its address, or nothing arrives until
+    /// its receive endpoint has a socket, without the operator having asked for that. Not one
     /// that is [`PathControls::Reopening`], nor one that is not there.
     #[must_use]
     pub const fn in_fallback(&self) -> bool {
@@ -188,6 +194,7 @@ impl NetworkPathState {
             PathControls::Address(_)
                 | PathControls::Waits(_)
                 | PathControls::Away(_)
+                | PathControls::NoAddress
                 | PathControls::ReceiveEndpoint(
                     NoPathSocket::TableFull
                         | NoPathSocket::Busy
@@ -211,6 +218,9 @@ pub(super) struct PathStates {
     pub(super) cells: Cells,
     /// Why a later path is not there and not tried again.
     pub(super) missing: [Option<MissingPath>; LATER_PATHS],
+    /// The epoch of the receive endpoint of each path in which the last look found that the
+    /// path has no address ([`interface_watch`](super::interface_watch)).
+    pub(super) no_address: [Option<BackendEpoch>; MAX_PATHS],
     /// Which of the two states each path was in when it was last looked at.
     shown: [Shown; MAX_PATHS],
     /// The state of each path after the last duty cycle.
@@ -314,6 +324,7 @@ impl fmt::Display for PathChange {
                     }
                     PathControls::Waits(reason) => write!(f, "it waits, {reason}"),
                     PathControls::Away(reason) => write!(f, "it receives nothing, {reason}"),
+                    PathControls::NoAddress => f.write_str("no interface has an address for it"),
                     PathControls::Interface(_)
                     | PathControls::Reopening
                     | PathControls::Missing(_) => Ok(()),
@@ -431,12 +442,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             Away::InterfaceGone => PathAway::InterfaceGone,
             Away::PortInUse => PathAway::PortInUse,
         });
+        let noted = entry.states.no_address.get(path).copied().flatten();
+        let no_address = noted.is_some() && noted == self.endpoints.epoch(receive);
         // What the receiver was told last comes before what it tells of its images.
         let waits = |why: &NoPathSocket| PathStage::without_socket(*why) == PathStage::Waits;
         let controls = match (away, socket.endpoint, socket.refused) {
             _ if self.endpoints.has_failed(receive) => PathControls::Missing(MissingPath::Failed),
             (Some(why), ..) => PathControls::Away(why),
             (None, None, Some(why)) if waits(&why) => PathControls::Waits(why),
+            _ if no_address => PathControls::NoAddress,
             (None, Some(_), _) if on_receive => {
                 PathControls::ReceiveEndpoint(NoPathSocket::StillBound)
             }

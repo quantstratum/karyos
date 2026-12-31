@@ -53,6 +53,9 @@ const IFA_F_SECONDARY: u8 = 1;
 /// which for an address of this host leaves over the loopback interface. Since Linux 4.13;
 /// an older kernel gives the route.
 const RTM_F_FIB_MATCH: u32 = 0x2000;
+/// `RTN_LOCAL`, the kind of a route to an address of this host, and where `rtmsg` has it.
+const RTN_LOCAL: u8 = 2;
+const RTM_TYPE: usize = 7;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_IP_PROTO: u16 = 27;
@@ -493,21 +496,21 @@ fn local_request(address: Ipv4Addr, seq: u32) -> [u8; LOCAL_REQUEST] {
     request
 }
 
-/// The index of the interface that the kernel's routing tables name for `address`: for an
-/// address of this host the one that has it, or one of them. For any other address it is
-/// the one of the route there, so this is no proof that an interface has it. A read-only
-/// `RTM_GETROUTE` request, which does not wait for a change of the interfaces that is
+/// The index of the interface that the kernel's routing tables name for `address` of this
+/// host: the one that has it, or one of them. `None` for any other address, whatever route
+/// leads there. A read-only `RTM_GETROUTE` request, which does not wait for a change of the interfaces that is
 /// under way, as the dump of the addresses does on older kernels. It allocates nothing.
 ///
 /// # Errors
 ///
 /// [`NetlinkError`], also without a route.
-pub fn local_interface(address: Ipv4Addr) -> Result<u32, NetlinkError> {
+pub fn local_interface(address: Ipv4Addr) -> Result<Option<u32>, NetlinkError> {
     /// The sequence number of the one request on its socket.
     const SEQ: u32 = 1;
     let mut found = Err(NetlinkError::Malformed);
     exchange(&local_request(address, SEQ), SEQ, Answer::One, |message| {
-        found = parse_route(message, AF_INET);
+        let index = parse_route(message, AF_INET)?;
+        found = Ok((message.payload.get(RTM_TYPE) == Some(&RTN_LOCAL)).then_some(index));
         Ok(())
     })?;
     found
@@ -960,7 +963,7 @@ pub(crate) mod tests {
         assert_eq!(inet_owners(Ipv4Addr::new(127, 45, 67, 89)), Ok(vec![]));
         assert_eq!(inet_address_of(lo), Ok(Some(Ipv4Addr::LOCALHOST)));
         assert_eq!(inet_address_of(u32::MAX), Ok(None));
-        assert_eq!(local_interface(Ipv4Addr::LOCALHOST), Ok(lo));
+        assert_eq!(local_interface(Ipv4Addr::LOCALHOST), Ok(Some(lo)));
         let owned = |last, index| inet_owned_by(Ipv4Addr::new(127, 0, 0, last), index);
         assert_eq!(owned(1, lo), Ok(Some(true)));
         assert_eq!(owned(1, u32::MAX), Ok(Some(false)));

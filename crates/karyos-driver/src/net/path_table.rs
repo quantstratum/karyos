@@ -27,6 +27,8 @@ pub(super) enum PathStage {
     StillBound,
     /// It has no control socket, and waits for an address of its interface.
     Waits,
+    /// No interface has its address, and its sockets stay.
+    NoAddress,
     /// Its receive endpoint has no socket, and waits for one.
     Away,
     /// Its receive endpoint failed for good.
@@ -67,6 +69,8 @@ pub(super) enum Mover {
     Recovery,
     /// The receive endpoint: its reset, by the look at its interface too, or its failure.
     Reset,
+    /// The look at the interfaces: it found the address of the path on none, or back.
+    Look,
     /// The receiver: an image was established from another endpoint, or ended.
     Receiver,
 }
@@ -90,15 +94,15 @@ pub(super) struct Row {
     /// Whether it holds the registration of its NAK control group.
     pub(super) registration: bool,
     /// The states after it, with who moves the path there. An add begins in any of them but
-    /// `StillBound`, `Waits` and `Away`, and a removal ends each of them.
+    /// `StillBound`, `Waits`, `NoAddress` and `Away`, and a removal ends each of them.
     pub(super) next: &'static [(PathStage, Mover)],
 }
 
 /// The table, in the order of [`PathStage`].
-pub(super) const ROWS: [Row; 9] = {
-    use Mover::{PathRetry, Receiver, Recovery, Reset, SocketRetry};
+pub(super) const ROWS: [Row; 10] = {
+    use Mover::{Look, PathRetry, Receiver, Recovery, Reset, SocketRetry};
     use PathStage::{
-        Away, Failed, OnReceive, OnSocket, Refused, Reopening, StillBound, Tried, Waits,
+        Away, Failed, NoAddress, OnReceive, OnSocket, Refused, Reopening, StillBound, Tried, Waits,
     };
     [
         Row {
@@ -132,6 +136,7 @@ pub(super) const ROWS: [Row; 9] = {
                 (Reopening, Recovery),
                 (OnReceive, SocketRetry),
                 (Waits, SocketRetry),
+                (NoAddress, Look),
                 (Away, Reset),
                 (Failed, Reset),
             ],
@@ -146,6 +151,7 @@ pub(super) const ROWS: [Row; 9] = {
                 (OnSocket, Recovery),
                 (OnReceive, Recovery),
                 (Waits, Recovery),
+                (NoAddress, Look),
                 (Away, Reset),
                 (Failed, Reset),
             ],
@@ -161,6 +167,7 @@ pub(super) const ROWS: [Row; 9] = {
                 (StillBound, SocketRetry),
                 (Reopening, SocketRetry),
                 (Waits, SocketRetry),
+                (NoAddress, Look),
                 (Away, Reset),
                 (Failed, Reset),
             ],
@@ -176,6 +183,7 @@ pub(super) const ROWS: [Row; 9] = {
                 (Reopening, Receiver),
                 (OnReceive, SocketRetry),
                 (Waits, SocketRetry),
+                (NoAddress, Look),
                 (Away, Reset),
                 (Failed, Reset),
             ],
@@ -190,6 +198,22 @@ pub(super) const ROWS: [Row; 9] = {
                 (OnSocket, SocketRetry),
                 (Reopening, SocketRetry),
                 (OnReceive, SocketRetry),
+                (Away, Reset),
+                (Failed, Reset),
+            ],
+        },
+        Row {
+            stage: NoAddress,
+            sends: Sends::AsBefore,
+            binding: true,
+            port: Port::Held,
+            registration: true,
+            next: &[
+                (OnSocket, Look),
+                (Reopening, Look),
+                (OnReceive, Look),
+                (StillBound, Look),
+                (Waits, SocketRetry),
                 (Away, Reset),
                 (Failed, Reset),
             ],
@@ -230,6 +254,7 @@ impl PathStage {
             PathControls::Reopening => Self::Reopening,
             PathControls::Waits(_) => Self::Waits,
             PathControls::Away(_) => Self::Away,
+            PathControls::NoAddress => Self::NoAddress,
             PathControls::Missing(MissingPath::Waits) => Self::Tried,
             PathControls::Missing(MissingPath::Failed) => Self::Failed,
             PathControls::Missing(_) => Self::Refused,
@@ -255,6 +280,7 @@ impl PathStage {
             receive,
             still,
             waits,
+            unaddressed,
             away,
             failed,
         ] = &ROWS;
@@ -266,6 +292,7 @@ impl PathStage {
             Self::OnReceive => receive,
             Self::StillBound => still,
             Self::Waits => waits,
+            Self::NoAddress => unaddressed,
             Self::Away => away,
             Self::Failed => failed,
         }

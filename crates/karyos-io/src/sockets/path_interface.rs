@@ -14,6 +14,8 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
+use crate::backend::driver::OnInterface;
+
 /// The index of the interface that has `address`: the one that an endpoint on
 /// `address` takes now for its groups, by the same lookup (ADR-0150). If several
 /// have it, any one of them. A loopback address that no interface has is on `lo`,
@@ -42,31 +44,36 @@ pub fn interface_index(address: IpAddr) -> Option<u32> {
 }
 
 /// Whether the interface `index` exists and has `address`: its existence alone for the
-/// unspecified address. `None` when it exists and no interface has the address now, when
-/// the kernel does not answer, for an IPv6 address, which is not looked up, and off
-/// Linux. It allocates nothing: a duty cycle asks it (ADR-0158).
+/// unspecified address. `None` when the kernel does not answer, for an IPv6 address, which
+/// is not looked up, and off Linux. It allocates nothing: a duty cycle asks it (ADR-0158).
 ///
 /// The kernel finds the entry of its local table for the address without a lock that
 /// others can hold for long. Only if that names another interface, or none, is the list of
 /// the addresses read, since several interfaces can have the address.
 #[must_use]
-pub fn on_interface(index: u32, address: IpAddr) -> Option<bool> {
+pub fn on_interface(index: u32, address: IpAddr) -> Option<OnInterface> {
     #[cfg(target_os = "linux")]
     {
         use rustix::io::Errno;
         let probe = probe_socket().ok()?;
         match rustix::net::netdevice::index_to_name_inlined(&probe, index) {
             Ok(_) => {}
-            Err(Errno::NODEV | Errno::NXIO) => return Some(false),
+            Err(Errno::NODEV | Errno::NXIO) => return Some(OnInterface::No),
             Err(_) => return None,
         }
         let IpAddr::V4(address) = address else {
-            return address.is_unspecified().then_some(true);
+            return address.is_unspecified().then_some(OnInterface::Yes);
         };
-        if address.is_unspecified() || crate::netlink::local_interface(address) == Ok(index) {
-            return Some(true);
+        let named = || crate::netlink::local_interface(address);
+        if address.is_unspecified() || named() == Ok(Some(index)) {
+            return Some(OnInterface::Yes);
         }
-        crate::netlink::inet_owned_by(address, index).ok().flatten()
+        let owned = crate::netlink::inet_owned_by(address, index).ok()?;
+        Some(match owned {
+            Some(true) => OnInterface::Yes,
+            Some(false) => OnInterface::No,
+            None => OnInterface::Nowhere,
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -292,22 +299,23 @@ mod tests {
     }
 
     /// An interface that does not exist has nothing, and one that exists has its own
-    /// address and not that of another. One that no interface has (RFC 5737) says nothing.
+    /// address and not that of another. One that no interface has (RFC 5737) is nowhere, also with a route to it.
     /// The answers allocate nothing.
     #[cfg(target_os = "linux")]
     #[test]
     fn an_interface_is_asked_whether_it_still_has_an_address() {
+        use super::OnInterface::{No, Nowhere, Yes};
         use std::net::IpAddr;
         let lo = super::index_of("lo").unwrap();
         let home = IpAddr::from([127, 0, 0, 1]);
         let any = IpAddr::from([0, 0, 0, 0]);
         let nobody = IpAddr::from([192, 0, 2, 99]);
         let asked = [
-            (lo, home, Some(true)),
-            (lo, any, Some(true)),
-            (lo, nobody, None),
-            (0x7fff_fff0, home, Some(false)),
-            (0x7fff_fff0, any, Some(false)),
+            (lo, home, Some(Yes)),
+            (lo, any, Some(Yes)),
+            (lo, nobody, Some(Nowhere)),
+            (0x7fff_fff0, home, Some(No)),
+            (0x7fff_fff0, any, Some(No)),
             (lo, std::net::Ipv6Addr::LOCALHOST.into(), None),
         ];
         for (index, address, expected) in asked {
@@ -315,6 +323,10 @@ mod tests {
                 karyos_sys::alloc_count::count_allocations(|| super::on_interface(index, address));
             assert_eq!(answer, expected, "{address} on {index}");
             assert_eq!(allocations, 0, "{address} on {index}");
+        }
+        // The interface of the route there does not have it for that.
+        if let Some(over) = super::route_interface(nobody) {
+            assert_eq!(super::on_interface(over, nobody), Some(Nowhere));
         }
     }
 

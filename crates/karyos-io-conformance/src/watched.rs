@@ -11,8 +11,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use karyos_io::backend::driver::{
-    Backend, BackendCounter, CapabilitySnapshot, ContractVersion, EndpointRequest, Progress,
-    RxBack, Seat, Seats, TxBack, TxHalf,
+    Backend, BackendCounter, CapabilitySnapshot, ContractVersion, EndpointRequest, OnInterface,
+    Progress, RxBack, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
     BackendFailure, BorrowRejected, Budget, CancelOutcome, ClaimError, CompletionHandler,
@@ -441,7 +441,7 @@ impl<B: Backend> Backend for Watched<B> {
         self.backend.interface_index(address)
     }
 
-    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<bool> {
+    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<OnInterface> {
         self.backend.on_interface(interface, address)
     }
 

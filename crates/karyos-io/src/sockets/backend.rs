@@ -189,7 +189,11 @@ where
         O::interface_index(address)
     }
 
-    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<bool> {
+    fn on_interface(
+        &self,
+        interface: u32,
+        address: std::net::IpAddr,
+    ) -> Option<crate::backend::driver::OnInterface> {
         O::on_interface(interface, address)
     }
 

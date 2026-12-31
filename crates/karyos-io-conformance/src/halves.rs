@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use karyos_driver::agents::AgentKind;
 use karyos_io::backend::driver::{
-    Backend, CapabilitySnapshot, ContractVersion, EndpointRequest, GroupTx, InterfaceSel, Progress,
-    RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
+    Backend, CapabilitySnapshot, ContractVersion, EndpointRequest, GroupTx, InterfaceSel,
+    OnInterface, Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, Budget, CancelOutcome, Capability, CapabilityState, ClaimError,
@@ -836,7 +836,10 @@ fn one_number<B: Backend>(backend: &B, local: IpAddr, named: Option<u32>) -> Don
     if let Some(named) = named {
         holds(
             "the interface that the endpoint names does not have its address",
-            backend.on_interface(named, local) != Some(false),
+            matches!(
+                backend.on_interface(named, local),
+                None | Some(OnInterface::Yes)
+            ),
         )?;
     }
     match (named, backend.interface_index(local)) {

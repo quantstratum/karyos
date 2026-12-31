@@ -66,8 +66,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use karyos_io::backend::driver::{
-    Backend, CapabilitySnapshot, ContractCheck, EndpointRequest, InterfaceSel, Progress, RxBack,
-    Seats, TxBack,
+    Backend, CapabilitySnapshot, ContractCheck, EndpointRequest, InterfaceSel, OnInterface,
+    Progress, RxBack, Seats, TxBack,
 };
 use karyos_io::backend::{BackendFailure, InstanceId, OpenError, TxEntry, TxReport};
 use karyos_io::sockets::endpoint::MulticastConfig;
@@ -932,6 +932,12 @@ impl<B: Backend> Endpoints<B> {
             .interface
     }
 
+    /// The current epoch of `endpoint`.
+    pub(crate) fn epoch(&self, endpoint: EndpointId) -> Option<karyos_io::backend::BackendEpoch> {
+        let entry = self.entries.iter().find(|entry| entry.id == endpoint)?;
+        Some(entry.capabilities.epoch)
+    }
+
     /// Whether the table is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -1444,7 +1450,11 @@ impl<B: Backend> Endpoints<B> {
     }
 
     /// The answer of [`Backend::on_interface`] now.
-    pub(crate) fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<bool> {
+    pub(crate) fn on_interface(
+        &self,
+        interface: u32,
+        address: std::net::IpAddr,
+    ) -> Option<OnInterface> {
         self.backend.on_interface(interface, address)
     }
 

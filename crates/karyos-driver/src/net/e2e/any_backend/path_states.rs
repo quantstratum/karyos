@@ -360,6 +360,59 @@ fn a_path_without_its_interface_is_shown() {
     assert!(keys.contains(&0) && keys.contains(&1), "{keys:?}");
 }
 
+/// No interface has the address of a path for a time. Nothing is reset: the path shows it,
+/// is counted and recorded, and goes on with its sockets when the address is back. A reset
+/// of its receive endpoint, which needs the address, ends the state at once.
+#[test]
+fn a_path_whose_address_no_interface_has_is_shown() {
+    let (mut driver, device) = driver_with_room(16);
+    device.lock().unwrap().tells = true;
+    let handle = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    let of = |driver: &Scripted| controls(&driver.network_path_states(&handle));
+    let bound = [PathControls::Interface(1), PathControls::Interface(2)];
+    assert_eq!(of(&driver), bound);
+    let entry = &driver.net.as_ref().unwrap().subscriptions[0];
+    let (receive, sockets) = (entry.endpoint, entry.sockets.map(|socket| socket.endpoint));
+    let there = device.lock().unwrap().interfaces.clone();
+    let mut without = there.clone();
+    without.retain(|(address, _)| *address != on(1));
+    // The interface is still there, with another address.
+    without.push((on(8), 1));
+
+    for reset in [false, true] {
+        let epoch = driver.net.as_ref().unwrap().endpoints.epoch(receive);
+        device.lock().unwrap().interfaces = without.clone();
+        let shown = [PathControls::NoAddress, bound[1]];
+        pump(&mut [&mut driver], |drivers| {
+            of(&*drivers[0]) == shown && gauges(&*drivers[0]) == [1, 0]
+        });
+        let (_, record) = fallbacks(&driver).pop().unwrap();
+        assert!(record.contains("no interface has an address"), "{record}");
+        // The backend does not know for a while: it stays.
+        device.lock().unwrap().tells = false;
+        run_for(&mut driver, Duration::from_millis(1_200));
+        assert_eq!(of(&driver), shown);
+        let net = driver.net.as_mut().unwrap();
+        assert_eq!(net.endpoints.epoch(receive), epoch, "it was reset");
+        let now = net.subscriptions[0].sockets.map(|socket| socket.endpoint);
+        assert_eq!(now, sockets);
+
+        device.lock().unwrap().interfaces = there.clone();
+        if reset {
+            // Nothing is asked: the reset alone says it.
+            let (endpoints, links) = net.endpoints_mut();
+            endpoints.reset(links, receive).unwrap();
+        } else {
+            device.lock().unwrap().tells = true;
+        }
+        pump(&mut [&mut driver], |drivers| {
+            of(&*drivers[0]) == bound && gauges(&*drivers[0]) == [0, 0]
+        });
+        device.lock().unwrap().tells = true;
+    }
+}
+
 /// The text of a record is cut at its bound, between two characters.
 #[test]
 fn a_long_record_is_cut() {
@@ -508,6 +561,7 @@ fn each_record_of_a_path_fits_the_error_log() {
             "interface is gone",
         ),
         (PathControls::Away(PathAway::PortInUse), "port is in use"),
+        (PathControls::NoAddress, "no interface has an address"),
     ];
     let interface = u32::MAX;
     let none = PathControls::Waits(NoPathSocket::NoAddress { interface });
@@ -607,7 +661,16 @@ fn a_path_does_in_each_state_what_the_table_says() {
     let after = check(&mut driver, PathStage::StillBound);
     assert_eq!(after, before, "a path that is bound keeps its source");
     bound(&driver, false);
-    let _ = check(&mut driver, PathStage::OnSocket);
+    let before = check(&mut driver, PathStage::OnSocket);
+
+    // The interface has no address for a while, and its socket stays.
+    let mut held = device.lock().unwrap();
+    (held.tells, held.bare, held.answers) = (true, Some(9), true);
+    drop(held);
+    let _ = check(&mut driver, PathStage::NoAddress);
+    device.lock().unwrap().bare = None;
+    let after = check(&mut driver, PathStage::OnSocket);
+    assert_eq!(after, before, "its binding ended");
 
     // Its socket goes, and the interface has no address any more.
     failing(&mut driver, &device);

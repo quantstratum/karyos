@@ -292,7 +292,10 @@ pub trait SocketOps: Sized {
 
     /// Whether `interface` exists and has `address`; `None` when that is not known.
     #[must_use]
-    fn on_interface(interface: u32, address: std::net::IpAddr) -> Option<bool> {
+    fn on_interface(
+        interface: u32,
+        address: std::net::IpAddr,
+    ) -> Option<crate::backend::driver::OnInterface> {
         crate::sockets::path_interface::on_interface(interface, address)
     }
 
