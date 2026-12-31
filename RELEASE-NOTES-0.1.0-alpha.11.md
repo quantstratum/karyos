@@ -355,6 +355,11 @@ additions on is tracked in karyos#1759.
   - In one process, one image of an authenticated publication is of one receiver id. A
     subscription with another id gets no image while that one lives;
     `setup_other_receiver` counts it.
+  - An image of an authenticated unicast channel has one path: the source and the
+    endpoint it was established on. A setup of its publication from another source, or
+    at another endpoint of the process, is refused, and `setup_second_path` counts it.
+    If the address of the publisher changes, or the path expires before the image, the
+    path comes back with a new image.
 - **A member that subscribes to an authenticated multicast group later joins it**, also
   when another one is established already (karyos#1780). That member needs this release;
   the publisher can still be 0.1.0-alpha.10.
