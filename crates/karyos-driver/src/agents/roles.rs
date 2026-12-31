@@ -1114,6 +1114,9 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// Test only: every RTTM REPLY is lost on its way.
     #[cfg(test)]
     lose_replies: bool,
+    /// Test only: the declared paths that a new control endpoint ended.
+    #[cfg(test)]
+    pub(crate) paths_moved: u64,
     /// Test only: DATA datagrams seen since the hook was set, idle
     /// heartbeats apart.
     #[cfg(test)]
@@ -2837,6 +2840,8 @@ pub(super) fn roles<T: StreamTerms>(
             lose_requests: false,
             #[cfg(test)]
             lose_replies: false,
+            #[cfg(test)]
+            paths_moved: 0,
             #[cfg(test)]
             repeat_data_from: None,
             #[cfg(test)]

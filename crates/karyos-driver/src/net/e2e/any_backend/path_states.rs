@@ -3,16 +3,19 @@
 //! What the operator reads of the declared paths of a subscription (ADR-0158 decision 8):
 //! their states, the gauges and the records.
 
-use karyos_io::backend::{CapabilityState, Reason};
+use karyos_io::backend::{CapabilityState, Reason, SendError};
 use karyos_sys::alloc_count::count_allocations;
 
 use super::control_reopen::{FAULT, Knobs, Scripted, fail_for_good, run_for, scripted_on};
 use super::path_sockets::{driver_with_room, unnamed};
 use super::refused_paths::{add, group, on, path, path_to};
 use super::*;
+use crate::agents::path_health::Fault;
 use crate::capabilities::{PATHS_IN_FALLBACK_LABEL, PATHS_WITHOUT_REPLIES_LABEL};
 use crate::diagnostics::ErrorCode;
-use crate::net::{LaterRoute, MissingPath, NetworkPathState, NoPathSocket, PathControls};
+use crate::net::{
+    ControlSendFailures, LaterRoute, MissingPath, NetworkPathState, NoPathSocket, PathControls,
+};
 
 const STREAM: i32 = 10;
 
@@ -58,7 +61,7 @@ fn a_path_on_its_interface_is_in_no_fallback() {
         assert_eq!((state.path, state.address), (place, on([1, 2][place])));
         assert!(!state.in_fallback() && !state.recovering && !state.without_replies);
         assert_eq!((state.last_reply_ns, state.unanswered), (None, 0));
-        assert_eq!(state.failures, crate::net::ControlSendFailures::default());
+        assert_eq!(state.failures, ControlSendFailures::default());
     }
     let plain = path_to(group(97, 4005), 3);
     let alone = add(&mut driver, STREAM + 1, (plain, &[]), false, 1).unwrap();
@@ -209,4 +212,25 @@ fn a_recovery_is_shown_for_its_path() {
     pump(&mut [&mut driver], |drivers| {
         recovering(&*drivers[0]) == [false, false]
     });
+}
+
+/// The controls that the socket of a path could not send are counted for that path.
+#[test]
+fn a_failed_send_is_shown_for_its_path() {
+    let (mut driver, _device) = driver_with_room(16);
+    let handle = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    let net = driver.net.as_ref().unwrap();
+    let own = net.subscriptions[0].sockets[1].endpoint.unwrap();
+    let unreachable = SendError::Unreachable { errno: 101 };
+    let faults = &net.links.send_faults;
+    faults.note(own, Fault::Send(unreachable), |_| true);
+    let states = driver.network_path_states(&handle);
+    let expected = ControlSendFailures {
+        unreachable: 1,
+        last_errno: Some(101),
+        ..ControlSendFailures::default()
+    };
+    let none = ControlSendFailures::default();
+    assert_eq!([states[0].failures, states[1].failures], [none, expected]);
 }

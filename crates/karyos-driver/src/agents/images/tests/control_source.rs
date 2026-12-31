@@ -216,6 +216,49 @@ fn a_declared_path_without_a_control_endpoint_sends_from_its_receive_endpoint() 
     }
 }
 
+/// The conductor gives a declared path another control endpoint. A path that is bound
+/// keeps its source until it is established again. One whose receive endpoint moved to
+/// another interface ends, and is established again from the new endpoint; the image goes
+/// on over its other path meanwhile.
+#[test]
+fn a_new_control_endpoint_is_for_the_next_exchange() {
+    for ends in [false, true] {
+        let (mut rig, _b) = Rig::new(declared());
+        let slot = established(&mut rig);
+        let (b2, s2) = second_apart(&mut rig, slot, &declared());
+        sampled(&mut rig, slot, 2);
+        let new = control(&mut rig);
+        let stream_id = announce(65_536).alias.stream_id;
+        let post = |reply| AgentCommand::PathControl {
+            reply,
+            endpoint: b2,
+            stream_id,
+            control: Some(new),
+            ends,
+        };
+        rig.links.receiver.post(post).unwrap();
+        rig.until(true, |rig| {
+            let live = rig.agents.receiver.role.live_paths(slot);
+            live == if ends { 1 } else { 2 }
+        });
+        for _ in 0..200 {
+            rig.round(true);
+        }
+        if ends {
+            // The publisher announces to the path again.
+            let _ = with_control(&mut rig, Some(new), |rig| {
+                rig.reannounce(b2, announce(65_536));
+            });
+        }
+        rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+        let last = if ends { new } else { s2 };
+        assert_eq!(challenge_endpoints(&rig).last(), Some(&last));
+        assert_eq!(rig.agents.receiver.counters().images_retired, 0);
+        assert!(sources(&mut rig).contains(&at(&rig, last)), "ends: {ends}");
+        nothing_astray(&rig);
+    }
+}
+
 /// The conductor reads of each declared path when it had its last RTTM REPLY and how many
 /// REQUESTs went without one since. A path that gets data and no reply for the liveness
 /// timeout is silent until it has a reply again. One whose SMs leave from its receive

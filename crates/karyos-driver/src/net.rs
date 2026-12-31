@@ -133,8 +133,10 @@ pub struct NetworkConfig {
     ///
     /// - A key is eligible if its receive endpoint is bound to the unspecified
     ///   address, as every multicast one is, also of a channel that names its
-    ///   interface. A channel with two or more entries in `paths` sends the frames
-    ///   of its images from the receive endpoint of each path, whatever this says.
+    ///   interface. Each path of a channel with two or more entries in `paths` has
+    ///   a socket of its own instead, on its address and bound to its interface
+    ///   (ADR-0158): one endpoint more for each different pair of these. If there is
+    ///   none it uses the receive endpoint (`EmbeddedDriver::network_path_states`).
     /// - The control endpoint has an ephemeral UDP port of its own, on the
     ///   unspecified address. The publisher's replies come to it, so a firewall
     ///   has to let them through: one that keeps state does, as answers, while its

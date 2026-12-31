@@ -2557,8 +2557,12 @@ fn rttm_requests_are_reported_and_answered() {
         karyos_io::sockets::ops::Errno::NETUNREACH,
     ));
     role.to_sender.try_post(outgoing(&slot)).unwrap();
+    assert_eq!(sender.send_faults().read(EndpointId(1)), Default::default());
     let _ = sender.duty(&mut halves, 700).unwrap();
     assert_eq!(slot.collect(false), Some(SendReport::NotSubmitted));
+    let failures = sender.send_faults().read(EndpointId(1));
+    assert_eq!(failures.unreachable, 1, "{failures:?}");
+    assert!(failures.last_errno.is_some(), "{failures:?}");
     // A result outside the backend's ABI: exposure unknown, reported
     // uncertain at the start read before the call (RC-6).
     observer.push_send(SendResult::OutOfAbi { proven: 0 });

@@ -443,6 +443,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
         if !ends {
             return;
         }
+        #[cfg(test)]
+        {
+            self.paths_moved += 1;
+        }
         let on_it = |key: &BindingKey| (key.endpoint, key.alias.stream_id) == of;
         let _ = self.sessions.cancel_exchanges(|key, _, _| on_it(key));
         for index in 0..self.images.len() {

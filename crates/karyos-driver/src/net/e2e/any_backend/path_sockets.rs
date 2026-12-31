@@ -46,6 +46,8 @@ fn open(driver: &Scripted) -> Vec<(IpAddr, u32, usize)> {
     let mut open: Vec<_> = net
         .send_endpoints
         .iter()
+        // One without a user closes in the next cycle.
+        .filter(|row| row.users > 0)
         .filter_map(|row| match row.purpose {
             EndpointPurpose::PathSocket { device } => Some((
                 row.bind.ip(),
@@ -57,6 +59,25 @@ fn open(driver: &Scripted) -> Vec<(IpAddr, u32, usize)> {
         .collect();
     open.sort_unstable();
     open
+}
+
+/// A driver with `room` places in its endpoint table and a NAK control group for the group
+/// of the tests on each of the first two interfaces.
+fn driver_with_groups(room: usize) -> (Scripted, Knobs) {
+    let mut backend = Local::new();
+    backend.isolates = true;
+    backend.device.lock().unwrap().interfaces = vec![(on(1), 1), (on(2), 2)];
+    let mut config = config(ThreadingMode::Shared);
+    let network = config.network.as_mut().unwrap();
+    network.agents.max_endpoints = room;
+    for (slot, last) in network.nak_control_groups.iter_mut().zip([1, 2]) {
+        *slot = Some(crate::net::ControlGroup {
+            data_group: group(95, 4001),
+            interface: Some(on(last)),
+            control_group: group(96, 4001 + u16::from(last)),
+        });
+    }
+    scripted_on(backend, config)
 }
 
 /// A path that its channel gives no address.
@@ -164,6 +185,9 @@ fn a_path_without_a_socket_gets_one_later() {
     run_for(&mut driver, Duration::from_millis(5));
     assert_eq!(open(&driver), [(on(1), 1, 1), (on(2), 2, 1)]);
     assert_eq!(sends_from(&driver, STREAM).len(), 2);
+    // A path that is bound goes on as it is.
+    let role = driver.net.as_mut().unwrap().receiver_role().unwrap();
+    assert_eq!(role.paths_moved, 0);
 }
 
 /// A socket that reports another interface than the receive endpoint is not used.
@@ -203,6 +227,9 @@ fn a_path_follows_its_receive_endpoint_to_another_interface() {
     let from = sends_from(&driver, STREAM);
     assert!(from.contains(&(moved, after[0].unwrap())), "{from:?}");
     assert_eq!(from.len(), 2);
+    // The path is lost as it was: what it sent from the old interface is over.
+    let role = driver.net.as_mut().unwrap().receiver_role().unwrap();
+    assert_eq!(role.paths_moved, 1);
 
     // A reset that changes nothing leaves the sockets.
     let (endpoints, links) = driver.net.as_mut().unwrap().endpoints_mut();
@@ -344,4 +371,40 @@ fn each_socket_that_fails_is_opened_again() {
     expected.sort_unstable();
     assert_eq!(from, expected);
     assert_eq!(driver.network_control_recoveries().recovered, 2);
+}
+
+/// The NAK control groups go between the two: a socket is opened only if the groups of
+/// all paths have their places, and a group only if all receive endpoints have theirs.
+#[test]
+fn the_nak_groups_go_before_the_sockets() {
+    for (room, groups, with_socket) in [(2, 0, 0), (3, 1, 0), (4, 2, 0), (5, 2, 1), (6, 2, 2)] {
+        let (mut driver, _device) = driver_with_groups(room);
+        let _ = add(&mut driver, STREAM, (path(1), &[path(2)]), true, 1).unwrap();
+        run_for(&mut driver, Duration::from_millis(30));
+        let entry = subscription(&driver, STREAM);
+        assert!(entry.later[0].is_some(), "{room} places");
+        let rows = driver.net.as_ref().unwrap().send_endpoints.iter();
+        let joined = rows.filter(|row| row.purpose == EndpointPurpose::ControlGroup);
+        assert_eq!(joined.count(), groups, "{room} places");
+        assert_eq!(open(&driver).len(), with_socket, "{room} places");
+        assert_eq!(driver.network_path_counters(), (0, 0));
+        assert_eq!(driver.network_control_join_failures(), 0);
+    }
+}
+
+/// A path without an address asks for the same address as the control endpoint of the
+/// family, and still has a socket of its own, also while that endpoint is opened again.
+#[test]
+fn a_path_of_no_address_does_not_take_the_control_endpoint() {
+    let (mut driver, device) = driver();
+    let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    device.lock().unwrap().interfaces.push((any, 9));
+    let _ = add(&mut driver, STREAM + 1, (path(3), &[]), false, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    let old = subscription(&driver, STREAM + 1).solicit.unwrap();
+    fail_for_good(&mut driver, &device, old);
+    let _ = add(&mut driver, STREAM, (unnamed(), &[path(2)]), false, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    assert_eq!(open(&driver), [(any, 9, 1), (on(2), 2, 1)]);
+    assert_ne!(sockets(&driver, STREAM)[0], Some(old));
 }

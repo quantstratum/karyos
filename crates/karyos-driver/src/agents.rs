@@ -236,7 +236,10 @@ pub struct AgentConfig {
     pub session_command_capacity: usize,
     /// Commands an agent serves per duty cycle, at least 1.
     pub command_budget: u32,
-    /// Endpoint halves each agent holds at once, at least 1.
+    /// Endpoint halves each agent holds at once, at least 1: one for each receive
+    /// endpoint, publication path and joined NAK control group, one for each
+    /// address and interface of the multicast channels with two or more `paths`
+    /// (ADR-0158), and one control endpoint for the others of an address family.
     pub max_endpoints: usize,
     /// The receiver's session table (network-sessions.md S5).
     pub sessions: crate::sessions::receive::SessionConfig,
