@@ -104,6 +104,14 @@ pub enum ErrorCode {
     /// the shared interface, or 0. The message has the addresses of the paths and the
     /// interface.
     PathsNotApart = 19,
+    /// The unicast control endpoint that multicast images send from had failed for
+    /// good, and its recovery ended (ADR-0154). Either it works again at its
+    /// address, or it did not come back within half of `image_liveness_timeout`:
+    /// then the paths that sent from it are lost, and an image with no other path
+    /// ended. New images use a control endpoint at a new port. The key is the id of
+    /// the endpoint that failed and the result, 1 for one that is back and 2 for a
+    /// lost one; the message has the address and the number of images that ended.
+    ControlEndpointRecovery = 20,
 }
 
 /// The agent that reported an error.

@@ -12,8 +12,8 @@ use super::control_reopen::{Knobs, Scripted, control_of, fail_for_good, run_for,
 use super::*;
 use crate::agents::{AgentConfig, network_agents};
 use crate::net::{
-    ControlGroup, LATER_RETRY_MAX_ATTEMPTS, LaterRoute, MAX_CONTROL_GROUPS, NetworkSubscription,
-    PathControl, control_group,
+    ControlGroup, EndpointPurpose, LATER_RETRY_MAX_ATTEMPTS, LaterRoute, MAX_CONTROL_GROUPS,
+    NetworkSubscription, PathControl, control_group,
 };
 
 const STREAM: i32 = 10;
@@ -558,114 +558,156 @@ fn beside(driver: &Scripted) -> &crate::net::NetSubscription {
     subscriptions.find(|it| it.stream_id != STREAM).unwrap()
 }
 
-/// Whether the receiver has not heard all the news of its SOLICIT endpoint.
-fn has_news(driver: &Scripted) -> bool {
-    beside(driver).solicit_reopen.retry.is_some()
+/// Whom the receiver sends the SOLICITs of `stream` from: each path and its control
+/// endpoint.
+fn sends_from(driver: &Scripted, stream: i32) -> Vec<(EndpointId, EndpointId)> {
+    driver.net.as_ref().unwrap().solicit_from(stream)
 }
 
-/// Its SOLICIT endpoint fails for good, whatever the ring holds.
-fn solicit_fails(driver: &mut Scripted) {
-    let net = driver.net.as_mut().unwrap();
-    let mut subscriptions = net.subscriptions.iter_mut();
-    let stays = subscriptions.find(|it| it.stream_id != STREAM).unwrap();
-    let solicit = stays.solicit.take().unwrap();
-    stays.solicit_reopen.failed(0);
-    net.release_send_endpoint(solicit);
-}
-
-/// The removal ends too while another subscription has news of its SOLICIT endpoint for
-/// both of its paths, which a ring of one slot takes over more than one cycle.
+/// A removal gets its room in a small ring and ends while the control endpoint that
+/// another subscription holds too is opened again: that of a caller who asks again,
+/// and that of a client, which the driver asks again. Then one command tells the
+/// receiver of the new endpoint for every path that stays.
 #[test]
-fn a_removal_ends_beside_solicit_news_that_fills_the_ring() {
+fn a_removal_ends_beside_a_control_endpoint_that_comes_back() {
+    let table = [names(group(95, 4001), Some(2), group(96, 4003))];
+    for by_client in [false, true] {
+        let (mut driver, device) = driver_of(&table, 1);
+        let leaves = subscribe_beside(&mut driver);
+        let old = beside(&driver).solicit;
+        fail_for_good(&mut driver, &device, old.unwrap());
+        device.lock().unwrap().busy = Some((Call::Open, Err(FAULT)));
+        if by_client {
+            let net = driver.net.as_mut().unwrap();
+            net.remove_subscription_later(leaves);
+        } else {
+            pump(&mut [&mut driver], |drivers| {
+                drivers[0].remove_network_subscription(leaves) == Ok(true)
+            });
+        }
+        pump(&mut [&mut driver], |drivers| {
+            let net = drivers[0].net.as_ref().unwrap();
+            net.subscriptions.len() == 1 && net.pending_unsubscribes() == 0
+        });
+        assert_eq!(beside(&driver).solicit, old, "it is still being opened");
+
+        device.lock().unwrap().busy = None;
+        pump(&mut [&mut driver], |drivers| {
+            beside(&*drivers[0]).solicit != old
+        });
+        run_for(&mut driver, Duration::from_millis(5));
+        let stays = beside(&driver);
+        let new = stays.solicit.unwrap();
+        let paths = [stays.endpoint, stays.later[0].unwrap()];
+        assert_eq!(
+            sends_from(&driver, STREAM + 1),
+            paths.map(|path| (path, new))
+        );
+        assert_eq!(driver.network_control_recoveries().recovered, 1);
+    }
+}
+
+/// The control endpoint that both subscriptions hold fails for good, whatever the ring
+/// holds. Returns it.
+fn solicit_fails(driver: &mut Scripted) -> EndpointId {
+    let old = beside(driver).solicit.unwrap();
+    let net = driver.net.as_mut().unwrap();
+    let (now, address) = (net.now(), net.endpoints.local_address(old).unwrap());
+    assert!(
+        net.control_recovery
+            .endpoint_failed(old, address, true, now)
+    );
+    let mut rows = net.send_endpoints.iter_mut();
+    rows.find(|row| row.endpoint == old).unwrap().users = 0;
+    old
+}
+
+/// Whether the receiver has not heard yet that a control endpoint failed.
+fn has_news(driver: &Scripted) -> bool {
+    driver.net.as_ref().unwrap().control_recovery.has_news()
+}
+
+/// A removal that has begun and the news of a control endpoint wait for the same slot,
+/// the only one of the ring: the removal has it first, until it has ended.
+#[test]
+fn a_removal_that_has_begun_goes_before_the_news_of_a_control_endpoint() {
     let table = [names(group(95, 4001), Some(2), group(96, 4003))];
     let (mut driver, _device) = driver_of(&table, 1);
     let leaves = subscribe_beside(&mut driver);
 
     assert_eq!(driver.remove_network_subscription(leaves), Ok(true));
     assert!(entry(&driver).removing);
-    // The SOLICIT endpoint fails while the ring still has the first command.
-    solicit_fails(&mut driver);
+    // It fails while the ring still has the first command of the removal.
+    let old = solicit_fails(&mut driver);
     pump(&mut [&mut driver], |drivers| {
         drivers[0].net.as_ref().unwrap().subscriptions.len() == 1
     });
     assert!(has_news(&driver), "the news went before the removal");
-    pump(&mut [&mut driver], |drivers| !has_news(drivers[0]));
+    pump(&mut [&mut driver], |drivers| {
+        !has_news(&*drivers[0]) && beside(&*drivers[0]).solicit != Some(old)
+    });
 }
 
-/// What the receiver was told of the SOLICIT endpoint of `stream` after the first
-/// `before` commands: each one's path, and the endpoint or that there is none.
-fn heard(driver: &Scripted, stream: i32, before: usize) -> Vec<(EndpointId, Option<EndpointId>)> {
-    let net = driver.net.as_ref().unwrap();
-    net.solicit_heard(stream).split_off(before)
-}
-
-/// The news of a SOLICIT endpoint goes to each path once, over as many cycles as the
-/// ring needs, and to every path again when it changes (karyos#1787): the commands that
-/// the receiver takes say so.
+/// News of a control endpoint that finds no room waits without an allocation: that it
+/// failed, and that another one is open. Then the receiver has it for every path.
 #[test]
-fn solicit_news_goes_on_where_the_ring_was_full() {
+fn news_of_a_control_endpoint_waits_for_room_without_an_allocation() {
     let table = [names(group(95, 4001), Some(2), group(96, 4003))];
     let (mut driver, _device) = driver_of(&table, 1);
     let _ = subscribe_beside(&mut driver);
-    let stream = STREAM + 1;
-    let paths = [beside(&driver).endpoint, beside(&driver).later[0].unwrap()];
-    let before = heard(&driver, stream, 0).len();
-    let retry = |driver: &mut Scripted, last_try_at| {
-        let mut subscriptions = driver.net.as_mut().unwrap().subscriptions.iter_mut();
-        let stays = subscriptions.find(|it| it.stream_id == stream).unwrap();
-        stays.solicit_reopen.retry.as_mut().unwrap().last_try_at = last_try_at;
-    };
-
-    // No new endpoint is due: there is only the news that the old one is gone.
-    solicit_fails(&mut driver);
-    retry(&mut driver, u64::MAX);
-    for _ in 0..2 {
+    let waits = |driver: &mut Scripted| {
         let net = driver.net.as_mut().unwrap();
-        let ((), allocations) = count_allocations(|| net.reopen_controls(0));
-        assert_eq!(allocations, 0);
-    }
-    run_for(&mut driver, Duration::from_millis(5));
-    let gone = paths.map(|path| (path, None));
-    assert_eq!(heard(&driver, stream, before), gone);
+        let _ = net.fill_receiver_ring();
+        for _ in 0..2 {
+            let now = net.now();
+            let ((), allocations) = count_allocations(|| net.recover_controls(now));
+            assert_eq!(allocations, 0);
+        }
+    };
+    let old = solicit_fails(&mut driver);
+    waits(&mut driver);
+    assert!(has_news(&driver));
+    pump(&mut [&mut driver], |drivers| !has_news(&*drivers[0]));
 
-    // The one that opens then is news for both.
-    retry(&mut driver, 0);
-    pump(&mut [&mut driver], |drivers| !has_news(drivers[0]));
-    run_for(&mut driver, Duration::from_millis(5));
-    let opened = beside(&driver).solicit;
-    assert!(opened.is_some());
-    let new = paths.map(|path| (path, opened));
-    assert_eq!(heard(&driver, stream, before), [gone, new].concat());
-}
-
-/// News that changes when only the first path has it starts again there, and the other
-/// path hears only the last of it.
-#[test]
-fn solicit_news_that_changes_starts_again() {
-    let table = [names(group(95, 4001), Some(2), group(96, 4003))];
-    let (mut driver, _device) = driver_of(&table, 1);
-    let _ = subscribe_beside(&mut driver);
-    let [first, second] = [beside(&driver).endpoint, beside(&driver).later[0].unwrap()];
-    let before = heard(&driver, STREAM + 1, 0).len();
-    solicit_fails(&mut driver);
+    // The new one works while the ring is full: nobody holds it before the news.
+    let new = |driver: &Scripted| {
+        let net = driver.net.as_ref().unwrap();
+        let mut rows = net.send_endpoints.iter();
+        rows.find(|row| row.purpose == EndpointPurpose::Solicit && row.endpoint != old)
+            .map(|row| row.endpoint)
+    };
+    pump(&mut [&mut driver], |drivers| new(&*drivers[0]).is_some());
+    let opened = new(&driver).unwrap();
     let net = driver.net.as_mut().unwrap();
-    net.reopen_controls(0);
-    net.reopen_controls(10_000_000);
-    pump(&mut [&mut driver], |drivers| !has_news(drivers[0]));
+    for _ in 0..1000 {
+        net.agents_cycle();
+        let now = net.now();
+        let (endpoints, links) = net.endpoints_mut();
+        endpoints.poll(links, now, |_| {}, |_| {});
+        if endpoints.is_active(opened) {
+            break;
+        }
+    }
+    assert!(net.endpoints.is_active(opened));
+    waits(&mut driver);
+    assert_eq!(beside(&driver).solicit, Some(old), "the news waits");
+    pump(&mut [&mut driver], |drivers| {
+        beside(&*drivers[0]).solicit == Some(opened)
+    });
     run_for(&mut driver, Duration::from_millis(5));
-    let opened = beside(&driver).solicit;
-    assert!(opened.is_some());
+    let stays = beside(&driver);
+    let paths = [stays.endpoint, stays.later[0].unwrap()];
     assert_eq!(
-        heard(&driver, STREAM + 1, before),
-        [(first, None), (first, opened), (second, opened)]
+        sends_from(&driver, STREAM + 1),
+        paths.map(|path| (path, opened))
     );
 }
 
-/// A path that joins while only some paths have the news gets the endpoint with its
-/// `AddSubscription`, and not again.
+/// A path that joins while the control endpoint is opened again waits with the
+/// others, and all of them go on from the new one (karyos#1787, ADR-0154).
 #[test]
-fn a_path_that_joins_amid_solicit_news_hears_it_once() {
-    let (mut driver, _device) = driver_of(&[], 1);
+fn a_path_that_joins_amid_a_recovery_gets_the_new_control_endpoint() {
+    let (mut driver, device) = driver_of(&[], 1);
     let later = [path(2), path(3)];
     let held = hold_first(&mut driver);
     let _ = add(&mut driver, STREAM, (path(1), &later), false, 1).unwrap();
@@ -681,62 +723,31 @@ fn a_path_that_joins_amid_solicit_news_hears_it_once() {
         net.release_send_endpoint(held);
     }
     run_for(&mut driver, Duration::from_millis(5));
-    let [first, second] = [entry(&driver).endpoint, entry(&driver).later[0].unwrap()];
-    let before = heard(&driver, STREAM, 0).len();
 
-    // The new endpoint opens, and the first path has the news of it.
-    let net = driver.net.as_mut().unwrap();
-    let solicit = net.subscriptions[0].solicit.take().unwrap();
-    net.subscriptions[0].solicit_reopen.failed(0);
-    net.release_send_endpoint(solicit);
-    net.reopen_controls(10_000_000);
-    net.receiver_cycle(10_000_000);
-    let opened = entry(&driver).solicit;
-    assert!(opened.is_some());
-    assert_eq!(heard(&driver, STREAM, before), [(first, opened)]);
-
-    // The third path is admitted before the second one is told.
-    retry(&mut driver);
-    let third = entry(&driver).later[1].unwrap();
-    assert!(entry(&driver).solicit_reopen.retry.is_some());
+    let old = entry(&driver).solicit.unwrap();
+    fail_for_good(&mut driver, &device, old);
+    device.lock().unwrap().busy = Some((Call::Open, Err(FAULT)));
+    run_for(&mut driver, Duration::from_millis(5));
+    due(&mut driver);
     pump(&mut [&mut driver], |drivers| {
-        entry(&*drivers[0]).solicit_reopen.retry.is_none()
+        entry(&*drivers[0]).later[1].is_some()
     });
     run_for(&mut driver, Duration::from_millis(5));
-    assert_eq!(entry(&driver).solicit, opened);
-    assert_eq!(
-        heard(&driver, STREAM, before),
-        [(first, opened), (third, opened), (second, opened)]
-    );
-}
+    let paths = [
+        entry(&driver).endpoint,
+        entry(&driver).later[0].unwrap(),
+        entry(&driver).later[1].unwrap(),
+    ];
+    assert_eq!(sends_from(&driver, STREAM), paths.map(|path| (path, old)));
 
-/// A removal that has not begun gets its room beside such news: that of a caller who
-/// asks again, and that of a client, which the driver asks again.
-#[test]
-fn a_removal_begins_beside_solicit_news() {
-    let table = [names(group(95, 4001), Some(2), group(96, 4003))];
-    for by_client in [false, true] {
-        let (mut driver, _device) = driver_of(&table, 1);
-        let leaves = subscribe_beside(&mut driver);
-        solicit_fails(&mut driver);
-        let net = driver.net.as_mut().unwrap();
-        net.reopen_controls(0);
-        if by_client {
-            net.remove_subscription_later(leaves);
-            assert_eq!(net.pending_unsubscribes(), 1);
-        } else {
-            let refused = driver.remove_network_subscription(leaves);
-            assert_eq!(refused, Err(DriverError::NetworkBusy));
-            pump(&mut [&mut driver], |drivers| {
-                drivers[0].remove_network_subscription(leaves) == Ok(true)
-            });
-        }
-        pump(&mut [&mut driver], |drivers| {
-            let net = drivers[0].net.as_ref().unwrap();
-            net.subscriptions.len() == 1 && net.pending_unsubscribes() == 0
-        });
-        pump(&mut [&mut driver], |drivers| !has_news(drivers[0]));
-    }
+    device.lock().unwrap().busy = None;
+    pump(&mut [&mut driver], |drivers| {
+        entry(&*drivers[0]).solicit != Some(old)
+    });
+    run_for(&mut driver, Duration::from_millis(5));
+    let new = entry(&driver).solicit.unwrap();
+    assert_eq!(sends_from(&driver, STREAM), paths.map(|path| (path, new)));
+    assert_eq!(driver.network_control_recoveries().recovered, 1);
 }
 
 /// A ring that takes nothing of a removal leaves the subscription as it was: its

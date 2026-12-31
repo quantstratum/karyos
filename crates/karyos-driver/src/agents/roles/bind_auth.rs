@@ -560,9 +560,9 @@ impl<T: StreamTerms> SenderRole<T> {
 
 #[cfg(test)]
 impl<T: StreamTerms> ReceiverRole<T> {
-    /// What the receiver was told of SOLICIT endpoints, in order (tests).
-    pub(crate) fn solicit_heard(&self) -> &[(EndpointId, i32, Option<EndpointId>)] {
-        &self.solicit_heard
+    /// The control endpoint of each subscription key that has one (tests).
+    pub(crate) fn solicit_from(&self) -> &[(EndpointId, i32, EndpointId)] {
+        &self.solicit_from
     }
 
     /// The local authenticated publication aliases bound (tests).

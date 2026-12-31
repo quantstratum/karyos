@@ -6302,6 +6302,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.record_moved_endpoints();
         self.record_paths_not_apart();
         self.record_failed_endpoints();
+        self.record_control_recoveries();
         self.record_network_end(served.1);
         served
     }
@@ -7193,6 +7194,40 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 &mut self.counters,
                 crate::diagnostics::ErrorCode::EndpointFailed,
                 [u64::from(endpoint), 0],
+                &message,
+            );
+        }
+    }
+
+    /// Records in the error log how each recovery of a control endpoint ended
+    /// (ADR-0154 decision 6).
+    fn record_control_recoveries(&mut self) {
+        while let Some(outcome) = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::pop_control_outcome)
+        {
+            let (endpoint, address) = (outcome.failed.0, outcome.address);
+            let (result, message) = match outcome.result {
+                Ok(new) => (
+                    1,
+                    format!(
+                        "control endpoint {endpoint} works again at {address}, as endpoint {}",
+                        new.0
+                    ),
+                ),
+                Err(images) => (
+                    2,
+                    format!(
+                        "control endpoint {endpoint} did not come back at {address}: {images} \
+                         images ended; new ones use another port"
+                    ),
+                ),
+            };
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::ControlEndpointRecovery,
+                [u64::from(endpoint), result],
                 &message,
             );
         }

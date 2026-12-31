@@ -2556,6 +2556,7 @@ fn a_receiver_originated_outgoing_control_sends_while_purging_a_closed_publicati
                 identity: None,
                 conflated: None,
                 solicit_from: None,
+                declared_paths: false,
                 register_at: None,
                 path_skew: None,
             });
