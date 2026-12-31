@@ -320,6 +320,15 @@ impl Wait {
         }
     }
 
+    /// The wait for an address in use after a try at `now`, `before` being the one so
+    /// far. One for an interface does not count.
+    fn in_use(before: Option<Self>, now: u64) -> Self {
+        match before {
+            Some(before) if !before.gone => before.again(now),
+            _ => Self::first(now),
+        }
+    }
+
     /// The wait for an interface after a try at `now`, `before` being the one so far.
     fn gone(before: Option<Self>, now: u64) -> Self {
         let pause = before
@@ -2096,12 +2105,10 @@ impl<B: Backend> Endpoints<B> {
                 self.backend.reopen(&mut entry.endpoint, &request)
             }
             Err(error) if error.address_in_use() => {
-                let wait = if let Some(before) = waited.filter(|before| !before.gone) {
-                    before.again(now)
-                } else {
+                if waited.is_none_or(|before| before.gone) {
                     self.counters.bump(|c| &mut c.reopens_waited);
-                    Wait::first(now)
-                };
+                }
+                let wait = Wait::in_use(waited, now);
                 // Only a try that failed at the bound or after it ends the
                 // wait, however long the driver was not polled before.
                 if wait.waited >= REOPEN_BOUND {

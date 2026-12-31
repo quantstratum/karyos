@@ -2067,3 +2067,24 @@ fn reopened_with_the_scope(wanted: u32, reported: u32) {
             .all(|config| config.group_tx == request.group_tx)
     );
 }
+
+/// A wait for an interface has no bound, and its pause doubles up to a second. If the
+/// address is in use after it, that wait begins anew, with its own bound.
+#[test]
+fn an_address_in_use_after_a_missing_interface_has_its_whole_wait() {
+    let mut now = 0;
+    let mut wait = Wait::gone(None, now);
+    for _ in 0..20 {
+        assert_eq!((wait.gone, wait.waited), (true, 0));
+        now += wait.pause;
+        wait = Wait::gone(Some(wait), now);
+    }
+    assert_eq!(wait.pause, GONE_PAUSE_MAX);
+    now += wait.pause;
+    let begins = Wait::in_use(Some(wait), now);
+    assert_eq!((begins.gone, begins.waited), (false, 0));
+    assert_eq!(begins.pause, REOPEN_PAUSE_MIN);
+    now += begins.pause;
+    let goes_on = Wait::in_use(Some(begins), now);
+    assert_eq!(goes_on.waited, REOPEN_PAUSE_MIN);
+}

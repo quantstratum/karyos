@@ -10,7 +10,7 @@ use super::control_reopen::{FAULT, Knobs, Scripted, fail_for_good, run_for, scri
 use super::path_sockets::{driver_with_room, unnamed};
 use super::refused_paths::{add, group, on, path, path_to};
 use super::*;
-use crate::agents::path_health::Fault;
+use crate::agents::path_health::{Fault, Heard, Replies};
 use crate::capabilities::{PATHS_IN_FALLBACK_LABEL, PATHS_WITHOUT_REPLIES_LABEL};
 use crate::diagnostics::ErrorCode;
 use crate::net::RecordText;
@@ -307,6 +307,21 @@ fn a_path_waits_for_an_address_after_a_move() {
     let role = driver.net.as_mut().unwrap().receiver_role().unwrap();
     assert!(role.waits_for_control((receive, STREAM)));
 
+    // Refused for another reason it does as every path: the receive endpoint serves.
+    device.lock().unwrap().busy = Some((Call::Open, Err(FAULT)));
+    let refused = NoPathSocket::Refused { errno: Some(5) };
+    let on_receive = PathControls::ReceiveEndpoint(refused);
+    pump(&mut [&mut driver], |drivers| {
+        of(&*drivers[0]) == [on_receive, other]
+    });
+    run_for(&mut driver, Duration::from_millis(5));
+    let role = driver.net.as_mut().unwrap().receiver_role().unwrap();
+    assert!(!role.waits_for_control((receive, STREAM)));
+    device.lock().unwrap().busy = None;
+    pump(&mut [&mut driver], |drivers| {
+        of(&*drivers[0]) == [waits, other]
+    });
+
     device.lock().unwrap().bare = None;
     let back = [PathControls::Interface(8), other];
     pump(&mut [&mut driver], |drivers| of(&*drivers[0]) == back);
@@ -350,4 +365,48 @@ fn a_long_record_is_cut() {
     assert_eq!(text.as_str().len(), 511);
     assert!(long.starts_with(text.as_str()));
     assert_eq!(RecordText::of("short").as_str(), "short");
+}
+
+/// The socket of a path is lost for good. While none can be opened the path sends from
+/// its receive endpoint, and is shown so. One that names no address, on an interface that
+/// has none, goes on waiting.
+#[test]
+fn a_path_whose_socket_is_lost_uses_its_receive_endpoint() {
+    let no_address = OpenError::InvalidConfig {
+        field: "device",
+        value: 9,
+    };
+    for (refusal, waits) in [(FAULT, false), (no_address, true)] {
+        let mut backend = Local::new();
+        backend.isolates = true;
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        backend.device.lock().unwrap().interfaces = vec![(any, 9), (on(2), 2)];
+        let mut config = config(ThreadingMode::Shared);
+        let agents = &mut config.network.as_mut().unwrap().agents;
+        agents.image_liveness_timeout = 200_000_000;
+        let (mut driver, device) = scripted_on(backend, config);
+        let handle = add(&mut driver, STREAM, (unnamed(), &[path(2)]), false, 1).unwrap();
+        run_for(&mut driver, Duration::from_millis(5));
+        let entry = &driver.net.as_ref().unwrap().subscriptions[0];
+        let (receive, old) = (entry.endpoint, entry.sockets[0].endpoint.unwrap());
+        fail_for_good(&mut driver, &device, old);
+        device.lock().unwrap().busy = Some((Call::Open, Err(refusal)));
+        pump(&mut [&mut driver], |drivers| {
+            drivers[0].network_control_recoveries().failed == 1
+        });
+        run_for(&mut driver, Duration::from_millis(50));
+        let role = driver.net.as_mut().unwrap().receiver_role().unwrap();
+        assert_eq!(role.waits_for_control((receive, STREAM)), waits);
+
+        // An image that the receiver has there then.
+        let entry = &driver.net.as_ref().unwrap().subscriptions[0];
+        let mut heard = Heard::default();
+        heard.add(Replies::default(), true);
+        let cells = entry.states.cells[0].as_ref().unwrap();
+        cells.tell(&heard, |_| false);
+        let state = driver.network_path_states(&handle)[0];
+        let refused = NoPathSocket::Refused { errno: None };
+        assert_eq!(state.controls, PathControls::ReceiveEndpoint(refused));
+        assert!(state.recovering && state.in_fallback());
+    }
 }

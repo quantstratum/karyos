@@ -55,7 +55,11 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// endpoint (tests).
     #[cfg(test)]
     pub(crate) fn waits_for_control(&self, of: (EndpointId, i32)) -> bool {
+        let waits = super::control_source::Waiting::Next;
         self.declared.iter().any(|held| held.of == of && held.waits)
+            || self.solicit_from.iter().any(|(endpoint, stream, from)| {
+                (*endpoint, *stream) == of && self.failed_controls.contains(&(*from, waits))
+            })
     }
 
     /// What the conductor reads of the declared path `of` (tests).
