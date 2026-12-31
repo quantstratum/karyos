@@ -864,6 +864,211 @@ fn an_open_request_ends_with_its_answer_once_another_receiver_id_has_the_image()
     assert_eq!(rig.agents.receiver.role.image_receiver_ids(), [77]);
 }
 
+/// The image of an authenticated unicast channel has one path, whatever is
+/// subscribed at another endpoint (karyos#1776): at one of a multicast group,
+/// of the same receiver id, the publication's announcement and its answer to
+/// an open request are refused and counted.
+#[test]
+fn a_unicast_image_has_no_path_at_an_endpoint_of_a_group() {
+    let (mut rig, _b, _channel) = authenticated_rig();
+    rig.agents.receiver.role.hold_setup(true);
+    let nothing = SetupAnnounce {
+        alias: Alias {
+            stream_id: 99,
+            ..alias()
+        },
+        identity: identity(),
+        term: term(65_536),
+        lane_count: 2,
+    };
+    let setup = Setup {
+        identity: Some(identity_77(0)),
+        reliable: true,
+        ..Setup::default()
+    };
+    let second = rig.second_path(&setup, nothing, None);
+    let sender = group(22, 6);
+    let auth = SubscriptionAuth::new(second, alias(), &sender, &pairwise(10, 6), 77);
+    let role = &mut rig.agents.receiver.role;
+    role.authenticate_subscription(auth.unwrap());
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    inject(&mut rig, second, source, &data_of(&sender, identity()));
+    let asked = solicits(&rig, second);
+    assert_eq!(asked.len(), 1);
+
+    rig.agents.receiver.role.hold_setup(false);
+    let slot = established(&mut rig);
+    let refused = |rig: &Rig| rig.agents.receiver.counters().setup_second_path;
+    let posted = |rig: &Rig| rig.agents.receiver.role.posted_challenges().len();
+    let before = posted(&rig);
+    inject(
+        &mut rig,
+        second,
+        source,
+        &setup_sealed(&sender, &announce()),
+    );
+    assert_eq!((refused(&rig), posted(&rig)), (1, before));
+    let answer = setup_sealed(&sender, &auth_mc_answer(asked[0], 0));
+    inject(&mut rig, second, source, &answer);
+    assert_eq!((refused(&rig), posted(&rig)), (2, before));
+    assert_eq!(rig.agents.receiver.role.live_paths(slot), 1);
+    assert_eq!(rig.agents.receiver.counters().paths_bound, 0);
+}
+
+/// An authenticated unicast channel, and an endpoint of a group with the same
+/// pairwise key or with another one. Nothing is being set up yet, and the
+/// publisher is silent.
+fn beside_a_group(same: bool) -> (Rig, EndpointId, Vec<u8>) {
+    let (mut rig, _b, _channel) = authenticated_rig();
+    rig.agents.receiver.role.hold_setup(true);
+    rig.sender_stopped = true;
+    let nothing = SetupAnnounce {
+        alias: Alias {
+            stream_id: 99,
+            ..alias()
+        },
+        identity: identity(),
+        term: term(65_536),
+        lane_count: 2,
+    };
+    let setup = Setup {
+        identity: Some(identity_77(0)),
+        reliable: true,
+        ..Setup::default()
+    };
+    let second = rig.second_path(&setup, nothing, None);
+    // A challenge from before is over.
+    for _ in 0..1_500 {
+        rig.round(true);
+    }
+    let (sender, pairwise) = if same {
+        (group(21, 5), auth_keys(77).1)
+    } else {
+        (group(22, 6), pairwise(10, 6))
+    };
+    let auth = SubscriptionAuth::new(second, alias(), &sender, &pairwise, 77);
+    let role = &mut rig.agents.receiver.role;
+    role.authenticate_subscription(auth.unwrap());
+    (rig, second, data_of(&sender, identity()))
+}
+
+/// The SOLICITs counted as held back or refused beside an image with one
+/// path.
+fn held_back(rig: &Rig) -> u64 {
+    rig.agents.receiver.counters().setup_second_path
+}
+
+const ELSEWHERE: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 9, 9)),
+    40_001,
+);
+
+/// While a unicast image lives, an endpoint of a group with the same pairwise
+/// key asks for no setup on that alias (karyos#1776): neither for data that
+/// comes, counted once in a holdoff, nor again for a request that was open
+/// before. Once the image has ended it asks. With another pairwise key it
+/// asks as before.
+#[test]
+fn an_endpoint_of_a_group_asks_for_no_setup_beside_a_unicast_image() {
+    for same in [true, false] {
+        let (mut rig, second, data) = beside_a_group(same);
+        inject(&mut rig, second, ELSEWHERE, &data);
+        assert_eq!(solicits(&rig, second).len(), 1, "no image yet");
+
+        rig.agents.receiver.role.hold_setup(false);
+        rig.sender_stopped = false;
+        let slot = established(&mut rig);
+        let open = solicits(&rig, second).len();
+        for _ in 0..3_000 {
+            rig.round(true);
+        }
+        let retried = solicits(&rig, second).len();
+        assert_eq!(retried > open, !same, "{open} and {retried}");
+        let before = held_back(&rig);
+        for _ in 0..100 {
+            inject(&mut rig, second, ELSEWHERE, &data);
+        }
+        assert_eq!(solicits(&rig, second).len() > retried, !same);
+        assert_eq!(held_back(&rig) - before, u64::from(same));
+        assert!(rig.agents.receiver.role.has_image(slot));
+
+        rig.sender_stopped = true;
+        let mut rounds = 0;
+        while rig.agents.receiver.role.has_image(slot) {
+            rig.round(true);
+            rounds += 1;
+            assert!(rounds < 20_000, "the image never ended");
+        }
+        let ended = solicits(&rig, second).len();
+        for _ in 0..30 {
+            if solicits(&rig, second).len() > ended {
+                break;
+            }
+            for _ in 0..1_000 {
+                rig.round(true);
+            }
+            inject(&mut rig, second, ELSEWHERE, &data);
+        }
+        assert!(solicits(&rig, second).len() > ended, "it asks again");
+    }
+}
+
+/// Data that comes while a unicast image is being set up asks for no setup at
+/// an endpoint of a group (karyos#1776), and the next that comes once that
+/// setup is over does, however soon.
+#[test]
+fn an_endpoint_of_a_group_asks_as_soon_as_a_unicast_setup_is_over() {
+    let (mut rig, second, data) = beside_a_group(true);
+    let posted = rig.agents.receiver.role.posted_challenges().len();
+    rig.sender_stopped = false;
+    rig.until(true, |rig| {
+        rig.agents.receiver.role.posted_challenges().len() > posted
+    });
+    rig.sender_stopped = true;
+    for _ in 0..800 {
+        rig.round(true);
+    }
+    let before = held_back(&rig);
+    for _ in 0..10 {
+        inject(&mut rig, second, ELSEWHERE, &data);
+    }
+    assert_eq!(solicits(&rig, second).len(), 0, "it is held back");
+    assert_eq!(held_back(&rig) - before, 1);
+    for _ in 0..300 {
+        rig.round(true);
+    }
+    inject(&mut rig, second, ELSEWHERE, &data);
+    assert_eq!(solicits(&rig, second).len(), 1, "the setup is over");
+}
+
+/// While a unicast image is only being set up, a request that was open before
+/// waits (karyos#1776), and is sent again once that setup is over without an
+/// image.
+#[test]
+fn a_request_of_a_group_waits_for_a_unicast_setup() {
+    let (mut rig, second, data) = beside_a_group(true);
+    inject(&mut rig, second, ELSEWHERE, &data);
+    assert_eq!(solicits(&rig, second).len(), 1);
+    // The unicast channel is challenged, and the answer never comes.
+    let posted = rig.agents.receiver.role.posted_challenges().len();
+    rig.sender_stopped = false;
+    rig.until(true, |rig| {
+        rig.agents.receiver.role.posted_challenges().len() > posted
+    });
+    rig.sender_stopped = true;
+    for _ in 0..800 {
+        rig.round(true);
+    }
+    assert_eq!(solicits(&rig, second).len(), 1, "it waits");
+    assert!(held_back(&rig) > 0);
+    for _ in 0..1_000 {
+        rig.round(true);
+    }
+    assert!(solicits(&rig, second).len() > 1, "it goes on");
+    let sessions = rig.agents.receiver.role.session_counters();
+    assert_eq!(sessions.solicits_withdrawn, 0);
+}
+
 /// A request for a new incarnation of a publisher goes on while another
 /// receiver id has its image of the old one, on the same alias and under the
 /// same key (karyos#1776): the answer names the new one, and is accepted.

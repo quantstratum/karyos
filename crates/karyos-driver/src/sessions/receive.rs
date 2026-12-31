@@ -34,10 +34,10 @@
 //!   parameters and lane count and a free path, the announcement gets a
 //!   path challenge, whose answer binds the path in [`super::paths`]
 //!   ([`AnswerOutcome::PathBound`]) and creates no image; otherwise it is
-//!   refused. The quarantine and this uniqueness are checked at the
-//!   announcement and again at the answer and at `ImageReady`, so a
-//!   challenge created before a retirement or before another key bound the
-//!   identity never installs it.
+//!   refused. An authenticated unicast image has one path. The quarantine
+//!   and this uniqueness are checked at the announcement and again at the
+//!   answer and at `ImageReady`, so a challenge created before a retirement
+//!   or before another key bound the identity never installs it.
 //! - **Retirement.** The binding goes at once; the full identity stays
 //!   quarantined for `alias_quarantine`, and the slot stays charged until
 //!   both the quarantine has passed and the conductor reclaimed the
@@ -354,6 +354,9 @@ pub enum Ignored {
     PathsFull,
     /// A later path's answer was refused by the path bindings (RP-1).
     PathRefused,
+    /// The identity is active under another key, and its image has one path
+    /// (authenticated unicast).
+    SinglePath,
     /// The control's alias differs from the key's.
     AliasMismatch,
     /// The challenge was sent less than `challenge_resend_interval` ago.
@@ -460,6 +463,13 @@ pub(crate) enum BootId {
     Kept([u64; 2]),
 }
 
+impl BootId {
+    /// Whether it is of authenticated unicast, whose image has one path.
+    fn single(self) -> bool {
+        matches!(self, Self::Window | Self::Given(_))
+    }
+}
+
 /// A slot's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -474,6 +484,8 @@ enum State {
         /// The boot id of every CHALLENGE of the entry, and of its image.
         boot_id: [u64; 2],
         nonce: [u64; 2],
+        /// It is of authenticated unicast, whose image has one path.
+        single: bool,
         created_at: u64,
         /// When this challenge was last handed out for sending.
         last_sent: u64,
@@ -495,9 +507,8 @@ enum State {
         key: BindingKey,
         /// The boot id of every SOLICIT of the entry, and of its image.
         boot_id: [u64; 2],
-        /// It is one of multicast, kept for its publication: no other
-        /// establishment takes it over.
-        kept: bool,
+        /// It is of authenticated unicast, whose image has one path.
+        single: bool,
         /// The nonce of every SOLICIT of the entry, its retries included.
         nonce: [u64; 2],
         /// The first SOLICIT: `solicit_retry_window` runs from here.
@@ -518,6 +529,9 @@ enum State {
         boot_id: [u64; 2],
         /// The nonce it was established with.
         nonce: [u64; 2],
+        /// It is of authenticated unicast: it has the path it was
+        /// established on, and no other.
+        single: bool,
     },
     /// Retired: the identity is quarantined; the storage may still be held.
     Retired {
@@ -820,7 +834,8 @@ impl ReceiveSessions {
     }
 
     /// The boot id and nonce the active image at `slot` was established
-    /// with.
+    /// with (tests).
+    #[cfg(test)]
     fn image_pair(&self, slot: SlotRef) -> Option<([u64; 2], [u64; 2])> {
         match self.get(slot)?.state {
             State::Active { boot_id, nonce, .. } => Some((boot_id, nonce)),
@@ -829,13 +844,12 @@ impl ReceiveSessions {
     }
 
     /// The boot id and nonce of a new entry of `key`, for the publication
-    /// `identity` if it is known; a path of the image `path_of`, if any.
+    /// `identity` if it is known.
     /// `None` when a number could not be drawn: nothing is then sent.
     fn pair(
         &self,
         key: &BindingKey,
         identity: Option<&Identity>,
-        path_of: Option<SlotRef>,
         own: BootId,
         now: u64,
         nonces: &mut impl NonceSource,
@@ -873,15 +887,8 @@ impl ReceiveSessions {
             BootId::Given(id) => Some(id),
             BootId::Window => None,
         };
-        // One association, one pair: that of its image, or of its open
-        // window, whatever path it began on. A registered boot id is never
-        // left for another one.
-        if let Some(held) = path_of
-            .and_then(|image| self.image_pair(image))
-            .filter(|(held, _)| id.is_none_or(|id| *held == id))
-        {
-            return Some(held);
-        }
+        // One window, one pair. A registered boot id is never left for
+        // another one.
         if let Some(held) = self.open_pair(key, identity, id, now) {
             return Some(held);
         }
@@ -941,7 +948,7 @@ impl ReceiveSessions {
             State::Solicited {
                 key: held,
                 boot_id,
-                kept: false,
+                single: true,
                 nonce,
                 created_at,
                 last_sent,
@@ -1106,12 +1113,15 @@ impl ReceiveSessions {
     /// What an announcement of `identity` from `key` may become while the
     /// identity is held under another key (RP-1): nothing held, a later
     /// path of the active image with its term parameters and lane count
-    /// and a free path, or a refusal.
+    /// and a free path, or a refusal. An image of authenticated unicast has
+    /// one path, and an announcement of that class (`single`) becomes no
+    /// path of another image.
     fn path_target(
         &self,
         key: &BindingKey,
         announce: &SetupAnnounce,
         now: u64,
+        single: bool,
     ) -> Result<Option<SlotRef>, Ignored> {
         let identity = &announce.identity;
         if self.pending_elsewhere(identity, key) {
@@ -1132,7 +1142,9 @@ impl ReceiveSessions {
             Some((held, term, lanes, room))
                 if held == *identity && term == announce.term && lanes == announce.lane_count =>
             {
-                if room {
+                if single || self.has_one_path(image) {
+                    Err(Ignored::SinglePath)
+                } else if room {
                     Ok(Some(image))
                 } else {
                     Err(Ignored::PathsFull)
@@ -1140,6 +1152,38 @@ impl ReceiveSessions {
             }
             _ => Err(Ignored::DuplicateIdentity),
         }
+    }
+
+    /// Whether the active image at `slot` has the one path it was
+    /// established on: authenticated unicast.
+    fn has_one_path(&self, slot: SlotRef) -> bool {
+        self.get(slot)
+            .is_some_and(|slot| matches!(slot.state, State::Active { single: true, .. }))
+    }
+
+    /// The key of each image of `alias` that has one path, and of each such
+    /// image being set up at `now`; whether it is installed.
+    pub(crate) fn one_path_keys(
+        &self,
+        alias: Alias,
+        now: u64,
+    ) -> impl Iterator<Item = (BindingKey, bool)> {
+        let timeout = self.config.setup_challenge_timeout;
+        self.slots.iter().filter_map(move |slot| match slot.state {
+            State::Active {
+                key, single: true, ..
+            } if key.alias == alias => Some((key, true)),
+            State::Challenged {
+                key,
+                single: true,
+                created_at,
+                answered,
+                ..
+            } if key.alias == alias && (answered || age_ns(now, created_at) < timeout) => {
+                Some((key, false))
+            }
+            _ => None,
+        })
     }
 
     fn pending(&self, source: Option<SocketAddr>) -> usize {
@@ -1474,6 +1518,22 @@ impl ReceiveSessions {
         }
     }
 
+    /// `key`'s retry was held back at `now`: not an attempt; it is due again
+    /// after the same wait, within the retry window.
+    pub(crate) fn solicit_held(&mut self, key: &BindingKey, now: u64) {
+        for slot in &mut self.slots {
+            if let State::Solicited {
+                key: held,
+                last_sent,
+                ..
+            } = &mut slot.state
+                && held == key
+            {
+                *last_sent = now;
+            }
+        }
+    }
+
     /// DATA, PAD, ABORTED or a heartbeat from `key`, a key with no binding,
     /// on a subscribed stream, at `now` (network-control-schemas.md §6.3):
     /// a solicit entry and one SOLICIT, unless the key is bound, has a
@@ -1490,6 +1550,50 @@ impl ReceiveSessions {
         self.solicit_with(key, now, nonces, BootId::Process)
     }
 
+    /// Whether a SOLICIT for `key` may go out at `now` under a boot id of
+    /// `own`, or why not. Changes nothing.
+    pub(crate) fn may_solicit(
+        &self,
+        key: &BindingKey,
+        now: u64,
+        own: BootId,
+    ) -> Result<(), Ignored> {
+        if self.lookup(key).is_some() || self.paths.lookup(*key).is_some() {
+            return Err(Ignored::KeyBound);
+        }
+        let pending = self.slots.iter().any(|slot| {
+            matches!(slot.state,
+                State::Challenged { key: held, .. } | State::Solicited { key: held, .. }
+                    if held == *key)
+        });
+        if pending {
+            return Err(Ignored::EntryPending);
+        }
+        // While the last image of its alias is quarantined the answer would
+        // be refused: nothing is asked until then.
+        if own != BootId::Process && self.alias_quarantined(key.alias, now) {
+            return Err(Ignored::Quarantined);
+        }
+        // The image of its alias, or the one being set up, has one path: its
+        // publication is asked nowhere else.
+        if own.single() && self.one_path_keys(key.alias, now).next().is_some() {
+            return Err(Ignored::SinglePath);
+        }
+        match self.held_off(key, now) {
+            (true, _) => return Err(Ignored::SolicitHoldoff),
+            (false, true) => return Err(Ignored::HoldoffFull),
+            (false, false) => {}
+        }
+        // DATA comes at line rate: no sweep here, whose scan is not bounded
+        // by what it frees. The timer duty frees expired entries.
+        if self.pending(None) >= self.config.max_pending_challenges
+            || self.pending(Some(key.source)) >= self.config.max_pending_per_source
+        {
+            return Err(Ignored::ChallengeCapacity);
+        }
+        Ok(())
+    }
+
     /// [`ReceiveSessions::solicit`], whose entry has the boot id
     /// `own` says (see [`ReceiveSessions::announce_with`]).
     pub(crate) fn solicit_with(
@@ -1499,45 +1603,20 @@ impl ReceiveSessions {
         nonces: &mut impl NonceSource,
         own: BootId,
     ) -> SolicitOutcome {
-        if self.lookup(&key).is_some() || self.paths.lookup(key).is_some() {
-            return SolicitOutcome::Dropped(self.ignore(Ignored::KeyBound));
-        }
-        let pending = self.slots.iter().any(|slot| {
-            matches!(slot.state,
-                State::Challenged { key: held, .. } | State::Solicited { key: held, .. }
-                    if held == key)
-        });
-        if pending {
-            return SolicitOutcome::Dropped(self.ignore(Ignored::EntryPending));
-        }
-        // While the last image of its alias is quarantined the answer would
-        // be refused: nothing is asked until then.
-        if own != BootId::Process && self.alias_quarantined(key.alias, now) {
-            return SolicitOutcome::Dropped(self.ignore(Ignored::Quarantined));
-        }
-        match self.held_off(&key, now) {
-            (true, _) => return SolicitOutcome::Dropped(self.ignore(Ignored::SolicitHoldoff)),
-            (false, true) => return SolicitOutcome::Dropped(self.ignore(Ignored::HoldoffFull)),
-            (false, false) => {}
-        }
-        // DATA comes at line rate: no sweep here, whose scan is not bounded
-        // by what it frees. The timer duty frees expired entries.
-        if self.pending(None) >= self.config.max_pending_challenges
-            || self.pending(Some(key.source)) >= self.config.max_pending_per_source
-        {
-            return SolicitOutcome::Dropped(self.ignore(Ignored::ChallengeCapacity));
+        if let Err(reason) = self.may_solicit(&key, now, own) {
+            return SolicitOutcome::Dropped(self.ignore(reason));
         }
         let Some(index) = self.slots.iter().position(|slot| slot.state == State::Free) else {
             return SolicitOutcome::Dropped(self.ignore(Ignored::TableFull));
         };
-        let Some((boot_id, nonce)) = self.pair(&key, None, None, own, now, nonces) else {
+        let Some((boot_id, nonce)) = self.pair(&key, None, own, now, nonces) else {
             return SolicitOutcome::Dropped(self.no_nonce());
         };
         if let Some(slot) = self.slots.get_mut(index) {
             slot.state = State::Solicited {
                 key,
                 boot_id,
-                kept: matches!(own, BootId::Kept(_) | BootId::Fresh),
+                single: own.single(),
                 nonce,
                 created_at: now,
                 last_sent: now,
@@ -1654,7 +1733,7 @@ impl ReceiveSessions {
             }
             renewed
         } else {
-            match self.path_target(&key, announce, now) {
+            match self.path_target(&key, announce, now, own.single()) {
                 Ok(path_of) => path_of,
                 Err(reason) => return AnnounceOutcome::Dropped(self.ignore(reason)),
             }
@@ -1722,7 +1801,7 @@ impl ReceiveSessions {
                     }
                     // Replace: a fresh nonce makes the old answer unusable.
                     let Some((boot_id, fresh)) =
-                        self.pair(&key, Some(&announce.identity), path_of, own, now, nonces)
+                        self.pair(&key, Some(&announce.identity), own, now, nonces)
                     else {
                         return AnnounceOutcome::Dropped(self.no_nonce());
                     };
@@ -1734,6 +1813,7 @@ impl ReceiveSessions {
                             lane_count: announce.lane_count,
                             boot_id,
                             nonce: fresh,
+                            single: own.single(),
                             created_at: now,
                             last_sent: now,
                             answered: false,
@@ -1755,7 +1835,7 @@ impl ReceiveSessions {
                 // replaces the entry, whose nonce stops matching.
                 State::Solicited { .. } => {
                     let Some((boot_id, fresh)) =
-                        self.pair(&key, Some(&announce.identity), path_of, own, now, nonces)
+                        self.pair(&key, Some(&announce.identity), own, now, nonces)
                     else {
                         return AnnounceOutcome::Dropped(self.no_nonce());
                     };
@@ -1767,6 +1847,7 @@ impl ReceiveSessions {
                             lane_count: announce.lane_count,
                             boot_id,
                             nonce: fresh,
+                            single: own.single(),
                             created_at: now,
                             last_sent: now,
                             answered: false,
@@ -1804,8 +1885,7 @@ impl ReceiveSessions {
         let Some(index) = self.slots.iter().position(|slot| slot.state == State::Free) else {
             return AnnounceOutcome::Dropped(self.ignore(Ignored::TableFull));
         };
-        let Some((boot_id, nonce)) =
-            self.pair(&key, Some(&announce.identity), path_of, own, now, nonces)
+        let Some((boot_id, nonce)) = self.pair(&key, Some(&announce.identity), own, now, nonces)
         else {
             return AnnounceOutcome::Dropped(self.no_nonce());
         };
@@ -1817,6 +1897,7 @@ impl ReceiveSessions {
                 lane_count: announce.lane_count,
                 boot_id,
                 nonce,
+                single: own.single(),
                 created_at: now,
                 last_sent: now,
                 answered: false,
@@ -1983,7 +2064,8 @@ impl ReceiveSessions {
     /// from the answer. A quarantined or duplicate identity consumes the
     /// entry, binds nothing and starts the holdoff. An identity active
     /// under another key binds a later path of that image (RP-1), as a
-    /// challenged later path does; otherwise the entry becomes an answered
+    /// challenged later path does, or none if the image is of authenticated
+    /// unicast, which has one; otherwise the entry becomes an answered
     /// challenge and the image is created as for an announcement.
     #[expect(
         clippy::too_many_arguments,
@@ -2014,6 +2096,7 @@ impl ReceiveSessions {
         if over {
             return AnswerOutcome::Dropped(self.ignore(Ignored::Expired));
         }
+        let single = matches!(slot.state, State::Solicited { single: true, .. });
         let identity = answer.identity;
         let consumed = |table: &mut Self, reason| {
             if let Some(entry) = table.slots.get_mut(index) {
@@ -2036,6 +2119,9 @@ impl ReceiveSessions {
             });
             if !same {
                 return consumed(self, Ignored::DuplicateIdentity);
+            }
+            if single || self.has_one_path(image) {
+                return consumed(self, Ignored::SinglePath);
             }
             let outcome = self.answer_path(index, image, key, answer, now, lost);
             match outcome {
@@ -2067,6 +2153,7 @@ impl ReceiveSessions {
                 lane_count: answer.joins.count(),
                 boot_id,
                 nonce,
+                single,
                 created_at,
                 last_sent: created_at,
                 answered: true,
@@ -2155,6 +2242,7 @@ impl ReceiveSessions {
             term,
             boot_id,
             nonce,
+            single,
             created_at,
             answered: true,
             joins,
@@ -2194,6 +2282,7 @@ impl ReceiveSessions {
             identity,
             boot_id,
             nonce,
+            single,
         };
         self.counters.bump(|c| &mut c.installed);
         let installed = SlotRef {
