@@ -7839,6 +7839,7 @@ fn a_plain_send_never_overtakes_a_waiting_control() {
     );
 }
 
+mod member_bindings;
 mod registration;
 mod send_order;
 

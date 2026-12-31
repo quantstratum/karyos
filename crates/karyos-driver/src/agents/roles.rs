@@ -2615,6 +2615,12 @@ impl MembershipTiming {
         config.receiver_timeout = self.receiver_timeout;
         config.pause_timeout = self.pause_timeout;
         config.join_timeout = self.receiver_timeout;
+        // Every place a member has for a binding, not the default of 4: a
+        // receiver of four paths that sends from a new port has a fifth
+        // until the old one expires. Without a place the member would go
+        // if the old four expire together, while its SMs still arrive
+        // (karyos#1790).
+        config.max_paths = crate::paths::MAX_PATHS;
         config
     }
 }
