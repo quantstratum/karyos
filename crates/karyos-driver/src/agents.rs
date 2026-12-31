@@ -45,6 +45,7 @@ pub(crate) mod ended;
 pub mod endpoints;
 pub mod images;
 pub mod net_trace;
+pub(crate) mod path_health;
 pub mod repair;
 pub mod ring;
 pub mod roles;
@@ -824,11 +825,12 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// its own `setup_answer_rate` bucket at the publisher. `None`: they
         /// leave from `endpoint`, as before.
         solicit_from: Option<EndpointId>,
-        /// Whether its channel has two or more entries in `paths`: `solicit_from`
-        /// is then the control endpoint of this path alone, and the path sends its
-        /// SMs, NAKs and RTTM REQUESTs from there, whatever its image does
-        /// (ADR-0158).
-        declared_paths: bool,
+        /// Set if its channel has two or more entries in `paths`: where the
+        /// receiver tells of the replies on this path (ADR-0158 decision 8).
+        /// `solicit_from` is then the control endpoint of this path alone, and
+        /// the path sends its SMs, NAKs and RTTM REQUESTs from there, whatever its
+        /// image does.
+        declared_paths: Option<Arc<path_health::PathCells>>,
         /// The `control` address of a `control-mode=dynamic` subscription
         /// (`quantstratum-docs: karyos/design/multi-destination-unicast.md`
         /// 3.2; karyos#644): the receiver sends REGISTER for the stream
@@ -3079,6 +3081,8 @@ pub struct AgentLinks<B: Backend, T: StreamTerms = HeapTerms> {
     /// R3-1): the conductor publishes each key view's number and the
     /// view's freshness deadline here, with no ring in between.
     pub key_fence: Arc<crate::wire_auth::KeyGeneration>,
+    /// The controls that each endpoint could not send (ADR-0158 decision 8).
+    pub(crate) send_faults: path_health::SendFaults,
 }
 
 /// Creates both agents and the conductor's links to them. Every ring is
@@ -3138,6 +3142,7 @@ pub fn network_agents_over<B: Backend, T: StreamTerms>(
     let (receiver_core, receiver_link) = make(AgentKind::Receiver);
     let (sender_role, receiver_role) = roles::roles(&config)?;
     let key_fence = sender_role.key_fence();
+    let send_faults = sender_role.send_faults();
     let (session_end, session_link) = chain::session_rings(session_command_capacity);
     Ok((
         NetworkAgents {
@@ -3158,6 +3163,7 @@ pub fn network_agents_over<B: Backend, T: StreamTerms>(
             receiver: receiver_link,
             sessions: session_link,
             key_fence,
+            send_faults,
         },
     ))
 }

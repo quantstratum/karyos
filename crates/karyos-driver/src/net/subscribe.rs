@@ -720,6 +720,22 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .unwrap_or_default()
     }
 
+    /// The state of each path of `subscription`, in the order of its `paths`: where its
+    /// controls leave from, with the reason if that is no socket on its interface, and
+    /// whether its RTTM REQUESTs have replies (ADR-0158). Read it after the add to see
+    /// which paths have a fallback. Empty for a channel without two or more paths to a
+    /// group. The replies are up to 100 ms old.
+    #[must_use]
+    pub fn network_path_states(
+        &self,
+        subscription: &NetworkSubscription,
+    ) -> Vec<crate::net::NetworkPathState> {
+        self.net
+            .as_ref()
+            .map(|net| net.path_states(subscription).collect())
+            .unwrap_or_default()
+    }
+
     /// Channels with `paths` refused because their sockets cannot be
     /// isolated (owner item 12), and later paths of subscriptions that
     /// could not be held. A later path that found its address in use by another

@@ -344,7 +344,7 @@ impl Rig {
                     identity: setup.identity,
                     conflated: setup.conflated,
                     solicit_from: solicit,
-                    declared_paths: setup.declared,
+                    declared_paths: setup.declared.then(Default::default),
                     register_at: None,
                     path_skew: setup.path_skew,
                 })
@@ -492,7 +492,7 @@ impl Rig {
                     identity: setup.identity,
                     conflated: setup.conflated,
                     solicit_from: None,
-                    declared_paths: false,
+                    declared_paths: None,
                     register_at: None,
                     path_skew: setup.path_skew,
                 })
@@ -730,7 +730,7 @@ impl Rig {
                 identity: setup.identity,
                 conflated: setup.conflated,
                 solicit_from: self.solicit,
-                declared_paths: setup.declared,
+                declared_paths: setup.declared.then(Default::default),
                 register_at: None,
                 path_skew: setup.path_skew,
             })

@@ -300,6 +300,137 @@ fn an_image_keeps_what_it_kept_when_an_interface_is_lost() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// Two drivers on this host declare both links as the paths of one channel. Each path
+/// of each driver has its controls on its own link and gets replies. When a link goes
+/// down each driver loses that path alone: its image goes on with every message, and
+/// the other path still has replies.
+#[test]
+fn two_drivers_lose_only_the_path_of_a_lost_link() {
+    use crate::net::PathControls;
+
+    if !inside() {
+        return;
+    }
+    for (lost, (name, _)) in LINKS.into_iter().enumerate() {
+        links_up();
+        let agents = AgentConfig {
+            image_liveness_timeout: LIVENESS,
+            ..AgentConfig::default()
+        };
+        let mut drivers: Vec<_> = (0..3)
+            .map(|_| driver_with(ThreadingMode::Shared, agents))
+            .collect();
+        let both = UdpConfig {
+            paths: LINKS
+                .map(|(_, address)| Interface::Address(IpAddr::V4(address)))
+                .to_vec(),
+            ..on(None, free_port())
+        };
+        // The first driver publishes.
+        let handles: Vec<_> = drivers[1..]
+            .iter_mut()
+            .map(|driver| driver.add_network_subscription(STREAM, &both).unwrap())
+            .collect();
+        let publication = drivers[0]
+            .add_network_publication(aggregate(STREAM, 12, 1), &both)
+            .unwrap();
+        let states = |drivers: &[EmbeddedDriver]| -> Vec<Vec<crate::net::NetworkPathState>> {
+            let each = drivers[1..].iter().zip(&handles);
+            each.map(|(driver, handle)| driver.network_path_states(handle))
+                .collect()
+        };
+        let begin = Instant::now();
+        while !states(&drivers)
+            .iter()
+            .all(|paths| paths.len() == 2 && paths.iter().all(|path| path.last_reply_ns.is_some()))
+        {
+            let seen = states(&drivers);
+            assert!(begin.elapsed() < Duration::from_secs(30), "{seen:#?}");
+            for driver in &mut drivers {
+                let _ = driver.do_work().unwrap();
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let before = states(&drivers);
+        for paths in &before {
+            let [PathControls::Interface(one), PathControls::Interface(other)] =
+                [paths[0].controls, paths[1].controls]
+            else {
+                panic!("{paths:#?}");
+            };
+            assert!(one != other && one != 0 && other != 0, "{paths:#?}");
+        }
+        let images: Vec<_> = drivers[1..]
+            .iter()
+            .map(|driver| driver.network_image(STREAM, 12).unwrap())
+            .collect();
+        let mut readers: Vec<_> = drivers[1..]
+            .iter_mut()
+            .zip(&images)
+            .map(|(driver, image)| driver.subscribe_aggregate(image, Role::Required).unwrap())
+            .collect();
+        let mut lane = drivers[0]
+            .publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap();
+
+        let (mut sent, mut read) = (0u32, [0u32; 2]);
+        let mut run = |drivers: &mut Vec<EmbeddedDriver>, time: Duration, offers: bool| {
+            let begin = Instant::now();
+            let mut next = begin;
+            while begin.elapsed() < time {
+                if offers && Instant::now() >= next {
+                    next += Duration::from_millis(5);
+                    let mut message = [0u8; 1000];
+                    message[..4].copy_from_slice(&sent.to_le_bytes());
+                    if matches!(lane.offer(&message), Ok(OfferOutcome::Accepted { .. })) {
+                        sent += 1;
+                    }
+                }
+                for driver in drivers.iter_mut() {
+                    let _ = driver.do_work().unwrap();
+                }
+                for (reader, read) in readers.iter_mut().zip(&mut read) {
+                    let _ = reader.poll(
+                        |bytes, _, _| {
+                            let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                            assert_eq!(index, *read, "in order, exactly once");
+                            *read += 1;
+                        },
+                        BUDGET,
+                    );
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            (sent, read)
+        };
+        let _ = run(&mut drivers, Duration::from_millis(500), true);
+        ip(&format!("link set {name} down"));
+        let _ = run(&mut drivers, WATCHED, true);
+        let after = states(&drivers);
+        let (sent, read) = run(&mut drivers, Duration::from_secs(1), false);
+        say(&format!(
+            "case two drivers, {name} lost: sent {sent} read {read:?}, before {before:?}, \
+             after {after:?}"
+        ));
+        assert_eq!(read, [sent; 2]);
+        for ((driver, image), (before, after)) in drivers[1..]
+            .iter()
+            .zip(&images)
+            .zip(before.iter().zip(&after))
+        {
+            let now = driver.network_image(STREAM, 12).unwrap();
+            assert_eq!(now.registration(), image.registration());
+            let kept = 1 - lost;
+            assert_eq!(after[kept].controls, before[kept].controls);
+            assert!(!after[kept].without_replies, "{after:#?}");
+            // A reply of the last second or so: the paths are probed once per second.
+            let took = after[kept].last_reply_ns.unwrap() - before[kept].last_reply_ns.unwrap();
+            assert!(took > LIVENESS, "{took}: {after:#?}");
+        }
+        links_gone();
+    }
+}
+
 /// What the network of a host does with the ports of a receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Network {

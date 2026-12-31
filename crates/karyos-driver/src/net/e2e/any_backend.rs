@@ -20,6 +20,7 @@ mod control_reopen;
 mod counters;
 mod interfaces;
 mod path_sockets;
+mod path_states;
 mod refused_paths;
 
 type OsLocal = Local<OsSocket>;
@@ -688,8 +689,13 @@ fn paths_over_a_backend_that_hides_its_interfaces_are_not_told_apart() {
     let _ = driver.add_network_subscription(10, &paths).unwrap();
     assert_eq!(driver.network_path_counters(), (1, 1));
     paths.paths.reverse();
-    let _ = driver.add_network_subscription(11, &paths).unwrap();
-    assert_eq!(driver.network_path_counters(), (1, 2));
+    // A first path without an address needs its interface (ADR-0158).
+    let refused = DriverError::UnknownInterface {
+        interface: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    };
+    let added = driver.add_network_subscription(11, &paths);
+    assert_eq!(added.unwrap_err(), refused);
+    assert_eq!(driver.network_path_counters(), (1, 1));
 }
 
 /// Paired unicast paths have their check of the routes. The interface that a backend

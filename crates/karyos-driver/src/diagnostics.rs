@@ -112,6 +112,20 @@ pub enum ErrorCode {
     /// the endpoint that failed and the result, 1 for one that is back and 2 for a
     /// lost one; the message has the address and the number of images that ended.
     ControlEndpointRecovery = 20,
+    /// The controls of a path of a multicast channel with two or more entries in
+    /// `paths` do not leave from a socket on its interface, or do so again (ADR-0158).
+    /// Without the interface the path can seem to work over the link of another one. The
+    /// gauge `network paths in a control fallback` says how many paths are so now. The key
+    /// has the subscription, its first endpoint in the upper 32 bits and its stream in
+    /// the lower ones, and then twice the place of the path in `paths`, plus 1 when it
+    /// entered the state. The message has the reason.
+    PathControlFallback = 21,
+    /// A path of such a channel gets data, and none of its RTTM REQUESTs of the last
+    /// `image_liveness_timeout` had a reply; or it has replies again. The routes to its
+    /// address and the reverse path filter of the host are the first places to look at.
+    /// The gauge `network paths without replies` says how many paths are so now. The key
+    /// is that of [`PathControlFallback`](Self::PathControlFallback).
+    PathWithoutReplies = 22,
 }
 
 /// The agent that reported an error.

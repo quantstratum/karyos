@@ -122,6 +122,12 @@ impl ControlRecovery {
         }
     }
 
+    /// Whether `endpoint`, which failed for good, is being opened again.
+    pub(super) fn is_recovering(&self, endpoint: EndpointId) -> bool {
+        let mut under_way = self.under_way.iter();
+        under_way.any(|recovery| recovery.failed == endpoint)
+    }
+
     /// The places in the endpoint table that the control endpoints which are still to
     /// open again had.
     pub(super) fn places(&self) -> usize {

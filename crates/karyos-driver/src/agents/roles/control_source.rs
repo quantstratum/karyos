@@ -138,7 +138,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// Whether the channel of `key`'s subscription has two or more entries in
     /// `paths`.
     fn declares_paths(&self, key: &BindingKey) -> bool {
-        self.declared.contains(&(key.endpoint, key.alias.stream_id))
+        self.is_declared((key.endpoint, key.alias.stream_id))
     }
 
     /// Whether `key`'s subscription holds a control endpoint.
@@ -432,7 +432,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
         ends: bool,
     ) {
         // Unsubscribed in the meantime.
-        if !self.declared.contains(&of) {
+        if !self.is_declared(of) {
             return;
         }
         self.solicit_from

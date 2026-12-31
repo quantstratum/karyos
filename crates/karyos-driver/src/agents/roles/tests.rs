@@ -193,7 +193,7 @@ fn add_publication(
             identity: None,
             conflated: None,
             solicit_from: None,
-            declared_paths: false,
+            declared_paths: None,
             register_at: None,
             path_skew: None,
         })
@@ -1031,7 +1031,7 @@ fn a_duplicate_subscription_keeps_the_smaller_limit() {
             identity: None,
             conflated: None,
             solicit_from: None,
-            declared_paths: false,
+            declared_paths: None,
             register_at: None,
             path_skew: None,
         };
@@ -1770,6 +1770,7 @@ fn installed_image_with(
             .map(|_| super::PathProbe {
                 slot: Arc::new(super::ReportSlot::default()),
                 pending: None,
+                replies: Default::default(),
             })
             .collect(),
         reliable: true,

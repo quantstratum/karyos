@@ -20,7 +20,7 @@ fn driver() -> (Scripted, Knobs) {
 }
 
 /// A driver with three interfaces and with room for `max_endpoints` endpoints.
-fn driver_with_room(max_endpoints: usize) -> (Scripted, Knobs) {
+pub(super) fn driver_with_room(max_endpoints: usize) -> (Scripted, Knobs) {
     let mut backend = Local::new();
     backend.isolates = true;
     backend.device.lock().unwrap().interfaces = vec![(on(1), 1), (on(2), 2), (on(3), 3)];
@@ -60,7 +60,7 @@ fn open(driver: &Scripted) -> Vec<(IpAddr, u32, usize)> {
 }
 
 /// A path that its channel gives no address.
-fn unnamed() -> LaterRoute {
+pub(super) fn unnamed() -> LaterRoute {
     let group = group(95, 4001);
     let any = InterfaceSel::Address(Ipv4Addr::UNSPECIFIED);
     let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), group.port());

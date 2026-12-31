@@ -44,6 +44,7 @@ use karyos_sys::counters::{Counter, CounterKeys, KIND_ENDPOINT};
 
 use crate::agents::EndpointId;
 use crate::counters::{DriverCounters, Event, TYPE_GAUGE};
+use crate::net::PathGauges;
 
 /// The label of an endpoint's pass cell, its gauges' seqlock epoch.
 pub(crate) const PASS_LABEL: &str = "capability pass";
@@ -51,6 +52,14 @@ pub(crate) const PASS_LABEL: &str = "capability pass";
 /// The label of the gauge of channels to a group whose paths are not all on
 /// interfaces of their own now, or cannot be told apart (karyos#1711).
 pub(crate) const NOT_APART_LABEL: &str = "network channels with paths not apart";
+
+/// The label of the gauge of declared paths whose controls do not leave from a socket on
+/// their interface (ADR-0158 decision 8).
+pub(crate) const PATHS_IN_FALLBACK_LABEL: &str = "network paths in a control fallback";
+
+/// The label of the gauge of declared paths that get data and no RTTM REPLY (ADR-0158
+/// decision 8).
+pub(crate) const PATHS_WITHOUT_REPLIES_LABEL: &str = "network paths without replies";
 
 /// An endpoint's capability gauges, in [`values`] order.
 pub(crate) const LABELS: [&str; 20] = [
@@ -170,7 +179,8 @@ struct EndpointCells {
 
 /// Every endpoint's cells, and the endpoint table's counts published:
 /// `capability missing`, `endpoint reopens waited` and `endpoint ports
-/// moved`; and the gauge [`NOT_APART_LABEL`].
+/// moved`; and the gauges [`NOT_APART_LABEL`], [`PATHS_IN_FALLBACK_LABEL`] and
+/// [`PATHS_WITHOUT_REPLIES_LABEL`].
 #[derive(Debug, Default)]
 pub(crate) struct CapabilityCells {
     endpoints: Vec<EndpointCells>,
@@ -178,17 +188,30 @@ pub(crate) struct CapabilityCells {
     not_apart: Option<Counter>,
     /// What it shows.
     channels_not_apart: u64,
+    /// The gauges of [`PATHS_IN_FALLBACK_LABEL`] and [`PATHS_WITHOUT_REPLIES_LABEL`].
+    in_fallback: Option<Counter>,
+    without_replies: Option<Counter>,
     missing: u64,
     reopens_waited: u64,
     ports_moved: u64,
 }
 
 impl CapabilityCells {
-    /// The cells of a driver with a network, before it has an endpoint: the gauge
+    /// The cells of a driver with a network, before it has an endpoint: the gauges
     /// alone.
     pub(crate) fn of_network(counters: &mut DriverCounters) -> Self {
         Self {
             not_apart: counters.allocate_keyed(TYPE_GAUGE, NOT_APART_LABEL, CounterKeys::DRIVER),
+            in_fallback: counters.allocate_keyed(
+                TYPE_GAUGE,
+                PATHS_IN_FALLBACK_LABEL,
+                CounterKeys::DRIVER,
+            ),
+            without_replies: counters.allocate_keyed(
+                TYPE_GAUGE,
+                PATHS_WITHOUT_REPLIES_LABEL,
+                CounterKeys::DRIVER,
+            ),
             ..Self::default()
         }
     }
@@ -284,9 +307,26 @@ impl CapabilityCells {
         }
     }
 
-    /// Frees every endpoint's cells and the gauge (the network closed).
+    /// Publishes how many declared paths are in each state.
+    pub(crate) fn set_path_states(&mut self, paths: PathGauges) {
+        for (gauge, count) in [
+            (&self.in_fallback, paths.fallback),
+            (&self.without_replies, paths.silent),
+        ] {
+            if let Some(gauge) = gauge {
+                gauge.set(count);
+            }
+        }
+    }
+
+    /// Frees every endpoint's cells and the gauges (the network closed).
     pub(crate) fn close(&mut self, counters: &mut DriverCounters) {
-        if let Some(gauge) = self.not_apart.take() {
+        let gauges = [
+            &mut self.not_apart,
+            &mut self.in_fallback,
+            &mut self.without_replies,
+        ];
+        for gauge in gauges.into_iter().filter_map(Option::take) {
             counters.free(gauge);
         }
         for endpoint in self.endpoints.drain(..) {

@@ -26,6 +26,7 @@ use karyos_io::backend::driver::Backend;
 use karyos_io::sockets::endpoint::{InterfaceSel, MulticastConfig};
 use karyos_sys::host_clock::age_ns;
 
+use super::path_state::NoPathSocket;
 use super::{
     EndpointPurpose, Groups, LATER_PATHS, LaterRoute, MAX_PATHS, NetSubscription, Network,
     REOPEN_RETRY_INITIAL_NS, next_reopen_pause, release,
@@ -41,9 +42,11 @@ pub(super) struct PathSocket {
     /// until another replaces it.
     pub(super) endpoint: Option<EndpointId>,
     /// The interface that the receive endpoint reported when it was opened.
-    device: Option<u32>,
+    pub(super) device: Option<u32>,
     /// The next try, while there is none.
     retry: Option<Retry>,
+    /// Why the last try gave none.
+    pub(super) refused: Option<NoPathSocket>,
 }
 
 /// A path without a socket: the last try and the pause after it (ns).
@@ -55,11 +58,17 @@ struct Retry {
 
 impl PathSocket {
     /// What a try at `now` gave, `pause_ns` before the next one if nothing.
-    fn tried(endpoint: Option<EndpointId>, device: Option<u32>, now: u64, pause_ns: u64) -> Self {
+    fn tried(
+        opened: Result<EndpointId, NoPathSocket>,
+        device: Option<u32>,
+        now: u64,
+        pause_ns: u64,
+    ) -> Self {
         Self {
-            endpoint,
+            endpoint: opened.ok(),
             device,
-            retry: endpoint.is_none().then_some(Retry { at: now, pause_ns }),
+            retry: opened.is_err().then_some(Retry { at: now, pause_ns }),
+            refused: opened.err(),
         }
     }
 }
@@ -92,7 +101,7 @@ impl NetSubscription {
 
     /// The receive endpoint and the group of its path at `place`, the first one being
     /// 0, if the path is admitted and has a group.
-    fn group_path(&self, place: usize) -> Option<(EndpointId, MulticastConfig)> {
+    pub(super) fn group_path(&self, place: usize) -> Option<(EndpointId, MulticastConfig)> {
         match place.checked_sub(1) {
             None => Some((self.endpoint, self.first_multicast?)),
             Some(at) => {
@@ -125,13 +134,19 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         awaited: usize,
     ) -> Result<PathSocket, DriverError> {
         if !self.control_endpoint {
-            return Ok(PathSocket::default());
+            return Ok(PathSocket {
+                refused: Some(NoPathSocket::Disabled),
+                ..PathSocket::default()
+            });
         }
         let device = self.endpoints.interface(path);
-        let endpoint = self.open_path_socket(device, config, awaited)?;
+        let opened = self.open_path_socket(device, config, awaited);
+        if opened == Err(NoPathSocket::Busy) {
+            return Err(DriverError::NetworkBusy);
+        }
         let now = (self.clock)();
         Ok(PathSocket::tried(
-            endpoint,
+            opened,
             device,
             now,
             REOPEN_RETRY_INITIAL_NS,
@@ -149,18 +164,19 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.hold_path_socket(path, config, awaited)
             .unwrap_or_else(|_| {
                 let device = self.endpoints.interface(path);
-                PathSocket::tried(None, device, (self.clock)(), REOPEN_RETRY_INITIAL_NS)
+                let busy = Err(NoPathSocket::Busy);
+                PathSocket::tried(busy, device, (self.clock)(), REOPEN_RETRY_INITIAL_NS)
             })
     }
 
     /// The control socket on the interface `device` for a path to `config`, held once
-    /// more. `None` if there is none, counted, and an error if a ring is full.
+    /// more, or why there is none. That is counted, but for a full ring.
     fn open_path_socket(
         &mut self,
         device: Option<u32>,
         config: MulticastConfig,
         awaited: usize,
-    ) -> Result<Option<EndpointId>, DriverError> {
+    ) -> Result<EndpointId, NoPathSocket> {
         let device = device.and_then(NonZeroU32::new);
         let address = address_of(config);
         let bind = SocketAddr::new(IpAddr::V4(address), 0);
@@ -169,32 +185,43 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .recovering(bind, purpose)
             .or_else(|| self.hold_failing(bind, purpose))
         {
-            return Ok(Some(held));
+            return Ok(held);
         }
-        #[cfg(test)]
-        let refused = self.fail_control_endpoint;
-        #[cfg(not(test))]
-        let refused = false;
-        let anywhere = address.is_unspecified() && device.is_none();
-        let held = if refused || anywhere || !self.has_place(bind, Groups::None, purpose, awaited) {
-            None
+        let opened = if address.is_unspecified() && device.is_none() {
+            Err(NoPathSocket::UnknownInterface)
+        } else if !self.has_place(bind, Groups::None, purpose, awaited) {
+            Err(NoPathSocket::TableFull)
         } else {
-            match self.hold_for(bind, Groups::None, purpose, true) {
-                Err(DriverError::NetworkBusy) => return Err(DriverError::NetworkBusy),
-                held => held.ok(),
-            }
+            self.open_on(device, bind, purpose)
         };
-        // It has to be where the receive endpoint is. One that does not say it is
-        // taken at its word.
-        let elsewhere = held
-            .and_then(|held| self.endpoints.interface(held))
-            .is_some_and(|on| device.is_some_and(|device| device.get() != on));
-        if let Some(held) = held.filter(|_| elsewhere) {
-            release(&mut self.send_endpoints, held);
-        }
-        let held = held.filter(|_| !elsewhere);
-        if held.is_none() {
+        if opened.is_err_and(|why| why != NoPathSocket::Busy) {
             self.count_solicit_failure();
+        }
+        opened
+    }
+
+    /// Holds the socket of `bind` and `purpose`, if it is on `device` then: it has to be
+    /// where the receive endpoint is. One that does not say it is taken at its word.
+    fn open_on(
+        &mut self,
+        device: Option<NonZeroU32>,
+        bind: SocketAddr,
+        purpose: EndpointPurpose,
+    ) -> Result<EndpointId, NoPathSocket> {
+        #[cfg(test)]
+        if self.fail_control_endpoint {
+            return Err(NoPathSocket::Refused { errno: None });
+        }
+        let held = self
+            .hold_for_open(bind, Groups::None, purpose, true)
+            .map_err(|(error, errno)| match error {
+                DriverError::NetworkBusy => NoPathSocket::Busy,
+                _ => NoPathSocket::Refused { errno },
+            })?;
+        let on = self.endpoints.interface(held);
+        if on.is_some_and(|on| device.is_some_and(|device| device.get() != on)) {
+            release(&mut self.send_endpoints, held);
+            return Err(NoPathSocket::OtherInterface);
         }
         Ok(held)
     }
@@ -287,12 +314,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let stream_id = entry.stream_id;
         let device = self.endpoints.interface(path);
         // A full ring is tried again after the pause, as a refusal is.
-        let mut opened = self.open_path_socket(device, config, 0).unwrap_or(None);
-        if let Some(new) = opened
+        let mut opened = self.open_path_socket(device, config, 0);
+        if let Ok(new) = opened
             && !self.tell_path_socket(path, stream_id, Some(new), false)
         {
             release(&mut self.send_endpoints, new);
-            opened = None;
+            opened = Err(NoPathSocket::Busy);
         }
         let pause_ns = next_reopen_pause(retry.pause_ns);
         let socket = self
@@ -333,11 +360,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         if !self.endpoints.is_active(path) || device == socket.device {
             return true;
         }
-        let Ok(new) = self.open_path_socket(device, config, 0) else {
+        let opened = self.open_path_socket(device, config, 0);
+        if opened == Err(NoPathSocket::Busy) {
             return false;
-        };
-        if !self.tell_path_socket(path, stream_id, new, true) {
-            if let Some(new) = new {
+        }
+        if !self.tell_path_socket(path, stream_id, opened.ok(), true) {
+            if let Ok(new) = opened {
                 release(&mut self.send_endpoints, new);
             }
             return false;
@@ -348,7 +376,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .get_mut(index)
             .and_then(|entry| entry.sockets.get_mut(place));
         if let Some(socket) = socket {
-            *socket = PathSocket::tried(new, device, now, REOPEN_RETRY_INITIAL_NS);
+            *socket = PathSocket::tried(opened, device, now, REOPEN_RETRY_INITIAL_NS);
         }
         release(&mut self.send_endpoints, old);
         self.end_recoveries();

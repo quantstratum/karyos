@@ -216,6 +216,55 @@ fn a_declared_path_without_a_control_endpoint_sends_from_its_receive_endpoint() 
     }
 }
 
+/// The conductor reads of each declared path when it had its last RTTM REPLY and how many
+/// REQUESTs went without one since. A path that gets data and no reply for the liveness
+/// timeout is silent until it has a reply again. One whose SMs leave from its receive
+/// endpoint says so.
+#[test]
+fn a_declared_path_says_whether_it_has_replies() {
+    const LIVENESS: u64 = 1_000_000_000;
+    let (mut rig, b) = Rig::new(Setup {
+        tune: Some(|config| {
+            config.image_liveness_timeout = LIVENESS;
+            config.rtt.rtt_probe_interval = 100_000_000;
+            config.rtt.rtt_probe_timeout = 100_000_000;
+        }),
+        ..declared()
+    });
+    let slot = established(&mut rig);
+    let (b2, _) = with_control(&mut rig, None, |rig| {
+        rig.second_path(&declared(), announce(65_536), None)
+    });
+    sampled(&mut rig, slot, 2);
+    let told = |rig: &Rig, endpoint| {
+        let role = &rig.agents.receiver.role;
+        role.told_of((endpoint, announce(65_536).alias.stream_id))
+    };
+    rig.until(true, |rig| {
+        [b, b2]
+            .iter()
+            .all(|path| told(rig, *path).last_reply.is_some())
+    });
+    for (path, on_receive) in [(b, false), (b2, true)] {
+        let read = told(&rig, path);
+        assert_eq!((read.silent, read.on_receive), (false, on_receive));
+    }
+
+    rig.agents.receiver.role.lose_replies(true);
+    let begin = rig.now;
+    rig.until(true, |rig| told(rig, b).silent && told(rig, b2).silent);
+    let took = rig.now - begin;
+    assert!(took >= LIVENESS - 100_000_000, "{took}");
+    let read = told(&rig, b);
+    assert!(read.unanswered >= 5, "{read:?}");
+    assert!(read.last_reply.is_some_and(|last| last <= begin));
+    assert_eq!(rig.agents.receiver.role.live_paths(slot), 2, "it gets data");
+
+    rig.agents.receiver.role.lose_replies(false);
+    rig.until(true, |rig| !told(rig, b).silent && !told(rig, b2).silent);
+    assert!(told(&rig, b).last_reply.is_some_and(|last| last > begin));
+}
+
 /// While the control endpoint of one declared path is being opened again, the other
 /// path sends the SMs and the NAKs, and the first one is quiet. Then both send, and the
 /// publisher has the two bindings it had.

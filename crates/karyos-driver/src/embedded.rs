@@ -6301,6 +6301,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.record_overdue_halves();
         self.record_moved_endpoints();
         self.record_paths_not_apart();
+        self.watch_path_states();
         self.record_failed_endpoints();
         self.record_control_recoveries();
         self.record_network_end(served.1);
@@ -7135,6 +7136,28 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 &report.to_string(),
             );
         });
+    }
+
+    /// Publishes how many declared paths are in a control fallback and how many have no
+    /// replies, and records in the error log each path that entered or left one of these
+    /// states (ADR-0158 decision 8).
+    fn watch_path_states(&mut self) {
+        let Some(net) = &mut self.net else {
+            return;
+        };
+        let now = net.now();
+        let gauges = net.watch_path_states(now, |change| {
+            let code = if change.replies {
+                crate::diagnostics::ErrorCode::PathWithoutReplies
+            } else {
+                crate::diagnostics::ErrorCode::PathControlFallback
+            };
+            self.diagnostics
+                .error(&mut self.counters, code, change.key(), &change.to_string());
+        });
+        if let Some(gauges) = gauges {
+            self.capabilities.set_path_states(gauges);
+        }
     }
 
     /// Records in the error log, once each, that a network agent failed and that

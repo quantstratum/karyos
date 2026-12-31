@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
     Authority, BackendEpoch, ClaimError, Commit, FlushRequest, FlushStop, PendingCause, QueueError,
-    RouteId, SenderToken, TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxReport,
+    RouteId, SendError, SenderToken, TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxReport,
 };
 use karyos_protocol::network::{Alias, Control, MAX_CONTROL_LENGTH};
 
@@ -458,6 +458,9 @@ pub struct ControlRoutes {
     /// What this epoch refused or failed to close, until the sender takes
     /// it ([`ControlRoutes::take_refusal`]).
     refusal: ControlRefusal,
+    /// The send error that the last control met, until the sender takes it
+    /// ([`ControlRoutes::take_send_error`]).
+    send_error: Option<SendError>,
     /// What publications have in doubt here changed since the sender was told
     /// ([`ControlRoutes::take_doubt`]).
     doubt_changed: bool,
@@ -896,6 +899,7 @@ impl ControlRoutes {
             overflowed: false,
             limit: max.saturating_mul(2),
             refusal: ControlRefusal::default(),
+            send_error: None,
             doubt_changed: false,
             #[cfg(test)]
             close_in_flight: 0,
@@ -1029,6 +1033,11 @@ impl ControlRoutes {
         for _ in 0..refusal.close_failed {
             self.close_failure();
         }
+    }
+
+    /// The send error of the last control, if one stopped it.
+    pub(super) const fn take_send_error(&mut self) -> Option<SendError> {
+        self.send_error.take()
     }
 
     /// What this epoch's control routes refused or failed to close since
@@ -1750,6 +1759,9 @@ impl ControlRoutes {
                 flushed.stop,
                 FlushStop::Faulted(_) | FlushStop::Queue(_) | FlushStop::Failed(_)
             );
+        if let FlushStop::Faulted(error) = flushed.stop {
+            self.send_error = Some(error);
+        }
         let permitted = gate.permitted();
         let said = if guarded {
             match fate(&mut self.report, ticket, permitted) {

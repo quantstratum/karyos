@@ -14,11 +14,12 @@ use karyos_io::backend::driver::{
     Seats, TxHalf,
 };
 use karyos_io::backend::{
-    BackendEpoch, Budget, CancelOutcome, ClaimError, CompletionHandler, CompletionOutcome,
-    Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, Handoff, InstanceId, OpenError,
-    PendingCause, QueueError, ReturnReason, RouteError, RouteId, RxBackend, RxHandler, RxOutcome,
-    SenderGate, SenderToken, Spent, SubmissionId, TxBackend, TxEntry, TxEvent, TxItemOutcome,
-    TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    BackendEpoch, Budget, CancelOutcome, Capability, CapabilityState, ClaimError,
+    CompletionHandler, CompletionOutcome, Exposure, FlushOutcome, FlushRequest, FlushStop,
+    GateDecision, Handoff, InstanceId, OpenError, PendingCause, QueueError, ReturnReason,
+    RouteError, RouteId, RxBackend, RxHandler, RxOutcome, SenderGate, SenderToken, Spent,
+    SubmissionId, TxBackend, TxEntry, TxEvent, TxItemOutcome, TxQueueConfig, TxQueueId, TxReport,
+    TxTicket,
 };
 use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::backend::{Sockets, SocketsHeld};
@@ -406,6 +407,8 @@ pub(crate) struct Local<O: SocketOps = S> {
     pub(crate) isolation_asked: std::cell::Cell<u32>,
     /// The interface that every endpoint reports, if not that of its socket.
     pub(crate) interface: Option<u32>,
+    /// What becomes of a device binding, if not what the sockets say.
+    pub(crate) binding: Option<CapabilityState>,
     /// The seat that does not open.
     pub(crate) refuse: Option<AgentKind>,
     pub(crate) device: Arc<Mutex<Device>>,
@@ -442,6 +445,7 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             isolates: false,
             isolation_asked: std::cell::Cell::new(0),
             interface: None,
+            binding: None,
             refuse: None,
             device: Arc::default(),
             detach_bound: None,
@@ -497,6 +501,9 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             .interface
             .or_else(|| self.listed(address))
             .or(capabilities.interface);
+        if let Some(binding) = self.binding.filter(|_| request.device.is_some()) {
+            capabilities.set_state(Capability::DeviceBinding, binding);
+        }
         Seats {
             tx: LocalSeat {
                 half: seats.tx,

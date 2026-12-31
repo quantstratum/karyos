@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the operator can read of each declared path of a multicast subscription
+//! (ADR-0158 decision 8): where its controls leave from and why not from a socket on
+//! its interface, and whether its RTTM REQUESTs have replies. Two gauges count the paths
+//! in each of these states, and a record says when a path enters or leaves one.
+//!
+//! It is read from what the driver has and from what its agents tell
+//! ([`path_health`](crate::agents::path_health)). It changes nothing.
+
+use std::fmt;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use karyos_io::backend::driver::Backend;
+use karyos_io::backend::{Capability, CapabilityState};
+use karyos_io::sockets::endpoint::{InterfaceSel, MulticastConfig};
+use karyos_sys::host_clock::age_ns;
+
+use super::{LATER_PATHS, MAX_PATHS, NetSubscription, Network, NetworkSubscription};
+use crate::agents::path_health::{ControlSendFailures, PathCells, PathRead};
+use crate::embedded::StreamTerms;
+
+/// How often the states are looked at: 100 ms.
+const INTERVAL: u64 = 100_000_000;
+
+/// Why a declared path has no control socket of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NoPathSocket {
+    /// The driver is configured without control endpoints.
+    Disabled,
+    /// The endpoint table has no place for it beside those of the paths that wait for
+    /// their receive endpoints (`AgentConfig::max_endpoints`).
+    TableFull,
+    /// The command ring of an agent was full.
+    Busy,
+    /// It could not be opened.
+    Refused {
+        /// The error number of the system, if it gave one.
+        errno: Option<i32>,
+    },
+    /// It was not on the interface of the receive endpoint.
+    OtherInterface,
+    /// The path has no address, and its interface is not known.
+    UnknownInterface,
+    /// It has one now. The path was established before, and keeps its source until it is
+    /// established again.
+    StillBound,
+}
+
+impl fmt::Display for NoPathSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("the control endpoint is off"),
+            Self::TableFull => f.write_str("the endpoint table has no place for a socket"),
+            Self::Busy => f.write_str("a command ring is full"),
+            Self::Refused { errno: Some(errno) } => {
+                write!(f, "its socket could not be opened (os error {errno})")
+            }
+            Self::Refused { errno: None } => f.write_str("its socket could not be opened"),
+            Self::OtherInterface => {
+                f.write_str("its socket was not on the interface of the receive endpoint")
+            }
+            Self::UnknownInterface => f.write_str("its interface is not known"),
+            Self::StillBound => {
+                f.write_str("it has a socket now, and uses it when it is established again")
+            }
+        }
+    }
+}
+
+/// Why a declared path is not there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MissingPath {
+    /// The driver still tries: its address is in use by an endpoint that closes, or a
+    /// command ring was full.
+    Waits,
+    /// The endpoint table was full (`AgentConfig::max_endpoints`). It is not tried again.
+    TableFull,
+    /// It has no address, and its interface is not known. It is not tried again.
+    UnknownInterface,
+    /// It is on the interface of another path, or on an endpoint that the stream has
+    /// already. It is not tried again.
+    NotApart,
+    /// It could not be opened. It is not tried again.
+    Refused,
+}
+
+/// Where the controls of a declared path leave from: its CHALLENGEs, SOLICITs, SMs, NAKs
+/// and RTTM REQUESTs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PathControls {
+    /// A socket of its own, bound to this interface.
+    Interface(u32),
+    /// A socket of its own with the address of the path alone: the routing tables choose
+    /// the interface, so the path can seem to work over the link of another one. The
+    /// state is that of the device binding, with its reason.
+    Address(CapabilityState),
+    /// Its receive endpoint, for this reason.
+    ReceiveEndpoint(NoPathSocket),
+    /// None: the path is not there.
+    Missing(MissingPath),
+}
+
+/// The state of one declared path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NetworkPathState {
+    /// Its place in `paths`, from 0.
+    pub path: usize,
+    /// Its address, as the channel gives it.
+    pub address: IpAddr,
+    /// Where its controls leave from.
+    pub controls: PathControls,
+    /// Its control socket failed for good and is being opened again.
+    pub recovering: bool,
+    /// When the last RTTM REPLY to a REQUEST of this path was accepted, by the clock of
+    /// the driver, in ns; `None`: never. A `NAK_REPLY` does not count, as it can answer
+    /// the NAK of another path.
+    pub last_reply_ns: Option<u64>,
+    /// The REQUESTs that were submitted since then and have no reply. If several
+    /// publishers are on the path it is of the one that has not replied for longest.
+    pub unanswered: u64,
+    /// The path gets data, and a REQUEST submitted at least `image_liveness_timeout` ago
+    /// is the oldest since the last reply: routes or a filter can keep the replies away.
+    pub without_replies: bool,
+    /// The controls that did not leave the endpoint of `controls`, by their error. Paths
+    /// that share a socket have them in common, and a new socket begins again.
+    pub failures: ControlSendFailures,
+}
+
+impl NetworkPathState {
+    /// Whether its controls leave from another place than a socket on its interface,
+    /// without the operator having asked for that.
+    #[must_use]
+    pub const fn in_fallback(&self) -> bool {
+        matches!(
+            self.controls,
+            PathControls::Address(_)
+                | PathControls::ReceiveEndpoint(
+                    NoPathSocket::TableFull
+                        | NoPathSocket::Busy
+                        | NoPathSocket::Refused { .. }
+                        | NoPathSocket::OtherInterface
+                        | NoPathSocket::UnknownInterface
+                        | NoPathSocket::StillBound
+                )
+        )
+    }
+}
+
+/// What the agents tell of the paths of a subscription, one cell for each.
+pub(super) type Cells = [Option<Arc<PathCells>>; MAX_PATHS];
+
+/// What a subscription keeps of the states of its paths.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PathStates {
+    /// Each path of a multicast channel with two or more has one.
+    pub(super) cells: Cells,
+    /// Why a later path is not there and not tried again.
+    pub(super) missing: [Option<MissingPath>; LATER_PATHS],
+    /// Which of the two states each path was in when it was last looked at.
+    shown: [Shown; MAX_PATHS],
+}
+
+/// The states that have a gauge and a record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Shown {
+    fallback: bool,
+    silent: bool,
+}
+
+impl PathStates {
+    /// The cells of a channel with `paths` paths.
+    pub(super) fn new(paths: usize) -> Self {
+        let mut states = Self::default();
+        for cells in states.cells.iter_mut().take(paths) {
+            *cells = Some(Arc::default());
+        }
+        states
+    }
+}
+
+/// How many paths are in each state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PathGauges {
+    pub(crate) fallback: u64,
+    pub(crate) silent: u64,
+}
+
+/// A path that entered or left a state.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PathChange {
+    subscription: NetworkSubscription,
+    state: NetworkPathState,
+    /// The state is that of its replies, and not that of its source.
+    pub(crate) replies: bool,
+    entered: bool,
+}
+
+impl PathChange {
+    /// Its key in the error log: the subscription, and then the path with whether it
+    /// entered the state.
+    pub(crate) fn key(&self) -> [u64; 2] {
+        let of = self.subscription;
+        let stream = u64::from(of.stream_id.cast_unsigned());
+        let path = u64::try_from(self.state.path).unwrap_or(u64::MAX);
+        [
+            (u64::from(of.endpoint.0) << 32) | stream,
+            path.saturating_mul(2) | u64::from(self.entered),
+        ]
+    }
+}
+
+impl fmt::Display for PathChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let NetworkPathState {
+            path,
+            address,
+            controls,
+            unanswered,
+            ..
+        } = self.state;
+        let stream = self.subscription.stream_id;
+        write!(f, "path {path} ({address}) of stream {stream}: ")?;
+        match (self.replies, self.entered) {
+            (true, true) => write!(
+                f,
+                "it gets data and no reply to its last {unanswered} RTTM REQUESTs; look at the \
+                 routes to its address and at the reverse path filter"
+            ),
+            (true, false) => f.write_str("it has replies again, or no publisher"),
+            (false, true) => {
+                f.write_str("its controls do not leave from a socket on its interface: ")?;
+                match controls {
+                    PathControls::Address(state) => {
+                        write!(f, "the socket has its address alone, {state:?}")
+                    }
+                    PathControls::ReceiveEndpoint(reason) => {
+                        write!(f, "they leave from its receive endpoint, {reason}")
+                    }
+                    PathControls::Interface(_) | PathControls::Missing(_) => Ok(()),
+                }
+            }
+            (false, false) => match controls {
+                PathControls::Interface(interface) => {
+                    write!(
+                        f,
+                        "its controls leave from a socket on interface {interface}"
+                    )
+                }
+                _ => f.write_str("it is not there any more"),
+            },
+        }
+    }
+}
+
+/// The address of the path to `config`, as its channel gives it.
+fn address_of(config: MulticastConfig) -> IpAddr {
+    match config.interface {
+        InterfaceSel::Address(address) => address.into(),
+        _ => std::net::Ipv4Addr::UNSPECIFIED.into(),
+    }
+}
+
+impl<T: StreamTerms, B: Backend> Network<T, B> {
+    /// The states of the declared paths of `subscription`; none for a channel that
+    /// declares none, for one of unicast paths, and for an unknown subscription.
+    pub(crate) fn path_states(
+        &self,
+        subscription: &NetworkSubscription,
+    ) -> impl Iterator<Item = NetworkPathState> + '_ {
+        let of = (subscription.endpoint, subscription.stream_id);
+        self.subscriptions
+            .iter()
+            .filter(move |entry| !entry.removing && (entry.endpoint, entry.stream_id) == of)
+            .flat_map(|entry| (0..MAX_PATHS).filter_map(|path| self.path_state(entry, path)))
+    }
+
+    /// The state of the path at `path` of `entry`, if its channel declares it.
+    fn path_state(&self, entry: &NetSubscription, path: usize) -> Option<NetworkPathState> {
+        let cells = entry.states.cells.get(path)?.as_ref()?;
+        let config = match path.checked_sub(1) {
+            None => entry.first_multicast?,
+            Some(at) => entry.later_routes.get(at).copied().flatten()?.1?,
+        };
+        let address = address_of(config);
+        let Some((receive, _)) = entry.group_path(path) else {
+            let at = path.checked_sub(1)?;
+            let why = entry.states.missing.get(at).copied().flatten();
+            return Some(NetworkPathState {
+                path,
+                address,
+                controls: PathControls::Missing(why.unwrap_or(MissingPath::Waits)),
+                recovering: false,
+                last_reply_ns: None,
+                unanswered: 0,
+                without_replies: false,
+                failures: ControlSendFailures::default(),
+            });
+        };
+        let PathRead {
+            last_reply,
+            unanswered,
+            silent,
+            on_receive,
+        } = cells.read();
+        let socket = entry.sockets.get(path)?;
+        let (from, controls) = match (socket.endpoint, socket.refused) {
+            (Some(_), _) if on_receive => (
+                receive,
+                PathControls::ReceiveEndpoint(NoPathSocket::StillBound),
+            ),
+            (Some(own), _) => (own, self.socket_controls(own)),
+            (None, why) => (
+                receive,
+                PathControls::ReceiveEndpoint(why.unwrap_or(NoPathSocket::Busy)),
+            ),
+        };
+        Some(NetworkPathState {
+            path,
+            address,
+            controls,
+            recovering: socket
+                .endpoint
+                .is_some_and(|own| self.control_recovery.is_recovering(own)),
+            last_reply_ns: last_reply,
+            unanswered,
+            without_replies: silent,
+            failures: self.links.send_faults.read(from),
+        })
+    }
+
+    /// What the control socket `own` is bound to.
+    fn socket_controls(&self, own: crate::agents::EndpointId) -> PathControls {
+        let mut known = self.endpoints.capabilities();
+        let Some((_, capabilities)) = known.find(|(id, _)| *id == own) else {
+            // It failed for good and is being opened again.
+            return PathControls::Interface(self.socket_device(own));
+        };
+        match capabilities.state(Capability::DeviceBinding) {
+            CapabilityState::Active => PathControls::Interface(
+                capabilities
+                    .interface
+                    .unwrap_or_else(|| self.socket_device(own)),
+            ),
+            state => PathControls::Address(state),
+        }
+    }
+
+    /// The interface that the control socket `own` was asked for; 0 if none.
+    fn socket_device(&self, own: crate::agents::EndpointId) -> u32 {
+        let mut sockets = self.subscriptions.iter().flat_map(|entry| &entry.sockets);
+        let held = sockets.find(|socket| socket.endpoint == Some(own));
+        held.and_then(|socket| socket.device).unwrap_or(0)
+    }
+
+    /// Looks at the states of all declared paths at `now`, at most every [`INTERVAL`]
+    /// and at once after an add, and gives `each` one that entered or left a state.
+    /// Returns how many are in each, if it looked. Nothing allocates.
+    pub(crate) fn watch_path_states(
+        &mut self,
+        now: u64,
+        mut each: impl FnMut(PathChange),
+    ) -> Option<PathGauges> {
+        let due = std::mem::take(&mut self.path_states_due);
+        if !due && age_ns(now, self.path_states_seen) < INTERVAL {
+            return None;
+        }
+        self.path_states_seen = now;
+        let mut gauges = PathGauges::default();
+        for index in 0..self.subscriptions.len() {
+            for path in 0..MAX_PATHS {
+                let Some(entry) = self.subscriptions.get(index).filter(|it| !it.removing) else {
+                    break;
+                };
+                let Some(state) = self.path_state(entry, path) else {
+                    continue;
+                };
+                let subscription = NetworkSubscription {
+                    endpoint: entry.endpoint,
+                    stream_id: entry.stream_id,
+                };
+                let now = Shown {
+                    fallback: state.in_fallback(),
+                    silent: state.without_replies,
+                };
+                gauges.fallback = gauges.fallback.saturating_add(u64::from(now.fallback));
+                gauges.silent = gauges.silent.saturating_add(u64::from(now.silent));
+                let shown = self
+                    .subscriptions
+                    .get_mut(index)
+                    .and_then(|entry| entry.states.shown.get_mut(path));
+                let Some(shown) = shown else {
+                    continue;
+                };
+                let was = std::mem::replace(shown, now);
+                for (replies, was, entered) in [
+                    (false, was.fallback, now.fallback),
+                    (true, was.silent, now.silent),
+                ] {
+                    if was != entered {
+                        each(PathChange {
+                            subscription,
+                            state,
+                            replies,
+                            entered,
+                        });
+                    }
+                }
+            }
+        }
+        Some(gauges)
+    }
+}

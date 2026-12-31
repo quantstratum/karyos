@@ -978,7 +978,7 @@ enum LaterPathError {
     /// Non-passing refusal (e.g. an address held by another program, an endpoint
     /// already serving the stream, or a receiver that is gone): counted once and
     /// never retried. What it has opened is to be released.
-    Failed,
+    Failed(MissingPath),
 }
 
 /// The paths that a subscription holds, each with whether its channel gives the
@@ -1009,7 +1009,7 @@ impl ApartStack {
 
 /// Shared subscription parameters used when opening a later path at add
 /// or on a duty-cycle retry.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct LaterPathSpec {
     endpoint: EndpointId,
     stream_id: i32,
@@ -1024,6 +1024,8 @@ struct LaterPathSpec {
     awaited: usize,
     /// The places that their NAK control groups still need.
     awaited_groups: usize,
+    /// Where the receiver tells of the replies on each path, the first one included.
+    cells: path_state::Cells,
 }
 
 /// A network subscription of this driver (W3): the receiver holds one
@@ -1047,6 +1049,8 @@ struct NetSubscription {
     /// The control endpoint of each of its paths, the first path first, if its channel
     /// declares two or more (ADR-0158). It has no `solicit` then.
     sockets: [path_socket::PathSocket; MAX_PATHS],
+    /// What the operator reads of these paths.
+    states: path_state::PathStates,
     /// The group of the first path.
     first_multicast: Option<MulticastConfig>,
     /// Whether the first path's multicast config names a specific address:
@@ -1606,6 +1610,10 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// A path is still to follow its receive endpoint to another interface
     /// ([`path_socket`]).
     follow_devices: bool,
+    /// When the states of the declared paths were last looked at, and whether to look at
+    /// once ([`path_state`]).
+    path_states_seen: u64,
+    path_states_due: bool,
     /// The last comparison found something, and its new findings are not taken yet
     /// ([`Self::take_path_reports`]).
     path_reports: bool,
@@ -1852,6 +1860,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             moved_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             compare_paths: false,
             follow_devices: false,
+            path_states_seen: 0,
+            path_states_due: false,
             path_reports: false,
             channels_not_apart: 0,
             subscriptions: Vec::with_capacity(config.agents.subscriptions),
@@ -2744,6 +2754,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 interface: bind.ip(),
             });
         }
+        let mut states = if declared {
+            path_state::PathStates::new(later.len().saturating_add(1))
+        } else {
+            path_state::PathStates::default()
+        };
         // The places that the later paths need go before every control endpoint.
         let awaited = self.places_for(later);
         // The first subscriber of a multicast key joins its NAK control
@@ -2847,7 +2862,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 identity,
                 conflated: conflated.map(|(lane, _)| lane),
                 solicit_from: from,
-                declared_paths: declared,
+                declared_paths: states.cells.first().cloned().flatten(),
                 register_at: register_at.zip(registration.clone()),
                 path_skew,
             };
@@ -2904,6 +2919,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             ttl,
             awaited,
             awaited_groups: 0,
+            cells: states.cells.clone(),
         };
         for (index, ((((slot, route), control_slot), admitted), (bind, config))) in held
             .iter_mut()
@@ -2924,13 +2940,18 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             let after = after.unwrap_or(&[]);
             spec.awaited = self.places_for(after);
             spec.awaited_groups = self.group_places_for(after, reliable);
-            let opened =
-                self.open_and_post_later_path(&spec, route, group, &mut reached, &mut apart);
+            let opened = self.open_and_post_later_path(
+                (&spec, index),
+                route,
+                group,
+                &mut reached,
+                &mut apart,
+            );
             // The add itself is no retry.
             reached.control_attempts = 0;
             // Held also while the path waits: nobody else takes the entry then.
             if let Some((at, _)) = named
-                && !matches!(opened, Err(LaterPathError::Failed))
+                && !matches!(opened, Err(LaterPathError::Failed(_)))
             {
                 control_group::hold_slot(&mut self.control_group_uses, &mut control_held, at);
             }
@@ -2971,13 +2992,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                         });
                     }
                 }
-                Err(LaterPathError::Failed) => {
+                Err(LaterPathError::Failed(why)) => {
+                    if let Some(missing) = states.missing.get_mut(index) {
+                        *missing = Some(why);
+                    }
                     self.release_opened(reached);
                     self.count_path_failure();
                 }
             }
         }
         self.compare_paths = true;
+        self.path_states_due = true;
         self.subscriptions.push(NetSubscription {
             endpoint,
             stream_id,
@@ -2986,6 +3011,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             control: control.map(|(control, _)| control),
             solicit,
             sockets,
+            states,
             first_multicast: multicast,
             first_names_address: names_address(multicast),
             control_reopens: Default::default(),
@@ -3299,20 +3325,22 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// `apart` has the paths that the subscription holds, and then this one too.
     fn open_and_post_later_path(
         &mut self,
-        spec: &LaterPathSpec,
+        (spec, slot): (&LaterPathSpec, usize),
         (bind, config): LaterRoute,
         group: Option<SocketAddr>,
         opened: &mut OpenedPath,
         apart: &mut ApartStack,
     ) -> Result<AdmittedLaterPath, LaterPathError> {
         self.forget_failing(opened);
+        let full = self.endpoints.free() == 0;
         let path = match opened.data {
             Some(path) => path,
             None => self
                 .hold_endpoint(bind, config)
                 .map_err(|error| match error {
                     DriverError::NetworkBusy => LaterPathError::Busy,
-                    _ => LaterPathError::Failed,
+                    _ if full => LaterPathError::Failed(MissingPath::TableFull),
+                    _ => LaterPathError::Failed(MissingPath::Refused),
                 })?,
         };
         opened.data = Some(path);
@@ -3332,7 +3360,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             if path != spec.endpoint && self.subscriptions.iter().any(leaves) {
                 return Err(LaterPathError::Busy);
             }
-            return Err(LaterPathError::Failed);
+            return Err(LaterPathError::Failed(MissingPath::NotApart));
         }
         // On the interface of a path that is held already, as when the
         // endpoint is shared and its address has moved since: one
@@ -3340,12 +3368,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         // of the routes.
         let named = (path, names_address(config));
         if config.is_some() && !self.endpoints.path_apart(named, apart.iter()) {
-            return Err(LaterPathError::Failed);
+            return Err(LaterPathError::Failed(MissingPath::NotApart));
         }
         if let Some(config) = config
             && self.path_has_no_place(path, config)
         {
-            return Err(LaterPathError::Failed);
+            return Err(LaterPathError::Failed(MissingPath::UnknownInterface));
         }
         self.endpoints.pin(path);
         // Its own NAK control group, if the table names one for its
@@ -3384,6 +3412,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             (None, None) => path_socket::PathSocket::default(),
         };
         opened.socket = Some(socket);
+        let cells = slot.checked_add(1).and_then(|at| spec.cells.get(at));
+        let cells = cells.cloned().flatten().unwrap_or_default();
         self.links
             .receiver
             .post(|reply| AgentCommand::AddSubscription {
@@ -3397,13 +3427,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 identity: spec.identity,
                 conflated: spec.conflated.map(|(lane, _)| lane),
                 solicit_from: socket.endpoint,
-                declared_paths: true,
+                declared_paths: Some(cells),
                 register_at: None,
                 path_skew: spec.path_skew,
             })
             .map_err(|error| match error {
                 AgentError::Busy(_) => LaterPathError::Busy,
-                _ => LaterPathError::Failed,
+                _ => LaterPathError::Failed(MissingPath::Refused),
             })?;
         apart.push(named);
         Ok(AdmittedLaterPath {
@@ -3528,6 +3558,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             ttl: entry.ttl,
             awaited: 0,
             awaited_groups: 0,
+            cells: entry.states.cells.clone(),
         };
         // One for all of them: two that open in the same cycle are compared
         // with each other too.
@@ -3550,8 +3581,13 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             {
                 *pending = None;
             }
-            let opened =
-                self.open_and_post_later_path(&spec, route, group, &mut item.opened, &mut apart);
+            let opened = self.open_and_post_later_path(
+                (&spec, item.slot),
+                route,
+                group,
+                &mut item.opened,
+                &mut apart,
+            );
             let waits = matches!(opened, Err(LaterPathError::Busy))
                 && !advance_retry(&mut item.attempts, &mut item.next_try_ns, now);
             if opened.is_err() && !waits {
@@ -3561,6 +3597,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             let Some(entry) = self.subscriptions.get_mut(index) else {
                 return;
             };
+            if let Some(missing) = entry.states.missing.get_mut(item.slot)
+                && !waits
+            {
+                *missing = match opened {
+                    Ok(_) => None,
+                    Err(LaterPathError::Failed(why)) => Some(why),
+                    Err(LaterPathError::Busy) => Some(MissingPath::Refused),
+                };
+            }
             if let Some(pending) = entry.pending_later.get_mut(item.slot) {
                 *pending = waits.then_some(item);
             }
@@ -7272,6 +7317,7 @@ pub(crate) fn e2e_config(stream_id: i32) -> crate::embedded::StreamConfig {
 pub mod control_group;
 mod control_recovery;
 mod path_socket;
+mod path_state;
 mod publish;
 mod subscribe;
 pub(crate) mod trace;
@@ -7282,7 +7328,10 @@ mod e2e;
 #[cfg(test)]
 mod netem;
 
+pub use crate::agents::path_health::ControlSendFailures;
 pub use control_recovery::ControlRecoveries;
+pub(crate) use path_state::PathGauges;
+pub use path_state::{MissingPath, NetworkPathState, NoPathSocket, PathControls};
 pub use publish::NetworkGuard;
 
 #[cfg(test)]
