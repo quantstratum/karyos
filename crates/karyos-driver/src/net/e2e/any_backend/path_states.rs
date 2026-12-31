@@ -13,6 +13,7 @@ use super::*;
 use crate::agents::path_health::Fault;
 use crate::capabilities::{PATHS_IN_FALLBACK_LABEL, PATHS_WITHOUT_REPLIES_LABEL};
 use crate::diagnostics::ErrorCode;
+use crate::net::RecordText;
 use crate::net::{
     ControlSendFailures, LaterRoute, MissingPath, NetworkPathState, NoPathSocket, PathControls,
 };
@@ -233,4 +234,120 @@ fn a_failed_send_is_shown_for_its_path() {
     };
     let none = ControlSendFailures::default();
     assert_eq!([states[0].failures, states[1].failures], [none, expected]);
+}
+
+/// A socket that was never bound to an interface fails for good. While it is opened again
+/// its path does not count as back on its interface.
+#[test]
+fn a_recovery_does_not_end_a_fallback() {
+    let mut backend = Local::new();
+    backend.isolates = true;
+    backend.binding = Some(CapabilityState::Fallback(Reason::Denied { errno: 1 }));
+    backend.device.lock().unwrap().interfaces = vec![(on(1), 1), (on(2), 2)];
+    let (mut driver, device) = scripted_on(backend, config(ThreadingMode::Shared));
+    let handle = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    assert_eq!(gauges(&driver), [2, 0]);
+    let net = driver.net.as_ref().unwrap();
+    let old = net.subscriptions[0].sockets[0].endpoint.unwrap();
+    fail_for_good(&mut driver, &device, old);
+    device.lock().unwrap().busy = Some((Call::Open, Err(FAULT)));
+    run_for(&mut driver, Duration::from_millis(250));
+    let state = driver.network_path_states(&handle)[0];
+    assert!(state.recovering);
+    let bound = matches!(state.controls, PathControls::Interface(_));
+    assert!(!bound, "{state:?}");
+    assert_eq!(gauges(&driver), [2, 0]);
+    device.lock().unwrap().busy = None;
+    pump(&mut [&mut driver], |drivers| {
+        !drivers[0].network_path_states(&handle)[0].recovering
+    });
+    run_for(&mut driver, Duration::from_millis(120));
+    assert_eq!(gauges(&driver), [2, 0]);
+    assert_eq!(fallbacks(&driver).len(), 2, "{:?}", fallbacks(&driver));
+}
+
+/// The record of a path that enters or leaves a state allocates nothing either.
+#[test]
+fn a_change_of_a_state_allocates_nothing() {
+    let (mut driver, _device) = driver_with_room(2);
+    let _ = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1).unwrap();
+    let ((), allocations) = count_allocations(|| driver.watch_path_states());
+    assert_eq!(fallbacks(&driver).len(), 2, "both entered");
+    assert_eq!(allocations, 0);
+}
+
+/// A path without an address moves to an interface that has none for it. It ends and
+/// waits, and is no path that sends from its receive endpoint. It goes on when the
+/// interface has an address.
+#[test]
+fn a_path_waits_for_an_address_after_a_move() {
+    let (mut driver, device) = driver_with_room(16);
+    let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    device.lock().unwrap().interfaces.push((any, 9));
+    let handle = add(&mut driver, STREAM, (unnamed(), &[path(2)]), false, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    let of = |driver: &Scripted| controls(&driver.network_path_states(&handle));
+    let other = PathControls::Interface(2);
+    assert_eq!(of(&driver), [PathControls::Interface(9), other]);
+    let mut held = device.lock().unwrap();
+    held.interfaces = vec![(on(2), 2), (any, 8)];
+    held.bare = Some(8);
+    drop(held);
+    let receive = driver.net.as_ref().unwrap().subscriptions[0].endpoint;
+    let (endpoints, links) = driver.net.as_mut().unwrap().endpoints_mut();
+    endpoints.reset(links, receive).unwrap();
+    let waits = PathControls::Waits(NoPathSocket::NoAddress { interface: 8 });
+    pump(&mut [&mut driver], |drivers| {
+        of(&*drivers[0]) == [waits, other]
+    });
+    run_for(&mut driver, Duration::from_millis(150));
+    assert_eq!(of(&driver), [waits, other]);
+    assert_eq!(gauges(&driver), [1, 0]);
+    let role = driver.net.as_mut().unwrap().receiver_role().unwrap();
+    assert!(role.waits_for_control((receive, STREAM)));
+
+    device.lock().unwrap().bare = None;
+    let back = [PathControls::Interface(8), other];
+    pump(&mut [&mut driver], |drivers| of(&*drivers[0]) == back);
+    run_for(&mut driver, Duration::from_millis(150));
+    assert_eq!(gauges(&driver), [0, 0]);
+    let role = driver.net.as_mut().unwrap().receiver_role().unwrap();
+    assert!(!role.waits_for_control((receive, STREAM)));
+}
+
+/// A path whose interface is gone is shown as such, counted and recorded.
+#[test]
+fn a_path_without_its_interface_is_shown() {
+    let (mut driver, device) = driver_with_room(16);
+    let handle = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    let gone = OpenError::Os {
+        operation: "setsockopt IP_ADD_MEMBERSHIP",
+        errno: 19,
+    };
+    device.lock().unwrap().busy = Some((Call::Reopen, Err(gone)));
+    let receive = driver.net.as_ref().unwrap().subscriptions[0].endpoint;
+    let (endpoints, links) = driver.net.as_mut().unwrap().endpoints_mut();
+    endpoints.reset(links, receive).unwrap();
+    run_for(&mut driver, Duration::from_millis(150));
+    let states = driver.network_path_states(&handle);
+    let away = PathControls::Waits(NoPathSocket::InterfaceGone);
+    assert_eq!(controls(&states), [away, PathControls::Interface(2)]);
+    assert_eq!(gauges(&driver), [1, 0]);
+    device.lock().unwrap().busy = None;
+    pump(&mut [&mut driver], |drivers| gauges(&*drivers[0]) == [0, 0]);
+    let keys: Vec<u64> = fallbacks(&driver).iter().map(|(key, _)| *key).collect();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert!(keys.contains(&0) && keys.contains(&1), "{keys:?}");
+}
+
+/// The text of a record is cut at its bound, between two characters.
+#[test]
+fn a_long_record_is_cut() {
+    let long = format!("a{}", "é".repeat(600));
+    let text = RecordText::of(&long);
+    assert_eq!(text.as_str().len(), 511);
+    assert!(long.starts_with(text.as_str()));
+    assert_eq!(RecordText::of("short").as_str(), "short");
 }

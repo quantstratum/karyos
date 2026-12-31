@@ -14,6 +14,11 @@ use crate::agents::AgentConfig;
 use crate::net::{EndpointPurpose, LaterRoute, NetSubscription};
 
 const STREAM: i32 = 10;
+/// No interface has the address any more (`ENODEV`).
+const GONE: OpenError = OpenError::Os {
+    operation: "setsockopt IP_ADD_MEMBERSHIP",
+    errno: 19,
+};
 
 fn driver() -> (Scripted, Knobs) {
     driver_of(&[], AgentConfig::default().command_capacity)
@@ -407,4 +412,99 @@ fn a_path_of_no_address_does_not_take_the_control_endpoint() {
     run_for(&mut driver, Duration::from_millis(5));
     assert_eq!(open(&driver), [(any, 9, 1), (on(2), 2, 1)]);
     assert_ne!(sockets(&driver, STREAM)[0], Some(old));
+}
+
+/// The receive endpoint of a path is reset while its interface is gone. The path alone
+/// is away, and comes back when there is an interface again, on its new index.
+#[test]
+fn a_path_comes_back_with_its_interface() {
+    for place in [0, 1] {
+        let (mut driver, device) = driver();
+        let handle = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1).unwrap();
+        run_for(&mut driver, Duration::from_millis(5));
+        let entry = subscription(&driver, STREAM);
+        let receive = [Some(entry.endpoint), entry.later[0]][place].unwrap();
+        let before = sockets(&driver, STREAM);
+        device.lock().unwrap().busy = Some((Call::Reopen, Err(GONE)));
+        let (endpoints, links) = driver.net.as_mut().unwrap().endpoints_mut();
+        endpoints.reset(links, receive).unwrap();
+        // Longer than an address in use is waited for.
+        run_for(&mut driver, Duration::from_millis(1_300));
+        let net = driver.net.as_ref().unwrap();
+        assert!(!net.endpoints.is_active(receive));
+        assert_eq!(net.endpoints_failed(), 0);
+        assert_eq!(sockets(&driver, STREAM)[1 - place], before[1 - place]);
+
+        let mut now = vec![(on(1), 1), (on(2), 2)];
+        now[place].1 = 7;
+        let mut held = device.lock().unwrap();
+        (held.busy, held.interfaces) = (None, now.clone());
+        drop(held);
+        pump(&mut [&mut driver], |drivers| {
+            let net = drivers[0].net.as_ref().unwrap();
+            net.endpoints.is_active(receive) && open(&*drivers[0]).iter().any(|it| it.1 == 7)
+        });
+        run_for(&mut driver, Duration::from_millis(5));
+        let mut expected: Vec<_> = now.iter().map(|(at, index)| (*at, *index, 1)).collect();
+        expected.sort_unstable();
+        assert_eq!(open(&driver), expected);
+        assert_eq!(driver.remove_network_subscription(handle), Ok(true));
+    }
+}
+
+/// A removal does not wait for an interface that is gone.
+#[test]
+fn a_path_without_its_interface_can_be_removed() {
+    let (mut driver, device) = driver();
+    let handle = add(&mut driver, STREAM, (path(1), &[path(2)]), false, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    let receive = subscription(&driver, STREAM).endpoint;
+    device.lock().unwrap().busy = Some((Call::Reopen, Err(GONE)));
+    let (endpoints, links) = driver.net.as_mut().unwrap().endpoints_mut();
+    endpoints.reset(links, receive).unwrap();
+    run_for(&mut driver, Duration::from_millis(30));
+    assert_eq!(driver.remove_network_subscription(handle), Ok(true));
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints.is_empty()
+    });
+}
+
+/// The interface of a path without an address has none that a socket can have. The path
+/// does not send from its receive endpoint, with an address that the kernel chooses: a
+/// first path is refused by name, and a later one is counted.
+#[test]
+fn a_path_of_no_address_needs_one_on_its_interface() {
+    let (mut driver, device) = driver();
+    let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let mut held = device.lock().unwrap();
+    held.interfaces.push((any, 9));
+    held.bare = Some(9);
+    drop(held);
+    let refused = add(&mut driver, STREAM, (unnamed(), &[path(2)]), false, 1);
+    let expected = DriverError::NoInterfaceAddress { interface: 9 };
+    assert_eq!(refused, Err(expected), "it sends from its receive endpoint");
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints.is_empty()
+    });
+    let _ = add(&mut driver, STREAM, (path(1), &[unnamed()]), false, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    assert_eq!(subscription(&driver, STREAM).later, [None; 3]);
+    assert_eq!(driver.network_path_counters().1, 1);
+}
+
+/// A path whose receive endpoint could not open yet keeps its place in the table from the
+/// sockets of the paths after it, in the add itself too.
+#[test]
+fn a_path_that_waits_in_an_add_keeps_its_place() {
+    let (mut driver, device) = driver_with_room(5);
+    let leaves = add(&mut driver, STREAM + 1, (path(2), &[]), false, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    device.lock().unwrap().busy = Some((Call::Retire, Ok(())));
+    assert_eq!(driver.remove_network_subscription(leaves), Ok(true));
+    run_for(&mut driver, Duration::from_millis(5));
+    // Two endpoints close, and the first and the third path open theirs: one place.
+    let paths = [path(2), path(3)];
+    let _ = add(&mut driver, STREAM, (path(1), &paths), false, 1).unwrap();
+    assert!(subscription(&driver, STREAM).waits());
+    assert_eq!(open(&driver), [], "it took the place of the second path");
 }

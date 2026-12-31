@@ -18,6 +18,9 @@
 //!   the endpoint of a NAK control group.
 //! - **The receive endpoint moves to another interface** with a reset: the path ends, and
 //!   is established again from the socket of the new interface.
+//! - **A path without an address** has the one that the backend chooses on its interface.
+//!   If that has none, the path is refused at the add; later it ends and waits. It never
+//!   sends from its receive endpoint for this, with an address that the kernel chooses.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
@@ -73,6 +76,15 @@ impl PathSocket {
     }
 }
 
+/// Whether a path has to wait for its socket, instead of sending from its receive
+/// endpoint: it names no address, and there is none to give it.
+pub(super) const fn waits(why: NoPathSocket) -> bool {
+    matches!(
+        why,
+        NoPathSocket::NoAddress { .. } | NoPathSocket::UnknownInterface
+    )
+}
+
 /// The address of a path to the group `config` whose control socket binds it:
 /// unspecified for one that its channel does not give.
 fn address_of(config: MulticastConfig) -> Ipv4Addr {
@@ -126,7 +138,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     ///
     /// # Errors
     ///
-    /// [`DriverError::NetworkBusy`]: an agent's command ring has no room for it now.
+    /// - [`DriverError::NetworkBusy`]: an agent's command ring has no room for it now.
+    /// - [`DriverError::NoInterfaceAddress`]: the path names no address, and its
+    ///   interface has none.
     pub(super) fn hold_path_socket(
         &mut self,
         path: EndpointId,
@@ -141,8 +155,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         }
         let device = self.endpoints.interface(path);
         let opened = self.open_path_socket(device, config, awaited);
-        if opened == Err(NoPathSocket::Busy) {
-            return Err(DriverError::NetworkBusy);
+        match opened {
+            Err(NoPathSocket::Busy) => return Err(DriverError::NetworkBusy),
+            Err(NoPathSocket::NoAddress { interface }) => {
+                return Err(DriverError::NoInterfaceAddress { interface });
+            }
+            _ => {}
         }
         let now = (self.clock)();
         Ok(PathSocket::tried(
@@ -155,18 +173,30 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
 
     /// The control socket of the first path of a new subscription. A full ring leaves it
     /// without one, to be tried again.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::NoInterfaceAddress`], as [`Self::hold_path_socket`].
     pub(super) fn first_path_socket(
         &mut self,
         path: EndpointId,
         config: MulticastConfig,
         awaited: usize,
-    ) -> PathSocket {
-        self.hold_path_socket(path, config, awaited)
-            .unwrap_or_else(|_| {
+    ) -> Result<PathSocket, DriverError> {
+        match self.hold_path_socket(path, config, awaited) {
+            Err(DriverError::NetworkBusy) => {
                 let device = self.endpoints.interface(path);
                 let busy = Err(NoPathSocket::Busy);
-                PathSocket::tried(busy, device, (self.clock)(), REOPEN_RETRY_INITIAL_NS)
-            })
+                let now = (self.clock)();
+                Ok(PathSocket::tried(
+                    busy,
+                    device,
+                    now,
+                    REOPEN_RETRY_INITIAL_NS,
+                ))
+            }
+            held => held,
+        }
     }
 
     /// The control socket on the interface `device` for a path to `config`, held once
@@ -216,6 +246,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             .hold_for_open(bind, Groups::None, purpose, true)
             .map_err(|(error, errno)| match error {
                 DriverError::NetworkBusy => NoPathSocket::Busy,
+                DriverError::NoInterfaceAddress { interface } => {
+                    NoPathSocket::NoAddress { interface }
+                }
                 _ => NoPathSocket::Refused { errno },
             })?;
         let on = self.endpoints.interface(held);
@@ -312,14 +345,31 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             return;
         };
         let stream_id = entry.stream_id;
+        let refused = entry.sockets.get(place).and_then(|socket| socket.refused);
+        let waited = refused.is_some_and(waits);
         let device = self.endpoints.interface(path);
         // A full ring is tried again after the pause, as a refusal is.
         let mut opened = self.open_path_socket(device, config, 0);
-        if let Ok(new) = opened
-            && !self.tell_path_socket(path, stream_id, Some(new), false)
+        let waits = match opened {
+            // It says nothing about the address.
+            Err(NoPathSocket::Busy) => waited,
+            Err(why) => waits(why),
+            Ok(_) => false,
+        };
+        // A path that is bound keeps its source.
+        if (opened.is_ok() || waits != waited)
+            && !self.tell_path_socket(path, stream_id, (opened, false))
         {
-            release(&mut self.send_endpoints, new);
+            if let Ok(new) = opened {
+                release(&mut self.send_endpoints, new);
+            }
             opened = Err(NoPathSocket::Busy);
+        }
+        // What the receiver was told last stands.
+        if opened == Err(NoPathSocket::Busy)
+            && let Some(refused) = refused
+        {
+            opened = Err(refused);
         }
         let pause_ns = next_reopen_pause(retry.pause_ns);
         let socket = self
@@ -364,7 +414,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         if opened == Err(NoPathSocket::Busy) {
             return false;
         }
-        if !self.tell_path_socket(path, stream_id, opened.ok(), true) {
+        if !self.tell_path_socket(path, stream_id, (opened, true)) {
             if let Ok(new) = opened {
                 release(&mut self.send_endpoints, new);
             }
@@ -383,21 +433,21 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         true
     }
 
-    /// Tells the receiver that the exchanges of the path on `path` leave from `control`
-    /// from now on, and with `ends` that the path is lost as it is. Returns whether
-    /// there was room.
+    /// Tells the receiver that the exchanges of the path on `path` leave from the socket
+    /// that was `opened` from now on, or why there is none, and with `ends` that the path
+    /// is lost as it is. Returns whether there was room.
     fn tell_path_socket(
         &self,
         path: EndpointId,
         stream_id: i32,
-        control: Option<EndpointId>,
-        ends: bool,
+        (opened, ends): (Result<EndpointId, NoPathSocket>, bool),
     ) -> bool {
         let post = |reply| AgentCommand::PathControl {
             reply,
             endpoint: path,
             stream_id,
-            control,
+            control: opened.ok(),
+            waits: opened.err().is_some_and(waits),
             ends,
         };
         self.links.receiver.post(post).is_ok()

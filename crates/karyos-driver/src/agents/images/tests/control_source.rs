@@ -235,6 +235,7 @@ fn a_new_control_endpoint_is_for_the_next_exchange() {
             stream_id,
             control: Some(new),
             ends,
+            waits: false,
         };
         rig.links.receiver.post(post).unwrap();
         rig.until(true, |rig| {
@@ -257,6 +258,78 @@ fn a_new_control_endpoint_is_for_the_next_exchange() {
         assert!(sources(&mut rig).contains(&at(&rig, last)), "ends: {ends}");
         nothing_astray(&rig);
     }
+}
+
+/// A path that has to wait for a control endpoint ends, and answers no ANNOUNCE from its
+/// receive endpoint. It is established when it has one.
+#[test]
+fn a_path_that_waits_for_a_control_endpoint_is_quiet() {
+    let (mut rig, _b) = Rig::new(declared());
+    let slot = established(&mut rig);
+    let (b2, _) = second_apart(&mut rig, slot, &declared());
+    let new = control(&mut rig);
+    let stream_id = announce(65_536).alias.stream_id;
+    let tell = |rig: &mut Rig, control: Option<EndpointId>| {
+        let post = |reply| AgentCommand::PathControl {
+            reply,
+            endpoint: b2,
+            stream_id,
+            control,
+            ends: control.is_none(),
+            waits: control.is_none(),
+        };
+        rig.links.receiver.post(post).unwrap();
+        rig.round(true);
+    };
+    tell(&mut rig, None);
+    assert_eq!(rig.agents.receiver.role.live_paths(slot), 1);
+    let before = challenge_endpoints(&rig).len();
+    for _ in 0..3 {
+        rig.reannounce(b2, announce(65_536));
+        rig.round(true);
+    }
+    assert_eq!(challenge_endpoints(&rig).len(), before);
+    assert!(rig.agents.receiver.counters().setups_deferred >= 3);
+
+    tell(&mut rig, Some(new));
+    let _ = with_control(&mut rig, Some(new), |rig| {
+        rig.reannounce(b2, announce(65_536));
+    });
+    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+    assert_eq!(challenge_endpoints(&rig).last(), Some(&new));
+}
+
+/// The path moves to another interface while an image is being created from its ANSWER:
+/// the image does not go on from the control endpoint that is released.
+#[test]
+fn an_image_created_before_a_path_moved_does_not_use_the_old_endpoint() {
+    let (mut rig, b) = Rig::new(declared());
+    rig.until(false, |rig| rig.agents.receiver.role.installing() == 1);
+    let old = rig.solicit.unwrap();
+    // Without the image table: the image is still being created.
+    let request = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let new = rig.endpoints.open(&rig.links, request).unwrap();
+    rig.until(false, |rig| rig.endpoints.is_active(new));
+    assert_eq!(rig.agents.receiver.role.installing(), 1);
+    let stream_id = announce(65_536).alias.stream_id;
+    let post = |reply| AgentCommand::PathControl {
+        reply,
+        endpoint: b,
+        stream_id,
+        control: Some(new),
+        ends: true,
+        waits: false,
+    };
+    rig.links.receiver.post(post).unwrap();
+    rig.round(false);
+    let old = at(&rig, old);
+    rig.until(true, |rig| rig.agents.receiver.role.installing() == 0);
+    for _ in 0..200 {
+        rig.round(true);
+    }
+    let held = rig.agents.sender.role.sm_sources();
+    assert!(!held.contains(&Some(old)), "{held:?}");
+    assert_eq!(rig.agents.receiver.counters().images_closed_control_lost, 1);
 }
 
 /// The conductor reads of each declared path when it had its last RTTM REPLY and how many

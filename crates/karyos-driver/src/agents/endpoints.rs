@@ -22,7 +22,8 @@
 //!   an error of its socket, asks for one too ([`AgentEvent::HalfFailed`],
 //!   karyos#1572), under the same interval. A port that is still taken is
 //!   tried again in later polls, for at most [`REOPEN_BOUND`]
-//!   (karyos#1573).
+//!   (karyos#1573). A path of a channel whose interface is gone waits for it
+//!   without a bound (ADR-0158).
 //! - **Retire.** The same hand back and join, then `retire` until complete:
 //!   the socket closes and the entry leaves the table.
 //! - **More than one cycle.** A backend that answers [`Progress::NotYet`] to a
@@ -303,6 +304,9 @@ struct Wait {
     waited: u64,
     /// The least time from the last try to the next one (ns).
     pause: u64,
+    /// Its interface is gone ([`Endpoints::return_with_interface`]): it is waited for
+    /// without a bound. Otherwise its address is in use.
+    gone: bool,
 }
 
 impl Wait {
@@ -312,6 +316,22 @@ impl Wait {
             tried: now,
             waited: 0,
             pause: REOPEN_PAUSE_MIN,
+            gone: false,
+        }
+    }
+
+    /// The wait for an interface after a try at `now`, `before` being the one so far.
+    fn gone(before: Option<Self>, now: u64) -> Self {
+        let pause = before
+            .filter(|before| before.gone)
+            .map_or(REOPEN_PAUSE_MIN, |before| {
+                before.pause.saturating_mul(2).min(GONE_PAUSE_MAX)
+            });
+        Self {
+            tried: now,
+            waited: 0,
+            pause,
+            gone: true,
         }
     }
 
@@ -327,6 +347,7 @@ impl Wait {
                 .saturating_mul(2)
                 .min(REOPEN_PAUSE_MAX)
                 .min(REOPEN_BOUND.saturating_sub(waited)),
+            gone: false,
         }
     }
 
@@ -398,6 +419,9 @@ struct Entry<B: Backend> {
     /// A subscription holds it ([`Endpoints::pin`]): its address is what
     /// publishers send to, so it never moves.
     pinned: bool,
+    /// A reset that finds no interface for its group waits for one
+    /// ([`Endpoints::return_with_interface`]).
+    returns: bool,
     /// The bound local address of the current epoch.
     local: std::net::SocketAddr,
     /// The unspecified address that it was asked for, if the driver bound it to
@@ -476,6 +500,9 @@ const REOPEN_PAUSE_MIN: u64 = 1_000_000;
 /// The longest pause between two tries of a reopen (ns), as for a lock that
 /// a child process can hold (`karyos_sys::spawn_window`).
 const REOPEN_PAUSE_MAX: u64 = 10_000_000;
+
+/// The longest pause between two tries of a reopen that waits for its interface (ns).
+const GONE_PAUSE_MAX: u64 = 1_000_000_000;
 
 /// The endpoint table's counters; checked, sticky on overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -590,6 +617,17 @@ impl<B: Backend> std::fmt::Debug for Endpoints<B> {
 /// at most `MAX_TX_SLOTS` of them.
 const MAX_DRAIN_CALLS: u32 = 4096;
 
+/// Whether `error` says that no interface has the address or the index that was asked
+/// for, or that there is no route to choose one by.
+fn interface_gone(error: &karyos_io::backend::OpenError) -> bool {
+    /// `ENXIO` and `ENODEV`, the same on Linux and macOS.
+    const NONE: [i32; 2] = [6, 19];
+    matches!(error, karyos_io::backend::OpenError::Os { errno, .. }
+        if NONE.contains(errno)
+            || std::io::Error::from_raw_os_error(*errno).kind()
+                == std::io::ErrorKind::AddrNotAvailable)
+}
+
 /// The pause between two rounds of a stop ([`Endpoints::reclaim`]).
 const STOP_PAUSE: Duration = Duration::from_millis(1);
 
@@ -669,6 +707,24 @@ impl<B: Backend> Endpoints<B> {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == endpoint) {
             entry.pinned = true;
         }
+    }
+
+    /// A reset of `endpoint` that finds its interface gone waits until there is one
+    /// again, for as long as it takes, instead of failing the endpoint: it is a path of
+    /// a channel, whose other paths go on (ADR-0158 decision 5).
+    pub(crate) fn return_with_interface(&mut self, endpoint: EndpointId) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == endpoint) {
+            entry.returns = true;
+        }
+    }
+
+    /// Whether `endpoint` waits for an interface
+    /// ([`Endpoints::return_with_interface`]).
+    pub(crate) fn is_without_interface(&self, endpoint: EndpointId) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.id == endpoint
+                && matches!(&entry.state, State::Reopening { wait, .. } if wait.gone)
+        })
     }
 
     /// Whether the `paths` of one channel to a group, each with whether the channel
@@ -1075,6 +1131,7 @@ impl<B: Backend> Endpoints<B> {
                     control_group,
                     movable: false,
                     pinned: false,
+                    returns: false,
                     local,
                     asked,
                     capabilities,
@@ -1106,6 +1163,7 @@ impl<B: Backend> Endpoints<B> {
             control_group,
             movable: false,
             pinned: false,
+            returns: false,
             local,
             asked,
             capabilities,
@@ -2004,7 +2062,8 @@ impl<B: Backend> Endpoints<B> {
 
     /// Reopens the reset endpoint of the entry at `index`. While its own
     /// address is in use the entry waits, unless it may move; `waited` is the
-    /// wait so far. Any other error is final.
+    /// wait so far. So does a path of a channel whose interface is gone. Any other error
+    /// is final.
     fn reopen(
         &mut self,
         index: usize,
@@ -2037,7 +2096,7 @@ impl<B: Backend> Endpoints<B> {
                 self.backend.reopen(&mut entry.endpoint, &request)
             }
             Err(error) if error.address_in_use() => {
-                let wait = if let Some(before) = waited {
+                let wait = if let Some(before) = waited.filter(|before| !before.gone) {
                     before.again(now)
                 } else {
                     self.counters.bump(|c| &mut c.reopens_waited);
@@ -2054,6 +2113,11 @@ impl<B: Backend> Endpoints<B> {
                 } else {
                     entry.state = State::Reopening { returned, wait };
                 }
+                return;
+            }
+            Err(error) if entry.returns && interface_gone(&error) => {
+                let wait = Wait::gone(waited, now);
+                entry.state = State::Reopening { returned, wait };
                 return;
             }
             reopened => reopened,

@@ -2513,6 +2513,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             {
                 return (DriverError::GroupTxUnsupported { field }, None);
             }
+            // What a backend answers for an endpoint on a device that has no address.
+            if let crate::agents::endpoints::EndpointError::Open(
+                karyos_io::backend::OpenError::InvalidConfig {
+                    field: "device",
+                    value,
+                },
+            ) = error
+            {
+                let interface = u32::try_from(value).unwrap_or(u32::MAX);
+                return (DriverError::NoInterfaceAddress { interface }, None);
+            }
             let (errno, in_use) = match error {
                 crate::agents::endpoints::EndpointError::Agent(
                     crate::agents::AgentError::Busy(_),
@@ -2756,6 +2767,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 interface: bind.ip(),
             });
         }
+        if declared && multicast.is_some() {
+            self.endpoints.return_with_interface(endpoint);
+        }
         let mut states = if declared {
             path_state::PathStates::new(later.len().saturating_add(1))
         } else {
@@ -2812,7 +2826,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let first_socket = match multicast.filter(|_| declared) {
             Some(config) => {
                 let awaited = awaited.saturating_add(self.group_places_for(later, reliable));
-                self.first_path_socket(endpoint, config, awaited)
+                match self.first_path_socket(endpoint, config, awaited) {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        release(&mut self.send_endpoints, endpoint);
+                        if let Some((control, _)) = control {
+                            release(&mut self.send_endpoints, control);
+                        }
+                        self.release_control_groups(&control_held);
+                        return Err(error);
+                    }
+                }
             }
             None => path_socket::PathSocket::default(),
         };
@@ -2940,8 +2964,19 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             let route = (*bind, *config);
             let after = index.checked_add(1).and_then(|next| later.get(next..));
             let after = after.unwrap_or(&[]);
-            spec.awaited = self.places_for(after);
-            spec.awaited_groups = self.group_places_for(after, reliable);
+            // And those before it that wait: the table does not have them yet.
+            let waiting = |pending: &&PendingLaterPath| pending.opened.data.is_none();
+            let before = pending_later.iter().flatten().filter(waiting);
+            let (mut places, mut groups) = (0_usize, 0_usize);
+            for pending in before {
+                places = places.saturating_add(1);
+                let route = [(pending.bind, pending.config)];
+                groups = groups.saturating_add(self.group_places_for(&route, reliable));
+            }
+            spec.awaited = self.places_for(after).saturating_add(places);
+            spec.awaited_groups = self
+                .group_places_for(after, reliable)
+                .saturating_add(groups);
             let opened = self.open_and_post_later_path(
                 (&spec, index),
                 route,
@@ -3378,6 +3413,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             return Err(LaterPathError::Failed(MissingPath::UnknownInterface));
         }
         self.endpoints.pin(path);
+        if config.is_some() {
+            self.endpoints.return_with_interface(path);
+        }
         // Its own NAK control group, if the table names one for its
         // interface (karyos#1064); a paired unicast path joins none
         // (karyos#1043).
@@ -3410,7 +3448,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     config,
                     spec.awaited.saturating_add(spec.awaited_groups),
                 )
-                .map_err(|_| LaterPathError::Busy)?,
+                .map_err(|error| match error {
+                    DriverError::NoInterfaceAddress { .. } => {
+                        LaterPathError::Failed(MissingPath::NoAddress)
+                    }
+                    _ => LaterPathError::Busy,
+                })?,
             (None, None) => path_socket::PathSocket::default(),
         };
         opened.socket = Some(socket);
@@ -7332,8 +7375,8 @@ mod netem;
 
 pub use crate::agents::path_health::ControlSendFailures;
 pub use control_recovery::ControlRecoveries;
-pub(crate) use path_state::PathGauges;
 pub use path_state::{MissingPath, NetworkPathState, NoPathSocket, PathControls};
+pub(crate) use path_state::{PathGauges, RecordText};
 pub use publish::NetworkGuard;
 
 #[cfg(test)]

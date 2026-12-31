@@ -66,7 +66,9 @@ impl Heard {
     }
 }
 
-/// What the receiver tells of one declared path.
+/// What the receiver tells of one declared path. The driver makes one with the
+/// subscription, reads it, and shows it as `NetworkPathState`; a new one is
+/// `PathCells::default()`.
 #[derive(Debug, Default)]
 pub struct PathCells {
     /// One more than the time of the last accepted REPLY; 0 for none.

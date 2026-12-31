@@ -27,6 +27,7 @@ use super::{
 };
 use crate::agents::{AgentCommand, ControlNews, EndpointId};
 use crate::embedded::StreamTerms;
+use crate::error::DriverError;
 
 /// What became of the unicast control endpoints that failed for good
 /// ([`EmbeddedDriver::network_control_recoveries`](crate::embedded::EmbeddedDriver::network_control_recoveries)).
@@ -81,6 +82,9 @@ struct Recovery {
     told: bool,
     /// The new endpoint, until it works and the receiver knows it.
     opened: Option<EndpointId>,
+    /// The last try found no address on the interface of a path that names none: the
+    /// path goes on waiting, and does not use its receive endpoint.
+    no_address: bool,
     stage: Stage,
 }
 
@@ -175,6 +179,7 @@ impl ControlRecovery {
             }),
             told: false,
             opened: None,
+            no_address: false,
             stage: Stage::Address,
         });
         true
@@ -324,7 +329,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 Stage::Address => recovery.address,
                 Stage::Late | Stage::AnyPort { .. } => recovery.key.0,
             };
-            recovery.opened = self.open_control(recovery.key, at);
+            let opened = self.open_control(recovery.key, at);
+            recovery.no_address = matches!(opened, Err(DriverError::NoInterfaceAddress { .. }));
+            recovery.opened = opened.ok();
             if recovery.opened.is_none() {
                 recovery.refused(now);
             }
@@ -333,6 +340,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
         }
         if recovery.opened.is_none()
+            && !recovery.no_address
             && let Stage::AnyPort { tried: true, told } = &mut recovery.stage
             && !*told
         {
@@ -399,15 +407,22 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
 
     /// Opens a control endpoint at `at`, its port 0 for any. It is held once,
     /// under `key`: the next subscription finds it there. A refusal is counted.
-    fn open_control(&mut self, (bind, purpose): Key, at: SocketAddr) -> Option<EndpointId> {
+    fn open_control(
+        &mut self,
+        (bind, purpose): Key,
+        at: SocketAddr,
+    ) -> Result<EndpointId, DriverError> {
         #[cfg(test)]
         let refused = self.fail_control_endpoint;
         #[cfg(not(test))]
         let refused = false;
-        let opened = (!refused)
-            .then(|| self.open_at(bind, at, Groups::None, purpose).ok())
-            .flatten();
-        if opened.is_none() {
+        let opened = if refused {
+            Err(DriverError::NetworkEndpoint)
+        } else {
+            self.open_at(bind, at, Groups::None, purpose)
+                .map_err(|(error, _)| error)
+        };
+        if opened.is_err() {
             self.count_solicit_failure();
         }
         opened

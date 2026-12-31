@@ -3403,9 +3403,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 stream_id,
                 control,
                 ends,
+                waits,
                 ..
             } => {
-                self.path_control((endpoint, stream_id), control, ends);
+                self.path_control((endpoint, stream_id), control, (ends, waits));
                 None
             }
             AgentCommand::ReplaceControlGroup {

@@ -198,6 +198,8 @@ pub(crate) struct Device {
     pub(crate) asked: usize,
     /// The port of the endpoint for groups on this address is in use at each reopen.
     pub(crate) taken: Option<IpAddr>,
+    /// The interface with this number has no address for an endpoint that names none.
+    pub(crate) bare: Option<u32>,
     /// An open at the address of a group is refused, as by a backend that binds
     /// only to addresses of the host.
     pub(crate) no_group_bind: bool,
@@ -574,6 +576,16 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
             return Err(OpenError::InvalidConfig {
                 field: "local",
                 value: 0,
+            });
+        }
+        let bare = self.device.lock().unwrap().bare;
+        if let Some(on) = request.device
+            && bare == Some(on.get())
+            && request.local.ip().is_unspecified()
+        {
+            return Err(OpenError::InvalidConfig {
+                field: "device",
+                value: u64::from(on.get()),
             });
         }
         let (held, seats) = self.sockets.open(request, instance)?;

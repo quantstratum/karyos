@@ -44,6 +44,15 @@ pub enum NoPathSocket {
     OtherInterface,
     /// The path has no address, and its interface is not known.
     UnknownInterface,
+    /// The path has no address, and its interface has none for it: no primary IPv4
+    /// address.
+    NoAddress {
+        /// The index of the interface.
+        interface: u32,
+    },
+    /// The interface of the path is gone, or its address is on none: its receive endpoint
+    /// waits for one.
+    InterfaceGone,
     /// It has one now. The path was established before, and keeps its source until it is
     /// established again.
     StillBound,
@@ -63,6 +72,10 @@ impl fmt::Display for NoPathSocket {
                 f.write_str("its socket was not on the interface of the receive endpoint")
             }
             Self::UnknownInterface => f.write_str("its interface is not known"),
+            Self::NoAddress { interface } => {
+                write!(f, "interface {interface} has no address for its socket")
+            }
+            Self::InterfaceGone => f.write_str("its interface is gone"),
             Self::StillBound => {
                 f.write_str("it has a socket now, and uses it when it is established again")
             }
@@ -81,6 +94,8 @@ pub enum MissingPath {
     TableFull,
     /// It has no address, and its interface is not known. It is not tried again.
     UnknownInterface,
+    /// It has no address, and its interface has none for it. It is not tried again.
+    NoAddress,
     /// It is on the interface of another path, or on an endpoint that the stream has
     /// already. It is not tried again.
     NotApart,
@@ -101,6 +116,12 @@ pub enum PathControls {
     Address(CapabilityState),
     /// Its receive endpoint, for this reason.
     ReceiveEndpoint(NoPathSocket),
+    /// None now: its socket failed for good and is being opened again. A path that was in
+    /// a fallback before counts as in it until the new one is there.
+    Reopening,
+    /// None now, for this reason: nothing leaves, and the path goes on when the reason is
+    /// gone.
+    Waits(NoPathSocket),
     /// None: the path is not there.
     Missing(MissingPath),
 }
@@ -133,19 +154,23 @@ pub struct NetworkPathState {
 }
 
 impl NetworkPathState {
-    /// Whether its controls leave from another place than a socket on its interface,
-    /// without the operator having asked for that.
+    /// Whether its controls leave from another place than a socket on its interface, or
+    /// from none until it has one, without the operator having asked for that. Not one
+    /// that is [`PathControls::Reopening`], nor one that is not there.
     #[must_use]
     pub const fn in_fallback(&self) -> bool {
         matches!(
             self.controls,
             PathControls::Address(_)
+                | PathControls::Waits(_)
                 | PathControls::ReceiveEndpoint(
                     NoPathSocket::TableFull
                         | NoPathSocket::Busy
                         | NoPathSocket::Refused { .. }
                         | NoPathSocket::OtherInterface
                         | NoPathSocket::UnknownInterface
+                        | NoPathSocket::NoAddress { .. }
+                        | NoPathSocket::InterfaceGone
                         | NoPathSocket::StillBound
                 )
         )
@@ -242,7 +267,10 @@ impl fmt::Display for PathChange {
                     PathControls::ReceiveEndpoint(reason) => {
                         write!(f, "they leave from its receive endpoint, {reason}")
                     }
-                    PathControls::Interface(_) | PathControls::Missing(_) => Ok(()),
+                    PathControls::Waits(reason) => write!(f, "none leave now, {reason}"),
+                    PathControls::Interface(_)
+                    | PathControls::Reopening
+                    | PathControls::Missing(_) => Ok(()),
                 }
             }
             (false, false) => match controls {
@@ -255,6 +283,48 @@ impl fmt::Display for PathChange {
                 _ => f.write_str("it is not there any more"),
             },
         }
+    }
+}
+
+/// The text of a record, on the stack: the duty cycle writes it without an allocation.
+/// What does not fit is cut off.
+pub(crate) struct RecordText {
+    bytes: [u8; Self::LEN],
+    len: usize,
+}
+
+impl RecordText {
+    /// More than the longest text of a [`PathChange`].
+    const LEN: usize = 512;
+
+    pub(crate) fn of(what: impl fmt::Display) -> Self {
+        let mut text = Self {
+            bytes: [0; Self::LEN],
+            len: 0,
+        };
+        // An error means that the rest was cut off.
+        let _ = fmt::Write::write_fmt(&mut text, format_args!("{what}"));
+        text
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        let written = self.bytes.get(..self.len).unwrap_or_default();
+        std::str::from_utf8(written).unwrap_or_default()
+    }
+}
+
+impl fmt::Write for RecordText {
+    fn write_str(&mut self, part: &str) -> fmt::Result {
+        for char in part.chars() {
+            let end = self.len.saturating_add(char.len_utf8());
+            let Some(place) = self.bytes.get_mut(self.len..end) else {
+                // This ends the whole text, so nothing after it is written.
+                return Err(fmt::Error);
+            };
+            let _ = char.encode_utf8(place);
+            self.len = end;
+        }
+        Ok(())
     }
 }
 
@@ -309,7 +379,21 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             on_receive,
         } = cells.read();
         let socket = entry.sockets.get(path)?;
+        let recovering = socket
+            .endpoint
+            .is_some_and(|own| self.control_recovery.is_recovering(own));
         let (from, controls) = match (socket.endpoint, socket.refused) {
+            _ if self.endpoints.is_without_interface(receive) => {
+                (receive, PathControls::Waits(NoPathSocket::InterfaceGone))
+            }
+            // The receiver uses the receive endpoint while none can be opened.
+            (Some(_), _) if on_receive && recovering => (
+                receive,
+                PathControls::ReceiveEndpoint(NoPathSocket::Refused { errno: None }),
+            ),
+            (None, Some(why)) if super::path_socket::waits(why) => {
+                (receive, PathControls::Waits(why))
+            }
             (Some(_), _) if on_receive => (
                 receive,
                 PathControls::ReceiveEndpoint(NoPathSocket::StillBound),
@@ -324,9 +408,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             path,
             address,
             controls,
-            recovering: socket
-                .endpoint
-                .is_some_and(|own| self.control_recovery.is_recovering(own)),
+            recovering,
             last_reply_ns: last_reply,
             unanswered,
             without_replies: silent,
@@ -334,14 +416,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         })
     }
 
-    /// What the control socket `own` is bound to.
+    /// What the control socket `own` is bound to, as it reports it.
     fn socket_controls(&self, own: crate::agents::EndpointId) -> PathControls {
         let mut known = self.endpoints.capabilities();
         let Some((_, capabilities)) = known.find(|(id, _)| *id == own) else {
-            // It failed for good and is being opened again.
-            return PathControls::Interface(self.socket_device(own));
+            // It failed for good and reports nothing any more.
+            return PathControls::Reopening;
         };
         match capabilities.state(Capability::DeviceBinding) {
+            // One that is bound and does not name the interface has the one asked for.
             CapabilityState::Active => PathControls::Interface(
                 capabilities
                     .interface
@@ -384,8 +467,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     endpoint: entry.endpoint,
                     stream_id: entry.stream_id,
                 };
+                let before = entry.states.shown.get(path).copied().unwrap_or_default();
+                let reopens = state.controls == PathControls::Reopening;
                 let now = Shown {
-                    fallback: state.in_fallback(),
+                    fallback: state.in_fallback() || (reopens && before.fallback),
                     silent: state.without_replies,
                 };
                 gauges.fallback = gauges.fallback.saturating_add(u64::from(now.fallback));

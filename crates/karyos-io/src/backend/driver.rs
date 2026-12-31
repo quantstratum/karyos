@@ -685,7 +685,8 @@ pub struct EndpointRequest {
     /// - An unspecified IPv4 [`local`](Self::local) asks for an address of this
     ///   interface. The backend chooses it in the same open, and
     ///   [`CapabilitySnapshot::local`] names it. The request is refused if there is
-    ///   none, and for the unspecified IPv6 address.
+    ///   none, as [`OpenError::InvalidConfig`] with the field `device` and the number
+    ///   of the interface, and for the unspecified IPv6 address.
     /// - [`Capability::DeviceBinding`](super::Capability::DeviceBinding) says what
     ///   became of it. `Active`: bound. A backend, or a host, that cannot bind, or that
     ///   refuses it for lack of a right, opens the endpoint with the address alone and

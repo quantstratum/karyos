@@ -129,13 +129,17 @@ fn inside() -> bool {
 
 /// Both links, with their addresses and the route of the groups.
 fn links_up() {
-    for (name, address) in LINKS {
-        ip(&format!("link add {name} type veth peer name {name}p"));
-        ip(&format!("addr add {address}/24 dev {name}"));
-        ip(&format!("link set {name} up"));
-        ip(&format!("link set {name}p up"));
+    for link in LINKS {
+        link_up(link);
     }
     ip(&format!("route add 239.0.0.0/8 dev {}", LINKS[0].0));
+}
+
+fn link_up((name, address): (&str, Ipv4Addr)) {
+    ip(&format!("link add {name} type veth peer name {name}p"));
+    ip(&format!("addr add {address}/24 dev {name}"));
+    ip(&format!("link set {name} up"));
+    ip(&format!("link set {name}p up"));
 }
 
 fn links_gone() {
@@ -403,13 +407,20 @@ fn two_drivers_lose_only_the_path_of_a_lost_link() {
             }
             (sent, read)
         };
-        let _ = run(&mut drivers, Duration::from_millis(500), true);
+        let (before_loss, _) = run(&mut drivers, Duration::from_millis(500), true);
         ip(&format!("link set {name} down"));
-        let _ = run(&mut drivers, WATCHED, true);
+        let (sent_after, _) = run(&mut drivers, WATCHED, true);
+        // One is offered every 5 ms: most have to be taken after the loss too.
+        let offers = u32::try_from(WATCHED.as_millis() / 5).unwrap();
+        assert!(
+            sent_after - before_loss > offers / 2,
+            "{before_loss} and {sent_after}"
+        );
         let after = states(&drivers);
         let (sent, read) = run(&mut drivers, Duration::from_secs(1), false);
         say(&format!(
-            "case two drivers, {name} lost: sent {sent} read {read:?}, before {before:?}, \
+            "case two drivers, {name} lost: sent {sent}, {before_loss} of them before the \
+             loss, read {read:?}, before {before:?}, \
              after {after:?}"
         ));
         assert_eq!(read, [sent; 2]);
@@ -428,6 +439,105 @@ fn two_drivers_lose_only_the_path_of_a_lost_link() {
             assert!(took > LIVENESS, "{took}: {after:#?}");
         }
         links_gone();
+    }
+}
+
+/// An interface is deleted and made again under its name and address: it has another
+/// index. The receive endpoint of its path is reset, while it is gone or when it is
+/// back. The path alone is away, and then both its sockets are on the new interface and a
+/// publisher reaches it. The line of the case says whether the path came back before the
+/// reset.
+#[test]
+fn a_path_comes_back_on_an_interface_that_is_made_again() {
+    use crate::net::{NoPathSocket, PathControls};
+
+    if !inside() {
+        return;
+    }
+    let run = |driver: &mut EmbeddedDriver, limit, done: &dyn Fn(&EmbeddedDriver) -> bool| {
+        let begin = Instant::now();
+        while begin.elapsed() < limit {
+            let _ = driver.do_work().unwrap();
+            if done(driver) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        false
+    };
+    for (gone, link) in LINKS.into_iter().enumerate() {
+        for reset_while_gone in [true, false] {
+            links_up();
+            let mut b = driver_with(ThreadingMode::Shared, AgentConfig::default());
+            let both = UdpConfig {
+                paths: LINKS
+                    .map(|(_, address)| Interface::Address(IpAddr::V4(address)))
+                    .to_vec(),
+                ..on(None, free_port())
+            };
+            let handle = b.add_network_subscription(STREAM, &both).unwrap();
+            let controls = |b: &EmbeddedDriver| -> Vec<PathControls> {
+                let states = b.network_path_states(&handle);
+                states.iter().map(|state| state.controls).collect()
+            };
+            let _ = run(&mut b, Duration::from_millis(50), &|_| false);
+            let before = controls(&b);
+            let reset = |b: &mut EmbeddedDriver| {
+                let net = b.net.as_mut().unwrap();
+                let entry = &net.subscriptions[0];
+                let receive = [Some(entry.endpoint), entry.later[0]][gone].unwrap();
+                let (endpoints, links) = net.endpoints_mut();
+                endpoints.reset(links, receive).unwrap();
+            };
+            let back = |b: &EmbeddedDriver| {
+                let now = controls(b)[gone];
+                matches!(now, PathControls::Interface(_)) && now != before[gone]
+            };
+            ip(&format!("link del {}", link.0));
+            if reset_while_gone {
+                reset(&mut b);
+                let _ = run(&mut b, Duration::from_millis(1_500), &|_| false);
+                let away = PathControls::Waits(NoPathSocket::InterfaceGone);
+                assert_eq!(controls(&b)[gone], away);
+                assert_eq!(controls(&b)[1 - gone], before[1 - gone]);
+            }
+            link_up(link);
+            if gone == 0 {
+                ip(&format!("route add 239.0.0.0/8 dev {}", link.0));
+            }
+            let itself = run(&mut b, WATCHED, &back);
+            if !reset_while_gone && !itself {
+                reset(&mut b);
+            }
+            let came = itself || run(&mut b, WATCHED, &back);
+            let after = controls(&b);
+            say(&format!(
+                "case {} made again, reset while gone {reset_while_gone}: before {before:?}, \
+                 after {after:?}, back before any later reset {itself}",
+                link.0
+            ));
+            assert!(came, "{after:?}");
+            assert_eq!(after[1 - gone], before[1 - gone]);
+
+            let mut a = driver_with(ThreadingMode::Shared, AgentConfig::default());
+            let _ = a
+                .add_network_publication(aggregate(STREAM, 12, 1), &both)
+                .unwrap();
+            let begin = Instant::now();
+            while !b
+                .network_path_states(&handle)
+                .iter()
+                .all(|path| path.last_reply_ns.is_some())
+            {
+                let seen = b.network_path_states(&handle);
+                assert!(begin.elapsed() < Duration::from_secs(30), "{seen:#?}");
+                let _ = a.do_work().unwrap();
+                let _ = b.do_work().unwrap();
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            drop((a, b));
+            links_gone();
+        }
     }
 }
 

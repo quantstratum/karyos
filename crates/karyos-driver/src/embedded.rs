@@ -7141,7 +7141,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Publishes how many declared paths are in a control fallback and how many have no
     /// replies, and records in the error log each path that entered or left one of these
     /// states (ADR-0158 decision 8).
-    fn watch_path_states(&mut self) {
+    pub(crate) fn watch_path_states(&mut self) {
         let Some(net) = &mut self.net else {
             return;
         };
@@ -7152,8 +7152,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             } else {
                 crate::diagnostics::ErrorCode::PathControlFallback
             };
+            let text = crate::net::RecordText::of(change);
             self.diagnostics
-                .error(&mut self.counters, code, change.key(), &change.to_string());
+                .error(&mut self.counters, code, change.key(), text.as_str());
         });
         if let Some(gauges) = gauges {
             self.capabilities.set_path_states(gauges);

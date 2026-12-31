@@ -283,6 +283,14 @@ pub enum DriverError {
         /// The path's interface address.
         interface: std::net::IpAddr,
     },
+    /// The first path of a multicast channel with two or more `paths` names no
+    /// address, and its interface has none that its control socket can have: a
+    /// primary IPv4 address (ADR-0158, karyos#1790).
+    #[error("interface {interface} has no address for the controls of a path")]
+    NoInterfaceAddress {
+        /// The index of the interface.
+        interface: u32,
+    },
     /// `AgentConfig::publications` network publications are held (being
     /// added, active or being removed).
     #[error("too many network publications")]

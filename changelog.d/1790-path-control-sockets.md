@@ -12,4 +12,8 @@
     its receive endpoint until there is room.
   - **Firewalls.** These controls leave from ephemeral ports, one for each interface.
   - A channel whose first path has no address is refused with `UnknownInterface` if the
-    interface of that path is not known.
+    interface of that path is not known, and with the new `NoInterfaceAddress` if it has
+    no primary IPv4 address. A later path like that is counted as a failed path.
+  - **An interface that is gone.** The receive endpoint of a path that is reset while its
+    interface is gone waits for it. Before, it failed for good, and the subscription had to
+    be removed and added again.

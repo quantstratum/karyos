@@ -413,7 +413,8 @@ jobs:
   # and route by the source port need a user and a network namespace of their own,
   # under the same setting (karyos#1745), so their step is here too.
   # KARYOS_NETNS_REQUIRED does the same for them. The log keeps what an image had
-  # in each case, 8 lines of each test, and 2 of the one with two drivers.
+  # in each case, 8 lines of each test, 2 of the one with two drivers and 4 of the
+  # one that deletes an interface.
   time-namespace:
     name: Tests in namespaces of their own
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -469,7 +470,7 @@ jobs:
         run: |
           cargo test -p karyos-driver --all-features --locked --lib -- --nocapture \
             --test-threads=1 net::e2e::own_namespace:: | tee "$RUNNER_TEMP/netns.log"
-          grep -q '^test result: ok. 3 passed' "$RUNNER_TEMP/netns.log"
+          grep -q '^test result: ok. 4 passed' "$RUNNER_TEMP/netns.log"
           # Each case wrote its line, and wrote it once.
           once() { test "$(grep -cF "case $1: " "$RUNNER_TEMP/netns.log")" = 1 || { echo "not once: $1"; exit 1; }; }
           for control in true false; do
@@ -478,4 +479,7 @@ jobs:
             done
             for network in Open Stateful GroupPortOnly RoutedByPort; do once "$network, control $control"; done
           done
-          for lost in k0 k1; do once "two drivers, $lost lost"; done
+          for lost in k0 k1; do
+            once "two drivers, $lost lost"
+            for first in true false; do once "$lost made again, reset while gone $first"; done
+          done

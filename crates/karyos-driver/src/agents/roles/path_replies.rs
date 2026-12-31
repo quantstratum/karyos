@@ -22,6 +22,8 @@ pub(super) struct Declared {
     /// Its receive endpoint and stream.
     pub(super) of: (EndpointId, i32),
     cells: Arc<PathCells>,
+    /// It has no control endpoint, and does not use its receive endpoint for that.
+    pub(super) waits: bool,
     /// What its images have, while they are gone through.
     heard: Heard,
 }
@@ -31,6 +33,7 @@ impl Declared {
         Self {
             of,
             cells,
+            waits: false,
             heard: Heard::default(),
         }
     }
@@ -46,6 +49,13 @@ impl<T: StreamTerms> ReceiverRole<T> {
     #[cfg(test)]
     pub(crate) fn lose_replies(&mut self, lose: bool) {
         self.lose_replies = lose;
+    }
+
+    /// Whether the declared path `of` begins no exchange before it has a control
+    /// endpoint (tests).
+    #[cfg(test)]
+    pub(crate) fn waits_for_control(&self, of: (EndpointId, i32)) -> bool {
+        self.declared.iter().any(|held| held.of == of && held.waits)
     }
 
     /// What the conductor reads of the declared path `of` (tests).

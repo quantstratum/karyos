@@ -39,6 +39,7 @@ mod alone;
 pub mod chain;
 pub(crate) mod conflated_gate;
 pub use conflated_gate::BarrierAckBound;
+pub use path_health::PathCells;
 pub mod control;
 pub mod data;
 pub(crate) mod ended;
@@ -833,7 +834,7 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// `solicit_from` is then the control endpoint of this path alone, and
         /// the path sends its SMs, NAKs and RTTM REQUESTs from there, whatever its
         /// image does.
-        declared_paths: Option<Arc<path_health::PathCells>>,
+        declared_paths: Option<Arc<PathCells>>,
         /// The `control` address of a `control-mode=dynamic` subscription
         /// (`quantstratum-docs: karyos/design/multi-destination-unicast.md`
         /// 3.2; karyos#644): the receiver sends REGISTER for the stream
@@ -1002,6 +1003,9 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// Whether the path is lost as it is, since its receive endpoint is on another
         /// interface now. Without this a path that is bound keeps its source.
         ends: bool,
+        /// Without a `control`: the path begins no exchange until it has one, instead of
+        /// sending from its receive endpoint.
+        waits: bool,
     },
     /// Receiver only: replace or clear the endpoint joined to the NAK control
     /// group of `(endpoint, stream_id)`, for the images that exist too, after

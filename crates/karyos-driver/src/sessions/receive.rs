@@ -1381,6 +1381,19 @@ impl ReceiveSessions {
         }
     }
 
+    /// The key of the entry at `slot`, whose ANSWER was accepted and whose image is not
+    /// there yet.
+    pub(crate) fn answered_key(&self, slot: SlotRef) -> Option<BindingKey> {
+        match self.get(slot)?.state {
+            State::Challenged {
+                answered: true,
+                key,
+                ..
+            } => Some(key),
+            _ => None,
+        }
+    }
+
     /// Cancels each exchange without an ANSWER that `which` picks by its key,
     /// the endpoint it left from and, for a CHALLENGE, the identity it names:
     /// its nonce is invalid at once, and no holdoff starts (ADR-0154 decisions

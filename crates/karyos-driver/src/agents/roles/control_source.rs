@@ -247,17 +247,17 @@ impl<T: StreamTerms> ReceiverRole<T> {
     }
 
     /// Whether `key` starts no exchange now, counted: its control endpoint is
-    /// being opened again, or the trigger names the publication `identity` and
+    /// being opened again, it is a declared path that has to have one and does not, or the trigger names the publication `identity` and
     /// [`Self::joins_a_lost_control`]. DATA names none, and another publisher can
     /// use the alias: there the ANSWER to the SOLICIT decides.
     pub(super) fn holds_back(&mut self, key: &BindingKey, identity: Option<&Identity>) -> bool {
         if identity.is_some_and(|identity| self.joins_a_lost_control(key, identity)) {
             return true;
         }
+        let of = (key.endpoint, key.alias.stream_id);
         let waits = self.solicit_from.iter().any(|(held, stream, from)| {
-            (*held, *stream) == (key.endpoint, key.alias.stream_id)
-                && self.failed_controls.contains(&(*from, Waiting::Next))
-        });
+            (*held, *stream) == of && self.failed_controls.contains(&(*from, Waiting::Next))
+        }) || self.declared.iter().any(|held| held.of == of && held.waits);
         if waits {
             self.count(|c| &mut c.setups_deferred);
         }
@@ -424,17 +424,19 @@ impl<T: StreamTerms> ReceiverRole<T> {
 
     /// The declared path `of`, its receive endpoint and stream, has the control endpoint
     /// `control` from its next exchange on, or none (ADR-0158 decisions 4 and 5). With
-    /// `ends` it is lost as it is, and an image without another path ends.
+    /// `ends` it is lost as it is, and an image without another path ends. With `waits`
+    /// it begins no exchange until the next of these commands.
     pub(super) fn path_control(
         &mut self,
         of: (EndpointId, i32),
         control: Option<EndpointId>,
-        ends: bool,
+        (ends, waits): (bool, bool),
     ) {
-        // Unsubscribed in the meantime.
-        if !self.is_declared(of) {
+        let Some(declared) = self.declared.iter_mut().find(|held| held.of == of) else {
+            // Unsubscribed in the meantime.
             return;
-        }
+        };
+        declared.waits = waits;
         self.solicit_from
             .retain(|(held, stream, _)| (*held, *stream) != of);
         if let Some(control) = control {
@@ -449,6 +451,11 @@ impl<T: StreamTerms> ReceiverRole<T> {
         }
         let on_it = |key: &BindingKey| (key.endpoint, key.alias.stream_id) == of;
         let _ = self.sessions.cancel_exchanges(|key, _, _| on_it(key));
+        // An image that is being created here ends once it is there.
+        for chain in &mut self.chains {
+            let key = self.sessions.answered_key(chain.slot);
+            chain.lost |= key.is_some_and(|key| on_it(&key));
+        }
         for index in 0..self.images.len() {
             let Some(image) = self.images.get_mut(index) else {
                 break;
