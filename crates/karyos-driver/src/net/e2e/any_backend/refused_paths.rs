@@ -24,20 +24,20 @@ const FAULT: OpenError = OpenError::Os {
     errno: 5,
 };
 
-fn on(last: u8) -> IpAddr {
+pub(super) fn on(last: u8) -> IpAddr {
     IpAddr::from([10, 77, 0, last])
 }
 
-fn group(last: u8, port: u16) -> SocketAddr {
+pub(super) fn group(last: u8, port: u16) -> SocketAddr {
     SocketAddr::from(([239, 255, 16, last], port))
 }
 
 /// The path on `10.77.0.last` to the group of the tests.
-fn path(last: u8) -> LaterRoute {
+pub(super) fn path(last: u8) -> LaterRoute {
     path_to(group(95, 4001), last)
 }
 
-fn path_to(group: SocketAddr, last: u8) -> LaterRoute {
+pub(super) fn path_to(group: SocketAddr, last: u8) -> LaterRoute {
     let IpAddr::V4(address) = on(last) else {
         unreachable!()
     };
@@ -60,7 +60,7 @@ fn driver_with(groups: &[ControlGroup]) -> (Scripted, Knobs) {
 }
 
 /// The same with room for `command_capacity` commands to each agent.
-fn driver_of(groups: &[ControlGroup], command_capacity: usize) -> (Scripted, Knobs) {
+pub(super) fn driver_of(groups: &[ControlGroup], command_capacity: usize) -> (Scripted, Knobs) {
     let mut table = [None; MAX_CONTROL_GROUPS];
     for (slot, group) in table.iter_mut().zip(groups) {
         *slot = Some(*group);
@@ -94,7 +94,7 @@ fn driver() -> (Scripted, Knobs) {
 }
 
 /// Adds a subscription, one that `names` its control groups or not.
-fn add(
+pub(super) fn add(
     driver: &mut Scripted,
     stream: i32,
     (first, later): (LaterRoute, &[LaterRoute]),
@@ -459,7 +459,8 @@ fn a_path_opens_through_a_ring_of_one_or_two_slots() {
         let first = net.hold_endpoint(bind, config).unwrap();
         run_for(&mut driver, Duration::from_millis(5));
         let net = driver.net.as_mut().unwrap();
-        let _ = net.hold_solicit_endpoint(bind).unwrap();
+        let socket = net.hold_path_socket(first, config.unwrap(), 0).unwrap();
+        assert!(socket.endpoint.is_some());
         run_for(&mut driver, Duration::from_millis(5));
         device.lock().unwrap().opens.clear();
 
@@ -474,17 +475,17 @@ fn a_path_opens_through_a_ring_of_one_or_two_slots() {
     }
 }
 
-/// Opens what a first path on `path(1)` takes, its endpoint and the one of its
-/// SOLICITs, so that over a small ring only its own command goes in.
+/// Opens what a first path on `path(1)` takes, its endpoint and its control
+/// socket, so that over a small ring only its own command goes in.
 fn hold_first(driver: &mut Scripted) -> [EndpointId; 2] {
     let (bind, config) = path(1);
     let net = driver.net.as_mut().unwrap();
     let first = net.hold_endpoint(bind, config).unwrap();
     run_for(driver, Duration::from_millis(5));
     let net = driver.net.as_mut().unwrap();
-    let solicit = net.hold_solicit_endpoint(bind).unwrap();
+    let socket = net.hold_path_socket(first, config.unwrap(), 0).unwrap();
     run_for(driver, Duration::from_millis(5));
-    [first, solicit]
+    [first, socket.endpoint.unwrap()]
 }
 
 /// Subscribes to both paths over a small ring, and waits for the second one.
@@ -560,7 +561,7 @@ fn beside(driver: &Scripted) -> &crate::net::NetSubscription {
 
 /// Whom the receiver sends the SOLICITs of `stream` from: each path and its control
 /// endpoint.
-fn sends_from(driver: &Scripted, stream: i32) -> Vec<(EndpointId, EndpointId)> {
+pub(super) fn sends_from(driver: &Scripted, stream: i32) -> Vec<(EndpointId, EndpointId)> {
     driver.net.as_ref().unwrap().solicit_from(stream)
 }
 
@@ -574,7 +575,7 @@ fn a_removal_ends_beside_a_control_endpoint_that_comes_back() {
     for by_client in [false, true] {
         let (mut driver, device) = driver_of(&table, 1);
         let leaves = subscribe_beside(&mut driver);
-        let old = beside(&driver).solicit;
+        let old = beside(&driver).sockets[0].endpoint;
         fail_for_good(&mut driver, &device, old.unwrap());
         device.lock().unwrap().busy = Some((Call::Open, Err(FAULT)));
         if by_client {
@@ -589,19 +590,24 @@ fn a_removal_ends_beside_a_control_endpoint_that_comes_back() {
             let net = drivers[0].net.as_ref().unwrap();
             net.subscriptions.len() == 1 && net.pending_unsubscribes() == 0
         });
-        assert_eq!(beside(&driver).solicit, old, "it is still being opened");
+        assert_eq!(
+            beside(&driver).sockets[0].endpoint,
+            old,
+            "it is still being opened"
+        );
 
         device.lock().unwrap().busy = None;
         pump(&mut [&mut driver], |drivers| {
-            beside(&*drivers[0]).solicit != old
+            beside(&*drivers[0]).sockets[0].endpoint != old
         });
         run_for(&mut driver, Duration::from_millis(5));
         let stays = beside(&driver);
-        let new = stays.solicit.unwrap();
-        let paths = [stays.endpoint, stays.later[0].unwrap()];
+        let new = stays.sockets[0].endpoint.unwrap();
+        let second = stays.sockets[1].endpoint.unwrap();
+        assert_ne!(new, second);
         assert_eq!(
             sends_from(&driver, STREAM + 1),
-            paths.map(|path| (path, new))
+            [(stays.endpoint, new), (stays.later[0].unwrap(), second)]
         );
         assert_eq!(driver.network_control_recoveries().recovered, 1);
     }
@@ -610,13 +616,13 @@ fn a_removal_ends_beside_a_control_endpoint_that_comes_back() {
 /// The control endpoint that both subscriptions hold fails for good, whatever the ring
 /// holds. Returns it.
 fn solicit_fails(driver: &mut Scripted) -> EndpointId {
-    let old = beside(driver).solicit.unwrap();
+    let old = beside(driver).sockets[0].endpoint.unwrap();
     let net = driver.net.as_mut().unwrap();
     let (now, address) = (net.now(), net.endpoints.local_address(old).unwrap());
-    assert!(
-        net.control_recovery
-            .endpoint_failed(old, address, true, now)
-    );
+    let mut rows = net.send_endpoints.iter();
+    let row = rows.find(|row| row.endpoint == old).unwrap();
+    let key = Some((row.bind, row.purpose));
+    assert!(net.control_recovery.endpoint_failed(old, address, key, now));
     let mut rows = net.send_endpoints.iter_mut();
     rows.find(|row| row.endpoint == old).unwrap().users = 0;
     old
@@ -644,7 +650,7 @@ fn a_removal_that_has_begun_goes_before_the_news_of_a_control_endpoint() {
     });
     assert!(has_news(&driver), "the news went before the removal");
     pump(&mut [&mut driver], |drivers| {
-        !has_news(&*drivers[0]) && beside(&*drivers[0]).solicit != Some(old)
+        !has_news(&*drivers[0]) && beside(&*drivers[0]).sockets[0].endpoint != Some(old)
     });
 }
 
@@ -664,7 +670,12 @@ fn news_of_a_control_endpoint_waits_for_room_without_an_allocation() {
             assert_eq!(allocations, 0);
         }
     };
+    let held = beside(&driver).sockets[0].endpoint.unwrap();
+    let net = driver.net.as_ref().unwrap();
+    let mut rows = net.send_endpoints.iter();
+    let row = *rows.find(|row| row.endpoint == held).unwrap();
     let old = solicit_fails(&mut driver);
+    assert_eq!(old, held);
     waits(&mut driver);
     assert!(has_news(&driver));
     pump(&mut [&mut driver], |drivers| !has_news(&*drivers[0]));
@@ -673,7 +684,7 @@ fn news_of_a_control_endpoint_waits_for_room_without_an_allocation() {
     let new = |driver: &Scripted| {
         let net = driver.net.as_ref().unwrap();
         let mut rows = net.send_endpoints.iter();
-        rows.find(|row| row.purpose == EndpointPurpose::Solicit && row.endpoint != old)
+        rows.find(|it| (it.bind, it.purpose) == (row.bind, row.purpose) && it.endpoint != old)
             .map(|row| row.endpoint)
     };
     pump(&mut [&mut driver], |drivers| new(&*drivers[0]).is_some());
@@ -690,63 +701,72 @@ fn news_of_a_control_endpoint_waits_for_room_without_an_allocation() {
     }
     assert!(net.endpoints.is_active(opened));
     waits(&mut driver);
-    assert_eq!(beside(&driver).solicit, Some(old), "the news waits");
+    assert_eq!(
+        beside(&driver).sockets[0].endpoint,
+        Some(old),
+        "the news waits"
+    );
     pump(&mut [&mut driver], |drivers| {
-        beside(&*drivers[0]).solicit == Some(opened)
+        beside(&*drivers[0]).sockets[0].endpoint == Some(opened)
     });
     run_for(&mut driver, Duration::from_millis(5));
     let stays = beside(&driver);
-    let paths = [stays.endpoint, stays.later[0].unwrap()];
+    let second = stays.sockets[1].endpoint.unwrap();
     assert_eq!(
         sends_from(&driver, STREAM + 1),
-        paths.map(|path| (path, opened))
+        [(stays.endpoint, opened), (stays.later[0].unwrap(), second)]
     );
 }
 
-/// A path that joins while the control endpoint is opened again waits with the
-/// others, and all of them go on from the new one (karyos#1787, ADR-0154).
+/// A path that joins while the control endpoint of its interface is opened again waits
+/// with the others, and all of them go on from the new one (karyos#1787, ADR-0154). The
+/// first path has none while none can be opened, and gets one later (ADR-0158).
 #[test]
 fn a_path_that_joins_amid_a_recovery_gets_the_new_control_endpoint() {
-    let (mut driver, device) = driver_of(&[], 1);
-    let later = [path(2), path(3)];
-    let held = hold_first(&mut driver);
-    let _ = add(&mut driver, STREAM, (path(1), &later), false, 1).unwrap();
-    // The third path is open, and its `AddSubscription` found no room.
-    pump(&mut [&mut driver], |drivers| {
-        let entry = entry(&*drivers[0]);
-        let waits = entry.pending_later[1].is_some_and(|path| path.opened.data.is_some());
-        entry.later[0].is_some() && waits
-    });
-    let net = driver.net.as_mut().unwrap();
-    net.set_pending_next_try(0, u64::MAX);
-    for held in held {
-        net.release_send_endpoint(held);
-    }
+    let (mut driver, device) = driver_of(&[], AgentConfig::default().command_capacity);
+    let _ = add(&mut driver, STREAM + 1, (path(3), &[path(2)]), false, 1).unwrap();
+    let (bind, config) = path(1);
+    let first = driver.net.as_mut().unwrap().hold_endpoint(bind, config);
     run_for(&mut driver, Duration::from_millis(5));
-
-    let old = entry(&driver).solicit.unwrap();
+    let old = beside(&driver).sockets[0].endpoint.unwrap();
     fail_for_good(&mut driver, &device, old);
     device.lock().unwrap().busy = Some((Call::Open, Err(FAULT)));
     run_for(&mut driver, Duration::from_millis(5));
-    due(&mut driver);
-    pump(&mut [&mut driver], |drivers| {
-        entry(&*drivers[0]).later[1].is_some()
-    });
+
+    let later = [path(2), path(3)];
+    let _ = add(&mut driver, STREAM, (path(1), &later), false, 1).unwrap();
     run_for(&mut driver, Duration::from_millis(5));
-    let paths = [
-        entry(&driver).endpoint,
-        entry(&driver).later[0].unwrap(),
-        entry(&driver).later[1].unwrap(),
-    ];
-    assert_eq!(sends_from(&driver, STREAM), paths.map(|path| (path, old)));
+    let joined = |driver: &Scripted| {
+        let mut all = driver.net.as_ref().unwrap().subscriptions.iter();
+        let it = all.find(|it| it.stream_id == STREAM).unwrap();
+        let paths = [it.endpoint, it.later[0].unwrap(), it.later[1].unwrap()];
+        (paths, it.sockets.map(|socket| socket.endpoint))
+    };
+    let (paths, [none, second, third, _]) = joined(&driver);
+    let second = second.unwrap();
+    assert_eq!(Ok(paths[0]), first);
+    assert_eq!((none, third), (None, Some(old)));
+    let from = [(paths[1], second), (paths[2], old)];
+    assert_eq!(sends_from(&driver, STREAM), from);
 
     device.lock().unwrap().busy = None;
     pump(&mut [&mut driver], |drivers| {
-        entry(&*drivers[0]).solicit != Some(old)
+        let (_, [first, _, third, _]) = joined(&*drivers[0]);
+        first.is_some() && third != Some(old)
     });
     run_for(&mut driver, Duration::from_millis(5));
-    let new = entry(&driver).solicit.unwrap();
-    assert_eq!(sends_from(&driver, STREAM), paths.map(|path| (path, new)));
+    let (_, sockets) = joined(&driver);
+    let new = sockets[2].unwrap();
+    let mut from = sends_from(&driver, STREAM);
+    from.sort_unstable();
+    let mut expected = [
+        (paths[0], sockets[0].unwrap()),
+        (paths[1], second),
+        (paths[2], new),
+    ];
+    expected.sort_unstable();
+    assert_eq!(from, expected);
+    assert_eq!(beside(&driver).sockets[0].endpoint, Some(new));
     assert_eq!(driver.network_control_recoveries().recovered, 1);
 }
 
@@ -795,8 +815,8 @@ fn a_removal_that_has_begun_ends_the_tries() {
     leave_room(&driver, 1);
     assert_eq!(driver.remove_network_subscription(handle), Ok(true));
     assert!(!entry(&driver).waits());
-    // The second path, its control group and the third path.
-    assert_eq!(driver.network_held_endpoints(), held - 3);
+    // The second path, its control group and socket, and the third path.
+    assert_eq!(driver.network_held_endpoints(), held - 4);
     pump(&mut [&mut driver], |drivers| {
         drivers[0].net.as_ref().unwrap().endpoints.is_empty()
     });
@@ -908,6 +928,7 @@ fn a_subscription_that_leaves_is_not_compared() {
         drivers[0].net.as_ref().unwrap().channels_not_apart() == 1
     });
 
+    run_for(&mut driver, Duration::from_millis(5));
     leave_room(&driver, 1);
     assert_eq!(driver.remove_network_subscription(handle), Ok(true));
     assert_eq!(entry(&driver).later, [None, Some(third), None]);

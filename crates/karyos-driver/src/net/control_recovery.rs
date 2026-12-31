@@ -5,8 +5,9 @@
 //!
 //! An image sends from one control endpoint for as long as it lives, and its
 //! publisher knows it by that source. So the driver opens the endpoint again at
-//! the address it had, one recovery for each address family. The first try comes
-//! after 10 ms, and the pause doubles up to 1 s.
+//! the address it had, one recovery for each address family, and one for each address
+//! and interface of declared paths ([`path_socket`](super::path_socket), ADR-0158). The
+//! first try comes after 10 ms, and the pause doubles up to 1 s.
 //!
 //! - **It works again in time.** The images go on from it, and new ones too.
 //! - **Half of `image_liveness_timeout` has passed.** The paths that send from it
@@ -61,9 +62,14 @@ enum Stage {
     AnyPort { tried: bool, told: bool },
 }
 
-/// The recovery of the control endpoint of one address family.
+/// What a control endpoint is held under, and one for what: the address asked for, with
+/// port 0.
+type Key = (SocketAddr, EndpointPurpose);
+
+/// The recovery of one control endpoint.
 #[derive(Debug, Clone, Copy)]
 struct Recovery {
+    key: Key,
     /// The endpoint that failed: the subscriptions hold it until the end.
     failed: EndpointId,
     address: SocketAddr,
@@ -82,6 +88,7 @@ struct Recovery {
 /// `REOPEN_RETRY_MAX_NS`.
 #[derive(Debug, Clone, Copy)]
 struct Recent {
+    key: Key,
     endpoint: EndpointId,
     /// The start of the deadline, for one at its old address.
     since: Option<u64>,
@@ -89,13 +96,13 @@ struct Recent {
     at: u64,
 }
 
-/// The recoveries of a driver, IPv4 first.
+/// The recoveries of a driver, at most one for each [`Key`] that subscriptions hold.
 #[derive(Debug)]
 pub(super) struct ControlRecovery {
     /// The time for one: half of `image_liveness_timeout` (ns).
     limit: u64,
-    under_way: [Option<Recovery>; 2],
-    recent: [Option<Recent>; 2],
+    under_way: Vec<Recovery>,
+    recent: Vec<Recent>,
     /// Those whose lost paths the receiver has not reported yet.
     lost: Vec<(EndpointId, SocketAddr)>,
     outcomes: Vec<ControlOutcome>,
@@ -103,52 +110,56 @@ pub(super) struct ControlRecovery {
 }
 
 impl ControlRecovery {
-    /// None is under way.
-    pub(super) fn new(image_liveness_timeout: u64) -> Self {
+    /// None is under way. At most `controls` control endpoints are held at once.
+    pub(super) fn new(image_liveness_timeout: u64, controls: usize) -> Self {
         Self {
             limit: image_liveness_timeout / 2,
-            under_way: [None; 2],
-            recent: [None; 2],
-            lost: Vec::with_capacity(2),
-            outcomes: Vec::with_capacity(4),
+            under_way: Vec::with_capacity(controls),
+            recent: Vec::with_capacity(controls),
+            lost: Vec::with_capacity(controls),
+            outcomes: Vec::with_capacity(controls.saturating_mul(2)),
             counters: ControlRecoveries::default(),
         }
     }
 
+    /// The places in the endpoint table that the control endpoints which are still to
+    /// open again had.
+    pub(super) fn places(&self) -> usize {
+        let closed = |recovery: &&Recovery| recovery.opened.is_none();
+        self.under_way.iter().filter(closed).count()
+    }
+
     /// Notes that `endpoint`, bound to `address`, failed for good at `now`.
-    /// `held`: subscriptions hold it. Returns whether it is replaced.
+    /// `held`: what it is held under, if subscriptions hold it as their control
+    /// endpoint. Returns whether it is replaced.
     pub(super) fn endpoint_failed(
         &mut self,
         endpoint: EndpointId,
         address: SocketAddr,
-        held: bool,
+        held: Option<Key>,
         now: u64,
     ) -> bool {
         // One that a recovery had just opened.
         if let Some(recovery) = self
             .under_way
             .iter_mut()
-            .flatten()
             .find(|recovery| recovery.opened == Some(endpoint))
         {
             recovery.opened = None;
             recovery.refused(now);
             return true;
         }
-        if !held {
-            return false;
-        }
-        let family = usize::from(address.is_ipv6());
-        let (Some(under_way), Some(recent)) =
-            (self.under_way.get_mut(family), self.recent.get_mut(family))
-        else {
+        let Some(key) = held else {
             return false;
         };
-        let recent = recent
-            .take()
+        let at = self.recent.iter().position(|recent| recent.key == key);
+        let recent = at
+            .map(|at| self.recent.swap_remove(at))
             .filter(|recent| recent.endpoint == endpoint)
             .filter(|recent| age_ns(now, recent.at) < REOPEN_RETRY_MAX_NS);
-        *under_way = Some(Recovery {
+        self.under_way.retain(|recovery| recovery.key != key);
+        self.under_way.push(Recovery {
+            key,
             failed: endpoint,
             address,
             since: recent.and_then(|recent| recent.since).unwrap_or(now),
@@ -181,10 +192,7 @@ impl ControlRecovery {
     /// Whether the receiver does not know yet of an endpoint that failed (tests).
     #[cfg(test)]
     pub(super) fn has_news(&self) -> bool {
-        self.under_way
-            .iter()
-            .flatten()
-            .any(|recovery| !recovery.told)
+        self.under_way.iter().any(|recovery| !recovery.told)
     }
 
     /// What they came to.
@@ -213,37 +221,35 @@ impl Recovery {
 }
 
 impl<T: StreamTerms, B: Backend> Network<T, B> {
-    /// The endpoint of the recovery under way for the family of `bind`, which a
+    /// The endpoint of the recovery under way for `bind` and `purpose`, which a
     /// new subscription holds as the others do; none if they are all gone.
-    pub(super) fn recovering(&self, bind: SocketAddr) -> Option<EndpointId> {
-        let family = usize::from(bind.is_ipv6());
-        let recovery = self.control_recovery.under_way.get(family)?.as_ref()?;
+    pub(super) fn recovering(
+        &self,
+        bind: SocketAddr,
+        purpose: EndpointPurpose,
+    ) -> Option<EndpointId> {
+        let mut under_way = self.control_recovery.under_way.iter();
+        let recovery = under_way.find(|recovery| recovery.key == (bind, purpose))?;
         (self.waiting(recovery.failed) > 0).then_some(recovery.failed)
     }
 
-    /// The subscriptions that hold `endpoint` as their control endpoint.
-    fn waiting(&self, endpoint: EndpointId) -> usize {
+    /// The subscriptions, and the declared paths of them, that hold `endpoint` as their
+    /// control endpoint.
+    pub(super) fn waiting(&self, endpoint: EndpointId) -> usize {
         self.subscriptions
             .iter()
-            .filter(|entry| entry.solicit == Some(endpoint))
+            .flat_map(|entry| entry.controls_from())
+            .filter(|held| *held == endpoint)
             .count()
     }
 
     /// One step of each recovery at `now`. In steady state there is none.
     pub(super) fn recover_controls(&mut self, now: u64) {
-        for family in 0..self.control_recovery.under_way.len() {
-            let taken = self
-                .control_recovery
-                .under_way
-                .get_mut(family)
-                .and_then(Option::take);
-            let Some(mut recovery) = taken else {
-                continue;
-            };
-            if self.recover_control(family, &mut recovery, now)
-                && let Some(slot) = self.control_recovery.under_way.get_mut(family)
-            {
-                *slot = Some(recovery);
+        // Each is taken from the front and goes to the end if it goes on.
+        for _ in 0..self.control_recovery.under_way.len() {
+            let mut recovery = self.control_recovery.under_way.remove(0);
+            if self.recover_control(&mut recovery, now) {
+                self.control_recovery.under_way.push(recovery);
             }
         }
     }
@@ -253,17 +259,16 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// has opened is then a control endpoint like any other: the next subscription
     /// holds it, or it retires.
     pub(super) fn end_recoveries(&mut self) {
-        for family in 0..self.control_recovery.under_way.len() {
-            let slot = self.control_recovery.under_way.get(family);
-            let Some(recovery) = slot.copied().flatten() else {
-                continue;
-            };
+        let mut at = 0;
+        while let Some(recovery) = self.control_recovery.under_way.get(at).copied() {
             if self.waiting(recovery.failed) > 0 {
+                let Some(next) = at.checked_add(1) else {
+                    break;
+                };
+                at = next;
                 continue;
             }
-            if let Some(slot) = self.control_recovery.under_way.get_mut(family) {
-                *slot = None;
-            }
+            self.control_recovery.under_way.swap_remove(at);
             if let Some(opened) = recovery.opened {
                 release(&mut self.send_endpoints, opened);
             }
@@ -272,7 +277,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
 
     /// Returns whether `recovery` goes on. A command that finds no room is posted
     /// again in the next cycle.
-    fn recover_control(&mut self, family: usize, recovery: &mut Recovery, now: u64) -> bool {
+    fn recover_control(&mut self, recovery: &mut Recovery, now: u64) -> bool {
         if !recovery.told {
             if !self.tell_control(recovery.failed, ControlNews::Failed) {
                 return true;
@@ -285,7 +290,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             if !self.tell_control(recovery.failed, ControlNews::Replaced(new)) {
                 return true;
             }
-            self.control_replaced(family, recovery, new, now);
+            self.control_replaced(recovery, new, now);
             return false;
         }
         if recovery.stage == Stage::Address
@@ -311,9 +316,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         if recovery.due(now) {
             let at = match recovery.stage {
                 Stage::Address => recovery.address,
-                Stage::Late | Stage::AnyPort { .. } => any_port(recovery.address),
+                Stage::Late | Stage::AnyPort { .. } => recovery.key.0,
             };
-            recovery.opened = self.open_solicit_endpoint(at);
+            recovery.opened = self.open_control(recovery.key, at);
             if recovery.opened.is_none() {
                 recovery.refused(now);
             }
@@ -331,12 +336,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     }
 
     /// The subscriptions that waited hold `new`, which works.
-    fn control_replaced(&mut self, family: usize, recovery: &Recovery, new: EndpointId, now: u64) {
+    fn control_replaced(&mut self, recovery: &Recovery, new: EndpointId, now: u64) {
         let users = self.waiting(recovery.failed);
         for entry in &mut self.subscriptions {
-            if entry.solicit == Some(recovery.failed) {
-                entry.solicit = Some(new);
-            }
+            entry.control_moves(recovery.failed, new);
         }
         if let Some(row) = self
             .send_endpoints
@@ -355,14 +358,17 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 result: Ok(new),
             });
         }
-        if let Some(recent) = state.recent.get_mut(family) {
-            *recent = Some(Recent {
-                endpoint: new,
-                since: back.then_some(recovery.since),
-                pause_ns: recovery.pause_ns,
-                at: now,
-            });
-        }
+        // Of the others only those count that could still fail soon.
+        state.recent.retain(|recent| {
+            recent.key != recovery.key && age_ns(now, recent.at) < REOPEN_RETRY_MAX_NS
+        });
+        state.recent.push(Recent {
+            key: recovery.key,
+            endpoint: new,
+            since: back.then_some(recovery.since),
+            pause_ns: recovery.pause_ns,
+            at: now,
+        });
     }
 
     /// Tells the receiver `news` of `failed`. Returns whether there was room.
@@ -386,18 +392,14 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     }
 
     /// Opens a control endpoint at `at`, its port 0 for any. It is held once,
-    /// under the key of its family: the next subscription finds it there. A
-    /// refusal is counted.
-    fn open_solicit_endpoint(&mut self, at: SocketAddr) -> Option<EndpointId> {
+    /// under `key`: the next subscription finds it there. A refusal is counted.
+    fn open_control(&mut self, (bind, purpose): Key, at: SocketAddr) -> Option<EndpointId> {
         #[cfg(test)]
         let refused = self.fail_control_endpoint;
         #[cfg(not(test))]
         let refused = false;
         let opened = (!refused)
-            .then(|| {
-                let purpose = EndpointPurpose::Solicit;
-                self.open_at(any_port(at), at, Groups::None, purpose).ok()
-            })
+            .then(|| self.open_at(bind, at, Groups::None, purpose).ok())
             .flatten();
         if opened.is_none() {
             self.count_solicit_failure();
@@ -405,18 +407,19 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         opened
     }
 
-    /// One more subscription holds the control endpoint of the family of `bind`
+    /// One more subscription holds the control endpoint of `bind` and `purpose`
     /// although it is failing for good: it then waits with the others.
-    pub(super) fn hold_failing_solicit(&mut self, bind: SocketAddr) -> Option<EndpointId> {
-        let key = any_port(bind);
+    pub(super) fn hold_failing(
+        &mut self,
+        bind: SocketAddr,
+        purpose: EndpointPurpose,
+    ) -> Option<EndpointId> {
         let endpoints = &self.endpoints;
         let row = self
             .send_endpoints
             .iter_mut()
             .find(|row: &&mut SendEndpoint| {
-                row.bind == key
-                    && row.purpose == EndpointPurpose::Solicit
-                    && endpoints.is_failing(row.endpoint)
+                (row.bind, row.purpose) == (bind, purpose) && endpoints.is_failing(row.endpoint)
             })?;
         row.users = row.users.checked_add(1)?;
         Some(row.endpoint)

@@ -3347,6 +3347,16 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 let lost = AgentEvent::ControlPathsLost { failed, images };
                 (reply, lost)
             }),
+            AgentCommand::PathControl {
+                endpoint,
+                stream_id,
+                control,
+                ends,
+                ..
+            } => {
+                self.path_control((endpoint, stream_id), control, ends);
+                None
+            }
             AgentCommand::ReplaceControlGroup {
                 endpoint,
                 stream_id,

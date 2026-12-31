@@ -422,6 +422,61 @@ impl<T: StreamTerms> ReceiverRole<T> {
         ended
     }
 
+    /// The declared path `of`, its receive endpoint and stream, has the control endpoint
+    /// `control` from its next exchange on, or none (ADR-0158 decisions 4 and 5). With
+    /// `ends` it is lost as it is, and an image without another path ends.
+    pub(super) fn path_control(
+        &mut self,
+        of: (EndpointId, i32),
+        control: Option<EndpointId>,
+        ends: bool,
+    ) {
+        // Unsubscribed in the meantime.
+        if !self.declared.contains(&of) {
+            return;
+        }
+        self.solicit_from
+            .retain(|(held, stream, _)| (*held, *stream) != of);
+        if let Some(control) = control {
+            self.solicit_from.push((of.0, of.1, control));
+        }
+        if !ends {
+            return;
+        }
+        let on_it = |key: &BindingKey| (key.endpoint, key.alias.stream_id) == of;
+        let _ = self.sessions.cancel_exchanges(|key, _, _| on_it(key));
+        for index in 0..self.images.len() {
+            let Some(image) = self.images.get_mut(index) else {
+                break;
+            };
+            if on_it(&image.key) && image.control.is_some() && image.source != Source::Lost {
+                image.source = Source::Lost;
+                image.founding_gone = true;
+                image.forget_naks();
+            }
+            let (slot, paths) = (image.slot, image.later.len());
+            for path in 0..paths {
+                if !self
+                    .sessions
+                    .paths()
+                    .key(slot, path)
+                    .is_some_and(|key| on_it(&key))
+                {
+                    continue;
+                }
+                if let Some(image) = self.images.get_mut(index) {
+                    image.path_lost = true;
+                    image.forget_copies(path);
+                }
+                if self.sessions.paths_mut().lose(slot, path) {
+                    Self::mark_path_lost(&mut self.images, slot, path);
+                }
+            }
+            let _ = self.end_without_path(index);
+        }
+        self.forget_controls();
+    }
+
     /// Ends the image at `index` if a path of it lost its control endpoint and no path
     /// that a subscription still holds is left. Returns whether it ends now. Asked when
     /// the control endpoint is lost, and by the image timers after a path expired

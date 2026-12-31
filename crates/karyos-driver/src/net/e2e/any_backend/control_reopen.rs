@@ -428,6 +428,7 @@ fn an_endpoint_that_fails_before_its_notice_keeps_the_pause() {
         error: EndpointError::Unknown(endpoint),
         held: Some((row.local, row.users)),
         joined: row.groups.joined().map(|group| (row.bind, group)),
+        key: Some((row.bind, row.purpose)),
         replaced: false,
     });
     net.note_failed_controls(10_000_000);

@@ -1419,6 +1419,8 @@ pub(in crate::net) fn entry(
         reliable: true,
         control: None,
         solicit: None,
+        sockets: Default::default(),
+        first_multicast: None,
         control_reopens: Default::default(),
         later: paths,
         watch: crate::agents::endpoints::paths::PathWatch::default(),

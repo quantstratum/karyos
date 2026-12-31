@@ -19,6 +19,7 @@ mod control_recovery;
 mod control_reopen;
 mod counters;
 mod interfaces;
+mod path_sockets;
 mod refused_paths;
 
 type OsLocal = Local<OsSocket>;

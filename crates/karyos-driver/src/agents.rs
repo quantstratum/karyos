@@ -982,6 +982,22 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// The news.
         news: ControlNews,
     },
+    /// Receiver only: the declared path of `stream_id` on `endpoint` has the control
+    /// endpoint `control` from its next exchange on, or none (ADR-0158 decisions 4 and
+    /// 5). It has no reply, and the unit is released.
+    PathControl {
+        /// The reply's slot.
+        reply: Reservation,
+        /// The path's receive endpoint.
+        endpoint: EndpointId,
+        /// The stream.
+        stream_id: i32,
+        /// The control endpoint; `None`: the exchanges leave from `endpoint`.
+        control: Option<EndpointId>,
+        /// Whether the path is lost as it is, since its receive endpoint is on another
+        /// interface now. Without this a path that is bound keeps its source.
+        ends: bool,
+    },
     /// Receiver only: replace or clear the endpoint joined to the NAK control
     /// group of `(endpoint, stream_id)`, for the images that exist too, after
     /// the one before it failed for good (karyos#1695). No reply: the unit is
@@ -1796,6 +1812,7 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
                 | AgentCommand::AttachImageCells { .. }
                 | AgentCommand::RelinkView { .. }
                 | AgentCommand::ControlEndpoint { .. }
+                | AgentCommand::PathControl { .. }
                 | AgentCommand::ReplaceControlGroup { .. }) => {
                     if let Some((reply, event)) = role(command)
                         && self.reply(reply, event)?

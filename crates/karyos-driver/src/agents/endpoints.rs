@@ -829,6 +829,20 @@ impl<B: Backend> Endpoints<B> {
         self.entries.len()
     }
 
+    /// The endpoints that the table still has room for.
+    pub(crate) fn free(&self) -> usize {
+        self.max.saturating_sub(self.entries.len())
+    }
+
+    /// The interface that `endpoint` reports in its current epoch.
+    pub(crate) fn interface(&self, endpoint: EndpointId) -> Option<u32> {
+        let mut entries = self.entries.iter();
+        entries
+            .find(|entry| entry.id == endpoint)?
+            .capabilities
+            .interface
+    }
+
     /// Whether the table is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
