@@ -388,7 +388,7 @@ additions on is tracked in karyos#1759.
 
 0.1.0-alpha.10 has the versions tuple of 0.1.0-alpha.9, so it is the column
 `0.1.0-alpha.9` of `crates/karyos-tools/compat/matrix.toml`. The two-build gate
-checks admission, the network frame and the C ABI (Evidence: not run yet). It does not
+checks admission, the network frame and the C ABI (Evidence). It does not
 check journals, snapshots or the messages between Cluster servers.
 
 - **On a host, all at once.** The driver, its clients, the tools and the agent change
@@ -505,6 +505,19 @@ this release, `Complete` is therefore not proof that every reader was seen;
 trace journals of the driver's whole run, so that no entry is reused. That does not
 help in the last case.
 
+A trace tool that follows a network receiver whose image ended with an unfilled hole
+can also report `Complete` although the mirror lost the record of a frame committed
+beyond the hole. This was reproduced (karyos#1795).
+
+**After a change of the machine generation** two things can go wrong (karyos#1805). Both
+are latent: they need a program that builds its own `VmGenerationWatch` with a signal,
+since no platform signal exists, and nobody is known to have met them.
+- The trace report can say `Complete` although a network reader is missing. This holds
+  since 0.1.0-alpha.5; it was read in the code and not reproduced.
+- The driver does not answer a valid loss report that names its former id, and retires
+  the client that sent it. This holds in 0.1.0-alpha.5 to 0.1.0-alpha.10 and in this
+  release; a test showed it in 0.1.0-alpha.5 and in the present code.
+
 **A calibration journal replaced in place.** Do not replace a calibration journal
 (`--archive-calibration-journal`) while `karyosd` runs: if another journal is moved
 into the same directory during a read, a time evidence entry can state a bound that
@@ -518,6 +531,18 @@ operation can be taken for the answer to the next, so the outcome that the agent
 reports and journals can belong to the earlier one. After a timeout, check the state
 with a listing or the Archive's evidence before you rely on the next answer. This holds
 since 0.1.0-alpha.4; it was read in the code and not reproduced (karyos#1800).
+
+**The audit log of the Archive's daemon** calls the request for a hold, its release, a
+purge or a seal verification `not a request`, and a replication or durability request
+`malformed`, without their correlation id and recording. It logs a hold that is in
+force without its evidence as refused. Every release since 0.1.0-alpha.4 has this; it
+was read in the code (karyos#1801).
+
+**The bound of a time evidence entry** can be too small by a few nanoseconds (2 at most
+in our random tests), since 0.1.0-alpha.4: it is taken at the smallest and the largest
+timestamp of the entry, and rounding can make the bound of an event between them
+larger. An entry can then be met where the requirement is missed by that much
+(karyos#1786).
 
 **AF_XDP.** A queue stays busy for some milliseconds after its socket closes, so
 a reopen can fail (karyos#1668).
@@ -546,6 +571,10 @@ Functional evidence only. Docker and virtual machines say nothing about latency
 on physical hosts. A row that says "Not run yet" has no result and
 blocks the tag (`RELEASING.md`).
 
+The rows of `4da65bb1` ran on the frozen release head. The head of this branch differs
+from it only in this file. The rows of `35e17b4e` ran on an earlier head: no manifest
+and no lockfile changed after it.
+
 | Check | Command | Platform | Head | Result |
 | --- | --- | --- | --- | --- |
 | The local gate | `CHANGELOG_RELEASE=1 make pre-push` | macOS arm64 | not set | Not run yet |
@@ -553,15 +582,15 @@ blocks the tag (`RELEASING.md`).
 | Miri, `karyos-sys` | `cargo +nightly-2026-10-11 miri test -p karyos-sys --lib --locked` | macOS arm64 | not set | Not run yet |
 | Miri, `karyos-ffi` | `cargo +nightly-2026-10-11 miri test -p karyos-ffi --locked` | macOS arm64 | not set | Not run yet |
 | The simulator sweep | `make sim` (seeds 1 to 2000) | macOS arm64 | not set | Not run yet |
-| The wire compatibility matrix | `scripts/compat-test.sh <worktree of v0.1.0-alpha.10> 0.1.0-alpha.9` | Docker `rust:1.99`, x86_64 Linux | not set | Not run yet |
-| The Linux tests | `scripts/linux-gate.sh --clean` | Docker `rust:1.99`, x86_64 Linux | not set | Not run yet |
-| The immutable attribute's tests | `KARYOS_LINUX_CAPS=LINUX_IMMUTABLE KARYOS_IMMUTABLE_REQUIRED=1 scripts/linux-test.sh -p karyos-sys -p karyos-archive -p karyos-tiering --all-features --locked --lib -- --include-ignored --skip measure_the_sync_cost` | Docker `rust:1.99`, x86_64 Linux | not set | Not run yet |
-| Clippy with every feature | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Docker `rust:1.99`, x86_64 Linux | not set | Not run yet |
-| The network impairment suite | `scripts/netem-test.sh` | Docker `rust:1.99`, x86_64 Linux | not set | Not run yet |
+| The wire compatibility matrix | `scripts/compat-test.sh <worktree of v0.1.0-alpha.10> 0.1.0-alpha.9` | Docker 29.10.1, `rust:1.99`, kernel 7.0.0-44-generic x86_64 | `4da65bb1` | This tree against `v0.1.0-alpha.10`, whose column is `0.1.0-alpha.9`. Exit 0, 0 failures; every outcome is the one of the matrix. Admission: a client of either build, Rust or C, is refused by the driver of the other one, and the C client maps no region. Frame: 200 of 200 in order in both directions and in both same build controls. C ABI: a program built with the header of 0.1.10 runs on the library 0.1.11; one built with the header of 0.1.11 refuses the library 0.1.10. 250 s. The image holds 1.99.1; the pinned 1.99.0 of the host was mounted, and nothing was downloaded. Log sha256 `029fbdb17ec651b8cd825de715326570a56e19a033de0e25d6ff50136fcce5a8` |
+| The Linux tests | `scripts/linux-gate.sh --clean` | Docker 29.10.1, `rust:1.99`, kernel 7.0.0-44-generic x86_64 | `4da65bb1` | Exit 0, every step `ok`. `workspace`: 9922 passed, 0 failed, 93 ignored, 27 skipped (etf 9, host 2, io_uring 12, xdp 4), 2951 s. `uring-narrow`: 62 passed (floor 59). `uring-denied`: 1 (floor 1). `xdp-narrow`: 42 (floor 29). `xdp-denied`: 1 (floor 1). `etf`: 17 (floor 17). `immutable`: 4 (floor 2). 0 failed, 0 ignored and 0 skipped in each step after `workspace`. The tree is the same clean head before and after. 2990 s in all. The image holds 1.99.1; the pinned 1.99.0 of the host was mounted, and nothing was downloaded. Log sha256 `2adbf662d489af4aef214a128f2272fd2d1aee5bb34cfc551d8d9876868ef92a` |
+| The immutable attribute's tests | `KARYOS_LINUX_CAPS=LINUX_IMMUTABLE KARYOS_IMMUTABLE_REQUIRED=1 scripts/linux-test.sh -p karyos-sys -p karyos-archive -p karyos-tiering --all-features --locked --lib -- --include-ignored --skip measure_the_sync_cost` | Docker 29.10.1, `rust:1.99`, kernel 7.0.0-44-generic x86_64, with `CAP_LINUX_IMMUTABLE` | `4da65bb1` | Exit 0: 2260 passed, 0 failed, 0 ignored over the three crates, none skipped; 144 s. The image holds 1.99.1; the pinned 1.99.0 of the host was mounted, and nothing was downloaded. Log sha256 `d2c6b91eab9bbcae271c26510bafa8224cd0212e69bf64b06bcd7a35dbab6b61` |
+| Clippy with every feature | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Docker 29.10.1, `rust:1.99`, kernel 7.0.0-44-generic x86_64 | `4da65bb1` | Exit 0, no warnings; 49 s. The image holds 1.99.1; the pinned 1.99.0 of the host was mounted, and nothing was downloaded. Log sha256 `14ac2c18d33c6a59bbf057cd9a1bad47c29d4557091cdf8035acd917c5f62cf9` |
+| The network impairment suite | `scripts/netem-test.sh` | Docker 29.10.1, `rust:1.99`, kernel 7.0.0-44-generic x86_64, with `--cap-add NET_ADMIN` | `4da65bb1` | Exit 0: 14 passed, 0 failed, 0 ignored over 2 test suites; 81 s. The image holds 1.99.1; the pinned 1.99.0 of the host was mounted, and nothing was downloaded. Log sha256 `1d053ed4a6922c8d1036ba3358c6237b7789dd07c2d437f5838df26a503189bb` |
 | The C library package | `make libkaryos`, `make libkaryos-static-check`, `make libkaryos-copies-check` | macOS arm64 | not set | Not run yet |
-| The binding conformance suite | `scripts/linux-test.sh -p karyos-ffi --all-features --locked --test conformance` | Docker `rust:1.99`, x86_64 Linux | not set | Not run yet |
-| Forward-compatible error codes | `cargo test -p karyos-protocol --lib --locked --offline -- an_undefined_refusal_code_decodes_as_unknown every_defined_code_round_trips_to_its_variant` | macOS 27.3 arm64, rustc and cargo 1.99.0, clean worktree | `d8e6e26b` | Exit 0: 2 passed, 0 failed. Log sha256 `a27ade6ab685051a4f706fcadbc79be5725224bf2efc3c2e749419b7f91146db` |
-| The served backend contract | `cargo run --offline --locked -p karyos-tools --bin karyosd -- --versions` | macOS 27.3 arm64, rustc and cargo 1.99.0, clean worktree | `d8e6e26b` | Exit 0: release 0.1.0-alpha.11, admission 9, frame 1, C ABI 0.1.11, capture contract 2, peer messages 1, `"backend_contract":{"version":"1.0","released":true,"rule":"exact-major-min-minor"}`. Log sha256 `777e2398c1721115cc4752e5ac01bc2776f6e86d0567a62e68f73639af975a2e` |
+| The binding conformance suite | `scripts/linux-test.sh -p karyos-ffi --all-features --locked --test conformance` | Docker 29.10.1, `rust:1.99`, kernel 7.0.0-44-generic x86_64 | `4da65bb1` | Exit 0: 69 passed, 0 failed, 0 ignored; 63 s. The image holds 1.99.1; the pinned 1.99.0 of the host was mounted, and nothing was downloaded. Log sha256 `efa7409e9d14edc62144821f700092c431bdcdd7604b6a1ccaa427c74ca60af0` |
+| Forward-compatible error codes | `cargo test -p karyos-protocol --lib --locked --offline -- an_undefined_refusal_code_decodes_as_unknown every_defined_code_round_trips_to_its_variant` | macOS 27.3 arm64, rustc and cargo 1.99.0, clean worktree | `4da65bb1` | Exit 0: 2 passed, 0 failed. Log sha256 `df34002ca3a6bb06355d8a68d84259902788bc4dfcee1414ff82a183876da491` |
+| The served backend contract | `cargo run --offline --locked -p karyos-tools --bin karyosd -- --versions` | macOS 27.3 arm64, rustc and cargo 1.99.0, clean worktree | `4da65bb1` | Exit 0: release 0.1.0-alpha.11, admission 9, frame 1, C ABI 0.1.11, capture contract 2, peer messages 1, `"backend_contract":{"version":"1.0","released":true,"rule":"exact-major-min-minor"}`. Log sha256 `388121c72a0a66b8a08566cccff6e6e2f6465911151b9b8cbb4469a5dc991e9a` |
 | Advisories, bans, licences and sources, `Cargo.lock` | `cargo deny check` | macOS 27.3 arm64, cargo-deny 0.20.2, advisory database `3231c623` of 2026-12-30 | `35e17b4e` | Exit 0: `advisories ok, bans ok, licenses ok, sources ok`; 1 s. Log sha256 `43086f4f190f21a6e89d949b7a80019d68f38d9fe0fb6209b6ae9d9beba5b390` |
 | Advisories, bans, licences and sources, `eval/raft-candidates/Cargo.lock` | `cargo deny --manifest-path eval/raft-candidates/Cargo.toml check` | macOS 27.3 arm64, cargo-deny 0.20.2, advisory database `3231c623` of 2026-12-30 | `35e17b4e` | Exit 0: `advisories ok, bans ok, licenses ok, sources ok`; 1 s. Log sha256 `0ec4f2fd100b0041fc37be3705d5136b9d288988b5be60769fc03dcef4aa18d7` |
 | Advisories, bans, licences and sources, `bpf/karyos-xdp/Cargo.lock` | `cargo deny --manifest-path bpf/karyos-xdp/Cargo.toml check` | macOS 27.3 arm64, cargo-deny 0.20.2, advisory database `3231c623` of 2026-12-30 | `35e17b4e` | Exit 0: `advisories ok, bans ok, licenses ok, sources ok`; 1 s. Log sha256 `642168f4b8f660f16e03b5381edddddcd3677a1559fd86943ed8ddef611b412a` |
