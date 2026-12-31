@@ -503,11 +503,19 @@ fn bind_to_device(fd: &OwnedFd, device: NonZeroU32) -> Result<CapabilityState, O
         result = crate::linux_sys::bind_to_device(fd.as_fd(), device);
     }
     let state = device_binding(result)?;
-    // The kernel takes an index that no interface has.
-    match rustix::net::netdevice::index_to_name_inlined(fd, device.get()) {
-        Err(error @ (OsErrno::NODEV | OsErrno::NXIO)) => Err(os("ioctl SIOCGIFNAME")(error)),
-        _ => Ok(state),
-    }
+    // The kernel takes an index that no interface has. The binding stays with the
+    // index: an interface that is made again has another one, and one that goes after
+    // this leaves a socket whose sends fail.
+    device_found(retry_intr(|| {
+        rustix::net::netdevice::index_to_name_inlined(fd, device.get()).map(|_| ())
+    }))?;
+    Ok(state)
+}
+
+/// The answer to the look for the device. Without a yes the open fails, whatever the
+/// reason: the endpoint would name an interface that nobody has seen.
+fn device_found(result: rustix::io::Result<()>) -> Result<(), OpenError> {
+    result.map_err(os("ioctl SIOCGIFNAME"))
 }
 
 /// The state after an attempt to bind to a device. A kernel without the option, or a
@@ -532,7 +540,8 @@ fn device_binding(result: std::io::Result<()>) -> Result<CapabilityState, OpenEr
     }
 }
 
-/// The IPv4 address for an endpoint on `device` that names none: its first one.
+/// The IPv4 address for an endpoint on `device` that names none, by
+/// [`inet_address_of`](crate::netlink::inet_address_of).
 fn address_on(device: NonZeroU32) -> Result<Ipv4Addr, OpenError> {
     crate::netlink::inet_address_of(device.get())
         .map_err(address_list)?

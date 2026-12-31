@@ -613,6 +613,34 @@ fn privileged_a_group_without_an_interface_follows_the_policy_rules() {
     ip(&["route", "del", to, "dev", second.name, "table", table]);
 }
 
+/// ADR-0158: an endpoint on an interface that names no address takes a primary one of
+/// global scope, also when the kernel lists narrower ones and a secondary one too.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_an_endpoint_on_a_device_takes_a_global_address() {
+    require_net();
+    ip(&["link", "add", "d0", "type", "veth", "peer", "name", "d0p"]);
+    ip(&["link", "set", "d0", "up"]);
+    let mut config = os_config(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    config.device = NonZeroU32::new(ifindex("d0"));
+    let taken = || {
+        let endpoint = SocketsEndpoint::open(&config, InstanceId::FIRST, OsSocket::new())?;
+        Ok::<_, crate::backend::OpenError>(endpoint.capabilities().local.ip())
+    };
+    assert!(taken().is_err(), "it has no address");
+    for (address, scope, wanted) in [
+        ("10.88.1.1/24", "host", [10, 88, 1, 1]),
+        ("10.88.2.1/24", "link", [10, 88, 2, 1]),
+        ("10.88.3.1/24", "global", [10, 88, 3, 1]),
+        ("10.88.3.2/24", "global", [10, 88, 3, 1]),
+        ("10.88.4.1/24", "global", [10, 88, 3, 1]),
+    ] {
+        ip(&["addr", "add", address, "dev", "d0", "scope", scope]);
+        assert_eq!(taken(), Ok(IpAddr::from(wanted)), "after {address}");
+    }
+    ip(&["link", "del", "d0"]);
+}
+
 /// Waits until the other end of `link` received a datagram of 1,200 bytes since it
 /// had received `before` bytes.
 fn wait_for(link: &GroupLink, before: u64) {

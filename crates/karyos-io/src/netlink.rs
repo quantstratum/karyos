@@ -41,6 +41,9 @@ const NLM_F_DUMP_INTR: u16 = 0x10;
 /// The address of the interface itself. `IFA_ADDRESS` is the one of the other end
 /// on a point to point link.
 const IFA_LOCAL: u16 = 2;
+/// The bit of `ifa_flags` of an address that is not the first of its network on the
+/// interface.
+const IFA_F_SECONDARY: u8 = 1;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 /// The type bits of `nla_type` (`NLA_TYPE_MASK`).
@@ -381,12 +384,27 @@ fn exchange(
     Err(NetlinkError::Incomplete)
 }
 
+/// An IPv4 address of an interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InetAddress {
+    /// The index of the interface.
+    index: u32,
+    /// Its own address.
+    local: Ipv4Addr,
+    /// `ifa_scope`, a smaller one for a wider use: 0 global, 253 link, 254 host.
+    scope: u8,
+    /// Whether the interface has a primary address in the same network.
+    secondary: bool,
+}
+
 /// Parses the payload of an `RTM_NEWADDR` message: the 8-byte `ifaddrmsg`, then
-/// attributes, every one of which must parse. The index of the interface and its
-/// own IPv4 address; `None` for a message of another family or without one.
-fn parse_inet_address(payload: &[u8]) -> Result<Option<(u32, Ipv4Addr)>, NetlinkError> {
+/// attributes, every one of which must parse. `None` for a message of another family
+/// or without an own IPv4 address.
+fn parse_inet_address(payload: &[u8]) -> Result<Option<InetAddress>, NetlinkError> {
     let header = payload.get(..IFADDRMSG).ok_or(NetlinkError::Malformed)?;
     let family = *header.first().ok_or(NetlinkError::Malformed)?;
+    let flags = *header.get(2).ok_or(NetlinkError::Malformed)?;
+    let scope = *header.get(3).ok_or(NetlinkError::Malformed)?;
     let index = u32_at(header, 4).ok_or(NetlinkError::Malformed)?;
     let mut local = None;
     for attr in attrs(payload.get(IFADDRMSG..).ok_or(NetlinkError::Malformed)?) {
@@ -396,7 +414,12 @@ fn parse_inet_address(payload: &[u8]) -> Result<Option<(u32, Ipv4Addr)>, Netlink
             local = Some(Ipv4Addr::from(octets));
         }
     }
-    Ok(local.map(|local| (index, local)))
+    Ok(local.map(|local| InetAddress {
+        index,
+        local,
+        scope,
+        secondary: flags & IFA_F_SECONDARY != 0,
+    }))
 }
 
 /// The `RTM_GETADDR` dump request for IPv4 with sequence `seq`.
@@ -415,29 +438,40 @@ fn inet_address_request(seq: u32) -> [u8; NLMSG_HDR + IFADDRMSG] {
 ///
 /// [`NetlinkError`]; `Incomplete` is never absence.
 pub fn inet_owners(address: Ipv4Addr) -> Result<Vec<u32>, NetlinkError> {
-    inet_addresses(|index, local| (local == address).then_some(index))
+    inet_addresses(|held| (held.local == address).then_some(held.index))
 }
 
-/// The first IPv4 address of the interface `index` in the kernel's order, which has
-/// the primary ones before the secondary ones. `None` when it has none.
+/// The IPv4 address of the interface `index` for an endpoint that names none
+/// (ADR-0158): a primary one of global scope, else of link scope, else of host scope,
+/// and the first in the kernel's order within a scope. The kernel can list a narrower
+/// scope first, and an address of that scope is no source for other hosts. A secondary
+/// address is not taken: its primary one has the same scope. `None` when there is none.
 ///
 /// # Errors
 ///
 /// As [`inet_owners`].
 pub fn inet_address_of(index: u32) -> Result<Option<Ipv4Addr>, NetlinkError> {
-    let all = inet_addresses(|on, local| (on == index).then_some(local))?;
-    Ok(all.first().copied())
+    Ok(preferred(&inet_addresses(|held| {
+        (held.index == index).then_some(held)
+    })?))
+}
+
+/// The one of `addresses`, all of one interface, that [`inet_address_of`] gives.
+fn preferred(addresses: &[InetAddress]) -> Option<Ipv4Addr> {
+    let primary = addresses.iter().filter(|held| !held.secondary);
+    // Of several with the least scope it is the first.
+    primary.min_by_key(|held| held.scope).map(|held| held.local)
 }
 
 /// What `pick` takes of the interfaces and their addresses.
-fn inet_addresses<T>(pick: impl Fn(u32, Ipv4Addr) -> Option<T>) -> Result<Vec<T>, NetlinkError> {
+fn inet_addresses<T>(pick: impl Fn(InetAddress) -> Option<T>) -> Result<Vec<T>, NetlinkError> {
     for seq in 1..=DUMPS {
         let mut picked = Vec::new();
         match dump(&inet_address_request(seq), seq, |message| {
             if message.kind == RTM_NEWADDR
-                && let Some((index, local)) = parse_inet_address(message.payload)?
+                && let Some(held) = parse_inet_address(message.payload)?
             {
-                picked.extend(pick(index, local));
+                picked.extend(pick(held));
             }
             Ok(())
         }) {
@@ -591,13 +625,19 @@ pub(crate) mod tests {
             own in any::<[u8; 4]>(),
             other in any::<[u8; 4]>(),
             own_first in any::<bool>(),
+            scope in any::<u8>(),
+            secondary in any::<bool>(),
         ) {
             let mut attributes: Vec<(u16, &[u8])> = vec![(1, &other), (IFA_LOCAL, &own), (3, b"g0\0")];
             if own_first {
                 attributes.swap(0, 1);
             }
-            let payload = address_payload(AF_INET, index, &attributes);
-            prop_assert_eq!(parse_inet_address(&payload), Ok(Some((index, own.into()))));
+            let mut payload = address_payload(AF_INET, index, &attributes);
+            // The flags of a record have more than the one that is read.
+            payload[2] = 0x80 | u8::from(secondary);
+            payload[3] = scope;
+            let held = InetAddress { index, local: own.into(), scope, secondary };
+            prop_assert_eq!(parse_inet_address(&payload), Ok(Some(held)));
             // The last attribute has one byte of padding.
             prop_assert!(parse_inet_address(&payload[..payload.len() - 2]).is_err());
         }
@@ -612,6 +652,36 @@ pub(crate) mod tests {
         let long = address_payload(AF_INET, 3, &[(IFA_LOCAL, &[0; 16])]);
         assert_eq!(parse_inet_address(&long), Err(NetlinkError::Malformed));
         assert_eq!(parse_inet_address(&[2; 7]), Err(NetlinkError::Malformed));
+    }
+
+    /// The widest scope wins wherever it stands, the kernel's order decides within
+    /// one, a secondary address is never taken, and loopback alone is enough.
+    #[test]
+    fn an_interface_gives_its_first_primary_address_of_the_widest_scope() {
+        const GLOBAL: u8 = 0;
+        const LINK: u8 = 253;
+        const HOST: u8 = 254;
+        let at = |last: u8, scope, secondary| InetAddress {
+            index: 3,
+            local: Ipv4Addr::new(10, 0, 0, last),
+            scope,
+            secondary,
+        };
+        let (host, link) = (at(1, HOST, false), at(2, LINK, false));
+        let (first, second) = (at(3, GLOBAL, false), at(4, GLOBAL, false));
+        let also = at(5, GLOBAL, true);
+        for (held, wanted) in [
+            (&[host, link, first, second][..], Some(first)),
+            (&[second, link, first, host], Some(second)),
+            (&[also, host, link, first], Some(first)),
+            (&[host, link], Some(link)),
+            (&[also, host], Some(host)),
+            (&[host], Some(host)),
+            (&[also], None),
+            (&[], None),
+        ] {
+            assert_eq!(preferred(held), wanted.map(|held| held.local), "{held:?}");
+        }
     }
 
     #[test]

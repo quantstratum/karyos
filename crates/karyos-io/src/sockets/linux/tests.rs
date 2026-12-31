@@ -1329,6 +1329,19 @@ fn an_unknown_device_fails_the_open() {
     }
 }
 
+/// Without a yes to the look for the device the open fails, whatever the reason.
+#[test]
+fn a_device_that_cannot_be_looked_up_fails_the_open() {
+    assert_eq!(device_found(Ok(())), Ok(()));
+    for error in [OsErrno::NODEV, OsErrno::NXIO, OsErrno::PERM, OsErrno::NOTTY] {
+        let refused = OpenError::Os {
+            operation: "ioctl SIOCGIFNAME",
+            errno: error.raw_os_error(),
+        };
+        assert_eq!(device_found(Err(error)), Err(refused));
+    }
+}
+
 /// Only a host that cannot bind, or refuses the right, leaves the address alone.
 #[test]
 fn a_refused_binding_is_a_fallback_with_its_reason() {
