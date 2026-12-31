@@ -24,8 +24,8 @@ use karyos_io::backend::driver::{
     Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
-    Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
-    ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler,
+    Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, Capability, CapabilityState,
+    ClaimError, ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler,
     CompletionOutcome, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, Handoff,
     InstanceId, OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason,
     RouteError, RouteId, RxBackend, RxDatagram, RxHandler, RxOutcome, RxStop, SenderGate,
@@ -47,6 +47,7 @@ const FIRST_PORT: u16 = 40_000;
 const INBOX: usize = 4096;
 /// Linux and macOS number.
 const EIO: i32 = 5;
+const EPERM: i32 = 1;
 
 /// A fault built into an end, for the tests of the suite: each one breaks the
 /// contract in one place, and the case of that place has to fail.
@@ -77,6 +78,13 @@ pub enum Defect {
     LosesInterface,
     /// It names another number than the backend gives for its address.
     NumbersTwice,
+    /// An endpoint that is bound to its interface does not name it.
+    HidesDevice,
+    /// An endpoint that is not bound to its interface names it all the same.
+    ClaimsDevice,
+    /// An endpoint is no longer bound to its interface after a reset, and says that it
+    /// was not asked to.
+    ForgetsDevice,
     /// The backend does not have the address of its own endpoint.
     DisownsAddress,
     /// The interface of an address has the number 0.
@@ -907,7 +915,15 @@ impl Cable {
             Some(Defect::NumbersTwice) => named.map(|number| number ^ 1),
             _ => named,
         };
-        let capabilities = snapshot(endpoint, interface);
+        let mut capabilities = snapshot(endpoint, interface);
+        match defect {
+            Some(Defect::HidesDevice) => capabilities.interface = None,
+            Some(Defect::ClaimsDevice) if endpoint.request.device.is_some() => {
+                let denied = CapabilityState::Fallback(Reason::Denied { errno: EPERM });
+                capabilities.set_state(Capability::DeviceBinding, denied);
+            }
+            _ => {}
+        }
         let place = || Place {
             inbox: Arc::clone(&endpoint.inbox),
             device: self.device.clone(),
@@ -1098,6 +1114,10 @@ fn snapshot(endpoint: &Endpoint, interface: Option<u32>) -> CapabilitySnapshot {
     if endpoint.request.group_tx.is_some() {
         snapshot.interface = interface;
     }
+    if let Some(device) = endpoint.request.device {
+        snapshot.interface = Some(device.get());
+        snapshot.set_state(Capability::DeviceBinding, CapabilityState::Active);
+    }
     snapshot
 }
 
@@ -1264,6 +1284,9 @@ impl Backend for Cable {
         endpoint.request = *request;
         if self.has(Defect::ForgetsGroupTx) {
             endpoint.request.group_tx = None;
+        }
+        if self.has(Defect::ForgetsDevice) {
+            endpoint.request.device = None;
         }
         endpoint.unsent = None;
         endpoint.began = None;

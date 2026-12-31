@@ -408,7 +408,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 108] = [
+const DEFECTS: [(Defect, &[&str]); 111] = [
     (
         Defect::TakesAnyGroup,
         &["halves_refuse_a_group_without_its_settings"],
@@ -430,6 +430,21 @@ const DEFECTS: [(Defect, &[&str]); 108] = [
     ),
     (Defect::LosesInterface, &["halves_send_to_groups_or_say_so"]),
     (Defect::NumbersTwice, &["halves_send_to_groups_or_say_so"]),
+    (
+        Defect::HidesDevice,
+        &[
+            "halves_bind_to_their_interface_or_say_so",
+            "halves_send_to_groups_or_say_so",
+        ],
+    ),
+    (
+        Defect::ClaimsDevice,
+        &["halves_bind_to_their_interface_or_say_so"],
+    ),
+    (
+        Defect::ForgetsDevice,
+        &["halves_bind_to_their_interface_or_say_so"],
+    ),
     (
         Defect::DisownsAddress,
         &["halves_are_at_an_address_of_the_backend"],
@@ -612,6 +627,7 @@ const DEFECTS: [(Defect, &[&str]); 108] = [
     (
         Defect::ReopensAtOnce,
         &[
+            "halves_bind_to_their_interface_or_say_so",
             "halves_send_to_groups_or_say_so",
             "halves_open_again_without_room_for_another",
             "halves_open_again_after_a_reset",

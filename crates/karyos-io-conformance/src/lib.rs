@@ -51,6 +51,11 @@
 //!   interface, when that one can no longer send;
 //! - that the index which a backend names for groups is that of this interface:
 //!   the suite sees that there is one and that it is not 0, also after a reset;
+//! - what the binding to an interface does on the wire: that nothing leaves over
+//!   another one, or arrives from one, when the routes change or the interface is
+//!   lost; that an endpoint without an address gets one of this interface; and that a
+//!   request for an interface that does not exist, or with a group or the timed route
+//!   too, is refused;
 //! - what an endpoint that joins a group names as its interface: that of the join, or
 //!   none if the backend cannot find it, and never a guess;
 //! - how such an endpoint sends to this group and to others: with the TTL and the

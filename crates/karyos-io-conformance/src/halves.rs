@@ -10,16 +10,16 @@ use std::time::{Duration, Instant};
 
 use karyos_driver::agents::AgentKind;
 use karyos_io::backend::driver::{
-    Backend, ContractVersion, EndpointRequest, GroupTx, InterfaceSel, Progress, RxBack, RxHalf,
-    Seat, Seats, TxBack, TxHalf,
+    Backend, CapabilitySnapshot, ContractVersion, EndpointRequest, GroupTx, InterfaceSel, Progress,
+    RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
-    Authority, BackendEpoch, Budget, CancelOutcome, ClaimError, Commit, CommitError,
-    CompletionHandler, EtfQueue, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision,
-    InstanceId, OpenError, PendingCause, QueueError, Release, ReturnReason, RouteError, RouteId,
-    RxBackend, RxDatagram, RxDrop, RxHandler, SenderGate, SenderToken, Spent, SubmissionId,
-    TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame, TxItemOutcome, TxOptions,
-    TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    Authority, BackendEpoch, Budget, CancelOutcome, Capability, CapabilityState, ClaimError,
+    Commit, CommitError, CompletionHandler, EtfQueue, Exposure, FlushOutcome, FlushRequest,
+    FlushStop, GateDecision, InstanceId, OpenError, PendingCause, QueueError, Release,
+    ReturnReason, RouteError, RouteId, RxBackend, RxDatagram, RxDrop, RxHandler, SenderGate,
+    SenderToken, Spent, SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxEvent, TxFrame,
+    TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::endpoint::{EtfDrainError, MulticastConfig};
 use karyos_io::sockets::errqueue::ErrEntry;
@@ -125,6 +125,8 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
     if answers_for_addresses::<H::Backend>() {
         let name = "halves_are_at_an_address_of_the_backend";
         cases.push(case(name, &[], addresses));
+        let name = "halves_bind_to_their_interface_or_say_so";
+        cases.push(case(name, &[PEER], device));
     }
     cases.extend(counters::cases());
     cases.extend(managed::cases());
@@ -938,6 +940,63 @@ fn groups<H: Harness>(harness: &mut H) -> Done {
         }
     }
     Ok(())
+}
+
+/// An endpoint that is to be bound to the interface of its address opens, also after a
+/// reset, and says what became of it: bound, and then it names the interface, or not,
+/// and then it names none. One that does not know the request says that nothing was
+/// asked, in both epochs. Each sends to its peer and hears from it, if that is on the
+/// same interface. The suite has one interface: it does not see that nothing takes
+/// another one. It asks for nothing if the backend has no number for the address.
+fn device<H: Harness>(harness: &mut H) -> Done {
+    let address = harness.address();
+    let mut backend = harness.backend()?;
+    let Some(asked) = backend.interface_index(address).and_then(NonZeroU32::new) else {
+        return Ok(());
+    };
+    // The peer is out of reach over this interface if another one leads to it.
+    let to_peer = backend.route_interface(harness.peer_address());
+    let reaches = to_peer.is_none_or(|over| over == asked.get());
+    let mut request = EndpointRequest::new(SocketAddr::new(address, 0));
+    request.device = Some(asked);
+    let opened = Opened::of(
+        backend
+            .open(&request, identity_of(1))
+            .map_err(|error| format!("an endpoint on its interface is refused: {error}"))?,
+    )?;
+    let here = Side::with(backend, opened, harness.limit())?;
+    if !reaches {
+        return bound(here.tx.capabilities(), asked).map(|_| ());
+    }
+    let (here, mut there) = beside_a_peer(harness, here)?;
+    request.local = here.local;
+    let known = bound(here.tx.capabilities(), asked)?;
+    let mut here = match turned_as(here, &[], &request)? {
+        Err(error) => return Err(format!("a reopen on its interface is refused: {error}")),
+        Ok(side) => side,
+    };
+    let still =
+        bound(here.tx.capabilities(), asked).map_err(|error| format!("after a reset: {error}"))?;
+    same(
+        "whether the backend knows the request after a reset",
+        &still,
+        &known,
+    )?;
+    greet(&mut here, &mut there).map_err(|error| format!("after a reset: {error}"))
+}
+
+/// What `capabilities` say of the binding to `asked` fits the interface that they
+/// name; whether the backend knows the request.
+fn bound(capabilities: &CapabilitySnapshot, asked: NonZeroU32) -> Result<bool, String> {
+    let named = capabilities.interface;
+    match capabilities.state(Capability::DeviceBinding) {
+        CapabilityState::NotRequested => Ok(false),
+        CapabilityState::Active if named == Some(asked.get()) => Ok(true),
+        CapabilityState::Fallback(_) if named.is_none() => Ok(true),
+        state => Err(format!(
+            "an endpoint for the interface {asked} says {state:?} and names {named:?}"
+        )),
+    }
 }
 
 fn claims<H: Harness>(harness: &mut H) -> Done {
