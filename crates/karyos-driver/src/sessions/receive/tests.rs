@@ -2389,6 +2389,31 @@ fn an_authenticated_unicast_setup_is_no_path_of_another_image() {
     assert!(sessions.is_active(image));
 }
 
+/// A setup of authenticated unicast that nobody answered is over at its
+/// timeout, before the timers free its entry; an answered one is not.
+#[test]
+fn a_setup_that_timed_out_holds_nothing_back() {
+    let mut sessions = table(SessionConfig::default());
+    let mut nonces = Counter::default();
+    let own = BootId::Window;
+    let first =
+        challenged(sessions.announce_with(key(1), &announce(1), 0, &mut nonces, false, own));
+    let held = |sessions: &ReceiveSessions, now: u64| {
+        let keys = sessions.one_path_keys(key(1).alias, now);
+        keys.collect::<Vec<_>>()
+    };
+    assert_eq!(held(&sessions, SECOND - 1), [(key(1), false)]);
+    assert_eq!(held(&sessions, SECOND), []);
+    let reply = SetupAnswer {
+        challenge: first.challenge,
+        ..answer(1, first.challenge.nonce)
+    };
+    let pending = accepted(sessions.answer(key(1), &reply, MS, || true));
+    assert_eq!(held(&sessions, SECOND), [(key(1), false)]);
+    let _ = sessions.image_ready(pending, 2 * MS);
+    assert_eq!(held(&sessions, SECOND), [(key(1), true)]);
+}
+
 /// The source and alias of `key(1)` at another endpoint.
 fn at_another_endpoint() -> BindingKey {
     BindingKey {
