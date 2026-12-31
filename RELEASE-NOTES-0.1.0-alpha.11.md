@@ -503,6 +503,13 @@ this release, `Complete` is therefore not proof that every reader was seen;
 trace journals of the driver's whole run, so that no entry is reused. That does not
 help in the last case.
 
+**A calibration journal replaced in place.** Do not replace a calibration journal
+(`--archive-calibration-journal`) while `karyosd` runs: if another journal is moved
+into the same directory during a read, a time evidence entry can state a bound that
+rests on an incomplete set of calibrations. To rotate the journal, use a new directory
+and restart `karyosd` with it. This holds since 0.1.0-alpha.5; it was read in the code
+and not reproduced (karyos#1785).
+
 **AF_XDP.** A queue stays busy for some milliseconds after its socket closes, so
 a reopen can fail (karyos#1668).
 
