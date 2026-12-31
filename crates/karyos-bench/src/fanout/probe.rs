@@ -10,7 +10,7 @@
 //! header alone, which looks like a heartbeat: the counters of the drivers tell
 //! those (`Arrivals::repaired` in `receivers.rs`).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -486,6 +486,22 @@ impl<B: Backend> Backend for Probe<B> {
 
     fn isolates_paths(&self) -> bool {
         self.backend.isolates_paths()
+    }
+
+    fn owns_address(&self, address: IpAddr) -> bool {
+        self.backend.owns_address(address)
+    }
+
+    fn interface_index(&self, address: IpAddr) -> Option<u32> {
+        self.backend.interface_index(address)
+    }
+
+    fn route_interface(&self, target: IpAddr) -> Option<u32> {
+        self.backend.route_interface(target)
+    }
+
+    fn etf_supported(&self) -> bool {
+        self.backend.etf_supported()
     }
 
     fn supports_managed_guards(&self) -> bool {
