@@ -449,9 +449,13 @@ pub trait SocketOps: Sized {
 pub struct SocketProbes {
     /// The bound local address, with the port the kernel chose for port 0.
     pub local: SocketAddr,
-    /// Index of the interface set for groups, joined or only sent to. `None`
-    /// for a unicast endpoint, and where the kernel chooses.
+    /// Index of the interface set for groups, joined or only sent to, or of the one
+    /// that the socket is bound to. `None` for any other unicast endpoint, and where
+    /// the kernel chooses.
     pub interface: Option<u32>,
+    /// What became of the binding to [`SocketsConfig::device`]; `NotRequested`
+    /// without one.
+    pub device_binding: CapabilityState,
     /// `IP_MTU_DISCOVER` set to `Do` and read back.
     pub dont_fragment: CapabilityState,
     /// The `sendmmsg` probe. `Active` means every

@@ -1887,6 +1887,10 @@ pub enum Capability {
     /// The AF_XDP socket, UMEM and attachment with every step `open`
     /// requires (af-xdp-backend.md 4.1, `xdp_socket`).
     XdpSocket,
+    /// The binding of an endpoint to one interface
+    /// ([`EndpointRequest::device`](driver::EndpointRequest::device), ADR-0158).
+    /// Since contract 1.1.
+    DeviceBinding,
 }
 
 /// The probed state of one capability.

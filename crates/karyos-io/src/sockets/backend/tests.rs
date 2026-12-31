@@ -289,6 +289,7 @@ fn a_request_names_its_fields_and_the_backend_keeps_the_rest() {
     request.multicast = Some(group);
     request.group_tx = Some(GroupTx::new());
     request.etf_route = true;
+    request.device = std::num::NonZeroU32::new(3);
     request.tx_slots = nz(5);
     request.max_queues = nz(6);
     request.max_routes = nz(7);
@@ -297,6 +298,7 @@ fn a_request_names_its_fields_and_the_backend_keeps_the_rest() {
         multicast: Some(group),
         group_tx: Some(GroupTx::new()),
         etf_route: true,
+        device: request.device,
         tx_slots: nz(5),
         max_queues: nz(6),
         max_routes: nz(7),

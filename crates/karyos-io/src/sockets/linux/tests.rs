@@ -1220,3 +1220,78 @@ fn group_tx_refuses_an_interface_that_has_not_the_address() {
         assert!(!socket.is_open());
     }
 }
+
+/// ADR-0158: an endpoint bound to an interface names it, whether or not it asked for
+/// an address, and has its traffic there. One without a device says nothing of it.
+#[test]
+fn an_endpoint_is_bound_to_its_device() {
+    let lo = NonZeroU32::new(inet_owner(Ipv4Addr::LOCALHOST).unwrap().unwrap()).unwrap();
+    let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    for local in [ipv4_any_port(), any] {
+        let mut asked = config(local);
+        asked.device = Some(lo);
+        let mut socket = LinuxSocket::new();
+        // Again on a new descriptor: a reopen needs no more rights than the open.
+        for _ in 0..2 {
+            let probes = socket.open(&asked).unwrap();
+            assert_eq!(probes.device_binding, CapabilityState::Active);
+            assert_eq!(probes.interface, Some(lo.get()));
+            assert_eq!(probes.local.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+            assert_ne!(probes.local.port(), 0);
+            let (mut peer, to) = open_ipv4();
+            let route = RouteAddr::new(to);
+            let sent = SendResult::Sent {
+                sent: 1,
+                error: None,
+            };
+            assert_eq!(socket.send(&route, &[b"karyos"]), sent);
+            let mut buffer = [0; 16];
+            let RecvResult::Datagram { source, .. } = recv_one(&mut peer, &mut buffer) else {
+                panic!("nothing came");
+            };
+            assert_eq!(source, Some(probes.local));
+            socket.close();
+        }
+    }
+    let probes = LinuxSocket::new().open(&config(ipv4_any_port())).unwrap();
+    assert_eq!(probes.device_binding, CapabilityState::NotRequested);
+    assert_eq!(probes.interface, None);
+}
+
+/// An interface that does not exist is no reason to open without it.
+#[test]
+fn an_unknown_device_fails_the_open() {
+    for (index, operation) in [
+        (i32::MAX.unsigned_abs(), "ioctl SIOCGIFNAME"),
+        (u32::MAX, "setsockopt SO_BINDTOIFINDEX"),
+    ] {
+        let mut asked = config(ipv4_any_port());
+        asked.device = NonZeroU32::new(index);
+        let mut socket = LinuxSocket::new();
+        let refused = OpenError::Os {
+            operation,
+            errno: OsErrno::NODEV.raw_os_error(),
+        };
+        assert_eq!(socket.open(&asked), Err(refused));
+        assert!(!socket.is_open());
+    }
+}
+
+/// Only a host that cannot bind, or refuses the right, leaves the address alone.
+#[test]
+fn a_refused_binding_is_a_fallback_with_its_reason() {
+    let after = |errno: OsErrno| device_binding(Err(errno.into()));
+    for error in [OsErrno::PERM, OsErrno::ACCESS] {
+        let errno = error.raw_os_error();
+        let reason = Reason::Denied { errno };
+        assert_eq!(after(error), Ok(CapabilityState::Fallback(reason)));
+    }
+    for error in [OsErrno::NOPROTOOPT, OsErrno::NOSYS] {
+        let errno = error.raw_os_error();
+        let reason = Reason::Unsupported { errno };
+        assert_eq!(after(error), Ok(CapabilityState::Fallback(reason)));
+    }
+    for error in [OsErrno::NODEV, OsErrno::INVAL, OsErrno::NOMEM] {
+        assert!(after(error).is_err(), "{error:?}");
+    }
+}

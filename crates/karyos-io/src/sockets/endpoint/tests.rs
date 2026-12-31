@@ -305,3 +305,30 @@ pub(super) fn reset_all<O: SocketOps>(endpoint: &mut SocketsEndpoint<O>) -> Vec<
         }
     }
 }
+
+/// ADR-0158: only a plain unicast endpoint has a device, and an IPv6 one needs its
+/// address.
+#[test]
+fn a_device_is_refused_with_groups_and_without_an_ipv6_address() {
+    let mut plain = config();
+    plain.device = std::num::NonZeroU32::new(7);
+    assert_eq!(plain.validate(), Ok(()));
+    let refused = Err(OpenError::InvalidConfig {
+        field: "device",
+        value: 7,
+    });
+    let mut etf = plain;
+    etf.etf_route = true;
+    let mut sends = plain;
+    sends.group_tx = Some(crate::backend::driver::GroupTx::new());
+    let mut joins = plain;
+    joins.multicast = Some(crate::sockets::endpoint::MulticastConfig::new(
+        Ipv4Addr::new(239, 1, 1, 1).into(),
+        crate::sockets::endpoint::InterfaceSel::Index(7),
+    ));
+    let mut nameless = plain;
+    nameless.local = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
+    for asked in [etf, sends, joins, nameless] {
+        assert_eq!(asked.validate(), refused, "{asked:?}");
+    }
+}

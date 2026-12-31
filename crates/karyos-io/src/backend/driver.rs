@@ -76,7 +76,7 @@ mod contract;
 mod counters;
 
 use std::net::SocketAddr;
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::time::Duration;
 
 pub use capabilities::{
@@ -674,6 +674,28 @@ pub struct EndpointRequest {
     /// The endpoint carries timed queues (ADR-0109). Unicast only: a request with
     /// `multicast` or `group_tx` too is refused.
     pub etf_route: bool,
+    /// The interface that the endpoint is bound to (ADR-0158), by the number of
+    /// [`Backend::interface_index`]. Since contract 1.1.
+    ///
+    /// Every datagram leaves over it, whatever the routing tables say, and only what
+    /// arrives on it is received. If it is lost, sends fail or nothing leaves; none
+    /// takes another interface. For unicast endpoints: a request with `multicast`,
+    /// `group_tx` or `etf_route` too is refused.
+    ///
+    /// - An unspecified IPv4 [`local`](Self::local) asks for an address of this
+    ///   interface. The backend chooses it in the same open, and
+    ///   [`CapabilitySnapshot::local`] names it. The request is refused if there is
+    ///   none, and for the unspecified IPv6 address.
+    /// - [`Capability::DeviceBinding`](super::Capability::DeviceBinding) says what
+    ///   became of it. `Active`: bound. A backend, or a host, that cannot bind, or that
+    ///   refuses it for lack of a right, opens the endpoint with the address alone and
+    ///   says `Fallback` with the reason. The routing tables then choose the interface.
+    /// - An interface that does not exist is no reason for that: the open fails.
+    /// - A backend that does not know this field opens without it and leaves the
+    ///   capability `NotRequested`. The driver takes that as not bound.
+    ///
+    /// A reopen binds again, to the interface that has this number then.
+    pub device: Option<NonZeroU32>,
     /// TX slots. A new endpoint can begin with fewer free ones, as [`Backend`]
     /// says. The table sizes stay the same over a reopen.
     pub tx_slots: NonZeroU16,
@@ -696,6 +718,7 @@ impl EndpointRequest {
             multicast: None,
             group_tx: None,
             etf_route: false,
+            device: None,
             tx_slots: DEFAULT_TX_SLOTS,
             max_queues: DEFAULT_MAX_QUEUES,
             max_routes: DEFAULT_MAX_ROUTES,

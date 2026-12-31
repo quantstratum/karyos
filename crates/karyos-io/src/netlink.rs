@@ -384,18 +384,33 @@ fn inet_address_request(seq: u32) -> [u8; NLMSG_HDR + IFADDRMSG] {
 ///
 /// [`NetlinkError`]; `Incomplete` is never absence.
 pub fn inet_owners(address: Ipv4Addr) -> Result<Vec<u32>, NetlinkError> {
+    inet_addresses(|index, local| (local == address).then_some(index))
+}
+
+/// The first IPv4 address of the interface `index` in the kernel's order, which has
+/// the primary ones before the secondary ones. `None` when it has none.
+///
+/// # Errors
+///
+/// As [`inet_owners`].
+pub fn inet_address_of(index: u32) -> Result<Option<Ipv4Addr>, NetlinkError> {
+    let all = inet_addresses(|on, local| (on == index).then_some(local))?;
+    Ok(all.first().copied())
+}
+
+/// What `pick` takes of the interfaces and their addresses.
+fn inet_addresses<T>(pick: impl Fn(u32, Ipv4Addr) -> Option<T>) -> Result<Vec<T>, NetlinkError> {
     for seq in 1..=DUMPS {
-        let mut owners = Vec::new();
+        let mut picked = Vec::new();
         match dump(&inet_address_request(seq), seq, |message| {
             if message.kind == RTM_NEWADDR
                 && let Some((index, local)) = parse_inet_address(message.payload)?
-                && local == address
             {
-                owners.push(index);
+                picked.extend(pick(index, local));
             }
             Ok(())
         }) {
-            Ok(()) => return Ok(owners),
+            Ok(()) => return Ok(picked),
             Err(NetlinkError::Incomplete) => {}
             Err(error) => return Err(error),
         }
@@ -537,5 +552,7 @@ pub(crate) mod tests {
         let lo: u32 = lo.trim().parse().unwrap();
         assert_eq!(inet_owners(Ipv4Addr::LOCALHOST), Ok(vec![lo]));
         assert_eq!(inet_owners(Ipv4Addr::new(127, 45, 67, 89)), Ok(vec![]));
+        assert_eq!(inet_address_of(lo), Ok(Some(Ipv4Addr::LOCALHOST)));
+        assert_eq!(inet_address_of(u32::MAX), Ok(None));
     }
 }

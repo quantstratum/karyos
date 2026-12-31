@@ -120,7 +120,11 @@ pub fn default_probes(config: &SocketsConfig) -> SocketProbes {
     };
     SocketProbes {
         local: config.local,
-        interface: None,
+        interface: config.device.map(std::num::NonZeroU32::get),
+        device_binding: match config.device {
+            Some(_) => CapabilityState::Active,
+            None => CapabilityState::NotRequested,
+        },
         dont_fragment: CapabilityState::Active,
         tx_batch: CapabilityState::Active,
         rx_batch: CapabilityState::Unavailable(Reason::LibraryApi),
