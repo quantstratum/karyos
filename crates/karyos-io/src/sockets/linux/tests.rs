@@ -1086,6 +1086,58 @@ fn group_tx_sets_the_interface_the_ttl_and_the_loopback() {
     }
 }
 
+/// The interfaces on which this network namespace has joined `group`, by
+/// `/proc/net/igmp`: a line for each interface, then an indented one for each of
+/// its groups.
+fn joined_on(group: Ipv4Addr) -> Vec<u32> {
+    let wanted = format!("{:08X}", u32::from_ne_bytes(group.octets()));
+    let table = std::fs::read_to_string("/proc/net/igmp").unwrap();
+    let (mut on, mut found) = (0, Vec::new());
+    for line in table.lines().skip(1) {
+        let first = line.split_whitespace().next().unwrap_or("");
+        if line.starts_with(char::is_whitespace) {
+            if first == wanted {
+                found.push(on);
+            }
+        } else {
+            on = first.parse().unwrap();
+        }
+    }
+    found
+}
+
+/// ADR-0158: an endpoint for a group that names no interface joins the group on the
+/// one of the kernel's route to it, names it, and sends over it. That is also where
+/// the kernel joins a plain socket that names none.
+#[test]
+fn a_group_without_an_interface_is_joined_on_the_one_that_is_reported() {
+    let (group, plain) = (
+        Ipv4Addr::new(239, 255, 62, 46),
+        Ipv4Addr::new(239, 255, 62, 47),
+    );
+    let Some(control) = leaky(0, plain, Ipv4Addr::UNSPECIFIED) else {
+        skip("this host cannot join a group on its default interface");
+        return;
+    };
+    for interface in [
+        InterfaceSel::Address(Ipv4Addr::UNSPECIFIED),
+        InterfaceSel::Index(0),
+    ] {
+        let mut wanted = config(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+        wanted.multicast = Some(MulticastConfig::new(group.into(), interface));
+        let mut socket = LinuxSocket::new();
+        let named = socket.open(&wanted).unwrap().interface.unwrap();
+        assert_eq!(joined_on(group), [named], "{interface:?}");
+        assert_eq!(joined_on(plain), [named], "{interface:?}");
+        assert_eq!(socket.multicast_if, Some(MulticastIf::index(named)));
+        assert_eq!(
+            super::super::path_interface::route_interface(group.into()),
+            Some(named)
+        );
+    }
+    drop(control);
+}
+
 /// With the unspecified address nothing is chosen, unless a scope ID names an
 /// interface. The kernel then follows the scope ID of a link-local group and
 /// ignores that of a wider one, which is refused.

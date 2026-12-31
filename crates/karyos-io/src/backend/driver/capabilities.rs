@@ -259,6 +259,9 @@ pub struct CapabilitySnapshot {
     ///   [`InterfaceSel::Address`] or an [`InterfaceSel::Index`] other than 0 selects
     ///   it, whatever `local` is. A backend that joined the group and cannot find out
     ///   the index says `None`.
+    /// - With `multicast` and neither of them, the request selects none. A backend that
+    ///   chooses one itself names it here if it joins the group on it and sends to the
+    ///   group over it for the whole epoch, as the sockets backend does on Linux.
     ///
     /// An endpoint that is bound to its [`device`](super::EndpointRequest::device)
     /// names it here. One that uses the address alone in its place says `None`.

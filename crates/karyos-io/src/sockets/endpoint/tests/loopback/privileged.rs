@@ -560,6 +560,59 @@ fn privileged_group_tx_takes_an_interface_that_is_up() {
     }
 }
 
+/// ADR-0158: without an interface the group is joined on the one that the kernel's
+/// lookup gives, policy rules included, and the endpoint names it. The epoch keeps it
+/// when the rule goes, for what it sends too, and a reopen asks again. Without a route
+/// the open is refused, as the kernel refuses such a join.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_a_group_without_an_interface_follows_the_policy_rules() {
+    require_net();
+    let [first, second] = &GROUP_LINKS;
+    let group = Ipv4Addr::new(239, 255, 62, 48);
+    let mut config = os_config(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    config.max_datagram = nz(1200);
+    config.multicast = Some(MulticastConfig::new(
+        IpAddr::V4(group),
+        InterfaceSel::Index(0),
+    ));
+    assert_eq!(crate::netlink::inet_route_interface(group), Ok(None));
+    let refused = SocketsEndpoint::open(&config, InstanceId::FIRST, OsSocket::new());
+    assert!(refused.is_err(), "no route");
+
+    let (to, table) = ("239.255.62.48/32", "158");
+    ip(&["route", "add", to, "dev", first.name]);
+    ip(&["route", "add", to, "dev", second.name, "table", table]);
+    ip(&["rule", "add", "to", to, "lookup", table]);
+    let endpoint = SocketsEndpoint::open(&config, InstanceId::FIRST, OsSocket::new()).unwrap();
+    let snapshot = endpoint.capabilities();
+    assert_eq!(snapshot.interface, Some(ifindex(second.name)));
+    config.local = snapshot.local;
+    let (tx, rx) = endpoint.split().unwrap();
+    let mut node = Node {
+        tx,
+        rx,
+        local: config.local,
+    };
+
+    ip(&["rule", "del", "to", to, "lookup", table]);
+    let queue = node.queue_to(SocketAddr::from((group, 9)));
+    let before = received(second);
+    let (outcome, _) = node.send(queue, &[&[7_u8; 1200]]);
+    assert_eq!(outcome.submitted, 1, "{outcome:?}");
+    wait_for(second, before);
+
+    let mut endpoint = SocketsEndpoint::join(node.tx, node.rx).unwrap();
+    let _ = reset_all(&mut endpoint);
+    let snapshot = endpoint.reopen(&config).unwrap();
+    assert_eq!(snapshot.interface, Some(ifindex(first.name)));
+    let local = snapshot.local;
+    let (tx, rx) = endpoint.split().unwrap();
+    Node { tx, rx, local }.shutdown();
+    ip(&["route", "del", to, "dev", first.name]);
+    ip(&["route", "del", to, "dev", second.name, "table", table]);
+}
+
 /// Waits until the other end of `link` received a datagram of 1,200 bytes since it
 /// had received `before` bytes.
 fn wait_for(link: &GroupLink, before: u64) {

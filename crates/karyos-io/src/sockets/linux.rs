@@ -407,11 +407,20 @@ fn group_tx(
 ///
 /// An IPv4 address is resolved once for both. One that has no owner, or whose
 /// owner cannot be asked for, is left to the kernel, as a join has always been.
+///
+/// Without an address and an index the group is joined, and sent to, on the interface
+/// of the kernel's route to it (ADR-0158), which the endpoint so knows and keeps for
+/// the epoch. The kernel looks the route up in the same way for a join without an
+/// interface. It is left to do so when there is no route, or no answer.
 fn join(fd: &OwnedFd, multicast: MulticastConfig) -> Result<(Membership, MulticastIf), OpenError> {
     let interface = match (multicast.group, multicast.interface) {
         (IpAddr::V4(group), interface) => {
+            let routed = || crate::netlink::inet_route_interface(group).ok().flatten();
             let interface = match interface {
-                InterfaceSel::Address(address) if address.is_unspecified() => MulticastIf::index(0),
+                InterfaceSel::Index(0) => MulticastIf::index(routed().unwrap_or(0)),
+                InterfaceSel::Address(address) if address.is_unspecified() => {
+                    MulticastIf::index(routed().unwrap_or(0))
+                }
                 InterfaceSel::Address(address) => MulticastIf {
                     index: inet_owner(address).ok().flatten().unwrap_or(0),
                     address,
