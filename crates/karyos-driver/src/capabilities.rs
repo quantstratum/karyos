@@ -58,7 +58,7 @@ pub(crate) const NOT_APART_LABEL: &str = "network channels with paths not apart"
 pub(crate) const PATHS_IN_FALLBACK_LABEL: &str = "network paths in a control fallback";
 
 /// The label of the gauge of declared paths that get data and no RTTM REPLY (ADR-0158
-/// decision 8).
+/// decision 8). One whose link is down gets no data and is not among them.
 pub(crate) const PATHS_WITHOUT_REPLIES_LABEL: &str = "network paths without replies";
 
 /// An endpoint's capability gauges, in [`values`] order.

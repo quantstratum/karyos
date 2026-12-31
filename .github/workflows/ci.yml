@@ -481,5 +481,5 @@ jobs:
           done
           for lost in k0 k1; do
             once "two drivers, $lost lost"
-            for first in true false; do once "$lost made again, reset while gone $first"; done
+            for away in 0 3000; do once "$lost made again after $away ms"; done
           done

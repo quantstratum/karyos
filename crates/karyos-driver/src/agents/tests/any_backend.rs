@@ -210,6 +210,11 @@ pub(crate) struct Device {
     /// the host. The endpoints for groups on an address report its interface from
     /// their next open or reopen on.
     pub(crate) interfaces: Vec<(IpAddr, u32)>,
+    /// While set, [`Backend::on_interface`] answers from that list. It is unknown
+    /// otherwise.
+    pub(crate) tells: bool,
+    /// What it was asked.
+    pub(crate) looks: Vec<(u32, IpAddr)>,
     /// What the next reset or retirement returns, whatever it answers.
     pub(crate) owed: Vec<TxEntry>,
     /// Nothing is left to serve: [`Backend::poll`] answers `false`.
@@ -699,6 +704,25 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
             return O::interface_index(address);
         }
         self.listed(address)
+    }
+
+    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<bool> {
+        let mut device = self.device.lock().unwrap();
+        device.looks.push((interface, address));
+        if !device.tells {
+            return None;
+        }
+        let mut known = device.interfaces.iter();
+        let exists = known.any(|(_, number)| *number == interface);
+        let has = device.interfaces.contains(&(address, interface));
+        let mut known = device.interfaces.iter();
+        let elsewhere = known.any(|(at, _)| *at == address);
+        match (exists, has) {
+            (false, _) => Some(false),
+            (_, true) => Some(true),
+            _ if address.is_unspecified() => Some(true),
+            _ => elsewhere.then_some(false),
+        }
     }
 
     fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {

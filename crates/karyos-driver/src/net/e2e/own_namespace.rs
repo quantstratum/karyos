@@ -442,33 +442,28 @@ fn two_drivers_lose_only_the_path_of_a_lost_link() {
     }
 }
 
-/// An interface is deleted and made again under its name and address: it has another
-/// index. The receive endpoint of its path is reset, while it is gone or when it is
-/// back. The path alone is away, and then both its sockets are on the new interface and a
-/// publisher reaches it. The line of the case says whether the path came back before the
-/// reset.
+/// An interface is deleted and made again under its name and address, at once or after a
+/// time: it has another index. Nobody resets an endpoint. The path of that interface comes
+/// back within some seconds, with both sockets on the new interface, and a new publisher
+/// reaches it. The other path never stops: the image has every message in order, and
+/// replies go on there. The line of the case has the times, and those of one look.
 #[test]
 fn a_path_comes_back_on_an_interface_that_is_made_again() {
     use crate::net::{NoPathSocket, PathControls};
+    use karyos_io::sockets::path_interface::on_interface;
 
     if !inside() {
         return;
     }
-    let run = |driver: &mut EmbeddedDriver, limit, done: &dyn Fn(&EmbeddedDriver) -> bool| {
-        let begin = Instant::now();
-        while begin.elapsed() < limit {
-            let _ = driver.do_work().unwrap();
-            if done(driver) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_micros(100));
-        }
-        false
+    let agents = AgentConfig {
+        image_liveness_timeout: LIVENESS,
+        ..AgentConfig::default()
     };
     for (gone, link) in LINKS.into_iter().enumerate() {
-        for reset_while_gone in [true, false] {
+        for away_ms in [0, 3_000] {
             links_up();
-            let mut b = driver_with(ThreadingMode::Shared, AgentConfig::default());
+            let mut a = driver_with(ThreadingMode::Shared, agents);
+            let mut b = driver_with(ThreadingMode::Shared, agents);
             let both = UdpConfig {
                 paths: LINKS
                     .map(|(_, address)| Interface::Address(IpAddr::V4(address)))
@@ -476,66 +471,137 @@ fn a_path_comes_back_on_an_interface_that_is_made_again() {
                 ..on(None, free_port())
             };
             let handle = b.add_network_subscription(STREAM, &both).unwrap();
-            let controls = |b: &EmbeddedDriver| -> Vec<PathControls> {
-                let states = b.network_path_states(&handle);
-                states.iter().map(|state| state.controls).collect()
+            let publication = a
+                .add_network_publication(aggregate(STREAM, 12, 1), &both)
+                .unwrap();
+            let states = |b: &EmbeddedDriver| b.network_path_states(&handle);
+            let replied = |b: &EmbeddedDriver| {
+                let states = states(b);
+                states.len() == 2 && states.iter().all(|path| path.last_reply_ns.is_some())
             };
-            let _ = run(&mut b, Duration::from_millis(50), &|_| false);
-            let before = controls(&b);
-            let reset = |b: &mut EmbeddedDriver| {
-                let net = b.net.as_mut().unwrap();
-                let entry = &net.subscriptions[0];
-                let receive = [Some(entry.endpoint), entry.later[0]][gone].unwrap();
-                let (endpoints, links) = net.endpoints_mut();
-                endpoints.reset(links, receive).unwrap();
+            let begin = Instant::now();
+            while !replied(&b) {
+                assert!(
+                    begin.elapsed() < Duration::from_secs(30),
+                    "{:#?}",
+                    states(&b)
+                );
+                let _ = (a.do_work().unwrap(), b.do_work().unwrap());
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            let before = states(&b);
+            let kept = 1 - gone;
+            let image = b.network_image(STREAM, 12).unwrap();
+            let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+            let mut lane = a
+                .publication(publication.lane(Lane::ZERO).unwrap())
+                .unwrap();
+            let (mut sent, mut read) = (0u32, 0u32);
+            // Runs until `done`, or for `limit`; how long it took.
+            let mut run = |b: &mut EmbeddedDriver,
+                           limit: Duration,
+                           offers: bool,
+                           done: &dyn Fn(PathControls) -> bool| {
+                let begin = Instant::now();
+                let mut next = begin;
+                while begin.elapsed() < limit {
+                    if offers && Instant::now() >= next {
+                        next += Duration::from_millis(5);
+                        let mut message = [0u8; 1000];
+                        message[..4].copy_from_slice(&sent.to_le_bytes());
+                        if matches!(lane.offer(&message), Ok(OfferOutcome::Accepted { .. })) {
+                            sent += 1;
+                        }
+                    }
+                    let _ = (a.do_work().unwrap(), b.do_work().unwrap());
+                    let _ = reader.poll(
+                        |bytes, _, _| {
+                            let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                            assert_eq!(index, read, "in order, exactly once");
+                            read += 1;
+                        },
+                        BUDGET,
+                    );
+                    let now = states(b);
+                    assert_eq!(now[kept].controls, before[kept].controls);
+                    if done(now[gone].controls) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                (sent, read, begin.elapsed())
             };
-            let back = |b: &EmbeddedDriver| {
-                let now = controls(b)[gone];
-                matches!(now, PathControls::Interface(_)) && now != before[gone]
-            };
+            let (before_loss, ..) = run(&mut b, Duration::from_millis(500), true, &|_| false);
             ip(&format!("link del {}", link.0));
-            if reset_while_gone {
-                reset(&mut b);
-                let _ = run(&mut b, Duration::from_millis(1_500), &|_| false);
-                let away = PathControls::Waits(NoPathSocket::InterfaceGone);
-                assert_eq!(controls(&b)[gone], away);
-                assert_eq!(controls(&b)[1 - gone], before[1 - gone]);
+            if away_ms > 0 {
+                let away = Duration::from_millis(away_ms);
+                let _ = run(&mut b, away, true, &|_| false);
+                let waits = PathControls::Waits(NoPathSocket::InterfaceGone);
+                assert_eq!(states(&b)[gone].controls, waits);
             }
             link_up(link);
             if gone == 0 {
                 ip(&format!("route add 239.0.0.0/8 dev {}", link.0));
             }
-            let itself = run(&mut b, WATCHED, &back);
-            if !reset_while_gone && !itself {
-                reset(&mut b);
-            }
-            let came = itself || run(&mut b, WATCHED, &back);
-            let after = controls(&b);
+            let old = before[gone].controls;
+            let is_back = |now| matches!(now, PathControls::Interface(_)) && now != old;
+            let (.., took) = run(&mut b, WATCHED, true, &is_back);
+            let after = states(&b);
+            assert!(is_back(after[gone].controls), "{after:#?}");
+            // Long enough for further replies on the other path.
+            let (sent_after, ..) = run(&mut b, WATCHED, true, &|_| false);
+            let (sent, read, _) = run(&mut b, Duration::from_secs(1), false, &|_| false);
+            let after = states(&b);
+
+            // One look: at an address that the interface has, and at one of the other link.
+            let PathControls::Interface(index) = after[kept].controls else {
+                panic!("{after:#?}");
+            };
+            let each = |address: Ipv4Addr, expected| {
+                let begin = Instant::now();
+                for _ in 0..1_000 {
+                    assert_eq!(on_interface(index, IpAddr::V4(address)), Some(expected));
+                }
+                begin.elapsed() / 1_000
+            };
+            let (own, other) = (each(LINKS[kept].1, true), each(LINKS[gone].1, false));
             say(&format!(
-                "case {} made again, reset while gone {reset_while_gone}: before {before:?}, \
-                 after {after:?}, back before any later reset {itself}",
+                "case {} made again after {away_ms} ms: back in {took:?}, sent {sent}, \
+                 {before_loss} of them before the loss, read {read}; one look takes {own:?}, \
+                 {other:?} with the list of the addresses; before {before:?}, after {after:?}",
                 link.0
             ));
-            assert!(came, "{after:?}");
-            assert_eq!(after[1 - gone], before[1 - gone]);
+            assert_eq!(read, sent);
+            assert!(
+                sent_after - before_loss > 500,
+                "{before_loss} and {sent_after}"
+            );
+            let now = b.network_image(STREAM, 12).unwrap();
+            assert_eq!(now.registration(), image.registration());
+            assert!(!after[kept].without_replies, "{after:#?}");
+            assert!(
+                after[kept].last_reply_ns.unwrap() - before[kept].last_reply_ns.unwrap() > LIVENESS
+            );
 
-            let mut a = driver_with(ThreadingMode::Shared, AgentConfig::default());
-            let _ = a
-                .add_network_publication(aggregate(STREAM, 12, 1), &both)
+            // A new publisher: the sockets of the old one are on the interface that is gone.
+            drop((reader, lane));
+            drop(a);
+            let mut c = driver_with(ThreadingMode::Shared, agents);
+            let _ = c
+                .add_network_publication(aggregate(STREAM, 13, 1), &both)
                 .unwrap();
+            let since = after[gone].last_reply_ns;
             let begin = Instant::now();
-            while !b
-                .network_path_states(&handle)
-                .iter()
-                .all(|path| path.last_reply_ns.is_some())
-            {
-                let seen = b.network_path_states(&handle);
-                assert!(begin.elapsed() < Duration::from_secs(30), "{seen:#?}");
-                let _ = a.do_work().unwrap();
-                let _ = b.do_work().unwrap();
+            while states(&b)[gone].last_reply_ns == since {
+                assert!(
+                    begin.elapsed() < Duration::from_secs(30),
+                    "{:#?}",
+                    states(&b)
+                );
+                let _ = (c.do_work().unwrap(), b.do_work().unwrap());
                 std::thread::sleep(Duration::from_micros(100));
             }
-            drop((a, b));
+            drop((b, c));
             links_gone();
         }
     }

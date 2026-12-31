@@ -496,6 +496,10 @@ impl<B: Backend> Backend for Probe<B> {
         self.backend.interface_index(address)
     }
 
+    fn on_interface(&self, interface: u32, address: IpAddr) -> Option<bool> {
+        self.backend.on_interface(interface, address)
+    }
+
     fn route_interface(&self, target: IpAddr) -> Option<u32> {
         self.backend.route_interface(target)
     }

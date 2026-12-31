@@ -87,6 +87,8 @@ pub enum Defect {
     ForgetsDevice,
     /// The backend does not have the address of its own endpoint.
     DisownsAddress,
+    /// The interface that an endpoint names does not have its address.
+    DeniesInterface,
     /// The interface of an address has the number 0.
     CountsFromZero,
     /// The interface to a destination has the number 0.
@@ -1328,6 +1330,11 @@ impl Backend for Cable {
             return Some(0);
         }
         number_of(address)
+    }
+
+    fn on_interface(&self, interface: u32, address: IpAddr) -> Option<bool> {
+        let denied = self.has(Defect::DeniesInterface);
+        number_of(address).map(|number| number == interface && !denied)
     }
 
     /// The interfaces of one address at the two ends are joined.

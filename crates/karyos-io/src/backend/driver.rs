@@ -419,6 +419,31 @@ pub trait Backend: 'static {
         crate::sockets::path_interface::interface_index(address)
     }
 
+    /// Whether the interface with the number `interface` still exists and has
+    /// `address`, whatever others have it too. Since contract 1.1.
+    ///
+    /// The numbers are those of [`interface_index`](Self::interface_index). For the
+    /// unspecified address the question is only whether the interface exists. `None` is
+    /// unknown: the backend cannot find out, or the interface exists and no interface has
+    /// the address now.
+    ///
+    /// On the thread of the conductor the driver asks this about the open endpoints of the
+    /// paths of a multicast channel that declares two or more, with the interface that the
+    /// endpoint reported ([`CapabilitySnapshot::interface`]) and the address that the
+    /// channel gives it: once a second for each, one in a duty cycle, for IPv4 alone. At
+    /// `Some(false)` it resets the endpoint, whose [`reopen`](Self::reopen) then finds
+    /// the interface of now, or fails until there is one. At `None` it does nothing. So
+    /// the answer must be quick, must not allocate, and must not be `Some(false)` for the
+    /// interface that a reopen takes.
+    ///
+    /// The default is `None`: a membership that ends with its interface then comes back
+    /// only when something else resets the endpoint.
+    #[must_use]
+    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<bool> {
+        let _ = (interface, address);
+        None
+    }
+
     /// The number of the interface over which a datagram to `target`, an address or a
     /// group, leaves now if nothing else chooses one. Since contract 1.1.
     ///

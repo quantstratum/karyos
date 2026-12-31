@@ -290,6 +290,12 @@ pub trait SocketOps: Sized {
         crate::sockets::path_interface::interface_index(address)
     }
 
+    /// Whether `interface` exists and has `address`; `None` when that is not known.
+    #[must_use]
+    fn on_interface(interface: u32, address: std::net::IpAddr) -> Option<bool> {
+        crate::sockets::path_interface::on_interface(interface, address)
+    }
+
     /// The interface over which a datagram to `target` leaves.
     #[must_use]
     fn route_interface(target: std::net::IpAddr) -> Option<u32> {

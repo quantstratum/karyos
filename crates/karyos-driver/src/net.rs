@@ -1612,6 +1612,8 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     /// A path is still to follow its receive endpoint to another interface
     /// ([`path_socket`]).
     follow_devices: bool,
+    /// Where the looks at the interfaces of the declared paths are ([`interface_watch`]).
+    interface_watch: interface_watch::InterfaceWatch,
     /// When the states of the declared paths were last looked at, and whether to look at
     /// once ([`path_state`]).
     path_states_seen: u64,
@@ -1862,6 +1864,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             moved_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             compare_paths: false,
             follow_devices: false,
+            interface_watch: interface_watch::InterfaceWatch::default(),
             path_states_seen: 0,
             path_states_due: false,
             path_reports: false,
@@ -6180,6 +6183,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.recover_controls(now);
         self.reopen_controls(now);
         self.retry_path_sockets(now);
+        self.watch_interfaces(now);
         // A send endpoint no publication holds any more retires; one not
         // active yet is tried again next cycle.
         let (endpoints, links) = (&mut self.endpoints, &self.links);
@@ -7361,6 +7365,7 @@ pub(crate) fn e2e_config(stream_id: i32) -> crate::embedded::StreamConfig {
 }
 pub mod control_group;
 mod control_recovery;
+mod interface_watch;
 mod path_socket;
 mod path_state;
 mod publish;

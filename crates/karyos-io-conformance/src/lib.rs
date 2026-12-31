@@ -34,6 +34,8 @@
 //!   have the same. The suite has one address, sees that its number is not 0, and
 //!   compares it with the one that an endpoint names;
 //! - that `owns_address` is `false` only for an address that no interface has;
+//! - that `on_interface` is `Some(false)` for an interface that is gone or no longer has
+//!   the address: a case shows only that it is not for the one that an endpoint names;
 //! - that `etf_supported` fits what an open with the timed route answers, and that
 //!   `EtfQueue::interface` has the number that the backend gave;
 //! - that the driver refuses a publication with the `etf` route before it opens

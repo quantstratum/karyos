@@ -14,6 +14,11 @@
   - A channel whose first path has no address is refused with `UnknownInterface` if the
     interface of that path is not known, and with the new `NoInterfaceAddress` if it has
     no primary IPv4 address. A later path like that is counted as a failed path.
-  - **An interface that is gone.** The receive endpoint of a path that is reset while its
-    interface is gone waits for it. Before, it failed for good, and the subscription had to
-    be removed and added again.
+  - **An interface that is gone.** When the interface of a path is deleted, or another one
+    has its address, the driver sees it within about a second and resets the receive endpoint
+    of the path and that of its NAK control group. They wait until there is an interface
+    again, also one with another index under the same name, and the path comes back there.
+    The other paths go on. Before, nothing noticed it, and an endpoint that was reset in the
+    meantime failed for good: the subscription had to be removed and added again. This is
+    for Linux with the sockets backend, and for the paths of a subscription; the endpoints
+    of a publication do not follow yet.

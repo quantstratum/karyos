@@ -9,3 +9,9 @@
   of host scope. A backend that does not know the field works as before. The
   driver asks for it for the paths of a multicast channel that declares two or more
   (karyos#1790).
+- Backend contract 1.1, not released yet: `Backend::on_interface` says whether an interface
+  still exists and has an address. The driver asks it once a second for each path of a
+  multicast subscription with two or more `paths`, and resets the endpoint of a path at a no.
+  The default is `None`, unknown, at which nothing happens, so a backend for contract 1.0
+  works as before. The conformance suite checks that the answer is not a no for the
+  interface that an endpoint names (karyos#1790).

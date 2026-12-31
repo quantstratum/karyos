@@ -833,6 +833,12 @@ fn addresses<H: Harness>(harness: &mut H) -> Done {
 /// An endpoint at `local` that names the interface `named` has the number that the
 /// backend gives for its address, if it knows both.
 fn one_number<B: Backend>(backend: &B, local: IpAddr, named: Option<u32>) -> Done {
+    if let Some(named) = named {
+        holds(
+            "the interface that the endpoint names does not have its address",
+            backend.on_interface(named, local) != Some(false),
+        )?;
+    }
     match (named, backend.interface_index(local)) {
         (Some(named), Some(number)) if named != number => Err(format!(
             "the endpoint names the interface {named}, and its address is on {number}"

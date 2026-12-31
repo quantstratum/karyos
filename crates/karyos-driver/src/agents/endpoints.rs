@@ -1406,6 +1406,11 @@ impl<B: Backend> Endpoints<B> {
         self.isolates_paths
     }
 
+    /// The answer of [`Backend::on_interface`] now.
+    pub(crate) fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<bool> {
+        self.backend.on_interface(interface, address)
+    }
+
     /// Whether a network publication may name a managed guard: the backend
     /// answers so ([`Backend::supports_managed_guards`]), and the gate has a
     /// clock on this host.

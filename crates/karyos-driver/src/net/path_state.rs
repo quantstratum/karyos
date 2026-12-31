@@ -199,6 +199,11 @@ struct Shown {
 }
 
 impl PathStates {
+    /// Whether the channel declares its paths: a multicast one with two or more.
+    pub(super) fn declared(&self) -> bool {
+        self.cells.iter().any(Option::is_some)
+    }
+
     /// The cells of a channel with `paths` paths.
     pub(super) fn new(paths: usize) -> Self {
         let mut states = Self::default();

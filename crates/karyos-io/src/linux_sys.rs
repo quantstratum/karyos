@@ -7,7 +7,8 @@
 //! owner items 12 and 29).
 //!
 //! - [`bind_to_device`]: `setsockopt(SOL_SOCKET, SO_BINDTOIFINDEX, index)`
-//!   (ADR-0158).
+//!   (ADR-0158; admission record
+//!   `quantstratum-docs: karyos/reviews/dependency-admission-libc-bind-to-interface.md`).
 //! - [`set_multicast_all_off`]: `setsockopt(IPPROTO_IP, IP_MULTICAST_ALL, 0)`,
 //!   or `setsockopt(IPPROTO_IPV6, IPV6_MULTICAST_ALL, 0)` for an IPv6
 //!   socket. A socket bound to the wildcard address then receives only the

@@ -17,7 +17,9 @@
 //!   stays free for each path that still waits for its receive endpoint, and so is
 //!   the endpoint of a NAK control group.
 //! - **The receive endpoint moves to another interface** with a reset: the path ends, and
-//!   is established again from the socket of the new interface.
+//!   is established again from the socket of the new interface. An interface that is
+//!   deleted and made again leads to such a reset
+//!   ([`interface_watch`](super::interface_watch)).
 //! - **A path without an address** has the one that the backend chooses on its interface.
 //!   If that has none, the path is refused at the add; later it ends and waits. It never
 //!   sends from its receive endpoint for this, with an address that the kernel chooses.
@@ -87,7 +89,7 @@ pub(super) const fn waits(why: NoPathSocket) -> bool {
 
 /// The address of a path to the group `config` whose control socket binds it:
 /// unspecified for one that its channel does not give.
-fn address_of(config: MulticastConfig) -> Ipv4Addr {
+pub(super) fn address_of(config: MulticastConfig) -> Ipv4Addr {
     match config.interface {
         InterfaceSel::Address(address) => address,
         _ => Ipv4Addr::UNSPECIFIED,
@@ -108,6 +110,14 @@ impl NetSubscription {
             if *held == Some(failed) {
                 *held = Some(new);
             }
+        }
+    }
+
+    /// The endpoint of the NAK control group of its path at `place`, the first one being 0.
+    pub(super) fn group_control(&self, place: usize) -> Option<EndpointId> {
+        match place.checked_sub(1) {
+            None => self.control,
+            Some(at) => self.later_controls.get(at).copied().flatten(),
         }
     }
 

@@ -452,6 +452,118 @@ fn a_path_comes_back_with_its_interface() {
     }
 }
 
+/// The sockets of the subscription, and whether its receive endpoints and NAK control
+/// groups are active, with the interface that each reports.
+type Places = (
+    Vec<Option<EndpointId>>,
+    Vec<(EndpointId, bool, Option<u32>)>,
+);
+
+fn places(driver: &Scripted) -> Places {
+    let endpoints = &driver.net.as_ref().unwrap().endpoints;
+    let entry = subscription(driver, STREAM);
+    let receive = [Some(entry.endpoint), entry.later[0]];
+    let groups = [entry.control, entry.later_controls[0]];
+    let of = |id| (id, endpoints.is_active(id), endpoints.interface(id));
+    let all = receive.into_iter().chain(groups).flatten().map(of);
+    (sockets(driver, STREAM), all.collect())
+}
+
+/// An interface is made again with another number, and nothing resets an endpoint. The
+/// driver sees it: the receive endpoint of the path and its NAK control group go to the
+/// new interface, and so does its socket. The other path keeps all it has. An address
+/// that no interface has for a moment costs nothing.
+#[test]
+fn a_path_finds_its_interface_that_was_made_again() {
+    for place in [0, 1] {
+        let (mut driver, device) = driver_with_groups(16);
+        device.lock().unwrap().tells = true;
+        let _ = add(&mut driver, STREAM, (path(1), &[path(2)]), true, 1).unwrap();
+        run_for(&mut driver, Duration::from_millis(5));
+        let (sockets, before) = places(&driver);
+        assert_eq!(before.len(), 4);
+        // Another address keeps the interfaces there.
+        device.lock().unwrap().interfaces = vec![(on(8), 1), (on(9), 2)];
+        run_for(&mut driver, Duration::from_millis(1_200));
+        assert_eq!(places(&driver), (sockets.clone(), before.clone()));
+
+        let mut now = vec![(on(1), 1), (on(2), 2)];
+        now[place].1 = 7;
+        device.lock().unwrap().interfaces = now;
+        let expected: Vec<_> = (0..4)
+            .map(|at| {
+                let (id, active, interface) = before[at];
+                let moved = at % 2 == place;
+                (id, active, if moved { Some(7) } else { interface })
+            })
+            .collect();
+        pump(&mut [&mut driver], |drivers| {
+            let (now, held) = places(&*drivers[0]);
+            assert_eq!(now[1 - place], sockets[1 - place]);
+            assert!(held[1 - place].1, "the other path stopped");
+            held == expected && now[place] != sockets[place]
+        });
+        assert_eq!(driver.net.as_ref().unwrap().endpoints_failed(), 0);
+    }
+}
+
+/// A path that names no address asks only whether its interface exists.
+#[test]
+fn a_path_of_no_address_finds_a_new_interface() {
+    let (mut driver, device) = driver();
+    let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let mut held = device.lock().unwrap();
+    held.interfaces.push((any, 9));
+    held.tells = true;
+    drop(held);
+    let _ = add(&mut driver, STREAM, (unnamed(), &[path(2)]), false, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    assert_eq!(open(&driver), [(any, 9, 1), (on(2), 2, 1)]);
+    device.lock().unwrap().interfaces = vec![(on(2), 2), (any, 8)];
+    pump(&mut [&mut driver], |drivers| {
+        open(&*drivers[0]) == [(any, 8, 1), (on(2), 2, 1)]
+    });
+}
+
+/// The backend is asked about each endpoint once a second, one in a duty cycle. If it
+/// does not know, nothing is reset. A channel that declares no paths is no question.
+#[test]
+fn a_look_at_the_interfaces_is_rare_and_unknown_changes_nothing() {
+    let (mut driver, device) = driver_with_groups(16);
+    let alone = add(&mut driver, STREAM + 1, (path(1), &[]), true, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(1_200));
+    assert_eq!(device.lock().unwrap().looks, []);
+    assert_eq!(driver.remove_network_subscription(alone), Ok(true));
+    let _ = add(&mut driver, STREAM, (path(1), &[path(2)]), true, 1).unwrap();
+    run_for(&mut driver, Duration::from_millis(5));
+    let before = places(&driver);
+    device.lock().unwrap().interfaces = vec![(on(1), 6), (on(2), 7)];
+    device.lock().unwrap().looks.clear();
+    let begin = std::time::Instant::now();
+    let mut seen = 0;
+    while seen < 10 {
+        let _ = driver.do_work().unwrap();
+        let looks = device.lock().unwrap().looks.len();
+        assert!(looks - seen <= 1, "two in one cycle");
+        seen = looks;
+        assert!(begin.elapsed() < Duration::from_secs(60), "{seen} looks");
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    // Four endpoints: after the first look, one each 250 ms.
+    assert!(begin.elapsed() >= Duration::from_millis(2_200));
+    let first: Vec<_> = device.lock().unwrap().looks[..4].to_vec();
+    for interface in [(1, on(1)), (2, on(2))] {
+        let of_it = first.iter().filter(|look| **look == interface).count();
+        assert_eq!(of_it, 2, "{first:?}");
+    }
+    assert_eq!(places(&driver), before);
+
+    let net = driver.net.as_mut().unwrap();
+    let ((), allocations) =
+        karyos_sys::alloc_count::count_allocations(|| net.watch_interfaces(u64::MAX));
+    assert_eq!((allocations, device.lock().unwrap().looks.len()), (0, 11));
+}
+
 /// A removal does not wait for an interface that is gone.
 #[test]
 fn a_path_without_its_interface_can_be_removed() {

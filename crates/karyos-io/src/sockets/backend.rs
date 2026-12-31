@@ -189,6 +189,10 @@ where
         O::interface_index(address)
     }
 
+    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<bool> {
+        O::on_interface(interface, address)
+    }
+
     fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {
         O::route_interface(target)
     }

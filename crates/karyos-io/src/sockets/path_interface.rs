@@ -41,6 +41,40 @@ pub fn interface_index(address: IpAddr) -> Option<u32> {
     }
 }
 
+/// Whether the interface `index` exists and has `address`: its existence alone for the
+/// unspecified address. `None` when it exists and no interface has the address now, when
+/// the kernel does not answer, for an IPv6 address, which is not looked up, and off
+/// Linux. It allocates nothing: a duty cycle asks it (ADR-0158).
+///
+/// The kernel finds the entry of its local table for the address without a lock that
+/// others can hold for long. Only if that names another interface, or none, is the list of
+/// the addresses read, since several interfaces can have the address.
+#[must_use]
+pub fn on_interface(index: u32, address: IpAddr) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::io::Errno;
+        let probe = probe_socket().ok()?;
+        match rustix::net::netdevice::index_to_name_inlined(&probe, index) {
+            Ok(_) => {}
+            Err(Errno::NODEV | Errno::NXIO) => return Some(false),
+            Err(_) => return None,
+        }
+        let IpAddr::V4(address) = address else {
+            return address.is_unspecified().then_some(true);
+        };
+        if address.is_unspecified() || crate::netlink::local_interface(address) == Ok(index) {
+            return Some(true);
+        }
+        crate::netlink::inet_owned_by(address, index).ok().flatten()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (index, address);
+        None
+    }
+}
+
 /// The index of the interface over which a datagram to `target` leaves. For a group
 /// the kernel is asked, by the query of an endpoint that joins the group without an
 /// interface (ADR-0158), which has the policy rules too. If it gives no answer the
@@ -238,6 +272,33 @@ mod tests {
         assert_eq!(super::route_interface([127, 0, 0, 2].into()), lo);
         let ipv6 = std::net::Ipv6Addr::LOCALHOST.into();
         assert_eq!(super::route_interface(ipv6), None);
+    }
+
+    /// An interface that does not exist has nothing, and one that exists has its own
+    /// address and not that of another. One that no interface has (RFC 5737) says nothing.
+    /// The answers allocate nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_interface_is_asked_whether_it_still_has_an_address() {
+        use std::net::IpAddr;
+        let lo = super::index_of("lo").unwrap();
+        let home = IpAddr::from([127, 0, 0, 1]);
+        let any = IpAddr::from([0, 0, 0, 0]);
+        let nobody = IpAddr::from([192, 0, 2, 99]);
+        let asked = [
+            (lo, home, Some(true)),
+            (lo, any, Some(true)),
+            (lo, nobody, None),
+            (0x7fff_fff0, home, Some(false)),
+            (0x7fff_fff0, any, Some(false)),
+            (lo, std::net::Ipv6Addr::LOCALHOST.into(), None),
+        ];
+        for (index, address, expected) in asked {
+            let (answer, allocations) =
+                karyos_sys::alloc_count::count_allocations(|| super::on_interface(index, address));
+            assert_eq!(answer, expected, "{address} on {index}");
+            assert_eq!(allocations, 0, "{address} on {index}");
+        }
     }
 
     /// A `/proc/net/route` table as Linux prints it on a little-endian

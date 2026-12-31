@@ -28,6 +28,9 @@ pub const NLA_HDR: usize = 4;
 const IFADDRMSG: usize = 8;
 /// Bytes of `struct rtmsg`.
 const RTMSG: usize = 12;
+/// Bytes of a request for the local entry of an IPv4 address: the headers, and an
+/// attribute of 4 bytes.
+const LOCAL_REQUEST: usize = NLMSG_HDR + RTMSG + NLA_HDR + 4;
 
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -44,6 +47,10 @@ const IFA_LOCAL: u16 = 2;
 /// The bit of `ifa_flags` of an address that is not the first of its network on the
 /// interface.
 const IFA_F_SECONDARY: u8 = 1;
+/// `RTM_F_FIB_MATCH`: the answer is the entry of the table and not the route made of it,
+/// which for an address of this host leaves over the loopback interface. Since Linux 4.13;
+/// an older kernel gives the route.
+const RTM_F_FIB_MATCH: u32 = 0x2000;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_IP_PROTO: u16 = 27;
@@ -341,7 +348,8 @@ fn exchange(
         &SocketAddrNetlink::new(0, 0),
     )
     .map_err(os("netlink_send"))?;
-    let mut buffer = vec![0_u8; RECV_BUFFER];
+    // On the stack: a duty cycle asks for an interface, and it does not allocate.
+    let mut buffer = [0_u8; RECV_BUFFER];
     let mut messages_seen = 0;
     let began = Instant::now();
     for _ in 0..MAX_RECVS {
@@ -442,6 +450,66 @@ fn inet_address_request(seq: u32) -> [u8; NLMSG_HDR + IFADDRMSG] {
 /// [`NetlinkError`]; `Incomplete` is never absence.
 pub fn inet_owners(address: Ipv4Addr) -> Result<Vec<u32>, NetlinkError> {
     inet_addresses(|held| (held.local == address).then_some(held.index))
+}
+
+/// Whether the interface `index` is one of those that have `address`; `None` when no
+/// interface has it. One read-only `RTM_GETADDR` dump, which allocates nothing.
+///
+/// # Errors
+///
+/// As [`inet_owners`].
+pub fn inet_owned_by(address: Ipv4Addr, index: u32) -> Result<Option<bool>, NetlinkError> {
+    /// The sequence number of the one request on its socket.
+    const SEQ: u32 = 1;
+    let mut owned = None;
+    dump(&inet_address_request(SEQ), SEQ, |message| {
+        if message.kind == RTM_NEWADDR
+            && let Some(held) = parse_inet_address(message.payload)?
+            && held.local == address
+        {
+            owned = Some(owned == Some(true) || held.index == index);
+        }
+        Ok(())
+    })?;
+    Ok(owned)
+}
+
+/// The request for the entry of the routing tables that serves a datagram to `address`.
+fn local_request(address: Ipv4Addr, seq: u32) -> [u8; LOCAL_REQUEST] {
+    let mut request = [0_u8; LOCAL_REQUEST];
+    let mut header = dump_header(RTM_GETROUTE, RTMSG + NLA_HDR + 4, seq);
+    header[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+    request[..NLMSG_HDR].copy_from_slice(&header);
+    // The family and `rtm_dst_len`; `rtm_flags` are the last 4 bytes.
+    request[NLMSG_HDR] = AF_INET;
+    request[NLMSG_HDR + 1] = 32;
+    request[NLMSG_HDR + 8..NLMSG_HDR + RTMSG].copy_from_slice(&RTM_F_FIB_MATCH.to_ne_bytes());
+    const ATTRIBUTE: usize = NLMSG_HDR + RTMSG;
+    const VALUE: usize = ATTRIBUTE + NLA_HDR;
+    request[ATTRIBUTE..ATTRIBUTE + 2].copy_from_slice(&8_u16.to_ne_bytes());
+    request[ATTRIBUTE + 2..VALUE].copy_from_slice(&RTA_DST.to_ne_bytes());
+    request[VALUE..].copy_from_slice(&address.octets());
+    request
+}
+
+/// The index of the interface that the kernel's routing tables name for `address`: for an
+/// address of this host the one that has it, or one of them. For any other address it is
+/// the one of the route there, so this is no proof that an interface has it. A read-only
+/// `RTM_GETROUTE` request, which does not wait for a change of the interfaces that is
+/// under way, as the dump of the addresses does on older kernels. It allocates nothing.
+///
+/// # Errors
+///
+/// [`NetlinkError`], also without a route.
+pub fn local_interface(address: Ipv4Addr) -> Result<u32, NetlinkError> {
+    /// The sequence number of the one request on its socket.
+    const SEQ: u32 = 1;
+    let mut found = Err(NetlinkError::Malformed);
+    exchange(&local_request(address, SEQ), SEQ, Answer::One, |message| {
+        found = parse_route(message, AF_INET);
+        Ok(())
+    })?;
+    found
 }
 
 /// The IPv4 address of the interface `index` for an endpoint that names none
@@ -776,6 +844,26 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn the_request_for_a_local_entry_asks_for_the_entry_itself() {
+        let request = local_request(Ipv4Addr::new(10, 1, 2, 3), 9);
+        let parsed: Vec<_> = messages(&request).map(Result::unwrap).collect();
+        assert_eq!(parsed.len(), 1);
+        let one = parsed[0];
+        assert_eq!(
+            (one.kind, one.flags, one.seq),
+            (RTM_GETROUTE, NLM_F_REQUEST, 9)
+        );
+        assert_eq!(one.payload[..2], [AF_INET, 32]);
+        assert_eq!(u32_at(one.payload, 8), Some(RTM_F_FIB_MATCH));
+        let attributes: Vec<_> = attrs(&one.payload[RTMSG..]).map(Result::unwrap).collect();
+        assert_eq!(attributes.len(), 1);
+        assert_eq!(
+            (attributes[0].kind, attributes[0].payload),
+            (RTA_DST, &[10, 1, 2, 3][..])
+        );
+    }
+
     /// Only a record of a route with its interface is an answer.
     #[test]
     fn a_route_record_gives_the_interface_that_it_leaves_over() {
@@ -844,5 +932,10 @@ pub(crate) mod tests {
         assert_eq!(inet_owners(Ipv4Addr::new(127, 45, 67, 89)), Ok(vec![]));
         assert_eq!(inet_address_of(lo), Ok(Some(Ipv4Addr::LOCALHOST)));
         assert_eq!(inet_address_of(u32::MAX), Ok(None));
+        assert_eq!(local_interface(Ipv4Addr::LOCALHOST), Ok(lo));
+        let owned = |last, index| inet_owned_by(Ipv4Addr::new(127, 0, 0, last), index);
+        assert_eq!(owned(1, lo), Ok(Some(true)));
+        assert_eq!(owned(1, u32::MAX), Ok(Some(false)));
+        assert_eq!(owned(99, lo), Ok(None));
     }
 }
