@@ -495,8 +495,13 @@ claim, 1 and its `max` for each poll, and 1 for each other call.
 **A trace verdict can miss a reader.** If a `Publish` is recorded only after its
 reader closed its trace journal and the driver reused that journal's entry,
 `karyos-trace` can report the trace as `Complete` without that reader
-(karyos#1795). Set `--max-trace-journals` to at least the number of trace journals
-of the driver's whole run, so that no entry is reused.
+(karyos#1795). The same can happen in two more cases: a program opens a publisher's
+trace journal after a reader ended and that reader's entry was reused, or
+`karyos-trace` attaches while the entry of a reader's journal is being written. In
+this release, `Complete` is therefore not proof that every reader was seen;
+0.1.0-alpha.10 behaves the same. Set `--max-trace-journals` to at least the number of
+trace journals of the driver's whole run, so that no entry is reused. That does not
+help in the last case.
 
 **AF_XDP.** A queue stays busy for some milliseconds after its socket closes, so
 a reopen can fail (karyos#1668).
@@ -539,8 +544,8 @@ blocks the tag (`RELEASING.md`).
 | The network impairment suite | `scripts/netem-test.sh` | Docker `rust:1.99`, x86_64 Linux | not set | Not run yet |
 | The C library package | `make libkaryos`, `make libkaryos-static-check`, `make libkaryos-copies-check` | macOS arm64 | not set | Not run yet |
 | The binding conformance suite | `scripts/linux-test.sh -p karyos-ffi --all-features --locked --test conformance` | Docker `rust:1.99`, x86_64 Linux | not set | Not run yet |
-| Forward-compatible error codes | `cargo test -p karyos-protocol --lib --locked --offline -- an_undefined_refusal_code_decodes_as_unknown every_defined_code_round_trips_to_its_variant` | macOS 27.3 arm64, rustc and cargo 1.99.0, clean worktree | `35e17b4e` | Exit 0: 2 passed, 0 failed. Log sha256 `c9b098901136059d44240d184de1719bc3388c64d6a7949573d9444a59366ec9` |
-| The served backend contract | `cargo run --offline --locked -p karyos-tools --bin karyosd -- --versions` | macOS 27.3 arm64, rustc and cargo 1.99.0, clean worktree | `35e17b4e` | Exit 0: release 0.1.0-alpha.11, admission 9, frame 1, C ABI 0.1.11, capture contract 2, peer messages 1, `"backend_contract":{"version":"1.0","released":true,"rule":"exact-major-min-minor"}`. Log sha256 `5c5639862f3f9f22f39bcbc53e7eca3d04f96b47838b96118dd5df334f54ab6c` |
+| Forward-compatible error codes | `cargo test -p karyos-protocol --lib --locked --offline -- an_undefined_refusal_code_decodes_as_unknown every_defined_code_round_trips_to_its_variant` | macOS 27.3 arm64, rustc and cargo 1.99.0, clean worktree | `d8e6e26b` | Exit 0: 2 passed, 0 failed. Log sha256 `a27ade6ab685051a4f706fcadbc79be5725224bf2efc3c2e749419b7f91146db` |
+| The served backend contract | `cargo run --offline --locked -p karyos-tools --bin karyosd -- --versions` | macOS 27.3 arm64, rustc and cargo 1.99.0, clean worktree | `d8e6e26b` | Exit 0: release 0.1.0-alpha.11, admission 9, frame 1, C ABI 0.1.11, capture contract 2, peer messages 1, `"backend_contract":{"version":"1.0","released":true,"rule":"exact-major-min-minor"}`. Log sha256 `777e2398c1721115cc4752e5ac01bc2776f6e86d0567a62e68f73639af975a2e` |
 | Advisories, bans, licences and sources, `Cargo.lock` | `cargo deny check` | macOS 27.3 arm64, cargo-deny 0.20.2, advisory database `3231c623` of 2026-12-30 | `35e17b4e` | Exit 0: `advisories ok, bans ok, licenses ok, sources ok`; 1 s. Log sha256 `43086f4f190f21a6e89d949b7a80019d68f38d9fe0fb6209b6ae9d9beba5b390` |
 | Advisories, bans, licences and sources, `eval/raft-candidates/Cargo.lock` | `cargo deny --manifest-path eval/raft-candidates/Cargo.toml check` | macOS 27.3 arm64, cargo-deny 0.20.2, advisory database `3231c623` of 2026-12-30 | `35e17b4e` | Exit 0: `advisories ok, bans ok, licenses ok, sources ok`; 1 s. Log sha256 `0ec4f2fd100b0041fc37be3705d5136b9d288988b5be60769fc03dcef4aa18d7` |
 | Advisories, bans, licences and sources, `bpf/karyos-xdp/Cargo.lock` | `cargo deny --manifest-path bpf/karyos-xdp/Cargo.toml check` | macOS 27.3 arm64, cargo-deny 0.20.2, advisory database `3231c623` of 2026-12-30 | `35e17b4e` | Exit 0: `advisories ok, bans ok, licenses ok, sources ok`; 1 s. Log sha256 `642168f4b8f660f16e03b5381edddddcd3677a1559fd86943ed8ddef611b412a` |
