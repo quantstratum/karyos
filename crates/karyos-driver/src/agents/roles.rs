@@ -126,7 +126,7 @@ use crate::rtt::{Probe, ReplyOutcome, RttConfig, RttProbes, RttReplies};
 use crate::sessions::OsNonces;
 use crate::sessions::rate::{EndpointRates, RateRefused, TotalRate, normalized};
 use crate::sessions::receive::{
-    AnnounceOutcome, AnswerOutcome, BindingKey, BootId, ReadyOutcome as ImageOutcome,
+    AnnounceOutcome, AnswerOutcome, BindingKey, BootId, Ignored, ReadyOutcome as ImageOutcome,
     ReceiveSessions, SessionConfigError, SlotRef, SolicitOutcome,
 };
 use crate::sessions::send::{SendSessionError, SendSessions};
@@ -365,6 +365,10 @@ pub struct ReceiverCounters {
     /// multicast its DATA too, which then asks for no setup; on unicast DATA
     /// with no binding never does, and is only in `auth_unbound`.
     pub setup_other_receiver: u64,
+    /// SETUP ANNOUNCEs and ANSWERs of an authenticated unicast publication
+    /// from another source, or at another endpoint, than its image was
+    /// established on, refused: that image has one path.
+    pub setup_second_path: u64,
     /// Applied SESSION_ABORTs whose reason is unknown here (or 6, never
     /// sent): applied all the same, reported as unknown.
     pub aborts_unknown_reason: u64,
@@ -404,8 +408,8 @@ pub struct ReceiverCounters {
     /// committed guard state is unreadable or a commit failed (an alarm).
     pub authority_commit_failures: u64,
     /// Bare DATA, heartbeats, PATH_HB, ERR, RTTM REPLY, SETUP ANNOUNCE or
-    /// SETUP ANSWER for an authenticated image (ADR-0086 section 2):
-    /// dropped.
+    /// SETUP ANSWER for an authenticated image, or DATA and heartbeats at an
+    /// authenticated subscription (ADR-0086 section 2): dropped.
     pub auth_bare: u64,
     /// Envelopes that opened but whose inner frames are not a domain 1
     /// datagram of their own binding: dropped.
@@ -7440,8 +7444,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                 // refused before any challenge is created or consumed: an
                 // unverified ANNOUNCE or ANSWER could otherwise bind a path.
                 // One verified under the channel's SETUP proof (domain 5,
-                // ADR-0086 section 7a) proceeds, a later path of an
-                // authenticated image included: only a holder of the
+                // ADR-0086 section 7a) proceeds: only a holder of the
                 // channel key can make one.
                 if !self.role.verified_setup
                     && (self.names_authenticated(announce.alias, announce.identity)
@@ -7498,12 +7501,15 @@ impl<T: StreamTerms> Intake<'_, T> {
                 // The trusted profile alone: a SETUP of an authenticated or
                 // an encrypted channel comes here only verified.
                 let renews = !role.verified_setup;
-                if let AnnounceOutcome::Challenge(challenge) =
+                let outcome =
                     role.sessions
-                        .announce_with(key, &announce, now, &mut role.nonces, renews, own)
-                {
+                        .announce_with(key, &announce, now, &mut role.nonces, renews, own);
+                if outcome == AnnounceOutcome::Dropped(Ignored::SinglePath) {
+                    self.role.count(|c| &mut c.setup_second_path);
+                }
+                if let AnnounceOutcome::Challenge(challenge) = outcome {
                     if let BootId::Given(boot_id) = own {
-                        for held in &mut role.registering {
+                        for held in &mut self.role.registering {
                             if let Some(registered) = held.registered.as_mut()
                                 && registered.boot_id == boot_id
                             {
@@ -7546,8 +7552,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                 // refused before any challenge is created or consumed: an
                 // unverified ANNOUNCE or ANSWER could otherwise bind a path.
                 // One verified under the channel's SETUP proof (domain 5,
-                // ADR-0086 section 7a) proceeds, a later path of an
-                // authenticated image included: only a holder of the
+                // ADR-0086 section 7a) proceeds: only a holder of the
                 // channel key can make one.
                 if !self.role.verified_setup
                     && (self.names_authenticated(answer.alias, answer.identity)
@@ -7647,6 +7652,9 @@ impl<T: StreamTerms> Intake<'_, T> {
                 );
                 if admit_failed {
                     self.role.count(|c| &mut c.abort_records_failed);
+                }
+                if matches!(outcome, AnswerOutcome::Dropped(Ignored::SinglePath)) {
+                    self.role.count(|c| &mut c.setup_second_path);
                 }
                 #[cfg(test)]
                 self.role.note(format!(
@@ -8112,7 +8120,11 @@ impl<T: StreamTerms> Intake<'_, T> {
                 self.control_at(source, control, named);
             }
             Ok(Datagram::DataBatch(data) | Datagram::Heartbeat(data)) => {
-                if self.authenticated(source, data.alias()) {
+                // An authenticated channel has no bare DATA: one that is not
+                // bound asks for no setup.
+                if self.authenticated(source, data.alias())
+                    || self.subscription_authenticated(data.alias().stream_id)
+                {
                     self.role.count(|c| &mut c.auth_bare);
                     return;
                 }
