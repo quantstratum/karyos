@@ -19,6 +19,9 @@ use crate::diagnostics::ErrorCode;
 use crate::net::NetworkSubscription;
 use crate::net::subscribe::tests::entry;
 
+/// The group of the channels.
+const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 0, 1);
+
 struct Rig {
     driver: EmbeddedDriver<HeapTerms, Local>,
     device: Arc<Mutex<Device>>,
@@ -27,10 +30,12 @@ struct Rig {
 }
 
 impl Rig {
-    /// A driver whose interfaces isolate paths; `10.0.0.n` is on interface `n`.
+    /// A driver whose interfaces isolate paths; `10.0.0.n` is on interface `n`, and
+    /// the route to the group leaves over interface 2.
     fn new() -> Self {
         let mut backend = Local::new();
         backend.isolates = true;
+        backend.routes = vec![(GROUP, 2)];
         let device = Arc::clone(&backend.device);
         device.lock().unwrap().interfaces = (1..=4).map(|at| (address(at), at)).collect();
         let config = DriverConfig {
@@ -68,8 +73,7 @@ impl Rig {
         let IpAddr::V4(address) = address(at) else {
             unreachable!()
         };
-        let group = Ipv4Addr::new(239, 255, 0, 1).into();
-        let config = MulticastConfig::new(group, InterfaceSel::Address(address));
+        let config = MulticastConfig::new(GROUP.into(), InterfaceSel::Address(address));
         // A port for each, since a scripted socket has no kernel to share it.
         let bind = SocketAddr::from(([0, 0, 0, 0], 4000 + u16::try_from(at).unwrap()));
         let net = self.driver.net.as_mut().unwrap();
@@ -394,7 +398,7 @@ fn publications_on_one_interface_after_a_reset_are_reported() {
     rig.device.lock().unwrap().interfaces = vec![(LOOPBACK, 1), (any, 2)];
     let two = UdpConfig {
         destination: Destination::Multicast {
-            group: SocketAddr::from(([239, 255, 0, 1], 4001)),
+            group: SocketAddr::from((GROUP, 4001)),
             ttl: Some(0),
         },
         interface: None,
@@ -408,16 +412,12 @@ fn publications_on_one_interface_after_a_reset_are_reported() {
     };
     let mut added = Vec::new();
     for (stream, channel) in [(10, &two), (11, &two), (12, &one)] {
-        match rig
+        // The table and the route of the rig answer for the host, and its sockets are
+        // scripted: no host refuses this.
+        let publication = rig
             .driver
-            .add_network_publication(aggregate(stream, 3, 1), channel)
-        {
-            Ok(publication) => added.push(publication),
-            Err(error) => {
-                crate::test_ports::skipped("host", format!("no second path to a group: {error}"));
-                return;
-            }
-        }
+            .add_network_publication(aggregate(stream, 3, 1), channel);
+        added.push(publication.unwrap());
     }
     rig.settle();
     assert_eq!((rig.gauge(), rig.records().len()), (0, 0));
