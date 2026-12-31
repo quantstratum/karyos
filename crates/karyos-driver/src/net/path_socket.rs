@@ -9,7 +9,7 @@
 //! - **Shared.** Paths on one address and interface share it, whatever their
 //!   subscription. It closes with the last one.
 //! - **It fails for good.** It comes back at its address, or its paths are lost
-//!   ([`control_recovery`](super::control_recovery)).
+//!   ([`control_recovery`](super::control_recovery)) and go on as paths without one.
 //! - **None can be opened.** The path sends from its receive endpoint. The driver tries
 //!   again, for the next time that the path is established: a path that is bound keeps
 //!   its source.
@@ -23,6 +23,9 @@
 //! - **A path without an address** has the one that the backend chooses on its interface.
 //!   If that has none, the path is refused at the add; later it ends and waits. It never
 //!   sends from its receive endpoint for this, with an address that the kernel chooses.
+//!
+//! The states that follow from this, and who moves a path between them, are in
+//! [`path_table`](super::path_table).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
@@ -32,6 +35,7 @@ use karyos_io::sockets::endpoint::{InterfaceSel, MulticastConfig};
 use karyos_sys::host_clock::age_ns;
 
 use super::path_state::NoPathSocket;
+use super::path_table::{PathStage, Sends};
 use super::{
     EndpointPurpose, Groups, LATER_PATHS, LaterRoute, MAX_PATHS, NetSubscription, Network,
     REOPEN_RETRY_INITIAL_NS, next_reopen_pause, release,
@@ -78,13 +82,9 @@ impl PathSocket {
     }
 }
 
-/// Whether a path has to wait for its socket, instead of sending from its receive
-/// endpoint: it names no address, and there is none to give it.
-pub(super) const fn waits(why: NoPathSocket) -> bool {
-    matches!(
-        why,
-        NoPathSocket::NoAddress { .. } | NoPathSocket::UnknownInterface
-    )
+/// Whether a path without a socket has to wait for one, for the reason `why`.
+fn waits(why: NoPathSocket) -> bool {
+    PathStage::without_socket(why) == PathStage::Waits
 }
 
 /// The address of a path to the group `config` whose control socket binds it:
@@ -209,6 +209,18 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         }
     }
 
+    /// Whether a path to `config` on the interface `device` has an address for its control
+    /// socket: its own, or one of the interface. `None` if the backend does not know.
+    fn has_source(&self, device: Option<u32>, config: MulticastConfig) -> Option<bool> {
+        if !address_of(config).is_unspecified() {
+            return Some(true);
+        }
+        match device {
+            None | Some(0) => Some(false),
+            Some(device) => self.endpoints.has_address(device),
+        }
+    }
+
     /// The control socket on the interface `device` for a path to `config`, held once
     /// more, or why there is none. That is counted, but for a full ring.
     fn open_path_socket(
@@ -217,6 +229,14 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         config: MulticastConfig,
         awaited: usize,
     ) -> Result<EndpointId, NoPathSocket> {
+        // Before all else: the address does not depend on whether there is room.
+        if self.has_source(device, config) == Some(false) {
+            self.count_solicit_failure();
+            return Err(match device.filter(|device| *device != 0) {
+                Some(interface) => NoPathSocket::NoAddress { interface },
+                None => NoPathSocket::UnknownInterface,
+            });
+        }
         let device = device.and_then(NonZeroU32::new);
         let address = address_of(config);
         let bind = SocketAddr::new(IpAddr::V4(address), 0);
@@ -227,9 +247,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         {
             return Ok(held);
         }
-        let opened = if address.is_unspecified() && device.is_none() {
-            Err(NoPathSocket::UnknownInterface)
-        } else if !self.has_place(bind, Groups::None, purpose, awaited) {
+        let opened = if !self.has_place(bind, Groups::None, purpose, awaited) {
             Err(NoPathSocket::TableFull)
         } else {
             self.open_on(device, bind, purpose)
@@ -333,66 +351,124 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         routes.iter().filter(needs).count()
     }
 
-    /// Tries again for each path without a control socket that is due at `now`, and
-    /// tells the receiver of a new one. In steady state none waits.
+    /// Tries again for a path without a control socket: of those that are due at `now` for
+    /// the one whose last try is the oldest, so one in a duty cycle, whatever their number.
+    /// In steady state none waits.
     pub(super) fn retry_path_sockets(&mut self, now: u64) {
-        for index in 0..self.subscriptions.len() {
-            for place in 0..MAX_PATHS {
-                self.retry_path_socket(index, place, now);
+        let mut next: Option<(u64, usize, usize, Retry)> = None;
+        for (index, entry) in self.subscriptions.iter().enumerate() {
+            if entry.removing {
+                continue;
             }
+            for (place, socket) in entry.sockets.iter().enumerate() {
+                let Some(retry) = socket.retry else {
+                    continue;
+                };
+                let age = age_ns(now, retry.at);
+                if age >= retry.pause_ns
+                    && next.is_none_or(|(oldest, ..)| age > oldest)
+                    // One that is away has no interface to ask for.
+                    && entry
+                        .group_path(place)
+                        .is_some_and(|(path, _)| self.endpoints.is_active(path))
+                {
+                    next = Some((age, index, place, retry));
+                }
+            }
+        }
+        if let Some((_, index, place, retry)) = next {
+            self.retry_path_socket((index, place), retry, now);
         }
     }
 
-    fn retry_path_socket(&mut self, index: usize, place: usize, now: u64) {
-        let Some(entry) = self.subscriptions.get(index).filter(|it| !it.removing) else {
-            return;
-        };
-        let retry = entry.sockets.get(place).and_then(|socket| socket.retry);
-        let Some(retry) = retry.filter(|retry| age_ns(now, retry.at) >= retry.pause_ns) else {
+    fn retry_path_socket(&mut self, (index, place): (usize, usize), retry: Retry, now: u64) {
+        let Some(entry) = self.subscriptions.get(index) else {
             return;
         };
         let Some((path, config)) = entry.group_path(place) else {
             return;
         };
         let stream_id = entry.stream_id;
-        let refused = entry.sockets.get(place).and_then(|socket| socket.refused);
-        let waited = refused.is_some_and(waits);
-        let device = self.endpoints.interface(path);
-        // A full ring is tried again after the pause, as a refusal is.
-        let mut opened = self.open_path_socket(device, config, 0);
-        let waits = match opened {
-            // It says nothing about the address.
-            Err(NoPathSocket::Busy) => waited,
-            Err(why) => waits(why),
-            Ok(_) => false,
+        let Some(held) = entry.sockets.get(place).copied() else {
+            return;
         };
-        // A path that is bound keeps its source.
-        if (opened.is_ok() || waits != waited)
-            && !self.tell_path_socket(path, stream_id, (opened, false))
-        {
+        let waited = held.refused.is_some_and(waits);
+        let device = self.endpoints.interface(path);
+        let moved = device != held.device;
+        let mut opened = self.open_path_socket(device, config, 0);
+        // A full table or ring says nothing about the address that a path waits for.
+        let full = matches!(opened, Err(NoPathSocket::Busy | NoPathSocket::TableFull));
+        if waited && full && self.has_source(device, config).is_none() {
+            opened = Err(NoPathSocket::Busy);
+        }
+        // A full ring is tried again after the pause, as a refusal is.
+        let told = match opened {
+            Err(NoPathSocket::Busy) => false,
+            Err(why) if waits(why) == waited && !moved => true,
+            _ => self.tell_path_socket(path, stream_id, (opened, moved)),
+        };
+        if !told {
             if let Ok(new) = opened {
                 release(&mut self.send_endpoints, new);
             }
-            opened = Err(NoPathSocket::Busy);
-        }
-        // What the receiver was told last stands.
-        if opened == Err(NoPathSocket::Busy)
-            && let Some(refused) = refused
-        {
-            opened = Err(refused);
+            // What the receiver was told last stands, and with it the interface.
+            opened = Err(held.refused.unwrap_or(NoPathSocket::Busy));
         }
         let pause_ns = next_reopen_pause(retry.pause_ns);
-        let socket = self
-            .subscriptions
-            .get_mut(index)
-            .and_then(|entry| entry.sockets.get_mut(place));
-        if let Some(socket) = socket {
-            *socket = PathSocket::tried(opened, device, now, pause_ns);
+        let device = if told { device } else { held.device };
+        self.set_path_socket(
+            (index, place),
+            PathSocket::tried(opened, device, now, pause_ns),
+        );
+    }
+
+    fn set_path_socket(&mut self, (index, place): (usize, usize), socket: PathSocket) {
+        let entry = self.subscriptions.get_mut(index);
+        if let Some(held) = entry.and_then(|entry| entry.sockets.get_mut(place)) {
+            *held = socket;
         }
     }
 
-    /// Ends each path whose receive endpoint is on another interface than its control
-    /// socket, and gives it the socket of that interface. Asked when an endpoint became
+    /// The paths that held the control socket `failed`, which did not come back in time, go
+    /// on as paths without one: each gets another socket, or uses its receive endpoint, or
+    /// waits. The receiver knows that they are lost. Returns whether that is done for all:
+    /// a full ring leaves the others for the next cycle, and they wait.
+    pub(super) fn leave_path_socket(&mut self, failed: EndpointId) -> bool {
+        for index in 0..self.subscriptions.len() {
+            for place in 0..MAX_PATHS {
+                let Some(entry) = self.subscriptions.get(index).filter(|it| !it.removing) else {
+                    continue;
+                };
+                let held = entry.sockets.get(place).and_then(|socket| socket.endpoint);
+                let Some((path, config)) = entry.group_path(place).filter(|_| held == Some(failed))
+                else {
+                    continue;
+                };
+                let stream_id = entry.stream_id;
+                let before = entry.sockets.get(place).and_then(|socket| socket.device);
+                let device = self.endpoints.interface(path);
+                let opened = self.open_path_socket(device, config, 0);
+                if opened == Err(NoPathSocket::Busy) {
+                    return false;
+                }
+                if !self.tell_path_socket(path, stream_id, (opened, device != before)) {
+                    if let Ok(new) = opened {
+                        release(&mut self.send_endpoints, new);
+                    }
+                    return false;
+                }
+                let now = (self.clock)();
+                self.set_path_socket(
+                    (index, place),
+                    PathSocket::tried(opened, device, now, REOPEN_RETRY_INITIAL_NS),
+                );
+            }
+        }
+        true
+    }
+
+    /// Ends each path whose receive endpoint is on another interface than before, and gives
+    /// it the socket of that interface. Asked when an endpoint became
     /// active. Returns whether one is still to be done: the ring was full.
     pub(super) fn follow_devices(&mut self) -> bool {
         let mut left = false;
@@ -412,7 +488,10 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let Some(socket) = entry.sockets.get(place).copied() else {
             return true;
         };
-        let (Some(old), Some((path, config))) = (socket.endpoint, entry.group_path(place)) else {
+        let Some((path, config)) = entry
+            .group_path(place)
+            .filter(|_| entry.states.declared() && socket.refused != Some(NoPathSocket::Disabled))
+        else {
             return true;
         };
         let stream_id = entry.stream_id;
@@ -431,34 +510,38 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             return false;
         }
         let now = (self.clock)();
-        let socket = self
-            .subscriptions
-            .get_mut(index)
-            .and_then(|entry| entry.sockets.get_mut(place));
-        if let Some(socket) = socket {
-            *socket = PathSocket::tried(opened, device, now, REOPEN_RETRY_INITIAL_NS);
+        self.set_path_socket(
+            (index, place),
+            PathSocket::tried(opened, device, now, REOPEN_RETRY_INITIAL_NS),
+        );
+        if let Some(old) = socket.endpoint {
+            release(&mut self.send_endpoints, old);
+            self.end_recoveries();
         }
-        release(&mut self.send_endpoints, old);
-        self.end_recoveries();
         true
     }
 
     /// Tells the receiver that the exchanges of the path on `path` leave from the socket
-    /// that was `opened` from now on, or why there is none, and with `ends` that the path
-    /// is lost as it is. Returns whether there was room.
+    /// that was `opened` from now on, or why there is none. The path is lost as it is if it
+    /// `moved` to another interface, and if its new state in the table has no binding.
+    /// Returns whether there was room.
     fn tell_path_socket(
         &self,
         path: EndpointId,
         stream_id: i32,
-        (opened, ends): (Result<EndpointId, NoPathSocket>, bool),
+        (opened, moved): (Result<EndpointId, NoPathSocket>, bool),
     ) -> bool {
+        let row = match opened {
+            Ok(_) => PathStage::OnSocket.row(),
+            Err(why) => PathStage::without_socket(why).row(),
+        };
         let post = |reply| AgentCommand::PathControl {
             reply,
             endpoint: path,
             stream_id,
             control: opened.ok(),
-            waits: opened.err().is_some_and(waits),
-            ends,
+            waits: row.sends == Sends::Nothing,
+            ends: moved || !row.binding,
         };
         self.links.receiver.post(post).is_ok()
     }

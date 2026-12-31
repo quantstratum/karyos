@@ -13,7 +13,8 @@
 //! - **Half of `image_liveness_timeout` has passed.** The paths that send from it
 //!   are lost, and an image without another path ends. The driver then opens a
 //!   control endpoint at a new port, for new images. They wait for it, and use their
-//!   receive endpoint only while none can be opened.
+//!   receive endpoint only while none can be opened. Declared paths leave the recovery
+//!   here, and go on as paths without a control socket.
 //! - **It fails again within a second.** The first deadline still holds.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -59,6 +60,9 @@ enum Stage {
     Address,
     /// The deadline has passed, and the receiver is still to be told.
     Late,
+    /// It knows, and declared paths leave the recovery
+    /// ([`Network::leave_path_socket`]).
+    Leaves,
     /// It opens one at any port. `told`: the receiver knows that there is none.
     AnyPort { tried: bool, told: bool },
 }
@@ -82,9 +86,6 @@ struct Recovery {
     told: bool,
     /// The new endpoint, until it works and the receiver knows it.
     opened: Option<EndpointId>,
-    /// The last try found no address on the interface of a path that names none: the
-    /// path goes on waiting, and does not use its receive endpoint.
-    no_address: bool,
     stage: Stage,
 }
 
@@ -179,7 +180,6 @@ impl ControlRecovery {
             }),
             told: false,
             opened: None,
-            no_address: false,
             stage: Stage::Address,
         });
         true
@@ -316,22 +316,26 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             if !self.tell_control(recovery.failed, ControlNews::Lost) {
                 return true;
             }
-            recovery.stage = Stage::AnyPort {
-                tried: false,
-                told: false,
+            recovery.stage = match recovery.key.1 {
+                EndpointPurpose::PathSocket { .. } => Stage::Leaves,
+                _ => Stage::AnyPort {
+                    tried: false,
+                    told: false,
+                },
             };
             let state = &mut self.control_recovery;
             state.counters.failed = state.counters.failed.saturating_add(1);
             state.lost.push((recovery.failed, recovery.address));
         }
+        if recovery.stage == Stage::Leaves {
+            return !self.leave_path_socket(recovery.failed);
+        }
         if recovery.due(now) {
             let at = match recovery.stage {
                 Stage::Address => recovery.address,
-                Stage::Late | Stage::AnyPort { .. } => recovery.key.0,
+                Stage::Late | Stage::Leaves | Stage::AnyPort { .. } => recovery.key.0,
             };
-            let opened = self.open_control(recovery.key, at);
-            recovery.no_address = matches!(opened, Err(DriverError::NoInterfaceAddress { .. }));
-            recovery.opened = opened.ok();
+            recovery.opened = self.open_control(recovery.key, at).ok();
             if recovery.opened.is_none() {
                 recovery.refused(now);
             }
@@ -340,7 +344,6 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
         }
         if recovery.opened.is_none()
-            && !recovery.no_address
             && let Stage::AnyPort { tried: true, told } = &mut recovery.stage
             && !*told
         {

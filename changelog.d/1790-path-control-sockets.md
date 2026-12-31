@@ -13,12 +13,15 @@
   - **Firewalls.** These controls leave from ephemeral ports, one for each interface.
   - A channel whose first path has no address is refused with `UnknownInterface` if the
     interface of that path is not known, and with the new `NoInterfaceAddress` if it has
-    no primary IPv4 address. A later path like that is counted as a failed path.
+    no primary IPv4 address, also when the endpoint table is full. A later path like that is
+    counted as a failed path. If the address goes later, the path ends and waits for one.
   - **An interface that is gone.** When the interface of a path is deleted, or another one
     has its address, the driver sees it within about a second and resets the receive endpoint
     of the path and that of its NAK control group. They wait until there is an interface
     again, also one with another index under the same name, and the path comes back there.
-    The other paths go on. Before, nothing noticed it, and an endpoint that was reset in the
+    The other paths go on. Meanwhile they do not hold their port: a channel of another group
+    can have it, and if it still does when the interface is back, the path waits for the port.
+    Before, nothing noticed it, and an endpoint that was reset in the
     meantime failed for good: the subscription had to be removed and added again. This is
     for Linux with the sockets backend, and for the paths of a subscription; the endpoints
     of a publication do not follow yet.

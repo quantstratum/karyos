@@ -200,6 +200,10 @@ pub(crate) struct Device {
     pub(crate) taken: Option<IpAddr>,
     /// The interface with this number has no address for an endpoint that names none.
     pub(crate) bare: Option<u32>,
+    /// While set, [`Backend::has_address`] answers by `bare`. It is unknown otherwise.
+    pub(crate) answers: bool,
+    /// The interfaces it was asked about.
+    pub(crate) asked_address: Vec<u32>,
     /// An open at the address of a group is refused, as by a backend that binds
     /// only to addresses of the host.
     pub(crate) no_group_bind: bool,
@@ -723,6 +727,12 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
             _ if address.is_unspecified() => Some(true),
             _ => elsewhere.then_some(false),
         }
+    }
+
+    fn has_address(&self, interface: u32) -> Option<bool> {
+        let mut device = self.device.lock().unwrap();
+        device.asked_address.push(interface);
+        device.answers.then_some(device.bare != Some(interface))
     }
 
     fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {

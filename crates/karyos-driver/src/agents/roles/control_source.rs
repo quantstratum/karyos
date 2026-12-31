@@ -442,6 +442,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
         if let Some(control) = control {
             self.solicit_from.push((of.0, of.1, control));
         }
+        // A path can leave one that did not come back.
+        let named = &self.solicit_from;
+        self.failed_controls
+            .retain(|(at, _)| named.iter().any(|(.., from)| from == at));
         if !ends {
             return;
         }

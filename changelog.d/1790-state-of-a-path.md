@@ -2,7 +2,8 @@
 
 - `EmbeddedDriver::network_path_states` gives the state of each path of a multicast
   subscription with two or more `paths`: where its controls leave from, with the reason if
-  that is no socket on its interface; whether that socket is being opened again; the last
+  that is no socket on its interface; whether it waits for an address, for its interface or
+  for its port; whether that socket is being opened again; the last
   accepted RTTM REPLY and the REQUESTs without one since; and the controls that could not
   be sent, by their error. The gauges `network paths in a control fallback` and `network
   paths without replies` count the paths in these states, and the error log has a record

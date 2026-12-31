@@ -1656,6 +1656,21 @@ impl<T: StreamTerms, B: Backend> std::fmt::Debug for EmbeddedDriver<T, B> {
     }
 }
 
+/// Records in the error log that a declared path entered or left a state.
+fn log_path_change(
+    diagnostics: &mut crate::diagnostics::Diagnostics,
+    counters: &mut DriverCounters,
+    change: &crate::net::PathChange,
+) {
+    let code = if change.replies {
+        crate::diagnostics::ErrorCode::PathWithoutReplies
+    } else {
+        crate::diagnostics::ErrorCode::PathControlFallback
+    };
+    let text = crate::net::RecordText::of(change);
+    diagnostics.error(counters, code, change.key(), text.as_str());
+}
+
 impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Exposes the lanes of an installed image as the lane streams of one
     /// aggregate, named by its registration (`quantstratum-docs:
@@ -7147,18 +7162,17 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         };
         let now = net.now();
         let gauges = net.watch_path_states(now, |change| {
-            let code = if change.replies {
-                crate::diagnostics::ErrorCode::PathWithoutReplies
-            } else {
-                crate::diagnostics::ErrorCode::PathControlFallback
-            };
-            let text = crate::net::RecordText::of(change);
-            self.diagnostics
-                .error(&mut self.counters, code, change.key(), text.as_str());
+            log_path_change(&mut self.diagnostics, &mut self.counters, &change);
         });
         if let Some(gauges) = gauges {
             self.capabilities.set_path_states(gauges);
         }
+    }
+
+    /// Records `change` as [`Self::watch_path_states`] does (tests).
+    #[cfg(test)]
+    pub(crate) fn record_path_change(&mut self, change: &crate::net::PathChange) {
+        log_path_change(&mut self.diagnostics, &mut self.counters, change);
     }
 
     /// Records in the error log, once each, that a network agent failed and that

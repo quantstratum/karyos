@@ -449,7 +449,7 @@ fn two_drivers_lose_only_the_path_of_a_lost_link() {
 /// replies go on there. The line of the case has the times, and those of one look.
 #[test]
 fn a_path_comes_back_on_an_interface_that_is_made_again() {
-    use crate::net::{NoPathSocket, PathControls};
+    use crate::net::{PathAway, PathControls};
     use karyos_io::sockets::path_interface::on_interface;
 
     if !inside() {
@@ -536,7 +536,7 @@ fn a_path_comes_back_on_an_interface_that_is_made_again() {
             if away_ms > 0 {
                 let away = Duration::from_millis(away_ms);
                 let _ = run(&mut b, away, true, &|_| false);
-                let waits = PathControls::Waits(NoPathSocket::InterfaceGone);
+                let waits = PathControls::Away(PathAway::InterfaceGone);
                 assert_eq!(states(&b)[gone].controls, waits);
             }
             link_up(link);

@@ -80,6 +80,8 @@ use crate::agents::images::{ImageEvent, ImageTable, ImageTemplate, LaneSource};
 use crate::backend_counters::BackendCells;
 use karyos_sys::counters::Counter;
 
+use path_table::PathStage;
+
 use crate::agents::{
     AgentCells, AgentConfig, AgentError, AgentKind, AgentLinks, AgentRunner, LateAgent,
     NetworkAgents, ThreadingMode, YieldThenSleep, guarded, network_agents_over,
@@ -3254,6 +3256,52 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             }
         }
         self.release_control_groups(&twice);
+        let of = (subscription.endpoint, subscription.stream_id);
+        let mut entries = self.subscriptions.iter();
+        if let Some(index) = entries.position(|entry| (entry.endpoint, entry.stream_id) == of) {
+            self.release_lost_groups(index);
+        }
+    }
+
+    /// Releases the entries of the control group table that the subscription at `index`
+    /// holds only for paths that are not there and not tried again
+    /// ([`path_table::PathStage::Refused`]): another channel can map them anew.
+    fn release_lost_groups(&mut self, index: usize) {
+        let Some(entry) = self.subscriptions.get(index) else {
+            return;
+        };
+        let (mut lost, mut needed) = ([false; MAX_CONTROL_GROUPS], [false; MAX_CONTROL_GROUPS]);
+        // They are all of one data group, so the first path has the port of the others.
+        let Some((bind, _)) = entry.later_routes.iter().flatten().next() else {
+            return;
+        };
+        let first = entry.first_multicast.map(|config| (*bind, config, false));
+        let later = entry.later_routes.iter().zip(&entry.states.missing);
+        let later = later.filter_map(|(route, missing)| {
+            let (bind, config) = (*route)?;
+            let missing = missing.map(|why| PathStage::of(PathControls::Missing(why)));
+            Some((
+                bind,
+                config?,
+                missing.is_some_and(|it| !it.row().registration),
+            ))
+        });
+        for (bind, config, missing) in first.into_iter().chain(later) {
+            let into = if missing { &mut lost } else { &mut needed };
+            if let Some((slot, _)) = self.control_group_of(bind, config)
+                && let Some(place) = into.get_mut(slot)
+            {
+                *place = true;
+            }
+        }
+        let Some(entry) = self.subscriptions.get_mut(index) else {
+            return;
+        };
+        for ((lost, needed), mine) in lost.iter_mut().zip(needed).zip(&mut entry.control_held) {
+            *lost &= !needed && *mine;
+            *mine &= !*lost;
+        }
+        self.release_control_groups(&lost);
     }
 
     /// Releases `held` (karyos#1086).
@@ -3638,10 +3686,6 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             );
             let waits = matches!(opened, Err(LaterPathError::Busy))
                 && !advance_retry(&mut item.attempts, &mut item.next_try_ns, now);
-            if opened.is_err() && !waits {
-                self.release_opened(item.opened);
-                self.count_path_failure();
-            }
             let Some(entry) = self.subscriptions.get_mut(index) else {
                 return;
             };
@@ -3658,6 +3702,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 *pending = waits.then_some(item);
             }
             let Ok(opened) = opened else {
+                if !waits {
+                    self.release_opened(item.opened);
+                    self.release_lost_groups(index);
+                    self.count_path_failure();
+                }
                 continue;
             };
             self.compare_paths = true;
@@ -6218,6 +6267,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             self.publication_linger,
         );
         self.retry_later_subscriptions(now);
+        #[cfg(test)]
+        self.check_path_stages();
         // Unexposed images' terms are prepared here; exposed ones are
         // streams the conductor drives.
         for image in &mut self.net_images {
@@ -7368,6 +7419,7 @@ mod control_recovery;
 mod interface_watch;
 mod path_socket;
 mod path_state;
+mod path_table;
 mod publish;
 mod subscribe;
 pub(crate) mod trace;
@@ -7380,8 +7432,8 @@ mod netem;
 
 pub use crate::agents::path_health::ControlSendFailures;
 pub use control_recovery::ControlRecoveries;
-pub use path_state::{MissingPath, NetworkPathState, NoPathSocket, PathControls};
-pub(crate) use path_state::{PathGauges, RecordText};
+pub use path_state::{MissingPath, NetworkPathState, NoPathSocket, PathAway, PathControls};
+pub(crate) use path_state::{PathChange, PathGauges, RecordText};
 pub use publish::NetworkGuard;
 
 #[cfg(test)]

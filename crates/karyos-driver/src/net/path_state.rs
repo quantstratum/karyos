@@ -17,7 +17,9 @@ use karyos_io::backend::{Capability, CapabilityState};
 use karyos_io::sockets::endpoint::{InterfaceSel, MulticastConfig};
 use karyos_sys::host_clock::age_ns;
 
+use super::path_table::{PathStage, Sends};
 use super::{LATER_PATHS, MAX_PATHS, NetSubscription, Network, NetworkSubscription};
+use crate::agents::endpoints::Away;
 use crate::agents::path_health::{ControlSendFailures, PathCells, PathRead};
 use crate::embedded::StreamTerms;
 
@@ -50,9 +52,6 @@ pub enum NoPathSocket {
         /// The index of the interface.
         interface: u32,
     },
-    /// The interface of the path is gone, or its address is on none: its receive endpoint
-    /// waits for one.
-    InterfaceGone,
     /// It has one now. The path was established before, and keeps its source until it is
     /// established again.
     StillBound,
@@ -69,17 +68,33 @@ impl fmt::Display for NoPathSocket {
             }
             Self::Refused { errno: None } => f.write_str("its socket could not be opened"),
             Self::OtherInterface => {
-                f.write_str("its socket was not on the interface of the receive endpoint")
+                f.write_str("its socket was not on the interface it receives on")
             }
             Self::UnknownInterface => f.write_str("its interface is not known"),
             Self::NoAddress { interface } => {
                 write!(f, "interface {interface} has no address for its socket")
             }
-            Self::InterfaceGone => f.write_str("its interface is gone"),
-            Self::StillBound => {
-                f.write_str("it has a socket now, and uses it when it is established again")
-            }
+            Self::StillBound => f.write_str("until it is established again from its socket"),
         }
+    }
+}
+
+/// Why the receive endpoint of a declared path has no socket and waits for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PathAway {
+    /// The interface of the path is gone, or its address is on none.
+    InterfaceGone,
+    /// The path has an interface again, and another socket took its port meanwhile.
+    PortInUse,
+}
+
+impl fmt::Display for PathAway {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InterfaceGone => "its interface is gone",
+            Self::PortInUse => "its port is in use",
+        })
     }
 }
 
@@ -101,6 +116,10 @@ pub enum MissingPath {
     NotApart,
     /// It could not be opened. It is not tried again.
     Refused,
+    /// It was there, and its receive endpoint failed for good. It is not opened again: the
+    /// subscription has to be removed and added. An image can go on with what it has from
+    /// the control socket until its liveness timeout.
+    Failed,
 }
 
 /// Where the controls of a declared path leave from: its CHALLENGEs, SOLICITs, SMs, NAKs
@@ -119,9 +138,14 @@ pub enum PathControls {
     /// None now: its socket failed for good and is being opened again. A path that was in
     /// a fallback before counts as in it until the new one is there.
     Reopening,
-    /// None now, for this reason: nothing leaves, and the path goes on when the reason is
-    /// gone.
+    /// None now, for this reason: nothing leaves, no image is bound here, and the path goes
+    /// on when the reason is gone.
     Waits(NoPathSocket),
+    /// The receive endpoint of the path has no socket now, for this reason: nothing arrives,
+    /// and the driver tries for as long as that lasts. An image keeps its binding meanwhile,
+    /// and what it sends from a control socket is still tried: `failures` counts what does
+    /// not leave.
+    Away(PathAway),
     /// None: the path is not there.
     Missing(MissingPath),
 }
@@ -155,7 +179,7 @@ pub struct NetworkPathState {
 
 impl NetworkPathState {
     /// Whether its controls leave from another place than a socket on its interface, or
-    /// from none until it has one, without the operator having asked for that. Not one
+    /// from none until it has one, or nothing arrives until its receive endpoint has one, without the operator having asked for that. Not one
     /// that is [`PathControls::Reopening`], nor one that is not there.
     #[must_use]
     pub const fn in_fallback(&self) -> bool {
@@ -163,6 +187,7 @@ impl NetworkPathState {
             self.controls,
             PathControls::Address(_)
                 | PathControls::Waits(_)
+                | PathControls::Away(_)
                 | PathControls::ReceiveEndpoint(
                     NoPathSocket::TableFull
                         | NoPathSocket::Busy
@@ -170,7 +195,6 @@ impl NetworkPathState {
                         | NoPathSocket::OtherInterface
                         | NoPathSocket::UnknownInterface
                         | NoPathSocket::NoAddress { .. }
-                        | NoPathSocket::InterfaceGone
                         | NoPathSocket::StillBound
                 )
         )
@@ -189,6 +213,9 @@ pub(super) struct PathStates {
     pub(super) missing: [Option<MissingPath>; LATER_PATHS],
     /// Which of the two states each path was in when it was last looked at.
     shown: [Shown; MAX_PATHS],
+    /// The state of each path after the last duty cycle.
+    #[cfg(test)]
+    stages: [Option<PathStage>; MAX_PATHS],
 }
 
 /// The states that have a gauge and a record.
@@ -232,6 +259,20 @@ pub(crate) struct PathChange {
 }
 
 impl PathChange {
+    #[cfg(test)]
+    pub(crate) const fn new(
+        subscription: NetworkSubscription,
+        state: NetworkPathState,
+        (replies, entered): (bool, bool),
+    ) -> Self {
+        Self {
+            subscription,
+            state,
+            replies,
+            entered,
+        }
+    }
+
     /// Its key in the error log: the subscription, and then the path with whether it
     /// entered the state.
     pub(crate) fn key(&self) -> [u64; 2] {
@@ -254,25 +295,25 @@ impl fmt::Display for PathChange {
             unanswered,
             ..
         } = self.state;
-        let stream = self.subscription.stream_id;
-        write!(f, "path {path} ({address}) of stream {stream}: ")?;
+        write!(f, "path {path} ")?;
         match (self.replies, self.entered) {
             (true, true) => write!(
                 f,
-                "it gets data and no reply to its last {unanswered} RTTM REQUESTs; look at the \
-                 routes to its address and at the reverse path filter"
+                "has data and no reply to {unanswered} RTTM REQUESTs: look at the routes to its \
+                 address and at the reverse path filter"
             ),
-            (true, false) => f.write_str("it has replies again, or no publisher"),
+            (true, false) => f.write_str("has replies again, or no publisher"),
             (false, true) => {
-                f.write_str("its controls do not leave from a socket on its interface: ")?;
+                f.write_str("in a control fallback: ")?;
                 match controls {
                     PathControls::Address(state) => {
-                        write!(f, "the socket has its address alone, {state:?}")
+                        write!(f, "its socket has its address alone, {state:?}")
                     }
                     PathControls::ReceiveEndpoint(reason) => {
-                        write!(f, "they leave from its receive endpoint, {reason}")
+                        write!(f, "it sends from its receive endpoint, {reason}")
                     }
-                    PathControls::Waits(reason) => write!(f, "none leave now, {reason}"),
+                    PathControls::Waits(reason) => write!(f, "it waits, {reason}"),
+                    PathControls::Away(reason) => write!(f, "it receives nothing, {reason}"),
                     PathControls::Interface(_)
                     | PathControls::Reopening
                     | PathControls::Missing(_) => Ok(()),
@@ -280,14 +321,13 @@ impl fmt::Display for PathChange {
             }
             (false, false) => match controls {
                 PathControls::Interface(interface) => {
-                    write!(
-                        f,
-                        "its controls leave from a socket on interface {interface}"
-                    )
+                    write!(f, "sends from a socket on interface {interface}")
                 }
-                _ => f.write_str("it is not there any more"),
+                _ => f.write_str("is in no control fallback any more"),
             },
-        }
+        }?;
+        let stream = self.subscription.stream_id;
+        write!(f, "; stream {stream}, address {address}")
     }
 }
 
@@ -299,8 +339,8 @@ pub(crate) struct RecordText {
 }
 
 impl RecordText {
-    /// More than the longest text of a [`PathChange`].
-    const LEN: usize = 512;
+    /// What the error log keeps of a message. Each text of a [`PathChange`] fits.
+    const LEN: usize = karyos_sys::diag::MESSAGE_BYTES;
 
     pub(crate) fn of(what: impl fmt::Display) -> Self {
         let mut text = Self {
@@ -387,27 +427,25 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         let recovering = socket
             .endpoint
             .is_some_and(|own| self.control_recovery.is_recovering(own));
-        let (from, controls) = match (socket.endpoint, socket.refused) {
-            _ if self.endpoints.is_without_interface(receive) => {
-                (receive, PathControls::Waits(NoPathSocket::InterfaceGone))
+        let away = self.endpoints.away(receive).map(|why| match why {
+            Away::InterfaceGone => PathAway::InterfaceGone,
+            Away::PortInUse => PathAway::PortInUse,
+        });
+        // What the receiver was told last comes before what it tells of its images.
+        let waits = |why: &NoPathSocket| PathStage::without_socket(*why) == PathStage::Waits;
+        let controls = match (away, socket.endpoint, socket.refused) {
+            _ if self.endpoints.has_failed(receive) => PathControls::Missing(MissingPath::Failed),
+            (Some(why), ..) => PathControls::Away(why),
+            (None, None, Some(why)) if waits(&why) => PathControls::Waits(why),
+            (None, Some(_), _) if on_receive => {
+                PathControls::ReceiveEndpoint(NoPathSocket::StillBound)
             }
-            // The receiver uses the receive endpoint while none can be opened.
-            (Some(_), _) if on_receive && recovering => (
-                receive,
-                PathControls::ReceiveEndpoint(NoPathSocket::Refused { errno: None }),
-            ),
-            (None, Some(why)) if super::path_socket::waits(why) => {
-                (receive, PathControls::Waits(why))
-            }
-            (Some(_), _) if on_receive => (
-                receive,
-                PathControls::ReceiveEndpoint(NoPathSocket::StillBound),
-            ),
-            (Some(own), _) => (own, self.socket_controls(own)),
-            (None, why) => (
-                receive,
-                PathControls::ReceiveEndpoint(why.unwrap_or(NoPathSocket::Busy)),
-            ),
+            (None, Some(own), _) => self.socket_controls(own),
+            (None, None, why) => PathControls::ReceiveEndpoint(why.unwrap_or(NoPathSocket::Busy)),
+        };
+        let from = match PathStage::of(controls).row().sends {
+            Sends::Receive => receive,
+            Sends::Socket | Sends::Nothing | Sends::AsBefore => socket.endpoint.unwrap_or(receive),
         };
         Some(NetworkPathState {
             path,
@@ -419,6 +457,25 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             without_replies: silent,
             failures: self.links.send_faults.read(from),
         })
+    }
+
+    /// Each duty cycle of each test moves the declared paths as the table says.
+    #[cfg(test)]
+    pub(super) fn check_path_stages(&mut self) {
+        for index in 0..self.subscriptions.len() {
+            for path in 0..MAX_PATHS {
+                let entry = &self.subscriptions[index];
+                let state = self.path_state(entry, path).filter(|_| !entry.removing);
+                let now = state.map(|state| PathStage::of(state.controls));
+                let held = &mut self.subscriptions[index].states.stages[path];
+                if let (Some(from), Some(to)) = (std::mem::replace(held, now), now) {
+                    assert!(
+                        from.leads_to(to),
+                        "path {path} went from {from:?} to {to:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// What the control socket `own` is bound to, as it reports it.

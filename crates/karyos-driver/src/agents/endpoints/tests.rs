@@ -2069,22 +2069,37 @@ fn reopened_with_the_scope(wanted: u32, reported: u32) {
 }
 
 /// A wait for an interface has no bound, and its pause doubles up to a second. If the
-/// address is in use after it, that wait begins anew, with its own bound.
+/// address is in use after it, the endpoint gave it up meanwhile, and goes on waiting
+/// without a bound, at the same pace.
 #[test]
-fn an_address_in_use_after_a_missing_interface_has_its_whole_wait() {
+fn an_address_in_use_after_a_missing_interface_is_waited_for_without_a_bound() {
     let mut now = 0;
-    let mut wait = Wait::gone(None, now);
+    let mut wait = Wait::away(Away::InterfaceGone, None, now);
     for _ in 0..20 {
-        assert_eq!((wait.gone, wait.waited), (true, 0));
+        assert_eq!((wait.away, wait.waited), (Some(Away::InterfaceGone), 0));
         now += wait.pause;
-        wait = Wait::gone(Some(wait), now);
+        wait = Wait::away(Away::InterfaceGone, Some(wait), now);
     }
-    assert_eq!(wait.pause, GONE_PAUSE_MAX);
+    assert_eq!(wait.pause, AWAY_PAUSE_MAX);
     now += wait.pause;
     let begins = Wait::in_use(Some(wait), now);
-    assert_eq!((begins.gone, begins.waited), (false, 0));
-    assert_eq!(begins.pause, REOPEN_PAUSE_MIN);
-    now += begins.pause;
+    assert_eq!((begins.away, begins.waited), (Some(Away::PortInUse), 0));
+    assert_eq!(begins.pause, AWAY_PAUSE_MAX);
+    now += 10 * REOPEN_BOUND;
     let goes_on = Wait::in_use(Some(begins), now);
-    assert_eq!(goes_on.waited, REOPEN_PAUSE_MIN);
+    assert_eq!((goes_on.away, goes_on.waited), (Some(Away::PortInUse), 0));
+    // One that did not wait for an interface has the bound.
+    let bounded = Wait::in_use(Some(Wait::in_use(None, 0)), 7);
+    assert_eq!((bounded.away, bounded.waited), (None, 7));
+}
+
+/// A question that the system does not answer ends no wait for an interface, and begins none.
+#[test]
+fn an_unanswered_question_is_no_missing_interface() {
+    let os = |operation, errno| OpenError::Os { operation, errno };
+    let unanswered = os("netlink RTM_GETROUTE", 5);
+    assert!(interface_gone(&unanswered, true) && !interface_gone(&unanswered, false));
+    let refused = os("bind", 5);
+    assert!(!interface_gone(&refused, true));
+    assert!(interface_gone(&os("netlink RTM_GETROUTE", 19), false));
 }

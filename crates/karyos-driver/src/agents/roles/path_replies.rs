@@ -62,6 +62,26 @@ impl<T: StreamTerms> ReceiverRole<T> {
             })
     }
 
+    /// The control endpoint of the next exchange of the declared path `of` (tests).
+    #[cfg(test)]
+    pub(crate) fn control_of(&self, of: (EndpointId, i32)) -> Option<EndpointId> {
+        let mut named = self.solicit_from.iter();
+        let held = named.find(|(endpoint, stream, _)| (*endpoint, *stream) == of);
+        held.map(|(.., from)| *from)
+    }
+
+    /// How many control endpoints it knows as failed and not replaced (tests).
+    #[cfg(test)]
+    pub(crate) const fn failed_controls(&self) -> usize {
+        self.failed_controls.len()
+    }
+
+    /// Tells the conductor nothing more: a test does it (tests).
+    #[cfg(test)]
+    pub(crate) fn stop_telling(&mut self) {
+        self.replies_told = u64::MAX;
+    }
+
     /// What the conductor reads of the declared path `of` (tests).
     #[cfg(test)]
     pub(crate) fn told_of(&self, of: (EndpointId, i32)) -> crate::agents::path_health::PathRead {
