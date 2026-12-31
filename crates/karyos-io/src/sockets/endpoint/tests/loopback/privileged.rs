@@ -607,7 +607,7 @@ fn privileged_a_group_without_an_interface_follows_the_policy_rules() {
     let (to, table) = ("239.255.62.48/32", "158");
     ip(&["route", "add", to, "dev", first.name]);
     ip(&["route", "add", to, "dev", second.name, "table", table]);
-    for by in [&[][..], &["ipproto", "udp"], &["uidrange", "0-4294967294"]] {
+    for by in [&[][..], &["ipproto", "udp"], &["uidrange", "0-0"]] {
         let rule = |change: &str| {
             let to: &[&str] = &["to", to];
             ip(&[&["rule", change], to, by, &["lookup", table]].concat());
