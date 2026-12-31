@@ -572,9 +572,8 @@ fn without_interface(group: IpAddr) -> SocketsConfig {
     config
 }
 
-/// Sends a datagram of 1,200 bytes to `group`, which leaves over `link`.
-fn leaves_over(node: &mut Node, group: IpAddr, link: &GroupLink) {
-    let queue = node.queue_to(SocketAddr::new(group, 9));
+/// Sends a datagram of 1,200 bytes on `queue`, to a group, which leaves over `link`.
+fn leaves_over(node: &mut Node, queue: TxQueueId, link: &GroupLink) {
     let before = received(link);
     let (outcome, _) = node.send(queue, &[&[7_u8; 1200]]);
     assert_eq!(outcome.submitted, 1, "{outcome:?}");
@@ -622,9 +621,10 @@ fn privileged_a_group_without_an_interface_follows_the_policy_rules() {
         let (tx, rx) = endpoint.split().unwrap();
         let local = config.local;
         let mut node = Node { tx, rx, local };
-        leaves_over(&mut node, group.into(), second);
+        let queue = node.queue_to(SocketAddr::from((group, 9)));
+        leaves_over(&mut node, queue, second);
         rule("del");
-        leaves_over(&mut node, group.into(), second);
+        leaves_over(&mut node, queue, second);
 
         let mut endpoint = SocketsEndpoint::join(node.tx, node.rx).unwrap();
         let _ = reset_all(&mut endpoint);
@@ -671,7 +671,8 @@ fn privileged_an_ipv6_group_without_an_interface_keeps_that_of_its_route() {
         let mut node = Node { tx, rx, local };
         route("del", link);
         route("add", other);
-        leaves_over(&mut node, group.into(), link);
+        let queue = node.queue_to(SocketAddr::from((group, 9)));
+        leaves_over(&mut node, queue, link);
         node.shutdown();
         route("del", other);
     }
