@@ -15,3 +15,8 @@
   The default is `None`, unknown, at which nothing happens, so a backend for contract 1.0
   works as before. The conformance suite checks that the answer is not a no for the
   interface that an endpoint names (karyos#1790).
+- Backend contract 1.1, not released yet: `Backend::has_address` says whether an endpoint that
+  is opened on an interface and names no address would get one. The driver asks it before it
+  adds a path without an address and while such a path waits for one. The default is `None`,
+  unknown: the driver then finds out by the open, if its endpoint table has a place
+  (karyos#1790).

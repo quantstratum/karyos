@@ -444,6 +444,26 @@ pub trait Backend: 'static {
         None
     }
 
+    /// Whether the interface with the number `interface` has an address for an endpoint that
+    /// is opened on it and names none ([`EndpointRequest::device`] with an unspecified
+    /// `local`). Since contract 1.1.
+    ///
+    /// The numbers are those of [`interface_index`](Self::interface_index). `Some(false)`
+    /// says that such an open is refused now, `None` that the backend does not know.
+    ///
+    /// On the thread of the conductor the driver asks this for a path of a multicast channel
+    /// that names no address: before the path is added, and while it waits for an address, at
+    /// most one path in a duty cycle and each at most once in 10 ms, less often the longer it
+    /// waits. So the answer must be quick and must not allocate. At `None` the driver finds
+    /// out by the open, if its endpoint table has a place for one.
+    ///
+    /// The default is `None`.
+    #[must_use]
+    fn has_address(&self, interface: u32) -> Option<bool> {
+        let _ = interface;
+        None
+    }
+
     /// The number of the interface over which a datagram to `target`, an address or a
     /// group, leaves now if nothing else chooses one. Since contract 1.1.
     ///

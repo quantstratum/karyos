@@ -75,6 +75,23 @@ pub fn on_interface(index: u32, address: IpAddr) -> Option<bool> {
     }
 }
 
+/// Whether the interface `index` has an IPv4 address for an endpoint on it that names none:
+/// the one of `inet_address_of`. `None` when the kernel does not answer, and off Linux. It
+/// allocates nothing: a duty cycle asks it (ADR-0158).
+#[must_use]
+pub fn has_address(index: u32) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let address = crate::netlink::inet_address_of(index).ok()?;
+        Some(address.is_some())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = index;
+        None
+    }
+}
+
 /// The index of the interface over which a datagram to `target` leaves. For a group
 /// the kernel is asked, by the query of an endpoint that joins the group without an
 /// interface (ADR-0158), which has the policy rules too. If it gives no answer the
@@ -299,6 +316,16 @@ mod tests {
             assert_eq!(answer, expected, "{address} on {index}");
             assert_eq!(allocations, 0, "{address} on {index}");
         }
+    }
+
+    /// An endpoint that names no address finds one on `lo`, and none on an interface that
+    /// does not exist.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_interface_is_asked_whether_it_has_an_address_at_all() {
+        let lo = super::index_of("lo").unwrap();
+        assert_eq!(super::has_address(lo), Some(true));
+        assert_eq!(super::has_address(0x7fff_fff0), Some(false));
     }
 
     /// A `/proc/net/route` table as Linux prints it on a little-endian

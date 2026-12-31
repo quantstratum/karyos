@@ -18,7 +18,6 @@
 #![forbid(unsafe_code)]
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::{Duration, Instant};
 
 /// Bytes of `struct nlmsghdr`.
 pub const NLMSG_HDR: usize = 16;
@@ -28,6 +27,9 @@ pub const NLA_HDR: usize = 4;
 const IFADDRMSG: usize = 8;
 /// Bytes of `struct rtmsg`.
 const RTMSG: usize = 12;
+/// The most bytes of a request for a route: the headers, an attribute of 16 bytes and one of
+/// a byte.
+const ROUTE_REQUEST: usize = NLMSG_HDR + RTMSG + (NLA_HDR + 16) + (NLA_HDR + 4);
 /// Bytes of a request for the local entry of an IPv4 address: the headers, and an
 /// attribute of 4 bytes.
 const LOCAL_REQUEST: usize = NLMSG_HDR + RTMSG + NLA_HDR + 4;
@@ -60,11 +62,11 @@ const NLA_TYPE_MASK: u16 = 0x3fff;
 pub(crate) const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 
-/// The bounds of one dump (ADR-0038: bounded bytes, messages, time).
+/// The bounds of one dump (ADR-0038: bounded bytes and messages). It waits for nothing, so it
+/// needs none in time.
 const RECV_BUFFER: usize = 16384;
 const MAX_RECVS: u32 = 64;
 const MAX_MESSAGES: u32 = 4096;
-const DUMP_TIMEOUT: Duration = Duration::from_millis(500);
 /// How often an incomplete dump of the addresses is asked for: the kernel
 /// interrupts one when an address changes meanwhile.
 const DUMPS: u32 = 3;
@@ -295,7 +297,7 @@ pub(crate) fn absorb(
 }
 
 /// Sends the dump `request`, which has the sequence number `seq`, and gives each
-/// message of the answer to `each`; bounded in receives, messages and time.
+/// message of the answer to `each`; bounded in receives and messages.
 ///
 /// # Errors
 ///
@@ -318,6 +320,10 @@ enum Answer {
 }
 
 /// [`dump`], for a request that is answered as `answer` says.
+///
+/// No receive waits: a duty cycle asks too. The kernel serves a request within the send, and
+/// each further part of a dump within the receive before it, so an answer that is not there
+/// does not come.
 fn exchange(
     request: &[u8],
     seq: u32,
@@ -351,23 +357,14 @@ fn exchange(
     // On the stack: a duty cycle asks for an interface, and it does not allocate.
     let mut buffer = [0_u8; RECV_BUFFER];
     let mut messages_seen = 0;
-    let began = Instant::now();
     for _ in 0..MAX_RECVS {
-        // One bound for the whole dump: each receive gets what is left of it.
-        let left = DUMP_TIMEOUT.saturating_sub(began.elapsed());
-        if left.is_zero() {
-            return Err(NetlinkError::Incomplete);
-        }
-        rustix::net::sockopt::set_socket_timeout(
-            &socket,
-            rustix::net::sockopt::Timeout::Recv,
-            Some(left),
-        )
-        .map_err(os("netlink_timeout"))?;
         // MSG_TRUNC makes the kernel report the datagram's real length, so
         // a reply larger than the buffer is caught, never read short.
-        let (len, total, from) = match rustix::net::recvfrom(&socket, &mut buffer, RecvFlags::TRUNC)
-        {
+        let (len, total, from) = match rustix::net::recvfrom(
+            &socket,
+            &mut buffer,
+            RecvFlags::TRUNC | RecvFlags::DONTWAIT,
+        ) {
             Ok(received) => received,
             Err(rustix::io::Errno::INTR) => continue,
             Err(rustix::io::Errno::AGAIN) => return Err(NetlinkError::Incomplete),
@@ -449,7 +446,11 @@ fn inet_address_request(seq: u32) -> [u8; NLMSG_HDR + IFADDRMSG] {
 ///
 /// [`NetlinkError`]; `Incomplete` is never absence.
 pub fn inet_owners(address: Ipv4Addr) -> Result<Vec<u32>, NetlinkError> {
-    inet_addresses(|held| (held.local == address).then_some(held.index))
+    inet_addresses(|owners: &mut Vec<u32>, held| {
+        if held.local == address {
+            owners.push(held.index);
+        }
+    })
 }
 
 /// Whether the interface `index` is one of those that have `address`; `None` when no
@@ -522,31 +523,41 @@ pub fn local_interface(address: Ipv4Addr) -> Result<u32, NetlinkError> {
 ///
 /// As [`inet_owners`].
 pub fn inet_address_of(index: u32) -> Result<Option<Ipv4Addr>, NetlinkError> {
-    Ok(preferred(&inet_addresses(|held| {
-        (held.index == index).then_some(held)
-    })?))
+    let found = inet_addresses(|best: &mut Option<InetAddress>, held| {
+        if held.index == index {
+            *best = preferred(*best, held);
+        }
+    })?;
+    Ok(found.map(|held| held.local))
 }
 
-/// The one of `addresses`, all of one interface, that [`inet_address_of`] gives.
-fn preferred(addresses: &[InetAddress]) -> Option<Ipv4Addr> {
-    let primary = addresses.iter().filter(|held| !held.secondary);
+/// The one that [`inet_address_of`] takes of `best`, the best of those before it on the
+/// interface, and `held`.
+fn preferred(best: Option<InetAddress>, held: InetAddress) -> Option<InetAddress> {
     // Of several with the least scope it is the first.
-    primary.min_by_key(|held| held.scope).map(|held| held.local)
+    let better = best.is_none_or(|best| held.scope < best.scope);
+    if better && !held.secondary {
+        return Some(held);
+    }
+    best
 }
 
-/// What `pick` takes of the interfaces and their addresses.
-fn inet_addresses<T>(pick: impl Fn(InetAddress) -> Option<T>) -> Result<Vec<T>, NetlinkError> {
+/// What `each` makes of the interfaces and their addresses, one after the other. It
+/// allocates only what `each` does.
+fn inet_addresses<T: Default>(
+    mut each: impl FnMut(&mut T, InetAddress),
+) -> Result<T, NetlinkError> {
     for seq in 1..=DUMPS {
-        let mut picked = Vec::new();
+        let mut found = T::default();
         match dump(&inet_address_request(seq), seq, |message| {
             if message.kind == RTM_NEWADDR
                 && let Some(held) = parse_inet_address(message.payload)?
             {
-                picked.extend(pick(held));
+                each(&mut found, held);
             }
             Ok(())
         }) {
-            Ok(()) => return Ok(picked),
+            Ok(()) => return Ok(found),
             Err(NetlinkError::Incomplete) => {}
             Err(error) => return Err(error),
         }
@@ -557,10 +568,19 @@ fn inet_addresses<T>(pick: impl Fn(InetAddress) -> Option<T>) -> Result<Vec<T>, 
 /// The request for the route of a UDP datagram to `target`, with sequence `seq`. It
 /// names the protocol: without it the kernel looks up an IPv4 route as one for UDP, but
 /// an IPv6 route for no protocol, which a policy rule by `ipproto` does not match.
-fn route_request(target: IpAddr, seq: u32) -> Vec<u8> {
-    let (family, octets) = match target {
-        IpAddr::V4(target) => (AF_INET, target.octets().to_vec()),
-        IpAddr::V6(target) => (AF_INET6, target.octets().to_vec()),
+///
+/// Returns the bytes and how many of them count.
+fn route_request(target: IpAddr, seq: u32) -> ([u8; ROUTE_REQUEST], usize) {
+    let (v4, v6);
+    let (family, octets): (u8, &[u8]) = match target {
+        IpAddr::V4(target) => {
+            v4 = target.octets();
+            (AF_INET, &v4)
+        }
+        IpAddr::V6(target) => {
+            v6 = target.octets();
+            (AF_INET6, &v6)
+        }
     };
     // An IP address has 4 or 16 bytes: neither length floors.
     let bytes = u8::try_from(octets.len()).unwrap_or(0);
@@ -576,17 +596,19 @@ fn route_request(target: IpAddr, seq: u32) -> Vec<u8> {
     let mut header = dump_header(RTM_GETROUTE, body, seq);
     // One route, not a dump of the tables.
     header[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
-    let mut request = header.to_vec();
     // The family and `rtm_dst_len`, the whole address; the kernel fills the rest.
     let mut route = [0_u8; RTMSG];
     route[0] = family;
     route[1] = bytes.saturating_mul(8);
-    request.extend(route);
-    request.extend(attribute.to_ne_bytes());
-    request.extend(RTA_DST.to_ne_bytes());
-    request.extend(octets);
-    request.extend(protocol);
-    request
+    let (length, kind) = (attribute.to_ne_bytes(), RTA_DST.to_ne_bytes());
+    let parts: [&[u8]; 6] = [&header, &route, &length, &kind, octets, &protocol];
+    let mut request = [0_u8; ROUTE_REQUEST];
+    let mut written = 0;
+    for (place, byte) in request.iter_mut().zip(parts.into_iter().flatten()) {
+        *place = *byte;
+        written = usize::saturating_add(written, 1);
+    }
+    (request, written)
 }
 
 /// Parses `message` as the answer to a request for the route to an address of
@@ -626,7 +648,9 @@ pub fn route_interface(target: IpAddr) -> Result<Option<u32>, NetlinkError> {
         IpAddr::V6(_) => AF_INET6,
     };
     let mut leaves_over = None;
-    let asked = exchange(&route_request(target, SEQ), SEQ, Answer::One, |message| {
+    let (request, length) = route_request(target, SEQ);
+    let request = request.get(..length).unwrap_or_default();
+    let asked = exchange(request, SEQ, Answer::One, |message| {
         leaves_over = Some(parse_route(message, family)?);
         Ok(())
     });
@@ -777,7 +801,11 @@ pub(crate) mod tests {
             (&[also], None),
             (&[], None),
         ] {
-            assert_eq!(preferred(held), wanted.map(|held| held.local), "{held:?}");
+            assert_eq!(
+                held.iter().copied().fold(None, preferred),
+                wanted,
+                "{held:?}"
+            );
         }
     }
 
@@ -825,8 +853,8 @@ pub(crate) mod tests {
             ),
             (IpAddr::V6(six), AF_INET6, 128, six.octets().to_vec()),
         ] {
-            let request = route_request(target, 9);
-            let parsed: Vec<_> = messages(&request).map(Result::unwrap).collect();
+            let (request, length) = route_request(target, 9);
+            let parsed: Vec<_> = messages(&request[..length]).map(Result::unwrap).collect();
             assert_eq!(parsed.len(), 1);
             assert_eq!(
                 (parsed[0].kind, parsed[0].flags, parsed[0].seq),
@@ -937,5 +965,25 @@ pub(crate) mod tests {
         assert_eq!(owned(1, lo), Ok(Some(true)));
         assert_eq!(owned(1, u32::MAX), Ok(Some(false)));
         assert_eq!(owned(99, lo), Ok(None));
+    }
+
+    /// A duty cycle asks these: for a path that waits, again and again.
+    #[test]
+    fn the_questions_of_a_path_that_waits_allocate_nothing() {
+        use karyos_sys::alloc_count::count_allocations;
+        let lo = std::fs::read_to_string("/sys/class/net/lo/ifindex").unwrap();
+        let lo: u32 = lo.trim().parse().unwrap();
+        for target in [
+            IpAddr::from([127, 0, 0, 1]),
+            std::net::Ipv6Addr::LOCALHOST.into(),
+        ] {
+            let (route, allocations) = count_allocations(|| route_interface(target));
+            assert_eq!((route, allocations), (Ok(Some(lo)), 0));
+        }
+        let (address, allocations) = count_allocations(|| inet_address_of(lo));
+        assert_eq!((address, allocations), (Ok(Some(Ipv4Addr::LOCALHOST)), 0));
+        let nobody = Ipv4Addr::new(192, 0, 2, 99);
+        let (owners, allocations) = count_allocations(|| inet_owners(nobody));
+        assert_eq!((owners, allocations), (Ok(vec![]), 0));
     }
 }

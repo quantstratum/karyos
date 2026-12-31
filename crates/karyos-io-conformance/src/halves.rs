@@ -953,13 +953,18 @@ fn groups<H: Harness>(harness: &mut H) -> Done {
 /// and then it names none. One that does not know the request says that nothing was
 /// asked, in both epochs. Each sends to its peer and hears from it, if that is on the
 /// same interface. The suite has one interface: it does not see that nothing takes
-/// another one. It asks for nothing if the backend has no number for the address.
+/// another one. It asks for nothing if the backend has no number for the address. The
+/// interface has an address then, and the backend does not deny it.
 fn device<H: Harness>(harness: &mut H) -> Done {
     let address = harness.address();
     let mut backend = harness.backend()?;
     let Some(asked) = backend.interface_index(address).and_then(NonZeroU32::new) else {
         return Ok(());
     };
+    holds(
+        "the interface of an address has none for an endpoint that names none",
+        address.is_ipv6() || backend.has_address(asked.get()) != Some(false),
+    )?;
     // The peer is out of reach over this interface if another one leads to it.
     let to_peer = backend.route_interface(harness.peer_address());
     let reaches = to_peer.is_none_or(|over| over == asked.get());

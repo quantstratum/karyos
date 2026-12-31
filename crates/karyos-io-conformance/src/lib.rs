@@ -36,6 +36,8 @@
 //! - that `owns_address` is `false` only for an address that no interface has;
 //! - that `on_interface` is `Some(false)` for an interface that is gone or no longer has
 //!   the address: a case shows only that it is not for the one that an endpoint names;
+//! - that `has_address` is `Some(false)` for an interface without one: a case shows only
+//!   that it is not for the interface of the address of the suite;
 //! - that `etf_supported` fits what an open with the timed route answers, and that
 //!   `EtfQueue::interface` has the number that the backend gave;
 //! - that the driver refuses a publication with the `etf` route before it opens

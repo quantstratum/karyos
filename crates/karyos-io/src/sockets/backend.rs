@@ -193,6 +193,10 @@ where
         O::on_interface(interface, address)
     }
 
+    fn has_address(&self, interface: u32) -> Option<bool> {
+        O::has_address(interface)
+    }
+
     fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {
         O::route_interface(target)
     }
