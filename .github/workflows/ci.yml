@@ -459,8 +459,10 @@ jobs:
         run: |
           cargo test -p karyos-driver --all-features --locked --lib -- --nocapture \
             --test-threads=1 net::e2e::two_path_hosts:: | tee "$RUNNER_TEMP/two-paths.log"
-          grep -q '^test result: ok. 2 passed' "$RUNNER_TEMP/two-paths.log"
+          grep -q '^test result: ok. 3 passed' "$RUNNER_TEMP/two-paths.log"
           # Two drivers in each of 6 cases, and the paths of two receivers in each of 192.
           # The first line of each test stands behind the name of the test.
           test "$(grep -c 'case groups \[' "$RUNNER_TEMP/two-paths.log")" = 12
           test "$(grep -cE 'way (apart|shared), ' "$RUNNER_TEMP/two-paths.log")" = 768
+          # Eight steps with the rights as given and without any, by two users.
+          test "$(grep -cE 'right (user|root) of ' "$RUNNER_TEMP/two-paths.log")" = 32

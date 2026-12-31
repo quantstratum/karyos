@@ -257,6 +257,40 @@ fn what_two_drivers_with_two_paths_get_is_measured() {
     }
 }
 
+/// What the kernel lets a process bind to a device, by its rights, on the interfaces
+/// `first` and `second`: `two_path_hosts/rights.py` says what its lines mean.
+fn device_rights(who: &str, first: &str, second: &str) {
+    let done = Command::new("python3")
+        .args(["-I", "-c", include_str!("two_path_hosts/rights.py")])
+        .args([who, first, second])
+        .output()
+        .unwrap();
+    say(&String::from_utf8_lossy(&done.stdout));
+    let error = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{error}");
+}
+
+/// The binding to a device: by the user that runs the test on its own host, and by
+/// the root of a network namespace, with its capabilities and without any.
+#[test]
+fn the_rights_that_a_binding_to_a_device_needs_are_measured() {
+    if std::env::var_os(super::own_namespace::INSIDE).is_none()
+        && std::env::var_os(super::own_namespace::REQUIRED).is_some()
+    {
+        let others = std::fs::read_dir("/sys/class/net").unwrap();
+        let other = others
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .find(|name| std::path::Path::new("/sys/class/net").join(name).is_dir() && name != "lo")
+            .expect("a second interface");
+        device_rights("user of the host", "lo", &other);
+    }
+    if !inside() {
+        return;
+    }
+    ip("link add k0 type veth peer name k1");
+    device_rights("root of a namespace", "k0", "k1");
+}
+
 /// The ways to give the controls of each path a source, with plain sockets:
 /// `two_path_hosts/ways.py` says what its lines mean.
 #[test]

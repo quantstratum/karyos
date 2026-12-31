@@ -19,9 +19,9 @@ const LIVENESS: u64 = 2_000_000_000;
 /// Two liveness times and a half: a binding without SMs has expired.
 const WATCHED: Duration = Duration::from_secs(5);
 /// Set for the run inside the namespaces.
-const INSIDE: &str = "KARYOS_NAMESPACE_INSIDE";
+pub(super) const INSIDE: &str = "KARYOS_NAMESPACE_INSIDE";
 /// Makes a host without these namespaces a failure.
-const REQUIRED: &str = "KARYOS_NETNS_REQUIRED";
+pub(super) const REQUIRED: &str = "KARYOS_NETNS_REQUIRED";
 pub(super) const LINKS: [(&str, Ipv4Addr); 2] = [
     ("k0", Ipv4Addr::new(10, 91, 0, 1)),
     ("k1", Ipv4Addr::new(10, 92, 0, 1)),
