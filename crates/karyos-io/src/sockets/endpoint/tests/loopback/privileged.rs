@@ -639,43 +639,60 @@ fn privileged_a_group_without_an_interface_follows_the_policy_rules() {
 }
 
 /// ADR-0158: an IPv6 group without an interface is joined on that of its route too, and
-/// what the endpoint sends to it leaves there, also when the route changes.
+/// what the endpoint sends to it leaves there, also when the route changes. A policy rule
+/// by the protocol counts. The table `local`, which has the routes of the groups, is
+/// looked up after that rule for this test.
 #[test]
 #[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
 fn privileged_an_ipv6_group_without_an_interface_keeps_that_of_its_route() {
     require_net();
     let group: std::net::Ipv6Addr = "ff15::62:48".parse().unwrap();
-    let to = "ff15::62:48/128";
-    let route = |change: &str, link: &GroupLink| {
-        ip(&[
-            "-6",
-            "route",
-            change,
-            "multicast",
-            to,
-            "dev",
-            link.name,
-            "table",
-            "local",
-        ]);
+    let (to, by_protocol) = ("ff15::62:48/128", "158");
+    let route = |change: &str, link: &GroupLink, table: &str| {
+        let (dev, multicast) = (["dev", link.name, "table", table], ["multicast", to]);
+        ip(&[&["-6", "route", change], &multicast[..], &dev[..]].concat());
     };
+    let rule = |change: &str, pref: &str, what: &[&str]| {
+        ip(&[&["-6", "rule", change, "pref", pref], what].concat());
+    };
+    let local_table = ["lookup", "local"];
+    let udp = ["ipproto", "udp", "lookup", by_protocol];
+    rule("add", "200", &local_table);
+    rule("del", "0", &local_table);
     for (at, link) in GROUP_LINKS.iter().enumerate() {
         let other = &GROUP_LINKS[1 - at];
-        route("add", link);
-        let config = without_interface(group.into());
-        let endpoint = SocketsEndpoint::open(&config, InstanceId::FIRST, OsSocket::new()).unwrap();
-        let snapshot = endpoint.capabilities();
-        assert_eq!(snapshot.interface, Some(ifindex(link.name)));
-        let local = snapshot.local;
-        let (tx, rx) = endpoint.split().unwrap();
-        let mut node = Node { tx, rx, local };
-        route("del", link);
-        route("add", other);
-        let queue = node.queue_to(SocketAddr::from((group, 9)));
-        leaves_over(&mut node, queue, link);
-        node.shutdown();
-        route("del", other);
+        for ruled in [false, true] {
+            // With the rule the table of the others has the other link all the time.
+            if ruled {
+                route("add", other, "local");
+                route("add", link, by_protocol);
+                rule("add", "100", &udp);
+            } else {
+                route("add", link, "local");
+            }
+            let config = without_interface(group.into());
+            let endpoint =
+                SocketsEndpoint::open(&config, InstanceId::FIRST, OsSocket::new()).unwrap();
+            let snapshot = endpoint.capabilities();
+            assert_eq!(snapshot.interface, Some(ifindex(link.name)), "{ruled}");
+            let local = snapshot.local;
+            let (tx, rx) = endpoint.split().unwrap();
+            let mut node = Node { tx, rx, local };
+            if ruled {
+                rule("del", "100", &udp);
+                route("del", link, by_protocol);
+            } else {
+                route("del", link, "local");
+                route("add", other, "local");
+            }
+            let queue = node.queue_to(SocketAddr::from((group, 9)));
+            leaves_over(&mut node, queue, link);
+            node.shutdown();
+            route("del", other, "local");
+        }
     }
+    rule("add", "0", &local_table);
+    rule("del", "200", &local_table);
 }
 
 /// ADR-0158: an endpoint on an interface that names no address takes a primary one of

@@ -46,6 +46,8 @@ const IFA_LOCAL: u16 = 2;
 const IFA_F_SECONDARY: u8 = 1;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
+const RTA_IP_PROTO: u16 = 27;
+const IPPROTO_UDP: u8 = 17;
 /// The type bits of `nla_type` (`NLA_TYPE_MASK`).
 const NLA_TYPE_MASK: u16 = 0x3fff;
 pub(crate) const AF_INET: u8 = 2;
@@ -443,8 +445,8 @@ pub fn inet_owners(address: Ipv4Addr) -> Result<Vec<u32>, NetlinkError> {
 }
 
 /// The IPv4 address of the interface `index` for an endpoint that names none
-/// (ADR-0158): a primary one of global scope, else of link scope, else of host scope,
-/// and the first in the kernel's order within a scope. The kernel can list a narrower
+/// (ADR-0158): a primary one, the widest scope first (global, then those between, link,
+/// host), and the first in the kernel's order within a scope. The kernel can list a narrower
 /// scope first, and an address of that scope is no source for other hosts. A secondary
 /// address is not taken: its primary one has the same scope. `None` when there is none.
 ///
@@ -484,7 +486,9 @@ fn inet_addresses<T>(pick: impl Fn(InetAddress) -> Option<T>) -> Result<Vec<T>, 
     Err(NetlinkError::Incomplete)
 }
 
-/// The request for the route of a datagram to `target`, with sequence `seq`.
+/// The request for the route of a UDP datagram to `target`, with sequence `seq`. It
+/// names the protocol: without it the kernel looks up an IPv4 route as one for UDP, but
+/// an IPv6 route for no protocol, which a policy rule by `ipproto` does not match.
 fn route_request(target: IpAddr, seq: u32) -> Vec<u8> {
     let (family, octets) = match target {
         IpAddr::V4(target) => (AF_INET, target.octets().to_vec()),
@@ -493,7 +497,14 @@ fn route_request(target: IpAddr, seq: u32) -> Vec<u8> {
     // An IP address has 4 or 16 bytes: neither length floors.
     let bytes = u8::try_from(octets.len()).unwrap_or(0);
     let attribute = u16::from(bytes).saturating_add(4);
-    let body = RTMSG.saturating_add(usize::from(attribute));
+    // One byte of value in an attribute of 5 bytes, padded to a multiple of 4.
+    let mut protocol = [0_u8; 8];
+    protocol[0..2].copy_from_slice(&5_u16.to_ne_bytes());
+    protocol[2..4].copy_from_slice(&RTA_IP_PROTO.to_ne_bytes());
+    protocol[4] = IPPROTO_UDP;
+    let body = RTMSG
+        .saturating_add(usize::from(attribute))
+        .saturating_add(protocol.len());
     let mut header = dump_header(RTM_GETROUTE, body, seq);
     // One route, not a dump of the tables.
     header[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
@@ -506,6 +517,7 @@ fn route_request(target: IpAddr, seq: u32) -> Vec<u8> {
     request.extend(attribute.to_ne_bytes());
     request.extend(RTA_DST.to_ne_bytes());
     request.extend(octets);
+    request.extend(protocol);
     request
 }
 
@@ -532,7 +544,7 @@ fn parse_route(message: &Message<'_>, family: u8) -> Result<u32, NetlinkError> {
 
 /// The index of the interface over which the kernel sends a UDP datagram of this
 /// process to `target` now, by its own lookup, policy rules included: a read-only
-/// `RTM_GETROUTE` request, which the kernel takes as one for UDP and for the user of
+/// `RTM_GETROUTE` request that names UDP, which the kernel takes as one for the user of
 /// the process. `None` when it has no route.
 ///
 /// # Errors
@@ -734,7 +746,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_request_for_a_route_asks_for_one_address() {
+    fn the_request_for_a_route_asks_for_udp_to_one_address() {
         let six = std::net::Ipv6Addr::new(0xff15, 0, 0, 0, 0, 0, 0, 1);
         for (target, family, bits, octets) in [
             (
@@ -756,10 +768,10 @@ pub(crate) mod tests {
             let attributes: Vec<_> = attrs(&parsed[0].payload[RTMSG..])
                 .map(Result::unwrap)
                 .collect();
-            assert_eq!(attributes.len(), 1);
+            let attributes: Vec<_> = attributes.iter().map(|a| (a.kind, a.payload)).collect();
             assert_eq!(
-                (attributes[0].kind, attributes[0].payload),
-                (RTA_DST, &octets[..])
+                attributes,
+                [(RTA_DST, &octets[..]), (RTA_IP_PROTO, &[IPPROTO_UDP][..])]
             );
         }
     }
