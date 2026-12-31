@@ -152,7 +152,7 @@ status=${PIPESTATUS[0]}
 [ "$status" -eq 0 ] || exit "$status"
 # The sockets backend, then the driver: its etf route, its destroyed socket and
 # what it sends to groups.
-check_ran "$log" "network, the sockets and then the driver," 11 12
+check_ran "$log" "network, the sockets and then the driver," 14 12
 
 for profile in enosys:38 eperm:1; do
     name="${profile%%:*}"

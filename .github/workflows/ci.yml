@@ -434,6 +434,30 @@ jobs:
           cargo test -p karyos-agent --all-features --locked --test realtime_evidence -- \
             --exact a_client_in_another_time_namespace_gets_a_reason | tee "$RUNNER_TEMP/timens.log"
           grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/timens.log"
+      # Two of the links of scripts/privileged-test.sh, whose test names these are, and
+      # a /sys that shows them (karyos#1790).
+      - name: Join groups without an interface, and take the address of one
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cargo test -p karyos-io --lib --locked --no-run 2>&1 | tee "$RUNNER_TEMP/build.log"
+          binary="$(sed -n 's|.*Executable unittests src/lib.rs (\(.*\))|\1|p' "$RUNNER_TEMP/build.log")"
+          test -x "$binary"
+          unshare --user --map-root-user --net --mount bash -euc '
+            mount -t sysfs sysfs /sys
+            ip link set lo up
+            ip link add g0 mtu 1400 type veth peer name g0p mtu 1400
+            ip link add g1 mtu 1520 type veth peer name g1p mtu 1520
+            ip addr add 10.81.0.1/24 dev g0
+            ip addr add 10.82.0.1/24 dev g1
+            ip addr add fd81::1/64 dev g0 nodad
+            ip addr add fd82::1/64 dev g1 nodad
+            for link in g0 g0p g1 g1p; do ip link set "$link" up; done
+            KARYOS_PRIVILEGED_NET=1 "$0" --ignored --test-threads=1 \
+              privileged_a_group_without_an_interface \
+              privileged_an_ipv6_group_without_an_interface \
+              privileged_an_endpoint_on_a_device' "$binary" | tee "$RUNNER_TEMP/groups.log"
+          grep -q '^test result: ok. 3 passed' "$RUNNER_TEMP/groups.log"
       - name: Lose an interface, filter ports and route by them
         if: ${{ !cancelled() }}
         shell: bash

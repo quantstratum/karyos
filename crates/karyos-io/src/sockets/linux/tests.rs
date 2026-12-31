@@ -1107,18 +1107,17 @@ fn joined_on(group: Ipv4Addr) -> Vec<u32> {
 }
 
 /// ADR-0158: an endpoint for a group that names no interface joins the group on the
-/// one of the kernel's route to it, names it, and sends over it. That is also where
-/// the kernel joins a plain socket that names none.
+/// one of the kernel's route to it, names it, and sends over it.
 #[test]
 fn a_group_without_an_interface_is_joined_on_the_one_that_is_reported() {
-    let (group, plain) = (
-        Ipv4Addr::new(239, 255, 62, 46),
-        Ipv4Addr::new(239, 255, 62, 47),
-    );
-    let Some(control) = leaky(0, plain, Ipv4Addr::UNSPECIFIED) else {
-        skip("this host cannot join a group on its default interface");
+    let group = Ipv4Addr::new(239, 255, 62, 46);
+    if crate::netlink::route_interface(group.into())
+        .unwrap()
+        .is_none()
+    {
+        skip("this host has no route to a group");
         return;
-    };
+    }
     for interface in [
         InterfaceSel::Address(Ipv4Addr::UNSPECIFIED),
         InterfaceSel::Index(0),
@@ -1128,14 +1127,81 @@ fn a_group_without_an_interface_is_joined_on_the_one_that_is_reported() {
         let mut socket = LinuxSocket::new();
         let named = socket.open(&wanted).unwrap().interface.unwrap();
         assert_eq!(joined_on(group), [named], "{interface:?}");
-        assert_eq!(joined_on(plain), [named], "{interface:?}");
         assert_eq!(socket.multicast_if, Some(MulticastIf::index(named)));
         assert_eq!(
             super::super::path_interface::route_interface(group.into()),
             Some(named)
         );
     }
-    drop(control);
+}
+
+/// The same for an IPv6 group: the membership and the sends have one interface, and a
+/// scope that names another one is refused.
+#[test]
+fn an_ipv6_group_without_an_interface_keeps_the_one_of_its_route() {
+    let group: Ipv6Addr = "ff15::62:46".parse().unwrap();
+    let Ok(Some(route)) = crate::netlink::route_interface(group.into()) else {
+        skip("this host has no route to an IPv6 group");
+        return;
+    };
+    let mut wanted = config(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)));
+    wanted.multicast = Some(MulticastConfig::new(group.into(), InterfaceSel::Index(0)));
+    let mut socket = LinuxSocket::new();
+    assert_eq!(socket.open(&wanted).unwrap().interface, Some(route));
+    assert_eq!(socket.multicast_if, Some(MulticastIf::index(route)));
+    let table = std::fs::read_to_string("/proc/net/igmp6").unwrap();
+    let wide: String = group.octets().iter().map(|b| format!("{b:02x}")).collect();
+    let on: Vec<u32> = table
+        .lines()
+        .filter(|line| line.contains(&wide))
+        .map(|line| line.split_whitespace().next().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(on, [route]);
+    let link_local = |scope| {
+        let group = Ipv6Addr::new(0xff12, 0, 0, 0, 0, 0, 0, 1);
+        socket.serves_scope(&std::net::SocketAddrV6::new(group, 1, 0, scope))
+    };
+    assert!(link_local(0) && link_local(route));
+    assert!(!link_local(route + 1), "it leaves over another interface");
+}
+
+/// Only a route decides, and only a process without netlink leaves the choice to the
+/// kernel. Every other failure refuses the open and names its cause.
+#[test]
+fn a_lookup_of_the_route_that_fails_refuses_the_open() {
+    let refused = |operation, errno: OsErrno| {
+        Err(OpenError::Os {
+            operation,
+            errno: errno.raw_os_error(),
+        })
+    };
+    let socket = |errno: OsErrno| NetlinkError::Os {
+        operation: "netlink_socket",
+        errno: errno.raw_os_error(),
+    };
+    let request = "netlink RTM_GETROUTE";
+    assert_eq!(routed_interface(Ok(Some(7))), Ok(7));
+    assert_eq!(routed_interface(Ok(None)), refused(request, OsErrno::NODEV));
+    for absent in [OsErrno::AFNOSUPPORT, OsErrno::PROTONOSUPPORT] {
+        assert_eq!(routed_interface(Err(socket(absent))), Ok(0));
+    }
+    assert_eq!(
+        routed_interface(Err(socket(OsErrno::PERM))),
+        refused("netlink_socket", OsErrno::PERM)
+    );
+    let kernel = NetlinkError::Kernel {
+        errno: OsErrno::ACCESS.raw_os_error(),
+    };
+    assert_eq!(
+        routed_interface(Err(kernel)),
+        refused(request, OsErrno::ACCESS)
+    );
+    for unusable in [NetlinkError::Incomplete, NetlinkError::Malformed] {
+        assert_eq!(
+            routed_interface(Err(unusable)),
+            refused(request, OsErrno::IO)
+        );
+    }
 }
 
 /// With the unspecified address nothing is chosen, unless a scope ID names an

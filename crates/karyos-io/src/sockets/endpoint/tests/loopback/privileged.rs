@@ -560,57 +560,121 @@ fn privileged_group_tx_takes_an_interface_that_is_up() {
     }
 }
 
-/// ADR-0158: without an interface the group is joined on the one that the kernel's
-/// lookup gives, policy rules included, and the endpoint names it. The epoch keeps it
-/// when the rule goes, for what it sends too, and a reopen asks again. Without a route
-/// the open is refused, as the kernel refuses such a join.
+/// A wildcard endpoint that joins `group` and names no interface.
+fn without_interface(group: IpAddr) -> SocketsConfig {
+    let any = match group {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
+    let mut config = os_config(SocketAddr::new(any, 0));
+    config.max_datagram = nz(1200);
+    config.multicast = Some(MulticastConfig::new(group, InterfaceSel::Index(0)));
+    config
+}
+
+/// Sends a datagram of 1,200 bytes to `group`, which leaves over `link`.
+fn leaves_over(node: &mut Node, group: IpAddr, link: &GroupLink) {
+    let queue = node.queue_to(SocketAddr::new(group, 9));
+    let before = received(link);
+    let (outcome, _) = node.send(queue, &[&[7_u8; 1200]]);
+    assert_eq!(outcome.submitted, 1, "{outcome:?}");
+    wait_for(link, before);
+}
+
+/// ADR-0158: without an interface the group is joined on the one of the route for a UDP
+/// datagram of this process, policy rules included, also those by the protocol and by
+/// the user, and the endpoint names it. The epoch keeps it when the rule goes, for what
+/// it sends too, and a reopen asks again. Without a route the open is refused, and so is
+/// a join of the kernel without an interface.
 #[test]
 #[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
 fn privileged_a_group_without_an_interface_follows_the_policy_rules() {
     require_net();
     let [first, second] = &GROUP_LINKS;
     let group = Ipv4Addr::new(239, 255, 62, 48);
-    let mut config = os_config(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
-    config.max_datagram = nz(1200);
-    config.multicast = Some(MulticastConfig::new(
-        IpAddr::V4(group),
-        InterfaceSel::Index(0),
-    ));
-    assert_eq!(crate::netlink::inet_route_interface(group), Ok(None));
-    let refused = SocketsEndpoint::open(&config, InstanceId::FIRST, OsSocket::new());
-    assert!(refused.is_err(), "no route");
+    let mut config = without_interface(group.into());
+    assert_eq!(crate::netlink::route_interface(group.into()), Ok(None));
+    let open =
+        |config: &SocketsConfig| SocketsEndpoint::open(config, InstanceId::FIRST, OsSocket::new());
+    let nodev = Some(rustix::io::Errno::NODEV.raw_os_error());
+    match open(&config).err() {
+        Some(crate::backend::OpenError::Os { errno, .. }) => assert_eq!(Some(errno), nodev),
+        other => panic!("without a route: {other:?}"),
+    }
+    let plain = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let joined = plain.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED);
+    assert_eq!(joined.unwrap_err().raw_os_error(), nodev);
 
     let (to, table) = ("239.255.62.48/32", "158");
     ip(&["route", "add", to, "dev", first.name]);
     ip(&["route", "add", to, "dev", second.name, "table", table]);
-    ip(&["rule", "add", "to", to, "lookup", table]);
-    let endpoint = SocketsEndpoint::open(&config, InstanceId::FIRST, OsSocket::new()).unwrap();
-    let snapshot = endpoint.capabilities();
-    assert_eq!(snapshot.interface, Some(ifindex(second.name)));
-    config.local = snapshot.local;
-    let (tx, rx) = endpoint.split().unwrap();
-    let mut node = Node {
-        tx,
-        rx,
-        local: config.local,
-    };
+    for by in [&[][..], &["ipproto", "udp"], &["uidrange", "0-4294967294"]] {
+        let rule = |change: &str| {
+            let to: &[&str] = &["to", to];
+            ip(&[&["rule", change], to, by, &["lookup", table]].concat());
+        };
+        rule("add");
+        config.local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        let endpoint = open(&config).unwrap();
+        let snapshot = endpoint.capabilities();
+        assert_eq!(snapshot.interface, Some(ifindex(second.name)), "{by:?}");
+        config.local = snapshot.local;
+        let (tx, rx) = endpoint.split().unwrap();
+        let local = config.local;
+        let mut node = Node { tx, rx, local };
+        leaves_over(&mut node, group.into(), second);
+        rule("del");
+        leaves_over(&mut node, group.into(), second);
 
-    ip(&["rule", "del", "to", to, "lookup", table]);
-    let queue = node.queue_to(SocketAddr::from((group, 9)));
-    let before = received(second);
-    let (outcome, _) = node.send(queue, &[&[7_u8; 1200]]);
-    assert_eq!(outcome.submitted, 1, "{outcome:?}");
-    wait_for(second, before);
-
-    let mut endpoint = SocketsEndpoint::join(node.tx, node.rx).unwrap();
-    let _ = reset_all(&mut endpoint);
-    let snapshot = endpoint.reopen(&config).unwrap();
-    assert_eq!(snapshot.interface, Some(ifindex(first.name)));
-    let local = snapshot.local;
-    let (tx, rx) = endpoint.split().unwrap();
-    Node { tx, rx, local }.shutdown();
+        let mut endpoint = SocketsEndpoint::join(node.tx, node.rx).unwrap();
+        let _ = reset_all(&mut endpoint);
+        let snapshot = endpoint.reopen(&config).unwrap();
+        assert_eq!(snapshot.interface, Some(ifindex(first.name)), "{by:?}");
+        let local = snapshot.local;
+        let (tx, rx) = endpoint.split().unwrap();
+        Node { tx, rx, local }.shutdown();
+    }
     ip(&["route", "del", to, "dev", first.name]);
     ip(&["route", "del", to, "dev", second.name, "table", table]);
+}
+
+/// ADR-0158: an IPv6 group without an interface is joined on that of its route too, and
+/// what the endpoint sends to it leaves there, also when the route changes.
+#[test]
+#[ignore = "privileged Linux gate: scripts/privileged-test.sh"]
+fn privileged_an_ipv6_group_without_an_interface_keeps_that_of_its_route() {
+    require_net();
+    let group: std::net::Ipv6Addr = "ff15::62:48".parse().unwrap();
+    let to = "ff15::62:48/128";
+    let route = |change: &str, link: &GroupLink| {
+        ip(&[
+            "-6",
+            "route",
+            change,
+            "multicast",
+            to,
+            "dev",
+            link.name,
+            "table",
+            "local",
+        ]);
+    };
+    for (at, link) in GROUP_LINKS.iter().enumerate() {
+        let other = &GROUP_LINKS[1 - at];
+        route("add", link);
+        let config = without_interface(group.into());
+        let endpoint = SocketsEndpoint::open(&config, InstanceId::FIRST, OsSocket::new()).unwrap();
+        let snapshot = endpoint.capabilities();
+        assert_eq!(snapshot.interface, Some(ifindex(link.name)));
+        let local = snapshot.local;
+        let (tx, rx) = endpoint.split().unwrap();
+        let mut node = Node { tx, rx, local };
+        route("del", link);
+        route("add", other);
+        leaves_over(&mut node, group.into(), link);
+        node.shutdown();
+        route("del", other);
+    }
 }
 
 /// ADR-0158: an endpoint on an interface that names no address takes a primary one of

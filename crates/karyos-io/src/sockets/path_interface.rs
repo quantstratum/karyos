@@ -42,11 +42,12 @@ pub fn interface_index(address: IpAddr) -> Option<u32> {
 }
 
 /// The index of the interface over which a datagram to `target` leaves. For a group
-/// the kernel is asked, whose lookup has the policy rules too, as an endpoint that
-/// joins the group without an interface asks it (ADR-0158). For another address, or
-/// without an answer, it is the one by the main routing table. A loopback address, which only the local table has, is on
-/// `lo`. `None` without a route, for an IPv6 address, which is not looked up, and
-/// off Linux.
+/// the kernel is asked, by the query of an endpoint that joins the group without an
+/// interface (ADR-0158), which has the policy rules too. If it gives no answer the
+/// interface is not known, and nothing else is asked. For another address it is the
+/// one by the main routing table; a loopback address, which only the local table has,
+/// is on `lo`. `None` without a route, without an answer, for an IPv6 address, which is
+/// not looked up, and off Linux.
 #[must_use]
 pub fn route_interface(target: IpAddr) -> Option<u32> {
     #[cfg(target_os = "linux")]
@@ -54,10 +55,9 @@ pub fn route_interface(target: IpAddr) -> Option<u32> {
         let IpAddr::V4(target) = target else {
             return None;
         };
-        if target.is_multicast()
-            && let Ok(route) = crate::netlink::inet_route_interface(target)
-        {
-            return route;
+        if target.is_multicast() {
+            let route = crate::netlink::route_interface(target.into());
+            return route.ok().flatten();
         }
         let table = std::fs::read_to_string("/proc/net/route").ok();
         index_of(&resolve(table.as_deref().unwrap_or(""), target)?)

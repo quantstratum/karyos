@@ -320,15 +320,37 @@ fn inet_owner(address: Ipv4Addr) -> Result<Option<u32>, OpenError> {
 
 /// A failed read of the kernel's list of addresses, as one of the open.
 fn address_list(error: NetlinkError) -> OpenError {
+    not_answered("netlink RTM_GETADDR", error)
+}
+
+/// A netlink `request` that failed, as a failure of the open.
+fn not_answered(request: &'static str, error: NetlinkError) -> OpenError {
     let (operation, errno) = match error {
         NetlinkError::Os { operation, errno } => (operation, errno),
-        NetlinkError::Kernel { errno } => ("netlink RTM_GETADDR", errno),
-        // An answer that cannot be used says nothing about the address.
-        NetlinkError::Malformed | NetlinkError::Incomplete => {
-            ("netlink RTM_GETADDR", OsErrno::IO.raw_os_error())
-        }
+        NetlinkError::Kernel { errno } => (request, errno),
+        // An answer that cannot be used says nothing about what was asked.
+        NetlinkError::Malformed | NetlinkError::Incomplete => (request, OsErrno::IO.raw_os_error()),
     };
     OpenError::Os { operation, errno }
+}
+
+/// The interface for a group whose membership names none (ADR-0158), from the answer
+/// of [`route_interface`](crate::netlink::route_interface). Without a route the open is
+/// refused, as the kernel refuses such a join, and so it is without an answer. Only a
+/// process that can have no netlink socket at all leaves the choice to the kernel, with
+/// index 0: the endpoint then names no interface.
+fn routed_interface(answer: Result<Option<u32>, NetlinkError>) -> Result<u32, OpenError> {
+    const REQUEST: &str = "netlink RTM_GETROUTE";
+    let absent = [OsErrno::AFNOSUPPORT, OsErrno::PROTONOSUPPORT].map(OsErrno::raw_os_error);
+    match answer {
+        Ok(Some(index)) => Ok(index),
+        Ok(None) => Err(os(REQUEST)(OsErrno::NODEV)),
+        Err(NetlinkError::Os {
+            operation: "netlink_socket",
+            errno,
+        }) if absent.contains(&errno) => Ok(0),
+        Err(error) => Err(not_answered(REQUEST, error)),
+    }
 }
 
 /// Sets the TTL or hop limit and the loop of what `fd` sends to groups (4.1).
@@ -402,24 +424,25 @@ fn group_tx(
 }
 
 /// Joins the group and sets the multicast interface, TTL or hop limit and
-/// loop (4.1). An IPv6 group needs an interface index. The interface returned is
+/// loop (4.1). An IPv6 group takes no interface address. The interface returned is
 /// the one set for sends, which the membership is on too.
 ///
 /// An IPv4 address is resolved once for both. One that has no owner, or whose
 /// owner cannot be asked for, is left to the kernel, as a join has always been.
 ///
 /// Without an address and an index the group is joined, and sent to, on the interface
-/// of the kernel's route to it (ADR-0158), which the endpoint so knows and keeps for
-/// the epoch. The kernel looks the route up in the same way for a join without an
-/// interface. It is left to do so when there is no route, or no answer.
+/// of the kernel's route for a UDP datagram of this process to it (ADR-0158), in both
+/// families. The endpoint so knows it and keeps it for the epoch. The query decides, not
+/// what the kernel would take for a join without an interface: that lookup has neither
+/// the protocol nor the user, so a policy rule by one of them can give another one.
 fn join(fd: &OwnedFd, multicast: MulticastConfig) -> Result<(Membership, MulticastIf), OpenError> {
+    let routed = || routed_interface(crate::netlink::route_interface(multicast.group));
     let interface = match (multicast.group, multicast.interface) {
         (IpAddr::V4(group), interface) => {
-            let routed = || crate::netlink::inet_route_interface(group).ok().flatten();
             let interface = match interface {
-                InterfaceSel::Index(0) => MulticastIf::index(routed().unwrap_or(0)),
+                InterfaceSel::Index(0) => MulticastIf::index(routed()?),
                 InterfaceSel::Address(address) if address.is_unspecified() => {
-                    MulticastIf::index(routed().unwrap_or(0))
+                    MulticastIf::index(routed()?)
                 }
                 InterfaceSel::Address(address) => MulticastIf {
                     index: inet_owner(address).ok().flatten().unwrap_or(0),
@@ -435,6 +458,7 @@ fn join(fd: &OwnedFd, multicast: MulticastConfig) -> Result<(Membership, Multica
             interface
         }
         (IpAddr::V6(group), InterfaceSel::Index(index)) => {
+            let index = if index == 0 { routed()? } else { index };
             let interface = MulticastIf::index(index);
             retry_intr(|| sockopt::set_ipv6_add_membership(fd, &group, index))
                 .map_err(os("setsockopt IPV6_ADD_MEMBERSHIP"))?;
