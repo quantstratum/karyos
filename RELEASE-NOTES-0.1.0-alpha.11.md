@@ -359,7 +359,9 @@ additions on is tracked in karyos#1759.
     endpoint it was established on. A setup of its publication from another source, or
     at another endpoint of the process, is refused, and `setup_second_path` counts it.
     If the address of the publisher changes, or the path expires before the image, the
-    path comes back with a new image.
+    path comes back with a new image. While an image lives or is being set up, an
+    endpoint of a group with the same pairwise key asks for no setup on its session and
+    stream.
 - **A member that subscribes to an authenticated multicast group later joins it**, also
   when another one is established already (karyos#1780). That member needs this release;
   the publisher can still be 0.1.0-alpha.10.
