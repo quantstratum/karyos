@@ -507,9 +507,10 @@ help in the last case.
 
 A trace tool that follows a network receiver whose image ended with an unfilled hole
 can also report `Complete` although the mirror lost the record of a frame committed
-beyond the hole. This was reproduced (karyos#1795).
+beyond the hole, or of a later fragment. This holds since 0.1.0-alpha.2, and was
+reproduced on the present code (karyos#1795).
 
-**After a change of the machine generation** two things can go wrong (karyos#1805). Both
+**After a change of the machine generation** three things can go wrong (karyos#1805). All
 are latent: they need a program that builds its own `VmGenerationWatch` with a signal,
 since no platform signal exists, and nobody is known to have met them.
 - The trace report can say `Complete` although a network reader is missing. This holds
@@ -517,6 +518,9 @@ since no platform signal exists, and nobody is known to have met them.
 - The driver does not answer a valid loss report that names its former id, and retires
   the client that sent it. This holds in 0.1.0-alpha.5 to 0.1.0-alpha.10 and in this
   release; a test showed it in 0.1.0-alpha.5 and in the present code.
+- An authenticated or encrypted publication that is made around the change, or waits for
+  its remote guard then, can keep the driver id from before it. This holds since
+  0.1.0-alpha.5; it was read in the code, and a test showed it on the present code.
 
 **A calibration journal replaced in place.** Do not replace a calibration journal
 (`--archive-calibration-journal`) while `karyosd` runs: if another journal is moved
@@ -599,5 +603,6 @@ and no lockfile changed after it.
 | Joint package dry run with the facade's features | the command above with `--features karyos/archive,karyos/cluster` | x86_64 Linux, clean clone | not set | Not run yet |
 | Packaged requirements and notice | the manifests in the archives of the two dry runs | the same archives | not set | Not run yet |
 | Crate names | `https://crates.io/api/v1/crates/<crate>` and `/owners` for the fourteen, anonymous, read only | crates.io, 2026-12-30 at 23:19Z | `35e17b4e` | Each of the fourteen is owned only by `joaquinbejar`, and answers 0.1.0-alpha.10 as its newest version; none has 0.1.0-alpha.11. The one version yanked is 0.1.0-alpha.4 of `karyos-driver`. Log sha256 `d8f744141e2e65671d70c6d59515fedc8b812a6b9cf5a48c05d6f0cbe58d4545` |
+| The local gate on Linux (additional) | `CHANGELOG_RELEASE=1 make -o raft-eval pre-push`, then `make raft-eval` with its data in memory (`TMPDIR` below `/dev/shm`) | Linux 7.0.0-44-generic x86_64, without a container, rustc and cargo 1.99.0, cbindgen 0.29.4 | `4da65bb1` | In two parts, because the times of `raft-eval` on the disk of this host are not usable. Exit 0 each: 381 test suites, 10279 passed, 0 failed, 99 ignored; 3787 s in all. `raft-eval`: 0 inconclusive verdicts, and no acceptance that was not shown. 11 tests did not run for a missing capability: the rows of the Linux tests and of the immutable attribute run nine of etf and the one of the attribute; `a_client_in_another_time_namespace_gets_a_reason` has not run at this head. `abi manifest: 0.1.11, 23 structs, 192 constants, 86 declarations: matches; the same as released ABI 0.1.11`; `check-frozen-backend: tests: 9 passed; the suite: 78 cases: 78 passed, 0 failed, 0 not run`. The Loom build prints two warnings for functions of `karyos-sys` that it does not use. **This is the second run.** The first one failed: the path of the temporary directory was too long for the socket of one test of `karyos-agent` (112 bytes, the limit is 107), and `make` stopped there. The second one had a shorter directory and the same head. Log sha256 `68863ffe76ea9a1b17515718a657f3a7488f72c83014ef6777ca9b55895d5e88`; of the first run `fc9cb66c9f5d14c5a0e3207a29330cafbf5d3221d12f1c939625310b0c0e3466` |
 
-`scripts/privileged-test.sh` was not run at this head.
+`scripts/privileged-test.sh` was not run at `4da65bb1`.
