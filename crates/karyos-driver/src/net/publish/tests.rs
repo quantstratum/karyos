@@ -1559,25 +1559,89 @@ fn a_group_over_an_address_of_no_interface_is_refused_by_name() {
     );
 }
 
-/// Only the error for an address that no interface has says so: a process out
-/// of descriptors is not told that its interface is unknown.
+/// The admission defaults on [`karyos_io::backend::driver::Backend`] match
+/// the host's own answers.
 #[test]
-fn only_an_address_not_available_is_unassigned() {
-    use karyos_io::sockets::ops::Errno;
+fn backend_admission_defaults_match_host() {
+    use karyos_io::backend::driver::Backend;
+    use karyos_io::sockets::OsSocket;
+    use karyos_io::sockets::backend::Sockets;
 
-    let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77));
-    let says = |errno: i32| {
-        super::unassigned_with(address, |_| {
-            Err::<(), _>(std::io::Error::from_raw_os_error(errno))
-        })
-    };
-    assert!(says(Errno::ADDRNOTAVAIL.raw()));
-    // EMFILE, the same number on Linux and macOS.
-    assert!(!says(24));
-    for other in [Errno::NOBUFS, Errno::ACCES, Errno::ADDRINUSE] {
-        assert!(!says(other.raw()), "{other:?}");
+    struct DefaultStub;
+
+    impl Backend for DefaultStub {
+        const CONTRACT: karyos_io::backend::driver::ContractVersion =
+            karyos_io::backend::driver::ContractVersion::new(1, 0);
+        type TxSeat = <Sockets<OsSocket> as Backend>::TxSeat;
+        type RxSeat = <Sockets<OsSocket> as Backend>::RxSeat;
+        type Endpoint = <Sockets<OsSocket> as Backend>::Endpoint;
+
+        fn open(
+            &mut self,
+            _request: &karyos_io::backend::driver::EndpointRequest,
+            _id: karyos_io::backend::InstanceId,
+        ) -> Result<
+            (Self::Endpoint, karyos_io::backend::driver::Seats<Self>),
+            karyos_io::backend::OpenError,
+        > {
+            unreachable!()
+        }
+
+        fn join(
+            &mut self,
+            _endpoint: &mut Self::Endpoint,
+            _tx: karyos_io::backend::driver::TxBack<Self>,
+            _rx: karyos_io::backend::driver::RxBack<Self>,
+        ) -> Result<(), karyos_io::backend::OpenError> {
+            unreachable!()
+        }
+
+        fn reset(
+            &mut self,
+            _endpoint: &mut Self::Endpoint,
+            _report: &mut karyos_io::backend::TxReport,
+        ) -> Result<karyos_io::backend::driver::Progress, karyos_io::backend::OpenError> {
+            unreachable!()
+        }
+
+        fn reopen(
+            &mut self,
+            _endpoint: &mut Self::Endpoint,
+            _request: &karyos_io::backend::driver::EndpointRequest,
+        ) -> Result<karyos_io::backend::driver::Seats<Self>, karyos_io::backend::OpenError>
+        {
+            unreachable!()
+        }
+
+        fn retire(
+            &mut self,
+            _endpoint: &mut Self::Endpoint,
+            _report: &mut karyos_io::backend::TxReport,
+        ) -> Result<karyos_io::backend::driver::Progress, karyos_io::backend::OpenError> {
+            unreachable!()
+        }
+
+        fn poll(&mut self, _now: u64) -> bool {
+            false
+        }
     }
-    assert!(!super::unassigned_with(address, |_| Ok(())));
+
+    let stub = DefaultStub;
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    assert!(stub.owns_address(ip));
+    assert_eq!(
+        stub.interface_index(ip),
+        karyos_io::sockets::path_interface::interface_index(ip)
+    );
+    assert_eq!(
+        stub.route_interface(ip),
+        karyos_io::sockets::path_interface::route_interface(ip)
+    );
+    assert_eq!(stub.etf_supported(), cfg!(target_os = "linux"));
+    // RFC 5737: no interface has it.
+    let nowhere = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77));
+    assert!(!stub.owns_address(nowhere));
+    assert_eq!(stub.interface_index(nowhere), None);
 }
 
 /// karyos#1043: a paired path whose interface address this host does not
@@ -3392,11 +3456,11 @@ fn an_etf_publication_keeps_the_queue_that_was_checked() {
         (asked == 1).then_some(7)
     };
     assert_eq!(
-        super::timed_supported(&channel, options, None, &mut once),
+        super::timed_supported_with(&channel, options, None, true, &mut once),
         Ok(Some(karyos_io::backend::EtfQueue::new(7, 3, 100_000)))
     );
     assert_eq!(
-        super::timed_supported(&channel, options, None, &mut once),
+        super::timed_supported_with(&channel, options, None, true, &mut once),
         Err(DriverError::TimedNetworkUnsupported {
             reason: crate::error::TimedNetworkUnsupported::EtfDeclarationInvalid,
         })
@@ -3433,6 +3497,174 @@ fn schedule_stream_refuses_the_etf_route() {
             karyos_client::ClientError::InvalidSchedule { .. }
         ))
     ));
+}
+
+/// karyos#1603: redundant-path and ETF admission ask the `DriverBackend`
+/// rather than opening sockets or reading `/proc` directly, so a backend
+/// with interfaces the host lacks admits them and still refuses two paths
+/// on one interface.
+#[test]
+fn backend_interface_admission_uses_the_backend_over_non_host_interfaces() {
+    use std::net::Ipv4Addr;
+
+    use karyos_client::schedule::{ScheduleOptions, TimedRoute};
+    use karyos_io::backend::driver::{Backend, EndpointRequest, Progress, RxBack, Seats, TxBack};
+    use karyos_io::backend::{EtfQueue, InstanceId, OpenError, TxReport};
+    use karyos_io::sockets::OsSocket;
+    use karyos_io::sockets::backend::Sockets;
+    use karyos_protocol::channel::EtfDeclaration;
+
+    use super::{etf_admitted, paired_sources_owned};
+
+    struct VirtualBackend(Sockets<OsSocket>);
+
+    impl Backend for VirtualBackend {
+        const CONTRACT: karyos_io::backend::driver::ContractVersion =
+            karyos_io::backend::driver::ContractVersion::new(1, 1);
+        type TxSeat = <Sockets<OsSocket> as Backend>::TxSeat;
+        type RxSeat = <Sockets<OsSocket> as Backend>::RxSeat;
+        type Endpoint = <Sockets<OsSocket> as Backend>::Endpoint;
+
+        fn open(
+            &mut self,
+            request: &EndpointRequest,
+            id: InstanceId,
+        ) -> Result<(Self::Endpoint, Seats<Self>), OpenError> {
+            let (ep, seats) = self.0.open(request, id)?;
+            Ok((
+                ep,
+                Seats {
+                    tx: seats.tx,
+                    rx: seats.rx,
+                    capabilities: seats.capabilities,
+                },
+            ))
+        }
+        fn join(
+            &mut self,
+            endpoint: &mut Self::Endpoint,
+            tx: TxBack<Self>,
+            rx: RxBack<Self>,
+        ) -> Result<(), OpenError> {
+            self.0.join(endpoint, tx, rx)
+        }
+        fn reset(
+            &mut self,
+            endpoint: &mut Self::Endpoint,
+            report: &mut TxReport,
+        ) -> Result<Progress, OpenError> {
+            self.0.reset(endpoint, report)
+        }
+        fn reopen(
+            &mut self,
+            endpoint: &mut Self::Endpoint,
+            request: &EndpointRequest,
+        ) -> Result<Seats<Self>, OpenError> {
+            let seats = self.0.reopen(endpoint, request)?;
+            Ok(Seats {
+                tx: seats.tx,
+                rx: seats.rx,
+                capabilities: seats.capabilities,
+            })
+        }
+        fn retire(
+            &mut self,
+            endpoint: &mut Self::Endpoint,
+            report: &mut TxReport,
+        ) -> Result<Progress, OpenError> {
+            self.0.retire(endpoint, report)
+        }
+        fn isolates_paths(&self) -> bool {
+            true
+        }
+        fn owns_address(&self, address: IpAddr) -> bool {
+            matches!(
+                address,
+                IpAddr::V4(ip)
+                    if ip == Ipv4Addr::new(198, 51, 100, 1)
+                        || ip == Ipv4Addr::new(198, 51, 100, 2)
+                        || ip == Ipv4Addr::new(198, 51, 100, 3)
+            )
+        }
+        fn etf_supported(&self) -> bool {
+            true
+        }
+        fn interface_index(&self, address: IpAddr) -> Option<u32> {
+            match address {
+                IpAddr::V4(ip)
+                    if ip == Ipv4Addr::new(198, 51, 100, 1)
+                        || ip == Ipv4Addr::new(198, 51, 100, 3) =>
+                {
+                    Some(10)
+                }
+                IpAddr::V4(ip) if ip == Ipv4Addr::new(198, 51, 100, 2) => Some(11),
+                _ => None,
+            }
+        }
+        fn route_interface(&self, target: IpAddr) -> Option<u32> {
+            match target {
+                IpAddr::V4(ip) if ip == Ipv4Addr::new(203, 0, 113, 1) => Some(10),
+                IpAddr::V4(ip) if ip == Ipv4Addr::new(203, 0, 113, 2) => Some(11),
+                _ => self.interface_index(target),
+            }
+        }
+    }
+
+    let backend = VirtualBackend(Sockets::default());
+    let addr1 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    let addr2 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+    let addr3 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
+    let unknown = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+
+    // 1. Multicast channel with two paths on distinct virtual interfaces.
+    let mut mc = channel(Destination::Multicast {
+        group: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 1)), 4000),
+        ttl: None,
+    });
+    mc.paths = vec![Interface::Address(addr1), Interface::Address(addr2)];
+    assert!(super::super::subscribe::paths_on_distinct_interfaces(&mc, &backend).is_ok());
+
+    // Two paths on the same virtual interface are refused.
+    mc.paths = vec![Interface::Address(addr1), Interface::Address(addr3)];
+    assert!(matches!(
+        super::super::subscribe::paths_on_distinct_interfaces(&mc, &backend),
+        Err(DriverError::UnsupportedChannel)
+    ));
+
+    // 2. Paired paths channel with two non-host source addresses.
+    let mut paired = channel(Destination::PairedPaths {
+        endpoints: vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 4000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)), 4000),
+        ],
+    });
+    paired.paths = vec![Interface::Address(addr1), Interface::Address(addr2)];
+    assert!(paired_sources_owned(&paired, &backend).is_ok());
+    assert!(
+        super::super::subscribe::paired_paths_on_distinct_interfaces(&paired, &backend).is_ok()
+    );
+
+    paired.paths = vec![Interface::Address(unknown), Interface::Address(addr2)];
+    assert!(matches!(
+        paired_sources_owned(&paired, &backend),
+        Err(DriverError::UnknownInterface { interface }) if interface == unknown
+    ));
+
+    // 3. ETF publication over a virtual interface index.
+    let mut etf_ch = channel(Destination::Unicast(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+        4000,
+    )));
+    etf_ch.interface = Some(Interface::Address(addr1));
+    etf_ch.etf = Some(EtfDeclaration {
+        delta: std::time::Duration::from_micros(50),
+        priority: 3,
+    });
+    let options = ScheduleOptions::default().with_route(TimedRoute::Etf { advance: 100_000 });
+    assert_eq!(
+        etf_admitted(&etf_ch, options, &backend),
+        Ok(Some(EtfQueue::new(10, 3, 50_000)))
+    );
 }
 
 /// karyos#1571: `publication_admission` does not return `EndpointFailed` for a

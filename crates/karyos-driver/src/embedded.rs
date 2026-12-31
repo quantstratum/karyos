@@ -1656,6 +1656,21 @@ impl<T: StreamTerms, B: Backend> std::fmt::Debug for EmbeddedDriver<T, B> {
     }
 }
 
+/// Records in the error log that a declared path entered or left a state.
+fn log_path_change(
+    diagnostics: &mut crate::diagnostics::Diagnostics,
+    counters: &mut DriverCounters,
+    change: &crate::net::PathChange,
+) {
+    let code = if change.replies {
+        crate::diagnostics::ErrorCode::PathWithoutReplies
+    } else {
+        crate::diagnostics::ErrorCode::PathControlFallback
+    };
+    let text = crate::net::RecordText::of(change);
+    diagnostics.error(counters, code, change.key(), text.as_str());
+}
+
 impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Exposes the lanes of an installed image as the lane streams of one
     /// aggregate, named by its registration (`quantstratum-docs:
@@ -6301,7 +6316,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.record_overdue_halves();
         self.record_moved_endpoints();
         self.record_paths_not_apart();
+        self.watch_path_states();
         self.record_failed_endpoints();
+        self.record_control_recoveries();
         self.record_network_end(served.1);
         served
     }
@@ -7136,6 +7153,28 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         });
     }
 
+    /// Publishes how many declared paths are in a control fallback and how many have no
+    /// replies, and records in the error log each path that entered or left one of these
+    /// states (ADR-0158 decision 8).
+    pub(crate) fn watch_path_states(&mut self) {
+        let Some(net) = &mut self.net else {
+            return;
+        };
+        let now = net.now();
+        let gauges = net.watch_path_states(now, |change| {
+            log_path_change(&mut self.diagnostics, &mut self.counters, &change);
+        });
+        if let Some(gauges) = gauges {
+            self.capabilities.set_path_states(gauges);
+        }
+    }
+
+    /// Records `change` as [`Self::watch_path_states`] does (tests).
+    #[cfg(test)]
+    pub(crate) fn record_path_change(&mut self, change: &crate::net::PathChange) {
+        log_path_change(&mut self.diagnostics, &mut self.counters, change);
+    }
+
     /// Records in the error log, once each, that a network agent failed and that
     /// the backend has nothing left to serve, when `error` says so; the second
     /// is the driver's terminal state (ADR-0145 rule 9).
@@ -7193,6 +7232,40 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 &mut self.counters,
                 crate::diagnostics::ErrorCode::EndpointFailed,
                 [u64::from(endpoint), 0],
+                &message,
+            );
+        }
+    }
+
+    /// Records in the error log how each recovery of a control endpoint ended
+    /// (ADR-0154 decision 6).
+    fn record_control_recoveries(&mut self) {
+        while let Some(outcome) = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::pop_control_outcome)
+        {
+            let (endpoint, address) = (outcome.failed.0, outcome.address);
+            let (result, message) = match outcome.result {
+                Ok(new) => (
+                    1,
+                    format!(
+                        "control endpoint {endpoint} works again at {address}, as endpoint {}",
+                        new.0
+                    ),
+                ),
+                Err(images) => (
+                    2,
+                    format!(
+                        "control endpoint {endpoint} did not come back at {address}: {images} \
+                         images ended; new ones use another port"
+                    ),
+                ),
+            };
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::ControlEndpointRecovery,
+                [u64::from(endpoint), result],
                 &message,
             );
         }

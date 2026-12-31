@@ -19,8 +19,8 @@ use crate::net::{ControlGroup, FailedEndpoint, MAX_CONTROL_GROUPS, NetworkSubscr
 pub(super) type Scripted = EmbeddedDriver<HeapTerms, Local>;
 pub(super) type Knobs = Arc<Mutex<Device>>;
 
-const STREAM: i32 = 10;
-const FAULT: OpenError = OpenError::Os {
+pub(super) const STREAM: i32 = 10;
+pub(super) const FAULT: OpenError = OpenError::Os {
     operation: "open",
     errno: 5,
 };
@@ -43,11 +43,11 @@ fn grouped(control: Option<SocketAddr>, ttl: Option<u8>) -> UdpConfig {
 }
 
 /// The channel of most tests.
-fn plain() -> UdpConfig {
+pub(super) fn plain() -> UdpConfig {
     grouped(Some(at(96, 4002)), None)
 }
 
-fn scripted(config: DriverConfig) -> (Scripted, Knobs) {
+pub(super) fn scripted(config: DriverConfig) -> (Scripted, Knobs) {
     scripted_on(Local::new(), config)
 }
 
@@ -121,7 +121,7 @@ pub(super) fn run_for<B: Backend>(driver: &mut EmbeddedDriver<HeapTerms, B>, tim
 }
 
 /// The messages of the `EndpointFailed` records.
-fn failures<B: Backend>(driver: &EmbeddedDriver<HeapTerms, B>) -> Vec<String> {
+pub(super) fn failures<B: Backend>(driver: &EmbeddedDriver<HeapTerms, B>) -> Vec<String> {
     records(driver)
         .into_iter()
         .filter(|(code, ..)| *code == ErrorCode::EndpointFailed as u32)
@@ -402,56 +402,42 @@ fn a_full_ring_does_not_open_a_second_endpoint() {
 }
 
 /// A new endpoint that fails while the receiver is still to be told of it goes on
-/// from the pause it had, that of the SOLICITs as that of a control group. The
-/// notice of the one that is gone is not sent.
+/// from the pause it had. The notice of the one that is gone is not sent.
 #[test]
 fn an_endpoint_that_fails_before_its_notice_keeps_the_pause() {
-    for solicit in [true, false] {
-        let mut channel = plain();
-        channel.interface = Some(Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
-        let (mut driver, _device) = scripted(config(ThreadingMode::Shared));
-        let _ = driver.add_network_subscription(STREAM, &channel).unwrap();
-        let _ = wait_control(&mut driver, STREAM, 0, None);
-        let net = driver.net.as_mut().unwrap();
-        let entry = &mut net.subscriptions[0];
-        let held = if solicit {
-            entry.solicit
-        } else {
-            entry.control
-        };
-        let endpoint = held.unwrap();
-        let reopen = if solicit {
-            &mut entry.solicit_reopen
-        } else {
-            &mut entry.control_reopens[0].reopen
-        };
-        // It was opened after the first pause, and the ring had no room since.
-        reopen.failed(0);
-        assert_eq!(reopen.news(held), Some(held));
-        let row = *net
-            .send_endpoints
-            .iter()
-            .find(|row| row.endpoint == endpoint)
-            .unwrap();
-        net.failed_endpoints.push(FailedEndpoint {
-            endpoint,
-            error: EndpointError::Unknown(endpoint),
-            held: Some((row.local, row.users)),
-            joined: row.groups.joined().map(|group| (row.bind, group)),
-            replaced: false,
-        });
-        net.note_failed_controls(10_000_000);
-        let entry = &net.subscriptions[0];
-        let (held, reopen) = if solicit {
-            (entry.solicit, entry.solicit_reopen)
-        } else {
-            (entry.control, entry.control_reopens[0].reopen)
-        };
-        assert_eq!(held, None, "{solicit}");
-        assert_eq!(reopen.news(None), Some(None), "{solicit}");
-        assert!(!reopen.due(29_999_999, None), "{solicit}: {reopen:?}");
-        assert!(reopen.due(30_000_000, None), "{solicit}: {reopen:?}");
-    }
+    let mut channel = plain();
+    channel.interface = Some(Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+    let (mut driver, _device) = scripted(config(ThreadingMode::Shared));
+    let _ = driver.add_network_subscription(STREAM, &channel).unwrap();
+    let _ = wait_control(&mut driver, STREAM, 0, None);
+    let net = driver.net.as_mut().unwrap();
+    let entry = &mut net.subscriptions[0];
+    let held = entry.control;
+    let endpoint = held.unwrap();
+    let reopen = &mut entry.control_reopens[0].reopen;
+    // It was opened after the first pause, and the ring had no room since.
+    reopen.failed(0);
+    assert_eq!(reopen.news(held), Some(held));
+    let row = *net
+        .send_endpoints
+        .iter()
+        .find(|row| row.endpoint == endpoint)
+        .unwrap();
+    net.failed_endpoints.push(FailedEndpoint {
+        endpoint,
+        error: EndpointError::Unknown(endpoint),
+        held: Some((row.local, row.users)),
+        joined: row.groups.joined().map(|group| (row.bind, group)),
+        key: Some((row.bind, row.purpose)),
+        replaced: false,
+    });
+    net.note_failed_controls(10_000_000);
+    let entry = &net.subscriptions[0];
+    let reopen = entry.control_reopens[0].reopen;
+    assert_eq!(entry.control, None);
+    assert_eq!(reopen.news(None), Some(None));
+    assert!(!reopen.due(29_999_999, None), "{reopen:?}");
+    assert!(reopen.due(30_000_000, None), "{reopen:?}");
 }
 
 /// Each path of a subscription has its own control endpoint, and only the one

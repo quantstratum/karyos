@@ -68,7 +68,8 @@ use std::sync::Arc;
 
 use karyos_io::backend::driver::{Backend, RxHalf, TxHalf};
 use karyos_io::backend::{
-    BackendEpoch, Budget, CompletionHandler, RxBackend, RxDatagram, RxDrop, RxHandler, TxEvent,
+    BackendEpoch, Budget, CompletionHandler, RxBackend, RxDatagram, RxDrop, RxHandler, SendError,
+    TxEvent,
 };
 use karyos_io::lanes::routes::MAX_ROUTES;
 use karyos_protocol::frame::{FRAME_ALIGNMENT, Lane};
@@ -111,6 +112,7 @@ const DATA_BUDGET: karyos_protocol::lanes::drr::Budget = karyos_protocol::lanes:
 /// which 64 can move 2048 frames in one call (karyos#1653).
 const COMPLETION_BUDGET: Budget = Budget::new(4096, 1 << 28, 64);
 
+use super::path_health::{Fault, Replies, SendFaults};
 use super::repair::{NakOutcome as NakIntake, RepairConfig};
 use super::ring::{self, Reservation, RingReceiver, RingSender};
 use super::{AgentCommand, AgentConfig, AgentError, AgentEvent, AgentKind, EndpointId, Half};
@@ -339,6 +341,16 @@ pub struct ReceiverCounters {
     pub signed_unconfigured: u64,
     /// Images closed by a verified SESSION_ABORT.
     pub images_closed_aborted: u64,
+    /// Images closed because the control endpoint they send from failed for
+    /// good and did not come back in time, with no other path left (ADR-0154
+    /// decision 6).
+    pub images_closed_control_lost: u64,
+    /// ANNOUNCEs, DATA and other triggers of a new exchange not followed while
+    /// the control endpoint is being opened again (ADR-0154 decision 7).
+    pub setups_deferred: u64,
+    /// ANNOUNCEs and ANSWERs refused because their path would send from the
+    /// lost control endpoint of an image that another path keeps.
+    pub setups_control_lost: u64,
     /// SESSION_ABORTs for no bound authenticated image, or for one already
     /// aborted: no state changed.
     pub aborts_refused: u64,
@@ -439,6 +451,9 @@ pub struct ReceiverCounters {
     pub paths_bound: u64,
     /// RTTM REQUESTs handed to the sender (RC-1).
     pub rttm_requests: u64,
+    /// Those that left later than they were due: the probes of a control
+    /// endpoint take turns (`rttm_request_rate`; ADR-0154 decision 12).
+    pub rttm_waited: u64,
     /// RTTM REQUESTs dropped with the control ring full: not submitted.
     pub ring_full_rttm: u64,
     /// RTTM REPLYs that gave a sample.
@@ -1102,6 +1117,12 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// Test only: every CHALLENGE and SOLICIT is lost on its way.
     #[cfg(test)]
     lose_requests: bool,
+    /// Test only: every RTTM REPLY is lost on its way.
+    #[cfg(test)]
+    lose_replies: bool,
+    /// Test only: the declared paths that a new control endpoint ended.
+    #[cfg(test)]
+    pub(crate) paths_moved: u64,
     /// Test only: DATA datagrams seen since the hook was set, idle
     /// heartbeats apart.
     #[cfg(test)]
@@ -1170,10 +1191,17 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// Per subscription key, the endpoint its SOLICITs leave from (plan
     /// 164), allocated at creation.
     solicit_from: Vec<(EndpointId, i32, EndpointId)>,
-    /// What each command said of the SOLICIT endpoint of a subscription key, in
-    /// the order the receiver took them (tests; karyos#1787).
-    #[cfg(test)]
-    solicit_heard: Vec<(EndpointId, i32, Option<EndpointId>)>,
+    /// The endpoints of `solicit_from` that failed for good and are not
+    /// replaced yet (ADR-0154 decision 6).
+    failed_controls: Vec<(EndpointId, control_source::Waiting)>,
+    /// Whose probe leaves next from the control endpoints.
+    probe_turns: probe_turns::ProbeTurns,
+    /// The subscription keys whose channel has two or more entries in
+    /// `paths`: each path has a control endpoint of its own (ADR-0158).
+    /// Allocated at creation.
+    declared: Vec<path_replies::Declared>,
+    /// When the conductor was last told of their replies.
+    replies_told: u64,
     /// Per subscription key, its channel's `path-skew` in ns (karyos#1056),
     /// allocated at creation: its images' skew window.
     skews: Vec<(EndpointId, i32, u64)>,
@@ -1204,6 +1232,12 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// retires the images of streams no longer subscribed (bounded by the
     /// subscription table).
     unsubscribed: bool,
+    /// A path expired or a subscription went since the last image timers: they ask
+    /// once whether each image with a lost control endpoint still has a path.
+    paths_ended: bool,
+    /// How often that was asked of an image (tests).
+    #[cfg(test)]
+    pub(super) path_checks: u64,
     /// Aliases published per endpoint.
     published: Vec<(EndpointId, Alias)>,
     /// The NAK control groups of subscriptions (RC-15): the data
@@ -1754,7 +1788,7 @@ fn post_extra_naks<T: StreamTerms>(
         .extra_due(lane, holes.get(..found).unwrap_or(&[]), now, &mut due);
     for nak in due.iter().take(count).flatten().copied() {
         let item = ControlItem::Outgoing {
-            endpoint: image.key.endpoint,
+            endpoint: image.founding_route(),
             destination: image.key.source,
             control: Control::Nak(nak),
             guard: None,
@@ -1799,7 +1833,10 @@ fn post_copies<T: StreamTerms>(
         let Some(key) = key_of(path) else {
             continue;
         };
-        if key == image.key || image.routes.get(path).is_some_and(|route| route.faulted) {
+        if key == image.key
+            || image.routes.get(path).is_some_and(|route| route.faulted)
+            || image.silent(&key, path)
+        {
             continue;
         }
         let Some(index) = copy_index(image, at, path) else {
@@ -1809,7 +1846,7 @@ fn post_copies<T: StreamTerms>(
             continue;
         };
         let item = ControlItem::Outgoing {
-            endpoint: key.endpoint,
+            endpoint: route_of(image.control, &image.later, &image.key, &key, path),
             destination: key.source,
             control: Control::Nak(nak),
             guard: Some(ItemGuard::Report(ReportGuard::take(&copy.slot))),
@@ -1900,6 +1937,11 @@ struct Chain {
     /// image verifies under that sender's `group` key only, from the floor
     /// (ADR-0129 decision 4).
     floor: Option<crate::wire_auth::SeqFloor>,
+    /// The endpoint that sent the CHALLENGE or SOLICIT it answers (ADR-0154
+    /// decision 3).
+    from: Option<EndpointId>,
+    /// That endpoint is lost: the image ends once it is there.
+    lost: bool,
     /// The machine's generation changed since the answer: no authenticated
     /// image is installed from it.
     ended: bool,
@@ -1997,6 +2039,19 @@ struct Installed<T: StreamTerms = HeapTerms> {
     /// The founding path's subscription is gone while a later path keeps
     /// the image: control goes on the later paths only (#307 review P2-3).
     founding_gone: bool,
+    /// The control endpoint that its SMs, its NAKs to the publisher and its
+    /// RTTM REQUESTs leave from, until it ends (ADR-0154); `None`: its founding
+    /// path sends from its receive endpoint.
+    control: Option<EndpointId>,
+    /// Whether `control` works (ADR-0154 decision 6).
+    source: control_source::Source,
+    /// By path index, where each later path sends from. Allocated with the image.
+    later: Vec<control_source::Route>,
+    /// A declared path established it: `control` is that of its founding path
+    /// alone (ADR-0158).
+    declared: bool,
+    /// A path of it lost its control endpoint: it ends with its last path.
+    path_lost: bool,
     /// The lane whose later-hole NAKs go first next round: rotated, so
     /// one lane cannot fill the control ring ahead of the others every
     /// round (karyos#650).
@@ -2086,6 +2141,8 @@ enum CloseReason {
     ProtocolFault,
     /// A verified SESSION_ABORT (ADR-0086, domain 3).
     Aborted,
+    /// Its control endpoint is lost, and no path is left (ADR-0154).
+    ControlLost,
 }
 
 impl From<CloseCause> for CloseReason {
@@ -2255,6 +2312,8 @@ fn window_end<T: StreamTerms>(
 struct PathProbe {
     slot: Arc<ReportSlot>,
     pending: Option<Probe>,
+    /// The replies since the path was bound (ADR-0158 decision 8).
+    replies: Replies,
 }
 
 /// The receiver id of the image at `slot` in its SMs and RTTM REQUESTs:
@@ -2353,10 +2412,27 @@ fn collect_probe(rtt: &mut RttProbes, probe: &mut PathProbe, replied: bool) {
     // A probe of an older binding generation is ignored by `rtt`.
     if let Some(pending) = probe.pending.take() {
         match report {
-            SendReport::Submitted(start) => rtt.submitted(pending, start),
+            SendReport::Submitted(start) => {
+                if rtt.generation(pending.path) == Some(pending.generation) {
+                    probe.replies.submitted(start);
+                }
+                rtt.submitted(pending, start);
+            }
             // An uncertain probe yields no sample (RC-1).
             SendReport::NotSubmitted | SendReport::Uncertain(_) => rtt.not_submitted(pending),
         }
+    }
+}
+
+/// What `error` of a control, which met `send_error`, is to the operator; `None` if it
+/// was kept back.
+fn fault(error: ControlSendError, send_error: Option<SendError>) -> Option<Fault> {
+    match (error, send_error) {
+        (ControlSendError::Withheld, _) => None,
+        (_, Some(error)) => Some(Fault::Send(error)),
+        (ControlSendError::NoBuffers, None) => Some(Fault::NoBuffers),
+        (ControlSendError::NoRoom, None) => Some(Fault::NoRoom),
+        _ => Some(Fault::Other),
     }
 }
 
@@ -2406,6 +2482,8 @@ pub struct SenderRole<T: StreamTerms = HeapTerms> {
     /// per endpoint the agent can hold (allocated at creation): a reset
     /// that reopens one at another address is noticed here.
     locals: Vec<(EndpointId, SocketAddr)>,
+    /// The controls that each endpoint could not send, for the conductor.
+    faults: SendFaults,
     pub(super) from_receiver: RingReceiver<ControlItem>,
     /// Each publication's data path: readers, channel destination, lane
     /// queues (at most `publications`, allocated at creation).
@@ -2582,6 +2660,12 @@ impl MembershipTiming {
         config.receiver_timeout = self.receiver_timeout;
         config.pause_timeout = self.pause_timeout;
         config.join_timeout = self.receiver_timeout;
+        // Every place a member has for a binding, not the default of 4: a
+        // receiver of four paths that sends from a new port has a fifth
+        // until the old one expires. Without a place the member would go
+        // if the old four expire together, while its SMs still arrive
+        // (karyos#1790).
+        config.max_paths = crate::paths::MAX_PATHS;
         config
     }
 }
@@ -2654,6 +2738,7 @@ pub(super) fn roles<T: StreamTerms>(
             keys_applied: 0,
             sessions: send,
             locals: Vec::with_capacity(config.max_endpoints),
+            faults: SendFaults::new(config.max_endpoints),
             from_receiver,
             publications: Vec::with_capacity(config.publications),
             routes,
@@ -2764,6 +2849,10 @@ pub(super) fn roles<T: StreamTerms>(
             #[cfg(test)]
             lose_requests: false,
             #[cfg(test)]
+            lose_replies: false,
+            #[cfg(test)]
+            paths_moved: 0,
+            #[cfg(test)]
             repeat_data_from: None,
             #[cfg(test)]
             drop_tail: None,
@@ -2800,8 +2889,14 @@ pub(super) fn roles<T: StreamTerms>(
             group_start: 0,
             identities: Vec::with_capacity(config.subscriptions),
             solicit_from: Vec::with_capacity(config.subscriptions),
-            #[cfg(test)]
-            solicit_heard: Vec::new(),
+            failed_controls: Vec::with_capacity(config.subscriptions),
+            probe_turns: probe_turns::ProbeTurns::new(
+                config.rtt.rttm_request_rate,
+                config.sessions.max_images,
+                usize::from(config.sessions.max_paths),
+            ),
+            declared: Vec::with_capacity(config.subscriptions),
+            replies_told: 0,
             skews: Vec::with_capacity(config.subscriptions),
             registering: Vec::with_capacity(config.subscriptions),
             register_seqs: Vec::with_capacity(config.subscriptions),
@@ -2810,6 +2905,9 @@ pub(super) fn roles<T: StreamTerms>(
             conflated: Vec::with_capacity(config.subscriptions),
             barrier_ack_timeout: config.barrier_ack_timeout,
             unsubscribed: false,
+            paths_ended: false,
+            #[cfg(test)]
+            path_checks: 0,
             published: Vec::with_capacity(config.subscriptions),
             max_entries: config.subscriptions,
             rsp_destinations,
@@ -2993,6 +3091,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 identity,
                 conflated,
                 solicit_from,
+                declared_paths,
                 register_at,
                 path_skew,
             } => {
@@ -3031,10 +3130,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
                             self.conflated.push((endpoint, stream_id, lane));
                         }
                         // And the endpoint its SOLICITs leave from.
-                        #[cfg(test)]
-                        self.solicit_heard.push((endpoint, stream_id, solicit_from));
                         if let Some(from) = solicit_from {
                             self.solicit_from.push((endpoint, stream_id, from));
+                        }
+                        if let Some(cells) = declared_paths {
+                            let of = (endpoint, stream_id);
+                            self.declared.push(path_replies::Declared::new(of, cells));
                         }
                         // And its channel's skew window.
                         if let Some(skew) = path_skew {
@@ -3095,12 +3196,16 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
                     self.solicit_from
                         .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
+                    self.declared
+                        .retain(|held| held.of != (endpoint, stream_id));
+                    self.forget_controls();
                     self.skews
                         .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
                     self.registering
                         .retain(|key| (key.endpoint, key.stream_id) != (endpoint, stream_id));
                     self.sessions.withdraw_solicits_of(endpoint, stream_id);
                     self.unsubscribed = true;
+                    self.paths_ended = true;
                 }
                 if let Some(index) = self
                     .groups
@@ -3285,19 +3390,23 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 }
                 None
             }
-            AgentCommand::SetSolicitEndpoint {
+            AgentCommand::ControlEndpoint {
+                reply,
+                failed,
+                news,
+            } => self.control_endpoint(failed, news).map(|images| {
+                let lost = AgentEvent::ControlPathsLost { failed, images };
+                (reply, lost)
+            }),
+            AgentCommand::PathControl {
                 endpoint,
                 stream_id,
-                solicit_from,
+                control,
+                ends,
+                waits,
                 ..
             } => {
-                #[cfg(test)]
-                self.solicit_heard.push((endpoint, stream_id, solicit_from));
-                self.solicit_from
-                    .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
-                if let Some(from) = solicit_from {
-                    self.solicit_from.push((endpoint, stream_id, from));
-                }
+                self.path_control((endpoint, stream_id), control, (ends, waits));
                 None
             }
             AgentCommand::ReplaceControlGroup {
@@ -4723,6 +4832,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             .map(|_| PathProbe {
                 slot: Arc::new(ReportSlot::default()),
                 pending: None,
+                replies: Replies::default(),
             })
             .collect();
         // Its repair state, allocated here: reliability is the
@@ -4938,6 +5048,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
             intake.forget(|resend| resend.binds(key));
             let _ = intake.reserve(key.source, now);
         }
+        let (control, declared) = self.established_control(&key, chain.from);
+        let source = self.source_of(control, chain.lost);
+        let closing = (source == control_source::Source::Lost).then_some(CloseReason::ControlLost);
         self.images.push(Installed {
             slot: installed,
             owner,
@@ -4964,7 +5077,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             loss,
             skip,
             naks,
-            closing: None,
+            closing,
             cells: None,
             gate,
             tail_since: [None; 4],
@@ -4980,7 +5093,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
             routes: vec![CopyRoute::default(); paths],
             anchored: [None; 4],
             uncertain_at: [None; 4],
-            founding_gone: false,
+            founding_gone: source != control_source::Source::Up,
+            control,
+            source,
+            later: vec![control_source::Route::default(); paths],
+            declared,
+            path_lost: source == control_source::Source::Lost,
             extra_lane: 0,
             control_group,
             path_groups: vec![None; paths],
@@ -5013,8 +5131,15 @@ impl<T: StreamTerms> ReceiverRole<T> {
             Refill::Drew => self.count(|c| &mut c.nak_delay_draws),
             Refill::Failed => self.count(|c| &mut c.nak_delay_refill_failures),
         }
+        let paths_ended = std::mem::take(&mut self.paths_ended);
         let mut index = 0usize;
-        while let Some(image) = self.images.get(index) {
+        while index < self.images.len() {
+            if paths_ended {
+                let _ = self.end_without_path(index);
+            }
+            let Some(image) = self.images.get(index) else {
+                break;
+            };
             // An image stays while any of its bound paths' endpoints still
             // subscribes its stream (RP-2: removing one path's subscription
             // does not retire an image another path keeps).
@@ -5043,7 +5168,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             // subscription went: its control goes on the live paths only,
             // never to the released founding endpoint (#307 review P2-3).
             if let Some(image) = self.images.get_mut(index) {
-                image.founding_gone = !founding;
+                image.founding_gone = !founding || image.source != control_source::Source::Up;
             }
             if unsubscribed || age_ns(now, evidence) >= self.liveness_timeout {
                 let image = self.images.swap_remove(index);
@@ -5059,6 +5184,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                     CloseReason::CannotResume => |c| &mut c.images_closed_cannot_resume,
                     CloseReason::ProtocolFault => |c| &mut c.images_closed_protocol_fault,
                     CloseReason::Aborted => |c| &mut c.images_closed_aborted,
+                    CloseReason::ControlLost => |c| &mut c.images_closed_control_lost,
                 };
                 self.count(field);
                 let image = self.images.swap_remove(index);
@@ -5110,9 +5236,13 @@ impl<T: StreamTerms> ReceiverRole<T> {
                     .and_then(|lane| image.owner.consumption(lane))
                     .unwrap_or(0);
             }
+            // None is due while no path of it can send one: the next is due
+            // when its control endpoint is back.
+            let sends = self.sends(index);
             let due = self
                 .images
                 .get_mut(index)
+                .filter(|_| sends)
                 .and_then(|image| image.schedule.due(now, &consumption));
             if let Some(due) = due {
                 self.send_sm(index, &due, now);
@@ -5129,6 +5259,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 .ok_or(overflow.clone())?;
             index = index.checked_add(1).ok_or(overflow.clone())?;
         }
+        work = work
+            .checked_add(self.probe_in_turn(now)?)
+            .ok_or(overflow.clone())?;
+        self.tell_replies(now);
         // This step's draws from an empty pool, reported in this step.
         let (empty, overflowed) = self.delays.take_empty();
         match self.counters.nak_delay_empty.checked_add(empty) {
@@ -5167,13 +5301,14 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 let Some(key) = sessions.paths().key(image.slot, path) else {
                     continue;
                 };
+                let (endpoint, silent) = (image.route(&key, path), image.silent(&key, path));
                 let Some(route) = image.routes.get_mut(path) else {
                     continue;
                 };
-                if key == image.key || !route.faulted || !due_at(route.reset_requested) {
+                if key == image.key || !route.faulted || !due_at(route.reset_requested) || silent {
                     continue;
                 }
-                if post(key.endpoint, None) {
+                if post(endpoint, None) {
                     route.reset_requested = Some(cycle);
                     tally(counters, |c| &mut c.reset_requests);
                 } else {
@@ -5193,7 +5328,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             if !due {
                 continue;
             }
-            if post(image.key.endpoint, None) {
+            if post(image.founding_route(), None) {
                 image.reset_requested = Some(cycle);
                 tally(counters, |c| &mut c.reset_requests);
             } else {
@@ -5247,14 +5382,16 @@ impl<T: StreamTerms> ReceiverRole<T> {
             None => {}
         }
         for image in &mut self.images {
-            if image.key.endpoint == endpoint {
+            if image.founding_route() == endpoint {
                 image.loss.uncertain_resolved();
                 image.reset_requested = None;
             }
             // The later routes on that endpoint resolve too.
             for (path, route) in image.routes.iter_mut().enumerate() {
                 let key = self.sessions.paths().key(image.slot, path);
-                if key.is_some_and(|key| key.endpoint == endpoint) {
+                if key.is_some_and(|key| {
+                    route_of(image.control, &image.later, &image.key, &key, path) == endpoint
+                }) {
                     *route = CopyRoute::default();
                 }
             }
@@ -5342,6 +5479,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             if copies_busy(image, at) {
                 continue;
             }
+            let founding_route = image.founding_route();
             let Some(report) = image.naks.get_mut(at) else {
                 continue;
             };
@@ -5383,7 +5521,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 continue;
             }
             let item = ControlItem::Outgoing {
-                endpoint: image.key.endpoint,
+                endpoint: founding_route,
                 destination: image.key.source,
                 control: Control::Nak(nak),
                 guard: Some(ItemGuard::Report(ReportGuard::take(&report.slot))),
@@ -5562,47 +5700,25 @@ impl<T: StreamTerms> ReceiverRole<T> {
         if image.rtt.refill_ids() {
             tally(counters, |c| &mut c.rttm_id_draws);
         }
-        let receiver = image.receiver();
         let mut sent = 0u32;
-        for (path, probe) in image.probes.iter_mut().enumerate() {
+        for path in 0..image.probes.len() {
+            let Some(probe) = image.probes.get_mut(path) else {
+                break;
+            };
             collect_probe(&mut image.rtt, probe, false);
+            let busy = probe.slot.busy();
             let Some(key) = sessions.paths().key(image.slot, path) else {
                 continue;
             };
-            if probe.slot.busy() {
+            let endpoint = image.route(&key, path);
+            if busy || endpoint != key.endpoint {
                 continue;
             }
-            let Some(due) = image.rtt.due(path, now) else {
+            let Some(item) = probe_turns::request(image, (&key, path), endpoint, now) else {
                 continue;
             };
-            probe.pending = Some(due);
-            let item = ControlItem::Outgoing {
-                endpoint: key.endpoint,
-                destination: key.source,
-                control: Control::Rttm(Rttm {
-                    alias: image.key.alias,
-                    identity: image.identity,
-                    receiver,
-                    probe_id: due.probe_id,
-                    kind: RttmKind::Request,
-                }),
-                guard: Some(ItemGuard::Report(ReportGuard::take(&probe.slot))),
-                seal: image
-                    .auth
-                    .as_deref()
-                    .map(ImageAuth::sealer)
-                    .or_else(|| image.enc_seal.clone()),
-            };
-            // A dropped item drops its guard: reported not submitted.
-            match to_sender.try_post(item) {
-                Ok(()) => {
-                    tally(counters, |c| &mut c.rttm_requests);
-                    sent = sent
-                        .checked_add(1)
-                        .ok_or(AgentError::CountOverflow(AgentKind::Receiver))?;
-                }
-                Err(_) => tally(counters, |c| &mut c.ring_full_rttm),
-            }
+            let posted = to_sender.try_post(item).is_ok();
+            sent = probe_turns::count_request(counters, posted, sent)?;
         }
         Ok(sent)
     }
@@ -5709,7 +5825,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 return;
             };
             let item = ControlItem::Outgoing {
-                endpoint: image.key.endpoint,
+                endpoint: image.founding_route(),
                 destination: image.key.source,
                 control: Control::Status(status),
                 guard: Some(ItemGuard::Sm(SmGuard::take(&image.sm))),
@@ -5747,8 +5863,15 @@ impl<T: StreamTerms> ReceiverRole<T> {
             if key == founding {
                 continue;
             }
+            let Some(image) = self.images.get(index) else {
+                return;
+            };
+            if image.silent(&key, path) {
+                continue;
+            }
+            let endpoint = image.route(&key, path);
             let copy = ControlItem::Outgoing {
-                endpoint: key.endpoint,
+                endpoint,
                 destination: key.source,
                 control: Control::Status(status),
                 guard: None,
@@ -5815,6 +5938,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
             // A path bound again starts from `rtt_initial`; a report
             // of the lost binding's probe no longer matches.
             image.rtt.rebind(path);
+            if let Some(probe) = image.probes.get_mut(path) {
+                probe.replies = Replies::default();
+            }
             // A path bound again starts with a clean route (#310 review).
             if let Some(route) = image.routes.get_mut(path) {
                 *route = CopyRoute::default();
@@ -5841,8 +5967,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
         // the terms it was lost in (RP-6). The term is the contiguous
         // prefix's, deliberately: frames above a hole put the cut at the
         // hole, which charges the lost path less, never more.
-        let images = &mut self.images;
+        let (images, paths_ended) = (&mut self.images, &mut self.paths_ended);
         let mut work = self.sessions.timers_with(now, |slot, path, _| {
+            *paths_ended = true;
             Self::mark_path_lost(images, slot, path)
         });
         self.cycle = self.cycle.checked_add(1).ok_or(overflow.clone())?;
@@ -6043,6 +6170,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 continue;
             }
             let from = intake.solicit_endpoint(&key);
+            let from = intake.role.sessions.leaves_from(&key, from);
             if intake.challenge_from(from, key.source, Control::Solicit(solicit)) {
                 self.sessions.solicit_retried(&key, now);
                 sent = sent.saturating_add(1);
@@ -6458,6 +6586,10 @@ impl<T: StreamTerms> Intake<'_, T> {
     /// zero-duration one takes none and changes nothing but counters
     /// ([`crate::rtt::RttProbes::take_reply`]).
     fn rttm_reply(&mut self, source: SocketAddr, rttm: &Rttm) -> bool {
+        #[cfg(test)]
+        if self.role.lose_replies {
+            return false;
+        }
         let key = BindingKey {
             endpoint: self.endpoint,
             source,
@@ -6508,6 +6640,11 @@ impl<T: StreamTerms> Intake<'_, T> {
             .rtt
             .generation(path)
             .and_then(|generation| image.rtt.take_reply(path, generation, rttm.probe_id, seen));
+        if taken.is_some()
+            && let Some(probe) = image.probes.get_mut(path)
+        {
+            probe.replies.answered(seen);
+        }
         match taken {
             Some(ReplyOutcome::Sample(_)) => self.role.count(|c| &mut c.rttm_samples),
             Some(ReplyOutcome::Ignored) | None => self.role.count(|c| &mut c.rttm_replies_ignored),
@@ -6935,14 +7072,18 @@ impl<T: StreamTerms> Intake<'_, T> {
         self.challenge_from(endpoint, source, control)
     }
 
-    /// The endpoint `key`'s SOLICITs leave from: its subscription's
-    /// unicast control endpoint (plan 164), or the key's own endpoint.
+    /// The endpoint `key`'s next CHALLENGE or SOLICIT leaves from: its
+    /// subscription's unicast control endpoint (plan 164), which for a declared
+    /// path is that of the path (ADR-0158), or the key's own endpoint.
     fn solicit_endpoint(&self, key: &BindingKey) -> EndpointId {
         self.role
             .solicit_from
             .iter()
             .find(|(held, stream, _)| (*held, *stream) == (key.endpoint, key.alias.stream_id))
-            .map_or(key.endpoint, |(.., from)| *from)
+            .map(|(.., from)| *from)
+            // One that failed and has no successor yet serves nobody.
+            .filter(|from| self.role.failed_controls.iter().all(|(at, _)| at != from))
+            .unwrap_or(key.endpoint)
     }
 
     /// Which boot id a CHALLENGE or SOLICIT for `key` names, for the
@@ -7345,7 +7486,7 @@ impl<T: StreamTerms> Intake<'_, T> {
             self.role.count(|c| &mut c.unanswerable_source);
             return;
         }
-        if self.of_another_receiver(&key, None) {
+        if self.of_another_receiver(&key, None) || self.role.holds_back(&key, None) {
             return;
         }
         // §7.4 first, charging nothing: DATA arrives at line rate, and a
@@ -7391,6 +7532,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                 .solicit_with(key, self.now, &mut role.nonces, own)
         {
             let from = self.solicit_endpoint(&key);
+            let from = self.role.sessions.leaves_from(&key, from);
             if self.challenge_from(from, key.source, Control::Solicit(solicit)) {
                 self.role.sessions.solicit_sent();
                 self.keep_asked(&key, None, solicit.challenge.receiver_boot_id);
@@ -7553,6 +7695,9 @@ impl<T: StreamTerms> Intake<'_, T> {
                 if self.of_another_receiver(&key, Some(&announce.identity)) {
                     return;
                 }
+                if self.role.holds_back(&key, Some(&announce.identity)) {
+                    return;
+                }
                 let Some(own) = self.boot_id_for(&key, Some(&announce.identity)) else {
                     return;
                 };
@@ -7592,6 +7737,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                     // they would be one source to the publisher's
                     // `setup_answer_rate` (ADR-0096; karyos#1067).
                     let from = self.solicit_endpoint(&key);
+                    let from = self.role.sessions.leaves_from(&key, from);
                     // Counted only once handed to the sender: a refused
                     // one (§7.3, §7.4, a full ring) sent nothing.
                     if self.challenge_from(from, source, Control::Challenge(challenge))
@@ -7662,6 +7808,14 @@ impl<T: StreamTerms> Intake<'_, T> {
                     }
                     return;
                 }
+                if self.role.joins_a_lost_control(&key, &answer.identity) {
+                    // The request it answers has its end, and the next one
+                    // waits: DATA of that publication asks again and again.
+                    self.role
+                        .sessions
+                        .refuse_solicited(&key, &answer.challenge, now);
+                    return;
+                }
                 // A SOLICIT names no publication. If the boot id it asked
                 // with is kept for another one than answers, the window
                 // ends, and the next one has its own.
@@ -7692,6 +7846,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                     None
                 };
                 let mut admit_failed = false;
+                let left_from = self.role.sessions.left_from(&key);
                 let images = &mut self.role.images;
                 let outcome = self.role.sessions.answer_with(
                     key,
@@ -7776,6 +7931,8 @@ impl<T: StreamTerms> Intake<'_, T> {
                         nonce,
                         enc,
                         floor: self.role.pending_floor.take(),
+                        from: self.role.sessions.answered_from(slot),
+                        lost: false,
                         ended: false,
                     });
                     // The conductor gone: the driver is stopping.
@@ -7809,6 +7966,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                             (*held, *stream) == (endpoint, answer.alias.stream_id)
                         })
                         .map(|(_, _, control, group)| (*control, *group));
+                    self.role.path_routed(&key, left_from, (image, path));
                     let joins = self.role.sessions.paths().joins(image, path);
                     if let (Some(joins), Some(installed)) = (
                         joins,
@@ -8433,6 +8591,12 @@ impl<T: StreamTerms> Intake<'_, T> {
             Some(Err(control)) => self.named_by_in(index, source, control),
             _ => Named::Nothing,
         };
+        // A reply is refused by its endpoint before its sequence is recorded:
+        // the same reply is then taken where it belongs.
+        if let (Some(Err(control)), Named::Refused) = (accepted, named) {
+            self.control_at(source, control, named);
+            return;
+        }
         let accepted = accepted.filter(|_| !elsewhere || matches!(named, Named::One(_)));
         let Some(accepted) = accepted else {
             self.reject(index, AuthReason::Inner);
@@ -9138,6 +9302,18 @@ impl<T: StreamTerms> SenderRole<T> {
         {
             auth.abort_guard = guard_id;
         }
+    }
+
+    /// Where the SMs of each binding come from, sorted (tests).
+    #[cfg(test)]
+    pub(super) fn sm_sources(&self) -> Vec<Option<SocketAddr>> {
+        let mut sources: Vec<_> = self
+            .bindings
+            .iter()
+            .map(|binding| binding.sm_source)
+            .collect();
+        sources.sort();
+        sources
     }
 
     /// Drops the bindings of `alias` on `endpoint`, as if no receiver were
@@ -11131,6 +11307,15 @@ impl<T: StreamTerms> SenderRole<T> {
         };
         let result = slot.routes.send_raw_asked(tx, destination, bytes, asked);
         tell_doubt(&mut self.publications, endpoint, &mut slot.routes);
+        let send_error = slot.routes.take_send_error();
+        if let Some(fault) = result
+            .as_ref()
+            .err()
+            .and_then(|error| fault(*error, send_error))
+        {
+            let holds = |id| halves.iter().any(|(held, _)| *held == id);
+            self.faults.note(endpoint, fault, holds);
+        }
         match result {
             Err(ControlSendError::Withheld) => Sent::NotSubmitted,
             Ok(()) => {
@@ -11200,6 +11385,11 @@ impl<T: StreamTerms> SenderRole<T> {
     /// The key fence shared by both roles, for the conductor (H8 R3-1).
     pub(crate) fn key_fence(&self) -> Arc<crate::wire_auth::KeyGeneration> {
         Arc::clone(&self.key_generation)
+    }
+
+    /// The controls that each endpoint could not send, shared with the conductor.
+    pub(crate) fn send_faults(&self) -> SendFaults {
+        self.faults.clone()
     }
 
     fn publication_auth_index(&self, endpoint: EndpointId, alias: Alias) -> Option<usize> {
@@ -11720,6 +11910,15 @@ impl<T: StreamTerms> SenderRole<T> {
             }
         };
         tell_doubt(&mut self.publications, endpoint, &mut slot.routes);
+        let send_error = slot.routes.take_send_error();
+        if let Some(fault) = result
+            .as_ref()
+            .err()
+            .and_then(|error| fault(*error, send_error))
+        {
+            let holds = |id| halves.iter().any(|(held, _)| *held == id);
+            self.faults.note(endpoint, fault, holds);
+        }
         match result {
             Err(ControlSendError::Withheld) => Sent::NotSubmitted,
             Ok(false) => {
@@ -14825,9 +15024,12 @@ fn lost_from_start() -> Vec<u32> {
 }
 
 mod bind_auth;
+mod control_source;
 mod ending;
 mod group_identity;
 mod path_intake;
+mod path_replies;
+mod probe_turns;
 pub(crate) mod publish_auth;
 pub(crate) mod publish_enc;
 pub(crate) mod receive_auth;
@@ -14836,6 +15038,7 @@ mod replies;
 mod short_room;
 mod turns;
 
+use control_source::route_of;
 use replies::Named;
 use short_room::{Kind, Pass, ShortRoom};
 

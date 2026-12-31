@@ -553,6 +553,7 @@ fn subscribe_dynamic_stream(
         identity,
         conflated: None,
         solicit_from: None,
+        declared_paths: None,
         register_at: Some((control, status.clone())),
         path_skew: None,
     });
@@ -2644,6 +2645,7 @@ fn a_registration_never_replaces_another_of_its_receiver() {
             identity: receiver_42(),
             conflated: None,
             solicit_from: None,
+            declared_paths: None,
             register_at: Some((control, std::sync::Arc::default())),
             path_skew: None,
         });

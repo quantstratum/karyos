@@ -76,7 +76,7 @@ mod contract;
 mod counters;
 
 use std::net::SocketAddr;
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::time::Duration;
 
 pub use capabilities::{
@@ -348,33 +348,149 @@ pub trait Backend: 'static {
     /// during the life of the value.
     ///
     /// `true` does not make the driver take the backend's word for the
-    /// addresses. It asks the operating system, and so refuses a channel whose
-    /// address only the backend knows (karyos#1603):
+    /// addresses of a channel. Before it adds one with more than one path, it asks
+    /// the backend for the interfaces ([`interface_index`](Self::interface_index),
+    /// [`route_interface`](Self::route_interface)) and compares them:
     ///
-    /// - **On Linux**, for a multicast channel in IPv4 with more than one path: each
-    ///   path has an address of a known interface, and no two addresses share one.
-    /// - **On Linux**, for a publication with a destination for each path: the route
-    ///   to each destination leaves through the interface that has the address of its
-    ///   path, and no two leave through the same. IPv6 is refused.
-    /// - **On Linux**, for an `etf` declaration: which interface has its address.
-    ///   Elsewhere the driver refuses the declaration.
-    /// - **On every system**, for a publication with a destination for each path: an
-    ///   address that no interface of the host has is refused.
+    /// - For a multicast channel in IPv4: no two addresses of its paths are on one
+    ///   interface. The unspecified address is on the one over which a datagram to
+    ///   the group leaves.
+    /// - For a publication with a destination for each path: the route to each
+    ///   destination leaves through the interface that has the address of its path,
+    ///   and no two leave through the same. For IPv6 there is no such comparison:
+    ///   on Linux such a channel is refused. The backend also has to have each
+    ///   address ([`owns_address`](Self::owns_address)).
     ///
-    /// Where the driver is not on Linux it makes none of these other checks.
+    /// On Linux an interface that is not known refuses the channel. On another
+    /// system it does not: what is not known is left out of the comparison.
+    ///
+    /// **Since contract 1.1** these questions go to the backend. In 1.0 the driver
+    /// put them to the operating system. The defaults of the three methods do so
+    /// too: a backend that does not implement them, whatever its addresses, keeps
+    /// what it had in 1.0. One that wants its channels admitted by its own interfaces
+    /// implements all three.
     ///
     /// On every system, a backend that says `true` names the interface of an endpoint
     /// for groups in [`CapabilitySnapshot::interface`], also after a reset. That text
     /// says for which requests, what holds if the backend cannot find it, and what the
     /// driver does today with redundant paths to a group that it cannot tell apart,
     /// which is no promise. For a destination for each path there is no such
-    /// comparison. Off Linux `true` alone vouches for those.
-    ///
-    /// A later minor of the contract can put these questions to the backend. For one
-    /// that does not answer them, this stays.
+    /// comparison of open endpoints.
     #[must_use]
     fn isolates_paths(&self) -> bool {
         false
+    }
+
+    /// Whether an interface of this backend has `address`. Since contract 1.1.
+    ///
+    /// `false` says that none has it. A backend that cannot find out answers
+    /// `true`. The driver asks when it adds a publication with a destination for each
+    /// path, and refuses it on every system when no interface has one of the
+    /// addresses. For another channel whose paths it refuses it can ask too, to name
+    /// the address in the error. It does not ask about the unspecified address.
+    ///
+    /// The default asks the operating system with a bind: only the error
+    /// `EADDRNOTAVAIL` is a `false`.
+    #[must_use]
+    fn owns_address(&self, address: std::net::IpAddr) -> bool {
+        crate::sockets::ops::owns_address_with(address, std::net::UdpSocket::bind)
+    }
+
+    /// The number of the interface that has `address`. Since contract 1.1.
+    ///
+    /// The backend chooses the numbers: one for all addresses of an interface,
+    /// another one for each other interface, and never 0. They are the same in
+    /// [`route_interface`](Self::route_interface) and in
+    /// [`CapabilitySnapshot::interface`]. If several interfaces have the address, the
+    /// answer is the one that an endpoint there would take now. `None` says that no
+    /// interface has it, or that the backend does not know which. An address can
+    /// move, so the answer is for now.
+    ///
+    /// The driver asks when it adds a channel with redundant paths
+    /// ([`isolates_paths`](Self::isolates_paths)), and for the address of an `etf`
+    /// declaration: that number comes back in
+    /// [`EtfQueue::interface`](super::EtfQueue::interface), and without one the
+    /// declaration is refused. It does not ask about the unspecified address.
+    ///
+    /// The default gives the index of the operating system on Linux, and `None`
+    /// elsewhere.
+    #[must_use]
+    fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
+        crate::sockets::path_interface::interface_index(address)
+    }
+
+    /// Whether the interface with the number `interface` still exists and has
+    /// `address`, whatever others have it too; `None` if the backend cannot find out.
+    /// Since contract 1.1.
+    ///
+    /// The numbers are those of [`interface_index`](Self::interface_index). For the
+    /// unspecified address the question is only whether the interface exists.
+    ///
+    /// On the thread of the conductor the driver asks this about the open endpoints of the
+    /// paths of a multicast channel that declares two or more, with the interface that the
+    /// endpoint reported ([`CapabilitySnapshot::interface`]) and the address that the
+    /// channel gives it: once a second for each, one in a duty cycle, for IPv4 alone. At
+    /// [`OnInterface::No`] it resets the endpoint, whose [`reopen`](Self::reopen) then finds
+    /// the interface of now, or fails until there is one. At [`OnInterface::Nowhere`] it
+    /// resets nothing, and shows that the path has no address. At `None` it does nothing.
+    /// So the answer must be quick, must not allocate, and must be [`OnInterface::Yes`] or
+    /// `None` for the interface that a reopen takes.
+    ///
+    /// The default is `None`: a membership that ends with its interface then comes back
+    /// only when something else resets the endpoint.
+    #[must_use]
+    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<OnInterface> {
+        let _ = (interface, address);
+        None
+    }
+
+    /// Whether the interface with the number `interface` has an address for an endpoint that
+    /// is opened on it and names none ([`EndpointRequest::device`] with an unspecified
+    /// `local`). Since contract 1.1.
+    ///
+    /// The numbers are those of [`interface_index`](Self::interface_index). `Some(false)`
+    /// says that such an open is refused now, `None` that the backend does not know.
+    ///
+    /// On the thread of the conductor the driver asks this for a path of a multicast channel
+    /// that names no address: before the path is added, and while it waits for an address, at
+    /// most one path in a duty cycle and each at most once in 10 ms, less often the longer it
+    /// waits. So the answer must be quick and must not allocate. At `None` the driver finds
+    /// out by the open, if its endpoint table has a place for one.
+    ///
+    /// The default is `None`.
+    #[must_use]
+    fn has_address(&self, interface: u32) -> Option<bool> {
+        let _ = interface;
+        None
+    }
+
+    /// The number of the interface over which a datagram to `target`, an address or a
+    /// group, leaves now if nothing else chooses one. Since contract 1.1.
+    ///
+    /// The numbers are those of [`interface_index`](Self::interface_index). `None`
+    /// says that there is no route, or that the backend does not know it. Today the
+    /// driver asks for IPv4 alone, when it adds a channel with redundant paths
+    /// ([`isolates_paths`](Self::isolates_paths)).
+    ///
+    /// The default reads the main routing table on Linux, for IPv4, and gives `None`
+    /// elsewhere.
+    #[must_use]
+    fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {
+        crate::sockets::path_interface::route_interface(target)
+    }
+
+    /// Whether this backend can open an endpoint for the `etf` route
+    /// ([`EndpointRequest::etf_route`]). Since contract 1.1.
+    ///
+    /// With `false` the driver refuses a publication with that route before it opens
+    /// anything. `true` is no promise that an open succeeds: a backend that does not
+    /// serve the route refuses the request, as in contract 1.0.
+    ///
+    /// The default is `true` on Linux and `false` elsewhere, which is what the driver
+    /// took for every backend in 1.0.
+    #[must_use]
+    fn etf_supported(&self) -> bool {
+        cfg!(target_os = "linux")
     }
 
     /// Whether the driver can bound when the halves expose a datagram, which a
@@ -549,6 +665,17 @@ pub struct Seats<B: Backend + ?Sized> {
     pub capabilities: CapabilitySnapshot,
 }
 
+/// Where an address is now, seen from one interface ([`Backend::on_interface`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnInterface {
+    /// The interface exists and has it, whatever others have it too.
+    Yes,
+    /// The interface does not exist, or another one has the address and it has not.
+    No,
+    /// The interface exists, and no interface has the address.
+    Nowhere,
+}
+
 /// How far one call of [`Backend::reset`] or [`Backend::retire`] came.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -603,6 +730,29 @@ pub struct EndpointRequest {
     /// The endpoint carries timed queues (ADR-0109). Unicast only: a request with
     /// `multicast` or `group_tx` too is refused.
     pub etf_route: bool,
+    /// The interface that the endpoint is bound to (ADR-0158), by the number of
+    /// [`Backend::interface_index`]. Since contract 1.1.
+    ///
+    /// Every datagram leaves over it, whatever the routing tables say, and only what
+    /// arrives on it is received. If it is lost, sends fail or nothing leaves; none
+    /// takes another interface. For unicast endpoints: a request with `multicast`,
+    /// `group_tx` or `etf_route` too is refused.
+    ///
+    /// - An unspecified IPv4 [`local`](Self::local) asks for an address of this
+    ///   interface. The backend chooses it in the same open, and
+    ///   [`CapabilitySnapshot::local`] names it. The request is refused if there is
+    ///   none, as [`OpenError::InvalidConfig`] with the field `device` and the number
+    ///   of the interface, and for the unspecified IPv6 address.
+    /// - [`Capability::DeviceBinding`](super::Capability::DeviceBinding) says what
+    ///   became of it. `Active`: bound. A backend, or a host, that cannot bind, or that
+    ///   refuses it for lack of a right, opens the endpoint with the address alone and
+    ///   says `Fallback` with the reason. The routing tables then choose the interface.
+    /// - An interface that does not exist is no reason for that: the open fails.
+    /// - A backend that does not know this field opens without it and leaves the
+    ///   capability `NotRequested`. The driver takes that as not bound.
+    ///
+    /// A reopen binds again, to the interface that has this number then.
+    pub device: Option<NonZeroU32>,
     /// TX slots. A new endpoint can begin with fewer free ones, as [`Backend`]
     /// says. The table sizes stay the same over a reopen.
     pub tx_slots: NonZeroU16,
@@ -625,6 +775,7 @@ impl EndpointRequest {
             multicast: None,
             group_tx: None,
             etf_route: false,
+            device: None,
             tx_slots: DEFAULT_TX_SLOTS,
             max_queues: DEFAULT_MAX_QUEUES,
             max_routes: DEFAULT_MAX_ROUTES,

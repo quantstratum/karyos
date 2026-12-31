@@ -314,6 +314,17 @@ fn configure(
         Some(asked) => Some((group_interface(config.local)?, asked)),
         None => None,
     };
+    // The declared fallback: the address alone. Without one there is nothing to use.
+    let device_binding = match config.device {
+        Some(device) if config.local.ip().is_unspecified() => {
+            return Err(OpenError::InvalidConfig {
+                field: "device",
+                value: u64::from(device.get()),
+            });
+        }
+        Some(_) => CapabilityState::Fallback(Reason::Platform),
+        None => CapabilityState::NotRequested,
+    };
     let socket = retry_intr(|| UdpSocket::bind(config.local))
         .map_err(|error| bind_failure(config, error))?;
     retry_intr(|| socket.set_nonblocking(true)).map_err(os("ioctl FIONBIO"))?;
@@ -343,6 +354,7 @@ fn configure(
     let probes = SocketProbes {
         local,
         interface,
+        device_binding,
         dont_fragment: LIBRARY_API,
         // macOS has no `sendmmsg`: single sends, the declared fallback.
         tx_batch: CapabilityState::Fallback(Reason::Platform),

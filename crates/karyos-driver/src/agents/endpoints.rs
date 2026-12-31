@@ -22,7 +22,8 @@
 //!   an error of its socket, asks for one too ([`AgentEvent::HalfFailed`],
 //!   karyos#1572), under the same interval. A port that is still taken is
 //!   tried again in later polls, for at most [`REOPEN_BOUND`]
-//!   (karyos#1573).
+//!   (karyos#1573). A path of a channel whose interface is gone waits for it
+//!   without a bound (ADR-0158).
 //! - **Retire.** The same hand back and join, then `retire` until complete:
 //!   the socket closes and the entry leaves the table.
 //! - **More than one cycle.** A backend that answers [`Progress::NotYet`] to a
@@ -65,8 +66,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use karyos_io::backend::driver::{
-    Backend, CapabilitySnapshot, ContractCheck, EndpointRequest, InterfaceSel, Progress, RxBack,
-    Seats, TxBack,
+    Backend, CapabilitySnapshot, ContractCheck, EndpointRequest, InterfaceSel, OnInterface,
+    Progress, RxBack, Seats, TxBack,
 };
 use karyos_io::backend::{BackendFailure, InstanceId, OpenError, TxEntry, TxReport};
 use karyos_io::sockets::endpoint::MulticastConfig;
@@ -303,6 +304,19 @@ struct Wait {
     waited: u64,
     /// The least time from the last try to the next one (ns).
     pause: u64,
+    /// Why it waits without a bound; `None`: its address is in use, for
+    /// [`REOPEN_BOUND`] at most.
+    away: Option<Away>,
+}
+
+/// Why an endpoint waits without a bound for a socket ([`Endpoints::return_with_interface`]).
+/// It holds no port meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Away {
+    /// Its interface is gone, or its address is on none.
+    InterfaceGone,
+    /// There is an interface again, and another endpoint has the port by now.
+    PortInUse,
 }
 
 impl Wait {
@@ -312,6 +326,33 @@ impl Wait {
             tried: now,
             waited: 0,
             pause: REOPEN_PAUSE_MIN,
+            away: None,
+        }
+    }
+
+    /// The wait for an address in use after a try at `now`, `before` being the one so
+    /// far. An endpoint that was away gave its port up, so it waits without a bound.
+    fn in_use(before: Option<Self>, now: u64) -> Self {
+        match before {
+            None => Self::first(now),
+            Some(before) if before.away.is_none() => before.again(now),
+            before => Self::away(Away::PortInUse, before, now),
+        }
+    }
+
+    /// The wait without a bound, for `why`, after a try at `now`, `before` being the one so
+    /// far.
+    fn away(why: Away, before: Option<Self>, now: u64) -> Self {
+        let pause = before
+            .filter(|before| before.away.is_some())
+            .map_or(AWAY_PAUSE_MIN, |before| {
+                before.pause.saturating_mul(2).min(AWAY_PAUSE_MAX)
+            });
+        Self {
+            tried: now,
+            waited: 0,
+            pause,
+            away: Some(why),
         }
     }
 
@@ -327,6 +368,7 @@ impl Wait {
                 .saturating_mul(2)
                 .min(REOPEN_PAUSE_MAX)
                 .min(REOPEN_BOUND.saturating_sub(waited)),
+            away: None,
         }
     }
 
@@ -398,6 +440,9 @@ struct Entry<B: Backend> {
     /// A subscription holds it ([`Endpoints::pin`]): its address is what
     /// publishers send to, so it never moves.
     pinned: bool,
+    /// A reset that finds no interface for its group waits for one
+    /// ([`Endpoints::return_with_interface`]).
+    returns: bool,
     /// The bound local address of the current epoch.
     local: std::net::SocketAddr,
     /// The unspecified address that it was asked for, if the driver bound it to
@@ -476,6 +521,11 @@ const REOPEN_PAUSE_MIN: u64 = 1_000_000;
 /// The longest pause between two tries of a reopen (ns), as for a lock that
 /// a child process can hold (`karyos_sys::spawn_window`).
 const REOPEN_PAUSE_MAX: u64 = 10_000_000;
+
+/// The first and the longest pause between two tries of a reopen that waits without a bound,
+/// for its interface or for the port that it gave up meanwhile (ns).
+const AWAY_PAUSE_MIN: u64 = 10_000_000;
+const AWAY_PAUSE_MAX: u64 = 1_000_000_000;
 
 /// The endpoint table's counters; checked, sticky on overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -590,6 +640,20 @@ impl<B: Backend> std::fmt::Debug for Endpoints<B> {
 /// at most `MAX_TX_SLOTS` of them.
 const MAX_DRAIN_CALLS: u32 = 4096;
 
+/// Whether `error` says that no interface has the address or the index that was asked
+/// for, or that there is no route to choose one by.
+///
+/// One that waits already goes on (`waits`) if the system did not answer which one it is.
+fn interface_gone(error: &karyos_io::backend::OpenError, waits: bool) -> bool {
+    /// `ENXIO` and `ENODEV`, the same on Linux and macOS.
+    const NONE: [i32; 2] = [6, 19];
+    matches!(error, karyos_io::backend::OpenError::Os { operation, errno }
+        if (waits && operation.starts_with("netlink"))
+            || NONE.contains(errno)
+            || std::io::Error::from_raw_os_error(*errno).kind()
+                == std::io::ErrorKind::AddrNotAvailable)
+}
+
 /// The pause between two rounds of a stop ([`Endpoints::reclaim`]).
 const STOP_PAUSE: Duration = Duration::from_millis(1);
 
@@ -657,11 +721,42 @@ impl<B: Backend> Endpoints<B> {
         }
     }
 
+    /// The driver backend holding this pool's endpoints.
+    #[must_use]
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
     /// Keeps `endpoint` at its address for good: a subscription holds it,
     /// and publishers send to that address.
     pub fn pin(&mut self, endpoint: EndpointId) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == endpoint) {
             entry.pinned = true;
+        }
+    }
+
+    /// A reset of `endpoint` that finds its interface gone waits until there is one
+    /// again, for as long as it takes, instead of failing the endpoint: it is a path of
+    /// a channel, whose other paths go on (ADR-0158 decision 5).
+    pub(crate) fn return_with_interface(&mut self, endpoint: EndpointId) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == endpoint) {
+            entry.returns = true;
+        }
+    }
+
+    /// Whether `endpoint` failed for good, or is about to.
+    pub(crate) fn has_failed(&self, endpoint: EndpointId) -> bool {
+        let entry = self.entries.iter().find(|entry| entry.id == endpoint);
+        entry.is_none_or(|entry| matches!(entry.state, State::Failing { .. }))
+    }
+
+    /// Why `endpoint` waits without a bound for a socket, if it does
+    /// ([`Endpoints::return_with_interface`]).
+    pub(crate) fn away(&self, endpoint: EndpointId) -> Option<Away> {
+        let entry = self.entries.iter().find(|entry| entry.id == endpoint)?;
+        match &entry.state {
+            State::Reopening { wait, .. } => wait.away,
+            _ => None,
         }
     }
 
@@ -823,6 +918,26 @@ impl<B: Backend> Endpoints<B> {
         self.entries.len()
     }
 
+    /// The endpoints that the table still has room for.
+    pub(crate) fn free(&self) -> usize {
+        self.max.saturating_sub(self.entries.len())
+    }
+
+    /// The interface that `endpoint` reports in its current epoch.
+    pub(crate) fn interface(&self, endpoint: EndpointId) -> Option<u32> {
+        let mut entries = self.entries.iter();
+        entries
+            .find(|entry| entry.id == endpoint)?
+            .capabilities
+            .interface
+    }
+
+    /// The current epoch of `endpoint`.
+    pub(crate) fn epoch(&self, endpoint: EndpointId) -> Option<karyos_io::backend::BackendEpoch> {
+        let entry = self.entries.iter().find(|entry| entry.id == endpoint)?;
+        Some(entry.capabilities.epoch)
+    }
+
     /// Whether the table is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -861,7 +976,9 @@ impl<B: Backend> Endpoints<B> {
     /// (karyos#994) and the backend is done, and one that fails for good until
     /// its halves are back. One that is being reset keeps it until both agents
     /// hold the new halves: it opens there again, and while it waits to reopen
-    /// it has no socket, so a new endpoint would take its port (karyos#1573).
+    /// it has no socket, so a new endpoint would take its port (karyos#1573). One that
+    /// waits without a bound for its interface does not keep it: otherwise no other one
+    /// could ever be there.
     /// A port 0 bind never conflicts.
     ///
     /// `multicast` is the group that the new endpoint joins, if any. Over a
@@ -889,7 +1006,10 @@ impl<B: Backend> Endpoints<B> {
                                 ..
                             }
                             | State::Failing { .. }
-                            | State::Reopening { .. }
+                            | State::Reopening {
+                                wait: Wait { away: None, .. },
+                                ..
+                            }
                     )
             })
     }
@@ -1055,6 +1175,7 @@ impl<B: Backend> Endpoints<B> {
                     control_group,
                     movable: false,
                     pinned: false,
+                    returns: false,
                     local,
                     asked,
                     capabilities,
@@ -1086,6 +1207,7 @@ impl<B: Backend> Endpoints<B> {
             control_group,
             movable: false,
             pinned: false,
+            returns: false,
             local,
             asked,
             capabilities,
@@ -1157,8 +1279,11 @@ impl<B: Backend> Endpoints<B> {
         if let Some(entry) = self.entries.get(index)
             && let State::Reopening { wait, .. } = &entry.state
         {
-            let (keeps, tried) = (entry.keeps(), wait.tried);
+            let (keeps, tried, away) = (entry.keeps(), wait.tried, wait.away);
             self.entries.swap_remove(index);
+            if away.is_some() {
+                return Ok(());
+            }
             // The last try found the address in use, so it can be a copy of
             // the endpoint's own socket that holds it. A clock that stepped
             // back since then does not date the note ahead of itself.
@@ -1317,6 +1442,20 @@ impl<B: Backend> Endpoints<B> {
     /// The answer of [`Backend::isolates_paths`].
     pub(crate) const fn isolates_paths(&self) -> bool {
         self.isolates_paths
+    }
+
+    /// The answer of [`Backend::has_address`] now.
+    pub(crate) fn has_address(&self, interface: u32) -> Option<bool> {
+        self.backend.has_address(interface)
+    }
+
+    /// The answer of [`Backend::on_interface`] now.
+    pub(crate) fn on_interface(
+        &self,
+        interface: u32,
+        address: std::net::IpAddr,
+    ) -> Option<OnInterface> {
+        self.backend.on_interface(interface, address)
     }
 
     /// Whether a network publication may name a managed guard: the backend
@@ -1557,6 +1696,7 @@ impl<B: Backend> Endpoints<B> {
                 agent, endpoint, ..
             } => (*endpoint, *agent),
             AgentEvent::Pong { .. }
+            | AgentEvent::ControlPathsLost { .. }
             | AgentEvent::Stopped { .. }
             | AgentEvent::PublicationAdded { .. }
             | AgentEvent::PublicationRefused { .. }
@@ -1983,7 +2123,8 @@ impl<B: Backend> Endpoints<B> {
 
     /// Reopens the reset endpoint of the entry at `index`. While its own
     /// address is in use the entry waits, unless it may move; `waited` is the
-    /// wait so far. Any other error is final.
+    /// wait so far. So does a path of a channel whose interface is gone. Any other error
+    /// is final.
     fn reopen(
         &mut self,
         index: usize,
@@ -2016,12 +2157,10 @@ impl<B: Backend> Endpoints<B> {
                 self.backend.reopen(&mut entry.endpoint, &request)
             }
             Err(error) if error.address_in_use() => {
-                let wait = if let Some(before) = waited {
-                    before.again(now)
-                } else {
+                let wait = Wait::in_use(waited, now);
+                if waited.is_none_or(|before| before.away != wait.away) {
                     self.counters.bump(|c| &mut c.reopens_waited);
-                    Wait::first(now)
-                };
+                }
                 // Only a try that failed at the bound or after it ends the
                 // wait, however long the driver was not polled before.
                 if wait.waited >= REOPEN_BOUND {
@@ -2033,6 +2172,14 @@ impl<B: Backend> Endpoints<B> {
                 } else {
                     entry.state = State::Reopening { returned, wait };
                 }
+                return;
+            }
+            Err(error)
+                if entry.returns
+                    && interface_gone(&error, waited.is_some_and(|held| held.away.is_some())) =>
+            {
+                let wait = Wait::away(Away::InterfaceGone, waited, now);
+                entry.state = State::Reopening { returned, wait };
                 return;
             }
             reopened => reopened,

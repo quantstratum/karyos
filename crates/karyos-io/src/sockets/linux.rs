@@ -48,7 +48,8 @@
 //! The system calls the backend needs, for a seccomp profile, are
 //! `socket`, `bind`, `connect`, `getsockname`, `setsockopt`, `getsockopt`,
 //! `fcntl`, `sendmsg`, `sendmmsg`, `recvmsg`, `recvmmsg` and `close` (8.2). An
-//! open that names an IPv4 interface by its address also asks the kernel for its
+//! open for a device also calls `ioctl` (`SIOCGIFNAME`). One that names an IPv4
+//! interface by its address, or a device without an address, asks the kernel for its
 //! list of addresses, with `sendto` and `recvfrom` on an `AF_NETLINK` socket, and
 //! one for sends to IPv6 groups reads `/proc/net/if_inet6`.
 
@@ -58,7 +59,7 @@ use std::io::{IoSlice, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 
-use rustix::fd::OwnedFd;
+use rustix::fd::{AsFd, OwnedFd};
 use rustix::io::Errno as OsErrno;
 use rustix::net::sockopt::{self, Ipv4PathMtuDiscovery, Ipv6PathMtuDiscovery};
 use rustix::net::{
@@ -314,17 +315,42 @@ fn set_multicast_if(fd: &OwnedFd, group: IpAddr, interface: MulticastIf) -> rust
 /// [`inet_owner`](super::path_interface::inet_owner), its failure as one of the
 /// open.
 fn inet_owner(address: Ipv4Addr) -> Result<Option<u32>, OpenError> {
-    super::path_interface::inet_owner(address).map_err(|error| {
-        let (operation, errno) = match error {
-            NetlinkError::Os { operation, errno } => (operation, errno),
-            NetlinkError::Kernel { errno } => ("netlink RTM_GETADDR", errno),
-            // An answer that cannot be used says nothing about the address.
-            NetlinkError::Malformed | NetlinkError::Incomplete => {
-                ("netlink RTM_GETADDR", OsErrno::IO.raw_os_error())
-            }
-        };
-        OpenError::Os { operation, errno }
-    })
+    super::path_interface::inet_owner(address).map_err(address_list)
+}
+
+/// A failed read of the kernel's list of addresses, as one of the open.
+fn address_list(error: NetlinkError) -> OpenError {
+    not_answered("netlink RTM_GETADDR", error)
+}
+
+/// A netlink `request` that failed, as a failure of the open.
+fn not_answered(request: &'static str, error: NetlinkError) -> OpenError {
+    let (operation, errno) = match error {
+        NetlinkError::Os { operation, errno } => (operation, errno),
+        NetlinkError::Kernel { errno } => (request, errno),
+        // An answer that cannot be used says nothing about what was asked.
+        NetlinkError::Malformed | NetlinkError::Incomplete => (request, OsErrno::IO.raw_os_error()),
+    };
+    OpenError::Os { operation, errno }
+}
+
+/// The interface for a group whose membership names none (ADR-0158), from the answer
+/// of [`route_interface`](crate::netlink::route_interface). Without a route the open is
+/// refused, as the kernel refuses such a join, and so it is without an answer. Only a
+/// process that can have no netlink socket at all leaves the choice to the kernel, with
+/// index 0: the endpoint then names no interface.
+fn routed_interface(answer: Result<Option<u32>, NetlinkError>) -> Result<u32, OpenError> {
+    const REQUEST: &str = "netlink RTM_GETROUTE";
+    let absent = [OsErrno::AFNOSUPPORT, OsErrno::PROTONOSUPPORT].map(OsErrno::raw_os_error);
+    match answer {
+        Ok(Some(index)) => Ok(index),
+        Ok(None) => Err(os(REQUEST)(OsErrno::NODEV)),
+        Err(NetlinkError::Os {
+            operation: "netlink_socket",
+            errno,
+        }) if absent.contains(&errno) => Ok(0),
+        Err(error) => Err(not_answered(REQUEST, error)),
+    }
 }
 
 /// Sets the TTL or hop limit and the loop of what `fd` sends to groups (4.1).
@@ -398,16 +424,26 @@ fn group_tx(
 }
 
 /// Joins the group and sets the multicast interface, TTL or hop limit and
-/// loop (4.1). An IPv6 group needs an interface index. The interface returned is
+/// loop (4.1). An IPv6 group takes no interface address. The interface returned is
 /// the one set for sends, which the membership is on too.
 ///
 /// An IPv4 address is resolved once for both. One that has no owner, or whose
 /// owner cannot be asked for, is left to the kernel, as a join has always been.
+///
+/// Without an address and an index the group is joined, and sent to, on the interface
+/// of the kernel's route for a UDP datagram of this process to it (ADR-0158), in both
+/// families. The endpoint so knows it and keeps it for the epoch. The query decides, not
+/// what the kernel would take for a join without an interface: that lookup has neither
+/// the protocol nor the user, so a policy rule by one of them can give another one.
 fn join(fd: &OwnedFd, multicast: MulticastConfig) -> Result<(Membership, MulticastIf), OpenError> {
+    let routed = || routed_interface(crate::netlink::route_interface(multicast.group));
     let interface = match (multicast.group, multicast.interface) {
         (IpAddr::V4(group), interface) => {
             let interface = match interface {
-                InterfaceSel::Address(address) if address.is_unspecified() => MulticastIf::index(0),
+                InterfaceSel::Index(0) => MulticastIf::index(routed()?),
+                InterfaceSel::Address(address) if address.is_unspecified() => {
+                    MulticastIf::index(routed()?)
+                }
                 InterfaceSel::Address(address) => MulticastIf {
                     index: inet_owner(address).ok().flatten().unwrap_or(0),
                     address,
@@ -422,6 +458,7 @@ fn join(fd: &OwnedFd, multicast: MulticastConfig) -> Result<(Membership, Multica
             interface
         }
         (IpAddr::V6(group), InterfaceSel::Index(index)) => {
+            let index = if index == 0 { routed()? } else { index };
             let interface = MulticastIf::index(index);
             retry_intr(|| sockopt::set_ipv6_add_membership(fd, &group, index))
                 .map_err(os("setsockopt IPV6_ADD_MEMBERSHIP"))?;
@@ -483,6 +520,61 @@ fn multicast_all_off(result: std::io::Result<()>, ipv6: bool) -> Result<(), Open
     }
 }
 
+/// Binds `fd` to `device` (ADR-0158), which has to exist.
+fn bind_to_device(fd: &OwnedFd, device: NonZeroU32) -> Result<CapabilityState, OpenError> {
+    let mut result = crate::linux_sys::bind_to_device(fd.as_fd(), device);
+    if matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::Interrupted) {
+        result = crate::linux_sys::bind_to_device(fd.as_fd(), device);
+    }
+    let state = device_binding(result)?;
+    // The kernel takes an index that no interface has. The binding stays with the
+    // index: an interface that is made again has another one, and one that goes after
+    // this leaves a socket whose sends fail.
+    device_found(retry_intr(|| {
+        rustix::net::netdevice::index_to_name_inlined(fd, device.get()).map(|_| ())
+    }))?;
+    Ok(state)
+}
+
+/// The answer to the look for the device. Without a yes the open fails, whatever the
+/// reason: the endpoint would name an interface that nobody has seen.
+fn device_found(result: rustix::io::Result<()>) -> Result<(), OpenError> {
+    result.map_err(os("ioctl SIOCGIFNAME"))
+}
+
+/// The state after an attempt to bind to a device. A kernel without the option, or a
+/// refusal for lack of a right, leaves the address alone, which the endpoint reports.
+/// Any other failure fails the open.
+fn device_binding(result: std::io::Result<()>) -> Result<CapabilityState, OpenError> {
+    let Err(error) = result else {
+        return Ok(CapabilityState::Active);
+    };
+    let errno = error.raw_os_error().unwrap_or(0);
+    match OsErrno::from_io_error(&error) {
+        Some(OsErrno::PERM | OsErrno::ACCESS) => {
+            Ok(CapabilityState::Fallback(Reason::Denied { errno }))
+        }
+        Some(OsErrno::NOPROTOOPT | OsErrno::NOSYS) => {
+            Ok(CapabilityState::Fallback(Reason::Unsupported { errno }))
+        }
+        _ => Err(OpenError::Os {
+            operation: "setsockopt SO_BINDTOIFINDEX",
+            errno,
+        }),
+    }
+}
+
+/// The IPv4 address for an endpoint on `device` that names none, by
+/// [`inet_address_of`](crate::netlink::inet_address_of).
+fn address_on(device: NonZeroU32) -> Result<Ipv4Addr, OpenError> {
+    crate::netlink::inet_address_of(device.get())
+        .map_err(address_list)?
+        .ok_or(OpenError::InvalidConfig {
+            field: "device",
+            value: u64::from(device.get()),
+        })
+}
+
 /// The batching probe (8.2): `sendmmsg` with zero messages.
 fn probe_batch(fd: &OwnedFd) -> CapabilityState {
     match rustix::net::sendmmsg(fd, &mut [], SendFlags::DONTWAIT) {
@@ -525,7 +617,18 @@ fn configure(
         retry_intr(|| sockopt::set_socket_reuseport(&fd, true))
             .map_err(os("setsockopt SO_REUSEPORT"))?;
     }
-    retry_intr(|| rustix::net::bind(&fd, &config.local)).map_err(|error| {
+    // Before the address, so that nothing from another interface arrives in between.
+    let device_binding = match config.device {
+        Some(device) => bind_to_device(&fd, device)?,
+        None => CapabilityState::NotRequested,
+    };
+    let local = match (config.device, config.local) {
+        (Some(device), SocketAddr::V4(any)) if any.ip().is_unspecified() => {
+            SocketAddr::from((address_on(device)?, any.port()))
+        }
+        _ => config.local,
+    };
+    retry_intr(|| rustix::net::bind(&fd, &local)).map_err(|error| {
         // Most hosts refuse the address here, before the search for its interface.
         let named = config.group_tx.is_some() && !config.local.ip().is_unspecified();
         if named && error == OsErrno::ADDRNOTAVAIL {
@@ -552,10 +655,14 @@ fn configure(
         .map_err(os("getsockname"))?;
     // Only what was set for groups: a unicast endpoint does not look it up, and
     // index 0 leaves the choice to the kernel.
-    let interface = multicast_if.map(|on| on.index).filter(|index| *index != 0);
+    let interface = match config.device {
+        Some(device) => (device_binding == CapabilityState::Active).then_some(device.get()),
+        None => multicast_if.map(|on| on.index).filter(|index| *index != 0),
+    };
     let probes = SocketProbes {
         local,
         interface,
+        device_binding,
         dont_fragment,
         tx_batch,
         // `recv_batch` is always one `recvmmsg` (`crate::linux_sys`).
@@ -675,6 +782,10 @@ impl SocketOps for LinuxSocket {
     /// own interface (owner item 12), proven by the two-interface test and
     /// its negative control in `tests/path_isolation.rs`.
     fn isolates_paths() -> bool {
+        true
+    }
+
+    fn etf_supported() -> bool {
         true
     }
 

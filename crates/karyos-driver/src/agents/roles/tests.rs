@@ -193,6 +193,7 @@ fn add_publication(
             identity: None,
             conflated: None,
             solicit_from: None,
+            declared_paths: None,
             register_at: None,
             path_skew: None,
         })
@@ -1030,6 +1031,7 @@ fn a_duplicate_subscription_keeps_the_smaller_limit() {
             identity: None,
             conflated: None,
             solicit_from: None,
+            declared_paths: None,
             register_at: None,
             path_skew: None,
         };
@@ -1768,6 +1770,7 @@ fn installed_image_with(
             .map(|_| super::PathProbe {
                 slot: Arc::new(super::ReportSlot::default()),
                 pending: None,
+                replies: Default::default(),
             })
             .collect(),
         reliable: true,
@@ -1799,6 +1802,11 @@ fn installed_image_with(
         anchored: [None; 4],
         uncertain_at: [None; 4],
         founding_gone: false,
+        control: None,
+        source: super::control_source::Source::Up,
+        later: Vec::new(),
+        declared: false,
+        path_lost: false,
         extra_lane: 0,
         control_group: None,
         path_groups: Vec::new(),
@@ -2549,8 +2557,12 @@ fn rttm_requests_are_reported_and_answered() {
         karyos_io::sockets::ops::Errno::NETUNREACH,
     ));
     role.to_sender.try_post(outgoing(&slot)).unwrap();
+    assert_eq!(sender.send_faults().read(EndpointId(1)), Default::default());
     let _ = sender.duty(&mut halves, 700).unwrap();
     assert_eq!(slot.collect(false), Some(SendReport::NotSubmitted));
+    let failures = sender.send_faults().read(EndpointId(1));
+    assert_eq!(failures.unreachable, 1, "{failures:?}");
+    assert!(failures.last_errno.is_some(), "{failures:?}");
     // A result outside the backend's ABI: exposure unknown, reported
     // uncertain at the start read before the call (RC-6).
     observer.push_send(SendResult::OutOfAbi { proven: 0 });
@@ -7782,6 +7794,7 @@ fn a_plain_send_never_overtakes_a_waiting_control() {
     );
 }
 
+mod member_bindings;
 mod registration;
 mod send_order;
 

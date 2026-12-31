@@ -481,9 +481,11 @@ impl TxQueueConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EtfQueue {
-    /// The index of the interface holding the `etf` leaf, as the operating
-    /// system numbers it. A later minor of the contract can let a backend
-    /// number its own interfaces; over one that does not, this stays.
+    /// The interface holding the `etf` leaf, by the number that
+    /// [`Backend::interface_index`](driver::Backend::interface_index) gave for the
+    /// address in the declaration. Since contract 1.1 the backend chooses it. Over one
+    /// that does not implement that method it is the index of the operating
+    /// system, as in 1.0.
     pub interface: u32,
     /// The `SO_PRIORITY` that the interface's root qdisc (`mqprio` or
     /// `taprio`) maps to the TX queue holding the leaf.
@@ -1885,6 +1887,10 @@ pub enum Capability {
     /// The AF_XDP socket, UMEM and attachment with every step `open`
     /// requires (af-xdp-backend.md 4.1, `xdp_socket`).
     XdpSocket,
+    /// The binding of an endpoint to one interface
+    /// ([`EndpointRequest::device`](driver::EndpointRequest::device), ADR-0158).
+    /// Since contract 1.1.
+    DeviceBinding,
 }
 
 /// The probed state of one capability.

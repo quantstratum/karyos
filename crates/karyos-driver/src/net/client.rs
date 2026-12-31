@@ -115,6 +115,7 @@ fn refusal(error: &DriverError) -> ErrorCode {
         DriverError::NetworkUnavailable
         | DriverError::UnsupportedChannel
         | DriverError::UnknownInterface { .. }
+        | DriverError::NoInterfaceAddress { .. }
         | DriverError::GroupTxUnsupported { .. }
         | DriverError::DynamicRegistrationUnsupported => ErrorCode::UnsupportedChannel,
         DriverError::StreamIdsExhausted | DriverError::ExportIdsExhausted => {

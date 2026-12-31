@@ -10,15 +10,16 @@ use std::rc::Rc;
 use std::thread::ThreadId;
 
 use karyos_io::backend::driver::{
-    BackendCounter, CapabilitySnapshot, ContractVersion, EndpointRequest, Progress, RxHalf, Seat,
-    Seats, TxHalf,
+    BackendCounter, CapabilitySnapshot, ContractVersion, EndpointRequest, OnInterface, Progress,
+    RxHalf, Seat, Seats, TxHalf,
 };
 use karyos_io::backend::{
-    BackendEpoch, Budget, CancelOutcome, ClaimError, CompletionHandler, CompletionOutcome,
-    Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, Handoff, InstanceId, OpenError,
-    PendingCause, QueueError, ReturnReason, RouteError, RouteId, RxBackend, RxHandler, RxOutcome,
-    SenderGate, SenderToken, Spent, SubmissionId, TxBackend, TxEntry, TxEvent, TxItemOutcome,
-    TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    BackendEpoch, Budget, CancelOutcome, Capability, CapabilityState, ClaimError,
+    CompletionHandler, CompletionOutcome, Exposure, FlushOutcome, FlushRequest, FlushStop,
+    GateDecision, Handoff, InstanceId, OpenError, PendingCause, QueueError, ReturnReason,
+    RouteError, RouteId, RxBackend, RxHandler, RxOutcome, SenderGate, SenderToken, Spent,
+    SubmissionId, TxBackend, TxEntry, TxEvent, TxItemOutcome, TxQueueConfig, TxQueueId, TxReport,
+    TxTicket,
 };
 use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::backend::{Sockets, SocketsHeld};
@@ -197,14 +198,27 @@ pub(crate) struct Device {
     pub(crate) asked: usize,
     /// The port of the endpoint for groups on this address is in use at each reopen.
     pub(crate) taken: Option<IpAddr>,
+    /// The interface with this number has no address for an endpoint that names none.
+    pub(crate) bare: Option<u32>,
+    /// While set, [`Backend::has_address`] answers by `bare`. It is unknown otherwise.
+    pub(crate) answers: bool,
+    /// The interfaces it was asked about.
+    pub(crate) asked_address: Vec<u32>,
     /// An open at the address of a group is refused, as by a backend that binds
     /// only to addresses of the host.
     pub(crate) no_group_bind: bool,
     /// The port of each open that was asked.
     pub(crate) opens: Vec<u16>,
-    /// The interface of the endpoints for groups on each address, from their next
-    /// open or reopen on.
+    /// The addresses of the backend and the numbers of their interfaces, for
+    /// [`Backend::owns_address`] and [`Backend::interface_index`]. Empty: those of
+    /// the host. The endpoints for groups on an address report its interface from
+    /// their next open or reopen on.
     pub(crate) interfaces: Vec<(IpAddr, u32)>,
+    /// While set, [`Backend::on_interface`] answers from that list. It is unknown
+    /// otherwise.
+    pub(crate) tells: bool,
+    /// What it was asked.
+    pub(crate) looks: Vec<(u32, IpAddr)>,
     /// What the next reset or retirement returns, whatever it answers.
     pub(crate) owed: Vec<TxEntry>,
     /// Nothing is left to serve: [`Backend::poll`] answers `false`.
@@ -400,13 +414,23 @@ pub(crate) struct Local<O: SocketOps = S> {
     pub(crate) calls: Calls,
     /// The answer of [`Backend::isolates_paths`].
     pub(crate) isolates: bool,
+    /// How often the driver asked for it.
+    pub(crate) isolation_asked: std::cell::Cell<u32>,
     /// The interface that every endpoint reports, if not that of its socket.
     pub(crate) interface: Option<u32>,
+    /// What becomes of a device binding, if not what the sockets say.
+    pub(crate) binding: Option<CapabilityState>,
     /// The seat that does not open.
     pub(crate) refuse: Option<AgentKind>,
     pub(crate) device: Arc<Mutex<Device>>,
     /// The answer of [`Backend::detach_bound`].
     pub(crate) detach_bound: Option<Duration>,
+    /// The destinations with a route and the numbers of the interfaces that the
+    /// routes leave through, for [`Backend::route_interface`] of a device with
+    /// [`Device::interfaces`]. An address of those needs none.
+    pub(crate) routes: Vec<(std::net::Ipv4Addr, u32)>,
+    /// The answer of [`Backend::etf_supported`], if not that of the sockets.
+    pub(crate) etf: Option<bool>,
     /// The answer of [`Backend::backend_counters`].
     pub(crate) counters: Vec<BackendCounter>,
 }
@@ -430,12 +454,25 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             sockets,
             calls: Calls::default(),
             isolates: false,
+            isolation_asked: std::cell::Cell::new(0),
             interface: None,
+            binding: None,
             refuse: None,
             device: Arc::default(),
             detach_bound: None,
+            routes: Vec::new(),
+            etf: None,
             counters: Vec::new(),
         }
+    }
+
+    /// The number that [`Device::interfaces`] has for `address`.
+    fn listed(&self, address: std::net::IpAddr) -> Option<u32> {
+        let device = self.device.lock().unwrap();
+        let mut known = device.interfaces.iter();
+        known
+            .find(|(at, _)| *at == address)
+            .map(|(_, number)| *number)
     }
 
     /// The open TX half `tx` as one of this backend.
@@ -471,11 +508,13 @@ impl<O: SocketOps + Send + 'static> Local<O> {
     fn seats(&self, seats: Seats<Sockets<O>>, request: &EndpointRequest) -> Seats<Self> {
         let mut capabilities = seats.capabilities;
         let address = group_address(request);
-        let device = self.device.lock().unwrap();
-        let mut named = device.interfaces.iter();
-        let named = named.find(|(of, _)| *of == address).map(|(_, at)| *at);
-        drop(device);
-        capabilities.interface = self.interface.or(named).or(capabilities.interface);
+        capabilities.interface = self
+            .interface
+            .or_else(|| self.listed(address))
+            .or(capabilities.interface);
+        if let Some(binding) = self.binding.filter(|_| request.device.is_some()) {
+            capabilities.set_state(Capability::DeviceBinding, binding);
+        }
         Seats {
             tx: LocalSeat {
                 half: seats.tx,
@@ -523,7 +562,7 @@ impl<O: SocketOps> Drop for LocalEndpoint<O> {
 }
 
 impl<O: SocketOps + Send + 'static> Backend for Local<O> {
-    const CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+    const CONTRACT: ContractVersion = ContractVersion::new(1, 1);
 
     type Endpoint = LocalEndpoint<O>;
     type TxSeat = LocalSeat<SocketsTx<O>>;
@@ -546,6 +585,16 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
             return Err(OpenError::InvalidConfig {
                 field: "local",
                 value: 0,
+            });
+        }
+        let bare = self.device.lock().unwrap().bare;
+        if let Some(on) = request.device
+            && bare == Some(on.get())
+            && request.local.ip().is_unspecified()
+        {
+            return Err(OpenError::InvalidConfig {
+                field: "device",
+                value: u64::from(on.get()),
             });
         }
         let (held, seats) = self.sockets.open(request, instance)?;
@@ -643,7 +692,60 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
     }
 
     fn isolates_paths(&self) -> bool {
+        self.isolation_asked.set(self.isolation_asked.get() + 1);
         self.isolates
+    }
+
+    fn owns_address(&self, address: std::net::IpAddr) -> bool {
+        if self.device.lock().unwrap().interfaces.is_empty() {
+            return O::owns_address(address);
+        }
+        self.listed(address).is_some()
+    }
+
+    fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
+        if self.device.lock().unwrap().interfaces.is_empty() {
+            return O::interface_index(address);
+        }
+        self.listed(address)
+    }
+
+    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<OnInterface> {
+        let mut device = self.device.lock().unwrap();
+        device.looks.push((interface, address));
+        if !device.tells {
+            return None;
+        }
+        let mut known = device.interfaces.iter();
+        let exists = known.any(|(_, number)| *number == interface);
+        let has = device.interfaces.contains(&(address, interface));
+        let mut known = device.interfaces.iter();
+        let elsewhere = known.any(|(at, _)| *at == address);
+        Some(match (exists, has) {
+            (false, _) => OnInterface::No,
+            (_, true) => OnInterface::Yes,
+            _ if address.is_unspecified() => OnInterface::Yes,
+            _ if elsewhere => OnInterface::No,
+            _ => OnInterface::Nowhere,
+        })
+    }
+
+    fn has_address(&self, interface: u32) -> Option<bool> {
+        let mut device = self.device.lock().unwrap();
+        device.asked_address.push(interface);
+        device.answers.then_some(device.bare != Some(interface))
+    }
+
+    fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {
+        if self.device.lock().unwrap().interfaces.is_empty() {
+            return O::route_interface(target);
+        }
+        let route = self.routes.iter().find(|(to, _)| *to == target);
+        route.map(|(_, at)| *at).or_else(|| self.listed(target))
+    }
+
+    fn etf_supported(&self) -> bool {
+        self.etf.unwrap_or_else(O::etf_supported)
     }
 
     fn backend_counters(&self) -> Vec<BackendCounter> {

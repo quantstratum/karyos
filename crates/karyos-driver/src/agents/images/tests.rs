@@ -103,6 +103,9 @@ struct Setup {
     /// Whether the subscription has a unicast control endpoint S, from
     /// which its SOLICITs and multicast CHALLENGEs leave (ADR-0096).
     solicit: bool,
+    /// Whether the subscription's channel has two or more entries in `paths`
+    /// (ADR-0154 decision 2).
+    declared: bool,
     /// Whether the publication is authenticated (ADR-0086): its
     /// `Outbound` requires a sealer before anything leaves.
     auth: bool,
@@ -173,6 +176,7 @@ impl Default for Setup {
             concurrent: None,
             path_skew: None,
             solicit: false,
+            declared: false,
             auth: false,
             remote_guard: None,
             incarnation: None,
@@ -340,6 +344,7 @@ impl Rig {
                     identity: setup.identity,
                     conflated: setup.conflated,
                     solicit_from: solicit,
+                    declared_paths: setup.declared.then(Default::default),
                     register_at: None,
                     path_skew: setup.path_skew,
                 })
@@ -487,6 +492,7 @@ impl Rig {
                     identity: setup.identity,
                     conflated: setup.conflated,
                     solicit_from: None,
+                    declared_paths: None,
                     register_at: None,
                     path_skew: setup.path_skew,
                 })
@@ -723,7 +729,8 @@ impl Rig {
                 control_group,
                 identity: setup.identity,
                 conflated: setup.conflated,
-                solicit_from: None,
+                solicit_from: self.solicit,
+                declared_paths: setup.declared.then(Default::default),
                 register_at: None,
                 path_skew: setup.path_skew,
             })
@@ -749,7 +756,9 @@ impl Rig {
             .iter()
             .rev()
             .find_map(|(endpoint, control)| match control {
-                karyos_protocol::network::Control::Challenge(challenge) if *endpoint == b2 => {
+                karyos_protocol::network::Control::Challenge(challenge)
+                    if *endpoint == b2 || Some(*endpoint) == self.solicit =>
+                {
                     Some(*challenge)
                 }
                 _ => None,
@@ -794,7 +803,9 @@ impl Rig {
             .iter()
             .rev()
             .find_map(|(held, control)| match control {
-                karyos_protocol::network::Control::Challenge(challenge) if *held == endpoint => {
+                karyos_protocol::network::Control::Challenge(challenge)
+                    if *held == endpoint || Some(*held) == self.solicit =>
+                {
                     Some(*challenge)
                 }
                 _ => None,
@@ -4163,6 +4174,7 @@ fn only_the_trusted_stream_of_an_endpoint_asks_for_a_setup() {
             identity: setup.identity,
             conflated: setup.conflated,
             solicit_from: None,
+            declared_paths: None,
             register_at: None,
             path_skew: setup.path_skew,
         });
@@ -12367,6 +12379,8 @@ fn an_install_whose_high_water_cannot_be_committed_is_refused() {
         "retried once the disk works"
     );
 }
+#[cfg(test)]
+mod control_source;
 /// H8 round 4: insufficient evidence raised and missing properties (karyos#648).
 mod invariants_r4;
 /// Authenticated multicast on the production paths (ADR-0129; review of

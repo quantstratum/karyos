@@ -54,11 +54,16 @@ fn pairwise_of(receiver_id: u64, key_id: u32, publisher_id: u64) -> KeyFile {
 /// to receiver 77, and whose subscription on B follows two senders: 21
 /// (publisher 5) and 22 (publisher 6), each with its own pairwise key.
 fn group_rig() -> (Rig, EndpointId) {
+    group_rig_of(Setup::default())
+}
+
+/// The same with the rest of `setup`.
+fn group_rig_of(setup: Setup) -> (Rig, EndpointId) {
     let (mut rig, b) = Rig::new(Setup {
         auth: true,
         reliable: true,
         identity: Some(identity_77(0)),
-        ..Setup::default()
+        ..setup
     });
     let a = rig.publisher;
     let receiver = &mut rig.agents.receiver.role;
@@ -536,6 +541,149 @@ fn a_reply_on_another_endpoint_meets_the_floor_of_its_image() {
     let before = rig.agents.receiver.counters().rttm_samples;
     inject(&mut rig, third, source, &under(&group(21, 5), next));
     assert_eq!(rig.agents.receiver.counters().rttm_samples, before + 1);
+}
+
+/// A reply at an endpoint that did not ask records no sequence: the same reply is
+/// taken at the control endpoint afterwards (ADR-0154 decision 5).
+#[test]
+fn a_misplaced_authenticated_reply_leaves_the_window_as_it_is() {
+    use karyos_protocol::network::{Rttm, RttmKind};
+
+    let (mut rig, b) = group_rig_of(Setup {
+        multicast: true,
+        solicit: true,
+        ..Setup::default()
+    });
+    let slot = established(&mut rig);
+    rig.sender_stopped = true;
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let floor = rig.agents.receiver.role.image_floors()[0];
+    let role = &mut rig.agents.receiver.role;
+    let (probe_id, _send) = role.sending_probe_on(slot, 0, rig.now, rig.now).unwrap();
+    let reply = encoded(Control::Rttm(Rttm {
+        alias: alias(),
+        identity: identity(),
+        receiver: role.receiver_of(slot),
+        probe_id,
+        kind: RttmKind::Reply {
+            service_delay_ns: 0,
+        },
+    }));
+    rig.now += MS;
+    VIRTUAL_NOW.with(|now| now.set(rig.now));
+    let party = Party::GroupSender {
+        identity: identity(),
+        lane_count: 2,
+    };
+    let mut sealer = Sealer::new(&group(21, 5), party, alias()).unwrap();
+    sealer.jump_to(floor.party_epoch, floor.seq_floor + 1_000);
+    let datagram = sealed(&mut sealer, &reply);
+
+    let before = rig.agents.receiver.counters();
+    inject(&mut rig, b, source, &datagram);
+    let after = rig.agents.receiver.counters();
+    only_changed(before, after, |c| &mut c.rttm_replies_ignored, 1);
+    let control = rig.solicit.unwrap();
+    inject(&mut rig, control, source, &datagram);
+    let taken = rig.agents.receiver.counters();
+    assert_eq!(taken.rttm_samples, after.rttm_samples + 1, "{taken:?}");
+    assert_eq!(taken.auth_rejected, after.auth_rejected);
+}
+
+/// The REQUESTs of an authenticated image name the boot id that it was
+/// established with, from the control endpoint too: the publisher answers them.
+#[test]
+fn an_authenticated_image_is_measured_from_its_control_endpoint() {
+    let (mut rig, _b) = group_rig_of(Setup {
+        multicast: true,
+        solicit: true,
+        ..Setup::default()
+    });
+    let slot = established(&mut rig);
+    let role = &rig.agents.receiver.role;
+    assert_ne!(role.receiver_of(slot).receiver_boot_id, role.boot_id());
+    control_source::sampled(&mut rig, slot, 1);
+    assert_eq!(rig.agents.sender.counters().rttm_unbound, 0);
+}
+
+/// The ANSWER of an authenticated publication whose image has lost its control
+/// endpoint ends the request for it: no retry, and no other within the holdoff.
+#[test]
+fn an_authenticated_answer_for_a_lost_control_endpoint_ends_its_request() {
+    use crate::agents::ControlNews;
+
+    let solicited = Setup {
+        multicast: true,
+        solicit: true,
+        ..Setup::default()
+    };
+    let (mut rig, b) = group_rig_of(solicited);
+    let slot = established(&mut rig);
+    let declared = Setup {
+        reliable: true,
+        identity: Some(identity_77(0)),
+        declared: true,
+        ..Setup::default()
+    };
+    // Of a stream nobody subscribed: only the endpoint and its subscription.
+    let nothing = SetupAnnounce {
+        alias: Alias {
+            stream_id: 99,
+            ..alias()
+        },
+        identity: identity(),
+        term: term(65_536),
+        lane_count: 2,
+    };
+    let control = rig.solicit.take();
+    let second = rig.second_path(&declared, nothing, None);
+    rig.solicit = control;
+    rig.agents.receiver.role.authenticate_subscription(
+        SubscriptionAuth::new(second, alias(), &group(21, 5), &pairwise(9, 5), 77).unwrap(),
+    );
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    inject(
+        &mut rig,
+        second,
+        source,
+        &setup_sealed(&group(21, 5), &announce()),
+    );
+    let challenge = last_challenge(&rig).unwrap();
+    let answer = setup_sealed(&group(21, 5), &auth_mc_answer(challenge, 0));
+    inject(&mut rig, second, source, &answer);
+    rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+
+    let _ = control_source::fail_control(&mut rig);
+    let failed = rig.solicit.unwrap();
+    control_source::tell(&mut rig, failed, ControlNews::Lost);
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
+    let new = control_source::replace_control(&mut rig, any);
+    assert_eq!(rig.agents.receiver.role.live_paths(slot), 1);
+    rig.sender_stopped = true;
+    let data = data_of(&group(21, 5), identity());
+    inject(&mut rig, b, source, &data);
+    let asked = solicits(&rig, new);
+    let asked = *asked.last().unwrap();
+    assert_ne!(asked.receiver_boot_id, rig.agents.receiver.role.boot_id());
+    let seen = |rig: &Rig| {
+        let role = &rig.agents.receiver.role;
+        let lost = rig.agents.receiver.counters().setups_control_lost;
+        (
+            lost,
+            solicits(rig, new).len(),
+            role.session_counters().solicit_retries,
+        )
+    };
+    let before = seen(&rig);
+    let answer = setup_sealed(&group(21, 5), &auth_mc_answer(asked, 0));
+    inject(&mut rig, b, source, &answer);
+    inject(&mut rig, b, source, &data);
+    for _ in 0..100 {
+        rig.now += MS;
+        rig.round(true);
+    }
+    assert_eq!(seen(&rig), (before.0 + 1, before.1, before.2));
+    assert!(rig.agents.receiver.role.has_image(slot));
 }
 
 /// DATA that is not verified asks for a setup within bounds, however much

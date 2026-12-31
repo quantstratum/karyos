@@ -56,6 +56,21 @@ fn open() -> EmbeddedDriver {
     driver(ThreadingMode::Shared)
 }
 
+/// A subscriber whose images send from its `control` endpoint (ADR-0154), or
+/// from the port of their group: one that has none, or whose channel declares
+/// paths.
+fn subscriber(control: bool) -> EmbeddedDriver {
+    EmbeddedDriver::with_config(DriverConfig {
+        network: Some(NetworkConfig {
+            threading: ThreadingMode::Shared,
+            control_endpoint: control,
+            ..NetworkConfig::default()
+        }),
+        ..DriverConfig::default()
+    })
+    .unwrap()
+}
+
 fn counters(driver: &EmbeddedDriver) -> ReceiverCounters {
     driver.net.as_ref().unwrap().receiver_counters().unwrap()
 }
@@ -165,39 +180,44 @@ fn each_of_two_groups_on_a_port_gets_its_replies() {
         crate::test_ports::skipped("host", why);
         return;
     }
-    let mut cases = Vec::new();
-    for last in [false, true] {
-        for again in [Reset::None, Reset::Own, Reset::Other] {
-            let port = free_port();
-            let (own, other) = (to(1, port, None), to(2, port, None));
-            let mut b = open();
-            let mut add = |stream, channel| {
-                let handle = b.add_network_subscription(stream, channel).unwrap();
-                pump(&mut [&mut b], |drivers| {
-                    let endpoints = &drivers[0].net.as_ref().unwrap().endpoints;
-                    endpoints.is_active(handle.endpoint())
-                });
-                handle.endpoint()
-            };
-            let (mine, others) = if last {
-                let others = add(STREAM + 1, &other);
-                (add(STREAM, &own), others)
-            } else {
-                let mine = add(STREAM, &own);
-                (mine, add(STREAM + 1, &other))
-            };
-            assert_ne!(mine, others);
-            match again {
-                Reset::None => {}
-                Reset::Own => reset(&mut b, mine),
-                Reset::Other => reset(&mut b, others),
+    for control in [true, false] {
+        let mut cases = Vec::new();
+        for last in [false, true] {
+            for again in [Reset::None, Reset::Own, Reset::Other] {
+                let port = free_port();
+                let (own, other) = (to(1, port, None), to(2, port, None));
+                let mut b = subscriber(control);
+                let mut add = |stream, channel| {
+                    let handle = b.add_network_subscription(stream, channel).unwrap();
+                    pump(&mut [&mut b], |drivers| {
+                        let endpoints = &drivers[0].net.as_ref().unwrap().endpoints;
+                        endpoints.is_active(handle.endpoint())
+                    });
+                    handle.endpoint()
+                };
+                let (mine, others) = if last {
+                    let others = add(STREAM + 1, &other);
+                    (add(STREAM, &own), others)
+                } else {
+                    let mine = add(STREAM, &own);
+                    (mine, add(STREAM + 1, &other))
+                };
+                assert_ne!(mine, others);
+                match again {
+                    Reset::None => {}
+                    Reset::Own => reset(&mut b, mine),
+                    Reset::Other => reset(&mut b, others),
+                }
+                let seen = lose_for_good(&mut b, &own, 1);
+                cases.push((
+                    format!("control {control}, added last {last}, reset {again:?}"),
+                    seen,
+                ));
             }
-            let seen = lose_for_good(&mut b, &own, 1);
-            cases.push((format!("added last {last}, reset {again:?}"), seen));
         }
+        let missing = missing(&cases);
+        assert!(missing.is_empty(), "without their replies: {missing:#?}");
     }
-    let missing = missing(&cases);
-    assert!(missing.is_empty(), "without their replies: {missing:#?}");
 }
 
 /// One subscription over two paths: the replies on each of them count.
@@ -233,17 +253,19 @@ fn two_ttls_of_a_group_share_the_endpoint_of_the_replies() {
         crate::test_ports::skipped("host", why);
         return;
     }
-    let port = free_port();
-    let own = to(4, port, Some(1));
-    let mut b = open();
-    let mine = b.add_network_subscription(STREAM, &own).unwrap();
-    let other = b
-        .add_network_subscription(STREAM + 1, &to(4, port, Some(2)))
-        .unwrap();
-    assert_eq!(mine.endpoint(), other.endpoint());
-    let cases = [("two TTLs".to_owned(), lose_for_good(&mut b, &own, 1))];
-    let missing = missing(&cases);
-    assert!(missing.is_empty(), "without their replies: {missing:#?}");
+    for control in [true, false] {
+        let port = free_port();
+        let own = to(4, port, Some(1));
+        let mut b = subscriber(control);
+        let mine = b.add_network_subscription(STREAM, &own).unwrap();
+        let other = b
+            .add_network_subscription(STREAM + 1, &to(4, port, Some(2)))
+            .unwrap();
+        assert_eq!(mine.endpoint(), other.endpoint());
+        let cases = [("two TTLs".to_owned(), lose_for_good(&mut b, &own, 1))];
+        let missing = missing(&cases);
+        assert!(missing.is_empty(), "without their replies: {missing:#?}");
+    }
 }
 
 /// Two subscriptions to one group, one of which names its interface, have an
@@ -254,24 +276,26 @@ fn a_group_on_a_named_and_an_unnamed_interface_gets_its_replies() {
         crate::test_ports::skipped("host", why);
         return;
     }
-    let named = UdpConfig {
-        interface: Some(Interface::Address(IpAddr::V4(Ipv4Addr::LOCALHOST))),
-        ..to(5, free_port(), None)
-    };
-    let own = UdpConfig {
-        interface: None,
-        ..named.clone()
-    };
-    let mut b = open();
-    let mine = b.add_network_subscription(STREAM, &own).unwrap();
-    let other = b.add_network_subscription(STREAM + 1, &named).unwrap();
-    assert_ne!(mine.endpoint(), other.endpoint());
-    let cases = [(
-        "a named interface".to_owned(),
-        lose_for_good(&mut b, &own, 1),
-    )];
-    let missing = missing(&cases);
-    assert!(missing.is_empty(), "without their replies: {missing:#?}");
+    for control in [true, false] {
+        let named = UdpConfig {
+            interface: Some(Interface::Address(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+            ..to(5, free_port(), None)
+        };
+        let own = UdpConfig {
+            interface: None,
+            ..named.clone()
+        };
+        let mut b = subscriber(control);
+        let mine = b.add_network_subscription(STREAM, &own).unwrap();
+        let other = b.add_network_subscription(STREAM + 1, &named).unwrap();
+        assert_ne!(mine.endpoint(), other.endpoint());
+        let cases = [(
+            "a named interface".to_owned(),
+            lose_for_good(&mut b, &own, 1),
+        )];
+        let missing = missing(&cases);
+        assert!(missing.is_empty(), "without their replies: {missing:#?}");
+    }
 }
 
 /// The image of the group added first closes in every threading mode once its

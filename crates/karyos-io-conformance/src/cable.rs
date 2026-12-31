@@ -21,11 +21,11 @@ use std::time::Duration;
 use karyos_driver::agents::AgentKind;
 use karyos_io::backend::driver::{
     Backend, BackendCounter, CapabilitySnapshot, ClockInfo, ContractVersion, EndpointRequest,
-    Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
+    OnInterface, Progress, RxBack, RxHalf, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
-    Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
-    ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler,
+    Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, Capability, CapabilityState,
+    ClaimError, ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler,
     CompletionOutcome, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, Handoff,
     InstanceId, OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason,
     RouteError, RouteId, RxBackend, RxDatagram, RxHandler, RxOutcome, RxStop, SenderGate,
@@ -47,6 +47,7 @@ const FIRST_PORT: u16 = 40_000;
 const INBOX: usize = 4096;
 /// Linux and macOS number.
 const EIO: i32 = 5;
+const EPERM: i32 = 1;
 
 /// A fault built into an end, for the tests of the suite: each one breaks the
 /// contract in one place, and the case of that place has to fail.
@@ -75,6 +76,27 @@ pub enum Defect {
     NamesNoInterface,
     /// It says so at the open and no longer after a reset.
     LosesInterface,
+    /// It names another number than the backend gives for its address.
+    NumbersTwice,
+    /// An endpoint that is bound to its interface does not name it.
+    HidesDevice,
+    /// An endpoint that is not bound to its interface names it all the same.
+    ClaimsDevice,
+    /// An endpoint is no longer bound to its interface after a reset, and says that it
+    /// was not asked to.
+    ForgetsDevice,
+    /// The backend does not have the address of its own endpoint.
+    DisownsAddress,
+    /// The interface that an endpoint names does not have its address.
+    DeniesInterface,
+    /// No interface has the address of an open endpoint, though its interface exists.
+    LosesAddress,
+    /// The interface of an address has none.
+    DeniesAddress,
+    /// The interface of an address has the number 0.
+    CountsFromZero,
+    /// The interface to a destination has the number 0.
+    RoutesToZero,
     /// A claimed slot that is dropped never comes back.
     SlotLost,
     /// Items that a full report has no room for are lost.
@@ -889,15 +911,25 @@ impl Cable {
     }
 
     fn seats(&self, endpoint: &Endpoint) -> Seats<Self> {
-        // The device has one interface.
+        // Each address has an interface of its own.
+        let named = number_of(endpoint.inbox.local.ip());
         let defect = lock(&self.device.0).defect;
         let interface = match defect {
             Some(Defect::HidesInterface) => None,
             Some(Defect::NamesNoInterface) => Some(0),
             Some(Defect::LosesInterface) if endpoint.epoch != BackendEpoch::FIRST => None,
-            _ => Some(1),
+            Some(Defect::NumbersTwice) => named.map(|number| number ^ 1),
+            _ => named,
         };
-        let capabilities = snapshot(endpoint, interface);
+        let mut capabilities = snapshot(endpoint, interface);
+        match defect {
+            Some(Defect::HidesDevice) => capabilities.interface = None,
+            Some(Defect::ClaimsDevice) if endpoint.request.device.is_some() => {
+                let denied = CapabilityState::Fallback(Reason::Denied { errno: EPERM });
+                capabilities.set_state(Capability::DeviceBinding, denied);
+            }
+            _ => {}
+        }
         let place = || Place {
             inbox: Arc::clone(&endpoint.inbox),
             device: self.device.clone(),
@@ -1066,6 +1098,15 @@ impl Drop for Endpoint {
     }
 }
 
+/// The number of the interface that has `address`. None is for the unspecified
+/// address, and none for IPv6, which no cable carries.
+fn number_of(address: IpAddr) -> Option<u32> {
+    match address {
+        IpAddr::V4(address) => Some(u32::from(address)).filter(|number| *number != 0),
+        IpAddr::V6(_) => None,
+    }
+}
+
 /// The capabilities of `endpoint`, whose device names `interface` for groups.
 fn snapshot(endpoint: &Endpoint, interface: Option<u32>) -> CapabilitySnapshot {
     let mut snapshot = CapabilitySnapshot::new(
@@ -1079,6 +1120,10 @@ fn snapshot(endpoint: &Endpoint, interface: Option<u32>) -> CapabilitySnapshot {
     if endpoint.request.group_tx.is_some() {
         snapshot.interface = interface;
     }
+    if let Some(device) = endpoint.request.device {
+        snapshot.interface = Some(device.get());
+        snapshot.set_state(Capability::DeviceBinding, CapabilityState::Active);
+    }
     snapshot
 }
 
@@ -1089,7 +1134,7 @@ impl Drop for Cable {
 }
 
 impl Backend for Cable {
-    const CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+    const CONTRACT: ContractVersion = ContractVersion::new(1, 1);
 
     type Endpoint = Endpoint;
     type TxSeat = TxSeat;
@@ -1246,6 +1291,9 @@ impl Backend for Cable {
         if self.has(Defect::ForgetsGroupTx) {
             endpoint.request.group_tx = None;
         }
+        if self.has(Defect::ForgetsDevice) {
+            endpoint.request.device = None;
+        }
         endpoint.unsent = None;
         endpoint.began = None;
         endpoint.short = false;
@@ -1274,6 +1322,46 @@ impl Backend for Cable {
     /// An endpoint gets only what goes to its own address.
     fn isolates_paths(&self) -> bool {
         true
+    }
+
+    /// An end of a cable has every address.
+    fn owns_address(&self, _: IpAddr) -> bool {
+        !self.has(Defect::DisownsAddress)
+    }
+
+    fn interface_index(&self, address: IpAddr) -> Option<u32> {
+        if self.has(Defect::CountsFromZero) {
+            return Some(0);
+        }
+        number_of(address)
+    }
+
+    fn on_interface(&self, interface: u32, address: IpAddr) -> Option<OnInterface> {
+        let number = number_of(address)?;
+        Some(if self.has(Defect::LosesAddress) {
+            OnInterface::Nowhere
+        } else if number == interface && !self.has(Defect::DeniesInterface) {
+            OnInterface::Yes
+        } else {
+            OnInterface::No
+        })
+    }
+
+    fn has_address(&self, _: u32) -> Option<bool> {
+        Some(!self.has(Defect::DeniesAddress))
+    }
+
+    /// The interfaces of one address at the two ends are joined.
+    fn route_interface(&self, target: IpAddr) -> Option<u32> {
+        if self.has(Defect::RoutesToZero) {
+            return Some(0);
+        }
+        number_of(target)
+    }
+
+    /// It has no timed route, and refuses a request for one.
+    fn etf_supported(&self) -> bool {
+        false
     }
 
     /// The other end has a datagram when the flush returns.
@@ -2227,7 +2315,7 @@ impl TxHalf for Tx {
         if destination.is_ipv4() != self.common.place.inbox.local.is_ipv4() {
             return Err(RouteError::FamilyMismatch);
         }
-        // It has one interface and nobody else on it: a datagram for a group
+        // Nobody else is on its interface: a datagram for a group
         // reaches no one, with any TTL and loopback.
         let group = destination.ip().is_multicast()
             && self.request.group_tx.is_none()

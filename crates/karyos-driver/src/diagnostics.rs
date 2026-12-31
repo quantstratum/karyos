@@ -104,6 +104,28 @@ pub enum ErrorCode {
     /// the shared interface, or 0. The message has the addresses of the paths and the
     /// interface.
     PathsNotApart = 19,
+    /// The unicast control endpoint that multicast images send from had failed for
+    /// good, and its recovery ended (ADR-0154). Either it works again at its
+    /// address, or it did not come back within half of `image_liveness_timeout`:
+    /// then the paths that sent from it are lost, and an image with no other path
+    /// ended. New images use a control endpoint at a new port. The key is the id of
+    /// the endpoint that failed and the result, 1 for one that is back and 2 for a
+    /// lost one; the message has the address and the number of images that ended.
+    ControlEndpointRecovery = 20,
+    /// The controls of a path of a multicast channel with two or more entries in
+    /// `paths` do not leave from a socket on its interface, or do so again (ADR-0158).
+    /// Without the interface the path can seem to work over the link of another one. The
+    /// gauge `network paths in a control fallback` says how many paths are so now. The key
+    /// has the subscription, its first endpoint in the upper 32 bits and its stream in
+    /// the lower ones, and then twice the place of the path in `paths`, plus 1 when it
+    /// entered the state. The message has the reason.
+    PathControlFallback = 21,
+    /// A path of such a channel gets data, and none of its RTTM REQUESTs of the last
+    /// `image_liveness_timeout` had a reply; or it has replies again. The routes to its
+    /// address and the reverse path filter of the host are the first places to look at.
+    /// The gauge `network paths without replies` says how many paths are so now. The key
+    /// is that of [`PathControlFallback`](Self::PathControlFallback).
+    PathWithoutReplies = 22,
 }
 
 /// The agent that reported an error.

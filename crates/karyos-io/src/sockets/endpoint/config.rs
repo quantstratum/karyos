@@ -178,6 +178,9 @@ pub struct SocketsConfig {
     /// `SO_REUSEPORT` before it binds, so each etf queue's socket can join
     /// its port. Unicast only: refused with a multicast group.
     pub etf_route: bool,
+    /// The interface that the socket is bound to, by its index (ADR-0158):
+    /// [`EndpointRequest::device`](crate::backend::driver::EndpointRequest::device).
+    pub device: Option<NonZeroU32>,
 }
 
 impl SocketsConfig {
@@ -203,6 +206,7 @@ impl SocketsConfig {
             require: CapabilitySet::EMPTY,
             protection: Protection::Trusted,
             etf_route: false,
+            device: None,
         }
     }
 
@@ -303,6 +307,15 @@ impl SocketsConfig {
                 return Err(invalid("etf_route", 1));
             }
         }
+        if let Some(device) = self.device {
+            // A group has its interface in the join or in `group_tx`, and an etf
+            // queue has it in its own request.
+            let other = self.multicast.is_some() || self.group_tx.is_some() || self.etf_route;
+            let nameless = self.local.is_ipv6() && self.local.ip().is_unspecified();
+            if other || nameless {
+                return Err(invalid("device", u64::from(device.get())));
+            }
+        }
         if self.protection != Protection::Trusted {
             return Err(OpenError::ProtectionUnavailable);
         }
@@ -363,6 +376,7 @@ impl CapabilitySnapshot {
             path_mtu: CapabilityState::NotRequested,
             uring_ring: CapabilityState::NotRequested,
             xdp_socket: CapabilityState::NotRequested,
+            device_binding: probes.device_binding,
         }
     }
 }

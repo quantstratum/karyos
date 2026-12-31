@@ -408,7 +408,7 @@ fn a_port_that_returns_by_slot_is_seen() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 104] = [
+const DEFECTS: [(Defect, &[&str]); 114] = [
     (
         Defect::TakesAnyGroup,
         &["halves_refuse_a_group_without_its_settings"],
@@ -429,6 +429,46 @@ const DEFECTS: [(Defect, &[&str]); 104] = [
         &["halves_send_to_groups_or_say_so"],
     ),
     (Defect::LosesInterface, &["halves_send_to_groups_or_say_so"]),
+    (Defect::NumbersTwice, &["halves_send_to_groups_or_say_so"]),
+    (
+        Defect::HidesDevice,
+        &[
+            "halves_bind_to_their_interface_or_say_so",
+            "halves_send_to_groups_or_say_so",
+        ],
+    ),
+    (
+        Defect::ClaimsDevice,
+        &["halves_bind_to_their_interface_or_say_so"],
+    ),
+    (
+        Defect::ForgetsDevice,
+        &["halves_bind_to_their_interface_or_say_so"],
+    ),
+    (
+        Defect::DisownsAddress,
+        &["halves_are_at_an_address_of_the_backend"],
+    ),
+    (
+        Defect::DeniesInterface,
+        &["halves_send_to_groups_or_say_so"],
+    ),
+    (Defect::LosesAddress, &["halves_send_to_groups_or_say_so"]),
+    (
+        Defect::DeniesAddress,
+        &["halves_bind_to_their_interface_or_say_so"],
+    ),
+    (
+        Defect::CountsFromZero,
+        &[
+            "halves_are_at_an_address_of_the_backend",
+            "halves_send_to_groups_or_say_so",
+        ],
+    ),
+    (
+        Defect::RoutesToZero,
+        &["halves_are_at_an_address_of_the_backend"],
+    ),
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -596,6 +636,7 @@ const DEFECTS: [(Defect, &[&str]); 104] = [
     (
         Defect::ReopensAtOnce,
         &[
+            "halves_bind_to_their_interface_or_say_so",
             "halves_send_to_groups_or_say_so",
             "halves_open_again_without_room_for_another",
             "halves_open_again_after_a_reset",
@@ -1072,7 +1113,7 @@ fn a_result_says_what_was_missing() {
     assert!(!report.is_good());
     assert_eq!(
         report.to_string(),
-        "contract 1.0 over a backend for contract 1.0\n\
+        "contract 1.1 over a backend for contract 1.1\n\
          NOT RUN  end_while_receiving/shared: needs \"the last port ends\": not on this bench\n\
          1 cases: 0 passed, 0 failed, 1 not run; NOTHING PASSED"
     );

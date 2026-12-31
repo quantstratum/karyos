@@ -2,7 +2,8 @@
 
 //! The read-only netlink adapter of ADR-0038: a bounded parser of netlink
 //! messages and attributes, the exchange of one dump, and the query for the
-//! interfaces that have an IPv4 address (ADR-0150). The AF_XDP backend adds the
+//! interfaces that have an IPv4 address (ADR-0150) and the one for the route to an
+//! address (ADR-0158). The AF_XDP backend adds the
 //! neighbour table (`xdp::netlink`). Control path only; safe code over `rustix`
 //! `net`.
 //!
@@ -16,8 +17,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::Ipv4Addr;
-use std::time::{Duration, Instant};
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Bytes of `struct nlmsghdr`.
 pub const NLMSG_HDR: usize = 16;
@@ -25,26 +25,51 @@ pub const NLMSG_HDR: usize = 16;
 pub const NLA_HDR: usize = 4;
 /// Bytes of `struct ifaddrmsg`.
 const IFADDRMSG: usize = 8;
+/// Bytes of `struct rtmsg`.
+const RTMSG: usize = 12;
+/// The most bytes of a request for a route: the headers, an attribute of 16 bytes and one of
+/// a byte.
+const ROUTE_REQUEST: usize = NLMSG_HDR + RTMSG + (NLA_HDR + 16) + (NLA_HDR + 4);
+/// Bytes of a request for the local entry of an IPv4 address: the headers, and an
+/// attribute of 4 bytes.
+const LOCAL_REQUEST: usize = NLMSG_HDR + RTMSG + NLA_HDR + 4;
 
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
+const RTM_NEWROUTE: u16 = 24;
+const RTM_GETROUTE: u16 = 26;
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_DUMP: u16 = 0x300;
 const NLM_F_DUMP_INTR: u16 = 0x10;
 /// The address of the interface itself. `IFA_ADDRESS` is the one of the other end
 /// on a point to point link.
 const IFA_LOCAL: u16 = 2;
+/// The bit of `ifa_flags` of an address that is not the first of its network on the
+/// interface.
+const IFA_F_SECONDARY: u8 = 1;
+/// `RTM_F_FIB_MATCH`: the answer is the entry of the table and not the route made of it,
+/// which for an address of this host leaves over the loopback interface. Since Linux 4.13;
+/// an older kernel gives the route.
+const RTM_F_FIB_MATCH: u32 = 0x2000;
+/// `RTN_LOCAL`, the kind of a route to an address of this host, and where `rtmsg` has it.
+const RTN_LOCAL: u8 = 2;
+const RTM_TYPE: usize = 7;
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+const RTA_IP_PROTO: u16 = 27;
+const IPPROTO_UDP: u8 = 17;
 /// The type bits of `nla_type` (`NLA_TYPE_MASK`).
 const NLA_TYPE_MASK: u16 = 0x3fff;
 pub(crate) const AF_INET: u8 = 2;
+const AF_INET6: u8 = 10;
 
-/// The bounds of one dump (ADR-0038: bounded bytes, messages, time).
+/// The bounds of one dump (ADR-0038: bounded bytes and messages). It waits for nothing, so it
+/// needs none in time.
 const RECV_BUFFER: usize = 16384;
 const MAX_RECVS: u32 = 64;
 const MAX_MESSAGES: u32 = 4096;
-const DUMP_TIMEOUT: Duration = Duration::from_millis(500);
 /// How often an incomplete dump of the addresses is asked for: the kernel
 /// interrupts one when an address changes meanwhile.
 const DUMPS: u32 = 3;
@@ -275,7 +300,7 @@ pub(crate) fn absorb(
 }
 
 /// Sends the dump `request`, which has the sequence number `seq`, and gives each
-/// message of the answer to `each`; bounded in receives, messages and time.
+/// message of the answer to `each`; bounded in receives and messages.
 ///
 /// # Errors
 ///
@@ -283,6 +308,29 @@ pub(crate) fn absorb(
 pub(crate) fn dump(
     request: &[u8],
     seq: u32,
+    each: impl FnMut(&Message<'_>) -> Result<(), NetlinkError>,
+) -> Result<(), NetlinkError> {
+    exchange(request, seq, Answer::Dump, each)
+}
+
+/// How the answer to a request ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// With a message that says so.
+    Dump,
+    /// With its first message.
+    One,
+}
+
+/// [`dump`], for a request that is answered as `answer` says.
+///
+/// No receive waits: a duty cycle asks too. The kernel serves a request within the send, and
+/// each further part of a dump within the receive before it, so an answer that is not there
+/// does not come.
+fn exchange(
+    request: &[u8],
+    seq: u32,
+    answer: Answer,
     mut each: impl FnMut(&Message<'_>) -> Result<(), NetlinkError>,
 ) -> Result<(), NetlinkError> {
     use rustix::net::netlink::SocketAddrNetlink;
@@ -309,25 +357,17 @@ pub(crate) fn dump(
         &SocketAddrNetlink::new(0, 0),
     )
     .map_err(os("netlink_send"))?;
-    let mut buffer = vec![0_u8; RECV_BUFFER];
+    // On the stack: a duty cycle asks for an interface, and it does not allocate.
+    let mut buffer = [0_u8; RECV_BUFFER];
     let mut messages_seen = 0;
-    let began = Instant::now();
     for _ in 0..MAX_RECVS {
-        // One bound for the whole dump: each receive gets what is left of it.
-        let left = DUMP_TIMEOUT.saturating_sub(began.elapsed());
-        if left.is_zero() {
-            return Err(NetlinkError::Incomplete);
-        }
-        rustix::net::sockopt::set_socket_timeout(
-            &socket,
-            rustix::net::sockopt::Timeout::Recv,
-            Some(left),
-        )
-        .map_err(os("netlink_timeout"))?;
         // MSG_TRUNC makes the kernel report the datagram's real length, so
         // a reply larger than the buffer is caught, never read short.
-        let (len, total, from) = match rustix::net::recvfrom(&socket, &mut buffer, RecvFlags::TRUNC)
-        {
+        let (len, total, from) = match rustix::net::recvfrom(
+            &socket,
+            &mut buffer,
+            RecvFlags::TRUNC | RecvFlags::DONTWAIT,
+        ) {
             Ok(received) => received,
             Err(rustix::io::Errno::INTR) => continue,
             Err(rustix::io::Errno::AGAIN) => return Err(NetlinkError::Incomplete),
@@ -343,19 +383,39 @@ pub(crate) fn dump(
             continue;
         }
         let datagram = buffer.get(..len).ok_or(NetlinkError::Incomplete)?;
-        if absorb(datagram, seq, &mut messages_seen, &mut each)? {
+        let mut answered = false;
+        let done = absorb(datagram, seq, &mut messages_seen, &mut |message| {
+            answered = true;
+            each(message)
+        })?;
+        if done || (answered && answer == Answer::One) {
             return Ok(());
         }
     }
     Err(NetlinkError::Incomplete)
 }
 
+/// An IPv4 address of an interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InetAddress {
+    /// The index of the interface.
+    index: u32,
+    /// Its own address.
+    local: Ipv4Addr,
+    /// `ifa_scope`, a smaller one for a wider use: 0 global, 253 link, 254 host.
+    scope: u8,
+    /// Whether the interface has a primary address in the same network.
+    secondary: bool,
+}
+
 /// Parses the payload of an `RTM_NEWADDR` message: the 8-byte `ifaddrmsg`, then
-/// attributes, every one of which must parse. The index of the interface and its
-/// own IPv4 address; `None` for a message of another family or without one.
-fn parse_inet_address(payload: &[u8]) -> Result<Option<(u32, Ipv4Addr)>, NetlinkError> {
+/// attributes, every one of which must parse. `None` for a message of another family
+/// or without an own IPv4 address.
+fn parse_inet_address(payload: &[u8]) -> Result<Option<InetAddress>, NetlinkError> {
     let header = payload.get(..IFADDRMSG).ok_or(NetlinkError::Malformed)?;
     let family = *header.first().ok_or(NetlinkError::Malformed)?;
+    let flags = *header.get(2).ok_or(NetlinkError::Malformed)?;
+    let scope = *header.get(3).ok_or(NetlinkError::Malformed)?;
     let index = u32_at(header, 4).ok_or(NetlinkError::Malformed)?;
     let mut local = None;
     for attr in attrs(payload.get(IFADDRMSG..).ok_or(NetlinkError::Malformed)?) {
@@ -365,7 +425,12 @@ fn parse_inet_address(payload: &[u8]) -> Result<Option<(u32, Ipv4Addr)>, Netlink
             local = Some(Ipv4Addr::from(octets));
         }
     }
-    Ok(local.map(|local| (index, local)))
+    Ok(local.map(|local| InetAddress {
+        index,
+        local,
+        scope,
+        secondary: flags & IFA_F_SECONDARY != 0,
+    }))
 }
 
 /// The `RTM_GETADDR` dump request for IPv4 with sequence `seq`.
@@ -384,23 +449,230 @@ fn inet_address_request(seq: u32) -> [u8; NLMSG_HDR + IFADDRMSG] {
 ///
 /// [`NetlinkError`]; `Incomplete` is never absence.
 pub fn inet_owners(address: Ipv4Addr) -> Result<Vec<u32>, NetlinkError> {
+    inet_addresses(|owners: &mut Vec<u32>, held| {
+        if held.local == address {
+            owners.push(held.index);
+        }
+    })
+}
+
+/// Whether the interface `index` is one of those that have `address`; `None` when no
+/// interface has it. One read-only `RTM_GETADDR` dump, which allocates nothing.
+///
+/// # Errors
+///
+/// As [`inet_owners`].
+pub fn inet_owned_by(address: Ipv4Addr, index: u32) -> Result<Option<bool>, NetlinkError> {
+    /// The sequence number of the one request on its socket.
+    const SEQ: u32 = 1;
+    let mut owned = None;
+    dump(&inet_address_request(SEQ), SEQ, |message| {
+        if message.kind == RTM_NEWADDR
+            && let Some(held) = parse_inet_address(message.payload)?
+            && held.local == address
+        {
+            owned = Some(owned == Some(true) || held.index == index);
+        }
+        Ok(())
+    })?;
+    Ok(owned)
+}
+
+/// The request for the entry of the routing tables that serves a datagram to `address`.
+fn local_request(address: Ipv4Addr, seq: u32) -> [u8; LOCAL_REQUEST] {
+    let mut request = [0_u8; LOCAL_REQUEST];
+    let mut header = dump_header(RTM_GETROUTE, RTMSG + NLA_HDR + 4, seq);
+    header[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+    request[..NLMSG_HDR].copy_from_slice(&header);
+    // The family and `rtm_dst_len`; `rtm_flags` are the last 4 bytes.
+    request[NLMSG_HDR] = AF_INET;
+    request[NLMSG_HDR + 1] = 32;
+    request[NLMSG_HDR + 8..NLMSG_HDR + RTMSG].copy_from_slice(&RTM_F_FIB_MATCH.to_ne_bytes());
+    const ATTRIBUTE: usize = NLMSG_HDR + RTMSG;
+    const VALUE: usize = ATTRIBUTE + NLA_HDR;
+    request[ATTRIBUTE..ATTRIBUTE + 2].copy_from_slice(&8_u16.to_ne_bytes());
+    request[ATTRIBUTE + 2..VALUE].copy_from_slice(&RTA_DST.to_ne_bytes());
+    request[VALUE..].copy_from_slice(&address.octets());
+    request
+}
+
+/// The index of the interface that the kernel's routing tables name for `address` of this
+/// host: the one that has it, or one of them. `None` for any other address, whatever route
+/// leads there. A read-only `RTM_GETROUTE` request, which does not wait for a change of the interfaces that is
+/// under way, as the dump of the addresses does on older kernels. It allocates nothing.
+///
+/// # Errors
+///
+/// [`NetlinkError`], also without a route.
+pub fn local_interface(address: Ipv4Addr) -> Result<Option<u32>, NetlinkError> {
+    /// The sequence number of the one request on its socket.
+    const SEQ: u32 = 1;
+    let mut found = Err(NetlinkError::Malformed);
+    exchange(&local_request(address, SEQ), SEQ, Answer::One, |message| {
+        let index = parse_route(message, AF_INET)?;
+        found = Ok((message.payload.get(RTM_TYPE) == Some(&RTN_LOCAL)).then_some(index));
+        Ok(())
+    })?;
+    found
+}
+
+/// The IPv4 address of the interface `index` for an endpoint that names none
+/// (ADR-0158): a primary one, the widest scope first (global, then those between, link,
+/// host), and the first in the kernel's order within a scope. The kernel can list a narrower
+/// scope first, and an address of that scope is no source for other hosts. A secondary
+/// address is not taken: its primary one has the same scope. `None` when there is none.
+///
+/// # Errors
+///
+/// As [`inet_owners`].
+pub fn inet_address_of(index: u32) -> Result<Option<Ipv4Addr>, NetlinkError> {
+    let found = inet_addresses(|best: &mut Option<InetAddress>, held| {
+        if held.index == index {
+            *best = preferred(*best, held);
+        }
+    })?;
+    Ok(found.map(|held| held.local))
+}
+
+/// The one that [`inet_address_of`] takes of `best`, the best of those before it on the
+/// interface, and `held`.
+fn preferred(best: Option<InetAddress>, held: InetAddress) -> Option<InetAddress> {
+    // Of several with the least scope it is the first.
+    let better = best.is_none_or(|best| held.scope < best.scope);
+    if better && !held.secondary {
+        return Some(held);
+    }
+    best
+}
+
+/// What `each` makes of the interfaces and their addresses, one after the other. It
+/// allocates only what `each` does.
+fn inet_addresses<T: Default>(
+    mut each: impl FnMut(&mut T, InetAddress),
+) -> Result<T, NetlinkError> {
     for seq in 1..=DUMPS {
-        let mut owners = Vec::new();
+        let mut found = T::default();
         match dump(&inet_address_request(seq), seq, |message| {
             if message.kind == RTM_NEWADDR
-                && let Some((index, local)) = parse_inet_address(message.payload)?
-                && local == address
+                && let Some(held) = parse_inet_address(message.payload)?
             {
-                owners.push(index);
+                each(&mut found, held);
             }
             Ok(())
         }) {
-            Ok(()) => return Ok(owners),
+            Ok(()) => return Ok(found),
             Err(NetlinkError::Incomplete) => {}
             Err(error) => return Err(error),
         }
     }
     Err(NetlinkError::Incomplete)
+}
+
+/// The request for the route of a UDP datagram to `target`, with sequence `seq`. It
+/// names the protocol: without it the kernel looks up an IPv4 route as one for UDP, but
+/// an IPv6 route for no protocol, which a policy rule by `ipproto` does not match.
+///
+/// Returns the bytes and how many of them count.
+fn route_request(target: IpAddr, seq: u32) -> ([u8; ROUTE_REQUEST], usize) {
+    let (v4, v6);
+    let (family, octets): (u8, &[u8]) = match target {
+        IpAddr::V4(target) => {
+            v4 = target.octets();
+            (AF_INET, &v4)
+        }
+        IpAddr::V6(target) => {
+            v6 = target.octets();
+            (AF_INET6, &v6)
+        }
+    };
+    // An IP address has 4 or 16 bytes: neither length floors.
+    let bytes = u8::try_from(octets.len()).unwrap_or(0);
+    let attribute = u16::from(bytes).saturating_add(4);
+    // One byte of value in an attribute of 5 bytes, padded to a multiple of 4.
+    let mut protocol = [0_u8; 8];
+    protocol[0..2].copy_from_slice(&5_u16.to_ne_bytes());
+    protocol[2..4].copy_from_slice(&RTA_IP_PROTO.to_ne_bytes());
+    protocol[4] = IPPROTO_UDP;
+    let body = RTMSG
+        .saturating_add(usize::from(attribute))
+        .saturating_add(protocol.len());
+    let mut header = dump_header(RTM_GETROUTE, body, seq);
+    // One route, not a dump of the tables.
+    header[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+    // The family and `rtm_dst_len`, the whole address; the kernel fills the rest.
+    let mut route = [0_u8; RTMSG];
+    route[0] = family;
+    route[1] = bytes.saturating_mul(8);
+    let (length, kind) = (attribute.to_ne_bytes(), RTA_DST.to_ne_bytes());
+    let parts: [&[u8]; 6] = [&header, &route, &length, &kind, octets, &protocol];
+    let mut request = [0_u8; ROUTE_REQUEST];
+    let mut written = 0;
+    for (place, byte) in request.iter_mut().zip(parts.into_iter().flatten()) {
+        *place = *byte;
+        written = usize::saturating_add(written, 1);
+    }
+    (request, written)
+}
+
+/// Parses `message` as the answer to a request for the route to an address of
+/// `family`: `RTM_NEWROUTE` with the 12-byte `rtmsg`, then attributes, every one of
+/// which must parse. The index of the interface that the route leaves over. An answer
+/// without one, or of another kind, says nothing of the route: it is an error.
+fn parse_route(message: &Message<'_>, family: u8) -> Result<u32, NetlinkError> {
+    let payload = message.payload;
+    let header = payload.get(..RTMSG).ok_or(NetlinkError::Malformed)?;
+    if message.kind != RTM_NEWROUTE || header.first() != Some(&family) {
+        return Err(NetlinkError::Malformed);
+    }
+    let mut leaves_over = None;
+    for attr in attrs(payload.get(RTMSG..).ok_or(NetlinkError::Malformed)?) {
+        let attr = attr?;
+        if attr.kind == RTA_OIF {
+            let index = <[u8; 4]>::try_from(attr.payload).map_err(|_| NetlinkError::Malformed)?;
+            leaves_over = Some(u32::from_ne_bytes(index)).filter(|index| *index != 0);
+        }
+    }
+    leaves_over.ok_or(NetlinkError::Malformed)
+}
+
+/// The index of the interface over which the kernel sends a UDP datagram of this
+/// process to `target` now, by its own lookup, policy rules included: a read-only
+/// `RTM_GETROUTE` request that names UDP, which the kernel takes as one for the user of
+/// the process. `None` when it has no route.
+///
+/// # Errors
+///
+/// [`NetlinkError`]; no other failure is taken for the absence of a route.
+pub fn route_interface(target: IpAddr) -> Result<Option<u32>, NetlinkError> {
+    /// The sequence number of the one request on its socket.
+    const SEQ: u32 = 1;
+    let family = match target {
+        IpAddr::V4(_) => AF_INET,
+        IpAddr::V6(_) => AF_INET6,
+    };
+    let mut leaves_over = None;
+    let (request, length) = route_request(target, SEQ);
+    let request = request.get(..length).unwrap_or_default();
+    let asked = exchange(request, SEQ, Answer::One, |message| {
+        leaves_over = Some(parse_route(message, family)?);
+        Ok(())
+    });
+    routed(asked, leaves_over)
+}
+
+/// What [`route_interface`] says after the exchange `asked` that found `leaves_over`.
+fn routed(
+    asked: Result<(), NetlinkError>,
+    leaves_over: Option<u32>,
+) -> Result<Option<u32>, NetlinkError> {
+    use rustix::io::Errno;
+    let none = [Errno::NETUNREACH, Errno::HOSTUNREACH].map(Errno::raw_os_error);
+    match asked {
+        // An end without a route is no answer to this request.
+        Ok(()) => leaves_over.map(Some).ok_or(NetlinkError::Malformed),
+        Err(NetlinkError::Kernel { errno }) if none.contains(&errno) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
@@ -458,6 +730,9 @@ pub(crate) mod tests {
                     prop_assert!(attr.payload.len() <= message.payload.len());
                 }
                 let _ = parse_inet_address(message.payload);
+                for family in [AF_INET, AF_INET6] {
+                    let _ = parse_route(&message, family);
+                }
             }
             for attr in attrs(&bytes) {
                 let Ok(attr) = attr else { break };
@@ -474,13 +749,19 @@ pub(crate) mod tests {
             own in any::<[u8; 4]>(),
             other in any::<[u8; 4]>(),
             own_first in any::<bool>(),
+            scope in any::<u8>(),
+            secondary in any::<bool>(),
         ) {
             let mut attributes: Vec<(u16, &[u8])> = vec![(1, &other), (IFA_LOCAL, &own), (3, b"g0\0")];
             if own_first {
                 attributes.swap(0, 1);
             }
-            let payload = address_payload(AF_INET, index, &attributes);
-            prop_assert_eq!(parse_inet_address(&payload), Ok(Some((index, own.into()))));
+            let mut payload = address_payload(AF_INET, index, &attributes);
+            // The flags of a record have more than the one that is read.
+            payload[2] = 0x80 | u8::from(secondary);
+            payload[3] = scope;
+            let held = InetAddress { index, local: own.into(), scope, secondary };
+            prop_assert_eq!(parse_inet_address(&payload), Ok(Some(held)));
             // The last attribute has one byte of padding.
             prop_assert!(parse_inet_address(&payload[..payload.len() - 2]).is_err());
         }
@@ -495,6 +776,40 @@ pub(crate) mod tests {
         let long = address_payload(AF_INET, 3, &[(IFA_LOCAL, &[0; 16])]);
         assert_eq!(parse_inet_address(&long), Err(NetlinkError::Malformed));
         assert_eq!(parse_inet_address(&[2; 7]), Err(NetlinkError::Malformed));
+    }
+
+    /// The widest scope wins wherever it stands, the kernel's order decides within
+    /// one, a secondary address is never taken, and loopback alone is enough.
+    #[test]
+    fn an_interface_gives_its_first_primary_address_of_the_widest_scope() {
+        const GLOBAL: u8 = 0;
+        const LINK: u8 = 253;
+        const HOST: u8 = 254;
+        let at = |last: u8, scope, secondary| InetAddress {
+            index: 3,
+            local: Ipv4Addr::new(10, 0, 0, last),
+            scope,
+            secondary,
+        };
+        let (host, link) = (at(1, HOST, false), at(2, LINK, false));
+        let (first, second) = (at(3, GLOBAL, false), at(4, GLOBAL, false));
+        let also = at(5, GLOBAL, true);
+        for (held, wanted) in [
+            (&[host, link, first, second][..], Some(first)),
+            (&[second, link, first, host], Some(second)),
+            (&[also, host, link, first], Some(first)),
+            (&[host, link], Some(link)),
+            (&[also, host], Some(host)),
+            (&[host], Some(host)),
+            (&[also], None),
+            (&[], None),
+        ] {
+            assert_eq!(
+                held.iter().copied().fold(None, preferred),
+                wanted,
+                "{held:?}"
+            );
+        }
     }
 
     #[test]
@@ -529,6 +844,115 @@ pub(crate) mod tests {
         assert_eq!(message.payload[0], AF_INET);
     }
 
+    #[test]
+    fn the_request_for_a_route_asks_for_udp_to_one_address() {
+        let six = std::net::Ipv6Addr::new(0xff15, 0, 0, 0, 0, 0, 0, 1);
+        for (target, family, bits, octets) in [
+            (
+                IpAddr::from([239, 1, 2, 3]),
+                AF_INET,
+                32,
+                vec![239, 1, 2, 3],
+            ),
+            (IpAddr::V6(six), AF_INET6, 128, six.octets().to_vec()),
+        ] {
+            let (request, length) = route_request(target, 9);
+            let parsed: Vec<_> = messages(&request[..length]).map(Result::unwrap).collect();
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(
+                (parsed[0].kind, parsed[0].flags, parsed[0].seq),
+                (RTM_GETROUTE, NLM_F_REQUEST, 9)
+            );
+            assert_eq!(parsed[0].payload[..2], [family, bits]);
+            let attributes: Vec<_> = attrs(&parsed[0].payload[RTMSG..])
+                .map(Result::unwrap)
+                .collect();
+            let attributes: Vec<_> = attributes.iter().map(|a| (a.kind, a.payload)).collect();
+            assert_eq!(
+                attributes,
+                [(RTA_DST, &octets[..]), (RTA_IP_PROTO, &[IPPROTO_UDP][..])]
+            );
+        }
+    }
+
+    #[test]
+    fn the_request_for_a_local_entry_asks_for_the_entry_itself() {
+        let request = local_request(Ipv4Addr::new(10, 1, 2, 3), 9);
+        let parsed: Vec<_> = messages(&request).map(Result::unwrap).collect();
+        assert_eq!(parsed.len(), 1);
+        let one = parsed[0];
+        assert_eq!(
+            (one.kind, one.flags, one.seq),
+            (RTM_GETROUTE, NLM_F_REQUEST, 9)
+        );
+        assert_eq!(one.payload[..2], [AF_INET, 32]);
+        assert_eq!(u32_at(one.payload, 8), Some(RTM_F_FIB_MATCH));
+        let attributes: Vec<_> = attrs(&one.payload[RTMSG..]).map(Result::unwrap).collect();
+        assert_eq!(attributes.len(), 1);
+        assert_eq!(
+            (attributes[0].kind, attributes[0].payload),
+            (RTA_DST, &[10, 1, 2, 3][..])
+        );
+    }
+
+    /// Only a record of a route with its interface is an answer.
+    #[test]
+    fn a_route_record_gives_the_interface_that_it_leaves_over() {
+        let read = |kind: u16, family: u8, attributes: &[(u16, &[u8])]| {
+            let mut payload = vec![0_u8; RTMSG];
+            payload[0] = family;
+            for (kind, value) in attributes {
+                payload.extend(attr(*kind, value));
+            }
+            let datagram = message(kind, 0, 1, &payload);
+            parse_route(&messages(&datagram).next().unwrap().unwrap(), AF_INET)
+        };
+        let index = 7_u32.to_ne_bytes();
+        let to: (u16, &[u8]) = (RTA_DST, &[239, 1, 2, 3]);
+        let found = read(RTM_NEWROUTE, AF_INET, &[to, (RTA_OIF, &index)]);
+        assert_eq!(found, Ok(7));
+        for refused in [
+            read(RTM_NEWROUTE, AF_INET, &[to]),
+            read(RTM_NEWROUTE, AF_INET, &[(RTA_OIF, &[0; 4])]),
+            read(RTM_NEWROUTE, AF_INET, &[(RTA_OIF, &[7, 0])]),
+            read(RTM_NEWROUTE, AF_INET6, &[(RTA_OIF, &index)]),
+            read(RTM_NEWADDR, AF_INET, &[(RTA_OIF, &index)]),
+        ] {
+            assert_eq!(refused, Err(NetlinkError::Malformed));
+        }
+        let short = message(RTM_NEWROUTE, 0, 1, &[AF_INET; 11]);
+        let short = messages(&short).next().unwrap().unwrap();
+        assert_eq!(parse_route(&short, AF_INET), Err(NetlinkError::Malformed));
+    }
+
+    #[test]
+    fn only_an_unreachable_target_has_no_route() {
+        use rustix::io::Errno;
+        let kernel = |errno: Errno| NetlinkError::Kernel {
+            errno: errno.raw_os_error(),
+        };
+        assert_eq!(routed(Ok(()), Some(7)), Ok(Some(7)));
+        assert_eq!(routed(Ok(()), None), Err(NetlinkError::Malformed));
+        for none in [Errno::NETUNREACH, Errno::HOSTUNREACH] {
+            assert_eq!(routed(Err(kernel(none)), None), Ok(None));
+        }
+        for error in [
+            kernel(Errno::ACCESS),
+            kernel(Errno::INVAL),
+            NetlinkError::Incomplete,
+            NetlinkError::Malformed,
+        ] {
+            assert_eq!(routed(Err(error), None), Err(error));
+        }
+    }
+
+    #[test]
+    fn a_loopback_address_leaves_over_the_loopback_interface() {
+        let lo = std::fs::read_to_string("/sys/class/net/lo/ifindex").unwrap();
+        let lo: u32 = lo.trim().parse().unwrap();
+        assert_eq!(route_interface(Ipv4Addr::LOCALHOST.into()), Ok(Some(lo)));
+    }
+
     /// The kernel routes all of 127.0.0.0/8 to this host, and `lo` has one address
     /// of it.
     #[test]
@@ -537,5 +961,32 @@ pub(crate) mod tests {
         let lo: u32 = lo.trim().parse().unwrap();
         assert_eq!(inet_owners(Ipv4Addr::LOCALHOST), Ok(vec![lo]));
         assert_eq!(inet_owners(Ipv4Addr::new(127, 45, 67, 89)), Ok(vec![]));
+        assert_eq!(inet_address_of(lo), Ok(Some(Ipv4Addr::LOCALHOST)));
+        assert_eq!(inet_address_of(u32::MAX), Ok(None));
+        assert_eq!(local_interface(Ipv4Addr::LOCALHOST), Ok(Some(lo)));
+        let owned = |last, index| inet_owned_by(Ipv4Addr::new(127, 0, 0, last), index);
+        assert_eq!(owned(1, lo), Ok(Some(true)));
+        assert_eq!(owned(1, u32::MAX), Ok(Some(false)));
+        assert_eq!(owned(99, lo), Ok(None));
+    }
+
+    /// A duty cycle asks these: for a path that waits, again and again.
+    #[test]
+    fn the_questions_of_a_path_that_waits_allocate_nothing() {
+        use karyos_sys::alloc_count::count_allocations;
+        let lo = std::fs::read_to_string("/sys/class/net/lo/ifindex").unwrap();
+        let lo: u32 = lo.trim().parse().unwrap();
+        for target in [
+            IpAddr::from([127, 0, 0, 1]),
+            std::net::Ipv6Addr::LOCALHOST.into(),
+        ] {
+            let (route, allocations) = count_allocations(|| route_interface(target));
+            assert_eq!((route, allocations), (Ok(Some(lo)), 0));
+        }
+        let (address, allocations) = count_allocations(|| inet_address_of(lo));
+        assert_eq!((address, allocations), (Ok(Some(Ipv4Addr::LOCALHOST)), 0));
+        let nobody = Ipv4Addr::new(192, 0, 2, 99);
+        let (owners, allocations) = count_allocations(|| inet_owners(nobody));
+        assert_eq!((owners, allocations), (Ok(vec![]), 0));
     }
 }

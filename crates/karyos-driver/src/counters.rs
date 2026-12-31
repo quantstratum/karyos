@@ -84,8 +84,15 @@
 //! M3), written by the conductor. The driver-wide gauge `network channels with
 //! paths not apart` counts the channels to a group that have two paths on one
 //! interface now, or one whose interface is not known; the error log names them
-//! (karyos#1711). If no cell is free for it there is none, as `counters
-//! unavailable` counts.
+//! (karyos#1711). Two more count the declared paths of multicast subscriptions, those
+//! with two or more entries in `paths`, that are in a state now (ADR-0158): `network
+//! paths in a control fallback`, whose controls do not leave from a socket on their
+//! interface, and `network paths without replies`, which get data and no RTTM REPLY. A
+//! path whose link is down gets no data, so it is in neither if its socket is still bound
+//! to the interface: 0 does not say that every path works. Its failed sends are in
+//! [`network_path_states`](crate::embedded::EmbeddedDriver::network_path_states). If
+//! no cell is free for one of the three there is none, as `counters unavailable`
+//! counts.
 //!
 //! With a network, the agents' system counters are driver-wide event
 //! cells (`quantstratum-docs: karyos/design/management-agent-gap-analysis.md`,

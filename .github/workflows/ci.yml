@@ -408,11 +408,17 @@ jobs:
   # jobs that build natively are about other things or have a leg on the
   # project's Mac. KARYOS_TIMENS_REQUIRED makes the test fail instead of
   # skipping, and the last line fails if no test of that name ran.
+  #
+  # The tests of karyos-driver that take a network interface down, filter ports
+  # and route by the source port need a user and a network namespace of their own,
+  # under the same setting (karyos#1745), so their step is here too.
+  # KARYOS_NETNS_REQUIRED does the same for them. The log keeps a line of each case,
+  # with what an image or a path had, and the step fails if one is missing.
   time-namespace:
-    name: Trace time of another time namespace
+    name: Tests in namespaces of their own
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Let this hosted machine's user make namespaces
         run: |
@@ -428,3 +434,63 @@ jobs:
           cargo test -p karyos-agent --all-features --locked --test realtime_evidence -- \
             --exact a_client_in_another_time_namespace_gets_a_reason | tee "$RUNNER_TEMP/timens.log"
           grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/timens.log"
+      # Two of the links of scripts/privileged-test.sh, whose test names these are, and
+      # a /sys that shows them (karyos#1790).
+      - name: Join groups without an interface, and take the address of one
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          # The name of the binary is read from the output.
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo test -p karyos-io --lib --locked --no-run 2>&1 | tee "$RUNNER_TEMP/build.log"
+          binary="$(sed -n 's|.*Executable unittests src/lib.rs (\(.*\))|\1|p' "$RUNNER_TEMP/build.log")"
+          test -x "$binary"
+          unshare --user --map-root-user --net --mount bash -euc '
+            mount -t sysfs sysfs /sys
+            ip link set lo up
+            ip link add g0 mtu 1400 type veth peer name g0p mtu 1400
+            ip link add g1 mtu 1520 type veth peer name g1p mtu 1520
+            ip addr add 10.81.0.1/24 dev g0
+            ip addr add 10.82.0.1/24 dev g1
+            ip addr add fd81::1/64 dev g0 nodad
+            ip addr add fd82::1/64 dev g1 nodad
+            for link in g0 g0p g1 g1p; do ip link set "$link" up; done
+            KARYOS_PRIVILEGED_NET=1 "$0" --ignored --test-threads=1 \
+              privileged_a_group_without_an_interface \
+              privileged_an_ipv6_group_without_an_interface \
+              privileged_an_endpoint_on_a_device' "$binary" | tee "$RUNNER_TEMP/groups.log"
+          grep -q '^test result: ok. 3 passed' "$RUNNER_TEMP/groups.log"
+      - name: Lose an interface, filter ports and route by them
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          KARYOS_NETNS_REQUIRED: '1'
+        run: |
+          cargo test -p karyos-driver --all-features --locked --lib -- --nocapture \
+            --test-threads=1 net::e2e::own_namespace:: net::e2e::declared_paths:: |
+            tee "$RUNNER_TEMP/netns.log"
+          grep -q '^test result: ok. 10 passed' "$RUNNER_TEMP/netns.log"
+          # Each case wrote its line, and wrote it once.
+          once() { test "$(grep -cF "case $1: " "$RUNNER_TEMP/netns.log")" = 1 || { echo "not once: $1"; exit 1; }; }
+          for control in true false; do
+            for lost in k0 k1; do
+              for mixed in true false; do once "$lost lost, mixed $mixed, control $control"; done
+            done
+            for network in Open Stateful GroupPortOnly RoutedByPort; do once "$network, control $control"; done
+          done
+          for lost in k0 k1; do
+            once "two drivers, $lost lost"
+            for away in 0 3000; do once "$lost made again after $away ms"; done
+            for groups in '1, 1' '1, 2'; do once "replies of groups [$groups], $lost lost"; done
+            for net in Apart Shared; do once "$net networks, $lost down and up"; done
+            once "$lost without the address"
+          done
+          for groups in '1, 1' '1, 2'; do once "replies of groups [$groups], nothing lost"; done
+          for one in true false; do
+            for two in true false; do
+              for filter in strict loose; do once "tables $one, $filter filter, carrier $two"; done
+            done
+            for removed in 0 1; do once "shared interfaces, mixed $one, removed $removed"; done
+          done
+          once "an interface made again 40 times"

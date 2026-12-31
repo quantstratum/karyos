@@ -532,6 +532,20 @@ impl PathBindings {
         count
     }
 
+    /// Removes the binding of `path` of `slot`, which can no longer send to its
+    /// publisher (ADR-0154 decision 6). The image stays. Returns whether there
+    /// was one.
+    pub(crate) fn lose(&mut self, slot: SlotRef, path: usize) -> bool {
+        let binding = self
+            .row_mut(slot)
+            .and_then(|row| row.paths.get_mut(path))
+            .and_then(Option::take);
+        if binding.is_some() {
+            self.counters.bump(|c| &mut c.lost);
+        }
+        binding.is_some()
+    }
+
     /// The image at `slot` retired: its row and bindings go.
     pub fn image_retired(&mut self, slot: SlotRef) {
         if let Some(row) = self.row_mut(slot) {

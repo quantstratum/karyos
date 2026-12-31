@@ -1086,6 +1086,124 @@ fn group_tx_sets_the_interface_the_ttl_and_the_loopback() {
     }
 }
 
+/// The interfaces on which this network namespace has joined `group`, by
+/// `/proc/net/igmp`: a line for each interface, then an indented one for each of
+/// its groups.
+fn joined_on(group: Ipv4Addr) -> Vec<u32> {
+    let wanted = format!("{:08X}", u32::from_ne_bytes(group.octets()));
+    let table = std::fs::read_to_string("/proc/net/igmp").unwrap();
+    let (mut on, mut found) = (0, Vec::new());
+    for line in table.lines().skip(1) {
+        let first = line.split_whitespace().next().unwrap_or("");
+        if line.starts_with(char::is_whitespace) {
+            if first == wanted {
+                found.push(on);
+            }
+        } else {
+            on = first.parse().unwrap();
+        }
+    }
+    found
+}
+
+/// ADR-0158: an endpoint for a group that names no interface joins the group on the
+/// one of the kernel's route to it, names it, and sends over it.
+#[test]
+fn a_group_without_an_interface_is_joined_on_the_one_that_is_reported() {
+    let group = Ipv4Addr::new(239, 255, 62, 46);
+    if crate::netlink::route_interface(group.into())
+        .unwrap()
+        .is_none()
+    {
+        skip("this host has no route to a group");
+        return;
+    }
+    for interface in [
+        InterfaceSel::Address(Ipv4Addr::UNSPECIFIED),
+        InterfaceSel::Index(0),
+    ] {
+        let mut wanted = config(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+        wanted.multicast = Some(MulticastConfig::new(group.into(), interface));
+        let mut socket = LinuxSocket::new();
+        let named = socket.open(&wanted).unwrap().interface.unwrap();
+        assert_eq!(joined_on(group), [named], "{interface:?}");
+        assert_eq!(socket.multicast_if, Some(MulticastIf::index(named)));
+        assert_eq!(
+            super::super::path_interface::route_interface(group.into()),
+            Some(named)
+        );
+    }
+}
+
+/// The same for an IPv6 group: the membership and the sends have one interface, and a
+/// scope that names another one is refused.
+#[test]
+fn an_ipv6_group_without_an_interface_keeps_the_one_of_its_route() {
+    let group: Ipv6Addr = "ff15::62:46".parse().unwrap();
+    let Ok(Some(route)) = crate::netlink::route_interface(group.into()) else {
+        skip("this host has no route to an IPv6 group");
+        return;
+    };
+    let mut wanted = config(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)));
+    wanted.multicast = Some(MulticastConfig::new(group.into(), InterfaceSel::Index(0)));
+    let mut socket = LinuxSocket::new();
+    assert_eq!(socket.open(&wanted).unwrap().interface, Some(route));
+    assert_eq!(socket.multicast_if, Some(MulticastIf::index(route)));
+    let table = std::fs::read_to_string("/proc/net/igmp6").unwrap();
+    let wide: String = group.octets().iter().map(|b| format!("{b:02x}")).collect();
+    let on: Vec<u32> = table
+        .lines()
+        .filter(|line| line.contains(&wide))
+        .map(|line| line.split_whitespace().next().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(on, [route]);
+    let link_local = |scope| {
+        let group = Ipv6Addr::new(0xff12, 0, 0, 0, 0, 0, 0, 1);
+        socket.serves_scope(&std::net::SocketAddrV6::new(group, 1, 0, scope))
+    };
+    assert!(link_local(0) && link_local(route));
+    assert!(!link_local(route + 1), "it leaves over another interface");
+}
+
+/// Only a route decides, and only a process without netlink leaves the choice to the
+/// kernel. Every other failure refuses the open and names its cause.
+#[test]
+fn a_lookup_of_the_route_that_fails_refuses_the_open() {
+    let refused = |operation, errno: OsErrno| {
+        Err(OpenError::Os {
+            operation,
+            errno: errno.raw_os_error(),
+        })
+    };
+    let socket = |errno: OsErrno| NetlinkError::Os {
+        operation: "netlink_socket",
+        errno: errno.raw_os_error(),
+    };
+    let request = "netlink RTM_GETROUTE";
+    assert_eq!(routed_interface(Ok(Some(7))), Ok(7));
+    assert_eq!(routed_interface(Ok(None)), refused(request, OsErrno::NODEV));
+    for absent in [OsErrno::AFNOSUPPORT, OsErrno::PROTONOSUPPORT] {
+        assert_eq!(routed_interface(Err(socket(absent))), Ok(0));
+    }
+    assert_eq!(
+        routed_interface(Err(socket(OsErrno::PERM))),
+        refused("netlink_socket", OsErrno::PERM)
+    );
+    let kernel = NetlinkError::Kernel {
+        errno: OsErrno::ACCESS.raw_os_error(),
+    };
+    assert_eq!(
+        routed_interface(Err(kernel)),
+        refused(request, OsErrno::ACCESS)
+    );
+    for unusable in [NetlinkError::Incomplete, NetlinkError::Malformed] {
+        assert_eq!(
+            routed_interface(Err(unusable)),
+            refused(request, OsErrno::IO)
+        );
+    }
+}
+
 /// With the unspecified address nothing is chosen, unless a scope ID names an
 /// interface. The kernel then follows the scope ID of a link-local group and
 /// ignores that of a wider one, which is refused.
@@ -1218,5 +1336,93 @@ fn group_tx_refuses_an_interface_that_has_not_the_address() {
             "{ip}"
         );
         assert!(!socket.is_open());
+    }
+}
+
+/// ADR-0158: an endpoint bound to an interface names it, whether or not it asked for
+/// an address, and has its traffic there. One without a device says nothing of it.
+#[test]
+fn an_endpoint_is_bound_to_its_device() {
+    let lo = NonZeroU32::new(inet_owner(Ipv4Addr::LOCALHOST).unwrap().unwrap()).unwrap();
+    let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    for local in [ipv4_any_port(), any] {
+        let mut asked = config(local);
+        asked.device = Some(lo);
+        let mut socket = LinuxSocket::new();
+        // Again on a new descriptor: a reopen needs no more rights than the open.
+        for _ in 0..2 {
+            let probes = socket.open(&asked).unwrap();
+            assert_eq!(probes.device_binding, CapabilityState::Active);
+            assert_eq!(probes.interface, Some(lo.get()));
+            assert_eq!(probes.local.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+            assert_ne!(probes.local.port(), 0);
+            let (mut peer, to) = open_ipv4();
+            let route = RouteAddr::new(to);
+            let sent = SendResult::Sent {
+                sent: 1,
+                error: None,
+            };
+            assert_eq!(socket.send(&route, &[b"karyos"]), sent);
+            let mut buffer = [0; 16];
+            let RecvResult::Datagram { source, .. } = recv_one(&mut peer, &mut buffer) else {
+                panic!("nothing came");
+            };
+            assert_eq!(source, Some(probes.local));
+            socket.close();
+        }
+    }
+    let probes = LinuxSocket::new().open(&config(ipv4_any_port())).unwrap();
+    assert_eq!(probes.device_binding, CapabilityState::NotRequested);
+    assert_eq!(probes.interface, None);
+}
+
+/// An interface that does not exist is no reason to open without it.
+#[test]
+fn an_unknown_device_fails_the_open() {
+    for (index, operation) in [
+        (i32::MAX.unsigned_abs(), "ioctl SIOCGIFNAME"),
+        (u32::MAX, "setsockopt SO_BINDTOIFINDEX"),
+    ] {
+        let mut asked = config(ipv4_any_port());
+        asked.device = NonZeroU32::new(index);
+        let mut socket = LinuxSocket::new();
+        let refused = OpenError::Os {
+            operation,
+            errno: OsErrno::NODEV.raw_os_error(),
+        };
+        assert_eq!(socket.open(&asked), Err(refused));
+        assert!(!socket.is_open());
+    }
+}
+
+/// Without a yes to the look for the device the open fails, whatever the reason.
+#[test]
+fn a_device_that_cannot_be_looked_up_fails_the_open() {
+    assert_eq!(device_found(Ok(())), Ok(()));
+    for error in [OsErrno::NODEV, OsErrno::NXIO, OsErrno::PERM, OsErrno::NOTTY] {
+        let refused = OpenError::Os {
+            operation: "ioctl SIOCGIFNAME",
+            errno: error.raw_os_error(),
+        };
+        assert_eq!(device_found(Err(error)), Err(refused));
+    }
+}
+
+/// Only a host that cannot bind, or refuses the right, leaves the address alone.
+#[test]
+fn a_refused_binding_is_a_fallback_with_its_reason() {
+    let after = |errno: OsErrno| device_binding(Err(errno.into()));
+    for error in [OsErrno::PERM, OsErrno::ACCESS] {
+        let errno = error.raw_os_error();
+        let reason = Reason::Denied { errno };
+        assert_eq!(after(error), Ok(CapabilityState::Fallback(reason)));
+    }
+    for error in [OsErrno::NOPROTOOPT, OsErrno::NOSYS] {
+        let errno = error.raw_os_error();
+        let reason = Reason::Unsupported { errno };
+        assert_eq!(after(error), Ok(CapabilityState::Fallback(reason)));
+    }
+    for error in [OsErrno::NODEV, OsErrno::INVAL, OsErrno::NOMEM] {
+        assert!(after(error).is_err(), "{error:?}");
     }
 }

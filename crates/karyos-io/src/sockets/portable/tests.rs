@@ -1106,3 +1106,21 @@ fn a_batched_receive_does_not_allocate_in_steady_state() {
         assert_eq!(allocations, 0);
     }
 }
+
+/// ADR-0158: there is no binding to a device here. The endpoint has its address alone
+/// and says so; without an address it is refused.
+#[test]
+fn a_device_is_a_fallback_to_the_address() {
+    let mut asked = config(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    asked.device = NonZeroU32::new(1);
+    let probes = PortableSocket::new().open(&asked).unwrap();
+    let fallback = CapabilityState::Fallback(Reason::Platform);
+    assert_eq!(probes.device_binding, fallback);
+    assert_eq!(probes.interface, None);
+    asked.local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    let refused = OpenError::InvalidConfig {
+        field: "device",
+        value: 1,
+    };
+    assert_eq!(PortableSocket::new().open(&asked), Err(refused));
+}

@@ -6,6 +6,9 @@
 //! `quantstratum-docs: karyos/reviews/dependency-admission-libc-linux-sockets.md`;
 //! owner items 12 and 29).
 //!
+//! - [`bind_to_device`]: `setsockopt(SOL_SOCKET, SO_BINDTOIFINDEX, index)`
+//!   (ADR-0158; admission record
+//!   `quantstratum-docs: karyos/reviews/dependency-admission-libc-bind-to-interface.md`).
 //! - [`set_multicast_all_off`]: `setsockopt(IPPROTO_IP, IP_MULTICAST_ALL, 0)`,
 //!   or `setsockopt(IPPROTO_IPV6, IPV6_MULTICAST_ALL, 0)` for an IPv6
 //!   socket. A socket bound to the wildcard address then receives only the
@@ -245,6 +248,30 @@ pub(crate) fn set_multicast_all_off(fd: BorrowedFd<'_>, ipv6: bool) -> io::Resul
         (libc::IPPROTO_IP, libc::IP_MULTICAST_ALL)
     };
     set_int(fd, IntOption::new(level, option), 0)
+}
+
+/// `SO_BINDTOIFINDEX` of the kernel's `asm-generic/socket.h` (Linux 5.0), the value
+/// on every architecture that this crate is built for. `libc` 0.2.190 names it for
+/// Android only.
+const SO_BINDTOIFINDEX: libc::c_int = 62;
+
+/// Binds `fd` to the interface of `index`: what it sends leaves over it, and only
+/// what arrives on it is received (ADR-0158). The first binding of a socket needs no
+/// capability since Linux 5.7; a later change needs `CAP_NET_RAW`.
+///
+/// # Errors
+///
+/// The operating system's error, for example `EPERM` for lack of the right; `ENODEV`
+/// for an index that does not fit a C `int`. The kernel takes any other index, also
+/// one that no interface has: the caller looks.
+pub(crate) fn bind_to_device(fd: BorrowedFd<'_>, index: std::num::NonZeroU32) -> io::Result<()> {
+    let value = libc::c_int::try_from(index.get())
+        .map_err(|_| io::Error::from_raw_os_error(libc::ENODEV))?;
+    set_int(
+        fd,
+        IntOption::new(libc::SOL_SOCKET, SO_BINDTOIFINDEX),
+        value,
+    )
 }
 
 /// Sets `SO_PRIORITY` of `fd` to `priority`: the queue its datagrams take

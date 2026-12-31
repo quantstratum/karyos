@@ -1005,14 +1005,14 @@ fn a_subscription_holds_an_endpoint_per_path() {
             "host",
             "the second path of a_subscription_holds_an_endpoint_per_path: its join failed on this host",
         );
-        // Its first path and the SOLICIT endpoint (plan 164).
+        // Its first path and that one's control socket (ADR-0158).
         assert_eq!(driver.network_held_endpoints(), 2);
         assert!(driver.remove_network_subscription(subscription).unwrap());
         assert_eq!(driver.network_held_endpoints(), 0);
         return;
     }
-    // Both paths and the SOLICIT endpoint (plan 164).
-    assert_eq!(driver.network_held_endpoints(), 3);
+    // Both paths and a control socket for each (ADR-0158).
+    assert_eq!(driver.network_held_endpoints(), 4);
     assert!(driver.remove_network_subscription(subscription).unwrap());
     assert_eq!(driver.network_held_endpoints(), 0);
 }
@@ -1050,11 +1050,10 @@ fn every_path_of_a_subscription_carries_its_identity() {
         let _ = driver.do_work().unwrap();
     }
     let identities = driver.net.as_ref().unwrap().path_identities(6);
-    // One per path: the SOLICIT endpoint holds no receiver entry.
-    assert_eq!(
-        identities.len(),
-        driver.network_held_endpoints() - driver.network_solicit_endpoints().len()
-    );
+    // One per path: a control socket holds no receiver entry.
+    let rows = driver.net.as_ref().unwrap().send_endpoints.iter();
+    let data = |row: &&crate::net::SendEndpoint| row.purpose == crate::net::EndpointPurpose::Data;
+    assert_eq!(identities.len(), rows.filter(data).count());
     assert!(!identities.is_empty());
     assert!(
         identities.iter().all(|held| *held == Some(identity(77, 5))),
@@ -1237,6 +1236,34 @@ fn paired_paths_must_leave_through_distinct_interfaces() {
     );
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn paired_paths_off_linux_checks_known_egresses_when_source_is_none() {
+    use super::super::subscribe::paired_paths_on_distinct_interfaces_with;
+
+    let route = |address: IpAddr| match address {
+        IpAddr::V4(v4) => Some(u32::from(v4.octets()[1]) + 2),
+        IpAddr::V6(_) => Some(1),
+    };
+    let paired = paired_channel("10.0.0.5@10.0.0.9:40123;10.1.0.5@10.1.0.9:40123");
+    // Distinct known egresses pass when source interface is None off Linux.
+    assert_eq!(
+        paired_paths_on_distinct_interfaces_with(&paired, |_| None, route),
+        Ok(())
+    );
+    // Path not known at all (both route_interface and interface_index are None)
+    // passes outside Linux.
+    assert_eq!(
+        paired_paths_on_distinct_interfaces_with(&paired, |_| None, |_| None),
+        Ok(())
+    );
+    // Equal known egresses are still refused even when source interface is None.
+    assert_eq!(
+        paired_paths_on_distinct_interfaces_with(&paired, |_| None, |_| Some(2)),
+        Err(crate::error::DriverError::UnsupportedChannel)
+    );
+}
+
 /// #294 tests: an unsubscription the receiver's full ring refuses waits,
 /// and is posted once the ring has room, keeping its buffer.
 #[test]
@@ -1391,8 +1418,9 @@ pub(in crate::net) fn entry(
         reliable: true,
         control: None,
         solicit: None,
-        solicit_v6: false,
-        solicit_reopen: crate::net::Reopen::default(),
+        sockets: Default::default(),
+        states: Default::default(),
+        first_multicast: None,
         control_reopens: Default::default(),
         later: paths,
         watch: crate::agents::endpoints::paths::PathWatch::default(),
@@ -3759,7 +3787,17 @@ fn later_path_control_group_is_retained_for_retry() {
         nak_control: vec![first_control, second_control],
         ..channel(g1)
     };
-    let sub = b.add_network_subscription(10, &paired).unwrap();
+    let sub = match b.add_network_subscription(10, &paired) {
+        // Without the interface of the first path (macOS) the channel is refused.
+        Err(crate::error::DriverError::UnknownInterface { .. }) => {
+            crate::test_ports::skipped(
+                "host",
+                "later_path_control_group_is_retained_for_retry: the first path has no interface",
+            );
+            return;
+        }
+        added => added.unwrap(),
+    };
     if b.network_path_counters().1 > 0 {
         // macOS std sockets bind no two sockets to one port for the same
         // multicast group; on Linux both paths open.

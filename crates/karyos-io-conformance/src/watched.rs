@@ -11,8 +11,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use karyos_io::backend::driver::{
-    Backend, BackendCounter, CapabilitySnapshot, ContractVersion, EndpointRequest, Progress,
-    RxBack, Seat, Seats, TxBack, TxHalf,
+    Backend, BackendCounter, CapabilitySnapshot, ContractVersion, EndpointRequest, OnInterface,
+    Progress, RxBack, Seat, Seats, TxBack, TxHalf,
 };
 use karyos_io::backend::{
     BackendFailure, BorrowRejected, Budget, CancelOutcome, ClaimError, CompletionHandler,
@@ -431,6 +431,30 @@ impl<B: Backend> Backend for Watched<B> {
 
     fn isolates_paths(&self) -> bool {
         self.backend.isolates_paths()
+    }
+
+    fn owns_address(&self, address: std::net::IpAddr) -> bool {
+        self.backend.owns_address(address)
+    }
+
+    fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
+        self.backend.interface_index(address)
+    }
+
+    fn on_interface(&self, interface: u32, address: std::net::IpAddr) -> Option<OnInterface> {
+        self.backend.on_interface(interface, address)
+    }
+
+    fn has_address(&self, interface: u32) -> Option<bool> {
+        self.backend.has_address(interface)
+    }
+
+    fn route_interface(&self, target: std::net::IpAddr) -> Option<u32> {
+        self.backend.route_interface(target)
+    }
+
+    fn etf_supported(&self) -> bool {
+        self.backend.etf_supported()
     }
 
     fn supports_managed_guards(&self) -> bool {

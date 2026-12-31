@@ -62,6 +62,7 @@ capabilities! {
     PathMtu = 11,
     UringRing = 12,
     XdpSocket = 13,
+    DeviceBinding = 14,
 }
 
 impl CapabilitySet {
@@ -241,7 +242,9 @@ pub struct CapabilitySnapshot {
     pub local: SocketAddr,
     /// Index of the interface that carries the endpoint's groups, joined or
     /// only sent to, or that has `local`: the one that is really used in this epoch.
-    /// Never 0, and never a guess. `None` where the backend does not know it or leaves
+    /// Never 0, and never a guess. A backend that implements
+    /// [`interface_index`](super::Backend::interface_index) uses the numbers of that
+    /// method. `None` where the backend does not know it or leaves
     /// the choice to the system.
     ///
     /// A backend that says `true` to
@@ -256,6 +259,12 @@ pub struct CapabilitySnapshot {
     ///   [`InterfaceSel::Address`] or an [`InterfaceSel::Index`] other than 0 selects
     ///   it, whatever `local` is. A backend that joined the group and cannot find out
     ///   the index says `None`.
+    /// - With `multicast` and neither of them, the request selects none. A backend that
+    ///   chooses one itself names it here if it joins the group on it and sends to the
+    ///   group over it for the whole epoch, as the sockets backend does on Linux.
+    ///
+    /// An endpoint that is bound to its [`device`](super::EndpointRequest::device)
+    /// names it here. One that uses the address alone in its place says `None`.
     ///
     /// The driver tells redundant paths to a group apart by it. It cannot do so for two
     /// paths on one interface, nor for a path whose request selects one while this is
@@ -309,6 +318,8 @@ pub struct CapabilitySnapshot {
     pub(crate) uring_ring: CapabilityState,
     /// The AF_XDP socket, for [`state`](Self::state) alone.
     pub(crate) xdp_socket: CapabilityState,
+    /// The binding to a device, for [`state`](Self::state) alone.
+    pub(crate) device_binding: CapabilityState,
 }
 
 impl CapabilitySnapshot {
@@ -355,6 +366,7 @@ impl CapabilitySnapshot {
             path_mtu: CapabilityState::NotRequested,
             uring_ring: CapabilityState::NotRequested,
             xdp_socket: CapabilityState::NotRequested,
+            device_binding: CapabilityState::NotRequested,
         }
     }
 
@@ -379,6 +391,7 @@ impl CapabilitySnapshot {
             Capability::PathMtu => self.path_mtu,
             Capability::UringRing => self.uring_ring,
             Capability::XdpSocket => self.xdp_socket,
+            Capability::DeviceBinding => self.device_binding,
         }
     }
 
@@ -404,6 +417,7 @@ impl CapabilitySnapshot {
             Capability::PathMtu => &mut self.path_mtu,
             Capability::UringRing => &mut self.uring_ring,
             Capability::XdpSocket => &mut self.xdp_socket,
+            Capability::DeviceBinding => &mut self.device_binding,
         };
         *held = state;
     }

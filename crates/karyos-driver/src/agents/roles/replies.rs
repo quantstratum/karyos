@@ -10,8 +10,11 @@
 //!
 //! - Only between multicast data endpoints of one local port and one address
 //!   family, and only to a path that is bound now with that source.
+//! - A path that sends from a control endpoint has its replies there and nowhere
+//!   else (ADR-0154): one that comes to another endpoint is refused.
 //! - An RTTM `REPLY` belongs to the path whose probe it answers, an ERR
-//!   `NAK_REPLY` to the image.
+//!   `NAK_REPLY` to the image: it is taken at the control endpoint of any path of
+//!   the image that is bound to its source (ADR-0158).
 //! - One target or none: where two fit, the reply is dropped.
 //! - The protection of a reply is that of the image it names.
 //!
@@ -46,8 +49,9 @@ pub(super) enum Named {
     /// No image and path of these endpoints fit, or it is no reply: it goes the
     /// way of any datagram of its endpoint.
     Nothing,
-    /// More than one fits: it is not taken.
-    TooMany,
+    /// More than one fits, or it came to another endpoint than the one that
+    /// asked: it is not taken.
+    Refused,
 }
 
 /// What a reply says of the request it answers.
@@ -109,7 +113,7 @@ impl<T: StreamTerms> Intake<'_, T> {
             match (self.named_in(index, source, &asked, port), found) {
                 (Named::Nothing, _) => {}
                 (one @ Named::One(_), Named::Nothing) => found = one,
-                _ => return Named::TooMany,
+                _ => return Named::Refused,
             }
         }
         found
@@ -142,6 +146,14 @@ impl<T: StreamTerms> Intake<'_, T> {
         let paths = self.role.sessions.paths();
         let fits = |path: usize| {
             let key = paths.key(image.slot, path)?;
+            let route = image.route(&key, path);
+            if route != key.endpoint {
+                // It asked from its control endpoint, which no other driver has.
+                return (key.source == source
+                    && key.alias == asked.alias
+                    && route == self.endpoint)
+                    .then_some(key.endpoint);
+            }
             let near = key.endpoint == self.endpoint
                 || (port.is_some()
                     && self.role.group_port(key.endpoint) == port
@@ -156,7 +168,7 @@ impl<T: StreamTerms> Intake<'_, T> {
         let endpoint = match asked.probe {
             Some(probe_id) => match image.rtt.probing(probe_id) {
                 Ok(path) => path.and_then(fits),
-                Err(TwoProbes) if bound.next().is_some() => return Named::TooMany,
+                Err(TwoProbes) if bound.next().is_some() => return Named::Refused,
                 Err(TwoProbes) => None,
             },
             None => bound.next().map(|first| {
@@ -165,12 +177,25 @@ impl<T: StreamTerms> Intake<'_, T> {
                     .unwrap_or(first)
             }),
         };
-        endpoint.map_or(Named::Nothing, |endpoint| {
-            Named::One(ReplyTarget {
+        if let Some(endpoint) = endpoint {
+            return Named::One(ReplyTarget {
                 image: index,
                 endpoint,
+            });
+        }
+        // Bound, but it asks from a control endpoint, and this is not the one of the
+        // path that asked: refused, and not taken as a datagram of this endpoint.
+        let misplaced = (0..usize::from(self.role.path_config.max_paths)).any(|path| {
+            paths.key(image.slot, path).is_some_and(|key| {
+                (key.source, key.alias) == (source, asked.alias)
+                    && image.route(&key, path) != key.endpoint
             })
-        })
+        });
+        if misplaced {
+            Named::Refused
+        } else {
+            Named::Nothing
+        }
     }
 
     /// The authenticated image, by index, that the reply in the envelope
@@ -247,7 +272,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                 self.control(source, control);
                 return;
             }
-            Named::TooMany => {
+            Named::Refused => {
                 self.role.count(match control {
                     Control::NakReply(_) => |c| &mut c.nak_replies_unbound,
                     _ => |c| &mut c.rttm_replies_ignored,

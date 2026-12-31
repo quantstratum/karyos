@@ -12,7 +12,7 @@ use super::Backend;
 /// The version of the contract that this core serves.
 ///
 /// Whether this version is released says [`SERVED_CONTRACT_RELEASED`].
-pub const SERVED_CONTRACT: ContractVersion = ContractVersion::new(1, 0);
+pub const SERVED_CONTRACT: ContractVersion = ContractVersion::new(1, 1);
 
 /// Whether [`SERVED_CONTRACT`] is released.
 ///
@@ -22,7 +22,7 @@ pub const SERVED_CONTRACT: ContractVersion = ContractVersion::new(1, 0);
 /// [`SERVED_CONTRACT`] makes it `false` again, until that number is released.
 /// It is not part of the contract, and the comparison of the versions does not
 /// use it.
-pub const SERVED_CONTRACT_RELEASED: bool = true;
+pub const SERVED_CONTRACT_RELEASED: bool = false;
 
 /// A version of the backend contract.
 ///

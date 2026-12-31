@@ -310,7 +310,7 @@ mod tests {
             r#"{"name":"dpdk","compiled":false}"#,
             r#""config":{"schema_version":1,"rule":"exact"}"#,
             r#""cluster_peer":{"written":1,"read":[1],"rule":"cluster-peer-readers-first"}"#,
-            r#""backend_contract":{"version":"1.0","released":true,"rule":"exact-major-min-minor"}"#,
+            r#""backend_contract":{"version":"1.1","released":false,"rule":"exact-major-min-minor"}"#,
         ] {
             assert!(json.contains(field), "{field} in {json}");
         }
