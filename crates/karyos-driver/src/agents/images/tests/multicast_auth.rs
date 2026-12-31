@@ -867,6 +867,34 @@ fn an_endpoint_of_a_group_asks_for_no_setup_beside_a_unicast_image() {
     }
 }
 
+/// Data that comes while a unicast image is being set up asks for no setup at
+/// an endpoint of a group (karyos#1776), and the next that comes once that
+/// setup is over does, however soon.
+#[test]
+fn an_endpoint_of_a_group_asks_as_soon_as_a_unicast_setup_is_over() {
+    let (mut rig, second, data) = beside_a_group(true);
+    let posted = rig.agents.receiver.role.posted_challenges().len();
+    rig.sender_stopped = false;
+    rig.until(true, |rig| {
+        rig.agents.receiver.role.posted_challenges().len() > posted
+    });
+    rig.sender_stopped = true;
+    for _ in 0..800 {
+        rig.round(true);
+    }
+    let before = held_back(&rig);
+    for _ in 0..10 {
+        inject(&mut rig, second, ELSEWHERE, &data);
+    }
+    assert_eq!(solicits(&rig, second).len(), 0, "it is held back");
+    assert_eq!(held_back(&rig) - before, 1);
+    for _ in 0..300 {
+        rig.round(true);
+    }
+    inject(&mut rig, second, ELSEWHERE, &data);
+    assert_eq!(solicits(&rig, second).len(), 1, "the setup is over");
+}
+
 /// While a unicast image is only being set up, a request that was open before
 /// waits (karyos#1776), and is sent again once that setup is over without an
 /// image.
