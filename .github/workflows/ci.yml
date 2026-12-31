@@ -439,6 +439,9 @@ jobs:
       - name: Join groups without an interface, and take the address of one
         if: ${{ !cancelled() }}
         shell: bash
+        env:
+          # The name of the binary is read from the output.
+          CARGO_TERM_COLOR: never
         run: |
           cargo test -p karyos-io --lib --locked --no-run 2>&1 | tee "$RUNNER_TEMP/build.log"
           binary="$(sed -n 's|.*Executable unittests src/lib.rs (\(.*\))|\1|p' "$RUNNER_TEMP/build.log")"
