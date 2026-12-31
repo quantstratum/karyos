@@ -28,7 +28,12 @@ fn owner(etf: bool) -> EmbeddedDriver<HeapTerms, Local> {
     let mut backend = Local::new();
     backend.isolates = true;
     backend.etf = Some(etf);
-    backend.interfaces = vec![(ONE, 41), (TWO, 42), (SAME, 41)];
+    backend.interfaces = vec![
+        (ONE, 41),
+        (TWO, 42),
+        (SAME, 41),
+        (Ipv4Addr::UNSPECIFIED, 43),
+    ];
     backend.routes = vec![
         (peer(ONE), 41),
         (peer(TWO), 42),
@@ -156,6 +161,11 @@ fn an_etf_publication_on_an_interface_of_the_backend() {
     );
     assert_eq!(
         add_etf(&mut driver, 13, NOWHERE),
+        refused(TimedNetworkUnsupported::EtfDeclarationInvalid)
+    );
+    // It names no interface, whatever number the backend has for it.
+    assert_eq!(
+        add_etf(&mut driver, 14, Ipv4Addr::UNSPECIFIED),
         refused(TimedNetworkUnsupported::EtfDeclarationInvalid)
     );
 }

@@ -1936,7 +1936,7 @@ fn etf_admitted_with(
 /// the channel's declaration, with the index of the interface that owns
 /// the channel's `interface` address. `None` for a declaration a URI could
 /// not give (a zero `delta` or one of 2^32 ns or more, no interface
-/// address), or for an address that no interface of this backend owns;
+/// address), for the unspecified address, or for an address that no interface of this backend owns;
 /// [`etf_admitted_with`] refuses those. The declaration is recorded; only the
 /// priority reaches the kernel.
 fn etf_queue(
@@ -1947,6 +1947,10 @@ fn etf_queue(
     let Some(Interface::Address(address)) = channel.interface else {
         return None;
     };
+    // It names no interface. The backend is not asked about it.
+    if address.is_unspecified() {
+        return None;
+    }
     let delta_ns = u32::try_from(etf.delta.as_nanos())
         .ok()
         .filter(|delta| *delta > 0)?;

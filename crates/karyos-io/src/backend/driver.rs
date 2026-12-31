@@ -410,7 +410,7 @@ pub trait Backend: 'static {
     /// ([`isolates_paths`](Self::isolates_paths)), and for the address of an `etf`
     /// declaration: that number comes back in
     /// [`EtfQueue::interface`](super::EtfQueue::interface), and without one the
-    /// declaration is refused.
+    /// declaration is refused. It does not ask about the unspecified address.
     ///
     /// The default gives the index of the operating system on Linux, and `None`
     /// elsewhere.
