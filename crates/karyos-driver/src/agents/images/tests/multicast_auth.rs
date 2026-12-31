@@ -718,6 +718,55 @@ fn an_open_request_ends_with_its_answer_once_another_receiver_id_has_the_image()
     assert_eq!(rig.agents.receiver.role.image_receiver_ids(), [77]);
 }
 
+/// The image of an authenticated unicast channel has one path, whatever is
+/// subscribed at another endpoint (karyos#1776): at one of a multicast group,
+/// of the same receiver id, the publication's announcement and its answer to
+/// an open request are refused and counted.
+#[test]
+fn a_unicast_image_has_no_path_at_an_endpoint_of_a_group() {
+    let (mut rig, _b, _channel) = authenticated_rig();
+    let nothing = SetupAnnounce {
+        alias: Alias {
+            stream_id: 99,
+            ..alias()
+        },
+        identity: identity(),
+        term: term(65_536),
+        lane_count: 2,
+    };
+    let setup = Setup {
+        identity: Some(identity_77(0)),
+        reliable: true,
+        ..Setup::default()
+    };
+    let second = rig.second_path(&setup, nothing, None);
+    let sender = group(21, 5);
+    let auth = SubscriptionAuth::new(second, alias(), &sender, &pairwise(9, 5), 77);
+    let role = &mut rig.agents.receiver.role;
+    role.authenticate_subscription(auth.unwrap());
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    inject(&mut rig, second, source, &data_of(&sender, identity()));
+    let asked = solicits(&rig, second);
+    assert_eq!(asked.len(), 1);
+
+    let slot = established(&mut rig);
+    let refused = |rig: &Rig| rig.agents.receiver.counters().setup_second_path;
+    let posted = |rig: &Rig| rig.agents.receiver.role.posted_challenges().len();
+    let before = posted(&rig);
+    inject(
+        &mut rig,
+        second,
+        source,
+        &setup_sealed(&sender, &announce()),
+    );
+    assert_eq!((refused(&rig), posted(&rig)), (1, before));
+    let answer = setup_sealed(&sender, &auth_mc_answer(asked[0], 0));
+    inject(&mut rig, second, source, &answer);
+    assert_eq!((refused(&rig), posted(&rig)), (2, before));
+    assert_eq!(rig.agents.receiver.role.live_paths(slot), 1);
+    assert_eq!(rig.agents.receiver.counters().paths_bound, 0);
+}
+
 /// A request for a new incarnation of a publisher goes on while another
 /// receiver id has its image of the old one, on the same alias and under the
 /// same key (karyos#1776): the answer names the new one, and is accepted.

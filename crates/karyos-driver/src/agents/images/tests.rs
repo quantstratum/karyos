@@ -4015,14 +4015,15 @@ fn a_later_path_binds_and_keeps_the_image() {
 /// An authenticated image is of one receiver id (karyos#1776): the
 /// publication's announcement at an endpoint subscribed as another receiver,
 /// and its answer there, bind no path, though there is room for one. Each is
-/// counted. The same receiver has its path there.
+/// counted. An authenticated unicast image has one path, so the same receiver
+/// has none there either: its announcement is counted, and nothing is asked.
 #[test]
 fn an_image_is_not_shared_with_another_receiver_id() {
     use crate::agents::roles::receive_auth::SubscriptionAuth;
     use crate::wire_auth::Sealer;
     use karyos_protocol::network::{ChallengeBlock, Control, SetupAnswer};
 
-    for (receiver_id, paths) in [(78, 1), (77, 2)] {
+    for (receiver_id, other) in [(78, true), (77, false)] {
         let (mut rig, b, channel) = authenticated_rig();
         let slot = established(&mut rig);
         let b2 = rig.second_path(
@@ -4047,31 +4048,30 @@ fn an_image_is_not_shared_with_another_receiver_id() {
                 .role
                 .inject_verified(&receiver.sessions, b2, source, control, now);
         };
-        let refused = |rig: &Rig| rig.agents.receiver.counters().setup_other_receiver;
+        let refused = |rig: &Rig| {
+            let counters = rig.agents.receiver.counters();
+            (counters.setup_other_receiver, counters.setup_second_path)
+        };
         verified(&mut rig, Control::SetupAnnounce(announce(65_536)));
-        assert_eq!(refused(&rig), u64::from(paths == 1), "the announcement");
-        let asked = rig.agents.receiver.role.posted_challenges().iter();
-        let challenge = asked.rev().find_map(|(at, control)| match control {
-            Control::Challenge(challenge) if *at == b2 => Some(challenge.challenge),
-            _ => None,
-        });
-        assert_eq!(challenge.is_some(), paths == 2);
+        let announced = if other { (1, 0) } else { (0, 1) };
+        assert_eq!(refused(&rig), announced, "the announcement");
+        let asked = rig.agents.receiver.role.posted_challenges();
+        assert!(asked.iter().all(|(at, _)| *at == b), "{asked:?}");
         let answer = SetupAnswer {
             alias: alias(),
             identity: identity(),
             term: term(65_536),
-            challenge: challenge.unwrap_or(ChallengeBlock {
+            challenge: ChallengeBlock {
                 receiver_boot_id: [1, 2],
                 nonce: [3, 4],
-            }),
+            },
             joins: Lanes::new(&[0, 0]).unwrap(),
         };
         verified(&mut rig, Control::SetupAnswer(answer));
-        assert_eq!(refused(&rig), 2 * u64::from(paths == 1), "the answer");
-        assert_eq!(rig.agents.receiver.role.live_paths(slot), paths);
-        if paths == 2 {
-            continue;
-        }
+        let answered = if other { (2, 0) } else { (0, 1) };
+        assert_eq!(refused(&rig), answered, "the answer");
+        assert_eq!(rig.agents.receiver.role.live_paths(slot), 1);
+        assert_eq!(rig.agents.receiver.counters().paths_bound, 0);
         // Its data there has no binding, and asks for no setup on unicast.
         let party = rig.agents.sender.role.outbound(0).unwrap().sealer_party();
         let mut sealer = Sealer::new(&channel, party.unwrap(), alias()).unwrap();
@@ -4090,6 +4090,43 @@ fn an_image_is_not_shared_with_another_receiver_id() {
         let asked = rig.agents.receiver.role.posted_challenges();
         assert!(asked.iter().all(|(at, _)| *at == b), "{asked:?}");
     }
+}
+
+/// Data with no envelope is refused on an authenticated subscription, from any
+/// source and at each of its endpoints, and asks for no setup.
+#[test]
+fn an_authenticated_subscription_takes_no_bare_data() {
+    use crate::agents::roles::receive_auth::SubscriptionAuth;
+
+    let (mut rig, b, channel) = authenticated_rig();
+    let setup = Setup {
+        identity: Some(identity_77(0)),
+        reliable: true,
+        ..Setup::default()
+    };
+    let b2 = rig.second_path(&setup, announce(65_536), None);
+    let (_, pairwise) = auth_keys(77);
+    let auth = SubscriptionAuth::new(b2, alias(), &channel, &pairwise, 77).unwrap();
+    rig.agents.receiver.role.authenticate_subscription(auth);
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let other = SocketAddr::from(([127, 0, 9, 9], 40_001));
+    let asked = rig.agents.receiver.role.posted_challenges().len();
+    for (endpoint, from) in [(b, other), (b2, source), (b2, other)] {
+        let before = rig.agents.receiver.counters();
+        let (receiver, now) = (&mut rig.agents.receiver, rig.now);
+        let data = stale_frame(9, 0, 32);
+        receiver
+            .role
+            .inject_datagram(&receiver.sessions, endpoint, from, &data, now);
+        only_changed(
+            before,
+            rig.agents.receiver.counters(),
+            |c| &mut c.auth_bare,
+            1,
+        );
+    }
+    let posted = rig.agents.receiver.role.posted_challenges();
+    assert_eq!(posted.len(), asked, "{posted:?}");
 }
 
 /// rp-w1, RP-1: a later path whose announcement does not match the

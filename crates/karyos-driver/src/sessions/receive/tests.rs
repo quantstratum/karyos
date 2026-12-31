@@ -530,6 +530,7 @@ fn inject(
         lane_count: 2,
         boot_id: BOOT,
         nonce,
+        single: false,
         created_at: 0,
         last_sent: 0,
         answered,
@@ -2316,35 +2317,136 @@ fn a_kept_boot_id_has_a_nonce_for_each_window() {
     assert_ne!(other.challenge.nonce, asked.nonce);
 }
 
-/// A later path of an image is asked for with the boot id and the nonce of
-/// the image, whether the publication announced itself there or not.
+/// An authenticated unicast image has the path it was established on. From
+/// another source, or at another endpoint, the publication's announcement is
+/// sent nothing and takes no place, whatever is subscribed there, and the
+/// publication is asked for no setup. The image goes on.
 #[test]
-fn a_later_path_has_the_boot_id_and_nonce_of_its_image() {
+fn an_authenticated_unicast_image_has_one_path() {
+    let unicast = [BootId::Window, BootId::Given([50, 51])];
+    let multicast = [BootId::Kept([40, 41]), BootId::Fresh];
+    for own in unicast {
+        let mut sessions = table(SessionConfig::default());
+        let mut nonces = Counter::default();
+        let image = image_of(&mut sessions, &mut nonces, own);
+        let drawn = nonces.next;
+        for other in [key(2), at_another_endpoint()] {
+            for there in unicast.into_iter().chain(multicast) {
+                let outcome =
+                    sessions.announce_with(other, &announce(1), 3 * MS, &mut nonces, false, there);
+                assert_eq!(outcome, AnnounceOutcome::Dropped(Ignored::SinglePath));
+            }
+            for there in unicast {
+                let outcome = sessions.solicit_with(other, 4 * MS, &mut nonces, there);
+                assert_eq!(outcome, SolicitOutcome::Dropped(Ignored::SinglePath));
+            }
+        }
+        assert_eq!(nonces.next, drawn, "{own:?}");
+        assert_eq!(sessions.counters().challenges, 1);
+        assert_eq!(sessions.counters().solicits, 0);
+        assert_eq!(sessions.pending(None), 0);
+        assert!(sessions.is_active(image));
+    }
+}
+
+/// The answer to a SOLICIT that was open before the image is refused there
+/// too, ends its entry and binds nothing.
+#[test]
+fn an_open_solicit_adds_no_path_to_an_authenticated_unicast_image() {
+    for there in [BootId::Window, BootId::Kept([40, 41]), BootId::Fresh] {
+        let mut sessions = table(SessionConfig::default());
+        let mut nonces = Counter::default();
+        let other = at_another_endpoint();
+        let outcome = sessions.solicit_with(other, 0, &mut nonces, there);
+        let asked = sent(&mut sessions, outcome).challenge;
+        let image = image_of(&mut sessions, &mut nonces, BootId::Window);
+        let reply = SetupAnswer {
+            challenge: asked,
+            ..answer(1, asked.nonce)
+        };
+        assert_eq!(
+            sessions.answer(other, &reply, 3 * MS, || true),
+            AnswerOutcome::Dropped(Ignored::SinglePath),
+            "{there:?}"
+        );
+        assert_eq!(sessions.pending(None), 0);
+        assert_eq!(sessions.paths().lookup(other), None);
+        assert!(sessions.is_active(image));
+    }
+}
+
+/// A setup of authenticated unicast adds no path to an image of another
+/// profile.
+#[test]
+fn an_authenticated_unicast_setup_is_no_path_of_another_image() {
     let mut sessions = table(SessionConfig::default());
     let mut nonces = Counter::default();
+    let image = image_of(&mut sessions, &mut nonces, BootId::Fresh);
     let own = BootId::Window;
-    let first =
-        challenged(sessions.announce_with(key(1), &announce(1), 0, &mut nonces, false, own));
+    let other = at_another_endpoint();
+    let outcome = sessions.announce_with(other, &announce(1), 3 * MS, &mut nonces, false, own);
+    assert_eq!(outcome, AnnounceOutcome::Dropped(Ignored::SinglePath));
+    assert!(sessions.is_active(image));
+}
+
+/// The source and alias of `key(1)` at another endpoint.
+fn at_another_endpoint() -> BindingKey {
+    BindingKey {
+        endpoint: EndpointId(2),
+        ..key(1)
+    }
+}
+
+/// An image of another profile takes a later path, asked for with a nonce of
+/// its own, whether its publication announced itself there or was asked.
+#[test]
+fn an_image_of_another_profile_has_later_paths() {
+    for own in [BootId::Process, BootId::Kept([40, 41]), BootId::Fresh] {
+        let mut sessions = table(SessionConfig::default());
+        let mut nonces = Counter::default();
+        let image = image_of(&mut sessions, &mut nonces, own);
+        let first = sessions.image_pair(image).unwrap();
+        let announced = challenged(sessions.announce_with(
+            key(2),
+            &announce(1),
+            3 * MS,
+            &mut nonces,
+            false,
+            own,
+        ))
+        .challenge;
+        let bound = |sessions: &mut ReceiveSessions, port: u16, challenge: ChallengeBlock| {
+            assert_ne!(challenge.nonce, first.1, "{own:?}");
+            let reply = SetupAnswer {
+                challenge,
+                ..answer(1, challenge.nonce)
+            };
+            let outcome = sessions.answer(key(port), &reply, 4 * MS, || true);
+            assert!(
+                matches!(outcome, AnswerOutcome::PathBound { .. }),
+                "{own:?}: {outcome:?}"
+            );
+        };
+        bound(&mut sessions, 2, announced);
+        let outcome = sessions.solicit_with(key(3), 4 * MS, &mut nonces, own);
+        let solicited = sent(&mut sessions, outcome).challenge;
+        bound(&mut sessions, 3, solicited);
+        assert_eq!(sessions.counters().paths_bound, 2);
+    }
+}
+
+/// The image of `key(1)`, established with `own`.
+fn image_of(sessions: &mut ReceiveSessions, nonces: &mut Counter, own: BootId) -> SlotRef {
+    let first = challenged(sessions.announce_with(key(1), &announce(1), 0, nonces, false, own));
     let reply = SetupAnswer {
         challenge: first.challenge,
         ..answer(1, first.challenge.nonce)
     };
     let pending = accepted(sessions.answer(key(1), &reply, MS, || true));
-    let ReadyOutcome::Installed(image) = sessions.image_ready(pending, 2 * MS) else {
-        panic!("not installed");
-    };
-    let announced =
-        challenged(sessions.announce_with(key(2), &announce(1), 3 * MS, &mut nonces, false, own));
-    assert_eq!(announced.challenge, first.challenge);
-    assert_eq!(
-        asked(&mut sessions, 3, 3 * MS, &mut nonces, own),
-        first.challenge
-    );
-    assert!(matches!(
-        sessions.answer(key(2), &reply, 4 * MS, || true),
-        AnswerOutcome::PathBound { .. }
-    ));
-    assert!(sessions.is_active(image));
+    match sessions.image_ready(pending, 2 * MS) {
+        ReadyOutcome::Installed(image) => image,
+        other => panic!("not installed: {other:?}"),
+    }
 }
 
 /// With either number missing nothing is sent and nothing is held; it is
@@ -2430,9 +2532,10 @@ fn an_association_is_of_its_endpoint() {
     let ReadyOutcome::Installed(_) = sessions.image_ready(pending, 2 * MS) else {
         panic!("not installed");
     };
+    let before = sessions.pending(None);
     let outcome = sessions.solicit_with(elsewhere(2), 2 * MS, &mut nonces, BootId::Window);
-    let other = sent(&mut sessions, outcome).challenge;
-    assert_ne!(first.receiver_boot_id, other.receiver_boot_id);
+    assert_eq!(outcome, SolicitOutcome::Dropped(Ignored::SinglePath));
+    assert_eq!(sessions.pending(None), before);
 
     let mut sessions = table(SessionConfig::default());
     let first = asked(&mut sessions, 1, 0, &mut nonces, BootId::Window);
@@ -2477,8 +2580,10 @@ fn endpoints_with_one_registered_boot_id_share_a_window() {
     let ReadyOutcome::Installed(_) = sessions.image_ready(pending, 4 * MS) else {
         panic!("not installed");
     };
-    assert_eq!(ask(&mut sessions, 2, 5), first);
     assert_eq!(ask(&mut sessions, 2, 7).nonce, other.nonce);
+    // The publication of the image is asked nowhere else.
+    let outcome = sessions.solicit_with(key(2), 4 * MS, &mut nonces, given);
+    assert_eq!(outcome, SolicitOutcome::Dropped(Ignored::SinglePath));
 }
 
 /// The entries of a removed subscription go with it, with no holdoff; those
