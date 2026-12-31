@@ -510,6 +510,13 @@ rests on an incomplete set of calibrations. To rotate the journal, use a new dir
 and restart `karyosd` with it. This holds since 0.1.0-alpha.5; it was read in the code
 and not reproduced (karyos#1785).
 
+**A late answer to `karyos-agent`.** Every hold, release, purge and seal verification
+of the agent uses the same correlation id. After a timeout, the late answer to one
+operation can be taken for the answer to the next, so the outcome that the agent
+reports and journals can belong to the earlier one. After a timeout, check the state
+with a listing or the Archive's evidence before you rely on the next answer. This holds
+since 0.1.0-alpha.4; it was read in the code and not reproduced (karyos#1800).
+
 **AF_XDP.** A queue stays busy for some milliseconds after its socket closes, so
 a reopen can fail (karyos#1668).
 
