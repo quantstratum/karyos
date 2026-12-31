@@ -459,6 +459,13 @@ pub(crate) enum BootId {
     Kept([u64; 2]),
 }
 
+impl BootId {
+    /// Whether it is of authenticated unicast, whose image has one path.
+    fn single(self) -> bool {
+        matches!(self, Self::Window | Self::Given(_))
+    }
+}
+
 /// A slot's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -473,6 +480,8 @@ enum State {
         /// The boot id of every CHALLENGE of the entry, and of its image.
         boot_id: [u64; 2],
         nonce: [u64; 2],
+        /// It is of authenticated unicast, whose image has one path.
+        single: bool,
         created_at: u64,
         /// When this challenge was last handed out for sending.
         last_sent: u64,
@@ -492,9 +501,8 @@ enum State {
         key: BindingKey,
         /// The boot id of every SOLICIT of the entry, and of its image.
         boot_id: [u64; 2],
-        /// It is one of multicast, kept for its publication: no other
-        /// establishment takes it over.
-        kept: bool,
+        /// It is of authenticated unicast, whose image has one path.
+        single: bool,
         /// The nonce of every SOLICIT of the entry, its retries included.
         nonce: [u64; 2],
         /// The first SOLICIT: `solicit_retry_window` runs from here.
@@ -513,6 +521,9 @@ enum State {
         boot_id: [u64; 2],
         /// The nonce it was established with.
         nonce: [u64; 2],
+        /// It is of authenticated unicast: it has the path it was
+        /// established on, and no other.
+        single: bool,
     },
     /// Retired: the identity is quarantined; the storage may still be held.
     Retired {
@@ -929,7 +940,7 @@ impl ReceiveSessions {
             State::Solicited {
                 key: held,
                 boot_id,
-                kept: false,
+                single: true,
                 nonce,
                 created_at,
                 last_sent,
@@ -1093,7 +1104,9 @@ impl ReceiveSessions {
     /// What an announcement of `identity` from `key` may become while the
     /// identity is held under another key (RP-1): nothing held, a later
     /// path of the active image with its term parameters and lane count
-    /// and a free path, or a refusal. With `single` its image has one path.
+    /// and a free path, or a refusal. An image of authenticated unicast has
+    /// one path, and an announcement of that class (`single`) becomes no
+    /// path of another image.
     fn path_target(
         &self,
         key: &BindingKey,
@@ -1120,7 +1133,7 @@ impl ReceiveSessions {
             Some((held, term, lanes, room))
                 if held == *identity && term == announce.term && lanes == announce.lane_count =>
             {
-                if single {
+                if single || self.has_one_path(image) {
                     Err(Ignored::SinglePath)
                 } else if room {
                     Ok(Some(image))
@@ -1130,6 +1143,13 @@ impl ReceiveSessions {
             }
             _ => Err(Ignored::DuplicateIdentity),
         }
+    }
+
+    /// Whether the active image at `slot` has the one path it was
+    /// established on: authenticated unicast.
+    fn has_one_path(&self, slot: SlotRef) -> bool {
+        self.get(slot)
+            .is_some_and(|slot| matches!(slot.state, State::Active { single: true, .. }))
     }
 
     fn pending(&self, source: Option<SocketAddr>) -> usize {
@@ -1418,6 +1438,23 @@ impl ReceiveSessions {
         if own != BootId::Process && self.alias_quarantined(key.alias, now) {
             return SolicitOutcome::Dropped(self.ignore(Ignored::Quarantined));
         }
+        // The image of its alias, installed or about to be, has one path:
+        // its publication is asked nowhere else.
+        let one_path = self.slots.iter().any(|slot| match slot.state {
+            State::Active {
+                key: held, single, ..
+            }
+            | State::Challenged {
+                key: held,
+                single,
+                answered: true,
+                ..
+            } => single && held.alias == key.alias,
+            _ => false,
+        });
+        if own.single() && one_path {
+            return SolicitOutcome::Dropped(self.ignore(Ignored::SinglePath));
+        }
         match self.held_off(&key, now) {
             (true, _) => return SolicitOutcome::Dropped(self.ignore(Ignored::SolicitHoldoff)),
             (false, true) => return SolicitOutcome::Dropped(self.ignore(Ignored::HoldoffFull)),
@@ -1440,7 +1477,7 @@ impl ReceiveSessions {
             slot.state = State::Solicited {
                 key,
                 boot_id,
-                kept: matches!(own, BootId::Kept(_) | BootId::Fresh),
+                single: own.single(),
                 nonce,
                 created_at: now,
                 last_sent: now,
@@ -1556,9 +1593,7 @@ impl ReceiveSessions {
             }
             renewed
         } else {
-            // An authenticated unicast image has the path it was established on.
-            let single = matches!(own, BootId::Window | BootId::Given(_));
-            match self.path_target(&key, announce, now, single) {
+            match self.path_target(&key, announce, now, own.single()) {
                 Ok(path_of) => path_of,
                 Err(reason) => return AnnounceOutcome::Dropped(self.ignore(reason)),
             }
@@ -1638,6 +1673,7 @@ impl ReceiveSessions {
                             lane_count: announce.lane_count,
                             boot_id,
                             nonce: fresh,
+                            single: own.single(),
                             created_at: now,
                             last_sent: now,
                             answered: false,
@@ -1670,6 +1706,7 @@ impl ReceiveSessions {
                             lane_count: announce.lane_count,
                             boot_id,
                             nonce: fresh,
+                            single: own.single(),
                             created_at: now,
                             last_sent: now,
                             answered: false,
@@ -1718,6 +1755,7 @@ impl ReceiveSessions {
                 lane_count: announce.lane_count,
                 boot_id,
                 nonce,
+                single: own.single(),
                 created_at: now,
                 last_sent: now,
                 answered: false,
@@ -1908,6 +1946,7 @@ impl ReceiveSessions {
         if over {
             return AnswerOutcome::Dropped(self.ignore(Ignored::Expired));
         }
+        let single = matches!(slot.state, State::Solicited { single: true, .. });
         let identity = answer.identity;
         let consumed = |table: &mut Self, reason| {
             if let Some(entry) = table.slots.get_mut(index) {
@@ -1931,10 +1970,7 @@ impl ReceiveSessions {
             if !same {
                 return consumed(self, Ignored::DuplicateIdentity);
             }
-            // A boot id that is neither this process's nor kept for a
-            // multicast publication is of authenticated unicast.
-            if boot_id != self.boot_id && !matches!(slot.state, State::Solicited { kept: true, .. })
-            {
+            if single || self.has_one_path(image) {
                 return consumed(self, Ignored::SinglePath);
             }
             let outcome = self.answer_path(index, image, key, answer, now, lost);
@@ -1967,6 +2003,7 @@ impl ReceiveSessions {
                 lane_count: answer.joins.count(),
                 boot_id,
                 nonce,
+                single,
                 created_at,
                 last_sent: created_at,
                 answered: true,
@@ -2054,6 +2091,7 @@ impl ReceiveSessions {
             term,
             boot_id,
             nonce,
+            single,
             created_at,
             answered: true,
             joins,
@@ -2093,6 +2131,7 @@ impl ReceiveSessions {
             identity,
             boot_id,
             nonce,
+            single,
         };
         self.counters.bump(|c| &mut c.installed);
         let installed = SlotRef {

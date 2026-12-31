@@ -408,8 +408,8 @@ pub struct ReceiverCounters {
     /// committed guard state is unreadable or a commit failed (an alarm).
     pub authority_commit_failures: u64,
     /// Bare DATA, heartbeats, PATH_HB, ERR, RTTM REPLY, SETUP ANNOUNCE or
-    /// SETUP ANSWER for an authenticated image (ADR-0086 section 2):
-    /// dropped.
+    /// SETUP ANSWER for an authenticated image, or DATA and heartbeats at an
+    /// authenticated subscription (ADR-0086 section 2): dropped.
     pub auth_bare: u64,
     /// Envelopes that opened but whose inner frames are not a domain 1
     /// datagram of their own binding: dropped.
@@ -8120,7 +8120,11 @@ impl<T: StreamTerms> Intake<'_, T> {
                 self.control_at(source, control, named);
             }
             Ok(Datagram::DataBatch(data) | Datagram::Heartbeat(data)) => {
-                if self.authenticated(source, data.alias()) {
+                // An authenticated channel has no bare DATA: one that is not
+                // bound asks for no setup.
+                if self.authenticated(source, data.alias())
+                    || self.subscription_authenticated(data.alias().stream_id)
+                {
                     self.role.count(|c| &mut c.auth_bare);
                     return;
                 }

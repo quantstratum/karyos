@@ -4092,6 +4092,43 @@ fn an_image_is_not_shared_with_another_receiver_id() {
     }
 }
 
+/// Data with no envelope is refused on an authenticated subscription, from any
+/// source and at each of its endpoints, and asks for no setup.
+#[test]
+fn an_authenticated_subscription_takes_no_bare_data() {
+    use crate::agents::roles::receive_auth::SubscriptionAuth;
+
+    let (mut rig, b, channel) = authenticated_rig();
+    let setup = Setup {
+        identity: Some(identity_77(0)),
+        reliable: true,
+        ..Setup::default()
+    };
+    let b2 = rig.second_path(&setup, announce(65_536), None);
+    let (_, pairwise) = auth_keys(77);
+    let auth = SubscriptionAuth::new(b2, alias(), &channel, &pairwise, 77).unwrap();
+    rig.agents.receiver.role.authenticate_subscription(auth);
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let other = SocketAddr::from(([127, 0, 9, 9], 40_001));
+    let asked = rig.agents.receiver.role.posted_challenges().len();
+    for (endpoint, from) in [(b, other), (b2, source), (b2, other)] {
+        let before = rig.agents.receiver.counters();
+        let (receiver, now) = (&mut rig.agents.receiver, rig.now);
+        let data = stale_frame(9, 0, 32);
+        receiver
+            .role
+            .inject_datagram(&receiver.sessions, endpoint, from, &data, now);
+        only_changed(
+            before,
+            rig.agents.receiver.counters(),
+            |c| &mut c.auth_bare,
+            1,
+        );
+    }
+    let posted = rig.agents.receiver.role.posted_challenges();
+    assert_eq!(posted.len(), asked, "{posted:?}");
+}
+
 /// rp-w1, RP-1: a later path whose announcement does not match the
 /// image (another lane count) binds nothing: the image keeps one path.
 #[test]
