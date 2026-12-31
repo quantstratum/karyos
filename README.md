@@ -12,7 +12,7 @@ deterministic simulator. The libraries' `unsafe` code is confined to
 (the crate table below; `karyos-ffi`'s tests also call its C ABI through
 `unsafe`), and the default build compiles no C.
 
-## Status: 0.1.0-alpha.10
+## Status: 0.1.0-alpha.11
 
 This is an early alpha for evaluation, not for production. APIs, wire
 formats, shared-memory layouts and the C ABI will change without notice.
@@ -27,21 +27,17 @@ for a driver in the consumer's own process, and not supported surface
 (karyos#1447). `karyos-feed` and `karyos-sbe`, published from
 0.1.0-alpha.9, are internal and unstable too, for external market data
 feeds, and not supported surface (karyos#1461). Depend on them by the
-exact pre-release, for example `karyos = "=0.1.0-alpha.10"`: a Cargo
+exact pre-release, for example `karyos = "=0.1.0-alpha.11"`: a Cargo
 pre-release does not match a plain `0.1` requirement. The `libkaryos` and
 `karyosd` archives for aarch64 and x86_64 Linux and aarch64 macOS, and the
 `karyos-agent` archives for the two Linux targets, are attached to the
-GitHub release of `v0.1.0-alpha.10`, each with a detached OpenPGP signature
+GitHub release of `v0.1.0-alpha.11`, each with a detached OpenPGP signature
 that `scripts/verify-release.sh` checks.
 
-Every release from 0.1.0-alpha.2 to 0.1.0-alpha.9 has a fault that this one
-corrects: after one send error an idle network publication with one lane on one
-path sends no more heartbeats, and its receivers drop it (karyos#1677; release
-notes, "The idle heartbeat fault", also for more lanes or paths).
-
-A driver and its clients of 0.1.0-alpha.8 or earlier do not attach to
-those of this release over IPC: upgrade them together. Those of
-0.1.0-alpha.9 do (release notes, "Compatibility with 0.1.0-alpha.9").
+A driver, its clients, the tools and the agent of 0.1.0-alpha.10 or earlier do
+not attach to those of this release over IPC: upgrade them together, host by
+host. Group journals that this release begins cannot be read by 0.1.0-alpha.10
+(release notes, "Compatibility with 0.1.0-alpha.10").
 
 What the alpha contains:
 
@@ -74,7 +70,7 @@ What the alpha contains:
   none, and a product embeds the node in its own process.
 - **Management.** The local management agent (`karyos-agent`), its
   Prometheus exporter and the operator tools.
-- **C ABI.** `libkaryos` at ABI 0.1.10 with a conformance suite. The
+- **C ABI.** `libkaryos` at ABI 0.1.11 with a conformance suite. The
   language bindings are not part of this release.
 - **Building blocks:** a deterministic simulator and a benchmark harness.
 
@@ -98,10 +94,10 @@ part of them has a promise of its own: the network backend contract, which is
 version, 1.0, and a backend written for it keeps building and working over
 every release that serves the same major (karyos#1673).
 
-The release notes list what is new since 0.1.0-alpha.9, what changes for
+The release notes list what is new since 0.1.0-alpha.10, what changes for
 an operator, the compatibility with it, the known limits and the evidence
 behind each claim:
-[RELEASE-NOTES-0.1.0-alpha.10.md](RELEASE-NOTES-0.1.0-alpha.10.md). The
+[RELEASE-NOTES-0.1.0-alpha.11.md](RELEASE-NOTES-0.1.0-alpha.11.md). The
 limits of each feature above are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Platforms
@@ -109,7 +105,7 @@ limits of each feature above are in [CHANGELOG.md](CHANGELOG.md).
 | Platform | What runs | Evidence for this alpha |
 | --- | --- | --- |
 | Linux, aarch64 | All alpha features, including cross-process IPC, the UDP transport, the Archive in `karyosd` and the conformance suite's Linux scenarios | Not run by this alpha's release gates; the conformance run on the released aarch64 Linux `libkaryos` archive is recorded after the tag (release notes, Evidence) |
-| Linux, x86_64 | All alpha features | The release gates that run in Docker (`rust:1.99`): the workspace tests with every feature, the immutable attribute's tests, Clippy, the netem tests, the conformance suite and the two-build wire compatibility gate against 0.1.0-alpha.9. The release notes, Evidence, give each result |
+| Linux, x86_64 | All alpha features | The release gates that run in Docker (`rust:1.99`): the workspace tests with every feature, the immutable attribute's tests, Clippy, the netem tests, the conformance suite and the two-build wire compatibility gate against 0.1.0-alpha.10. The release notes, Evidence, give each result |
 | macOS, arm64 | Embedded driver, the UDP transport and `libkaryos`; cross-process IPC and the Archive daemon are Linux only | The release gates that run on Apple silicon: `make pre-push`, the Loom models, Miri on `karyos-sys` and `karyos-ffi`, the simulator sweep and the `libkaryos` checks. The release notes, Evidence, give each result |
 
 Docker and virtual machines give functional evidence only. No latency or
@@ -217,7 +213,7 @@ serves it from `do_work`; a client process attaches with
 | `karyos-cluster` | Consensus, the Cluster node, service container, snapshots, replicated guards, standby | Implemented; a product's own process hosts the node, `karyosd` does not |
 | `karyos-cluster-sim` | Deterministic simulation of a Cluster | The public simulation surface |
 | `karyos` | Public facade | Re-exports the client API, with the clocks of timed publications (`karyos::schedule`); behind the `archive` and `cluster` features, off by default, the Archive's client (supported, as `karyos-archive`'s client surface is) and the Cluster's client (alpha, no compatibility promise yet); never the Archive's server side or the Cluster's node |
-| `karyos-ffi` | The C ABI, `libkaryos`; allowed `unsafe` in its boundary module `abi` only | ABI 0.1.10: clients, publications, subscriptions, the Archive's client and the Cluster client |
+| `karyos-ffi` | The C ABI, `libkaryos`; allowed `unsafe` in its boundary module `abi` only | ABI 0.1.11: clients, publications, subscriptions, the Archive's client and the Cluster client |
 | `karyos-tools` | `karyosd` and the operational binaries (`karyos-stat`, `karyos-errors`, `karyos-trace`, `karyos-catalog`, `karyos-replay`, `karyos-backup`, and `karyos-tools` with `probe`, `calibrate`, `compat`, `upgrade-evidence` and `replay diff`) | Implemented |
 | `karyos-agent` | Per-host management agent, API v1, Prometheus exporter (`karyos-agent`, `karyos-exporter`) | Implemented; attach is Linux only |
 | `karyos-otlp` | OTLP export of the agent's metrics | Implemented |

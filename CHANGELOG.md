@@ -9,6 +9,1016 @@ release may break APIs, wire formats and shared-memory layouts.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.11]: 2026-12-31
+
+### Added
+
+- Add `ExportRecord::sampling` (decoding 25-word `RECORD_WORDS` payloads via `decode_record_with_sampling`) and `SamplingError`, and document ADR-0144 page confirmation and non-inference rules in `trace_export` (Part of `karyos#1460`).
+
+- A client over IPC can learn that a network endpoint failed for good.
+  `NetworkAdmission::EndpointFailed` (code 4) is returned by
+  `network_publication_admission` when every path's endpoint is gone.
+  The embedded driver broadcasts `SubscriptionEndpointFailed` (0xCA) once
+  when a subscription's endpoint fails, and again after a lap before the
+  `QueryCutover` answer so a reconnecting client resynchronises.
+  `Client::network_subscription_endpoint_failed_of` exposes this to IPC
+  clients. The C ABI exposes both: `karyos_publication_network_admission`
+  returns `KARYOS_ADMISSION_ENDPOINT_FAILED` (= 4) for publications, and
+  `karyos_subscription_network_endpoint_failed` queries it for subscriptions
+  (karyos#1571).
+
+- A refusal of a network `add_publication` or `add_subscription` that the driver takes for one that can pass (`NetworkBusy`) has a mark: `4 << 56 | (stream_id as u32)` in `refusal_detail`, with `ErrorCode::ResourcesUnavailable` as before. `ClientError::is_network_busy()` reads it. A retry can succeed a little later. The mark comes, for example, while an endpoint at the address closes or opens again after a reset, while a command ring is full, and while an earlier publication with the same stream and session id has a path in common with the new one. It does not exclude another program: a port that one took while the endpoint closed or was reset can have the mark too for a short time, after a removal for up to one second. Once the driver has forgotten that closing, the address collision alone no longer earns the mark (#1578, #1740).
+
+- Version 1.0 of the network backend contract is released
+  (`karyos_io::backend`, ADR-0147, R-CORE-26). `karyosd --versions` says
+  `"released":true`, and so does
+  `karyos_io::backend::driver::SERVED_CONTRACT_RELEASED`. A backend that is
+  written for it and keeps its rules builds and works, without a change, over every
+  release that serves major 1. An addition that leaves such a backend correct as it
+  is raises the minor. Everything else is a new major, and the changelog then says
+  what a backend must change. The items of the contract are no longer marked as
+  unstable. The backend in `scripts/frozen-backend` is frozen with it, and each gate
+  runs it. Not promised, as before: the driver and the daemon, the conformance suite,
+  and the entry points that take a backend (`EmbeddedDriver::with_backend` and
+  `with_ipc_backend`, and in `karyos-tools` `Daemon::start_with`, `Daemon::run`,
+  `args::parse_with`, `IoSchema` and `signals::stop_flag`): a release may change
+  these, and its changelog says what to write instead (karyos#1673).
+
+- A network backend can show counters of its own, at most 128
+  (`karyos_io::backend::driver::Backend::backend_counters` and
+  `read_backend_counters`, ADR-0148, R-CORE-5). It names totals and gauges;
+  the driver allocates their cells with the new type ids 9 and 10 and the
+  conductor reads the values when it samples the positions, and once more at
+  the close, except while a panic unwinds. A set with more, with a name that is empty, longer than 64 bytes
+  or used twice, or with a control character is refused with
+  `DriverError::BackendCounters` before an agent starts. Both methods have a
+  default, so a backend without counters needs no change. (#1688)
+- `karyos-stat` lists the counters of a network backend under `backend
+  counters:`, a heading that is absent without them, and the exporter and OTLP
+  have them in two new families, `karyos_backend_events_total` and
+  `karyos_backend_gauge`, with the labels `driver` and `name`. A name that the
+  driver uses too changes no answer of these tools. Tools of an earlier release
+  can mistake such a counter for the driver's: update the agent before a driver
+  whose backend names counters. (#1688)
+- The conformance suite of the backend contract has four more cases: a driver
+  takes the counters of the backend and they stay the same set, and no total
+  falls when halves join, are refused, are reset, retire or are dropped. A
+  backend without counters passes them. (#1688)
+
+- `CloseAck::destinations`: for each applied sender with a list of destinations, one row for each membership with the last range of every lane that was provably handed over for it, the newest ended ones included, and the count of those that are gone. The rows are read together with the epoch, the positions and the work in flight. No sender of the driver has a list yet, because it still refuses a guard with destinations, so the field is empty (Part of `karyos#1702`).
+
+- Add `karyos-bench fanout`, which measures a publication to 1 to 64 destinations through the driver over loopback sockets (time for each copy, sender time per copy, first to last copy, last destination), and to one receiver with and without a guard; `fanout-cell`, which counts the reads of a close acknowledgement that find no whole value; and `fanout-compare`, which compares two builds by the sender figures and gives no verdict when, by any of them, a set of runs or the old build differs from itself by more than 3 percent, when fewer than three rounds have a run of each set that counts, when these rounds and all runs that count do not give the same answer, or when the sets lost very different numbers of runs; it always says how many count, why the others do not, and how many interrupts their processors took. A run that lost or repaired something, was shorter than 2 seconds, ran while a hypervisor took time of the host, or shared its processors with others for more than 10 percent of one does not count: those that it is pinned to and their hyperthread siblings, or the whole host if a thread is not pinned (Part of `karyos#1702`).
+
+- The sender of a publication over a list of destinations can have a guard: one gate for all of them, which everything that leaves asks for each destination (first sends, catch-ups, repairs, ERRs, heartbeats, EOS and SETUP). The copies of a datagram take the tokens of one. A copy that may have left a destination that was removed stays in flight until the queues of that destination are closed or the endpoint is reset. The public calls still refuse a guard with destinations, so no publication has such a gate yet (Part of `karyos#1702`).
+
+- The gate of a guarded publication over a list of destinations keeps, for each membership and lane, the ranges that were provably handed over for it, and decides each message by them. A message is `Submitted` once one membership has it whole, and stays open while a membership can still get it whole. When none can, it is `Unknown` on a lane that goes on, also if its last frame never left. On a lane that ended, one whose last frame never left is `Aborted`, and any other is `Unknown`. What one destination lacks does not hold back the records of the others. `CloseAck::destinations` has its rows from this proof, also for memberships that ended, and the event of a removed destination names the membership and its last ranges. A receiver at two destinations has a row for each address, and what the two got is never put together. The public calls still refuse a guard with destinations, so no publication has such a gate yet (Part of `karyos#1702`).
+
+- `EmbeddedDriver::add_guarded_network_publication_with_roles` adds a network
+  publication that has a guard and whose receivers have roles. Once its sender has
+  applied a close it permits no new submission, whichever receivers have joined, and
+  the close is effective when the outstanding work has drained. A message that still
+  waits for its first submission, for a required receiver for example, ends as
+  `Aborted`. The incarnation after a reopen has the same roles. This call refuses
+  protected channels. The documentation of each call that adds a
+  network publication now says whether it takes a `NetworkGuard`, and what a host
+  does for several destinations, which take none yet. That of the client says that
+  its commands carry none (karyos#1702).
+
+- The next incarnation of a guarded publication over a list of destinations serves what the sender of the one before served last, not the list of the channel: a destination that was added stays, a removed one stays out, a required one stays required, and on a protected channel each keeps its own receiver. An empty table is one too. A quarantine keeps the deadline that it had from the removal, and the count of forgotten ones goes on. A sender that ends without giving its destinations back leaves nothing to reopen: `publication()` then answers `DriverError::DestinationsLost` until the publication is removed. The public calls still refuse a guard with destinations, so no publication reopens this way yet (Part of `karyos#1702`).
+
+- A `TimedNode` of `karyos-cluster` that leads takes a request only while
+  the entries that wait to apply, their bytes and the open requests stay
+  within `TimedConfig::backlog`: by default 4,096 entries, 16 MiB, and every
+  session with its window full. A new leader counts all that it inherits. Its
+  own entries, at most the timer slots and two, are left out. The new
+  `Delivery::Backpressure` names the limit, one of the core's included, also
+  through a follower (ADR-0152 section 5). `CoreRefused` and
+  `ProposeRefused` gain `Backpressure` (karyos#1717).
+- A registration that a `TimedNode` took and cannot answer gets
+  `Delivery::RegisterUnknown`, and no longer silence. A lost leadership is
+  settled before anything more applies. A timer has at most one firing that
+  waits, and the timers that are due go in the order in which they became
+  due. The registrations held for the session bounds go before those and
+  before newer messages. The harness's node keeps its answers. The crate
+  stays internal (karyos#1717).
+- `PersistentNode::close` and `TimedNode::shutdown` take the output. Each
+  request and registration that waits gets its unknown outcome there, once,
+  also when the log's close fails (karyos#1717).
+
+- `karyos-cluster` has a node over a directory of its own
+  (`persistent::PersistentNode`), the ground for the node of the
+  `karyos` facade (ADR-0152 section 2). `create` and `open` are apart: the
+  first refuses a directory that holds a node or anything it did not leave
+  itself, and goes on with a creation that a crash cut short; the second
+  refuses a directory without its records, of another cluster or of other
+  voters. The voters are a durable record, `cluster-members`. One node at a
+  time has the directory. The membership is fixed: another one in the log, a
+  snapshot or an append stops the node before it takes it. The log is never
+  purged. The directory is the node's alone, and no file in it may share an
+  inode with a file outside: a copy made of hard links (`cp -al`, or the
+  live directory as `--link-dest`) breaks as the node goes on, and a real
+  copy of a stopped node is good. The crate stays internal, and the facade
+  does not export it yet (karyos#1717).
+- `Disk::create_dir`, `Disk::entries` and `Disk::kind` in `karyos-archive`,
+  for an owner that makes a directory and must know all that is in one. They
+  answer `Unsupported` by default, and `StdDisk` has them. `entries` tells
+  a symbolic link in the directory from a file, and `kind` tells one at a
+  path; neither tells a hard link or a mount (karyos#1717).
+
+- `karyos_cluster::peer_codec`: the messages between the nodes of a Cluster,
+  schema 7 version 1, with checked encoding and decoding (ADR-0152). It has
+  the fourteen messages of the consensus, of the clients' commands sent on to
+  the leader and of a snapshot's transfer, and the frame that carries one.
+  Decoding checks every length and value before a caller reserves anything
+  for them, and allocates nothing. A `PersistentNode` sends
+  the consensus's. Version 1
+  is fixed from the first release that has it (karyos#1717).
+- The codec's derive macro has a last field that takes the rest of a message,
+  `#[field(tail, min = ..., max = ...)]`, and `karyos-codec` has
+  `Decoder::tail` and `Encoder::tail` for it. Messages without such a field
+  are generated and encoded as before (karyos#1717).
+
+- `--versions` of every binary reports `cluster_peer`, the versions of the
+  messages between the servers of a Cluster that the build writes and reads,
+  under the rule `cluster-peer-readers-first`: each side reads the version
+  that the other writes. The compatibility matrix has the surface. It is
+  absent from 0.1.0-alpha.9, 0.1.0-alpha.10 and every release before them
+  (karyos#1717).
+
+- From 0.1.0-alpha.11 on each release records the directories that three servers
+  of a Cluster leave, with a log, snapshots and what has to come out of them, and
+  the tests of every later version open them and go on from them
+  (`crates/karyos-cluster/tests/directories/`, ADR-0152 section 8). `RELEASING.md`
+  has the step after the tag that writes the file (karyos#1717).
+
+- `karyos_cluster::snapshot_stream`: a snapshot as the one stream of bytes in
+  which a leader will send it to another server (ADR-0152).
+  `StreamReader` takes it in pieces of any length, allocates nothing and
+  refuses another order of the sections, a kind or a version that this build
+  does not read, a length beyond the stream, and a consensus section that is
+  not one membership of ids that servers have. `write_stream` writes it under
+  the same rules: it checks the sections and their sum first, and then
+  reserves the memory, or gives a `WriteError` and changes nothing. Golden
+  vectors that were derived from the design note alone check both. No node
+  sends or takes a snapshot yet (karyos#1717).
+- `PersistentConfig` gains `largest_snapshot`, the bytes of the largest
+  snapshot that a server takes. `snapshot_stream::largest_stream` gives
+  the least value for the session bounds and the service's parts. A
+  `PersistentNode` refuses less in `create` and `open`, with
+  `PersistentError::LargestSnapshot`. Session bounds in its log that allow a
+  larger snapshot stop it with `NodeFault::LargestSnapshot`, before they
+  change the session table; so do those with a reply that is too long. The
+  crate stays internal (karyos#1717).
+- A `PersistentNode` stops before an entry of the replicated guards in its log,
+  with `NodeFault::Guards`, and does not open on a snapshot that has them, with
+  `NodeError::Guards`. It proposes none, and applied one that came from
+  another leader (karyos#1717).
+
+- `karyos_sbe::ironsbe_core` re-exports the modules of `ironsbe-core` that a
+  codec generated by IronSBE names. A crate with an SBE schema of its own needs
+  no direct dependency on `ironsbe-core` any more. Its build script takes
+  `ironsbe-codegen` `=0.9.1`, the version that matches (karyos#1718).
+
+- `karyos-trace` can turn a host-monotonic trace time into Unix `CLOCK_REALTIME` nanoseconds from evidence that a driver measured (`clocks::realtime`, karyos#1726). It uses exactly one calibration that covers the whole interval, or gives a typed reason: an invalid interval, a clock that is not the driver's, lost evidence, evidence that is still to come, none, one that does not cover all of it, or an overflow. Evidence that contradicts itself, so that more than one calibration could apply, is refused whole. It never guesses an offset. The module is not part of the surface supported in alpha.
+
+- `karyos_trace::clocks::realtime::RealtimePages` takes the pages of an export of a driver's realtime evidence and gives the snapshot to resolve against (karyos#1726). It refuses a page of another driver instance, one that does not start at its cursor, one that says the driver has ended while records follow, and one whose coverage or first record cannot follow the last coverage known. When the driver goes away before every record was read, the time of the rest is `export_lost` and not `missing`. The module is not part of the surface supported in alpha.
+
+- The management agent has a request `trace-calibrations DIR FROM [COUNT [EPOCH]]` (karyos#1726, ADR-0153), for every role: the realtime evidence that a driver measured, in pages, so that an exporter in any time namespace can place host trace times in Unix time with `karyos_trace::clocks::realtime`. Its cursor, its epoch, its refusals and its losses work as those of `trace-export`, which does not change. The page says up to which time the evidence reaches at its cursor (`covered_to`) and says `ended` only when no record follows. The evidence assumes that no clock is set while the driver's detector starts, and that afterwards the kernel's notice of a clock set runs before the driver's next check, while the set still holds. A set outside of that can escape detection. The list of capabilities ends with `trace-calibrations`; an agent without it has no such evidence. `clocks` still answers `no_producer`: that is about the agent's own sources only.
+
+- `EmbeddedDriver::network_destination_changes_overwritten` counts the answers to run-time destination changes that newer ones overwrote before the host took them. Only the newest `max_destinations` are kept, and the older ones went without a count before. The count goes on when the guard closes and opens again (Part of `karyos#1753`).
+
+- `karyos_sys::sender_end`: how the sender gate of a guard tells its end to the owner of
+  the guard, with a Loom model beside that of `applied_epoch` (karyos#1758).
+
+- Agent API v1: `cluster-state CLUSTER`, for every role, answers with what the
+  gateway of an attached Cluster reports beside its replication view: the last
+  snapshot and the generation, a standby's verified position and recovery
+  point, the versions of each member with the pending activation index, and
+  the evidence of a rolling upgrade as its tool gave it. Each group is
+  `reported`, or `unavailable` with a reason; a value that is not known is
+  `null`, never 0, and a group past its bounds is `out_of_bounds`. `ClusterGateway` gains `state`, which reports nothing by
+  default. `cluster-view` does not change (karyos#1767).
+
+- Agent API v1: `archive-state DIR`, for every role, answers with the state of
+  the Archive of a driver, in groups of the same shape as `cluster-state`:
+  the mode and the written and durable positions of each recording,
+  replication, storage tiers, the background scrub, seals and the external
+  anchor, the retention policy's rules, and what the Archive would purge. A
+  product that runs the Archive beside the agent reports them through
+  `ArchiveGateway` and `Agent::attach_archive`. For an Archive reached over its
+  control streams the agent reports the positions and the policy's identity
+  and version; those streams do not carry the rest, which is `unavailable`
+  with the reason `not_carried`. The answer is of one collection, at the time of
+  its listing, and `last_error` says when a later one failed. It has at most
+  16 000 rows and counts the ones left out. `karyos_archive`'s `DurableQuery`
+  gains `sequence` and `with_sequence`, to go on after another requester
+  (karyos#1768).
+
+- `karyos-catalog verify` shows the digest of the seal record of each
+  sealed range beside its counter: `seal_digest=HEX` in the text, and
+  `"seal_digest"` in JSON, `null` for a range with no seal. It is the
+  value the next record of the journal carries as its previous digest, not
+  the digest of the sealed bytes, and no verdict: an inconsistent range has
+  one too. `RangeReport` has it as the new public field `seal_digest`, so
+  code that builds a `RangeReport` with a literal must set it
+  (karyos#1775).
+
+### Changed
+
+- Backend contract: `ClaimError::PoolExhausted` says that no slot is free now and that
+  one can come back, with the completion of a submitted item or, when only
+  quarantined slots are left, with a reset. The text knew only a
+  quarantined slot that a reset frees, although a backend that releases storage later
+  gets there in normal work. `IdentityExhausted` is only for slots whose generations
+  are used up. `QueueFull` may count submitted items that are not released yet. The
+  conformance suite has one more case, `halves_get_slots_back_without_a_reset`, which
+  also looks for two items with one identity (karyos#1673).
+
+- Texts of the backend contract, before its version 1.0; no behaviour changes.
+  Three rules ask less of the driver or of a backend than before. A later minor can
+  ask the backend which interface has an address, and over one that does not answer
+  the operating system is asked as today (`isolates_paths`,
+  `EtfQueue::interface`). The pause between two rounds of a stop and how the driver
+  counts a `detach_bound` are no longer promised, only that this wait never fails
+  an endpoint before the bound has passed. A backend that borrows keeps its leases as it likes:
+  `LeaseLedger` is one way and no part of the contract. Besides, the text names
+  every closed type, the items that stand outside `karyos_io::backend`, and
+  `karyos_sys::host_clock::host_monotonic_ns` as the clock of the handoff times
+  (karyos#1673).
+- The conformance suite of the backend contract has one more case: an endpoint that
+  was not opened for the timed route opens no timed queue, and its other queues
+  refuse a send time and `drain_etf` (karyos#1673).
+
+- Texts of the backend contract, before its version 1.0; no code changes.
+  An item that comes back (`ReturnReason`) gives no frame back, as the text said:
+  the commit took it. `TxItemOutcome::Submitted` keeps apart when an item is
+  submitted, taken by the device and released. `Progress::NotYet` says what the
+  driver does over a backend that never ends, and that this is no promise.
+  `Seat::close` promises how long the handles of `share_recv` can live, and no
+  longer in which duty cycle they go. `SharedRecv::recv_batch` has its rules in
+  its own text. Any backend may offer the timed route, not only the sockets one.
+  The types that are closed on purpose are all named (karyos#1673).
+
+- Texts of the backend contract, before its version 1.0, so that they hold for a device
+  as well as for a kernel; no behaviour changes. A release of an item says that its
+  storage is free, not that the datagram was sent (`Backend::reset`, `Backend::retire`,
+  `Seat::close`). `SubmissionId::generation` is never 0 and never repeats for one slot in
+  an epoch of an instance, and no longer has to begin at 1 and grow by one.
+  `CapabilitySnapshot::clock` is the base clock and `ClockInfo::granularity_ns` the step in
+  which it is read; each `Observation` has its own clock and uncertainty, and these
+  count. `WouldBlock`, `NoBuffers` and `ErrorLost` are told without a system call, and
+  `FlushStop` says how a burst is reported that is taken in part, and after which
+  stop its items are offered again.
+  `Backend::isolates_paths` names what the driver asks the operating system on Linux and
+  what it asks elsewhere. That a panic of a `SenderGate` leaves nothing changed holds for
+  `check` alone: `handed_over` must not panic (karyos#1673).
+- The frozen backend also fixes `TX_REPORT_CAPACITY` at 64 and uses
+  `ContractVersion::serves`, and a second one, which is only built, takes every default
+  (karyos#1673).
+
+- A network publication that names a managed guard is refused on every system but Linux
+  with `DriverError::ManagedRouteUnsupported`, whatever the backend answers to
+  `Backend::supports_managed_guards`. The gate of such a guard has a clock on Linux
+  alone and lets nothing through elsewhere, so over a backend that answers `true` there
+  the publication was added and never sent. The sockets backend is not affected: it
+  answers `false` there (karyos#1673).
+
+- A network publication that names a managed guard needs a backend that bounds
+  its handoffs, and says so with the new
+  `karyos_io::backend::driver::Backend::supports_managed_guards` (ADR-0149). The
+  driver asks once at its start. Without it the publication is refused with
+  `DriverError::ManagedRouteUnsupported` before it has a lane. Until now the driver
+  took every backend for sockets, so over one that did not report its handoffs a
+  late exposure was neither seen nor counted. The default is `false`: a backend
+  that keeps the promise has to say so, and one that wraps another passes the
+  call on. The sockets backend answers `true` on Linux. On macOS and on every
+  other system it reads no clock and answers `false`: a network publication that
+  names a managed guard is now refused there. Until now it was added, and its
+  guard let nothing through. Local streams behind a managed guard and guards that
+  are not managed work over every backend as before (karyos#1698).
+- The conformance suite of the backend contract has two more cases: the answer
+  does not change, and with `true` the gate learns once of each permitted flush
+  that exposes anything, with its times, and just the submitted part of what it
+  permitted arrives. `SenderGate::handed_over` says so too,
+  and that `Handoff::count` is the length of the permitted prefix. A backend that
+  answers `false` passes both cases (karyos#1698).
+
+- **Breaking:** `CloseAck` is `#[non_exhaustive]` and has a new field, `destinations`. Code outside `karyos-driver` can no longer build one, and a pattern that takes it apart needs `..`. Only `EmbeddedDriver::close_guard_ack` gives one. A later field will not break such code again (Part of `karyos#1702`).
+
+- `karyos-bench fanout-cell` reads the cell at a pace of its own (`--read-period-ns`), each time at an instant that only the seed (`--seed`) and the number of the read decide, and no longer without a pause. It can give the cell the rows of a list of destinations (`--destinations`, `--changed`). It records what was scheduled, made, skipped and late on both sides, why first attempts failed, the reads that got no value in the attempts of the driver, those that gave up, and for the others the time until a snapshot and until the decoded rows. `--runs` repeats it with other seeds (Part of `karyos#1702`).
+
+- A `TimedNode` of `karyos-cluster` sends in each append the longest run of
+  entries that its largest frame holds, at most 64 entries and 1 MiB of
+  payload (ADR-0152 section 7). `TimedConfig` gains `largest_frame`, from
+  65,709 to 1,050,216 bytes. A start refuses limits under which the longest
+  entry could never be sent: `in_flight_bytes` below 65,581 and
+  `log_read_bytes` below 65,617. The harness keeps its batch of 16 and has no
+  such limits (karyos#1717).
+- An entry longer than 65,581 bytes is refused for good, and no longer as a
+  lack of room: `driver::Refused`, `consensus::ProposeError`,
+  `ProposeRefused` and `GuardProposal` gain `TooLarge`.
+  `service::Propose` answers with `CoreRefused`, which holds `NotLeader`
+  or that. The crate stays internal (karyos#1717).
+
+- A `TimedNode` of `karyos-cluster` applies its committed entries from its
+  log, at most 1,024 entries and 1 MiB of frames in each call, and goes on in
+  the next one (ADR-0152 section 5). With a log of more committed
+  entries than 64 Readys hold, 4,096 under `Limits::W2`, its first drive after
+  every open stopped it, and now it goes on. Votes, appends and
+  heartbeats go on during a long replay. `ClusterNode::behind` says how many
+  entries are left. After a failed write nothing more applies, and an entry
+  that cannot be read back stops the node. Its leader proposes the session
+  bounds, the timer firings and the guards' entries once an entry of its own
+  term has applied. The harness's node is as it was. The crate stays internal
+  (karyos#1717).
+
+- A `persistent::PersistentNode` of `karyos-cluster` exchanges what is a
+  client's in bytes too (ADR-0152 sections 5 and 6). `NodeOutput::clients`
+  gives each answer as one message of schema 7, template 9, 10, 11 or 12, with
+  the number of its client, through the new iterator `output::Messages`. The requests and registrations that a server
+  forwards, and the answers to them, are frames among
+  `NodeOutput::peers`, and `receive` takes them. `deliver`,
+  `NodeOutput::shared`, `ClientMessage` and `DeliverError` are gone. An
+  answer that a server passes on is copied as it came, so a client reads the
+  same whichever server it asked. A client whose request another server
+  forwarded now learns why nothing was proposed: backpressure, the versions,
+  a stop or session bounds that have not applied (karyos#1717).
+- The place of a frame in `NodeOutput::peers` holds until the next call only:
+  a call can add a frame of the consensus before those of the clients that
+  are there. A host that keeps a count and skips so many would miss one
+  frame and send another twice, so it sends all of them and clears the part.
+  A client's frame that is sent twice can open two sessions or give two
+  answers (karyos#1717).
+- `peer_codec::RegisterRefusal` implements `From<dedup::RegisterError>`
+  (karyos#1717).
+- `NodeFault` gains `Output`: the core did not give back the output that the
+  caller lent it. It replaces an assertion, and stops the node
+  (karyos#1717).
+- `ReceiveError` gains `Full`: an answer for a client that has no room yet, whose
+  frame the host gives again after the next `clear_clients`. The node goes on
+  in that call and can hand out other answers. It gains `Client` for a number
+  that no client can have, and the public struct `Refused` gains the field
+  `clients`, which counts them. `OutputSizes` and `OutputPart` gain
+  `shared`, the room for the clients' messages to other servers, which was
+  the last part of `peers`: the least of both together is what it was
+  (karyos#1717).
+- `node::Answer::Other` is now `node::Answer::OutOfOrder`, with the sequence
+  that the session expects (karyos#1717).
+
+- `node::NodeError` of `karyos-cluster` has three variants more, of a node
+  with a fixed membership: `Membership`, `Section` and `NotWhole`. A match
+  without a wildcard needs them (karyos#1717).
+
+- A `TimedNode` of `karyos-cluster` owns the memory for the entries that it
+  receives, proposes and applies, and no longer takes it from its thread's
+  pool: 128 entries of 65,581 bytes and short ones for its queue (ADR-0152
+  section 5). It is reserved before the node touches its directory, with the
+  new `StartError::Memory` when that fails, moves with the node to another
+  thread, and is freed when the node goes down. A start refuses only
+  a queue that would take more than 256 MiB, above 812,523 entries with
+  three voters on a 64 bit target, and no longer a large
+  `in_flight_entries`. A node that opens reads its log back 64 entries at a
+  time, where it held the whole log in memory once more. What a leader
+  sends as a value still takes its memory from the allocator. The harness
+  keeps its pool. The crate stays internal (karyos#1717).
+- A `ClusterNode` and a `TimedNode` are `Send` when their service, their
+  disk and its file type are. `node::Storage::hold` and `ClusterNode::with_hold` take a
+  `Box<dyn HoldSource + Send>`: a `Retention` is one when its journal, its
+  disk and that disk's file type are `Send` (karyos#1717).
+
+- A `persistent::PersistentNode` of `karyos-cluster` gives one outcome for
+  each request and registration that it took, whatever room its host leaves
+  (ADR-0152 section 5). An entry whose largest answer has no room in the
+  output waits in the log, and nothing changes at it or after it; an unknown
+  outcome without room waits in the node and keeps its place among the open
+  requests. Consensus goes on, and each call returns `Left`: the entries and
+  outcomes that wait, and which part of the output is full. A node that went
+  down hands out what it owes in later calls (karyos#1717).
+- `PersistentNode::request` and `PersistentNode::register` take a client's
+  message with a token of 16 bytes, which comes back with the answer and is
+  never in the log. They refuse the number 0 and a voter's as a client.
+  `tick` and `receive` have no outbox any more: what goes to clients, and
+  what is theirs between two servers, is in the `output::NodeOutput`, still
+  as values, each counted with the length that its message will have.
+  `OutputSizes` gains `clients`, at least 1,048,659 bytes, and
+  `OutputTooSmall` gains `part`, which of the two is too small. `deliver`
+  borrows a client's message or answer from another voter: after
+  `DeliverError::Full` the host still has it and delivers it again. An answer
+  to another client than the one that it is for is refused. So is everything
+  else, with `DeliverError::Unserved`, which a message of the core gets too:
+  `DeliverError::Core` is gone, and so are `refused_snapshots`, `buffer` and
+  `recycle` (karyos#1717).
+- `PersistentNode::close` returns a `Closing`: the directory is free at
+  once, `Closing::drain` hands out the unknown outcomes as there is room, and
+  `Closing::finish` returns the result of closing the log (karyos#1717).
+- A `PersistentNode` refuses session bounds whose longest reply does not fit
+  its largest frame: in its configuration, in a snapshot that it opens, and in
+  its log, where they stop it with `NodeFault::Replies`. In a log that has none,
+  the session bounds are the first entry after the one that opened the
+  leader's term. `NotTaken::BoundsPending` asks a client to try again until
+  the log has them, which `RaftLog::first_bounds` tells without a read. A
+  registration that waits for them in a log without an index left has an
+  unknown outcome. The crate stays internal (karyos#1717).
+
+- A `persistent::PersistentNode` of `karyos-cluster` sends and takes the
+  messages of the consensus as frames of schema 7 (ADR-0152 sections 5 and
+  7). `tick`, `deliver` and the new `receive` get an `output::NodeOutput` for
+  the frames to the other servers, beside the outbox for the clients. It never
+  grows: `OutputSizes::least` is the least that a node takes, and a call with
+  less is refused and does nothing. An append without room leaves as a
+  heartbeat, is counted in `PersistentNode::lost` and is sent again. The host
+  sends the frames and clears the output when it likes; once its log has
+  grown to its load, a node allocates nothing to make and read the frames of
+  normal work. `deliver` refuses a message of the core,
+  which now comes in a frame. A `TimedNode` and the harness's node still send
+  values. The crate stays internal (karyos#1717).
+- `PersistentNode::receive` refuses, each with an error and a count, a frame of
+  another cluster, of no other voter, with another version of the header or of
+  the schema, malformed, or accepting entries that the leader does not have.
+  None changes the node, and the next good frame is taken (karyos#1717).
+- `PersistentConfig` gains `output`. A `PersistentNode` refuses a voter with
+  the number 0, which no frame can name: a directory made for one never opens
+  again. It refuses a configuration with a capacity for timers other than the
+  default of 1,024, which every replica must share. No directory records that
+  capacity, so nothing detects one that was used with another
+  (karyos#1717).
+- `u64::MAX` is no term and no index of a Cluster. A node whose next term it
+  would be campaigns no more, and a leader whose next index it would be takes
+  no entry. `consensus::ProposeError` gains `Exhausted`, and
+  `PersistentNode::exhausted` says which of the two it is (karyos#1717).
+
+- A Cluster node writes the sections of a snapshot in one order: by kind,
+  and the service's parts by ascending id, so one state gives one sequence of
+  bytes. `ClusteredService::restore` gets the parts by ascending id, from the
+  node's own disk and from a leader alike, where it got them in the order
+  `ClusteredService::snapshot` wrote them.
+
+  **Migration.** A service that finds its parts by id needs no change. One
+  that relies on their position must write them by ascending id, or read
+  them by id. Snapshots of earlier builds stay readable, and their parts
+  come by id too. An earlier build reads the new ones (karyos#1717).
+
+  A leader's snapshot with more than one consensus section is refused before
+  it is stored: the order would decide which membership counts.
+
+- **A driver states how its trace times relate to Unix time (karyos#1726, ADR-0153).** On Linux it measures its `CLOCK_MONOTONIC` against `CLOCK_REALTIME` every 100 ms and writes about one record each second into a new section of the trace mirror's region: a calibration that held for that time, or a gap with its reason. It needs no privilege. The evidence assumes that no clock is set while the driver's detector starts, and that afterwards the kernel's notice of a clock set runs before the driver's next check, while the set still holds. A set outside of that can escape detection. Elsewhere, and where the kernel gives no timer, the driver says so and writes no records.
+  - **Incompatible with every earlier release over IPC.** The trace mirror's layout is 2 (it was 1) and the admission protocol is version 9 (it was 8; `karyos::PROTOCOL_VERSION`, `KARYOS_PROTOCOL_VERSION`). A client, a tool or an agent and a driver of which one is 0.1.0-alpha.10 or earlier refuse each other when they attach, before any region is mapped: `AttachError::IncompatibleVersion`, `KARYOS_E_INCOMPATIBLE_DRIVER`. The refusal has the driver's version, unless one of the two is 0.1.0-alpha.2 or earlier, which cannot carry it. The network frame version, every C function and every C struct are unchanged, so drivers of either version still exchange `karyos:udp` streams.
+  - **Upgrade by drain and restart:** the driver, its clients, the tools and the agent of a host together. A rollback is the same in the other direction.
+  - `--trace-evidence-records` (`DriverConfig::trace_evidence_records`, 4096) sets how many records the region keeps. The default takes 688,256 bytes more, which the sizing report counts in the trace mirror.
+  - **Source breaks in two internal crates,** which are unstable in alpha. `karyos_driver::DriverConfig` has the new field `trace_evidence_records`: code that writes every field out has to name it. In `karyos_sys::trace_mirror`, `trace_mirror`, `trace_mirror_in` and `structure_length` take a fourth size, the records of the evidence.
+
+- `agents::control::ControlRefusal` has a new field, `in_doubt`, and is
+  `#[non_exhaustive]`. This breaks code outside the crate that builds it with a
+  literal or matches all its fields (karyos#1734).
+
+- Backend contract: the text now says what follows for an endpoint that is gone. Once an
+  endpoint, its halves or seats, and what the halves gave back have been dropped, no TX
+  item of it is submitted any more, in whatever state it was. So the driver knows what
+  became of the pending items of an endpoint that failed for good. This is no new rule,
+  and the contract stays at 1.0: an item is submitted only in a flush, after its gate
+  check, and one that stayed pending needs another flush. The case
+  `halves_send_nothing_once_their_endpoint_is_gone` of the conformance suite looks at
+  it. A backend that still submits, after these drops, items that were not submitted
+  before broke 1.0 already and has to discard them. Frames that were submitted keep their
+  storage until they are released. The sockets backend kept the rule already
+  (karyos#1734).
+- `karyos_io::sockets::endpoint::tx_discarded_on_drop` says when a count is no driver bug:
+  the driver dropped an endpoint that failed for good, or whose agent did not stop in
+  time. It counts as before (karyos#1734).
+
+- A recording group records an offer of a concurrent publication that an abort
+  won: `Outcome::Aborted` with its lane and position. New group journals say
+  capture contract 2 (`CONTRACT_VERSION`), and 0.1.0-alpha.10 refuses each of
+  them at the header with `Unsupported(Contract { found: 2 })`, also one with no
+  aborted offer. Journals of contract 1 (`CONTRACT_VERSION_1`) are still read
+  and replayed and keep their rules, also when reopened: there the handler gets
+  `Aborted`, the outcome is not recorded, and the event ends incomplete. Strict
+  capture ends at it, and best effort goes on. A record that the journal's
+  contract does not hold is refused with `JournalError::Contract`;
+  `GroupJournal::contract_version()` gives the contract (karyos#1742).
+- `--versions` names a rule for the capture contract alone,
+  `wire.capture_contract_rule`: `min-reader`, a reader whose number is at least
+  the writer's. `exact` keeps its meaning for the other fields (karyos#1742).
+
+- **Breaking**: `Effects::external` takes the longest length of the value,
+  `max`, and answers with `External`: `Admitted` (exactly these bytes are in
+  the event's recording), `Unrecorded` (best effort), `Refused` or `Unknown`
+  (replay only). Strict capture checks the room for `max` before it runs
+  `read`; before, a handler got a value that the event's buffer had no room for
+  and could not know that it was not recorded. The buffer of `read` is zeroed;
+  before, it held bytes of earlier values. The documentation of `Effects` has
+  the rule for a request to the outside under strict capture. The journal format
+  is unchanged (karyos#1744).
+- **Breaking**: `Dispatched::Event` has a field `complete`: whether all the
+  observations of the event were captured. A pattern `Event { .. }` still
+  compiles and ignores it, so check each place that acts after a dispatch
+  (karyos#1744).
+- **Breaking**: `Gateway::new` refuses a capture mode that is not the one in the
+  journal's header, with `ConfigError::Capture`. `ReplayGateway::with_capture` returns a `Result`
+  and refuses a capture journal of another mode than the journal replayed, with
+  `ReplayError::CaptureMode` (karyos#1744).
+- **Breaking**: in a replay's divergence, `Call::External` names the call's `max`
+  and `Recorded::External` the value's `length`. `ReplayEvent::capture` gives
+  the journal's capture mode (karyos#1744).
+
+- **Breaking:** `DestinationRemoval` is `#[non_exhaustive]` and has a new field, `sender`: the guard sender that removed the destination, as `CloseAck` names it, and `None` without a guard. A membership is of one sender, and after a reopen another one can have the same slot and generation. Code outside `karyos-driver` can no longer build a `DestinationRemoval`, and a pattern that takes it apart needs `..` (Part of `karyos#1753`).
+
+- `EmbeddedDriver::deregister_guard_sender` ends only what
+  `register_guard_sender` returned. For the sender of a network publication it answers
+  `UnknownGuardSender`: that one ends with its publication. The host still has to
+  publish the close in the cell of a sender that it deregistered, or a close that
+  concerns it is never effective (karyos#1758).
+- `TooManyGuardSenders` also answers when twice `max_guard_senders` senders are live or
+  ended with work that is not settled. The driver reserves the entries for them when it
+  starts, as many again for each of `max_guards`, and the sender agent a place for each
+  part of their work; without the memory it answers `InvalidConfig`. `PENDING_KEPT` is
+  128 instead of 64 (karyos#1758).
+
+- An image of an authenticated unicast channel has one path: the source and the
+  endpoint it was established on. A setup of its publication from another
+  source, or at another endpoint of the process, is refused, whatever is
+  subscribed there, and the receiver counts it in `setup_second_path`, a
+  counter of its own like `setup_other_receiver`. If the address of the
+  publisher changes, or the path expires before the image, the path comes back
+  with a new image. While an image lives or is being set up, an endpoint of a
+  group with the same pairwise key asks for no setup on its session and stream.
+  Later paths of the images of multicast channels and of the other profiles are
+  as before (karyos#1776).
+- An authenticated subscription takes no DATA and no heartbeat without an
+  envelope: one from a source that is not bound asks for no setup, and is
+  counted in `auth_bare` (karyos#1776).
+
+### Removed
+
+- `karyos_driver::managed::HandoffRoute`. The driver asks its backend instead
+  (karyos#1698).
+
+### Fixed
+
+- Reopen a failed multicast `SOLICIT` control endpoint in `Network::duty` and update the receiver's `solicit_from` mapping via `AgentCommand::SetSolicitEndpoint` so existing multicast subscriptions do not keep sending `SOLICIT`s through a dead endpoint.
+
+- Later subscription paths and NAK control groups that failed with `NetworkBusy` are tried again from `Network::duty` (up to 500 attempts at 10 ms intervals). A try that still finds the address in use allocates nothing; the open of a socket may. An endpoint that opened stays open while the receiver's command ring is full, and the next try goes on from there. The tries end when the subscription is removed, and at a cause that does not pass (such as an address held by another program, a path that is on the interface of another one by then, or a receiver that is gone), which is counted once. A path is compared with each path that is held: two held ones that share an interface by then do not refuse a third one. A control group that is refused for good is not tried again with its path, and one that is busy has 500 attempts in all, those before its path joined included. The removal of the last handle of a subscription with later paths ends also when the receiver's command ring has less room than the subscription has paths: `remove_network_subscription` gives `NetworkBusy` only while the ring took nothing of it, and nothing has changed then. Once a part is posted it gives `true`, the driver posts the rest from its duty cycle, and an add of the same stream on an address that it still has gets `NetworkBusy` until that is done. A path that waits keeps the control group that it was added with, the TTL of the subscription holds for that group too, and `SubscriptionEndpointFailed` is not sent while a path can still open. Existing receiver images get a control group that joins later. The new driver CnC gauge `network paths missing` is the driver-wide sum of later paths that have not opened, those given up included; it excludes endpoints that failed after they opened and missing control groups. It raises the minimum valid `counters_capacity` from 84 to 85; the default remains 1024 (karyos#1606).
+
+- Detect duplicate manual multi-destination status messages from the same receiver driver at another destination: refuse a second required destination so it does not stall silently at `NotJoined`, keep serving an optional second destination, and expose `network duplicate receiver` in each network publication's CnC counters (#1607).
+
+- Backend contract: a queue whose `close_queue` says that more follows takes no claim
+  and no flush until it is closed. The rule was there; the text now names the refusal,
+  `UnknownQueue`. The case `halves_return_what_they_did_not_send` of the conformance
+  suite looks at it between two calls of the close, and two backends that broke it are
+  corrected: the one in memory of the suite and the frozen one. The sockets backend kept
+  the rule already (karyos#1673).
+- `TxHalf::close_queue` also says that `more` counts pending items alone: submitted
+  ones do not delay the close, stay with the endpoint, and change nothing in a queue
+  that is opened later. The new case `halves_keep_a_new_queue_from_late_completions`
+  shows it (karyos#1673).
+
+- A test of the Archive that starts and stops 1000 recordings no longer
+  fails on a slow disk: it waits as long as signals keep coming, and fails
+  when none comes for a minute, where it had 300 s for all of them. Tests
+  only (karyos#1690).
+
+- Tests of the Archive agent and of its recording groups no longer fail on a
+  slow disk because a healthy recording took more than 5 s or 10 s: those
+  waits, which only guard against a hang, share one limit of 60 s. The times
+  that a test checks are as they were. Tests only (karyos#1691).
+
+- The documentation and the messages of a refused lock no longer say that
+  another holder has it for certain (karyos#1693). The locks behave as
+  before: a held lock is tried again for 1 s
+  (`karyos_sys::spawn_window::LOCK_SPAWN_WINDOW`), then refused. But a
+  child process shares the lock of a file its parent has closed until its
+  exec, and a disk busy with syncs can delay that exec beyond the second. So
+  the entry of karyos#1067 that such a lock is "no longer refused as held"
+  holds nearly always, not always: a caller that closed its own handle may
+  see `Locked`, and may try again. The messages of
+  `IntegrityError::Locked`, the calibration journal's
+  `JournalError::Locked`, `OfflineError::Live`, the wire keys'
+  `StoreError::Locked` and `SecureDirError::Locked` changed; no variant
+  did.
+- The test that opens a journal again while processes start runs in a test
+  binary of its own, so its children no longer hold the locks of the other
+  tests of `karyos-archive`. A new test beside it gives a child the lock of
+  a closed journal and of a closed ledger until an open was refused once, so
+  it fails without the retry every time (karyos#1693).
+
+- A multicast subscription whose NAK control group endpoint failed for good gets
+  a new one, on each of its paths, and its images use it at once. Before, it ran
+  without the group until it was removed and added again: its receivers did not
+  hear the NAKs of their peers and sent all their own, while losses were still
+  repaired by the NAKs to the publisher. The driver opens the endpoint 10 ms
+  after the failure and doubles the pause after each try, up to 1 s, as for the
+  endpoint of the `SOLICIT`s. A new endpoint that fails later than 1 s after the
+  receiver was told of it begins again at 10 ms. `network_control_join_failures`
+  counts each of these tries that fails, except one that finds the address in use
+  by another endpoint of the driver for a moment. At the add of a subscription it
+  counts every failure, as before. For a control endpoint that it replaces by
+  itself, the record `EndpointFailed` in the error log says so and no longer asks
+  to add the subscription again (karyos#1695).
+- A new endpoint for `SOLICIT`s that fails before the receiver was told of it
+  goes on from the pause it had, twice as long. It began again at 10 ms
+  (karyos#1695).
+- A NAK control group has an endpoint of its own also where another subscription
+  of the driver receives data from the same group and port. With
+  `multicast_loopback` off and the same TTL they shared one, and that
+  subscription received nothing. The receiver now knows a control group endpoint
+  from its first poll on, so nothing that comes there is read as other traffic.
+  Where the host has no room for a second socket on the port, as outside Linux,
+  the later of the two is refused or runs without the group (karyos#1695).
+- On Linux the endpoint of a NAK control group is bound to its group, so it no
+  longer takes the unicast datagrams of its port. Where a subscription receives
+  data on that port, whatever its group, the replies of the publisher could end
+  there and were dropped. An image whose loss could no longer be repaired then
+  did not learn of it: it asked for the data without end and did not close. A
+  backend that answers `InvalidConfig` to such an address is asked again for the
+  unspecified one, and there the replies can still be lost. After any other error
+  it is not asked again at once (karyos#1695).
+- The text of `EndpointRequest::local` says that the driver may ask for the
+  address of the group for a membership. This explains the contract of the
+  backends and does not change it (karyos#1695).
+
+- A managed guard measures a handoff from the clock reading that its check
+  compared with the cutoff, not from the backend's reading just before the
+  send. A sender that the host stopped between the two went out later than
+  `managed_handoff_bound` allows, and nothing latched, counted or reported it.
+  The cutoff itself held. `Breach::t0` is now the time of the check. The bound
+  therefore covers what the backend does between the check and the send as well.
+  Over the sockets backend on Linux x86-64 loopback that was 0.06 to 0.23 us in
+  the median, next to 4 to 10 us for the send, and 33 us at most in 321,000
+  handoffs on idle cores, where none took 1 ms. With two busy threads for each
+  core, 683 of 279,000 handoffs took more than 1 ms, against 666 by the earlier
+  measure. The default stays 1 ms. An operator who declared a bound close to the
+  time of a send should measure it again: one late handoff latches every managed
+  guard (karyos#1699).
+
+- `EmbeddedDriver::guard_stream` refuses a lane of a network publication with the
+  new `DriverError::GuardOnNetworkLane`. Until now it returned `Ok(())`, but the
+  guard did not stop the sender of that publication. A host that makes this call
+  gives the guard when it adds the publication instead, with
+  `add_guarded_network_publication`, `add_guarded_network_publication_with_roles` or
+  `add_timed_network_publication`. A publication with a manual destination list or
+  an allowlist takes no guard. Local streams are guarded as before (karyos#1701).
+
+- On Linux the sockets backend measures the route MTU of a multicast group with the
+  multicast interface and the bound address of the endpoint. Until now it measured
+  over the interface that the routing table prefers. On a host with interfaces of
+  different MTU a publication could be refused with `PathTooSmall` although its
+  datagrams fit, or accepted although they do not; then its first send that is too
+  large faults the queue. IPv4 and IPv6 groups were affected, and publications that
+  name their interface by its address. Unicast routes are measured as before. As
+  before, the measurement does not see a routing rule that looks at the source port
+  (karyos#1706).
+
+- A publication to an IPv6 multicast group leaves over the interface that has its
+  `interface` address. Until now the routing table decided, so on a host with more
+  than one interface the datagrams could leave over another network than the
+  channel names. The scope ID of an IPv6 group (`group=[ff12::1%5]:40456`) names the
+  interface too: a link-local `interface` works with it, and a scope ID in a group
+  of wider scope is no longer ignored. A channel whose `interface` and scope ID name
+  two interfaces is refused. The interface stays until the endpoint is opened again
+  (karyos#1708).
+- A publication to an IPv4 group is refused if no interface has its `interface`
+  address, with `DriverError::GroupTxUnsupported`. An address that is only routed to
+  the host was taken before, such as `interface=127.0.0.2` where `lo` has
+  `127.0.0.1` alone. The interface now comes from the kernel's list of addresses, which
+  the driver reads over an `AF_NETLINK` socket: a sandbox around the driver has to
+  permit that. The route MTU of the group is measured on that same interface, also
+  when another one gets the address later (karyos#1708).
+- Redundant `paths` to a group are told apart by the interface that has each address,
+  by the lookup that the sockets use, and no longer by the routing table. Two
+  addresses on two interfaces of one subnet are accepted now. Two that would use one
+  interface are refused with `DriverError::UnsupportedChannel`, also where the routes
+  name two. A subscription with such `paths` needs the `AF_NETLINK` socket too. The
+  driver then compares the interfaces that the opened endpoints report: a publication
+  is refused if two are the same, and a subscription goes on without the later path,
+  which `network_path_counters` counts. A backend that says `true` to
+  `Backend::isolates_paths` has to name the interface of an endpoint for groups on a
+  specified address in `CapabilitySnapshot::interface`: a path without it is treated
+  as one on a shared interface (karyos#1708, karyos#1710).
+- **Breaking.** `karyos_io::sockets::path_interface` answers two questions with an
+  index: `interface_index`, now the interface that has the address and not the one
+  that the routes name, and the new `route_interface`. The function
+  `path_interface` with its name of an interface is gone. Paired unicast paths and
+  the `etf` route use these too: the interface of their source address is the one that
+  has it. A paired path whose address only the loopback interface has, and whose
+  datagrams leave over another one, is refused now with
+  `DriverError::UnsupportedChannel`. Both need the `AF_NETLINK` socket.
+  The interface of an `etf` publication is looked up once: a second lookup that
+  failed would have sent its frames without their time (karyos#1710).
+- **Breaking.** An endpoint has to be opened for sends to groups:
+  `EndpointRequest` and `SocketsConfig` have `group_tx` (`GroupTx`: the TTL and the
+  loopback). Without it, or a joined group, `add_route` refuses a group with
+  `RouteError::Unsupported`. The `io_uring` endpoint cannot be opened so and refuses
+  every group. A backend obeys `group_tx` or refuses it by name, and the driver
+  then answers `DriverError::GroupTxUnsupported` at the add (karyos#1708).
+- A multicast address in `endpoint`, in a destination of a multi-destination
+  channel, in a paired path, in `control` or in `add_network_destination` is refused
+  with `DriverError::UnsupportedChannel`, for a publication and for a subscription.
+  Such a channel was taken and its receivers could not work as documented
+  (karyos#1708).
+- A publication to a group has a send endpoint, and so a port and TX slots, apart
+  from those of unicast publications on the same interface (karyos#1708).
+
+- On macOS a publication to an IPv4 multicast group leaves over the interface that has
+  its `interface` address, and so do the NAKs to a control group. Until now they left
+  over the interface of the default route. `ttl` takes effect for IPv6 groups too, where
+  only 1 could be set (karyos#1708, karyos#1709).
+- **Breaking.** On macOS a publication to an IPv6 group whose `interface` is not a
+  link-local address is refused with `DriverError::GroupTxUnsupported`: no call finds the
+  interface that has the address, and the datagrams could leave over another one. A
+  link-local `interface` works with a scope ID in the group, and so does a group without
+  `interface`. A link-local address with a value in its second segment, such as
+  `fe80:2::1`, is refused too: the kernel overwrites that segment, so the source would be
+  another address (karyos#1708).
+
+- The `ttl` of a multicast channel takes effect. Until now it was read and not used:
+  everything left with a TTL or hop limit of 1. A publication sends SETUP, data,
+  heartbeats and repairs to its group with it, and a subscription its NAKs to a NAK
+  control group. Channels that name a `ttl` above 1 now reach further than the local
+  network. Publications with different values have send endpoints of their own, and
+  subscriptions control endpoints of their own on the same port. A second
+  subscription of one stream with another `ttl` is refused if it has a control group
+  (`DriverError::MulticastTtlMismatch`) (karyos#1709).
+- `NetworkConfig::multicast_loopback`, and `multicast_loopback` in the `[io]` table of
+  the `karyosd` configuration file, say whether what the driver sends to groups can
+  also reach receivers on its own host. The default is `true`, as before. With
+  `false`, subscriptions on the host get nothing of its multicast publications, and
+  its receivers do not see each other's NAKs on a control group. The loopback
+  interface is an exception: what is sent over it always comes back to the host. The
+  setting is for backends whose device cannot give a sender its own multicast back
+  (karyos#1709).
+
+- The redundant `paths` of a channel to a group are compared again whenever one of
+  their endpoints has been opened again, not only when the channel is added. If an
+  address has moved, an endpoint can come back on the interface of another path, and
+  one failure then stops both. Until now nothing said so. Both paths stay and work;
+  the driver writes the record `PathsNotApart` (19) in its error log, one for each
+  channel, pair of paths and interface, and the new gauge
+  `network channels with paths not apart` says how many channels are so now. A path of
+  such a channel whose endpoint no longer names its interface is reported in the same
+  way, over a backend that isolates paths. An open
+  endpoint stays on its interface: put the address back, and then the endpoint has to
+  be opened again, by its reset or once every channel on it has been removed. To
+  remove and add one channel is not enough while another one holds the endpoint.
+  Paired unicast paths are not compared. A driver with a network takes one more cell
+  of its counters region; if none is free there is no gauge, and `counters
+  unavailable` counts that (karyos#1711).
+
+- The conformance suite of the backend contract waits for the agents of a driver as
+  long as the limit of the harness allows when it closes the driver. It waited one
+  second, so a case could fail on a loaded host although the backend had done nothing
+  wrong (karyos#1715).
+
+- The counters `network retransmits` and `network naks received` of a
+  publication with a list of destinations are the sums over its destinations.
+  They stayed at 0 however many repairs it sent. They only grow: a destination
+  that is removed or replaced takes nothing away (karyos#1720).
+
+- A Cluster node answers a request that the container refuses as its log
+  entry applies (ADR-0122: a command the active version cannot run, or an
+  entry past a coordinated stop) with that refusal,
+  `node::Answer::Refused`, and a registration past a stop with
+  `Delivery::RegisterRefused`. Before, the client got no answer, or
+  `Unknown` once the server stopped leading. Each waiting client is now
+  tied to the log entry proposed for it, by its index and term, so an earlier
+  leader's entry of the same request does not answer it. A request sent twice
+  to a leader is answered for each entry that applies while it still leads. A
+  leader whose container stopped answers every request still pending with
+  `Unknown`, once, and proposes nothing more. That includes changes of membership, guard
+  entries and lease renewals, so its guard lease lapses and the guards close.
+  A registration it had proposed gets no answer, as when a leader stops
+  leading.
+  `karyos::cluster` gains `Answer::Refused`, `Event::Refused`, `CoreRefusal` and `ActiveVersion`; an exhaustive
+  match on `Event` needs the new variant. The request stays open after a
+  refusal, may be retried, and accepts a later outcome. The C ABI has no
+  code for it yet and reports `KARYOS_CLUSTER_EVENT_UNKNOWN` with
+  `KARYOS_E_OUTCOME_UNKNOWN`; an outcome it does not know is no longer
+  reported as an applied reply (karyos#1722).
+
+- A Cluster node can run on real clocks. `ClusterNode::tick` takes one
+  number, runs one election tick for each unit of it and stamps the entries
+  with it, so a host that passed nanoseconds never got a stable leader, and
+  one that passed a count of steps had sessions that never expired by time.
+  `node::TimedNode` takes a `timed::ClockSample` with a monotonic clock
+  and an event time, both in nanoseconds, and starts its core under a
+  `TimeoutProfile`, also when it joins or restarts. The monotonic clock
+  drives elections, heartbeats, the seal of an idle log (after one second)
+  and the interval between lease renewals. The event time stamps entries and
+  decides due timers and leases, never below the log's own time. Steps
+  shorter than a tick add up, a long pause leaves no debt of ticks, and a
+  monotonic clock that goes back gives no time and is counted. A start that
+  the core refuses returns the reason, and so does a log or a snapshot that
+  cannot be read back: the node stays down and a later restart may work.
+  `ClusterNode` also stays down now when its snapshot cannot be read back,
+  where it went on without it. A leader proposes no lease renewal whose
+  lease would end past `u64::MAX`, since that entry stopped every replica. A
+  `TimedNode` has no replicated guards yet. `NodeError` gains `Core` and
+  `Clock`. `ClusterNode::tick` stays as it is, for a harness that counts
+  steps. The node is internal, and the clock contract is section 4 of
+  ADR-0152, Proposed until it is accepted.
+
+  **Migration.** Recorded logs and snapshots keep their bytes and replay to
+  the same state. A directory whose event times are a count of steps is not
+  supported on a `TimedNode`: its sessions would expire and its timers fire
+  at the first real time. Nothing converts it and nothing detects it, so
+  start from an empty directory (karyos#1723).
+
+- The counter `network bytes sent` of an authenticated or encrypted publication
+  with a list of destinations includes the envelope of each datagram (48 or 84
+  bytes), as it does without a list. It was too low by that much. A datagram
+  still counts once, whatever the number of destinations (karyos#1724).
+
+- Fixed delivery of multicast repair and round trip replies when several receive
+  endpoints share a port within one driver. Replies now reach their intended
+  image while retaining the channel's protection requirements. Also fixed an
+  ordering problem that could close a nonencrypted image after its missing data
+  had already been processed (karyos#1728).
+
+- A guarded publication over redundant paths no longer records `Aborted` for a
+  message of which one path may have sent a copy. It did so when the guard closed
+  while another path still held its copy. The record is `Unknown` now. A message
+  of which no copy can have left is still `Aborted` (karyos#1730).
+
+- The close of a guarded publication becomes effective after a reset of its
+  endpoint when its session has ended, because the endpoint came back at another
+  address or its receiver expired. It stayed applied with work in flight for good,
+  since such a publication is not served again. This holds with one path and with
+  redundant paths (karyos#1731).
+
+- With a guard that has a rate, new data leaves again when a repair has waited for
+  tokens, the bucket can pay, and only the repair queue or its socket takes nothing.
+  The repair kept its turn at the rate and held back first sends for as long as
+  that lasted. This holds with one path and with redundant paths (karyos#1732).
+
+- The acknowledgement of a guard's close counts everything of the publication that
+  may still leave, not only its messages: a repair, also one of a message that had
+  left before, a heartbeat or a last frame, and a control, such as an ANNOUNCE, an
+  ANSWER, an ERR or a reply to an RTTM. Until now a close could be effective
+  while the backend had not said what became of one of them. Each counts from a
+  report that is missing, unknown or contradictory until the endpoint has ended the
+  epoch that it left in, or, for a control, until its queue is closed, or, for a
+  destination that is removed, until its queues and its route are. That the
+  sender gave its half back ends nothing. They take no tokens of the rate and change
+  no outcome of a message, except that a repair in doubt that can have been the first
+  exposure keeps what it holds from being `Aborted`.
+  A queue with such a datagram takes nothing more, also no message, and the
+  publication asks for the reset of its endpoint: with a missing or contradictory
+  report too, where the queue stayed in use before. The queue of a control is closed
+  instead, and the reset is asked for only if that fails or takes too long.
+  Publications that share the endpoint share that reset, and those that send controls
+  to the same address share that queue. A publication that is removed with something
+  in flight writes no last zero: its acknowledgement keeps the count that it had. A
+  managed guard goes on listing such a publication as pending; the acknowledgement of
+  any other guard leaves it out once it is deregistered. A publication without a guard
+  reads its reports as before. SESSION_ABORT is not counted, and what a publication
+  answers to a REGISTER is (karyos#1734).
+- A full cache of control routes gives away the place of a destination whose queue
+  closed and whose route did not. It kept that place until the next cycle, so a control
+  to another destination could be refused. This holds without a guard too (karyos#1734).
+
+- A close of a guard could be effective over redundant paths while the backend could
+  still send what a path had exposed: the sender gives its half back before the endpoint
+  is reset, and took the missing half for the end of that work. The close now waits until
+  the reset or the retirement of the endpoint has ended, or the endpoint failed and was
+  dropped with both halves. If an agent never gives its half back, the close stays without
+  effect (karyos#1734).
+- A close of a guard becomes effective once the reset of the endpoint has ended, also when
+  the endpoint does not open again. With one path and with a list of destinations it waited
+  for good (karyos#1734).
+- A publication, guarded or not, went on asking for the reset of its endpoint after that
+  reset, as long as its queues did not open again there. Each reset that was
+  accepted interrupted whoever used the endpoint. The end of the epoch now ends the
+  need (karyos#1734).
+
+- Everything that a publication of a managed guard sends needs its lease, asked for
+  with a fresh reading of the clock right before it leaves: DATA, repairs, heartbeats,
+  last frames and controls, on every kind of publication. SESSION_ABORT, and what a
+  receiver sends, need no lease. Until now not all of them were asked for or judged.
+  The handoff of each is now judged as that of a first send. **A control or a heartbeat
+  that is handed over later than `managed_handoff_bound` (1 ms by default) is a breach
+  like late DATA, also when the lease has long to go.** It stops its publication, which
+  does not start again, and the driver latches every managed guard that it has, also
+  those of other publications: recover each of them. `managed_breach_limit` late
+  handoffs within `managed_breach_window` disable them all until the driver is
+  restarted, and so does a single one that the driver records later than
+  `guard_cutoff_slack` or in a cycle that came that late. A publication that sends few
+  messages and many controls or repairs now meets this more often: measure the bound on
+  the host under its load before relying on it.
+  A guard that is not managed reads its word once more for each of these frames, and
+  no clock. Without a guard nothing changes (karyos#1735).
+
+- With one path and with redundant paths, the rate of a guard gave tokens back for a
+  datagram that may have left: its report was missing, named another datagram or came
+  twice. For a first send this happened at a close or at the next send of its lane,
+  and for a repair at once. The tokens now stay taken, as they did with a list of
+  destinations. A datagram that comes back unsent still gives its tokens back
+  (karyos#1736).
+
+- The counter `network bytes sent` of a publication with redundant paths counts
+  the bytes of its datagrams. It stayed at 0. A datagram counts once, as in
+  `network frames sent`, whatever the number of paths (karyos#1738).
+
+- The documentation of a recorded failure (`Outcome::Failed`) names both of its
+  signed fields. The key of a `KeyOutOfRange` failure is an `i64` and is
+  recorded sign-extended, as an `errno` is; before, only the `errno` was named.
+  The recorded bytes do not change (karyos#1741).
+
+- With one path and with redundant paths, a close of a guard could be effective with
+  nothing in flight before the backend had reported on the copy that the guard just
+  denied. A report that contradicts the denial then came too late. The close is now
+  published once the reports of the cycle were read, still in the same cycle. After
+  a contradicting report the copy counts as in flight until the endpoint is reset,
+  which the publication asks for, and its lane has a fault, as with a list of
+  destinations. This needs a backend that breaks its contract (karyos#1746).
+
+- A Cluster server whose container stopped, for example at an activation above
+  the version that its service supports, no longer keeps the leadership. It
+  brings the voters that answer it up to its log, for 16 quorum checks at most,
+  and then steps down, so a server that can apply leads. It stands for election no
+  more until it is restarted, and still votes, stores and acknowledges entries.
+  With every server stopped nobody leads. `ConsensusCore` gains
+  `withdraw`, by default `Unsupported`: a core without it keeps today's
+  behaviour, which its documentation states (karyos#1748).
+
+- An encrypted image no longer closes as unrecoverable after its missing data was
+  already processed, or while it waits in a queue of the driver (karyos#1750).
+
+- A guarded publication on an authenticated channel comes back when its guard opens again. The close ended its session and the driver then removed the whole publication, so `publication()` answered `UnknownStream` unless it was called before the session had ended. Now only the incarnation ends: the publication reads `NetworkPublicationState::Reincarnating` until `publication()` has the next incarnation, which it gives once the guard is open and the quarantine has passed, or until the publication is removed. It keeps its endpoint meanwhile, without a time limit. An abort that still waits for its acknowledgement when the session goes is counted as interrupted then, and does not reach the next incarnation. A publication that follows a remote guard is removed at the close, as before (Closes `karyos#1751`).
+
+- `EmbeddedDriver::add_network_destination` is refused with the new `DriverError::DestinationReceiverRequired` on an authenticated or encrypted publication with a list of destinations, dynamic ones included. It used to answer `Added`, but the sender had no key for the address and never sent a message to it. The refusal comes from the call itself and no answer follows, so `Present` and `Required` are no longer answered there either. The same addition posted as `AgentCommand::ChangeDestination` is answered with the new `DestinationChange::ReceiverRequired`. An optional destination that was removed from such a list set by hand, by a command or by the sender, comes back only with a new publication. Receivers of a dynamic publication still join by their registration, also again after their quarantine, and trusted lists take additions as before (Closes `karyos#1752`).
+
+- What a host reads of a list of destinations stays when the guard closes and opens again: the answers that it has not taken, the removals and the count of overwritten ones, within `max_destinations` as before, and also while the next incarnation waits. A removal that the old sender had not reported when it ended is there too. No publication of a public call reopens with a list yet (Closes `karyos#1753`).
+
+- A publisher with the signing key of its channel's abort authority sends the `SESSION_ABORT` of a guard close. The driver did not bind the guard id of the channel with the authority, so none was sent, the session counted as interrupted at once, and the receiver kept its image until the liveness timeout (Closes `karyos#1754`).
+
+- A guard closed after the socket had no room for a datagram and every receiver of
+  the publication had expired: its close waited with work in flight until the
+  endpoint was reset for another reason. The close now takes the datagram back in
+  the cycle that applies it, with one path, with redundant paths and with a list of
+  destinations. The datagram does not leave later (karyos#1755).
+
+- The acknowledgement of a guard's close no longer loses a sender that ended with work
+  in flight. A publication that was removed, or whose agent failed, left the
+  acknowledgement at once, and so did a sender that the host deregistered: the close
+  could be effective, or be about no sender at all, while the backend could still send
+  what that sender had exposed. Such a sender now stays in the answer, and the close is
+  not effective until its work is settled. For a network publication that is when its
+  queues have closed or its endpoint has ended the epoch, for each path, and its DATA
+  and controls apart; if its agent failed or stopped first, when all its endpoints are
+  gone. An answer that was effective can go back to not effective after such a failure:
+  it was right for that incarnation of the sender, and a caller that acted on it has
+  nothing more to do. For a sender of the host it is when its own cell says that the
+  close is applied with nothing in flight. Once settled it stays in the answer, with its
+  positions, until the next close of the same guard. The gauges and `DriverClose`
+  say the same. A managed close is resolved by the same rule, also when a sender that was
+  deregistered is settled; its record is history, and stays resolved when the agent
+  fails later and the acknowledgement goes back (karyos#1758).
+- A guarded publication without room for its guard sender is refused before its frontier
+  is installed, so its next incarnation can be tried again (karyos#1758).
+
+- The gauge `network admission` of a network publication reads 4, endpoint
+  failed, once the endpoint of every path has failed for good, and stays there
+  until the publication is removed. It went on reading what the sender saw last, 1
+  (open) for example, so a monitor that reads only the counters took a publication
+  that sends nothing for a healthy one. The event to the client had code 4 already
+  (karyos#1761).
+
+- An authenticated channel comes back after a silence longer than the image
+  liveness while both processes run: one endpoint, a list, a subscription that
+  registers, or a multicast group. Before, it stayed without an image until one
+  process started again. A publication keeps at most eight retired boot ids for
+  each receiver and file epoch of its pairwise key; a further one is refused
+  and counted in `auth_boot_ids_full`, or in `reg_full` if the receiver
+  registers. A member of a group keeps one boot id as long as the publication's
+  id is kept (karyos#1776).
+- A receiver that registers is accepted again once its pairwise key has a new
+  file epoch, also when the publication had reached the bound of its boot ids
+  under the last one. Before, `reg_full` went on after the rotation
+  (karyos#1776).
+- An image of an authenticated channel is of one receiver id. A subscription of
+  the same process with another id gets no image while that one lives, and
+  `setup_other_receiver` counts the setups that are refused for it
+  (karyos#1776).
+- A subscription that is removed is no longer asked for: its open SOLICIT ends
+  with it (karyos#1776).
+
+- A member that subscribes to an authenticated multicast group once another one
+  is established joins it. Before, it stayed without an image, because the
+  publisher announces no more by then. It now asks for the setup when it sees
+  data of a publication it has no image of, within the bounds of the
+  configuration for each source and for the driver (karyos#1780).
+
+- `Publication::registration` was always `None` for a client of a driver in another process, so `Client::network_admission`, and the same call of the C ABI, never gave a state there. The handle now keeps the registration of its grant (karyos#1783).
+
+- The news that the SOLICIT endpoint of a multicast subscription failed, or was replaced, reaches every path through a receiver command ring with less room than the subscription has paths. The driver keeps the paths that were told and goes on with the rest in the next cycle. A path that joins meanwhile has the present endpoint from its start and does not hear of it again. Before, it started at the first path each time: the later ones never heard of it, and the ring stayed full, so a removal could get `NetworkBusy` without end (karyos#1787).
+
+- Removing one of several equal handles of a network subscription no longer withdraws the readers that `await_network_images` asked for. One call covers every handle of the same stream on the same address that the embedded API gave, and ends with the last of them. A client's handle on the same key does not count. A call for a subscription whose last handle was removed gives the new `DriverError::UnknownNetworkSubscription` and keeps nothing; it was accepted before, and `remove_network_subscription` with such a handle gives `false` and no longer takes the subscription of a client with the same key (karyos#1788).
+
+- `CHANNEL-URI.md` states every form that a protected channel takes: an
+  `authenticated` channel on a single-path multicast `group`, both protected
+  classes on a dynamic `control` channel, and the key and receiver lists of
+  each. It still said that these forms are refused. The grammar does not change
+  (karyos#649).
+
 ## [0.1.0-alpha.10]: 2026-12-27
 
 ### Added
