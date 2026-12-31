@@ -4129,6 +4129,76 @@ fn an_authenticated_subscription_takes_no_bare_data() {
     assert_eq!(posted.len(), asked, "{posted:?}");
 }
 
+/// On an authenticated unicast subscription data in an envelope that no image
+/// takes asks for no setup either. A trusted subscription to another stream of
+/// the same endpoint asks as before.
+#[test]
+fn only_the_trusted_stream_of_an_endpoint_asks_for_a_setup() {
+    use crate::agents::roles::receive_auth::SubscriptionAuth;
+    use crate::wire_auth::{Party, Sealer};
+    use karyos_protocol::network::Control;
+
+    let (mut rig, _b, channel) = authenticated_rig();
+    let setup = Setup {
+        identity: Some(identity_77(0)),
+        reliable: true,
+        ..Setup::default()
+    };
+    let at = rig.second_path(&setup, announce(65_536), None);
+    let (_, pairwise) = auth_keys(77);
+    let auth = SubscriptionAuth::new(at, alias(), &channel, &pairwise, 77).unwrap();
+    rig.agents.receiver.role.authenticate_subscription(auth);
+    let trusted = alias().stream_id + 1;
+    let reply = rig
+        .links
+        .receiver
+        .post(|reply| AgentCommand::AddSubscription {
+            reply,
+            endpoint: at,
+            stream_id: trusted,
+            max_term_length: setup.max_term_length,
+            reliable: true,
+            multicast: false,
+            control_group: None,
+            identity: setup.identity,
+            conflated: setup.conflated,
+            solicit_from: None,
+            register_at: None,
+            path_skew: setup.path_skew,
+        });
+    assert!(reply.is_ok());
+    rig.round(true);
+
+    let party = Party::Sender {
+        identity: identity(),
+        lane_count: 2,
+        receiver_boot_id: [1, 2],
+        nonce: [3, 4],
+    };
+    let mut sealer = Sealer::new(&channel, party, alias()).unwrap();
+    let enveloped = sealed(&mut sealer, &stale_frame(9, 0, 32));
+    let mut bare = stale_frame(9, 0, 32);
+    bare[16..20].copy_from_slice(&trusted.to_le_bytes());
+    let from = SocketAddr::from(([127, 0, 9, 9], 40_001));
+    let asked = rig.agents.receiver.role.posted_challenges().len();
+    let before = rig.agents.receiver.counters();
+    let (receiver, now) = (&mut rig.agents.receiver, rig.now);
+    receiver
+        .role
+        .inject_datagram(&receiver.sessions, at, from, &enveloped, now);
+    only_changed(before, receiver.counters(), |c| &mut c.auth_unbound, 1);
+    assert_eq!(receiver.role.posted_challenges().len(), asked);
+    receiver
+        .role
+        .inject_datagram(&receiver.sessions, at, from, &bare, now);
+    let posted = &receiver.role.posted_challenges()[asked..];
+    assert!(
+        matches!(posted, [(on, Control::Solicit(solicit))]
+            if *on == at && solicit.alias.stream_id == trusted),
+        "{posted:?}"
+    );
+}
+
 /// rp-w1, RP-1: a later path whose announcement does not match the
 /// image (another lane count) binds nothing: the image keeps one path.
 #[test]

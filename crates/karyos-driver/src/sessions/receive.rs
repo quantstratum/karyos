@@ -1152,6 +1152,31 @@ impl ReceiveSessions {
             .is_some_and(|slot| matches!(slot.state, State::Active { single: true, .. }))
     }
 
+    /// The key of each image of `alias` that has one path, and of each such
+    /// image being set up at `now`; whether it is installed.
+    pub(crate) fn one_path_keys(
+        &self,
+        alias: Alias,
+        now: u64,
+    ) -> impl Iterator<Item = (BindingKey, bool)> {
+        let timeout = self.config.setup_challenge_timeout;
+        self.slots.iter().filter_map(move |slot| match slot.state {
+            State::Active {
+                key, single: true, ..
+            } if key.alias == alias => Some((key, true)),
+            State::Challenged {
+                key,
+                single: true,
+                created_at,
+                answered,
+                ..
+            } if key.alias == alias && (answered || age_ns(now, created_at) < timeout) => {
+                Some((key, false))
+            }
+            _ => None,
+        })
+    }
+
     fn pending(&self, source: Option<SocketAddr>) -> usize {
         self.slots
             .iter()
@@ -1397,6 +1422,22 @@ impl ReceiveSessions {
         }
     }
 
+    /// `key`'s retry was held back at `now`: not an attempt; it is due again
+    /// after the same wait, within the retry window.
+    pub(crate) fn solicit_held(&mut self, key: &BindingKey, now: u64) {
+        for slot in &mut self.slots {
+            if let State::Solicited {
+                key: held,
+                last_sent,
+                ..
+            } = &mut slot.state
+                && held == key
+            {
+                *last_sent = now;
+            }
+        }
+    }
+
     /// DATA, PAD, ABORTED or a heartbeat from `key`, a key with no binding,
     /// on a subscribed stream, at `now` (network-control-schemas.md §6.3):
     /// a solicit entry and one SOLICIT, unless the key is bound, has a
@@ -1413,6 +1454,50 @@ impl ReceiveSessions {
         self.solicit_with(key, now, nonces, BootId::Process)
     }
 
+    /// Whether a SOLICIT for `key` may go out at `now` under a boot id of
+    /// `own`, or why not. Changes nothing.
+    pub(crate) fn may_solicit(
+        &self,
+        key: &BindingKey,
+        now: u64,
+        own: BootId,
+    ) -> Result<(), Ignored> {
+        if self.lookup(key).is_some() || self.paths.lookup(*key).is_some() {
+            return Err(Ignored::KeyBound);
+        }
+        let pending = self.slots.iter().any(|slot| {
+            matches!(slot.state,
+                State::Challenged { key: held, .. } | State::Solicited { key: held, .. }
+                    if held == *key)
+        });
+        if pending {
+            return Err(Ignored::EntryPending);
+        }
+        // While the last image of its alias is quarantined the answer would
+        // be refused: nothing is asked until then.
+        if own != BootId::Process && self.alias_quarantined(key.alias, now) {
+            return Err(Ignored::Quarantined);
+        }
+        // The image of its alias, or the one being set up, has one path: its
+        // publication is asked nowhere else.
+        if own.single() && self.one_path_keys(key.alias, now).next().is_some() {
+            return Err(Ignored::SinglePath);
+        }
+        match self.held_off(key, now) {
+            (true, _) => return Err(Ignored::SolicitHoldoff),
+            (false, true) => return Err(Ignored::HoldoffFull),
+            (false, false) => {}
+        }
+        // DATA comes at line rate: no sweep here, whose scan is not bounded
+        // by what it frees. The timer duty frees expired entries.
+        if self.pending(None) >= self.config.max_pending_challenges
+            || self.pending(Some(key.source)) >= self.config.max_pending_per_source
+        {
+            return Err(Ignored::ChallengeCapacity);
+        }
+        Ok(())
+    }
+
     /// [`ReceiveSessions::solicit`], whose entry has the boot id
     /// `own` says (see [`ReceiveSessions::announce_with`]).
     pub(crate) fn solicit_with(
@@ -1422,50 +1507,8 @@ impl ReceiveSessions {
         nonces: &mut impl NonceSource,
         own: BootId,
     ) -> SolicitOutcome {
-        if self.lookup(&key).is_some() || self.paths.lookup(key).is_some() {
-            return SolicitOutcome::Dropped(self.ignore(Ignored::KeyBound));
-        }
-        let pending = self.slots.iter().any(|slot| {
-            matches!(slot.state,
-                State::Challenged { key: held, .. } | State::Solicited { key: held, .. }
-                    if held == key)
-        });
-        if pending {
-            return SolicitOutcome::Dropped(self.ignore(Ignored::EntryPending));
-        }
-        // While the last image of its alias is quarantined the answer would
-        // be refused: nothing is asked until then.
-        if own != BootId::Process && self.alias_quarantined(key.alias, now) {
-            return SolicitOutcome::Dropped(self.ignore(Ignored::Quarantined));
-        }
-        // The image of its alias, installed or about to be, has one path:
-        // its publication is asked nowhere else.
-        let one_path = self.slots.iter().any(|slot| match slot.state {
-            State::Active {
-                key: held, single, ..
-            }
-            | State::Challenged {
-                key: held,
-                single,
-                answered: true,
-                ..
-            } => single && held.alias == key.alias,
-            _ => false,
-        });
-        if own.single() && one_path {
-            return SolicitOutcome::Dropped(self.ignore(Ignored::SinglePath));
-        }
-        match self.held_off(&key, now) {
-            (true, _) => return SolicitOutcome::Dropped(self.ignore(Ignored::SolicitHoldoff)),
-            (false, true) => return SolicitOutcome::Dropped(self.ignore(Ignored::HoldoffFull)),
-            (false, false) => {}
-        }
-        // DATA comes at line rate: no sweep here, whose scan is not bounded
-        // by what it frees. The timer duty frees expired entries.
-        if self.pending(None) >= self.config.max_pending_challenges
-            || self.pending(Some(key.source)) >= self.config.max_pending_per_source
-        {
-            return SolicitOutcome::Dropped(self.ignore(Ignored::ChallengeCapacity));
+        if let Err(reason) = self.may_solicit(&key, now, own) {
+            return SolicitOutcome::Dropped(self.ignore(reason));
         }
         let Some(index) = self.slots.iter().position(|slot| slot.state == State::Free) else {
             return SolicitOutcome::Dropped(self.ignore(Ignored::TableFull));

@@ -367,7 +367,9 @@ pub struct ReceiverCounters {
     pub setup_other_receiver: u64,
     /// SETUP ANNOUNCEs and ANSWERs of an authenticated unicast publication
     /// from another source, or at another endpoint, than its image was
-    /// established on, refused: that image has one path.
+    /// established on, refused: that image has one path. Also the SOLICITs
+    /// that an endpoint of a group held back beside it: those for data
+    /// counted at most once in a holdoff for the last key, and the retries.
     pub setup_second_path: u64,
     /// Applied SESSION_ABORTs whose reason is unknown here (or 6, never
     /// sent): applied all the same, reported as unknown.
@@ -1248,6 +1250,10 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// takes at most one challenge entry). Its CHALLENGEs and SOLICITs go
     /// under this receiver's pairwise key for that sender.
     group_sources: receive_auth::GroupSources,
+    /// The key of the last SOLICIT counted as held back beside an image with
+    /// one path, and when: it is counted once within `held_request_wait`.
+    held_request: Option<(BindingKey, u64)>,
+    held_request_wait: u64,
     /// The floor of the AUTH MC ANSWER being handled verified, for the
     /// chain it creates (ADR-0129 decision 4); taken by that chain.
     pending_floor: Option<crate::wire_auth::SeqFloor>,
@@ -2822,6 +2828,8 @@ pub(super) fn roles<T: StreamTerms>(
             published_auth: Vec::new(),
             subscription_auth: Vec::new(),
             group_sources: receive_auth::GroupSources::default(),
+            held_request: None,
+            held_request_wait: config.sessions.setup_challenge_timeout,
             pending_floor: None,
             enc: receive_enc::ReceiverEnc::new(config.enc_verify, config.enc_shards),
             verified_setup: false,
@@ -6025,6 +6033,15 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 sessions,
                 work: 0,
             };
+            if let Some(installed) = intake.held_by_one_path(&key) {
+                self.count(|c| &mut c.setup_second_path);
+                if installed {
+                    self.sessions.withdraw_solicit(&key);
+                } else {
+                    self.sessions.solicit_held(&key, now);
+                }
+                continue;
+            }
             let from = intake.solicit_endpoint(&key);
             if intake.challenge_from(from, key.source, Control::Solicit(solicit)) {
                 self.sessions.solicit_retried(&key, now);
@@ -6971,6 +6988,32 @@ impl<T: StreamTerms> Intake<'_, T> {
         other
     }
 
+    /// Whether a SOLICIT for `key`, at an endpoint of a group, is held back:
+    /// while an image of its alias that has one path, under the same pairwise
+    /// key, lives (`Some(true)`) or is being set up (`Some(false)`).
+    fn held_by_one_path(&self, key: &BindingKey) -> Option<bool> {
+        let role = &*self.role;
+        let stream_id = key.alias.stream_id;
+        let sender = role.group_sources.key_of(stream_id, key.source)?;
+        let pairwise = |endpoint: EndpointId, group: Option<u32>| {
+            role.subscription_auth
+                .iter()
+                .filter(move |auth| {
+                    (auth.endpoint, auth.stream_id) == (endpoint, stream_id)
+                        && auth.group_key() == group
+                })
+                .map(SubscriptionAuth::pairwise)
+        };
+        role.sessions
+            .one_path_keys(key.alias, self.now)
+            .filter(|(held, _)| {
+                pairwise(held.endpoint, None)
+                    .any(|own| pairwise(key.endpoint, Some(sender)).any(|asked| asked == own))
+            })
+            .map(|(_, installed)| installed)
+            .max()
+    }
+
     /// What `key`'s authenticated multicast publication is kept under;
     /// `None` for unicast, and while its sender is not known.
     fn membership_of(&self, key: &BindingKey) -> Option<group_identity::Membership> {
@@ -7326,6 +7369,22 @@ impl<T: StreamTerms> Intake<'_, T> {
         let Some(own) = self.boot_id_for(&key, None) else {
             return;
         };
+        // Only a request that would go out now is held back, counted once in
+        // a holdoff for the last key.
+        if matches!(own, BootId::Kept(_) | BootId::Fresh)
+            && self.role.sessions.may_solicit(&key, self.now, own).is_ok()
+            && self.held_by_one_path(&key).is_some()
+        {
+            let holdoff = self.role.held_request_wait;
+            let counted = self.role.held_request.is_some_and(|(held, since)| {
+                held == key && self.now.saturating_sub(since) < holdoff
+            });
+            if !counted {
+                self.role.held_request = Some((key, self.now));
+                self.role.count(|c| &mut c.setup_second_path);
+            }
+            return;
+        }
         let role = &mut *self.role;
         if let SolicitOutcome::Solicit(solicit) =
             role.sessions
